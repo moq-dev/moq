@@ -10169,7 +10169,7 @@ rec {
           "v2_90" = [ "v2_88" ];
         };
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2" = rec {
         crateName = "uniffi";
         version = "0.32.2";
         edition = "2021";
@@ -10177,8 +10177,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10212,21 +10212,21 @@ rec {
           }
           {
             name = "uniffi_bindgen";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2";
             optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "uniffi_core";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2";
           }
           {
             name = "uniffi_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
         ];
         features = {
@@ -10267,15 +10267,15 @@ rec {
           "default"
         ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2" = rec {
         crateName = "uniffi_bindgen";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10307,19 +10307,19 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
           {
             name = "uniffi_udl";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2";
           }
           {
             name = "glob";
@@ -10373,15 +10373,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "cargo-metadata" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2" = rec {
         crateName = "uniffi_core";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10406,15 +10406,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2" = rec {
         crateName = "uniffi_internal_macros";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         procMacro = true;
         dependencies = [
@@ -10448,15 +10448,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_macros@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2" = rec {
         crateName = "uniffi_macros";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         procMacro = true;
         dependencies = [
@@ -10470,7 +10470,7 @@ rec {
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "once_cell";
@@ -10507,15 +10507,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2" = rec {
         crateName = "uniffi_meta";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10524,11 +10524,11 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
           {
             name = "siphasher";
@@ -10537,15 +10537,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2" = rec {
         crateName = "uniffi_pipeline";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10554,7 +10554,7 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "heck";
@@ -10571,15 +10571,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2" = rec {
         crateName = "uniffi_udl";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10588,11 +10588,11 @@ rec {
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "weedle2";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0";
           }
           {
             name = "textwrap";
@@ -10603,15 +10603,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0" = rec {
         crateName = "weedle2";
         version = "5.0.0";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         libName = "weedle";
         authors = [
@@ -53318,7 +53318,7 @@ rec {
         dependencies = [
           {
             name = "uniffi";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2";
             optional = true;
             features = [ "cli" ];
           }

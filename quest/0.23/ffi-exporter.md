@@ -21,7 +21,7 @@ Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://g
 Decided 2026-11-02 (maintainer, /quest-unblock): moq skips rust2's UniFFI fork and switches straight to the
 exporter. rust2 decided on 2026-10-25, from
 [kixel-ai/rust2#41](https://github.com/kixel-ai/rust2/pull/41), that the exporter
-replaces the fork, which stays in maintenance; publishing `rust2-uniffi` to
+replaces the fork, [since deleted](https://github.com/kixel-ai/rust2/pull/690). Publishing `rust2-uniffi` to
 crates.io would commit permanent names to code already slated for
 retirement, and switching moq to it would be churn on the way to the
 exporter. Until the switch, moq keeps building from its pinned
@@ -45,6 +45,13 @@ the flake package moq pins, `github:kixel-ai/rust2/<rev>#ffi`, and
 child. rust2's README lists every generator moq ships. The package wraps
 rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
 
+- **Kotlin object lifetime** ([kixelated/uniffi-rs#2](https://github.com/kixelated/uniffi-rs/pull/2),
+  [GHSA-mrxp-mvfr-53r7](https://github.com/mozilla/uniffi-rs/security/advisories/GHSA-mrxp-mvfr-53r7)).
+  Neither GC nor concurrent close may free a handle while Rust borrows or
+  clones it. Recheck temporary, optional and nested arguments on the JVM
+  and Android, including API 26–27. The [exporter runtime](https://github.com/kixel-ai/rust2/blob/a0b3712048c57116d5e166dd9cb4c34f1ea00d23/ffi/kt/runtime/rt.kt#L233-L284)
+  holds encoded handles through the call and releases them in `finally`.
+  Its `__Keep.fence` uses a monitor below API 28 for borrowed memory.
 - **API diff across every language**: Kotlin package names, library symbol
   prefixes, and the hand-written wrapper surfaces keep their API except where
   the decisions below say so; generated names the wrappers re-export may change

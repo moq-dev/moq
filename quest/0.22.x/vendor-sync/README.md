@@ -1,4 +1,4 @@
-# Vendored code has every upstream fix it needs
+# [M] Vendored code has every upstream fix it needs
 
 ## Goal
 
@@ -120,6 +120,36 @@ lands in `kuic_sock::bind`, and a congestion or pacer fix in `rs/kongest`; most
 of `0.11.x` backports `main`, so compare its commits by subject. Ruled out:
 quinn's batched `read_datagrams` (`2697de1e`) waits on
 [slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md).
+
+The UniFFI child ([moq-dev/moq#11805](https://github.com/moq-dev/moq/pull/11805))
+checked the following heads and public advisories on 2026-12-14. Repeat until
+[the exporter switch](/quest/0.23/ffi-exporter.md) lands, then drop this child.
+Port needed fixes to the corresponding `kixelated` fork, update the pins
+(`rs/uniffi-bindgen/Cargo.toml` and `Cargo.lock` for Mozilla, `flake.nix` and its
+listed copies for Go and C++), diff regenerated bindings, run each wrapper's
+check and `just test interop --all`. Carry each fix into the exporter quest.
+[rust2 removed its UniFFI fork](https://github.com/kixel-ai/rust2/pull/690).
+
+| Upstream | Pin | Head checked |
+|---|---|---|
+| mozilla/uniffi-rs | `a9921d39b` (base `v0.32.2`) | [`584e99cf`](https://github.com/mozilla/uniffi-rs/commit/584e99cffb10f9c2a40b61f4b50ef3ee97dba2ff) |
+| NordSecurity/uniffi-bindgen-go | `v0.10.0-kixelated.3+v0.32.0` | [`0b7fb4ce`](https://github.com/NordSecurity/uniffi-bindgen-go/commit/0b7fb4ceef12021bd7f790cc516fa9133e001813) |
+| livekit/uniffi-bindgen-cpp | `v0.11.0-kixelated.8+v0.32.2` | [`20bef754`](https://github.com/livekit/uniffi-bindgen-cpp/commit/20bef754391023df147267482513c35120dee343) |
+
+Go and C++ were unchanged and had no advisories. For Mozilla's
+[GHSA-mrxp-mvfr-53r7](https://github.com/mozilla/uniffi-rs/security/advisories/GHSA-mrxp-mvfr-53r7),
+[kixelated/uniffi-rs#2](https://github.com/kixelated/uniffi-rs/pull/2) keeps
+Kotlin wrappers reachable through JNA handle cloning on Android API 26+
+and the JVM. Keep the explicit close guard too. The 0.32 contract stays
+until a coordinated upgrade. Recheck the crates.io runtime for the
+[async destructor](https://github.com/mozilla/uniffi-rs/commit/74db9d799e43afe3a319980218ea4c8143caa2d6)
+and [panic payload](https://github.com/mozilla/uniffi-rs/commit/aba8ff347b15c3630a136ed56b3405e04ae8d129)
+fixes, both later than 0.33.0. No known MoQ destructor needs a runtime fork.
+Recheck skipped changes if MoQ starts exporting borrowed byte slices,
+foreign-implementable traits, custom types, dollar-bearing defaults, recursive
+enums or renamed types. The Android nullability fix needs the newer status
+buffer. The parser, JNI backend, mutable bytes and library-mode removal
+belong to a generator redesign.
 
 Out of scope: forks moq no longer consumes (moq-dev/quiche, moq-dev/noq,
 kixelated/cros-codecs, kixelated/openh264-rs, kixelated/fflate, and
