@@ -3273,9 +3273,10 @@ impl TrackState {
 		if !visible {
 			self.cache_state_mut().fetched += 1;
 		}
-		// A publisher may re-create a group it cut; the key is no longer given up.
-		if visible
-			&& self.cache_state().drops.map.contains_key(&key)
+		// A publisher may re-create a group it cut. A whole backfill also answers an
+		// unscoped drop, but leaves a budgeted verdict accounting for the live feed.
+		if let Some(hole) = self.cache_state().drops.map.get(&key)
+			&& (visible || (hole.stale_budget().is_none() && group.covers(group::Bounds::default())))
 			&& let Some(end) = key.checked_add(1)
 		{
 			self.change_drops(key..end, None);

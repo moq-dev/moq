@@ -3461,6 +3461,40 @@ fn track_producer_capped(name: impl Into<Arc<str>>, info: Info, cap: Duration) -
 	)
 }
 
+#[test]
+fn only_a_whole_backfill_clears_an_unscoped_drop() {
+	for hole in [Hole::Drop, Hole::superseded(), Hole::stale(Duration::ZERO)] {
+		for frames in [
+			group::Bounds { start: 1, end: None },
+			group::Bounds { start: 0, end: Some(1) },
+			group::Bounds::default(),
+		] {
+			let producer = track_producer("test", Info::default());
+			producer
+				.create_empty(group::Info { start: 1 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			producer.give_up(0..1, hole.clone());
+			let _group = producer
+				.state
+				.write()
+				.ok()
+				.unwrap()
+				.insert_group_request(0, frames, None)
+				.unwrap()
+				.unwrap();
+			let state = producer.state.read();
+			let keep = frames.start != 0 || frames.end.is_some() || hole.stale_budget().is_some();
+			assert_eq!(
+				state.cache_state().drops.map.get(&0),
+				keep.then_some(&hole),
+				"{frames:?}"
+			);
+		}
+	}
+}
+
 /// A fill that lands before the track's metadata installs provisional info with no
 /// publisher max age: the real bound is unknown, and an authored track's zero would
 /// refuse history an unlimited publisher still serves.

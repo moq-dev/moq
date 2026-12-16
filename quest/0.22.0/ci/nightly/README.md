@@ -686,7 +686,7 @@ New children:
   were accepted on [moq-dev/moq#11495](https://github.com/moq-dev/moq/pull/11495) as the cost of
   [moq-dev/moq#10378](https://github.com/moq-dev/moq/pull/10378)'s leases, which copy received bytes
   out of the shared receive batch. `group_churn/subs_256/churn_16` (+11.5%) did not reproduce in paired runs.
-- [A JS relay copy refills what it evicted](/quest/0.22.0/interop-green/relay-fill-js-evict.md): Interop's
+- [A JS relay copy refills what it evicted](https://github.com/moq-dev/moq/pull/11944): Interop's
   `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
 
 Owned elsewhere:

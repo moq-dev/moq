@@ -2633,10 +2633,14 @@ export class Producer {
 		this.#endLargest();
 	}
 
-	// A publisher may re-create a group it cut, and a group a reader's fill refused may still
-	// arrive; the key is no longer given up.
-	#undrop(key: bigint): void {
-		if (this.#state.drops.at(key)) this.#setDrops(key, key + 1n);
+	// A whole fill answers an unscoped drop that would hide it from every reader.
+	// A budgeted verdict still accounts for the live feed's key after eviction.
+	#undrop(group: GroupProducer, fetched: boolean): void {
+		const key = group.start;
+		const drop = this.#state.drops.at(key);
+		if (drop && (!fetched || (drop.maxAge === undefined && !hooks.groupHeadless(group)))) {
+			this.#setDrops(key, key + 1n);
+		}
 		for (const sink of this.#sinks) {
 			const refused = sink.refused.peek();
 			if (dropAt(refused, key)) sink.refused.set(removeRun(refused, key, key + 1n));
@@ -3411,7 +3415,7 @@ export class Producer {
 		};
 		hooks.chargeGroup(group, entry.charge);
 		if (succeeds) hooks.succeedGroup(group, succeeds.failed);
-		this.#undrop(group.start);
+		this.#undrop(group, fetched);
 		hooks.onGroupAbort(group, (error) => {
 			// An eviction takes the mirrors out itself, and a replaced copy is no longer the key's.
 			if (EVICTED.has(error) || this.#cached.get(group.start) !== entry) return;
