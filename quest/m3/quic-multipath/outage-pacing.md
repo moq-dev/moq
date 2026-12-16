@@ -103,3 +103,4 @@ count` within bounds.
 ## Related
 
 - [Failover](https://github.com/moq-dev/moq/pull/11395)
+- [Recovery after persistent congestion](https://github.com/moq-dev/moq/pull/11901) - fixes the inflight bound after a loss. The zero-RTT pacing stall here can occur without loss.

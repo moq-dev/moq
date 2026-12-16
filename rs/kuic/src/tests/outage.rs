@@ -272,30 +272,38 @@ fn run(pair: &mut Pair, chs: (ConnectionHandle, ConnectionHandle), mux: &mut Mux
 	}
 }
 
-/// moq-tokio's default transport, which kuic's own defaults differ from in congestion control,
-/// MTU discovery, and windows
-fn relay_transport(transport: &mut transport::Config) {
+/// moq-tokio's transport settings, with the chosen BBR3 variant
+fn relay_transport(transport: &mut transport::Config, cc: bbr3::Config) {
 	transport.idle_timeout = Some(IDLE);
 	transport.mtu_discovery = false;
-	transport.congestion = Arc::new(bbr3::Config::kbr());
+	transport.congestion = Arc::new(cc);
 	transport.limits.max_streams = NonZeroU64::new(MAX_STREAMS);
 	transport.limits.receive_window = NonZeroU64::new(WINDOW);
 	transport.limits.stream_receive_window = NonZeroU64::new(WINDOW);
 	transport.limits.send_window = NonZeroU64::new(WINDOW);
 }
 
-/// Run the trunk through an outage of `down` behind `queue`, watching for `after` past the return
-fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
+/// The live trunk at the instant the link returns
+struct Trunk {
+	pair: Pair,
+	chs: (ConnectionHandle, ConnectionHandle),
+	mux: Mux,
+	start: Instant,
+	rtt_before: Duration,
+	sent_down: u64,
+}
+
+fn outage(down: Down, queue: Queue, cc: bbr3::Config) -> Trunk {
 	let mut server = server_config();
-	relay_transport(&mut server.transport);
+	relay_transport(&mut server.transport, cc.clone());
 	let mut client = client_config();
-	relay_transport(&mut client.transport);
+	relay_transport(&mut client.transport, cc);
 	let mut pair = Pair::new(Default::default(), server);
 	pair.latency = RTT / 2;
 	pair.to_client = queue.link();
 	pair.to_server = queue.link();
 	let chs = pair.connect_with(client);
-	let (client_ch, server_ch) = chs;
+	let server_ch = chs.1;
 	let mut mux = Mux::new(pair.time);
 
 	let warm = pair.time.saturating_add(Duration::from_secs(5));
@@ -316,8 +324,30 @@ fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
 	run(&mut pair, chs, &mut mux, start.saturating_add(OUTAGE));
 	pair.to_client.loss = 0.0;
 	pair.to_server.loss = 0.0;
-	let back = pair.time;
 	let sent_down = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent_before;
+
+	Trunk {
+		pair,
+		chs,
+		mux,
+		start,
+		rtt_before,
+		sent_down,
+	}
+}
+
+/// Run the trunk through an outage of `down` behind `queue`, watching for `after` past the return
+fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
+	let Trunk {
+		mut pair,
+		chs,
+		mut mux,
+		start,
+		rtt_before,
+		sent_down,
+	} = outage(down, queue, bbr3::Config::kbr());
+	let (client_ch, server_ch) = chs;
+	let back = pair.time;
 
 	// A direction still up carried datagrams throughout, so only a downed one says the path is back
 	let (to_client, to_server) = match down {
@@ -390,9 +420,7 @@ fn measure() {
 /// Nothing arrives during an outage, so only a probe finds the path back. The backed-off probe
 /// timer finds it soon enough that what the server produces from the return on reaches the client
 /// inside the relay matrix's shortest delay, 2 s, where an unbounded backoff left the path unused
-/// for about that long. Behind a short queue, the congestion controller's response to the
-/// outage's losses can still hold the rate under the multiplex's for longer than the probe takes,
-/// so this shape isolates the probe timer.
+/// for about that long.
 #[test]
 fn a_trunk_behind_bufferbloat_catches_up_inside_two_seconds() {
 	let _guard = subscribe();
@@ -427,4 +455,60 @@ fn a_two_way_outage_leaves_the_rtt() {
 		after > before + RTT / 2 && after < 3 * before,
 		"behind a bufferbloated queue, the smoothed round trip went from {before:?} to {after:?}"
 	);
+}
+
+/// Short queues expose a window stuck at its persistent-congestion minimum or at the volume
+/// acknowledged across the outage. Both leave new groups waiting for the next bandwidth probe.
+#[test]
+fn a_trunk_behind_a_short_queue_catches_up_inside_two_seconds() {
+	let _guard = subscribe();
+	for (down, seed) in [(Down::ToClient, 21), (Down::Both, 0)] {
+		entropy::reseed(seed);
+		let recovery = trunk(down, Queue::Short, Duration::from_secs(4));
+		assert_eq!(
+			recovery.missed[0].after,
+			Duration::ZERO,
+			"{down:?} seed {seed}: {recovery:?}"
+		);
+	}
+}
+
+/// The old window can be far too large. Give the model a min-RTT filter window to forget
+/// the 20 Mb/s path, then watch a full probe cycle on the 2 Mb/s path with a permanent backlog.
+#[test]
+fn a_trunk_backs_off_when_the_link_returns_narrower() {
+	const NARROW: u64 = RATE / 10;
+	let _guard = subscribe();
+	for down in [Down::Both, Down::ToClient] {
+		for queue in [Queue::Short, Queue::Bloated] {
+			for (name, cc) in [("KBR", bbr3::Config::kbr()), ("BBR3", bbr3::Config::default())] {
+				entropy::reseed(0);
+				let Trunk {
+					mut pair, chs, mut mux, ..
+				} = outage(down, queue, cc);
+				pair.to_client.bottleneck.as_mut().unwrap().set_rate(NARROW);
+				let back = pair.time;
+				run(&mut pair, chs, &mut mux, back.saturating_add(Duration::from_secs(10)));
+
+				pair.to_client.bottleneck.as_mut().unwrap().stats = Default::default();
+				let before = pair.client_conn_mut(chs.0).stats().udp_rx.bytes;
+				let start = pair.time;
+				run(&mut pair, chs, &mut mux, back.saturating_add(AFTER));
+				let received = pair.client_conn_mut(chs.0).stats().udp_rx.bytes - before;
+				let elapsed = pair.time - start;
+				let stats = pair.to_client.bottleneck.unwrap().stats;
+				// Keep delivering even at ProbeRTT's half-BDP target. Probe losses stay below
+				// BBR's 2% loss threshold and the queue spends most of the time below half full.
+				assert!(
+					received * 2 >= NARROW * elapsed.as_secs(),
+					"{name} {down:?} {queue:?}: {received} bytes"
+				);
+				assert!(
+					100 * stats.dropped < 2 * (stats.dropped + u64::from(stats.queued)),
+					"{name} {down:?} {queue:?}: {stats:?}"
+				);
+				assert!(stats.congested < elapsed / 2, "{name} {down:?} {queue:?}: {stats:?}");
+			}
+		}
+	}
 }
