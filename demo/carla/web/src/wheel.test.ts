@@ -9,7 +9,6 @@ import {
 	failSafe,
 	looksLikeWheel,
 	type PadLike,
-	PedalHold,
 	pickAxis,
 	pickButton,
 	readPedal,
@@ -143,87 +142,40 @@ function sample(patch: Partial<WheelSample> = {}): WheelSample {
 	};
 }
 
-describe("PedalHold", () => {
-	test("does nothing until a takeover starts it", () => {
-		expect(new PedalHold().update(sample({ brake: 0 }))).toBe(false);
-	});
-
-	test("keeps released pedals from releasing the takeover brake", () => {
-		// Steering-only takeover: the stationary, released brake pedal must not
-		// slew the takeover's full brake away.
-		const hold = new PedalHold();
-		hold.start();
-		expect(hold.update(sample({ steering: 0.3 }))).toBe(true);
-		expect(hold.update(sample({ steering: -0.5, brake: 0.01 }))).toBe(true);
-		// Touching the brake pedal hands the pedals to the wheel.
-		expect(hold.update(sample({ brake: 0.3 }))).toBe(false);
-		expect(hold.update(sample({ brake: 0.3 }))).toBe(false);
-	});
-
-	test("keeps an accelerator held across the takeover from ramping the throttle", () => {
-		const hold = new PedalHold();
-		hold.start();
-		expect(hold.update(sample({ throttle: 0.8 }))).toBe(true);
-		expect(hold.update(sample({ throttle: 0.8, steering: 0.4 }))).toBe(true);
-		expect(hold.update(sample({ throttle: 0.6 }))).toBe(false);
-	});
-
-	test("restarts from a new baseline when the wheel is lost", () => {
-		const hold = new PedalHold();
-		hold.start();
-		expect(hold.update(sample())).toBe(true);
-		expect(hold.update(undefined)).toBe(true);
-		// A replacement device's resting positions are its baseline, not movement.
-		expect(hold.update(sample({ throttle: 0.8 }))).toBe(true);
-		hold.start();
-		expect(hold.update(sample({ throttle: 0.4 }))).toBe(true);
-	});
-
-	test("ends when another input changes the pedals", () => {
-		const hold = new PedalHold();
-		hold.start();
-		expect(hold.update(sample())).toBe(true);
-		hold.stop();
-		expect(hold.update(sample())).toBe(false);
-	});
-});
-
 describe("arbitrate", () => {
 	test("a wheel sitting still does not take control from the keyboard", () => {
-		expect(arbitrate("keyboard", sample()).source).toBe("keyboard");
+		expect(arbitrate("keyboard", sample())).toBe("keyboard");
 	});
 
 	test("moving the wheel takes control", () => {
-		expect(arbitrate("keyboard", sample({ steering: 0.3, moved: true })).source).toBe("wheel");
+		expect(arbitrate("keyboard", sample({ steering: 0.3, moved: true }))).toBe("wheel");
 	});
 
 	test("a depressed throttle cannot be what hands over control", () => {
 		// A foot resting on the pedal while the rim is bumped must not arm it.
 		const armed = arbitrate("keyboard", sample({ steering: 0.3, throttle: 0.5, moved: true }));
-		expect(armed.source).toBe("keyboard");
+		expect(armed).toBe("keyboard");
 		// Releasing the pedal and moving again does.
-		expect(arbitrate("keyboard", sample({ steering: 0.4, moved: true })).source).toBe("wheel");
+		expect(arbitrate("keyboard", sample({ steering: 0.4, moved: true }))).toBe("wheel");
 	});
 
 	test("an armed wheel keeps control while it sits still", () => {
-		expect(arbitrate("wheel", sample({ steering: 0.5 })).source).toBe("wheel");
+		expect(arbitrate("wheel", sample({ steering: 0.5 }))).toBe("wheel");
 		// Including with the throttle down - the arming rule is for handover only.
-		expect(arbitrate("wheel", sample({ throttle: 0.8 })).source).toBe("wheel");
+		expect(arbitrate("wheel", sample({ throttle: 0.8 }))).toBe("wheel");
 	});
 
-	test("losing an armed wheel falls back to the keyboard and reports the loss", () => {
-		expect(arbitrate("wheel", undefined)).toEqual({ source: "keyboard", lost: true });
+	test("a lost wheel keeps braking until fresh input rearms a wheel", () => {
+		const lost = arbitrate("wheel", undefined);
+		expect(lost).toBe("disconnected");
+		expect(arbitrate(lost, undefined)).toBe("disconnected");
+		expect(arbitrate(lost, sample())).toBe("disconnected");
+		expect(arbitrate(lost, sample({ moved: true, throttle: 0.5 }))).toBe("disconnected");
+		expect(arbitrate(lost, sample({ moved: true }))).toBe("wheel");
 	});
 
-	test("losing a wheel that was never armed is not a loss to act on", () => {
-		expect(arbitrate("keyboard", undefined)).toEqual({ source: "keyboard", lost: false });
-	});
-
-	test("the loss only fires on the transition, not every tick after", () => {
-		let src = arbitrate("wheel", undefined);
-		expect(src.lost).toBe(true);
-		src = arbitrate(src.source, undefined);
-		expect(src.lost).toBe(false);
+	test("losing a wheel that was never armed leaves the keyboard in control", () => {
+		expect(arbitrate("keyboard", undefined)).toBe("keyboard");
 	});
 });
 
@@ -312,7 +264,6 @@ describe("Calibration", () => {
 		walkAxes(cal);
 		expect(cal.skip()).toBe(true); // gear up
 		expect(cal.skip()).toBe(true); // gear down
-		expect(cal.skip()).toBe(true); // e-stop
 		expect(cal.done).toBe(true);
 
 		const profile = cal.result();
@@ -351,13 +302,11 @@ describe("Calibration", () => {
 		cal.update(pad([0, 1, 1], [4]));
 		expect(cal.index).toBe(5);
 		cal.update(pad([0, 1, 1], [4, 5]));
-		expect(cal.index).toBe(6);
-		expect(cal.skip()).toBe(true);
+		expect(cal.done).toBe(true);
 
 		const profile = cal.result();
 		expect(profile?.gearUp).toBe(4);
 		expect(profile?.gearDown).toBe(5);
-		expect(profile?.estop).toBeUndefined();
 	});
 
 	test("a button held across a step boundary does not bind twice", () => {
@@ -391,6 +340,22 @@ describe("Wheel button edges", () => {
 			navigator.getGamepads = original;
 		}
 	}
+
+	test("old profiles keep their paddles and ignore the retired stop binding", () => {
+		const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+		const profile = { ...DEFAULT_PROFILE, gearUp: 2, estop: 3 };
+		Object.defineProperty(globalThis, "window", {
+			configurable: true,
+			value: { localStorage: { getItem: () => JSON.stringify(profile) } },
+		});
+		try {
+			const samples = polling([pad([0, 1, 1]), pad([0, 1, 1], [2, 3])]);
+			expect([...(samples[1]?.pressed ?? [])]).toEqual(["gearUp"]);
+		} finally {
+			if (original) Object.defineProperty(globalThis, "window", original);
+			else Reflect.deleteProperty(globalThis, "window");
+		}
+	});
 
 	test("a paddle already held at connect is not a press", () => {
 		// Plugging in while resting a hand on the shift paddle must not shift.

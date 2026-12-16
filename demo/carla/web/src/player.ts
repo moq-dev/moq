@@ -12,10 +12,11 @@
 
 import { Duration } from "@moq/clock";
 import * as Moq from "@moq/net";
+import { chips, partition, type RemoteDriver } from "./drivers.ts";
 import { COLLISION_ALERT_MS, collisionAge, collisionLabel, diverged, divergence } from "./feedback.ts";
-import { drawDivergence, drawDriveHud, drawGuide } from "./guides.ts";
-import { controlHint } from "./hint.ts";
-import { applyKeys, canShift, REST, stepDrive } from "./input.ts";
+import { drawDivergence, drawDriveHud, drawGuide, drawRemoteGuides } from "./guides.ts";
+import { controlHint, drivingLabel } from "./hint.ts";
+import { applyKeys, canShift, hasInput } from "./input.ts";
 import { focusFromHash, hashWithFocus, Interaction, ownsKey } from "./interaction.ts";
 import {
 	expandToAspect,
@@ -36,14 +37,13 @@ import template from "./player.html?raw";
 import { presence } from "./presence.ts";
 import type { Collision, Gear, Pose, TruckStatus } from "./schemas.ts";
 import style from "./style.css?inline";
-import { nextGear, shiftGear, Truck } from "./truck.ts";
+import { shiftGear, Truck } from "./truck.ts";
 import {
 	applyWheel,
 	arbitrate,
 	Calibration,
 	failSafe,
 	type InputSource,
-	PedalHold,
 	shortName,
 	Wheel,
 	type WheelSample,
@@ -472,28 +472,21 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 	window.addEventListener("hashchange", () => applyFocus(focusFromHash(window.location.hash)), listen);
 
 	// --- Keyboard steering for the active truck. ---
-	const held = new Moq.Signals.Signal<ReadonlySet<string>>(new Set());
+	const held = new Set<string>();
+	let lastInput = 0;
 	const shiftBlocked = new Moq.Signals.Signal<string | undefined>(undefined);
 	let shiftBlockedTimer: number | undefined;
 	signals.cleanup(() => window.clearTimeout(shiftBlockedTimer));
 	const KEY = (e: KeyboardEvent) => e.key.toLowerCase();
-	const DRIVE_KEYS = ["w", "a", "s", "d", "c", "arrowup", "arrowdown", "arrowleft", "arrowright"];
-
-	function holdKey(key: string) {
-		if (held.peek().has(key)) return;
-		held.set(new Set([...held.peek(), key]));
-	}
-
-	function releaseKey(key: string) {
-		if (!held.peek().has(key)) return;
-		const next = new Set(held.peek());
-		next.delete(key);
-		held.set(next);
-	}
+	const DRIVE_KEYS = ["w", "a", "s", "d", " ", "arrowup", "arrowdown", "arrowleft", "arrowright"];
 
 	function clearKeys() {
-		if (held.peek().size > 0) held.set(new Set());
+		held.clear();
 	}
+
+	signals.run((effect) => {
+		if (!effect.get(driving)) clearKeys();
+	});
 
 	window.addEventListener(
 		"keydown",
@@ -501,17 +494,6 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			// The native chooser owns navigation and button activation while it is open.
 			if (cameraChooser) return;
 			const k = KEY(e);
-			// E-stop works from anywhere on the page, calibration included: an
-			// unavailable e-stop is a hazard, while a spurious one is an annoyance. It
-			// claims the key only while there is a truck to stop.
-			if (k === "e") {
-				const truck = safetyTruck();
-				if (truck) {
-					truck.emergencyStop();
-					e.preventDefault();
-				}
-				return;
-			}
 			// The window sees the host element as the target, so read the focused node
 			// inside the shadow root instead.
 			const target = e.composedPath()[0];
@@ -548,34 +530,20 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			// The rest only steer a focused truck; without one, keys keep their native
 			// meaning, such as Space activating a button or scrolling the host page.
 			if (!focused.peek()) return;
-			if (k === "g" || k === " ") {
-				// Keep native Space activation for STOP. In the driving view it shifts
-				// even if Take control or Close still has focus.
-				if (k === " " && target instanceof HTMLElement && target.closest(".estop-btn, input, select, textarea"))
-					return;
-				e.preventDefault();
-				if (e.repeat) return;
-				const t = intentTruck();
-				if (t) requestGear(t, nextGear(t.drive.peek().gear as Gear));
-				return;
-			}
-			if (k === "r" && !e.repeat) {
-				truckById(focused.peek())?.resetEstop();
-				e.preventDefault();
-				return;
-			}
+			if (k === " " && target instanceof HTMLElement && target.closest(".clear-btn")) return;
 			if (DRIVE_KEYS.includes(k)) {
-				intentTruck();
-				holdKey(k);
+				e.preventDefault();
+				// A held key must not reclaim a truck after Reset, Esc or lease loss.
+				if (e.repeat || !intentTruck()) return;
+				held.add(k);
 				// Reaching for the keyboard takes the axes back from the wheel, which
 				// otherwise holds them at wherever the rim and pedals happen to sit.
 				source.set("keyboard");
-				e.preventDefault();
 			}
 		},
 		listen,
 	);
-	window.addEventListener("keyup", (e) => releaseKey(KEY(e)), listen);
+	window.addEventListener("keyup", (e) => held.delete(KEY(e)), listen);
 	window.addEventListener("blur", clearKeys, listen);
 
 	function activeTruck(): Truck | undefined {
@@ -592,15 +560,10 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		return truck;
 	}
 
-	/** Reset the pedals for a new lease, keeping the wheel's off them until one moves. */
 	function takeover(truck: Truck): boolean {
 		if (!truck.beginTakeover()) return false;
-		pedalHold.start();
+		lastInput = performance.now();
 		return true;
-	}
-
-	function safetyTruck(): Truck | undefined {
-		return truckById(interaction.safetyTarget());
 	}
 
 	function truckById(id: string | undefined): Truck | undefined {
@@ -608,7 +571,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		return undefined;
 	}
 
-	/** Apply the client-side half of the truck's authoritative gear interlock. */
+	/** Keep wheel paddle shifts deliberate. */
 	function requestGear(truck: Truck, gear: Gear) {
 		if (!canShift(truck.drive.peek())) {
 			shiftBlocked.set(truck.id);
@@ -628,37 +591,10 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 	// hands it control. Any drive key takes the axes straight back.
 	const wheel = new Wheel();
 	const source = new Moq.Signals.Signal<InputSource>("keyboard");
-	const pedalHold = new PedalHold();
-
-	/**
-	 * Advance the arbitration, failing the truck safe if an armed wheel vanished.
-	 *
-	 * Unplugging mid-drive must not silently become a held keyboard command: the
-	 * driver has lost the device that was setting throttle, so cut it here rather
-	 * than letting {@link applyKeys} hold it. Fires once on the transition, so the
-	 * keyboard is free to drive normally afterwards.
-	 */
-	function updateSource(sample: WheelSample | undefined) {
-		const { source: next, lost } = arbitrate(source.peek(), sample);
-		source.set(next);
-		if (!lost) return;
-		// A key held from before the wheel armed is still in `held`, and applyKeys
-		// runs later this same frame - without this it would start easing the brake
-		// back off the instant the fail-safe applied it.
-		clearKeys();
-		const truck = activeTruck();
-		if (truck && !truck.estopped.peek()) truck.setDrive(failSafe(truck.drive.peek()));
-	}
-
 	function wheelButtons(sample: WheelSample) {
 		const truck = activeTruck();
-		// E-stop is the documented exception to arbitration: any source may latch it
-		// at any time, on the truck in view whether or not this browser drives it.
-		// Gear is a drive command, so it follows the active source - a bumped paddle
-		// must not shift a truck being driven from the keyboard.
-		if (sample.pressed.has("estop")) safetyTruck()?.emergencyStop();
-		if (!truck || truck.estopped.peek() || source.peek() !== "wheel") return;
-		const gear = truck.drive.peek().gear as Gear;
+		if (!truck || truck.estopped.peek()) return;
+		const gear = truck.drive.peek().gear;
 		if (sample.pressed.has("gearUp")) requestGear(truck, shiftGear(gear, 1));
 		if (sample.pressed.has("gearDown")) requestGear(truck, shiftGear(gear, -1));
 	}
@@ -684,26 +620,31 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			return;
 		}
 
-		// Arbitrate before reading the buttons: the gear gate below consults the
-		// active source, which must already reflect this frame's sample.
-		updateSource(sample);
-		// Moving an armed wheel is drive intent just like pressing a drive key. The
-		// arbitration throttle gate has already run, so a depressed accelerator can
-		// never be the movement that claims the truck.
-		if (!driving.peek() && sample?.moved && source.peek() === "wheel") intentTruck();
-		if (sample) wheelButtons(sample);
+		// A held drive key keeps priority even when the rim moves.
+		// A new run must arm independently, even after releasing with a pedal down.
+		if (!held.size) source.set(arbitrate(driving.peek() ? source.peek() : "keyboard", sample));
+		const wheelInput = source.peek() === "wheel" ? sample : undefined;
+		if (!driving.peek() && wheelInput?.moved) intentTruck();
+		if (wheelInput) wheelButtons(wheelInput);
 
 		const truck = activeTruck();
-		if (truck) {
-			const cur = truck.drive.peek();
-			const target =
-				pedalHold.update(sample) && sample ? { ...sample, throttle: cur.throttle, brake: cur.brake } : sample;
-			const next =
-				source.peek() === "wheel" && target ? applyWheel(cur, target, dt) : applyKeys(cur, held.peek(), dt);
-			// A drive key changing a pedal ends the hold as well.
-			if (next.throttle !== cur.throttle || next.brake !== cur.brake) pedalHold.stop();
-			stepDrive(truck, next);
+		if (!truck) return;
+		if (hasInput(held, wheelInput)) lastInput = now;
+		else if (now - lastInput >= 3000) {
+			interaction.releaseDrive();
+			return;
 		}
+
+		const cur = truck.drive.peek();
+		if (source.peek() === "disconnected") {
+			truck.setDrive(failSafe(cur));
+			return;
+		}
+		const status = truck.status.peek();
+		const next = wheelInput
+			? applyWheel(cur, wheelInput, dt)
+			: applyKeys(cur, held, dt, { speed: status?.pose?.speed, gear: status?.measured?.gear });
+		truck.setDrive(next);
 	}
 
 	let frame = requestAnimationFrame(tick);
@@ -727,12 +668,9 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		capture: els.cal.querySelector(".cal-capture") as HTMLButtonElement,
 		skip: els.cal.querySelector(".cal-skip") as HTMLButtonElement,
 		cancel: els.cal.querySelector(".cal-cancel") as HTMLButtonElement,
-		estop: els.cal.querySelector(".cal-estop") as HTMLButtonElement,
 	};
 
 	els.wheel.addEventListener("click", () => openCalibration());
-	// The modal covers the tile's e-stop, so it has to carry its own.
-	calEls.estop.addEventListener("click", () => safetyTruck()?.emergencyStop());
 	calEls.cancel.addEventListener("click", () => closeCalibration());
 	calEls.skip.addEventListener("click", () => {
 		calibration?.skip();
@@ -774,12 +712,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		// something different than they did a moment ago.
 		source.set("keyboard");
 		clearKeys();
-		// Calibration means working the pedals for reasons that have nothing to do
-		// with driving, and the dialog suppresses the normal control loop, so park
-		// the truck before it goes up rather than leaving whatever was commanded to
-		// keep heartbeating out for the duration.
-		activeTruck()?.setDrive({ ...REST });
-		pedalHold.start();
+		interaction.releaseDrive();
 		calEls.warn.hidden = true;
 		els.cal.hidden = false;
 		refreshCalibration();
@@ -833,6 +766,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		readonly #signals = new Moq.Signals.Effect();
 		#overlay!: HTMLCanvasElement;
 		#arrow!: HTMLElement;
+		readonly #others = new Moq.Signals.Signal<RemoteDriver[]>([]);
 		readonly #card: HTMLDivElement;
 		readonly #panel = document.createElement("div");
 		// The last collision the truck reported, held across a status dropout.
@@ -843,27 +777,29 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			this.root = document.createElement("div");
 			this.root.className = "truck";
 			this.root.innerHTML = `
-				<button class="pin" type="button"><span class="arrow"></span><span class="pin-label"></span></button>
+				<button class="pin" type="button"><span class="arrow"></span><span class="pin-label"></span><span class="driver-count" hidden></span></button>
 				<div class="card">
 					<div class="video-wrap">
 						<canvas></canvas><canvas class="overlay"></canvas>
 						<div class="hud-title"><div class="name"></div><span class="badge">Connecting</span></div>
 						<button class="close-btn" type="button" aria-label="Back to map" title="Back to map · Esc">×</button>
-						<span class="video-state">Waiting for camera</span>
+						<span class="driver-badge" hidden></span>
+ <span class="video-state">Waiting for camera</span>
 						<div class="hud-pedals">
 							<div class="metric"><span>Throttle</span><strong class="throttle"></strong><span class="pedal-track"><meter class="throttle-meter" min="0" max="1" aria-label="Measured throttle"></meter><i class="throttle-request request-position" aria-label="Throttle input" hidden></i></span></div>
 							<div class="metric"><span>Brake</span><strong class="brake"></strong><span class="pedal-track"><meter class="brake-meter" min="0" max="1" aria-label="Measured brake"></meter><i class="brake-request request-position" aria-label="Brake input" hidden></i></span></div>
 						</div>
 						<div class="hud-motion"><div class="speed"><strong class="speed-value"></strong><span>km/h</span></div><strong class="gear"></strong></div>
-						<div class="guide-key"><span class="actual-key">Measured</span><span class="request-key">Input</span></div>
+						<div class="guide-key"><span class="actual-key">Measured</span><span class="request-key">You</span><span class="others-key">Others</span></div>
 					</div>
 					<div class="body">
-						<div class="name-row">
+						<div class="remote-inputs" aria-label="Other drivers"></div>
+ <div class="name-row">
 							<strong class="mode"></strong>
 							<div class="actions">
 								<button class="control-btn" type="button">Take control</button>
 								<button class="respawn-btn" type="button" title="Return this truck to a spawn point" hidden>Reset</button>
-								<button class="estop-btn" type="button" title="Emergency stop · E">E-STOP</button>
+								<button class="clear-btn" type="button" hidden>Clear stop</button>
 							</div>
 						</div>
 						<div class="telemetry">
@@ -909,11 +845,10 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			const name = this.root.querySelector(".name");
 			const control = this.root.querySelector(".control-btn") as HTMLButtonElement | null;
 			const respawn = this.root.querySelector(".respawn-btn") as HTMLButtonElement | null;
-			const estop = this.root.querySelector(".estop-btn");
-			if (!name || !control || !respawn || !estop)
-				throw new Error("truck tile template is missing required controls");
+			const clear = required(".clear-btn", this.root);
+			if (!name || !control || !respawn) throw new Error("truck tile template is missing required controls");
 			name.textContent = truck.id.replace("/", " · ");
-			required(".pin", this.root).setAttribute("aria-label", `Open ${truck.id} on map`);
+
 			required(".pin-label", this.root).textContent = truck.id.split("/")[0];
 
 			control.addEventListener("click", (e) => {
@@ -921,6 +856,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 				if (this.truck.active.peek()) {
 					interaction.releaseDrive();
 				} else if (takeover(this.truck)) {
+					source.set("keyboard");
 					interaction.takeDrive(truck.id);
 				}
 			});
@@ -930,13 +866,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 				this.truck.respawn();
 			});
 
-			// E-stop is a safety control anyone may trigger, so it lives on every tile
-			// and works whether or not you hold the lease. stopPropagation keeps the
-			// click from also navigating into this tile's focused view.
-			estop.addEventListener("click", (e) => {
-				e.stopPropagation();
-				this.truck.toggleEmergencyStop();
-			});
+			clear.addEventListener("click", () => this.truck.resetEstop());
 
 			this.#bind();
 		}
@@ -996,55 +926,58 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 				q(".card").setAttribute("role", isFocused ? "dialog" : "region");
 				q(".card").setAttribute("aria-label", this.truck.id);
 				q(".card").setAttribute("aria-modal", String(isFocused));
-				q(".guide-key").hidden = !active;
 				const status = effect.get(this.truck.status);
+				const { self, others, count } = partition(status?.drivers ?? {}, effect.get(this.truck.driverId));
+				this.#others.set(others);
+				this.root.dataset.remote = String(others.length > 0);
+				const pinCount = required(".driver-count", this.root);
+				pinCount.hidden = count === 0;
+				pinCount.textContent = String(count);
+				const badge = count > 1 ? `${count} drivers · Anarchy` : "1 driver";
+				required(".pin", this.root).setAttribute(
+					"aria-label",
+					`Open ${this.truck.id} on map${count ? ` · ${badge}` : ""}`,
+				);
+				q(".driver-badge").hidden = isFocused || !count;
+				q(".driver-badge").textContent = badge;
+				q(".guide-key").hidden = !isFocused || (!active && !count);
+				q(".request-key").hidden = !active;
+				q(".others-key").hidden = !others.length;
+				if (others.length) q(".others-key").style.setProperty("--remote-color", others[0].color);
+				const estopped = !!status?.estopped;
+				const occupied = !status?.shared && others.length > 0;
+				q(".mode").textContent = !status
+					? "No status"
+					: estopped
+						? "Stopped"
+						: count || status.autonomy === "autonomous"
+							? drivingLabel(!!self, others.length)
+							: status.autonomy === "manual"
+								? "Returning to autonomy"
+								: "Unknown";
 				const controlButton = q(".control-btn") as HTMLButtonElement;
-				controlButton.textContent = active ? "Release control" : "Take control";
-				// Status carries the measured takeover state. Never guess while it is unavailable.
-				controlButton.disabled = !active && !status;
+				controlButton.textContent = active
+					? "Release control"
+					: others.length && status?.shared
+						? "Join drivers"
+						: "Take control";
+				controlButton.disabled = !active && (!status || estopped || occupied);
 				const respawnButton = q(".respawn-btn") as HTMLButtonElement;
-				const driverId = effect.get(this.truck.driverId);
-				const estopped = effect.get(this.truck.estopped) || Boolean(status?.estopped);
-				respawnButton.hidden = !isFocused;
-				respawnButton.disabled =
-					effect.get(this.truck.respawning) ||
-					!active ||
-					!driverId ||
-					status?.driver !== driverId ||
-					estopped;
-				// Latched if either side thinks so: the local signal reacts
-				// instantly, the status echo is authoritative (see resetEstop).
-				const stopButton = q(".estop-btn") as HTMLButtonElement;
-				const stopParent = q(isFocused ? ".actions" : ".video-wrap");
-				if (stopButton.parentElement !== stopParent) stopParent.appendChild(stopButton);
-				stopButton.textContent = estopped ? "RESET E-STOP" : isFocused ? "E-STOP" : "STOP";
-				stopButton.dataset.reset = String(estopped);
-				// Reset waits for the authoritative echo so a fast second click cannot
-				// replace the stop command before the truck receives and latches it.
-				stopButton.disabled = estopped && !status?.estopped;
-				stopButton.title = estopped
-					? "Clear the confirmed e-stop latch and return an unclaimed truck to autonomy"
-					: "Emergency stop · E";
-				const statusState = effect.get(this.truck.statusState);
-				q(".hint").hidden =
-					!active &&
-					!estopped &&
-					statusState === "available" &&
-					!status?.driver &&
-					effect.get(shiftBlocked) !== this.truck.id;
+				respawnButton.hidden = !isFocused || !active;
+				respawnButton.disabled = effect.get(this.truck.respawning) || !self || estopped;
+				q(".clear-btn").hidden = !estopped;
 				q(".hint").textContent =
-					effect.get(shiftBlocked) === this.truck.id
-						? "shift blocked - release throttle and apply the brake"
+					effect.get(shiftBlocked) === this.truck.id && active && effect.get(source) === "wheel"
+						? "Release throttle and apply the brake to shift"
 						: controlHint({
 								active,
-								focused: isFocused,
+								confirmed: !!self,
 								estopped,
-								estopBy: status?.estop_by,
-								status: statusState,
-								driverId,
-								statusDriver: status?.driver,
+								occupied,
+								status: effect.get(this.truck.statusState),
 								wheel: effect.get(source) === "wheel",
 							});
+				if (isFocused) this.#renderDrivers(others);
 			});
 
 			// Camera readiness is separate from telemetry and control ownership.
@@ -1055,10 +988,10 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 				const decoded = effect.get(this.truck.videoDecoder.out.timestamp) !== undefined;
 				const stalled = effect.get(this.truck.videoDecoder.out.stalled);
 				const live = visible && decoded && !stalled;
-				q(".badge").textContent = live ? "Live" : decoded ? "Interrupted" : "Connecting";
+				q(".badge").textContent = PREVIEW ? "Preview" : live ? "Live" : decoded ? "Interrupted" : "Connecting";
 				q(".video-state").textContent = decoded ? "Camera interrupted" : "Waiting for camera";
 				q(".badge").dataset.live = String(live);
-				q(".video-state").hidden = live;
+				q(".video-state").hidden = PREVIEW || live;
 			});
 
 			this.#signals.run((effect) => {
@@ -1082,16 +1015,6 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 							: "N"
 					: "–";
 				q(".gear").setAttribute("aria-label", measured ? `Gear: ${measured.gear}` : "Gear unavailable");
-				q(".mode").textContent = !s
-					? "No status"
-					: s.estopped
-						? "Stopped"
-						: s.autonomy === "autonomous"
-							? "Autonomous"
-							: s.autonomy === "manual"
-								? "Manual"
-								: "Unknown";
-				q(".mode").className = `mode${s?.estopped ? " estopped" : ""}`;
 				const me = effect.get(this.truck.driverId);
 				const mine = me ? s?.media_pipeline[me] : undefined;
 				const roundTrip = effect.get(this.truck.roundTripMs);
@@ -1106,6 +1029,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			// measured steering (white, solid), with the gap between them shaded.
 			this.#signals.run((effect) => {
 				effect.get(this.truck.drive);
+				effect.get(this.#others);
 				effect.get(this.truck.active);
 				effect.get(this.truck.status);
 				effect.get(focused);
@@ -1122,6 +1046,30 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 			const ro = new ResizeObserver(() => this.#drawOverlay());
 			ro.observe(this.#overlay);
 			this.#signals.cleanup(() => ro.disconnect());
+		}
+
+		#renderDrivers(others: RemoteDriver[]) {
+			const strip = required(".remote-inputs", this.#card);
+			strip.replaceChildren();
+			for (const marker of this.#card.querySelectorAll(".remote-request")) marker.remove();
+			for (const { color, state } of others) {
+				const group = document.createElement("span");
+				group.style.color = color;
+				const inputs = chips(state);
+				for (const key of inputs.length ? inputs : ["COAST"]) {
+					const chip = document.createElement("kbd");
+					chip.textContent = key;
+					group.appendChild(chip);
+				}
+				strip.appendChild(group);
+				for (const pedal of ["throttle", "brake"] as const) {
+					const marker = document.createElement("i");
+					marker.className = "remote-request";
+					marker.style.color = color;
+					marker.style.left = `${Math.max(0, Math.min(1, state[pedal])) * 100}%`;
+					required(`.${pedal}-request`, this.#card).after(marker);
+				}
+			}
 		}
 
 		/**
@@ -1177,11 +1125,12 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 
 			const status = this.truck.status.peek();
 			const requested = this.truck.drive.peek();
-			const driving = this.truck.active.peek() && status?.autonomy !== "autonomous";
+			const driving = this.truck.active.peek();
 			// A marker on the map is a preview at 240p; rails on it would be noise.
 			// Measured steering is worth seeing on a truck you are only watching, so
 			// it is drawn whenever the panel is open, autonomous or not.
-			const measured = focused.peek() === this.truck.id ? status?.measured : undefined;
+			if (focused.peek() !== this.truck.id) return;
+			const measured = status?.measured;
 
 			if (measured) {
 				// A visible gap turns red when feedback departs from the input.
@@ -1195,6 +1144,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 				drawGuide(ctx, cssW, cssH, measured, { color: "#ffffff", width: 2, alpha: 0.8 });
 			}
 
+			drawRemoteGuides(ctx, cssW, cssH, this.#others.peek());
 			// Your requested input, shown while you hold control so you can see lead/lag.
 			if (driving) {
 				drawGuide(ctx, cssW, cssH, requested, {

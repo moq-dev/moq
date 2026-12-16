@@ -73,5 +73,4 @@ Wire: additive optional `inputs` field on `moq-boy`'s demo `status` JSON track.
 
 ## Related
 
-- [CARLA WASD and remote-driver visuals](/quest/0.22.x/demo-anarchy/carla-wasd-and-visuals.md) - sibling demo UI change
 - [moq.dev demo update](https://github.com/moq-dev/moq.dev/issues/368)

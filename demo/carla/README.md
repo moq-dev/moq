@@ -67,7 +67,6 @@ same wheel, and the driver scope is disjoint from every media path.
 { "type": "drive", "sequence": 42, "steering": -1.0..1.0,
   "throttle": 0..1, "brake": 0..1,
   "gear": "neutral|forward|reverse", "timestamps": [...] }
-{ "type": "estop", "sequence": 43, "timestamps": [...] }
 { "type": "reset_estop", "sequence": 44, "timestamps": [...] }
 { "type": "respawn", "sequence": 45, "timestamps": [...] }
 ```
@@ -81,8 +80,9 @@ burst, such as a reset right before a drive, still arrives whole.
 
 ```json
 { "accepted": { "steering": .., "throttle": .., "brake": .., "gear": ".." },
-  "autonomy": "autonomous|manual", "estopped": true,
-  "driver": "3eb1bd43c0a7", "estop_by": "safety-9c0a7f12e4d1", "sequence": 44,
+  "autonomy": "autonomous|manual", "estopped": false,
+  "driver": "3eb1bd43c0a7", "sequence": 44,
+  "drivers": { "3eb1bd43c0a7": { "steering": -0.3, "throttle": 0.6, "brake": 0, "gear": "forward", "sequence": 44 } },
   "media_pipeline": { "3eb1bd43c0a7": [ { "label": "received→decoded", "ms": 12 } ] },
   "map": "Town10HD_Opt",
   "pose": { "x": 12.35, "y": -78.9, "yaw": 180.1, "speed": 9.88 },
@@ -96,10 +96,10 @@ autonomous truck changes no accepted state as it moves. `pose` is in CARLA
 world metres (x east, y south, yaw clockwise from +x), which is what the
 player's baked road maps use.
 
-`sequence` and `media_pipeline` acknowledge the lease holder: the newest
-`drive`, `estop`, or `reset_estop` the truck accepted from it, which the player
-times its round trip by, and the media pipeline stages it reported. A
-bystander's e-stop or a refused command changes neither.
+Each `drivers` entry echoes one player's inputs and latest accepted sequence.
+The player times its own control round trip from that sequence and reads its
+stages from `media_pipeline`. On older workers without `drivers`, the player
+uses `driver`, `accepted` and `sequence` for the sole driver.
 
 `accepted` is the gate repeating what it let through. `measured`, `motion`, and
 `collision` come from the vehicle itself, so the player can draw requested
@@ -109,46 +109,25 @@ snapshot track, so a late joiner never mistakes a retained collision for a
 fresh one. Continuing contact with the same actor within a second is one
 collision.
 
-### The safety gate
+### Shared control
 
-The worker's gate (`sim/moq_carla_sim/drive.py`) owns every truck's controls:
+With a worker that advertises `drivers`, several people can drive at once.
+The worker averages steering and combines signed throttle and brake requests.
+Every player sends a heartbeat every 250 ms. Each run ends independently
+when its broadcast closes or its one-second watchdog expires. When the last
+driver leaves, the truck coasts onto a lane and returns to Traffic Manager.
 
-- **One driver at a time.** The first driver to send a command holds the
-  lease until its broadcast ends or its 1 s watchdog expires; the player
-  heartbeats every 250 ms, and lets go once `status` stops naming it. The
-  lease is bound to the driver's path and the publisher identity serving it,
-  so a driver that republishes at the same path is a new claimant rather than
-  a continuation.
-- **E-stop latches** until an explicit reset, from any viewer. The lease
-  holder sends it on its control track; any other viewer publishes a
-  short-lived `safety-{id}` broadcast of its own until `status` echoes it, so
-  a bystander's stop neither takes the lease nor waits behind the holder's
-  controls. A latched truck is also cleared when it respawns as stopped,
-  below.
-- **Gear changes are interlocked**: the gate keeps the current gear unless the
-  command releases throttle and applies some brake.
-- **Takeover starts braking**: the player keeps measured steering and gear,
-  but sets zero throttle and full brake until the driver changes the pedals.
-  The worker holds these pedals on every new driving lease until the holder
-  changes a pedal, including for older clients sending unchanged heartbeats.
-  Reclaiming after a watchdog expiry is another takeover and requires pedal input.
-  A resting-state claim still leaves Traffic Manager in control.
-- **An unclaimed truck goes back to autonomy**, not to full brake. It first
-  coasts onto the nearest lane running its way (`handback.py`), because
-  Traffic Manager steers a truck it takes back toward the nearest waypoint
-  whatever its heading.
-- **A stopped truck respawns**: any truck that has not moved 2 m in 2 minutes
-  of a running world, whether autonomous, e-stopped, or parked under a driver,
-  returns to a free spawn point under autonomy, its e-stop cleared. The worker
-  ignores the rest of the holder's run, so the player lets go instead of
-  reclaiming the fresh spawn.
+A driver can reset the truck to a free spawn point. The worker also respawns
+a truck that moves less than 2 m in two minutes of a running world. A respawn
+ends all current runs, so in-flight commands cannot reclaim the fresh spawn.
 
-The lease is cooperative. Anonymous drivers share one grant to publish under
-`viewer/**`, and `status` names the holder, so anyone can announce at the
-holder's path under another identity, which ends the holder's run and frees
-the lease. It stops two honest drivers fighting over a truck, not a deliberate
-takeover. Anything beyond a simulator needs per-driver tokens scoped to the
-driver's own path.
+Older workers accept one driver at a time. The player requests gear changes
+with brake and zero throttle until the worker confirms the new gear. If an
+older worker reports a latched stop, **Clear stop** sends `reset_estop`
+without joining the truck.
+
+Drivers share a publish grant under `viewer/**`. This cooperative demo exposes
+driver paths in status. Use per-driver grants for isolated control.
 
 ## The simulator
 
@@ -240,13 +219,16 @@ The player is a `<moq-carla>` custom element: importing
 `just carla web` serves it on a local dev page. With no simulator publishing,
 it says so.
 
-Hover a truck on the map to stream its 240p preview; click it for 720p. A drive
-key, a wheel movement, or **Take control** claims the lease, and **Esc**
-releases it. Inputs ramp rather than snap and hold where you leave them:
-**A**/**D** steer, **C** recenters, **W** releases the brake then feeds
-throttle, **S** cuts throttle then brakes, **Space** or **G** changes gear,
-**E** e-stops, and **R** resets the e-stop. **Reset** returns the focused truck
-to a free spawn point under autonomy.
+Hover a truck for a 240p preview or select it for 720p. Amber pins count
+human drivers. Join them to share control in **Anarchy** mode. White rails
+show measured steering, cyan dashes show your request, and each other driver
+has matching colored rails, pedal markers and input chips.
+
+Use **W** to drive forward, **S** to reverse and **A**/**D** to steer, or
+use the arrow keys. Switching direction brakes until nearly stopped. Hold
+**Space** to brake. Release the keys to coast and center the wheel. **Esc**
+releases control immediately, or the player releases it after three seconds
+without input. **Reset** respawns the truck for everyone.
 
 A steering wheel works through the
 [Gamepad API](https://developer.mozilla.org/docs/Web/API/Gamepad_API). Unlike

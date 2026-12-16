@@ -22,6 +22,10 @@ const DriveStateSchema = z.object({
 });
 export type DriveState = z.infer<typeof DriveStateSchema>;
 
+/** One driver's request and its latest acknowledgement. */
+const DriverEntrySchema = z.extend(DriveStateSchema, { sequence: z.optional(z.number()) });
+export type DriverEntry = z.infer<typeof DriverEntrySchema>;
+
 /**
  * Where a truck is, in CARLA world metres: x east, y south, yaw clockwise from
  * +x, speed in m/s. Deliberately not latitude and longitude - see
@@ -76,6 +80,7 @@ export const TruckStatusSchema = z.object({
 	estopped: z.boolean(),
 	estop_by: z.optional(z.string()),
 	driver: z.optional(z.string()),
+	drivers: z.optional(z.record(z.string(), DriverEntrySchema)),
 	sequence: z.optional(z.number()),
 	media_pipeline: z.record(z.string(), z.array(LatencyEntrySchema)),
 	location: z.optional(z.string()),
