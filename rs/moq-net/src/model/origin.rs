@@ -1734,6 +1734,9 @@ struct RouteEntry {
 	via: Hop,
 	/// The id this end assigned the announcing session; see [`RouteInfo::peer_node`].
 	peer_node: Option<crate::NodeId>,
+	/// Unique per inbound connection, even when several links share a pinned peer node.
+	#[cfg(feature = "_relay")]
+	registration: Option<Arc<stats::Observation>>,
 	/// Whether this is a broadcast published on this origin, which wins a cost tie and
 	/// keeps its own cache.
 	local: bool,
@@ -3479,6 +3482,8 @@ impl Announcing {
 				priority: self.priority,
 				via,
 				peer_node: route.peer_node,
+				#[cfg(feature = "_relay")]
+				registration: self.stats.observation.clone(),
 				local: self.local,
 				link: self.link,
 				marked: route.marked,
@@ -4614,7 +4619,116 @@ struct DriverState {
 	done: bool,
 }
 
+/// Read-only access to the relay's route table. Holds no producer or discovery interest.
+#[cfg(feature = "_relay")]
+#[derive(Clone)]
+pub struct Inspection(kio::Shared<SendCell<OriginState>>);
+
+/// One live advertisement and its local attribution, never its credential.
+#[cfg(feature = "_relay")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Provenance {
+	/// Entry key in this origin.
+	pub id: u64,
+	/// Absolute advertised prefix.
+	pub prefix: Path,
+	/// Advertised stream.
+	pub identity: Identity,
+	/// Stream and epoch.
+	pub incarnation: Incarnation,
+	/// How this route entered the origin.
+	pub link: Link,
+	/// The local node id assigned to the announcing session, including a client.
+	pub session: Option<crate::NodeId>,
+	/// The registration of the announcing session, if observed by a relay.
+	pub registration: Option<u64>,
+	/// Whether the advertiser reports a reachable source.
+	pub available: bool,
+}
+
+#[cfg(feature = "_relay")]
+impl Inspection {
+	// A fresh handle per accepted connection, shared by its two origin directions and
+	// the session. Announcements can precede the embedder registering supervision.
+	#[cfg(feature = "async")]
+	pub(crate) fn connection(
+		publish: Option<&Consumer>,
+		subscribe: Option<&Producer>,
+	) -> Option<Arc<stats::Observation>> {
+		let changes = publish
+			.and_then(|origin| origin.shared.read().changes.clone())
+			.or_else(|| subscribe.and_then(|origin| origin.shared.read().changes.clone()))?;
+		Some(Arc::new(stats::Observation::new(changes)))
+	}
+
+	/// Enable invalidations for every route change, including standby changes.
+	pub fn changes(&self) -> stats::Changes {
+		let mut shared = self.0.lock();
+		let changes = shared.changes.get_or_insert_with(stats::Changes::new).clone();
+		if shared.closed {
+			changes.close();
+		}
+		changes
+	}
+
+	/// Copy the inventory in one traversal. Ranking needs a concrete request path.
+	pub fn inventory(&self) -> Vec<Provenance> {
+		let shared = self.0.read();
+		let mut out = Vec::new();
+		if !shared.closed {
+			shared.routes.root.walk(&mut |node| {
+				out.extend(node.entries.iter().filter(|entry| entry.live()).map(Provenance::from));
+			});
+		}
+		out
+	}
+
+	/// Selected entry id and all live advertisements serving this absolute path.
+	pub fn routes(&self, path: &Path) -> (Option<u64>, Vec<Provenance>) {
+		let shared = self.0.read();
+		if shared.closed {
+			return (None, Vec::new());
+		}
+		let routes = &shared.routes;
+		let selected = routes
+			.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+			.map(|best| best.id);
+		let entries = routes
+			.covering(path)
+			.filter(|entry| entry.live() && entry.authorizes(path) && entry.serves(path))
+			.map(Provenance::from)
+			.collect();
+		(selected, entries)
+	}
+}
+
+#[cfg(feature = "_relay")]
+impl From<&RouteEntry> for Provenance {
+	fn from(entry: &RouteEntry) -> Self {
+		Self {
+			id: entry.id,
+			prefix: entry.prefix.clone(),
+			identity: entry.identity.clone(),
+			incarnation: Incarnation(entry.identity.clone(), entry.epoch),
+			link: entry.link,
+			session: entry.peer_node,
+			registration: entry
+				.registration
+				.as_ref()
+				.and_then(|observation| observation.id.get().copied()),
+			available: entry.available,
+		}
+	}
+}
+
 impl Driver {
+	/// Inspect this origin without holding it open.
+	#[cfg(feature = "_relay")]
+	pub fn inspection(&self) -> Inspection {
+		Inspection(self.state.shared.clone())
+	}
+
 	/// Process ready origin work using caller-supplied monotonic time.
 	///
 	/// See [`crate::clock::Driver`] for the contract. Finishes with
@@ -4693,6 +4807,10 @@ impl DriverState {
 		let (servers, cursors, fronts, route_node) = {
 			let mut shared = self.shared.lock();
 			shared.closed = true;
+			#[cfg(feature = "_relay")]
+			if let Some(changes) = &shared.changes {
+				changes.close();
+			}
 			// Fronts and parked requesters observe `closed` on their next pass.
 			shared.routes.poke_all();
 			let servers: Vec<_> = shared
@@ -8088,6 +8206,8 @@ struct OriginState {
 	// The announced routes, keyed by prefix. The table holds one entry per live
 	// advertisement, not one per broadcast consumer.
 	routes: RouteTable,
+	#[cfg(feature = "_relay")]
+	changes: Option<stats::Changes>,
 	// RouteInfo ids.
 	next_route: u64,
 	next_watch: u64,
@@ -8132,6 +8252,8 @@ impl OriginState {
 			standby,
 			update_hold,
 			routes: RouteTable::default(),
+			#[cfg(feature = "_relay")]
+			changes: None,
 			next_route: 0,
 			next_watch: 0,
 			next_snapshot: 0,
@@ -8245,6 +8367,10 @@ impl OriginState {
 	/// it cannot see neither wins nor supersedes, so it is skipped. A peer stacking claims
 	/// at a path its own session's cursors never show then costs those cursors nothing.
 	fn sync_changed(&mut self, prefix: &Path, gone: Gone, changed: Changed<'_>) {
+		#[cfg(feature = "_relay")]
+		if let Some(changes) = &self.changes {
+			changes.notify();
+		}
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
 		let (changed_entry, added) = match changed {

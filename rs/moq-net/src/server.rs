@@ -1171,6 +1171,13 @@ impl Answer {
 				runtime,
 				handshake: paused,
 			}) => {
+				#[cfg(feature = "_relay")]
+				let server = {
+					let mut server = server;
+					server.stats.observation =
+						origin::Inspection::connection(server.publish.as_ref(), server.subscribe.as_ref());
+					server
+				};
 				let (session, version) = paused.transport();
 				let unanswered = Unanswered(Some((session, version, server.stats.clone())));
 				(

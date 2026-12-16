@@ -2021,6 +2021,8 @@ impl Handle {
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
+			#[cfg(feature = "_relay")]
+			observation: None,
 			audience: None,
 			connection_bytes: None,
 			peer_acks: false,
@@ -2162,6 +2164,9 @@ impl Side {
 /// unconditionally instead of threading an `Option`.
 #[derive(Clone, Default)]
 pub struct Session {
+	// Per accepted connection, including one with no metering context.
+	#[cfg(feature = "_relay")]
+	pub(crate) observation: Option<Arc<Observation>>,
 	/// `None` for the no-op context (disabled registry or a `default()` handle).
 	///
 	/// The context and its wire counters reference each other, so every future
@@ -2176,6 +2181,96 @@ pub struct Session {
 	/// Unbound scopes follow the counters registered directly through [`Session::wire`].
 	connection_bytes: Option<bool>,
 	peer_acks: bool,
+}
+
+/// A shared revision for the relay's passive inspection of an origin and its sessions.
+#[cfg(feature = "_relay")]
+#[derive(Clone)]
+pub struct Changes(kio::Producer<u64>);
+
+#[cfg(feature = "_relay")]
+impl Changes {
+	/// Start observing the current revision.
+	pub fn subscribe(&self) -> kio::Consumer<u64> {
+		self.0.consume()
+	}
+
+	/// Invalidate snapshots without queuing the changes themselves.
+	pub fn notify(&self) {
+		if let Ok(mut revision) = self.0.write() {
+			*revision = revision.wrapping_add(1);
+		}
+	}
+
+	pub(crate) fn new() -> Self {
+		Self(kio::Producer::new(0))
+	}
+
+	pub(crate) fn close(&self) {
+		let _ = self.0.close();
+	}
+}
+
+// Separate from metered viewers: excluded and datagram subscriptions must not
+// change the lifetime of a metered broadcast, including across tier changes.
+#[cfg(feature = "_relay")]
+pub(crate) struct Observation {
+	pub(crate) id: std::sync::OnceLock<u64>,
+	changes: Changes,
+	paths: Mutex<HashMap<Path, usize>>,
+}
+
+#[cfg(feature = "_relay")]
+impl Observation {
+	#[cfg(feature = "async")]
+	pub(crate) fn new(changes: Changes) -> Self {
+		Self {
+			id: Default::default(),
+			changes,
+			paths: Default::default(),
+		}
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn subscriptions(&self) -> Vec<Path> {
+		self.paths
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.keys()
+			.cloned()
+			.collect()
+	}
+}
+
+#[cfg(feature = "_relay")]
+struct Reader {
+	observation: Arc<Observation>,
+	path: Path,
+}
+
+#[cfg(feature = "_relay")]
+impl Reader {
+	fn open(&self) {
+		let mut paths = self.observation.paths.lock().unwrap_or_else(PoisonError::into_inner);
+		let count = paths.entry(self.path.clone()).or_default();
+		*count += 1;
+		if *count == 1 {
+			drop(paths);
+			self.observation.changes.notify();
+		}
+	}
+
+	fn close(&self) {
+		let mut paths = self.observation.paths.lock().unwrap_or_else(PoisonError::into_inner);
+		let count = paths.get_mut(&self.path).expect("opened reader");
+		*count -= 1;
+		if *count == 0 {
+			paths.remove(&self.path);
+			shrink(&mut *paths);
+			drop(paths);
+			self.observation.changes.notify();
+		}
+	}
 }
 
 /// Which peak a [`Session::hold`] raises.
@@ -2605,8 +2700,12 @@ impl Session {
 
 	fn scope(&self, path: impl Into<Path>, side: Side) -> Scope {
 		let Some(inner) = &self.inner else {
-			// Uncounted, but still the session's: its audience rides along.
+			// Audience and passive activity are independent of metering.
 			return Scope {
+				#[cfg(feature = "_relay")]
+				path: path.into(),
+				#[cfg(feature = "_relay")]
+				side,
 				session: self.clone(),
 				..Scope::default()
 			};
@@ -3420,12 +3519,34 @@ impl Scope {
 		self.tagged.as_ref()?.activity_name.as_ref()
 	}
 
+	#[cfg(feature = "_relay")]
+	fn reader(&self) -> Option<Reader> {
+		if !matches!(self.side, Side::Publisher) {
+			return None;
+		}
+		Some(Reader {
+			observation: self.session.observation.clone()?,
+			path: self.path.clone(),
+		})
+	}
+
 	/// A datagram reader can join before the publisher accepts the track.
 	pub(crate) fn datagram_activity(&self) -> Option<DatagramActivity> {
-		let name = self.activity_name()?;
+		let metered = self
+			.activity_name()
+			.and_then(|name| Some((TrackReader::new(name), self.counters()?)));
+		#[cfg(feature = "_relay")]
+		let observed = self.reader();
+		#[cfg(not(feature = "_relay"))]
+		metered.as_ref()?;
+		#[cfg(feature = "_relay")]
+		if metered.is_none() {
+			observed.as_ref()?;
+		}
 		Some(DatagramActivity {
-			reader: TrackReader::new(name),
-			counters: self.counters()?,
+			metered,
+			#[cfg(feature = "_relay")]
+			observed,
 		})
 	}
 
@@ -3486,6 +3607,8 @@ impl Scope {
 			counters,
 			viewer,
 			activity,
+			#[cfg(feature = "_relay")]
+			observed: self.reader().inspect(Reader::open),
 			_track: Reading::open(self.carried()),
 		}
 	}
@@ -3537,6 +3660,8 @@ impl Scope {
 #[derive(Default)]
 #[must_use = "drop the guard to record the subscription as closed"]
 pub(crate) struct Subscription {
+	#[cfg(feature = "_relay")]
+	observed: Option<Reader>,
 	pub(crate) frontier: Option<Arc<Frontier>>,
 	counters: Option<Arc<TierCounters>>,
 	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
@@ -3550,6 +3675,10 @@ pub(crate) struct Subscription {
 
 impl Drop for Subscription {
 	fn drop(&mut self) {
+		#[cfg(feature = "_relay")]
+		if let Some(reader) = &self.observed {
+			reader.close();
+		}
 		if let Some(frontier) = &self.frontier {
 			frontier.close();
 		}
@@ -3574,17 +3703,33 @@ impl Drop for Subscription {
 
 /// Holds the tier until the reader leaves, even if its session changes tier.
 pub(crate) struct DatagramActivity {
-	counters: Arc<TierCounters>,
-	reader: TrackReader,
+	metered: Option<(TrackReader, Arc<TierCounters>)>,
+	#[cfg(feature = "_relay")]
+	observed: Option<Reader>,
 }
 
 impl DatagramActivity {
 	pub(crate) fn open(&mut self) -> bool {
-		self.reader.open(&self.counters)
+		let metered = self
+			.metered
+			.as_mut()
+			.is_some_and(|(reader, counters)| reader.open(counters));
+		#[cfg(feature = "_relay")]
+		if let Some(reader) = &self.observed {
+			reader.open();
+			return true;
+		}
+		metered
 	}
 
 	pub(crate) fn close(self) {
-		self.reader.close(&self.counters);
+		if let Some((reader, counters)) = self.metered {
+			reader.close(&counters);
+		}
+		#[cfg(feature = "_relay")]
+		if let Some(reader) = self.observed {
+			reader.close();
+		}
 	}
 }
 

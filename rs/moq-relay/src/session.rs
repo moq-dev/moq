@@ -5,11 +5,13 @@
 //! a push asks the lease to re-check now, and the server's reply is the verdict.
 //! One-shot HTTP and LAN peers are not sessions and stay out.
 
+pub mod activity;
+
 use kio::clock::Wall;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -31,14 +33,20 @@ pub struct Registry {
 #[derive(Default)]
 struct Sessions {
 	entries: HashMap<u64, Entry>,
-	next: u64,
+	changes: Option<moq_net::stats::Changes>,
 }
 
 struct Entry {
 	request: Request,
 	started: Wall,
-	closed: Arc<OnceLock<Wall>>,
 	handle: Handle,
+	phase: Phase,
+}
+
+enum Phase {
+	Admitted,
+	Established(Arc<activity::Live>),
+	Closed(Wall),
 }
 
 /// A cloneable wake: a push increments `generation` and every waiter parked on
@@ -74,12 +82,21 @@ pub struct Registration {
 	key: u64,
 	handle: Handle,
 	seen: AtomicU64,
-	closed: Arc<OnceLock<Wall>>,
 }
 
 impl Registration {
 	pub(crate) fn closed(&self) {
-		self.closed.get_or_init(kio::clock::wall);
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
+		if matches!(entry.phase, Phase::Closed(_)) {
+			return;
+		}
+		let previous = std::mem::replace(&mut entry.phase, Phase::Closed(kio::clock::wall()));
+		if matches!(previous, Phase::Established(_))
+			&& let Some(changes) = &sessions.changes
+		{
+			changes.notify();
+		}
 	}
 
 	/// Wait until a push has asked this session to re-check since the last observation.
@@ -92,12 +109,13 @@ impl Registration {
 
 impl Drop for Registration {
 	fn drop(&mut self) {
-		self.registry
-			.inner
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.entries
-			.remove(&self.key);
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(entry) = sessions.entries.remove(&self.key)
+			&& matches!(entry.phase, Phase::Established(_))
+			&& let Some(changes) = &sessions.changes
+		{
+			changes.notify();
+		}
 	}
 }
 
@@ -110,16 +128,16 @@ impl Registry {
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
 		let handle = Handle::default();
-		let closed = Arc::new(OnceLock::new());
 		let mut sessions = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-		let key = sessions.next;
-		sessions.next += 1;
+		// Process-wide so an activity id from another relay can never select this session.
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		let key = NEXT.fetch_add(1, Ordering::Relaxed);
 		sessions.entries.insert(
 			key,
 			Entry {
 				request,
 				started: kio::clock::wall(),
-				closed: closed.clone(),
+				phase: Phase::Admitted,
 				handle: handle.clone(),
 			},
 		);
@@ -129,7 +147,6 @@ impl Registry {
 			key,
 			handle,
 			seen: AtomicU64::new(0),
-			closed,
 		}
 	}
 
@@ -141,7 +158,16 @@ impl Registry {
 			.entries
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
-			.map(|entry| View::from_session(&entry.request, entry.started, entry.closed.get().copied()))
+			.map(|entry| {
+				View::from_session(
+					&entry.request,
+					entry.started,
+					match entry.phase {
+						Phase::Closed(at) => Some(at),
+						_ => None,
+					},
+				)
+			})
 			.collect()
 	}
 

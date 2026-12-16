@@ -84,6 +84,8 @@ pub mod origin {
 	};
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	#[cfg(feature = "_relay")]
+	pub use super::origin_impl::{Inspection, Provenance};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

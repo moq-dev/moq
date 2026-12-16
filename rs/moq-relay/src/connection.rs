@@ -559,6 +559,10 @@ pub fn supervise(
 	mut serving: crate::shutdown::Serving,
 	registration: Option<crate::session::Registration>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
+	let session = std::sync::Arc::new(session);
+	if let Some(registration) = &registration {
+		registration.established(&session, &lease);
+	}
 	let mut lease = lease.authorizing(&session);
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and

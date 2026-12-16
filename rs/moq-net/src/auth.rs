@@ -164,6 +164,8 @@ struct Attached {
 	issued: BTreeMap<u64, Grant>,
 	/// The limit and every issued grant.
 	scoped: tally::Tally,
+	#[cfg(feature = "_relay")]
+	changes: Option<crate::stats::Changes>,
 	/// The newest request-carried token granted, by its place in the order the peer
 	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
 	newest_request: u64,
@@ -297,6 +299,8 @@ impl Attached {
 			replied: false,
 			issued: BTreeMap::new(),
 			scoped: tally::Tally::default(),
+			#[cfg(feature = "_relay")]
+			changes: None,
 			newest_request: 0,
 			limited: false,
 			epoch: 0,
@@ -405,6 +409,10 @@ impl Attached {
 		if self.limited != limited || (limited && changed) {
 			self.limited = limited;
 			self.epoch += 1;
+			#[cfg(feature = "_relay")]
+			if let Some(changes) = &self.changes {
+				changes.notify();
+			}
 		}
 	}
 
@@ -994,6 +1002,16 @@ impl Link {
 
 	pub(crate) fn id(&self) -> u64 {
 		self.attached.id
+	}
+
+	#[cfg(feature = "_relay")]
+	pub(crate) fn observe(&self, changes: crate::stats::Changes) {
+		self.with(|link| link.changes = Some(changes));
+	}
+
+	#[cfg(feature = "_relay")]
+	pub(crate) fn scope(&self) -> Option<Grant> {
+		self.read(|link, _| link.limited.then(|| link.scoped.union()))
 	}
 
 	/// Run `f` on this session's side of the handle.

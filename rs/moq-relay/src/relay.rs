@@ -546,6 +546,12 @@ impl Relay {
 		&self.sessions
 	}
 
+	/// Observe established connections and routes without subscribing or sampling.
+	/// Take this before [`Self::run`]. Each clone has its own change cursor.
+	pub fn activity(&self) -> crate::activity::Handle {
+		crate::activity::Handle::new(&self.sessions, &self.cluster.shared.inspection)
+	}
+
 	/// Report embedder-owned listeners at the relay's `/metrics` endpoint.
 	#[must_use = "the relay with the extra listeners is returned"]
 	pub fn with_listeners(mut self, health: impl IntoIterator<Item = moq_tokio::accept::Health>) -> Self {

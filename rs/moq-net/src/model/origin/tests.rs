@@ -10407,6 +10407,8 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		priority: Priority::new(0),
 		via: Hop::UNKNOWN,
 		peer_node: None,
+		#[cfg(feature = "_relay")]
+		registration: None,
 		local: false,
 		link: Link::Peer,
 		marked: false,
@@ -10581,6 +10583,8 @@ proptest::proptest! {
 				priority: Priority::new((seed[6] % 5) as i8 - 2),
 				via: Hop::UNKNOWN,
 				peer_node: None,
+				#[cfg(feature = "_relay")]
+				registration: None,
 				local: link == Link::Local,
 				link,
 				marked: (seed[6] / 5).is_multiple_of(2),

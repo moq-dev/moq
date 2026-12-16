@@ -1859,6 +1859,7 @@ type UnlistedHandler = dyn Fn(origin::Request<origin::UnlistedClaim>) + Send + S
 /// and these fields are about a kilobyte.
 #[derive(Clone)]
 pub(crate) struct Shared {
+	pub(crate) inspection: origin::Inspection,
 	unlisted: Arc<Mutex<Option<Arc<UnlistedHandler>>>>,
 	client_limits: moq_net::session::Limits,
 	peer_limits: moq_net::session::Limits,
@@ -2320,6 +2321,7 @@ impl Cluster {
 		origin_config.proxy = true;
 		origin_config.standby = config.standby;
 		let (origin, driver) = origin::Producer::new(origin_config);
+		let inspection = driver.inspection();
 		work.push(Child::new("origin driver", async move {
 			moq_net::clock::run(driver).await;
 		}));
@@ -2342,6 +2344,7 @@ impl Cluster {
 			origin,
 			stats,
 			shared: Arc::new(Shared {
+				inspection,
 				unlisted: Default::default(),
 				client_limits: client.resolve()?,
 				peer_limits: peer.resolve()?,

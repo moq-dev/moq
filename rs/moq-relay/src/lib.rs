@@ -67,6 +67,7 @@ pub use connection::*;
 #[cfg(feature = "test-support")]
 pub use incoming::Accepted;
 pub use relay::*;
+pub use session::activity;
 pub use size::Size;
 #[cfg(feature = "test-support")]
 pub use test_support::*;

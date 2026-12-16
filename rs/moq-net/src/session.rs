@@ -242,6 +242,8 @@ impl From<&Stats> for Estimate {
 /// the stats sample) is relayed through the driver.
 #[derive(Clone)]
 pub struct Session {
+	#[cfg(feature = "_relay")]
+	observation: Option<Arc<crate::stats::Observation>>,
 	/// Handle side to driver: `Some` once [`abort`](Self::abort) or
 	/// [`close`](Self::close) ran; the channel closing (the last handle
 	/// dropping) is the implicit Cancel, unless a drain was already requested.
@@ -411,6 +413,55 @@ impl Session {
 	/// each new session's.
 	pub fn viewers(&self) -> bandwidth::Viewers {
 		self.viewers.with_estimate(self.recv_bandwidth.clone())
+	}
+
+	/// Notify the relay when the scope issued to this peer changes.
+	#[cfg(feature = "_relay")]
+	pub fn observe(&self, id: u64, changes: crate::stats::Changes) {
+		if let Some(observation) = &self.observation {
+			let _ = observation.id.set(id);
+		}
+		self.link.observe(changes);
+	}
+
+	/// Absolute paths with accepted egress subscriptions on this connection.
+	#[cfg(feature = "_relay")]
+	pub fn subscriptions(&self) -> Vec<crate::Path> {
+		self.observation
+			.as_ref()
+			.map(|observation| observation.subscriptions())
+			.unwrap_or_default()
+	}
+
+	/// Current session-wide grant, or `None` when only the origins enforce the admission.
+	#[cfg(feature = "_relay")]
+	pub fn scope(&self) -> Option<auth::Grant> {
+		self.link.scope()
+	}
+
+	/// Ask the driver for one new sample without retaining a session handle.
+	#[cfg(feature = "_relay")]
+	pub fn sample(&self) -> impl Future<Output = Option<Stats>> + Send + 'static + use<> {
+		let stats = self.stats.clone();
+		let closed = self.closed.clone();
+		let unrouted = self.datagrams_unrouted.clone();
+		let before = self.stats().at;
+		kio::wait(move |waiter| {
+			if poll_ended(&closed, waiter, |_| ()).is_ready() {
+				return Poll::Ready(None);
+			}
+			let state = ready!(stats.poll(waiter, |state| {
+				if state.sample.at != before || !state.demanded {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			}));
+			Poll::Ready(Some(Stats {
+				datagrams_unrouted: unrouted.as_ref().map(|count| count.load(Ordering::Relaxed)),
+				..state.sample
+			}))
+		})
 	}
 
 	/// Returns a snapshot of the current connection statistics.
@@ -805,6 +856,8 @@ impl Session {
 		};
 
 		let session = Self {
+			#[cfg(feature = "_relay")]
+			observation: context.observation.clone(),
 			close,
 			closed: closed_consumer,
 			stats,
