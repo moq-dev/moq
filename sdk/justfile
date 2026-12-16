@@ -136,17 +136,6 @@ go-package-wrapper *args:
 go-publish-ffi *args:
     {{ quote(justfile_directory() / "sh/go/publish-ffi.sh") }} "$@"
 
-# Push the staged moq.dev/moq-ffi module to the moq-dev/moq-go-ffi mirror, until go.moq.dev serves it.
-[no-cd]
-[positional-arguments]
-go-publish-ffi-mirror *args:
-    {{ quote(justfile_directory() / "sh/go/publish-ffi-mirror.sh") }} "$@"
-
-# Print where moq.dev sends moq.dev/moq-ffi: `git` (the mirror) or `mod` (go.moq.dev).
-[working-directory("go")]
-go-ffi-origin:
-    bash ../sh/go/ffi-origin.sh
-
 # Push the staged moq-go wrapper module to the moq-dev/moq-go mirror.
 [no-cd]
 [positional-arguments]

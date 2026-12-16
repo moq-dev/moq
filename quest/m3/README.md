@@ -44,7 +44,7 @@ hls-group-end-timing from m2.
 
 Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit):
 `owed-group-pass-over`,
-[go-module-proxy](/quest/0.22.x/go-module-proxy.md), and
+`go-module-proxy`, and
 `kt-ffi-maven-0428` moved back to `m0`;
 `front-drop-with-next-group` and
 `hls-group-end-timing` moved back to `m2`;

@@ -138,19 +138,13 @@ if [[ -d "$STAGE_BINDINGS/uniffi/moq" && ! -d "$STAGE_BINDINGS/moq" ]]; then
 fi
 
 echo "go stage: assembling ffi module..." >&2
-# --skip-size-check because the lib above is a plain host build, unrelated to
-# what the mirror publishes. It is a debug build by default now, so it carries
-# full line-table debug info and measured 619 MiB against a 100 MiB limit; even
-# at MOQ_FFI_PROFILE=release this staging path is for local checks, not
-# publication. The release packager enforces the limit on shipped artifacts.
 bash "$SCRIPT_DIR/package-ffi.sh" \
     --version "0.0.0-dev" \
     --source-dir "$GO_DIR/ffi" \
     --lib-dir "$STAGE_PARENT/go-libs" \
     --bindings-dir "$STAGE_BINDINGS" \
     --output "$STAGE_FFI" \
-    --no-archive \
-    --skip-size-check >&2
+    --no-archive >&2
 FFI_PKG="$STAGE_FFI/moq-ffi-0.0.0-dev-go"
 
 echo "go stage: staging wrapper module..." >&2

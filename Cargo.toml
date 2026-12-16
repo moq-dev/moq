@@ -251,11 +251,9 @@ x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 
 [profile.dev]
-# Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`
-# measured 619 MiB against a 100 MiB ceiling for the published one, and a
-# workspace of those fills a laptop (and a CI runner) fast. Line tables keep
-# what we actually read -- file and line in every backtrace and panic -- and
-# drop the variable and type records only an interactive debugger uses. Reach
+# With full DWARF, a debug `libmoq_ffi.a` measured 619 MiB. Line tables keep
+# file and line numbers in backtraces and panics while dropping the variable
+# and type records only an interactive debugger uses. Reach
 # for `debug = true` in a temporary edit if you need to step through something
 # in lldb. `profile.test` inherits this.
 debug = "line-tables-only"
@@ -300,7 +298,6 @@ opt-level = 3
 [profile.dev.package.zlib-rs]
 opt-level = 3
 
-# The Go mirror stores native staticlibs in Git, whose per-file limit is 100 MB.
 # Keep all release entry points on the same compact native profile.
 # nix/crates.nix restates this profile for the Nix packages; change both.
 [profile.release]
