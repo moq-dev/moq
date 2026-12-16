@@ -773,43 +773,54 @@ test("a backfill places a time start its serving copy raised, at the group holdi
 	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
 });
 
-// A time start added under the serving copy's resume point, over history the reader's budget folded
-// before any range held it, reads the groups the route holds there: placed at its time, it owes what
-// the fold took, which the backfill then asks for. Mirrors the Rust
+// The fold counted every key below the resume point, but no range judged the new time.
+// Only the replacement can place it at the containing group. Mirrors the Rust
 // `an_added_time_start_over_folded_history_below_the_resume_point_reads_it`.
-test("an added time start over folded history below the resume point reads it", async () => {
-	const { clock } = manual();
-	const front = new Front();
-	const sources = [new BroadcastProducer(), new BroadcastProducer()];
-	const handles = sources.map((source) => source.consume());
-	const [ta, tb] = sources.map(copy);
-	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe(joining(Duration.ZERO));
-	defer(() => {
-		sub.close();
-		front.consumer.close();
-		for (const handle of handles) handle.close();
-		for (const source of sources) source.close();
-	});
-	await clock.advance(Duration.ZERO);
-	ta.write(10n);
-	await clock.advance(Duration.ZERO);
-	expect(drain(sub)).toEqual([10n]);
-	ta.write(12n);
-	await clock.advance(Duration.ZERO);
-	expect(drain(sub)).toEqual([12n]);
-	// The replacement resumes from 12, holding nothing yet, so its cache places nothing.
-	front.serve(handles[1]);
-	await clock.advance(Duration.ZERO);
-	hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
-	sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 5n, end: 9n }] });
-	await clock.advance(Duration.ZERO);
-	expect(drain(sub)).toEqual([]);
-	for (const key of [7n, 12n, 13n]) tb.write(key);
-	await clock.advance(Duration.ZERO);
-	await clock.advance(Duration.ZERO);
-	expect(drain(sub).sort()).toEqual([13n, 7n].sort());
-});
+test.each([false, true])(
+	"a time start over folded history reads the containing group (keep live join: %p)",
+	async (keep) => {
+		const { clock } = manual();
+		const front = new Front();
+		const sources = [new BroadcastProducer(), new BroadcastProducer()];
+		const handles = sources.map((source) => source.consume());
+		const [ta, tb] = sources.map(copy);
+		hooks.receiveTrack(tb.producer);
+		front.serve(handles[0]);
+		const sub = front.consumer.track("seq").subscribe(joining(Duration.ZERO));
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			for (const handle of handles) handle.close();
+			for (const source of sources) source.close();
+		});
+		await clock.advance(Duration.ZERO);
+		ta.write(10n);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([10n]);
+		ta.write(11n);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([11n]);
+		// The replacement resumes from 11, holding nothing yet, so its cache places nothing.
+		front.serve(handles[1]);
+		await clock.advance(Duration.ZERO);
+		hooks.startTrack(tb.producer, { start: 11n, requested: 11n });
+		hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
+		const history = { start: 5n, end: 9n };
+		const ranges = keep ? [...(joining(Duration.ZERO).ranges ?? []), history] : [history];
+		sub.update({ ranges });
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([]);
+		expect(hooks.servingResolved(sub).at(-1)).toBeUndefined();
+		await clock.advance(Duration.ZERO);
+		expect(askedFor(tb.producer, 5n)).toBe(true);
+		for (const key of [4n, 7n, 11n, 13n]) tb.write(key);
+		hooks.skipTrackGroups(tb.producer, 5n, 7n);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub).sort()).toEqual(keep ? [13n, 4n, 7n] : [4n, 7n]);
+		expect(hooks.servingResolved(sub).at(-1)?.start).toBe(4n);
+	},
+);
 
 /** Whether a reader asks `producer` for every group from `key` on. */
 function askedFrom(producer: ReturnType<typeof copy>["producer"], key: bigint): boolean {
@@ -7476,6 +7487,50 @@ test("closing with an abort settles a recovery in flight with it", async () => {
 	front.consumer.close();
 	a.close();
 	b.close();
+});
+
+test("clean close backfills a lost drain before the next group read", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: null } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	ta.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n);
+	ta.write(2n);
+	ta.write(3n);
+	tb.write(3n);
+	front.serve(b.consume());
+	await settle();
+	// The switch leaves groups 1 and 2 to the replaced copy, so it asks the serving route for
+	// neither.
+	const held = defined(sub.tryRecvGroup());
+	defer(() => held.close());
+	expect(held.start).toBe(3n);
+	expect(askedFor(tb.producer, 1n)).toBe(false);
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	ta.write(4n);
+	tb.write(1n);
+	tb.write(2n);
+	tb.write(4n);
+	tb.producer.finish();
+	tb.producer.close();
+	// Only the clean-close callback can notice the lost drain and ask for the backlog.
+	await settle();
+	expect(sub.closed.peek()).toBeNull();
+	expect(drain(sub)).toEqual([4n, 2n, 1n]);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 test.each(["lands", "expired"])(

@@ -11,6 +11,15 @@ pub(in super::super) struct Subscriber {
 	pub(super) idle: Option<Box<Idle<Walk>>>,
 }
 
+/// A fill can keep landing groups below the chosen one. Retry a race inline, then yield
+/// through the idle gate so the next poll walks the copies again even without another arrival.
+pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Poll<T>>) -> Poll<T> {
+	poll().or_else(poll).unwrap_or_else(|| {
+		waiter.waker().wake_by_ref();
+		Poll::Pending
+	})
+}
+
 impl Subscriber {
 	pub(super) fn reader(&self) -> MutexGuard<'_, Reader> {
 		self.reader.lock().unwrap_or_else(PoisonError::into_inner)
@@ -79,11 +88,7 @@ impl Subscriber {
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
-			let polled = loop {
-				if let Some(result) = reader.poll_first(scan, parks, &mut record.delivered, waiter) {
-					break result;
-				}
-			};
+			let polled = retry(waiter, || reader.poll_first(scan, parks, &mut record.delivered, waiter));
 			// Below the cap: a read that ran out under a lowered cap, its window or the track
 			// having ended, still owes what lies above it. A read that ended leaves the gate
 			// unarmed, so what this passes needs no disarm.

@@ -1723,7 +1723,7 @@ impl Consumer {
 				}
 				Poll::Pending => (super::resume::Cause::Stalled, false),
 			};
-			let reroute = match &mut self.resume {
+			let replacement = match &mut self.resume {
 				Resume::Route(routed) => {
 					// A local eviction waits on its flight like a stalled read, watching
 					// for a route change even though the copy already failed.
@@ -1732,23 +1732,27 @@ impl Consumer {
 					} else {
 						&cause
 					};
-					routed.recover.wants(watch, waiter) && !(evicted && routed.recover.serves_copy())
-				}
-				_ => false,
-			};
-			let (route, frame, index) = match &mut self.resume {
-				Resume::None => return res,
-				Resume::Route(routed) if reroute => {
 					let Routed { recover, index, .. } = &mut **routed;
-					if self.state.read().sparse() {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-					}
-					let mut replacement = match recover.poll(*index, &cause, waiter) {
-						Poll::Ready(Ok(group)) => group,
-						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-						Poll::Pending => return Poll::Pending,
-					};
 					let index = *index;
+					let moved = recover.wants(watch, waiter);
+					if evicted && recover.serves_copy() {
+						// An incomplete copy must not stall a flight or send us back to the evicted one.
+						recover.held(index, |group| group.committed() as u64 > index)
+					} else if moved {
+						if self.state.read().sparse() {
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						}
+						Some(ready!(recover.poll(index, &cause, waiter))?)
+					} else {
+						None
+					}
+					.map(|group| (group, index))
+				}
+				Resume::None => return res,
+				Resume::Arriving { .. } | Resume::Flight(_) => None,
+			};
+			let (route, frame, index) = match replacement {
+				Some((mut replacement, index)) => {
 					// A cached group can precede this frame's header. Keep the old generation
 					// until the replacement frame is actually available.
 					if let Some(expiry) = &mut self.expiry {
@@ -1768,7 +1772,7 @@ impl Consumer {
 				}
 				// Only the pool's eviction: any other failure is the group's own. It is no route's
 				// doing either, so a routed frame takes a flight too, until its route moves.
-				Resume::Arriving { .. } | Resume::Flight(_) | Resume::Route(_) => {
+				None => {
 					if !evicted || flown {
 						return res;
 					}

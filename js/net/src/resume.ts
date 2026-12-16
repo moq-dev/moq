@@ -1361,8 +1361,8 @@ class Reader implements ResumeSource {
 		const resumed = newest && resumePoint(newest);
 		if (this.#closed || this.#ended || this.failure || !newest || resumed === undefined) return;
 		const end = min(passed, resumed);
-		// An ordered reader never goes back, nor does any reader past its budget.
-		if (this.#delivered.covers(start, end)) return;
+		// Raised starts already checked judged coverage. Their folded keys may still need placement.
+		if (!raised && this.#delivered.covers(start, end)) return;
 		// What a backfill of this route already failed to get, it would fail to get again.
 		const refused = this.#refused;
 		if (refused?.generation === newest.generation && refused.start <= start && end <= refused.end) return;
@@ -1440,7 +1440,7 @@ class Reader implements ResumeSource {
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
 			for (const time of raisedAt.values()) {
-				if (!delivered.covers(time, resumed)) start = start === undefined ? time : min(start, time);
+				if (!delivered.judged(time, resumed)) start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
 			return;
@@ -1456,7 +1456,7 @@ class Reader implements ResumeSource {
 		const placed: (Resolved | undefined)[] = [];
 		const ranges = this.#ranges();
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && !delivered.covers(time, resumed)) {
+			if (resumed !== undefined && !delivered.judged(time, resumed)) {
 				owed.push(time);
 				continue;
 			}
@@ -2601,6 +2601,13 @@ class Reader implements ResumeSource {
 		const serving = this.#copies.at(-1);
 		const resumed = serving && !serving.replaced ? resumePoint(serving) : undefined;
 		const until = min(end, resumed ?? 0n);
+		// Placement is owed even when the live feed starts above the whole backfill
+		// and the fold hid every gap. Mirrors Copy::places_folded.
+		if (copy.backfill && copy.floor !== undefined && copy.sub.closed.peek() === undefined) {
+			for (const time of this.#raised().values()) {
+				if (copy.floor <= time && delivered.hasUnjudged(time, until)) return "wait";
+			}
+		}
 		if (start >= until) return undefined;
 		const lacking: Run[] = [];
 		for (const run of this.#window().runs(start, until)) {

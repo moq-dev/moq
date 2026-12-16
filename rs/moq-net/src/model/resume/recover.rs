@@ -285,7 +285,7 @@ impl Recover {
 			// `index`, newest first: its name fixes its content. A stall only moves to the
 			// serving copy, so two stalled copies never trade the group back and forth.
 			if (failed.is_some() || matches!(cause, Cause::Cut))
-				&& let Some(replacement) = self.held(index)
+				&& let Some(replacement) = self.held(index, |_| true)
 			{
 				return Poll::Ready(Ok(replacement));
 			}
@@ -404,7 +404,7 @@ impl Recover {
 
 	/// The group from the newest of the reader's other copies that still holds it unfailed,
 	/// positioned at frame `index`.
-	pub(super) fn held(&self, index: u64) -> Option<Replacement> {
+	pub(in super::super) fn held(&self, index: u64, accepts: impl Fn(&group::Consumer) -> bool) -> Option<Replacement> {
 		let reader = self.reader.as_ref()?.upgrade()?;
 		let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 		reader.copies.iter().rev().find_map(|copy| {
@@ -414,7 +414,7 @@ impl Recover {
 			let group = copy.track.peek_group(self.key)?;
 			lend_head(&self.handoff, self.key, &copy.track, &group);
 			let group = group.with_range(index..);
-			(group.index() == index && !group.past_cut(index as usize)).then(|| Replacement {
+			(group.index() == index && !group.past_cut(index as usize) && accepts(&group)).then(|| Replacement {
 				group,
 				generation: copy.generation,
 				copy: copy.track.clone(),

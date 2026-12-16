@@ -377,30 +377,32 @@ PollEnd(r, drained, waits) ==
     ELSE IF front.end = "ok" /\ (s = {} \/ \E c \in s : c.done # "no") THEN ok
     ELSE "no"
 
-\* One `poll_recv_group` on the logical track (`Reader::poll_first`, looked
-\* at again while it returns `None`: a late group on the serving copy sets
-\* `resumed`, so the next pass asks its route for what lies under its floor).
-RECURSIVE Pass(_)
-Pass(r1) ==
+\* A poll retries once under the lock. A second retry wakes the reader and
+\* yields with the backfill still armed, allowing another step before Read.
+RECURSIVE Pass(_, _)
+Pass(r1, retry) ==
+    LET Again(r) == IF retry THEN Pass(BackfillGaps(r), FALSE)
+                    ELSE [r |-> r, cid |-> 0, g |-> None]
+    IN
     LET sc == Scan(r1.copies, r1.dlv, r1.gen, 1, NoBest, FALSE)
         r2 == [r1 EXCEPT !.copies = sc.cs, !.resumed = @ \/ sc.late]
     IN
     IF sc.best.g # None THEN [r |-> Take(r2, sc.best), cid |-> r2.copies[sc.best.i].id, g |-> sc.best.g]
-    ELSE IF sc.late THEN Pass(BackfillGaps(r2))
+    ELSE IF sc.late THEN Again(r2)
     ELSE
         \* Nothing to hand out: only now are the drains rescanned.
         LET r3 == Rescan(r2)
         IN
-        IF r3.resumed THEN Pass(BackfillGaps(r3))
+        IF r3.resumed THEN Again(r3)
         ELSE
         LET drained == \E c \in Serving(r3) : c.done = "ok"
             lg == LetGo(r3)
             r4 == [r3 EXCEPT !.copies = lg.copies, !.kept = lg.skips]
         IN
-        IF lg.gaveUp THEN Pass(BackfillGaps([r4 EXCEPT !.resumed = TRUE]))
+        IF lg.gaveUp THEN Again([r4 EXCEPT !.resumed = TRUE])
         ELSE [r |-> [r4 EXCEPT !.ended = PollEnd(r4, drained, lg.waits)], cid |-> 0, g |-> None]
 
-Poll(r) == Pass(BackfillGaps(Sync(r, front)))
+Poll(r) == Pass(BackfillGaps(Sync(r, front)), TRUE)
 
 \* What a clean end owes the reader: every group its serving route held once
 \* complete, and, as `resume_model`'s oracle owes, every group all live routes

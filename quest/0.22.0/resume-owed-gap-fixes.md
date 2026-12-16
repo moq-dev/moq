@@ -102,7 +102,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10340](https://github.com/moq-dev/moq/issues/10340)
-
-## Related
-
-- [Fix moq-net resume reader audit bugs](/quest/0.22.0/resume-reader-audit-fixes.md) - earlier resume bugs from the same PRs

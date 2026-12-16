@@ -451,6 +451,21 @@ impl Copy {
 			&& !self.superseded(key, budget, serving, waiter)
 	}
 
+	/// The live feed may start above the whole backfill. Its placement answer is
+	/// still owed even when no group can land on that feed and the fold hid every gap.
+	pub(super) fn places_folded(&self, window: &Window, delivered: &Delivered, end: u64) -> bool {
+		self.backfill
+			&& !window.is_settled()
+			&& window
+				.unsettled()
+				.into_iter()
+				.filter_map(|key| window.range(key)?.time())
+				.any(|time| {
+					self.floor.is_some_and(|floor| floor <= time)
+						&& delivered.next_unjudged(time).is_some_and(|run| run.start < end)
+				})
+	}
+
 	/// How a reader still needs this copy, once replaced.
 	pub(super) fn retains(&mut self, reader: &Retain<'_>) -> Retains {
 		// Only groups keep a copy: a reader that never read one keeps none, whatever its budget.
@@ -488,6 +503,11 @@ impl Copy {
 							self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter)
 						})
 					}) {
+					return Retains::Wait;
+				}
+				if self.places_folded(reader.window, reader.delivered, end)
+					&& self.track.poll_complete(reader.waiter).is_pending()
+				{
 					return Retains::Wait;
 				}
 				// A time start no copy placed at a group yet waits on the group holding its time,

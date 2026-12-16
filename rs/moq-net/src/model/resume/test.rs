@@ -6,6 +6,22 @@ use futures::FutureExt;
 use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
+#[test]
+fn retrying_a_read_yields_and_reopens_the_parked_read() {
+	let wake = Arc::new(Wake::default());
+	let task = kio::Waiter::new(wake.clone().into());
+	let mut idle = None;
+	let mut gate = Idle::start(&mut idle, &task);
+	// Repeated arrivals invalidate successive passes. A finite stream also terminates
+	// on a reader that incorrectly retries every pass inline.
+	let mut arrivals = 0..100;
+	let result = subscriber::retry(gate.waiter(), || arrivals.next().is_none().then_some(Poll::Ready(())));
+	gate.finish(&mut idle, (), result.is_pending());
+	assert!(result.is_pending());
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(!Idle::parked(&idle, (), &task));
+}
+
 /// A route's copy of the track.
 fn copy() -> track::Producer {
 	track::Producer::new(
@@ -225,6 +241,41 @@ fn a_routed_frame_evicted_while_arriving_resumes_on_a_flight() {
 	}
 	assert_eq!(rest, payload[2..], "past the bytes already read");
 	drop(arriving);
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn an_evicted_frame_finishes_from_a_retained_copy_after_conclusion() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, HOUR);
+	write(&a, 0);
+	let _lease = recv(&mut sub);
+	let b = copy();
+	routes.serve(b.consume());
+	let live = b.create_empty(group::Info { start: 1 }).unwrap();
+	let handle = live.handle();
+	let mut arriving = live
+		.create_frame(crate::frame::Info {
+			size: 4,
+			timestamp: ts(1),
+		})
+		.unwrap();
+	arriving.write(bytes::Bytes::from_static(b"ab")).unwrap();
+	let mut group = recv(&mut sub);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Ok(Some(mut frame))) = group.poll_next_frame(&waiter) else {
+		panic!("a frame")
+	};
+	assert!(matches!(frame.poll_read_chunk(&waiter), Poll::Ready(Ok(Some(chunk))) if chunk == b"ab"[..]));
+	let mut late = a.create_empty(group::Info { start: 1 }).unwrap();
+	late.write_frame(Frame::new(ts(1), b"abcd".as_ref())).unwrap();
+	late.finish().unwrap();
+	routes.conclude();
+	handle.shed_all();
+	assert!(matches!(frame.poll_read_chunk(&waiter), Poll::Ready(Ok(Some(chunk))) if chunk == b"cd"[..]));
 }
 
 /// A front that ends cleanly on the evicted copy, or concludes on it, replaces nothing, so
@@ -4085,9 +4136,8 @@ fn a_late_group_on_a_parked_route_asks_it_nothing() {
 	assert_eq!(drain(&mut sub, false), [1]);
 }
 
-/// A time start an edit adds under the serving copy's resume point, over history the
-/// reader's budget folded before any range held it, reads the groups the route holds there:
-/// placed at its time, it owes what the fold took, which the backfill then asks for.
+/// The fold counted every key below the resume point, but no range judged the time
+/// the edit adds. Only the replacement can place it at the containing group.
 #[test]
 #[cfg(feature = "async")]
 fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
@@ -4099,15 +4149,13 @@ fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 	let mut sub = logical.consume().subscribe(latest).now_or_never().unwrap().unwrap();
 	write(&a, 10);
 	assert_eq!(drain(&mut sub, false), [10]);
-	write(&a, 12);
-	assert_eq!(drain(&mut sub, false), [12]);
-	let b = copy();
-	for key in [7, 10, 12] {
-		write(&b, key);
-	}
+	write(&a, 11);
+	assert_eq!(drain(&mut sub, false), [11]);
+	assert!(sub.record().delivered.is_unjudged(5));
+	let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
 	routes.serve(b.consume());
-	write(&b, 13);
-	assert_eq!(drain(&mut sub, false), [13]);
+	assert!(drain(&mut sub, false).is_empty());
+	a.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 	sub.edit(track::Edit {
 		placed: Default::default(),
@@ -4122,7 +4170,23 @@ fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 		)],
 	})
 	.unwrap();
-	assert_eq!(drain(&mut sub, false), [7]);
+	assert!(drain(&mut sub, false).is_empty());
+	assert!(sub.resolved_range(1).is_none());
+	let mut b = b.accept(crate::track::Info::timed());
+	b.received();
+	b.anchored();
+	b.start_at(11).unwrap();
+	// The live feed cannot answer the history request. Keep asking until it is placed.
+	assert!(sub.poll_recv_group(&fresh()).is_pending());
+	assert!(asked_for(&b, 5), "{:?}", b.subscription());
+	for key in [4, 7, 11, 13] {
+		write(&b, key);
+	}
+	b.skip_groups(5..7);
+	let mut read = drain(&mut sub, false);
+	read.sort_unstable();
+	assert_eq!(sub.resolved_range(1).map(|r| r.start), Some(4));
+	assert_eq!(read, [4, 7, 13]);
 }
 
 /// A bounded read through a nested front ends once its window is handed out, and not

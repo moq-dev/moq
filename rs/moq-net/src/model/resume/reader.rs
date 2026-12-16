@@ -1296,7 +1296,10 @@ impl Reader {
 	) -> Option<bool> {
 		// A fully handed-out bounded copy still backs groups being read, but cannot
 		// supply another one. Keep its recovery lease without polling its empty range.
-		let spent = copy.end().is_some_and(|end| delivered.covers(self.groups.0..end));
+		// A backfill must first place its time start, even below the local floor.
+		let spent = copy.end().is_some_and(|end| {
+			delivered.covers(self.groups.0..end) && !copy.places_folded(&self.window, delivered, end)
+		});
 		// A copy that ran out cleanly still takes a group in flight below its end while the
 		// read stays open, as a cursor still reading it would.
 		let ran_out = match &copy.done {
@@ -1512,8 +1515,7 @@ impl Reader {
 		}
 		// A later copy placed the window this pass: a group held back above may now go first.
 		if held && !self.window().is_pending() {
-			drop(first);
-			return self.poll_first(scan, parks, delivered, waiter);
+			return None;
 		}
 		if let Some(first) = first {
 			// An ordered hand-out passes every key below it: a group a copy was left to drain
@@ -2223,8 +2225,8 @@ impl Reader {
 			return;
 		};
 		let lowered = lowered.start..lowered.end.min(end);
-		// An ordered reader never goes back, nor does any reader past its budget.
-		if delivered.covers(lowered.clone()) {
+		// Raised starts already checked judged coverage. Their folded keys may still need placement.
+		if !raised && delivered.covers(lowered.clone()) {
 			return;
 		}
 		let newest = self.copies.last().expect("checked above");
@@ -2376,7 +2378,7 @@ impl Reader {
 		// holding it would, as none under it goes out.
 		let owed: BTreeMap<u64, u64> = raised
 			.iter()
-			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.covers(**time..resumed)))
+			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.judged(**time..resumed)))
 			.map(|(key, time)| (*key, *time))
 			.collect();
 		// Kept until a copy places the ranges, but those whose start the resume point raised,
