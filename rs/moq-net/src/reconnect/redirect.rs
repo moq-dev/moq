@@ -10,6 +10,7 @@ use super::Failure;
 /// new endpoint needs. Nothing from the current session is copied onto it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "test-support", derive(Hash))]
 pub enum Redirect {
 	/// Follow any URI that does not downgrade the scheme, letting the peer name the
 	/// host as well as the port.
@@ -197,6 +198,7 @@ impl std::fmt::Display for Shown<'_> {
 /// The peer picks every hop, so remembering them all would grow without bound. Brent's cycle
 /// detection instead keeps one departed endpoint, replaced at doubling intervals, and catches a
 /// cycle of any length within a few laps of it. Once caught, the run stays a loop until reset.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Redirects {
 	mark: Option<Url>,
 	span: u64,

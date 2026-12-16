@@ -4863,6 +4863,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kla",
  "kongest",
  "kuic",
  "kuic-sock",

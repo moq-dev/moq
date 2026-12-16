@@ -4,7 +4,7 @@
 
 Close the two main semantic gaps documented in `rs/moq-net/verify/route-algebra/README.md`: mechanize the sticky next-hop settling induction in Agda (`--safe`, zero postulates, checked by Nightly `just test route-proof`) and prove with Kani (`just rs kani`) that `moq-net`'s Rust route and claim functions (`Offer::own`, `Offer::onward`, `Here::arrive`, `order`, `Claim::over`, `Claim::exported`, `Claim::adopted`, `precedence`, `claim_order`) satisfy the increasing-path-algebra monotonicity rules and match the pure algebraic specification for every bounded input, rather than relying only on the 649 sampled `refl` vectors.
 
-Non-goals: changing the routing or claim rule, retiring the Agda proof, or modeling the surrounding router session state machine (owned by `formal-invariants/moq-net-reconnect-warm.md`).
+Non-goals: changing the routing or claim rule, retiring the Agda proof, or modeling the surrounding router session state machine (owned by [the routing checks](https://github.com/moq-dev/moq/issues/12045)).
 
 ## Plan
 
@@ -31,4 +31,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants/README.md) - core formal invariants epic
-- [Prove moq-net reconnect and routing invariants with kla and retire Handover TLA+](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - covers the router state machine around the algebra
+- [Check kixel-net routing with kla](https://github.com/moq-dev/moq/issues/12045) - covers the router state machine around the algebra

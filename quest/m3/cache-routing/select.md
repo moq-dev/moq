@@ -484,7 +484,7 @@ models verification on demand. Measure that combination before porting it.
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
 - Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
-  from [moq-net-reconnect-warm](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md)
+  from [the reconnect proof](https://github.com/moq-dev/moq/pull/11931)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
   - Replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
@@ -643,4 +643,4 @@ Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `kla` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

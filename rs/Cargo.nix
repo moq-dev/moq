@@ -21630,6 +21630,10 @@ rec {
             ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "kuic";
             packageId = "kuic";
             usesDefaultFeatures = false;

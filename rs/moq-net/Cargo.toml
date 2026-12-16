@@ -34,7 +34,9 @@ _relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit, and `track::Producer::evict`, which evicts an open or finished
-# group as the cache pool does. Meant for dev-dependencies. Off by default and left out of docs.rs.
+# group as the cache pool does. With async, also expose the reconnect model and hashable
+# policy inputs for joint lifecycle checks. Meant for dev-dependencies. Off by default and
+# left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
 [dependencies]

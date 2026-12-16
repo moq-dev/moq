@@ -1,0 +1,653 @@
+//! Test-only environment for checking the production policy together with its driver.
+//!
+//! One configured address, two allowed endpoints and one refused host. Each clock
+//! comparison can cross independently, so a stalled dial, its credential answer,
+//! the probe and the predecessor cap can race in either order. Represent times by
+//! their side of the comparison. The simulated-clock tests check actual durations,
+//! jitter, redirect-loop scoring and multi-address walks separately.
+
+use super::*;
+
+const A: &str = "https://relay.test/a";
+/// The other destination allowed by the same-host policy.
+pub const B: &str = "https://relay.test/b";
+/// A cross-host redirect rejected by the default policy.
+pub const REFUSED: &str = "https://away.test/";
+const ENDPOINTS: [&str; 4] = ["", A, B, REFUSED];
+// At most two handles coexist. Recycle a slot only after observing its release,
+// so the graph covers arbitrarily many successive sessions.
+const SESSIONS: usize = 2;
+
+fn now() -> Instant {
+	Instant::ZERO.saturating_add(Duration::from_secs(1))
+}
+
+/// A driver, peer or clock input. A completion can arrive between queued publications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Event {
+	/// Poll the policy once.
+	Poll,
+	/// The current dial reached a new session.
+	Connected {
+		/// The protocol lacks a credential answer.
+		silent: bool,
+		/// The session reached the peer on the secondary transport.
+		fallback: bool,
+	},
+	/// The dial failed transiently.
+	Failed,
+	/// Report whether the primary transport was reachable.
+	Probed(bool),
+	/// Present or refuse the pending signature.
+	Sign(bool),
+	/// The peer accepted the credential.
+	Accept,
+	/// The named session received a GOAWAY.
+	Goaway(usize, &'static str),
+	/// The named session ended.
+	Close(usize),
+	/// The session closed while the GOAWAY watcher still reads pending.
+	CloseBeforeWatcher(usize),
+	/// The predecessor has no active requests.
+	Idle,
+	/// The live session reached the healthy threshold.
+	Healthy,
+	/// The dial or probe reached its deadline.
+	Timeout,
+	/// The next probe is due.
+	ProbeDue,
+	/// The backoff expired.
+	Backoff,
+	/// The handover cap expired.
+	Retire,
+}
+
+/// One write the driver must publish, including intermediate ones before the next wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+	/// The session can now serve.
+	Established(usize),
+	/// Serve on the predecessor until the given deadline.
+	Migrating(usize, Instant),
+	/// Remove the predecessor, disconnecting if it still serves.
+	Retired,
+	/// The live session ended.
+	Offline,
+	/// A retry failed.
+	Retrying,
+	/// The loop ended.
+	Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+enum Life {
+	#[default]
+	Gone,
+	Open,
+	Closing,
+	PeerClosed,
+	WatcherPending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+enum Notice {
+	#[default]
+	Waiting,
+	Received(&'static str),
+	Handled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+struct Link {
+	life: Life,
+	silent: bool,
+	accepted: bool,
+	notice: Notice,
+	idle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("failed")]
+struct Failed;
+impl From<Error> for Failed {
+	fn from(_: Error) -> Self {
+		Self
+	}
+}
+impl From<Failure> for Failed {
+	fn from(_: Failure) -> Self {
+		Self
+	}
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct World {
+	links: [Link; SESSIONS],
+	dials: bool,
+	closed: bool,
+	// Previewing a probe must not commit its credential unless it gets through.
+	committed: bool,
+}
+
+impl Sessions<usize> for World {
+	type Handle = usize;
+	fn handle(&self, id: &usize) -> usize {
+		*id
+	}
+	fn is_silent(&self, id: &usize) -> bool {
+		self.links[*id].silent
+	}
+	fn accepted(&self, id: &usize, _: &kio::Waiter) -> bool {
+		self.links[*id].accepted
+	}
+	fn goaway(&self, id: &usize, _: &kio::Waiter) -> Poll<crate::Result<goaway::Goaway>> {
+		let link = self.links[*id];
+		match link.notice {
+			Notice::Received(uri) => Poll::Ready(Ok(goaway::Goaway::redirect(uri))),
+			_ if link.life == Life::PeerClosed => Poll::Ready(Err(Error::Closed)),
+			_ => Poll::Pending,
+		}
+	}
+	fn closed(&self, id: &usize, _: &kio::Waiter) -> Poll<Error> {
+		match self.links[*id].life {
+			Life::PeerClosed | Life::WatcherPending => Poll::Ready(Error::Closed),
+			_ => Poll::Pending,
+		}
+	}
+	fn idle(&self, id: &usize, _: &kio::Waiter) -> bool {
+		self.links[*id].idle
+	}
+	fn drain(&mut self, id: &usize) {
+		assert!(!self.committed, "probe committed before draining {id}");
+	}
+	fn start_close(&mut self, id: &usize) {
+		if self.links[*id].life == Life::Open {
+			self.links[*id].life = Life::Closing;
+		}
+	}
+	fn retire(&mut self, id: &usize) {
+		self.links[*id] = Link::default();
+	}
+	fn timeout(&mut self, id: &usize) {
+		self.links[*id] = Link::default();
+	}
+}
+
+// The pending question owns its answer, so abandoning it cannot sign a later dial.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Signature {
+	target: &'static str,
+	answer: Option<bool>,
+}
+
+impl Signer<Failed, Signature, bool> for World {
+	fn jitter(delay: Duration) -> Duration {
+		delay
+	}
+	fn ended(&self) -> Option<Error> {
+		None
+	}
+	fn request(&mut self, url: &Url, _: Option<&Failed>) -> Option<Signature> {
+		assert!(!self.closed);
+		self.dials.then(|| Signature {
+			target: endpoint(url),
+			answer: None,
+		})
+	}
+	fn answer(&mut self, pending: &Signature, _: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, Failed>> {
+		match pending.answer {
+			Some(true) => Poll::Ready(Ok(vec![pending.target.parse().unwrap()])),
+			Some(false) => Poll::Ready(Err(Failed)),
+			None => Poll::Pending,
+		}
+	}
+	fn attempt<T: Target>(&mut self, target: T, signed: Option<Vec<auth::Token>>) -> (Attempt<T>, Option<bool>) {
+		assert_eq!(signed.is_some(), self.dials, "unsigned attempt");
+		if let Some(tokens) = signed {
+			assert_eq!(tokens[0].as_str(), target.url().as_str(), "stale signature");
+		}
+		(
+			Attempt {
+				target,
+				token: None,
+				signed: self.dials.then(Vec::new),
+				auth: None,
+			},
+			Some(self.dials),
+		)
+	}
+	fn commit(&mut self, presented: Option<&bool>) {
+		assert_eq!(presented, Some(&self.dials));
+		assert!(!std::mem::replace(&mut self.committed, true), "double commit");
+	}
+	fn close(&mut self) {
+		self.closed = true;
+	}
+}
+
+fn endpoint(url: &Url) -> &'static str {
+	match url.as_str() {
+		A => A,
+		B => B,
+		_ => panic!("dial to a refused address"),
+	}
+}
+
+type Policy = Core<Url, Failed, usize, Signature, bool, World>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Flight {
+	Idle,
+	Dial,
+	Probe,
+}
+
+/// A reconnect policy with deterministic session and signing handles.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Model {
+	core: Policy,
+	// The driver owns these jobs until it sees Abandon or completes them.
+	flight: Flight,
+	// Independent record of the destination assigned by the peer.
+	target: &'static str,
+	reported: bool,
+	misdial: bool,
+}
+
+impl Model {
+	/// Begin a single-address walk, with fixed or per-dial credentials.
+	pub fn new(restart: Restart, dials: bool) -> Self {
+		let mut config = Config {
+			restart,
+			..Config::default()
+		};
+		config.backoff.max = Some(config.backoff.healthy);
+		let io = World {
+			links: Default::default(),
+			dials,
+			closed: false,
+			committed: false,
+		};
+		Self {
+			core: Core::new(config, vec![A.parse().unwrap()], now(), io).unwrap(),
+			flight: Flight::Idle,
+			target: A,
+			reported: false,
+			misdial: false,
+		}
+	}
+
+	/// The predecessor still held for drain, including a graceful close in progress.
+	pub fn predecessor(&self) -> Option<usize> {
+		self.core.predecessor.as_ref().map(|p| p.session)
+	}
+
+	/// A young session the restarting process must close before redial.
+	pub fn waiting_for_close(&self) -> Option<usize> {
+		match &self.core.phase {
+			Phase::Live(live) if matches!(live.stage, Stage::Handoff) => Some(live.session),
+			_ => None,
+		}
+	}
+
+	/// The loop has published its last action.
+	pub fn done(&self) -> bool {
+		matches!(self.core.phase, Phase::Done) && self.core.queue.is_empty()
+	}
+
+	fn live(&self) -> Option<&Live<usize, Signature, bool>> {
+		match &self.core.phase {
+			Phase::Live(live) => Some(live),
+			_ => None,
+		}
+	}
+
+	/// Enumerate peer, caller and independent timer inputs between two policy polls.
+	pub fn events(&self, out: &mut Vec<Event>) {
+		if self.done() {
+			return;
+		}
+		out.push(Event::Poll);
+		if self.flight == Flight::Dial {
+			out.push(Event::Failed);
+			for silent in [false, true] {
+				for fallback in [false, true] {
+					out.push(Event::Connected { silent, fallback });
+				}
+			}
+		}
+		if self.flight == Flight::Probe {
+			out.extend([Event::Probed(false), Event::Probed(true)]);
+		}
+		let mut timeout = None;
+		match &self.core.phase {
+			Phase::Signing { pending, deadline, .. } => {
+				if pending.answer.is_none() {
+					out.extend([Event::Sign(false), Event::Sign(true)]);
+				}
+				timeout = deadline.as_ref().map(|d| d.0);
+			}
+			Phase::Dialing(dial) => timeout = dial.deadline.as_ref().map(|d| d.0),
+			Phase::Backoff { until, .. } if *until > now() => out.push(Event::Backoff),
+			Phase::Live(live) => {
+				let link = &self.core.io.links[live.session];
+				if link.life == Life::Open {
+					if !live.stage.established() && !link.accepted && !link.silent {
+						out.push(Event::Accept);
+					}
+					if live.since == now() && !matches!(live.stage, Stage::Observed(_)) {
+						out.push(Event::Healthy);
+					}
+				}
+				if let Stage::Pending(deadline) = &live.stage
+					&& !link.silent
+				{
+					timeout = deadline.as_ref().map(|d| d.0);
+				}
+				if let Some(probe) = &live.probe {
+					match &probe.state {
+						Probing::Due(at) if *at > now() => out.push(Event::ProbeDue),
+						Probing::Signing { pending, deadline } => {
+							if pending.answer.is_none() {
+								out.extend([Event::Sign(false), Event::Sign(true)]);
+							}
+							timeout = *deadline;
+						}
+						Probing::Dialing { deadline, .. } => timeout = *deadline,
+						_ => {}
+					}
+				}
+			}
+			_ => {}
+		}
+		if timeout.is_some_and(|at| at > now()) {
+			out.push(Event::Timeout);
+		}
+		if let Some(pred) = &self.core.predecessor {
+			let link = &self.core.io.links[pred.session];
+			if pred.deadline > now() {
+				out.push(Event::Retire);
+			}
+			if link.life == Life::Open && !link.idle {
+				out.push(Event::Idle);
+			}
+		}
+		for (id, link) in self.core.io.links.iter().enumerate() {
+			if matches!(link.life, Life::Open | Life::Closing) {
+				out.push(Event::Close(id));
+				if self.flight == Flight::Probe
+					&& self.live().is_some_and(|l| l.session == id)
+					&& link.notice == Notice::Waiting
+				{
+					out.push(Event::CloseBeforeWatcher(id));
+				}
+				if link.notice == Notice::Waiting {
+					out.extend(ENDPOINTS.map(|uri| Event::Goaway(id, uri)));
+				}
+			}
+		}
+	}
+
+	/// Advance one input, returning at most one publication, as Connection::run does.
+	pub fn step(&mut self, event: Event) -> Option<Write> {
+		let write = self.input(event);
+		self.normalize();
+		write
+	}
+
+	// Retain everything a transition or rule reads. The cap equals healthy here,
+	// so healthy departures always reset the loop detector and young ones always
+	// back off, whether looped or not. There is no retry window or error payload.
+	// All positive waits have the same single expiry event.
+	fn normalize(&mut self) {
+		let core = &mut self.core;
+		core.redirects.reset();
+		core.retry.last = None;
+		for (id, link) in core.io.links.iter_mut().enumerate() {
+			if core.predecessor.as_ref().is_some_and(|p| p.session == id) {
+				link.silent = false;
+				link.accepted = false;
+			} else if !matches!(&core.phase, Phase::Live(live) if live.session == id)
+				&& matches!(link.life, Life::PeerClosed | Life::WatcherPending)
+				&& !matches!(core.phase, Phase::Done)
+			{
+				*link = Link::default();
+			}
+		}
+		if let Phase::Live(live) = &mut core.phase {
+			if live.stage.established() {
+				let link = &mut core.io.links[live.session];
+				link.silent = false;
+				link.accepted = false;
+				if matches!(live.stage, Stage::Handoff) {
+					link.notice = Notice::Handled;
+				}
+			}
+			if let Some(probe) = &mut live.probe {
+				probe.delay = PROBE_INITIAL;
+				if let Probing::Due(at) = &mut probe.state
+					&& *at > now()
+				{
+					*at = now().saturating_add(PROBE_INITIAL);
+				}
+			}
+		}
+	}
+
+	fn input(&mut self, event: Event) -> Option<Write> {
+		let core = &mut self.core;
+		match event {
+			Event::Poll => return self.poll(),
+			Event::Connected { silent, fallback } => {
+				self.flight = Flight::Idle;
+				let id = core.io.links.iter().position(|link| link.life == Life::Gone).unwrap();
+				core.io.links[id] = Link {
+					life: Life::Open,
+					silent,
+					..Default::default()
+				};
+				core.connected(now(), id);
+				if fallback {
+					core.fallback(now());
+				}
+			}
+			Event::Failed => {
+				self.flight = Flight::Idle;
+				self.target = A;
+				core.failed(now(), Failed, Verdict::Retry);
+				return self.poll();
+			}
+			Event::Probed(success) => {
+				let promoted = core.probed(now(), if success { Ok(()) } else { Err(Failed) });
+				assert_eq!(std::mem::take(&mut core.io.committed), promoted);
+				self.flight = if promoted { Flight::Dial } else { Flight::Idle };
+				return self.poll();
+			}
+			Event::Goaway(id, uri) => core.io.links[id].notice = Notice::Received(uri),
+			Event::Close(id) => core.io.links[id].life = Life::PeerClosed,
+			Event::CloseBeforeWatcher(id) => core.io.links[id].life = Life::WatcherPending,
+			Event::Idle => core.io.links[core.predecessor.as_ref().unwrap().session].idle = true,
+			Event::Retire => core.predecessor.as_mut().unwrap().deadline = now(),
+			_ => match &mut core.phase {
+				Phase::Backoff { until, .. } => *until = now(),
+				Phase::Signing { pending, .. } if matches!(event, Event::Sign(_)) => {
+					let Event::Sign(success) = event else { unreachable!() };
+					pending.answer = Some(success);
+				}
+				Phase::Signing { deadline, .. } | Phase::Dialing(Dialing { deadline, .. }) => {
+					deadline.as_mut().unwrap().0 = now()
+				}
+				Phase::Live(live) => match event {
+					Event::Accept => core.io.links[live.session].accepted = true,
+					Event::Healthy => live.since = Instant::ZERO,
+					Event::Timeout if !live.stage.established() => {
+						let Stage::Pending(Some((at, _))) = &mut live.stage else {
+							unreachable!()
+						};
+						*at = now();
+					}
+					_ => match &mut live.probe.as_mut().unwrap().state {
+						Probing::Due(at) => *at = now(),
+						Probing::Signing { pending, .. } if matches!(event, Event::Sign(_)) => {
+							let Event::Sign(success) = event else { unreachable!() };
+							pending.answer = Some(success);
+						}
+						Probing::Signing { deadline, .. } | Probing::Dialing { deadline, .. } => {
+							*deadline = Some(now())
+						}
+					},
+				},
+				_ => unreachable!(),
+			},
+		}
+		None
+	}
+
+	fn poll(&mut self) -> Option<Write> {
+		let live = self.live().map(|l| (l.session, l.since));
+		let pred = self.predecessor();
+		let core = &mut self.core;
+		// A pending redirect on a draining fallback wins over a signature or dial
+		// on the next policy turn without a live session, if the peer survives it.
+		let follow = live.is_none() && core.queue.is_empty();
+		let step = core.poll(now(), &kio::Waiter::noop());
+		if let Some(p) = &core.predecessor
+			&& (follow || pred != Some(p.session))
+			&& let Notice::Received(uri) = core.io.links[p.session].notice
+		{
+			// The peer's latch survives handback independently of the policy's
+			// watch. Only the turn that owes a redirect can discharge it.
+			if matches!(uri, A | B) {
+				self.target = uri;
+				self.misdial |= endpoint(&core.targets[0]) != uri;
+			}
+			core.io.links[p.session].notice = Notice::Handled;
+		}
+		if let Phase::Signing { pending, .. } = &core.phase {
+			self.misdial |= pending.target != self.target;
+		}
+		if self.flight == Flight::Probe
+			&& matches!(
+				step,
+				Step::Publish(Change::Migrating | Change::Offline(_) | Change::Done(_))
+			) {
+			self.flight = Flight::Idle;
+		}
+		let committed = std::mem::take(&mut core.io.committed);
+		assert_eq!(committed, matches!(step, Step::Dial(_)));
+		match step {
+			Step::Dial(dial) => {
+				self.misdial |= endpoint(dial.target()) != self.target;
+				assert!(self.flight == Flight::Idle);
+				self.flight = Flight::Dial;
+				None
+			}
+			Step::Probe(attempt) => {
+				self.misdial |= endpoint(attempt.target()) != self.target;
+				assert!(self.flight == Flight::Idle);
+				self.flight = Flight::Probe;
+				None
+			}
+			Step::Abandon => {
+				assert!(self.flight != Flight::Idle);
+				if self.flight == Flight::Dial && matches!(core.phase, Phase::Backoff { .. }) {
+					self.target = A;
+				}
+				self.flight = Flight::Idle;
+				None
+			}
+			Step::Wait(at) => {
+				if let Some(p) = &core.predecessor {
+					assert!(at.is_some_and(|at| at <= p.deadline), "missed handover deadline");
+				}
+				None
+			}
+			Step::Established(id) => {
+				let (session, since) = live.unwrap();
+				assert_eq!(id, session);
+				let link = core.io.links[id];
+				assert!(
+					link.accepted || matches!(link.notice, Notice::Received(_)) || (link.silent && since < now()),
+					"ConnectedMeansEstablished"
+				);
+				self.reported = true;
+				Some(Write::Established(id))
+			}
+			Step::Publish(change) => Some(match change {
+				Change::Migrating => {
+					let p = core.predecessor.as_ref().unwrap();
+					Write::Migrating(p.session, p.deadline)
+				}
+				Change::Retired => Write::Retired,
+				Change::Offline(err) => {
+					err?;
+					Write::Offline
+				}
+				Change::Retrying(_) => {
+					if core.configured.is_none() {
+						self.target = A;
+					}
+					Write::Retrying
+				}
+				Change::Done(_) => Write::Done,
+			}),
+		}
+	}
+
+	/// Check the driver's live and draining slots after each input, even mid-queue.
+	pub fn check(
+		&self,
+		shown: Option<(usize, bool)>,
+		draining: Option<usize>,
+		offline: bool,
+		closed: bool,
+	) -> Result<(), &'static str> {
+		let core = &self.core;
+		let live = self.live();
+		let pred = self.predecessor();
+		if self.misdial {
+			return Err("RedirectFollowed");
+		}
+		if (matches!(core.phase, Phase::Backoff { .. }) && !core.established) || core.established != self.reported {
+			return Err("FirstWalkFailsFast");
+		}
+		if let Some((id, _)) = shown
+			&& matches!(core.io.links[id].life, Life::Gone | Life::Closing)
+		{
+			return Err("NoStaleSession");
+		}
+		if !matches!(core.phase, Phase::Done) {
+			for (id, link) in core.io.links.iter().enumerate() {
+				if matches!(link.life, Life::Open | Life::Closing)
+					&& Some(id) != pred
+					&& Some(id) != live.map(|l| l.session)
+				{
+					return Err("NoOrphan");
+				}
+			}
+		}
+		if offline && pred.is_some_and(|id| core.io.links[id].life == Life::Open) {
+			return Err("OfflineMeansNothingServes");
+		}
+		if self.done() != closed || core.io.closed != matches!(core.phase, Phase::Done) {
+			return Err("Terminal");
+		}
+		if draining != pred
+			|| shown
+				!= live
+					.filter(|l| l.stage.established())
+					.map(|l| (l.session, false))
+					.or_else(|| {
+						core.predecessor
+							.as_ref()
+							.filter(|p| !p.closing)
+							.map(|p| (p.session, true))
+					}) {
+			return Err("StatusTruthful");
+		}
+		Ok(())
+	}
+}
+
+#[cfg(all(test, feature = "async"))]
+mod tests;

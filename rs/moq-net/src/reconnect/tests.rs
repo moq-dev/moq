@@ -238,7 +238,7 @@ fn config(initial: Duration, timeout: Option<Duration>) -> Config {
 
 /// `machine` as it stands once a session has been established, so a failed walk retries.
 fn established<A, E>(mut machine: Reconnect<A, E>) -> Reconnect<A, E> {
-	machine.established = true;
+	machine.core.established = true;
 	machine
 }
 
@@ -485,8 +485,8 @@ async fn a_silent_version_is_established_by_uptime() {
 	}
 }
 
-/// A GOAWAY before any answer (moq-lite-04 never sends one) establishes the session, and the
-/// action carries it, since the same pass already moved it out of the live slot.
+/// A GOAWAY before any answer (moq-lite-04 never sends one) establishes the session.
+/// A delayed next poll still measures handover from the GOAWAY.
 #[kio::test]
 async fn an_early_goaway_establishes_the_session_it_drains() {
 	let lite04: crate::Version = "moq-lite-04".parse().unwrap();
@@ -501,7 +501,11 @@ async fn an_early_goaway_establishes_the_session_it_drains() {
 		panic!("the drained session was never established");
 	};
 	assert!(*established == client, "established another session");
+	assert_eq!(machine.session(), Some(&client));
+	let deadline = kio::clock::now().saturating_add(machine.core.config.goaway.handover);
+	kio::clock::sleep(Duration::from_millis(1)).await;
 	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert_eq!(machine.predecessor().unwrap().1, deadline);
 	assert!(machine.session().is_none(), "the drained session left the live slot");
 	drop(server);
 }
@@ -2035,7 +2039,7 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			}
 			false => machine.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()])),
 		};
-		let tokens = machine.tokens.clone().expect("tokens");
+		let tokens = machine.core.io.tokens.clone().expect("tokens");
 		let Action::Dial(attempt) = next(&mut machine).await else {
 			panic!("signed={signed}: no dial");
 		};

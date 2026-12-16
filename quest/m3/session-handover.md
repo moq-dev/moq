@@ -63,7 +63,7 @@ Implementation guidance (from the review of the shape; check each against the co
 - Drain the live session before the successor's dial presents, or the `auth::Handle` refuses a second active session (`js/net/src/auth_session.ts`).
 - Close an idle predecessor once the successor's announcements have synced, in both languages, keeping the handover cap as the upper bound. That needs a per-session "announcements synced" readiness, which moq-net does not expose yet: lite-07's announce sync, the IETF equivalent, or a bound where the version cannot say (lite-05/06), so those handovers have a close rule short of the cap. JS also needs an idle signal mirroring `Session::poll_idle`, and should close early instead of holding the predecessor for `goaway.handover`. This applies to a peer's GOAWAY too, so an unsubscribed broadcast never reads as ended and started again across a migration. First check whether [moq-dev/moq#8375](https://github.com/moq-dev/moq/pull/8375)'s offline-not-END already hides that flap from listeners.
 - Keep following a redirect the draining predecessor's peer sends (`#follow` in `reload.ts`, the fallback redirect in `reconnect.rs`).
-- Run `/verify-reconnect` and update the reconnect model.
+- Extend the reconnect `kla` checks in `rs/moq-tokio/src/connection/handover.rs` and run them with `just rs test -p moq-tokio --lib -E "test(connection::handover::)"`.
 
 Tests, on simulated time over the mock transport where possible:
 
