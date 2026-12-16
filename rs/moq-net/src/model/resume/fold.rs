@@ -54,7 +54,7 @@ impl Fold {
 
 	/// What `reader` changed since it was last folded in: its id, the held keys of the ranges
 	/// it retired or replaced, and the ranges it added, under new held keys.
-	pub(super) fn refold(&mut self, reader: &Arc<Mutex<Reader>>) -> (u64, Vec<u64>, Vec<(u64, AskedRange)>) {
+	pub(super) fn refold(&mut self, reader: &Arc<ReaderLock>) -> (u64, Vec<u64>, Vec<(u64, AskedRange)>) {
 		let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
 		let id = locked.id;
 		let Some(folded) = self.readers.get_mut(&id) else {

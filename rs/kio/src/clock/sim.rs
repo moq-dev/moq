@@ -23,9 +23,9 @@
 //! Setting all of them as printed replays the simulator's own choices (its schedule, clock,
 //! and `rng`), but not the code under test's other randomness: std's `HashMap` and `HashSet`
 //! iteration order, tokio's `select!` branch order, and process-wide counters that earlier
-//! runs in the process advanced. [`Replay`] covers those too, running each case in fresh
-//! processes of a test binary that invokes [`replayable!`], so a failing case replays
-//! exactly, poll for poll.
+//! runs in the process advanced. With the default `unsafe` feature, `Replay` covers those too,
+//! running each case in fresh processes of a test binary that invokes `replayable!`, so a
+//! failing case replays exactly, poll for poll.
 //!
 //! Experimental: `KIO_SIM_SCHEDULE` picks the order ready tasks run in (wake order by
 //! default, or `random` or `pct`, drawn from the seed; a [`Tasks`](crate::Tasks) set keeps
@@ -39,7 +39,9 @@
 use std::{
 	cell::{Cell, OnceCell, RefCell},
 	collections::{BTreeMap, BTreeSet, VecDeque},
+	fs::File,
 	future::{Future, IntoFuture},
+	io::{BufWriter, Write},
 	panic::Location,
 	pin::{Pin, pin},
 	rc::Rc,
@@ -55,11 +57,12 @@ use futures::FutureExt;
 use rand::SeedableRng;
 
 mod assertions;
+#[cfg(feature = "unsafe")]
 mod replay;
 mod schedule;
 
 pub use assertions::{Assertions, fail, hit};
-use replay::Trace;
+#[cfg(feature = "unsafe")]
 pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};
 
@@ -68,6 +71,27 @@ use crate::clock::{
 	deadline::WeakDeadlines,
 	manual::{Key, Timers},
 };
+
+/// A replica's schedule: each poll, wake, spawn, and time step, and the case's own notes.
+struct Trace(Mutex<BufWriter<File>>);
+
+impl Trace {
+	#[cfg(feature = "unsafe")]
+	fn create(path: &std::path::Path) -> Self {
+		let file = File::create(path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
+		Self(Mutex::new(BufWriter::new(file)))
+	}
+
+	fn line(&self, line: std::fmt::Arguments<'_>) {
+		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		writeln!(out, "{line}").expect("write a kio::clock::sim replay trace");
+	}
+
+	fn flush(&self) {
+		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		out.flush().expect("flush a kio::clock::sim replay trace");
+	}
+}
 
 thread_local! {
 	static CURRENT: RefCell<Option<Rc<Runtime>>> = const { RefCell::new(None) };
@@ -342,7 +366,7 @@ struct Ready {
 	thread: Option<std::thread::ThreadId>,
 	/// Set by a wake from another thread while probing, for the run's thread to fail on.
 	foreign: AtomicBool,
-	/// Where a [`Replay`] case records its schedule.
+	/// Where a `Replay` case records its schedule.
 	trace: Option<Arc<Trace>>,
 }
 
@@ -732,7 +756,7 @@ pub fn attach(deadlines: &Deadlines) {
 	queues.push(WeakDeadlines::new(deadlines));
 }
 
-/// Add `note` to the schedule trace of the [`Replay`] case being run, so two replicas of
+/// Add `note` to the schedule trace of the `Replay` case being run, so two replicas of
 /// it must agree on it too. Does nothing elsewhere.
 ///
 /// # Panics

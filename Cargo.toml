@@ -106,7 +106,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
-kio = { version = "0.7.0", path = "rs/kio" }
+kio = { version = "0.7.0", path = "rs/kio", default-features = false }
 kio-macros = { version = "0.7.0", path = "rs/kio/macros" }
 kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false }
 # An exhaustive model checker for pure state machines, published from kixel-ai/kla.
@@ -178,7 +178,7 @@ moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = fals
 moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
 naga = "31"
-nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
+nix = "0.32.0"
 num_enum = "0.7"
 objc2 = "0.6.4"
 objc2-av-foundation = "0.3.2"

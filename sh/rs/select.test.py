@@ -320,6 +320,7 @@ class SelectTest(unittest.TestCase):
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
             ("rs/kio/src/lib.rs", "check-test"),
+            ("sh/rs/net-tree.sh", "check"),
             ("Cargo.lock", "lint"),
         ):
             with self.subTest(path=path, action=action):
@@ -1042,29 +1043,36 @@ class FeatureTest(unittest.TestCase):
                 BASH_ENV=os.devnull,
             )
             result = subprocess.run(
-                ["bash", f"sh/rs/{owner}-features.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
+                ["bash", f"sh/rs/{owner}.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
             )
             self.assertEqual(result.returncode, expected_returncode, result.stdout + result.stderr)
             return calls.read_text().splitlines()
 
     def test_net_keeps_model_contracts(self):
-        boundary = self.trace("net")
-        exhaustive = self.trace("net", "--all")
+        boundary = self.trace("net-features")
+        exhaustive = self.trace("net-features", "--all")
         for calls in (boundary, exhaustive):
             self.assertTrue(any(" --lib " in call for call in calls if call.startswith("clippy ")))
             self.assertFalse(any(" --all-targets " in call for call in calls))
-            self.assertTrue(any(call.startswith("nextest run ") for call in calls))
+            suites = [call for call in calls if call.startswith("nextest run ")]
+            for package in ("kio", "kixel-net", "moq-net"):
+                runs = [call for call in suites if f"-p {package} " in call]
+                self.assertTrue(any("--no-default-features" not in call for call in runs))
+                self.assertTrue(
+                    any("--no-default-features" in call and "--features async" not in call for call in runs)
+                )
+            self.assertTrue(any("-p moq-net --no-default-features --features async" in call for call in suites))
             self.assertTrue(any(call.startswith("doc ") for call in calls))
 
-    def test_net_rejects_async_from_test_dependencies(self):
-        for feature in ("async", "default", "_fuzz"):
+    def test_net_rejects_features_from_test_dependencies(self):
+        for feature in ("async", "default", "_fuzz", "unsafe"):
             with self.subTest(feature=feature):
-                calls = self.trace("net", net_features=f'moq-net feature "{feature}"', expected_returncode=1)
+                calls = self.trace("net-tree", net_features=f"moq-net v1 [{feature}]", expected_returncode=1)
                 self.assertTrue(all(call.startswith("tree ") for call in calls), calls)
 
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
-        boundary = self.trace("media")
-        exhaustive = self.trace("media", "--all")
+        boundary = self.trace("media-features")
+        exhaustive = self.trace("media-features", "--all")
         self.assertEqual(sum(call.startswith("check ") for call in boundary), 4)
         self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 10)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
@@ -1077,9 +1085,16 @@ class FeatureTest(unittest.TestCase):
 
 CARGO_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FEATURE_CALLS"
-if [[ $1 == tree ]]; then
- if [[ "$*" == *'-i moq-net'* ]]; then
-  printf '%s\n' "${FEATURE_NET_FEATURES:-}"
+if [[ $1 == nextest && -n ${STORAGE_TRACE_DIR:-} ]]; then
+ printf 'log\n' > "$STORAGE_TRACE_DIR/log"
+ printf 'model\n' > "$STORAGE_TRACE_DIR/model"
+elif [[ $1 == tree ]]; then
+ if [[ "$*" == *'--format '* ]]; then
+  if [[ "$*" != *'--no-default-features'* ]]; then
+   printf 'kio v1 [default,unsafe]\ncrossbeam-epoch v1 []\n'
+  elif [[ "$*" != *'-e normal'* ]]; then
+   printf '%s\n' "${FEATURE_NET_FEATURES:-}"
+  fi
   exit 0
  fi
  echo 'root v1'

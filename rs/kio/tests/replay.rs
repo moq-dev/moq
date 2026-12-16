@@ -1,7 +1,7 @@
 //! `kio::clock::sim::Replay` keeps schedules that follow std hash order and tokio's
 //! `select!` order, and catches the same code when its randomness comes from an unseeded
 //! thread instead.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(all(feature = "unsafe", target_os = "linux", target_env = "gnu"))]
 
 use std::{
 	cell::RefCell,

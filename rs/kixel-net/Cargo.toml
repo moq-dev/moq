@@ -16,7 +16,9 @@ categories = ["network-programming"]
 features = ["async"]
 
 [features]
-default = []
+default = ["unsafe"]
+# Skip revalidating UTF-8 for inline paths.
+unsafe = ["kio/unsafe"]
 # Runtime-backed driver helpers and async wrappers for poll methods. Off by default:
 # the sans-IO router, poll transport traits, and data types stay available without it.
 async = ["kio/async", "kio/runtime"]
@@ -36,7 +38,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

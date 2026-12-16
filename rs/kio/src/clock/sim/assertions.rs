@@ -1,4 +1,4 @@
-//! Invariants and reachability across simulated runs and [`Replay`](super::Replay) cases.
+//! Invariants and reachability across simulated runs and `Replay` cases.
 
 use std::{
 	cell::RefCell,
@@ -80,7 +80,7 @@ pub(super) fn collect<R>(f: impl FnOnce() -> R) -> (R, Hits) {
 /// runs recorded.
 ///
 /// [`observe`](Self::observe) counts the hits of every simulated run inside it on this
-/// thread, including each case [`Replay::run`](super::Replay::run) runs in fresh
+/// thread, including each case `Replay::run` runs in fresh
 /// processes, and [`verify`](Self::verify) fails naming each expected site no run hit, so a
 /// refactor that leaves a recovery branch dead fails the sweep instead of quietly testing
 /// less.
@@ -112,7 +112,7 @@ impl Assertions {
 	/// Run `f`, counting the hits of every simulated run it makes on this thread.
 	///
 	/// In-process hits count even if `f` catches a run's panic. Only passing
-	/// [`Replay`](super::Replay) cases return hits to this thread.
+	/// `Replay` cases return hits to this thread.
 	pub fn observe<R>(&mut self, f: impl FnOnce() -> R) -> R {
 		let (output, hits) = collect(f);
 		for (site, count) in hits {

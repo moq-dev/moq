@@ -3693,7 +3693,7 @@ impl TrackState {
 		// settled for good, and one that cannot ends rather than forgo a promise.
 		if swept
 			&& paid < cap
-			&& let Backend::Cached(c) = &mut self.backend
+			&& let Backend::Cached(c) = &mut *self.backend
 			&& c.eviction.debt > 0
 		{
 			self.cache.owe_readers(&mut c.eviction.debt);

@@ -12052,6 +12052,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -15435,6 +15436,7 @@ rec {
           {
             name = "crossbeam-epoch";
             packageId = "crossbeam-epoch";
+            optional = true;
           }
           {
             name = "futures";
@@ -15451,6 +15453,7 @@ rec {
           {
             name = "libc";
             packageId = "libc";
+            optional = true;
             target =
               { target, features }:
               (
@@ -15458,6 +15461,18 @@ rec {
                 || ("android" == target."os" or null)
                 || ("apple" == target."vendor" or null)
               );
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                || ("android" == target."os" or null)
+                || ("apple" == target."vendor" or null)
+              );
+            features = [ "time" ];
           }
           {
             name = "rand";
@@ -15510,6 +15525,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "manual"
@@ -15544,6 +15560,7 @@ rec {
         ];
         features = {
           "async" = [ "macros" ];
+          "default" = [ "unsafe" ];
           "macros" = [ "dep:kio-macros" ];
           "manual" = [ "runtime" ];
           "runtime" = [ "dep:tokio" ];
@@ -15558,6 +15575,10 @@ rec {
             "dep:serde_json"
             "dep:tempfile"
           ];
+          "unsafe" = [
+            "dep:crossbeam-epoch"
+            "dep:libc"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -15568,6 +15589,7 @@ rec {
           "runtime"
           "serde"
           "sim"
+          "unsafe"
         ];
       };
       "kio-macros" = rec {
@@ -15642,6 +15664,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "macros" ];
           }
           {
@@ -15662,6 +15685,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "manual"
               "runtime"
@@ -15686,12 +15710,15 @@ rec {
             "kio/async"
             "kio/runtime"
           ];
+          "default" = [ "unsafe" ];
+          "unsafe" = [ "kio/unsafe" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "async"
           "default"
           "test-support"
+          "unsafe"
         ];
       };
       "kla" = rec {
@@ -15993,6 +16020,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "rand";
@@ -16130,6 +16158,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "kongest";
@@ -16315,6 +16344,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -16594,6 +16624,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -17684,6 +17715,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -17867,6 +17899,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -18201,6 +18234,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "serde" ];
           }
           {
@@ -18427,6 +18461,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -18549,6 +18584,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -18702,6 +18738,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19058,6 +19095,7 @@ rec {
             name = "kio";
             packageId = "kio";
             optional = true;
+            usesDefaultFeatures = false;
           }
           {
             name = "notify";
@@ -19255,6 +19293,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "moq-net";
@@ -19361,6 +19400,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19529,6 +19569,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19659,6 +19700,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19848,6 +19890,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19916,6 +19959,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "moq-net";
@@ -20081,6 +20125,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -20304,6 +20349,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "macros" ];
           }
           {
@@ -20331,6 +20377,7 @@ rec {
           {
             name = "slab";
             packageId = "slab";
+            optional = true;
           }
           {
             name = "thiserror";
@@ -20357,6 +20404,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "manual"
               "runtime"
@@ -20419,11 +20467,17 @@ rec {
           ];
           "async" = [
             "dep:futures"
+            "dep:slab"
             "kio/async"
             "kio/runtime"
             "kixel-net/async"
           ];
+          "default" = [ "unsafe" ];
           "test-support" = [ "kixel-net/test-support" ];
+          "unsafe" = [
+            "kio/unsafe"
+            "kixel-net/unsafe"
+          ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
@@ -20431,6 +20485,7 @@ rec {
           "async"
           "default"
           "test-support"
+          "unsafe"
         ];
       };
       "moq-net-tests" = rec {
@@ -20575,6 +20630,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "runtime"
               "serde"
@@ -20925,6 +20981,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21042,6 +21099,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21168,6 +21226,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -21246,6 +21305,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21312,6 +21372,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21454,6 +21515,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -21778,6 +21840,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -21944,6 +22007,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
             features = [
               "async"
@@ -22281,6 +22345,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -22726,6 +22791,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -23629,6 +23695,7 @@ rec {
           "memoffset"
           "net"
           "socket"
+          "time"
           "uio"
         ];
       };
@@ -41541,6 +41608,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -62575,6 +62643,36 @@ rec {
             ];
           }
           {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
             name = "nom";
             packageId = "nom 7.1.3";
             rename = "nom-15128469a54ed75a";
@@ -64090,6 +64188,36 @@ rec {
             features = [
               "net"
               "os-ext"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
             ];
           }
           {

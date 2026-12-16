@@ -260,7 +260,7 @@ struct TrackEntry {
 	/// The group streams that arrived before the copy, while any wait. Parked groups hold
 	/// group writers, which reach the whole track model: the cell proves `Send` once here, so
 	/// the session driver's proof stays within the default recursion limit.
-	parked: Option<SendCell<kio::Producer<Parked>>>,
+	parked: Option<kio::Producer<SendCell<Parked>>>,
 	/// The groups received so far, so the subscription's end can wait for the ones owed.
 	tail: kio::Producer<Tail>,
 	/// Lite-05/06: where the feed starts, from SUBSCRIBE_START.
@@ -461,7 +461,7 @@ impl TrackEntry {
 
 	/// Park a group stream whose `hdr` arrived before the copy, opening its [`Reading`] now so
 	/// its key is accounted for in the tail even if reset or evicted before `TRACK_INFO` lands.
-	fn park(&mut self, hdr: &lite::Group, now: crate::clock::Instant) -> (kio::Consumer<Parked>, u64) {
+	fn park(&mut self, hdr: &lite::Group, now: crate::clock::Instant) -> (kio::Consumer<SendCell<Parked>>, u64) {
 		let reading = Reading::open(&self.tail, Some(hdr.key), now);
 		let parked = self.parked.get_or_insert_with(Default::default);
 		let ticket = match parked.write() {
@@ -1718,7 +1718,7 @@ impl GroupRecv {
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
-		let parked: Option<(kio::Consumer<Parked>, u64)> = {
+		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
 			let mut subs = self.subscriber.subscribes.lock();
 			match subs.get_mut(&hdr.subscribe) {
 				Some(entry) if !entry.is_ready() => {
@@ -2955,10 +2955,11 @@ struct SourceServe {
 	route: Option<kio::Consumer<()>>,
 	// A dedicated close-watch handle, since each pending operation needs its own.
 	closed: Transport,
-	tracks: kio::Tasks<TrackServeRun>,
+	// Prove these nested tasks separately from the session's source task set.
+	tracks: SendCell<kio::Tasks<TrackServeRun>>,
 	/// Answers the datagram tracks consumers ask the source for.
 	datagram_requests: crate::broadcast::DatagramRequests,
-	datagrams: kio::Tasks<DatagramServe>,
+	datagrams: SendCell<kio::Tasks<DatagramServe>>,
 	// The source ended: no more track requests will arrive.
 	ended: bool,
 	/// Answers listings of the source with the peer's TRACKS.
@@ -3132,8 +3133,8 @@ impl SourceServe {
 			dynamic: minted.handlers.tracks,
 			route: minted.route,
 			closed,
-			tracks: kio::Tasks::new(),
-			datagrams: kio::Tasks::new(),
+			tracks: SendCell::default(),
+			datagrams: SendCell::default(),
 			ended: false,
 		}
 	}

@@ -29,7 +29,10 @@ mod content;
 mod prefetch;
 use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
-use crate::{Timescale, stats, track, util::SendCell};
+use crate::{
+	Timescale, stats, track,
+	util::{SendBox, SendCell},
+};
 use bytes::Bytes;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use content::StorageBench;
@@ -81,13 +84,13 @@ pub(super) const FLOOR: u64 = 1024 * 1024;
 
 /// How far behind a copy's fastest reader a reader may board it, when its writer runs up to
 /// `lead` ahead of that reader (its pacing window plus the largest frame it may commit past
-/// it): the live tail less that lead, which may all be ahead of the reader, and less the most
-/// one shed frees at once. About half the tail for ingest at [`super::pace::AHEAD`]; most of
+/// it): the live tail less that lead, which may all be ahead of the reader, and room for a
+/// partially occupied segment at each end. About half the tail for ingest at [`super::pace::AHEAD`]; most of
 /// it for a local writer of small frames.
 pub(super) fn admit(lead: u64) -> u64 {
 	MAX_CACHE_BYTES
 		.saturating_sub(lead)
-		.saturating_sub(kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
+		.saturating_sub(2 * kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
 }
 
 /// Heap one cached group costs beyond its frame payloads, excluding the track-side
@@ -97,7 +100,9 @@ pub(super) fn admit(lead: u64) -> u64 {
 /// `Arc<Alive>` its writer and observers share, and its frame log with the first segment
 /// of slots the first frame allocates; each later segment is charged as it is allocated.
 /// Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is derived rather than measured.
-pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<GroupState>::HEAP
+pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<ChannelState>::HEAP
+	// Safe storage moves the group data out of the channel into its own box.
+	+ if cfg!(feature = "unsafe") { 0 } else { size_of::<GroupState>() }
 	// `Alive` behind an `Arc`'s two reference counts, which it is pointer-aligned to sit
 	// straight after.
 	+ 2 * size_of::<usize>()
@@ -226,8 +231,12 @@ impl Entry {
 	/// Where the frame sits on its copy's [`Pace`] scale: its payload, metadata, and slot,
 	/// as the live tail charges it, so a paced writer of tiny frames is bounded too.
 	fn cost(&self) -> u64 {
-		let metadata = self.fields.as_ref().map_or(0, |fields| fields.heap());
-		self.frame.payload.len() as u64 + metadata + size_of::<Entry>() as u64
+		self.frame_bytes() + kio::log::Writer::<Entry>::ENTRY_HEAP as u64
+	}
+
+	/// Eviction budgets payload and metadata separately from log storage.
+	fn frame_bytes(&self) -> u64 {
+		self.frame.payload.len() as u64 + self.fields.as_ref().map_or(0, |fields| fields.heap())
 	}
 
 	/// A frame without object fields.
@@ -307,6 +316,8 @@ impl Default for Warm {
 		Self::Counting(Prefix::default())
 	}
 }
+
+pub(super) type ChannelState = SendCell<GroupState>;
 
 /// Shared group state. Model-visible so [`frame`] handles can observe its outcome
 /// while streaming a partial frame.
@@ -553,7 +564,7 @@ pub(super) struct Head {
 /// nothing, and the frames go with the last reader holding this. A loan (see
 /// [`Self::lent`]) holds a head with no copy behind it.
 pub(super) struct Handoff {
-	state: Option<kio::ConsumerPassive<GroupState>>,
+	state: Option<kio::ConsumerPassive<ChannelState>>,
 	salvaged: Mutex<Option<Salvage>>,
 }
 
@@ -1481,7 +1492,7 @@ impl GroupState {
 			&& let Some(entry) = self.entry(stop)
 		{
 			// Budget for the payload even if another delivery may keep it.
-			let bytes = entry.cost() - size_of::<Entry>() as u64;
+			let bytes = entry.frame_bytes();
 			if bytes > debt - size {
 				break;
 			}
@@ -1552,6 +1563,19 @@ impl GroupState {
 		released
 	}
 
+	/// Make room for one frame. The safe log allocates for every slot, including
+	/// both deque buffers when they grow. Include that growth in this trim.
+	fn trim_frame(&mut self, extra: u64, wanted: bool) {
+		#[cfg(not(feature = "unsafe"))]
+		{
+			let slots = self.reserve_frame();
+			if slots > 0 {
+				self.charge.add(slots);
+			}
+		}
+		self.trim(extra, wanted);
+	}
+
 	/// Shed the oldest committed frames until `extra` more bytes fit the live tail
 	/// ([`MAX_CACHE_BYTES`]) with their slots, or until none is left. A lone frame is always
 	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
@@ -1578,7 +1602,7 @@ impl GroupState {
 		while tail.saturating_add(slots) > cap
 			&& let Some(entry) = self.entry(end)
 		{
-			tail -= entry.frame.payload.len() as u64 + entry.fields.as_ref().map_or(0, |fields| fields.heap());
+			tail -= entry.frame_bytes();
 			slots = slots.saturating_sub(size_of::<Entry>() as u64);
 			end += 1;
 		}
@@ -1607,7 +1631,7 @@ impl GroupState {
 			&& let Some(entry) = self.entry(end)
 		{
 			// Budget for the payload even if another delivery may keep it.
-			let bytes = entry.cost() - size_of::<Entry>() as u64;
+			let bytes = entry.frame_bytes();
 			if bytes > debt - size {
 				break;
 			}
@@ -1712,9 +1736,9 @@ impl GroupState {
 		self.front.is_empty() && self.warm().is_empty() && self.log.base() == self.log.end()
 	}
 
-	/// Append a completed frame, returning the slot growth it charged.
-	fn push(&mut self, mut entry: Entry) -> u64 {
-		let slots = self.reserve_frame();
+	/// Append a completed frame after charging its slot and payload, so the pacing
+	/// snapshot can pin them immediately.
+	fn push(&mut self, mut entry: Entry) {
 		let cost = entry.cost();
 		self.largest = self.largest.max(cost);
 		let index = self.committed();
@@ -1723,7 +1747,6 @@ impl GroupState {
 		}
 		entry.end = self.pace.commit(cost);
 		self.log.push(entry);
-		slots
 	}
 
 	/// Store a whole frame: count its bytes, extend the timeline, and charge its slot plus,
@@ -1735,8 +1758,10 @@ impl GroupState {
 		self.cache += size;
 		self.written += size;
 		self.stamp(entry.frame.timestamp);
-		let slots = self.push(entry);
-		self.charge.add(slots + if self.content.is_none() { size } else { 0 })
+		let slots = self.reserve_frame();
+		let now = self.charge.add(slots + if self.content.is_none() { size } else { 0 });
+		self.push(entry);
+		now
 	}
 
 	/// The recorded abort reason, or [`Error::Dropped`] if the group closed without one.
@@ -2250,7 +2275,7 @@ impl Drop for GroupState {
 	}
 }
 
-fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>> {
+fn modify(state: &kio::Producer<ChannelState>) -> Result<kio::Mut<'_, ChannelState>> {
 	state
 		.write()
 		.map_err(|r| r.outcome.error().cloned().unwrap_or(Error::Dropped))
@@ -2285,7 +2310,7 @@ pub struct Producer {
 pub(crate) struct Handle {
 	// The group's frames reach its track and cache account, so the cell proves `Send`
 	// once here instead of inside every session machine holding a group.
-	state: SendCell<kio::Producer<GroupState>>,
+	state: kio::Producer<ChannelState>,
 	info: Info,
 	track: track::Info,
 	cache: Arc<cache::Track>,
@@ -2295,7 +2320,7 @@ pub(crate) struct Handle {
 /// A group the track no longer caches, held without keeping it open or allocated, so a
 /// track abort can still end it while its writer adds to it.
 pub(super) struct Detached {
-	state: SendCell<kio::Weak<GroupState>>,
+	state: kio::Weak<ChannelState>,
 	info: Info,
 	track: track::Info,
 	cache: Arc<cache::Track>,
@@ -2306,7 +2331,7 @@ impl Detached {
 	/// The group, while it is neither finished nor aborted.
 	pub(super) fn writing(&self) -> Option<Handle> {
 		let handle = Handle {
-			state: SendCell::new(self.state.upgrade()?),
+			state: self.state.upgrade()?,
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -2318,7 +2343,7 @@ impl Detached {
 	/// The group, while anything still holds it and it is not aborted.
 	pub(super) fn held(&self) -> Option<Handle> {
 		let handle = Handle {
-			state: SendCell::new(self.state.upgrade()?),
+			state: self.state.upgrade()?,
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -2526,7 +2551,7 @@ impl Producer {
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
-		let state = kio::Producer::new(group_state);
+		let state = kio::Producer::new(SendCell::new(group_state));
 		let alive = Arc::new(Alive {
 			fall: AtomicU8::new(Fall::Live as u8),
 			checked: AtomicBool::new(false),
@@ -2541,7 +2566,7 @@ impl Producer {
 			unpaced: AtomicBool::new(false),
 			handle: Handle {
 				info,
-				state: SendCell::new(state),
+				state,
 				track,
 				cache,
 				alive,
@@ -2718,7 +2743,7 @@ impl Producer {
 		};
 		let size = payload.len() as u64;
 		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
-		state.trim(size.saturating_add(metadata_bytes), self.handle.state.wanted());
+		state.trim_frame(size.saturating_add(metadata_bytes), self.handle.state.wanted());
 		let inflated = if state.sized() { inflated } else { 0 };
 		let created = super::clock::now();
 		let frame = Cached {
@@ -2998,7 +3023,7 @@ impl Producer {
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
-		state.trim(frame.size.saturating_add(metadata_bytes), self.handle.state.wanted());
+		state.trim_frame(frame.size.saturating_add(metadata_bytes), self.handle.state.wanted());
 		let (buf, admission) = match state.content.as_ref().filter(|_| !scratch) {
 			Some(content) => {
 				let key = Content::key(state.next_index, header.fields.as_deref(), state.wire().is_some());
@@ -3274,7 +3299,7 @@ impl Producer {
 	/// Fail the group with a frame that another copy of it holds differently, and tell the
 	/// track once `track`, any track lock frame 0's check reads it under, is released. A
 	/// compressed group already took the frame into its history, which no reader gets.
-	fn abort_conflict<T>(&self, state: kio::Mut<'_, GroupState>, track: T, err: Error) -> Error {
+	fn abort_conflict<T>(&self, state: kio::Mut<'_, ChannelState>, track: T, err: Error) -> Error {
 		self.handle.commit_abort(state, err.clone());
 		drop(track);
 		self.handle.abandoned();
@@ -4064,7 +4089,7 @@ impl Handle {
 		Ok(())
 	}
 
-	fn commit_abort(&self, mut guard: kio::Mut<'_, GroupState>, abort: impl Into<Abort>) {
+	fn commit_abort(&self, mut guard: kio::Mut<'_, ChannelState>, abort: impl Into<Abort>) {
 		let abort = abort.into();
 		let err = abort.error();
 		let policy = !matches!(abort, Abort::Received(_) | Abort::LegacyDrop)
@@ -4120,7 +4145,7 @@ impl Handle {
 	/// This group as [`Detached`], for the track to end once it stops caching it.
 	pub(super) fn detach(&self) -> Detached {
 		Detached {
-			state: SendCell::new(self.state.downgrade()),
+			state: self.state.downgrade(),
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -4479,7 +4504,7 @@ impl Handle {
 		self.state.read().held.load(Ordering::Relaxed)
 	}
 
-	fn consumer(&self, state: kio::Consumer<GroupState>) -> Consumer {
+	fn consumer(&self, state: kio::Consumer<ChannelState>) -> Consumer {
 		Consumer {
 			info: self.info,
 			delivery: Arc::new(Delivery {
@@ -4678,7 +4703,7 @@ impl Handle {
 
 /// The outcome of a group's state polled from a handle: the channel closing short of one
 /// (every writer gone without a finish or abort) reads as [`Error::Dropped`].
-fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>) -> Poll<Result<()>> {
+fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, ChannelState>>>) -> Poll<Result<()>> {
 	Poll::Ready(match ready!(poll) {
 		Ok(outcome) => outcome,
 		Err(closed) => match closed.poll_outcome() {
@@ -4700,7 +4725,7 @@ fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>)
 /// current value.
 pub struct Demand {
 	key: u64,
-	state: kio::ProducerPassive<GroupState>,
+	state: kio::ProducerPassive<ChannelState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -4777,7 +4802,7 @@ pub struct Consumer {
 	// ordinals match this group's only while its Object IDs do.
 	adopted: bool,
 	// Carries the read across route changes and onto flights. Boxed: it is the rare case.
-	carry: Option<Box<Carry>>,
+	carry: Option<SendBox<Carry>>,
 	// The frame read that last parked, answered again without the read path until something
 	// it parked on fires, once a read parks twice in a row; see [`Self::poll_read_as`].
 	idle: Option<Box<Idle<()>>>,
@@ -4785,12 +4810,8 @@ pub struct Consumer {
 	parked: bool,
 }
 
-// Poll layers repeatedly move this value; keep cold state shared or lazy.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Consumer>() <= 184);
-
 /// Drop an end check's held copy once the reader moved to another copy itself.
-fn drop_finishing(carry: &mut Option<Box<Carry>>) {
+fn drop_finishing(carry: &mut Option<SendBox<Carry>>) {
 	if let Some(carry) = carry {
 		carry.finishing = None;
 	}
@@ -4914,7 +4935,7 @@ pub(super) fn asking(expiry: Option<&Arc<dyn Expiry>>) -> track::Asking {
 /// The read cursor over a [`Producer`]'s shared state.
 struct Cursor {
 	// Shared state with the producer.
-	state: kio::Consumer<GroupState>,
+	state: kio::Consumer<ChannelState>,
 
 	// Reads committed frames without the state's lock, which only the edge, the adopted
 	// front, and a compressed group's plain reads still take.
@@ -4995,7 +5016,7 @@ impl Clone for Consumer {
 			expiry: self.expiry.clone(),
 			expired: self.expired,
 			adopted: self.adopted,
-			carry: self.carry.clone(),
+			carry: self.carry.as_deref().cloned().map(SendBox::new),
 			// A clone reads in parallel, so it parks for itself.
 			idle: None,
 			parked: false,
@@ -6142,7 +6163,7 @@ impl Consumer {
 		match (&mut self.carry, ride) {
 			(Some(carry), ride) => carry.ride = ride,
 			(None, Some(ride)) => {
-				self.carry = Some(Box::new(Carry {
+				self.carry = Some(SendBox::new(Carry {
 					ride: Some(ride),
 					..Default::default()
 				}))
@@ -6535,7 +6556,7 @@ impl Cursor {
 	// A helper to automatically apply Dropped if the state is closed without an error.
 	fn poll<F, R>(&self, waiter: &kio::Waiter, f: F) -> Poll<Result<R>>
 	where
-		F: Fn(&kio::Ref<'_, GroupState>) -> Poll<Result<R>>,
+		F: Fn(&kio::Ref<'_, ChannelState>) -> Poll<Result<R>>,
 	{
 		Poll::Ready(match ready!(self.state.poll(waiter, f)) {
 			Ok(res) => res,

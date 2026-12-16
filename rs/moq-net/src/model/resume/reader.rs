@@ -41,7 +41,7 @@ pub(super) struct Reader {
 	pub(super) declared: Option<Position>,
 	/// What keys it in the [`Fold`]s it is folded into, unique within the process.
 	pub(super) id: u64,
-	pub(super) this: Weak<Mutex<Reader>>,
+	pub(super) this: Weak<ReaderLock>,
 	pub(super) route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
 	pub(super) subscription: track::Preferences,

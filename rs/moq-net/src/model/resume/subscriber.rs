@@ -4,7 +4,7 @@ use super::*;
 pub(in super::super) struct Subscriber {
 	/// Shared with the groups it hands out, so one stuck on a dead route can follow the
 	/// reader onto the next route without the reader polling for groups.
-	pub(super) reader: Arc<Mutex<Reader>>,
+	pub(super) reader: Arc<ReaderLock>,
 	pub(super) subscription: track::Preferences,
 	/// The group read that last parked, answered again without the walk until something it
 	/// parked on fires, once it first parks; see [`super::super::idle`].
@@ -40,7 +40,7 @@ impl Subscriber {
 /// their sources without waiting for the reader's next poll: a reader that demotes a track
 /// it has stopped reading would otherwise keep its old priority upstream.
 #[derive(Clone)]
-pub(in super::super) struct Mirror(pub(super) Weak<Mutex<Reader>>);
+pub(in super::super) struct Mirror(pub(super) Weak<ReaderLock>);
 
 impl Mirror {
 	pub(in super::super) fn sync(&self) {

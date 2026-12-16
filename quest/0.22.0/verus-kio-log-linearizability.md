@@ -13,7 +13,7 @@ Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 
 Implementation guidance:
 
-- Ensure `rs/kio/verify/Cargo.toml` keeps `feature = "unsafe"` enabled once [safe-model-storage-feature](/quest/0.22.x/safe-model-storage-feature.md) merges so Verus always verifies the lock-free log rather than the safe fallback.
+- Keep `feature = "unsafe"` enabled in `rs/kio/verify/Cargo.toml` so Verus checks the lock-free log.
 - Strengthen the ghost ledger invariant (`Ledger` / `SegmentView` in `rs/kio/src/log.rs` and `rs/kio/src/log/specs.rs`) so it couples `view.end`, the logical `shared.base` eviction frontier (distinct from the `head` segment pointer, since `evict(2)` on a segment spanning `1..3` advances `base` to `2` while `head` still starts at `1`), and the committed segment chain's `filled` counts and `next` links:
   - Every committed index `index` in `[base, view.end)` maps to a reachable segment in the chain whose `filled` covers `index`'s slot (so `append` cannot advance `end` before publishing `filled` and linking any new segment).
   - Track the monotonic logical `base` atomic in the ledger (separately from `head`) and prove on `Read::get(index) -> Result<Option<&T>, Evicted>` (`rs/kio/src/log.rs:1569`) that returning `Err(Evicted)` implies `index < base` at the read's linearization point, and returning `Ok(None)` implies `index >= end` at the read's linearization point.
@@ -28,4 +28,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove moq-net lock-free frame storage with Verus](/quest/0.22.0/verus-frame-storage.md) - sibling lock-free Verus proof
-- [Feature-gate unsafe model storage behind default = ["unsafe"] and test both paths natively](/quest/0.22.x/safe-model-storage-feature.md) - gates lock-free `kio::log` behind `feature = "unsafe"` while keeping Verus proofs on default features

@@ -204,9 +204,12 @@ impl Phase {
 	}
 }
 
+// Check Send once here. A reader points back to its route and all of its readers.
+type ReaderLock = crate::util::SendCell<Mutex<Reader>>;
+
 /// Every reader of a logical track, so a new copy subscribes them all as it is served:
 /// one that is not reading right now still gets what that copy delivers.
-type Readers = Arc<Mutex<Vec<Weak<Mutex<Reader>>>>>;
+type Readers = Arc<Mutex<Vec<Weak<ReaderLock>>>>;
 
 /// The front's side of a logical track: which copy serves it, and how it ends.
 ///
@@ -234,7 +237,7 @@ impl Producer {
 
 	/// The readers, or `None` until every one of `subscribers` is here: a subscription not
 	/// yet polled has demand but no reader.
-	fn readers(&self, subscribers: usize) -> Option<Vec<Arc<Mutex<Reader>>>> {
+	fn readers(&self, subscribers: usize) -> Option<Vec<Arc<ReaderLock>>> {
 		let readers: Vec<_> = self
 			.readers
 			.lock()
@@ -722,7 +725,7 @@ impl Consumer {
 		};
 		let window = mirrored_window(&mirrored);
 		let reader = Arc::new_cyclic(|this| {
-			Mutex::new(Reader {
+			ReaderLock::new(Mutex::new(Reader {
 				id: Reader::next_id(),
 				this: this.clone(),
 				route: self.clone(),
@@ -750,7 +753,7 @@ impl Consumer {
 				skips_view: None,
 				skips_queued: RangeSet::new(),
 				declared: None,
-			})
+			}))
 		});
 		// Subscribed to the serving copy at once, so groups it has now are the reader's
 		// even if the route changes before the first read, and to each copy after.

@@ -2641,7 +2641,7 @@ pub struct Producer {
 
 	// The origin's shared state: the route table, announce cursors, and the
 	// remotely-served fronts. Shared with every derived consumer.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 
 	// The cache pool inherited by broadcasts created under this origin (sessions
 	// mint their remote broadcasts with it). Unbounded by default.
@@ -2712,7 +2712,7 @@ impl Producer {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
 		let timers = Deadlines::new(Instant::ZERO);
-		let shared = SendCell::new(kio::Shared::new(OriginState::new(config.update_hold, config.standby)));
+		let shared = kio::Shared::new(SendCell::new(OriginState::new(config.update_hold, config.standby)));
 		let pool = config.pool.clone();
 		let producer = Self {
 			node: config.node.unwrap_or_else(|| crate::NodeId::random().into()),
@@ -2891,7 +2891,7 @@ impl Producer {
 			scope: OriginScope::empty(),
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
-			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
+			shared: kio::Shared::new(SendCell::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
 			// Direct session reads still cache groups, even with discovery disabled.
 			pool: Config::default().pool,
 			cache_duration: None,
@@ -3393,7 +3393,7 @@ impl Producer {
 /// and the advertise-only test helper.
 struct Announcing {
 	hop: Hop,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The absolute advertised prefix, which also keys the ingress announce counters.
 	requested: Path,
 	/// Where the route is filed in the table (see [`filed`]), each with how many segments
@@ -3995,7 +3995,7 @@ enum Retract {
 /// observe and sessions withdraw from their peers.
 #[must_use = "dropping an announcement retracts the route"]
 pub(crate) struct AnnounceProducer {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The table entries this advertisement created, by prefix and id. A prefix
 	/// remains unchanged; scopes only filter its visibility and requests.
 	entries: Vec<(Path, u64)>,
@@ -4608,7 +4608,7 @@ struct DriverState {
 	set: TaskSet,
 	/// The route table, announce cursors, and the remotely-served fronts, for
 	/// ending everything on drop.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// Cached completion so a poll after `Ready` doesn't re-poll the drained set.
 	done: bool,
 }
@@ -4763,7 +4763,7 @@ impl Drop for DriverState {
 /// Everything [`FrontServeRun`] owns, queued by [`Consumer::request`].
 struct FrontTask {
 	/// The route table the front selects from.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The broadcast the front serves.
 	broadcast: broadcast::Producer,
 	/// Absolute path of the front.
@@ -5274,7 +5274,7 @@ struct FrontServe {
 	horizon: Horizon,
 	path: Path,
 	broadcast: broadcast::Producer,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 }
 
 /// The copy of `key` a front's source serves: its metadata copy where it keeps one apart,
@@ -7146,7 +7146,7 @@ impl Selected {
 /// The lifetime of path requests while this peer still selects the held identity.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Selection {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	id: u64,
 	signal: kio::Consumer<Selected>,
@@ -7187,7 +7187,7 @@ impl Drop for Selection {
 /// Dropping it unregisters, which takes the table lock: never drop one while
 /// holding it.
 struct Watch {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	id: u64,
 	signal: kio::Consumer<Watched>,
@@ -7234,7 +7234,7 @@ struct SnapshotEntry {
 /// (see [`Routes::poll_synced`]) until this drops: once the session
 /// has inserted the announcements its peer counted, or it gave up on them.
 pub(crate) struct Snapshot {
-	shared: Option<SendCell<kio::Shared<OriginState>>>,
+	shared: Option<kio::Shared<SendCell<OriginState>>>,
 	prefix: Path,
 	id: u64,
 }
@@ -7263,13 +7263,13 @@ impl Drop for Snapshot {
 /// session fed into the origin asks its peer about the broadest such prefixes.
 /// Dropping it takes the table lock: never drop one while holding it.
 struct Interest {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	prefix: Path,
 }
 
 impl Interest {
 	/// Count `prefix` under the held table lock.
-	fn new(state: &mut OriginState, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path) -> Self {
+	fn new(state: &mut OriginState, shared: &kio::Shared<SendCell<OriginState>>, prefix: Path) -> Self {
 		state.add_interest(shared, &prefix);
 		Self {
 			shared: shared.clone(),
@@ -7327,7 +7327,7 @@ impl Listener {
 /// What a session asks its peer about, as it changes: the broadest prefixes
 /// readers of the origin want discovered, mapped onto the session's scope.
 pub(crate) struct Interests {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	id: u64,
 	queue: kio::Queue<InterestChange>,
 }
@@ -8207,7 +8207,7 @@ impl OriginState {
 	}
 
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
-	fn snapshot(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path, link: Link) -> Snapshot {
+	fn snapshot(&mut self, shared: &kio::Shared<SendCell<OriginState>>, prefix: Path, link: Link) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
 		if crate::path::wire_depth(&prefix) > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
@@ -8231,7 +8231,7 @@ impl OriginState {
 
 	/// Count the absolute `head` as a prefix readers want discovered, telling the
 	/// listeners when that changes the covering set.
-	fn add_interest(&mut self, shared: &SendCell<kio::Shared<OriginState>>, head: &Path) {
+	fn add_interest(&mut self, shared: &kio::Shared<SendCell<OriginState>>, head: &Path) {
 		let node = self.routes.root.reach(head.parts(), Below::INTEREST);
 		node.interests += 1;
 		if node.interests > 1 || self.listeners.is_empty() {
@@ -8250,7 +8250,7 @@ impl OriginState {
 	}
 
 	/// Undo one [`Self::add_interest`] of `head`.
-	fn remove_interest(&mut self, shared: &SendCell<kio::Shared<OriginState>>, head: &Path) {
+	fn remove_interest(&mut self, shared: &kio::Shared<SendCell<OriginState>>, head: &Path) {
 		let listening = !self.listeners.is_empty();
 		let narrower = self.routes.root.edit(head.parts(), Below::INTEREST, |node| {
 			node.interests -= 1;
@@ -8274,7 +8274,7 @@ impl OriginState {
 
 	/// Tell every listener the covering set of interests gained or lost the
 	/// absolute `prefix`.
-	fn emit(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: &Path, wanted: bool) {
+	fn emit(&mut self, shared: &kio::Shared<SendCell<OriginState>>, prefix: &Path, wanted: bool) {
 		let mut changes = Vec::new();
 		for listener in &self.listeners {
 			for relative in listener.asks(prefix) {
@@ -8298,7 +8298,7 @@ impl OriginState {
 	}
 
 	/// Register a [`Watch`] on the routes covering `path`.
-	fn watch(&mut self, shared: &SendCell<kio::Shared<OriginState>>, path: &Path) -> Watch {
+	fn watch(&mut self, shared: &kio::Shared<SendCell<OriginState>>, path: &Path) -> Watch {
 		let id = self.next_watch;
 		self.next_watch += 1;
 		let signal = self.routes.add_watch(path, id);
@@ -8358,7 +8358,7 @@ impl OriginState {
 	/// Register a cursor and replay the current best route per presented prefix.
 	fn register_cursor(
 		&mut self,
-		shared: &SendCell<kio::Shared<OriginState>>,
+		shared: &kio::Shared<SendCell<OriginState>>,
 		id: ConsumerId,
 		mut cursor: TableCursor,
 	) {
@@ -9168,7 +9168,7 @@ pub struct Consumer {
 
 	// The origin's shared state: the route table, announce cursors, and the
 	// remotely-served fronts.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 
 	// Egress stats context. Broadcasts handed out through this consumer (and any
 	// handle derived from them) are attributed to it (reads counted on the
@@ -10110,7 +10110,7 @@ pub struct Routes {
 	// One registration per table cursor feeding `state`: more than one when the
 	// consumer reads through a mount.
 	ids: Vec<ConsumerId>,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	root: Path,
 
 	// Pending updates queued for this cursor. Coalesced so a slow consumer
@@ -10224,7 +10224,7 @@ impl Routes {
 		cursors: Vec<TableCursor>,
 		state: kio::Producer<OriginConsumerState>,
 		stats: stats::Session,
-		shared: &SendCell<kio::Shared<OriginState>>,
+		shared: &kio::Shared<SendCell<OriginState>>,
 		timers: Deadlines,
 	) -> Self {
 		let mut ids = Vec::with_capacity(cursors.len());

@@ -305,7 +305,7 @@ impl Pace {
 		window.front = self
 			.read()
 			.max(self.front.load(Ordering::Acquire))
-			.max(size_of::<super::group::Entry>() as u64);
+			.max(kio::log::Writer::<super::group::Entry>::ENTRY_HEAP as u64);
 	}
 
 	/// Flush any partial batch at the end of a copy.

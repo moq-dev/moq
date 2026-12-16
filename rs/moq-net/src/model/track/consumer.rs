@@ -1053,7 +1053,7 @@ impl Consumer {
 			};
 			// Checked inside the poll: the front may attach routes while this read waits.
 			let mut attached = None;
-			let polled = state.poll(waiter, |state| match &state.backend {
+			let polled = state.poll(waiter, |state| match &*state.backend {
 				Backend::Routed(routes) => {
 					attached = Some(routes.clone());
 					Poll::Ready(())
@@ -1425,7 +1425,7 @@ pub struct Fetching {
 	// as one delivered group). Empty (no-op) for an untagged track.
 	pub(super) stats: stats::Scope,
 	// A front's logical track: fetched from whichever route serves it. Boxed: rare.
-	pub(super) resume: Option<Box<super::super::resume::Fetching>>,
+	pub(super) resume: Option<crate::util::SendBox<super::super::resume::Fetching>>,
 }
 
 impl Fetching {
@@ -1451,7 +1451,7 @@ impl Fetching {
 		}
 		let mode = {
 			let state = state.read();
-			match &state.backend {
+			match &*state.backend {
 				Backend::Routed(routes) => Mode::Routed(routes.clone()),
 				Backend::Cached(c) => Mode::Cached(c.fills.clone(), state.poll_fetch_cached(key, frames)),
 			}
@@ -1469,7 +1469,7 @@ impl Fetching {
 				result: None,
 				hit: None,
 				stats,
-				resume: Some(Box::new(resume.fetch_group(key, request, state))),
+				resume: Some(crate::util::SendBox::new(resume.fetch_group(key, request, state))),
 			},
 			Mode::Cached(fills, cached) => {
 				let result = match cached.is_pending() {
@@ -1554,7 +1554,7 @@ impl Fetching {
 		self.fills = None;
 		self.result = None;
 		self.hit = None;
-		self.resume = Some(Box::new(routes.fetch_group(
+		self.resume = Some(crate::util::SendBox::new(routes.fetch_group(
 			self.key,
 			FetchOptions {
 				options,

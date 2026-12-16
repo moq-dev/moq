@@ -96,6 +96,7 @@
 //! instant.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in the scale arithmetic's
 // proof (`model/time.rs`). Only Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]

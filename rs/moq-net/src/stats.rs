@@ -1800,7 +1800,7 @@ impl Handle {
 			wired: AtomicBool::new(false),
 		});
 		Session {
-			inner: Some(SendCell::new(Arc::new(SessionInner {
+			inner: Some(Arc::new(SendCell::new(SessionInner {
 				registry: self.stats.clone(),
 				endpoint,
 				started,
@@ -1842,7 +1842,7 @@ pub struct Wire {
 }
 
 struct WireInner {
-	session: SendCell<Arc<SessionInner>>,
+	session: Arc<SendCell<SessionInner>>,
 	counters: crate::transport::Wire,
 	last: Mutex<WireState>,
 }
@@ -1962,7 +1962,7 @@ pub struct Session {
 	/// The context and its wire counters reference each other, so every future
 	/// holding a context would repeat that recursive Send proof; [`SendCell`]
 	/// checks it once here.
-	inner: Option<SendCell<Arc<SessionInner>>>,
+	inner: Option<Arc<SendCell<SessionInner>>>,
 	/// The connection whose subscriptions the egress handles count for, which its bandwidth
 	/// allocator tells apart from other readers (see [`crate::track::Audience`]). Rides along here because this context
 	/// already reaches every handle a session reads through, counted or not.

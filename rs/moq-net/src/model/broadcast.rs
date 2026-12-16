@@ -107,8 +107,12 @@ impl Info {
 	}
 }
 
+// Pending requests can themselves lead back to broadcasts and their tracks.
+// Prove the graph once, before embedding it in the session's task sets.
+type BroadcastState = crate::util::SendCell<BroadcastData>;
+
 #[derive(Default)]
-struct BroadcastState {
+struct BroadcastData {
 	#[cfg(debug_assertions)]
 	reuse: track::Recent,
 	// Weak references for deduplication. Doesn't prevent track auto-close.

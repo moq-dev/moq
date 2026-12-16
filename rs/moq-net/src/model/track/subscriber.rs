@@ -2858,7 +2858,7 @@ impl Request {
 		if let Ok(mut state) = self.state.write() {
 			// What its copies declared skipped is billed to the logical track.
 			routes.bind_skips(&state.cache);
-			state.backend = Backend::Routed(routes);
+			*state.backend = Backend::Routed(routes);
 		}
 		self
 	}

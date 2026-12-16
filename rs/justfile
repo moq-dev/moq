@@ -155,10 +155,17 @@ macos-test:
 capture *args:
     bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@" -- -D warnings
 
-# kixel-net and moq-net without their `async` feature: the libs, tests, and (under CI_STRICT, as for `lint`) docs.
+# Isolate the poll-only model with both storage backends, including dev edges.
 no-async:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kixel-net -p moq-net --no-default-features --lib --tests
-    [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net -p moq-net --no-default-features --no-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash sh/local.sh bash sh/rs/net-tree.sh
+    for storage in --no-default-features --features=unsafe; do
+        CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kio -p kixel-net -p moq-net "$storage" --lib --tests
+        if [[ -n "${CI_STRICT:-}" ]]; then
+            RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio -p kixel-net -p moq-net "$storage" --no-deps
+        fi
+    done
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
@@ -320,7 +327,7 @@ features *shards:
     done
     finish
 
-# Compile and test the explicit-time model without async helpers or sessions.
+# Test both storage backends, comparing native traces, and run safe sessions.
 [positional-arguments]
 net-features *args:
     bash sh/rs/net-features.sh "$@"
@@ -330,11 +337,13 @@ coroutines:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
-    run bash sh/rs/coroutines.sh kio -- --no-default-features --features macros,runtime,manual,serde
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --no-default-features --features macros,runtime,manual,serde
-    run bash sh/rs/coroutines.sh kixel-net -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-net -- --no-default-features
+    for storage in --no-default-features --features=unsafe; do
+        run bash sh/rs/coroutines.sh kio -- "$storage" --features macros,runtime,manual,serde
+        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps "$storage" --features macros,runtime,manual,serde
+        run bash sh/rs/coroutines.sh kixel-net -- "$storage"
+        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps "$storage"
+        run bash sh/rs/coroutines.sh moq-net -- "$storage"
+    done
     run bash sh/rs/coroutines.sh moq-json -- --no-default-features
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features
     run bash sh/rs/coroutines.sh hang -- --no-default-features

@@ -17,7 +17,8 @@
 //! push and pop sides.
 //!
 //! [`log`] is an append-only log whose readers take committed entries by index
-//! without a lock, for fan-out state paired with a channel that parks them.
+//! without a lock by default. Disable the `unsafe` feature to use a mutex and
+//! reference-counted entries throughout the log instead.
 //!
 //! [`Bridge`] lets many waiters poll one `Context`-based handle, the inverse of [`Park`].
 //!
@@ -51,6 +52,7 @@
 //! Release builds compile none of it.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
 // Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
@@ -73,6 +75,7 @@ mod waiter;
 
 pub mod clock;
 pub mod coop;
+#[cfg_attr(not(feature = "unsafe"), path = "log/safe.rs")]
 pub mod log;
 #[cfg(feature = "model")]
 pub mod model;

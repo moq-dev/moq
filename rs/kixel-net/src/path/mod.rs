@@ -401,6 +401,9 @@ impl Path {
 	/// The path as a string, with no leading or trailing slash.
 	pub fn as_str(&self) -> &str {
 		match &self.0 {
+			#[cfg(not(feature = "unsafe"))]
+			Repr::Inline { len, buf } => std::str::from_utf8(&buf[..*len as usize]).expect("inline path is UTF-8"),
+			#[cfg(feature = "unsafe")]
 			// SAFETY: `Repr::copy_bounded` and `concat` fill `buf[..len]` only from whole `&str`s
 			// and an ASCII `/`, so those bytes are valid UTF-8.
 			Repr::Inline { len, buf } => unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) },

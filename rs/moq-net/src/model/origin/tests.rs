@@ -6920,7 +6920,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 #[test]
 fn refusing_route_requests_wakes_after_unlocking() {
 	struct Reenter {
-		table: SendCell<kio::Shared<OriginState>>,
+		table: kio::Shared<SendCell<OriginState>>,
 		server: kio::Shared<ServeState>,
 		woken: AtomicBool,
 	}

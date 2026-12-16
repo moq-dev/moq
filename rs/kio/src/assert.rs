@@ -11,7 +11,7 @@
 ///
 /// Panics at the call site with `site`, the condition, and any further `format!` arguments
 /// when `cond` is false. A simulated run fails even if the task catches the panic.
-/// [`run`](crate::clock::sim::run) prints its seed and a [`Replay`](crate::clock::sim::Replay)
+/// [`run`](crate::clock::sim::run) prints its seed and a `Replay`
 /// case prints the replay command. Outside a run, the caller must propagate the panic
 /// (for example by checking a spawned task's result) for the test to fail.
 ///

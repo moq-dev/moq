@@ -101,8 +101,8 @@ select_packages() {
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
         [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
-        # The gate's Send-depth proof of moq-net's session driver is this script.
-        sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # Both checks run when moq-net is selected.
+        sed -nE 's#^sh/rs/(send-depth|net-tree)\.sh$#moq-net#p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.

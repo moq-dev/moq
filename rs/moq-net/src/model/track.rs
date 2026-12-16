@@ -968,13 +968,15 @@ pub(crate) struct TrackState {
 	deferred: Vec<kio::WaiterList>,
 
 	// Cached group state or a front's routed track backend.
-	backend: Backend,
+	// Both backends can lead back to a track through groups, routes and
+	// subscriptions. Check this cycle once, outside the session task graph.
+	backend: crate::util::SendCell<Backend>,
 }
 
 impl TrackState {
 	/// The front's routes if this is a routed logical track.
 	fn routes(&self) -> Option<&super::resume::Consumer> {
-		match &self.backend {
+		match &*self.backend {
 			Backend::Routed(routes) => Some(routes),
 			Backend::Cached(_) => None,
 		}
@@ -982,7 +984,7 @@ impl TrackState {
 
 	/// The cached state if this is a cached track, or `None` for a routed logical track.
 	fn cache_ref(&self) -> Option<&CacheState> {
-		match &self.backend {
+		match &*self.backend {
 			Backend::Cached(state) => Some(state),
 			Backend::Routed(_) => None,
 		}
@@ -990,7 +992,7 @@ impl TrackState {
 
 	/// Mutable cached state if this is a cached track, or `None` for a routed logical track.
 	fn cache_mut(&mut self) -> Option<&mut CacheState> {
-		match &mut self.backend {
+		match &mut *self.backend {
 			Backend::Cached(state) => Some(state),
 			Backend::Routed(_) => None,
 		}

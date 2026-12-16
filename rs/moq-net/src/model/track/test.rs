@@ -26259,6 +26259,9 @@ async fn canonical_activation_preserves_inflight_delivery_ownership() {
 			));
 			let frame = second_read.read_frame().await.unwrap().unwrap();
 			assert_eq!(frame.payload.as_ref(), &[4; 1024]);
+			assert_eq!(early.as_ref(), &frame.payload[..512]);
+			// Only the lock-free backend lends the unfinished segment to readers.
+			#[cfg(feature = "unsafe")]
 			assert_eq!(
 				early.as_ptr(),
 				frame.payload.as_ptr(),
@@ -26285,6 +26288,8 @@ async fn canonical_activation_preserves_inflight_delivery_ownership() {
 				Duration::from_millis(10)
 			);
 			assert_eq!(original_copy.payload.as_ptr(), later_copy.payload.as_ptr());
+			assert_eq!(early.as_ref(), &later_copy.payload[..512]);
+			#[cfg(feature = "unsafe")]
 			assert_eq!(early.as_ptr(), later_copy.payload.as_ptr());
 			assert_eq!(streaming.read_chunk().await.unwrap().unwrap().as_ref(), &[4; 512]);
 		}
@@ -26573,6 +26578,8 @@ async fn canonical_owner_follows_an_evicted_streaming_frame_reader() {
 	live.write(vec![4; 512]).unwrap();
 	let mut streaming = reader.next_frame().await.unwrap().unwrap();
 	let first = streaming.read_chunk().await.unwrap().unwrap();
+	assert_eq!(first.as_ref(), &[4; 512]);
+	#[cfg(feature = "unsafe")]
 	let original = first.as_ptr() as usize;
 	drop(first);
 	let mut head = producer
@@ -26622,6 +26629,10 @@ async fn canonical_owner_follows_an_evicted_streaming_frame_reader() {
 	let refill = refill.finish().unwrap();
 	let refill = refill.finish().unwrap();
 	let complete = refill.consume().with_range(4..).read_frame().await.unwrap().unwrap();
+	// A safe partial read owns its copy. Both backends share the canonical row.
+	let (rows, bytes, _) = identity.upgrade().unwrap().cost();
+	assert_eq!((rows, bytes), (1, 1024));
+	#[cfg(feature = "unsafe")]
 	assert_eq!(
 		complete.payload.as_ptr() as usize,
 		original,
@@ -27365,6 +27376,7 @@ fn pool_debt_sheds_a_flight() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	// A read held open elsewhere in the process stalls the log's deferred frees, which
 	// must not stall what the pool counts as freed.
+	#[cfg(feature = "unsafe")]
 	let _read = crossbeam_epoch::pin();
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
 	let producer = Producer::new(
@@ -27491,6 +27503,7 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	// A read held open elsewhere in the process stalls the log's deferred frees, which
 	// must not stall what the pool counts as freed.
+	#[cfg(feature = "unsafe")]
 	let _read = crossbeam_epoch::pin();
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
 	let producer = Producer::new(

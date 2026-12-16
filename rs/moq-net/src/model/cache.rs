@@ -2379,9 +2379,16 @@ impl Footprint {
 		} else if was_reading {
 			window.released = window.billed;
 		}
-		let class = Part::Content.class(self.content.load(Ordering::Relaxed), track.edges.bounded());
+		let content = self.content.load(Ordering::Relaxed);
+		let class = Part::Content.class(content, track.edges.bounded());
+		// Pacing prices slots conservatively. Only retained bytes can move between pool counters.
+		let retained = content & BYTES;
 		let bytes = if self.slot() && window.readers > 0 && class != Class::Pinned {
-			window.written.saturating_sub(window.front).min(super::pace::AHEAD)
+			window
+				.written
+				.saturating_sub(window.front)
+				.min(super::pace::AHEAD)
+				.min(retained)
 		} else {
 			0
 		};
@@ -2437,7 +2444,11 @@ impl Footprint {
 	/// Count `n` fewer content bytes, no more than it holds.
 	fn sub(&self, track: &Track, n: u64) {
 		let (prior, taken) = Self::take(&self.content, n);
-		Self::tally(track, Part::Content, prior, taken, false);
+		if taken > 0 {
+			// Return displaced bytes before debiting the hold or floor they came from.
+			self.update_window(track, |_| {});
+			Self::tally(track, Part::Content, prior, taken, false);
+		}
 	}
 
 	/// Count `n` more fixed bytes.

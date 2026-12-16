@@ -113,7 +113,7 @@ The seed alone does not cover the code under test's other randomness: std's
 `HashMap` and `HashSet` iteration order, tokio's `select!` branch order, and
 counters that earlier runs in the same process advanced. For a failing seed
 that replays exactly, poll for poll, run each case through `sim::Replay`
-(Linux with glibc):
+(Linux with glibc, with the default `unsafe` feature enabled):
 
 ```rust
 kio::clock::sim::replayable!();

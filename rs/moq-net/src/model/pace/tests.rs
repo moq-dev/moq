@@ -584,3 +584,26 @@ fn the_slowest_forgets_a_leaving_cursor_at_once() {
 	pace.leave(&fast);
 	assert_eq!(pace.slowest(), None);
 }
+
+/// A reader boarding at the admission boundary keeps its next frame even if the
+/// writer immediately fills the entire window ahead of the fastest reader.
+#[test]
+fn an_admitted_reader_survives_a_full_window() {
+	let mut group = group::Info { start: 0 }.produce_untimed();
+	let handle = group.handle();
+	let mut fast = group.consume();
+	let first = group.consume();
+	let payload = Bytes::from_static(&[0; 1024]);
+	let frame = || Frame::new(crate::Timestamp::unscaled(0), payload.clone());
+	while handle.admits(&first) {
+		group.write_frame(frame()).unwrap();
+		read(&mut fast);
+	}
+	let mut rider = group.consume();
+	rider.skip_to(1);
+	assert!(handle.admits(&rider));
+	while group.poll_paced(&kio::Waiter::noop(), 0, AHEAD).is_ready() {
+		group.write_frame(frame()).unwrap();
+	}
+	read(&mut rider);
+}

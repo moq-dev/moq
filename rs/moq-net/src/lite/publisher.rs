@@ -2387,7 +2387,7 @@ enum SubscribeServe {
 	},
 	/// The track finished: draining the in-flight group streams before the FIN.
 	Drain {
-		children: kio::Tasks<GroupServe>,
+		children: SendCell<kio::Tasks<GroupServe>>,
 		/// The subscription's demand lasts until its groups drain. A relay cancels its
 		/// upstream subscription once nobody subscribes, and the publisher then resets
 		/// every group still on the wire. `None` only in passing between states.
@@ -4457,7 +4457,7 @@ struct TrackRun {
 	/// Refill by rank until the cache drains after a group gives way.
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
-	children: kio::Tasks<GroupServe>,
+	children: SendCell<kio::Tasks<GroupServe>>,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
 	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
@@ -4628,7 +4628,7 @@ impl TrackRun {
 			opening: None,
 			cursor: Cursor::default(),
 			gave_way: false,
-			children: kio::Tasks::new(),
+			children: SendCell::default(),
 			idle: None,
 			waited_on_children: false,
 			datagrams: None,

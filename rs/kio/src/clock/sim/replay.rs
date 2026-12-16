@@ -20,17 +20,16 @@ use std::{
 	fmt,
 	fs::File,
 	hash::BuildHasher,
-	io::{BufWriter, Write},
 	marker::PhantomData,
 	panic::Location,
 	path::{Path, PathBuf},
 	process::Command,
-	sync::{Arc, Mutex},
+	sync::Arc,
 };
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{assertions::Hits, schedule::Config};
+use super::{Trace, assertions::Hits, schedule::Config};
 
 /// Names the case file a process runs. Set, the process runs that one case and exits.
 const CASE: &str = "KIO_SIM_CASE";
@@ -123,26 +122,6 @@ fn seed_thread(seed: u64) {
 /// seeded alike only when std's keys come from the case seed.
 fn first_hash() -> u64 {
 	std::hash::RandomState::new().hash_one(0u64)
-}
-
-/// A replica's schedule: each poll, wake, spawn, and time step, and the case's own notes.
-pub(super) struct Trace(Mutex<BufWriter<File>>);
-
-impl Trace {
-	fn create(path: &Path) -> Self {
-		let file = File::create(path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
-		Self(Mutex::new(BufWriter::new(file)))
-	}
-
-	pub(super) fn line(&self, line: fmt::Arguments<'_>) {
-		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		writeln!(out, "{line}").expect("write a kio::clock::sim replay trace");
-	}
-
-	pub(super) fn flush(&self) {
-		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		out.flush().expect("flush a kio::clock::sim replay trace");
-	}
 }
 
 /// Runs a test's cases each in fresh processes of the test binary, so a failing case

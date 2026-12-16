@@ -7,7 +7,7 @@ use super::*;
 pub(in super::super) struct Recover {
 	pub(super) key: u64,
 	/// The reader it was handed out to, followed onto each new route; `None` for a fetch.
-	pub(super) reader: Option<Weak<Mutex<Reader>>>,
+	pub(super) reader: Option<Weak<ReaderLock>>,
 	/// The route, watched for [`Self::wants`]: every read of the group that parks asks it
 	/// whether the route moved past [`Self::generation`]. Moving that generation any other
 	/// way resets the watch, or a read would skip the move.

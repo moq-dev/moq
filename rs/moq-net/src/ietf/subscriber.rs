@@ -719,13 +719,13 @@ impl RangeWriter {
 
 /// A group FETCH's entry in [`State::group_fetches`], removed when its request ends.
 struct GroupFetchEntry {
-	state: Lock<State>,
+	state: Lock<crate::util::SendCell<State>>,
 	fetch_id: RequestId,
 	slot: kio::Producer<GroupFetch>,
 }
 
 impl GroupFetchEntry {
-	fn new(state: &Lock<State>, fetch_id: RequestId, slot: kio::Producer<GroupFetch>) -> Self {
+	fn new(state: &Lock<crate::util::SendCell<State>>, fetch_id: RequestId, slot: kio::Producer<GroupFetch>) -> Self {
 		state.lock().group_fetches.insert(fetch_id, slot.clone());
 		Self {
 			state: state.clone(),
@@ -1175,7 +1175,8 @@ pub(super) struct Subscriber {
 	// Local policy for what pulling from this peer costs, overriding whatever it
 	// declared. See `cluster::link_cost`.
 	cost: Option<u64>,
-	state: Lock<State>,
+	// Check the recursive subscription graph once, before it nests inside driver tasks.
+	state: Lock<crate::util::SendCell<State>>,
 	tasks: Tasks,
 	version: Version,
 	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
@@ -8659,12 +8660,12 @@ impl Head {
 impl Heading {
 	/// The group whose head the fill may still bring, or `None` once the head landed or
 	/// none is coming.
-	fn pending(&self, state: &Lock<State>) -> Option<Head> {
+	fn pending(&self, state: &Lock<crate::util::SendCell<State>>) -> Option<Head> {
 		self.read(state, None)
 	}
 
 	/// Ready once [`Self::pending`] no longer answers `head`.
-	fn poll_changed(&self, state: &Lock<State>, head: Head, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll_changed(&self, state: &Lock<crate::util::SendCell<State>>, head: Head, waiter: &kio::Waiter) -> Poll<()> {
 		match self.read(state, Some(waiter)) == Some(head) {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
@@ -8674,7 +8675,7 @@ impl Heading {
 	/// [`Self::pending`], registering `waiter` on the fill read before reading it, so a change
 	/// after the read still wakes it. The group only changes with the fill's state, and a
 	/// widening cancels the fill it replaces, which wakes a waiter on that one.
-	fn read(&self, state: &Lock<State>, waiter: Option<&kio::Waiter>) -> Option<Head> {
+	fn read(&self, state: &Lock<crate::util::SendCell<State>>, waiter: Option<&kio::Waiter>) -> Option<Head> {
 		// The state lock first, as SUBSCRIBE_OK takes it to name the group and serve the fill.
 		// Holding it across the read keeps a widening from swapping the fill in between.
 		let state = state.lock();

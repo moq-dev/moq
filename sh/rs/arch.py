@@ -38,7 +38,7 @@ RELAY_DEP_ALLOWLIST = {
     "qmux",
 }
 
-# Verus proof workspaces mirror their parent crate's non-optional dependencies.
+# Verus proof workspaces mirror their parent crate's default dependencies.
 VERUS_PAIRS = (
     ("rs/kio/Cargo.toml", "rs/kio/verify/Cargo.toml"),
     ("rs/moq-net/Cargo.toml", "rs/moq-net/verify-verus/Cargo.toml"),
@@ -155,8 +155,21 @@ def workspace_inheritance(root: Path, packages: list[tuple[Path, bool]]) -> list
     return errors
 
 
+def _defaults(manifest: dict) -> set[str]:
+    """Names, dependency activations and forwarded features reached from `default`."""
+    features = manifest.get("features", {})
+    active = set()
+    pending = list(features.get("default", []))
+    while pending:
+        name = pending.pop()
+        if name not in active:
+            active.add(name)
+            pending.extend(features.get(name, []))
+    return active
+
+
 def verus_sync(root: Path) -> list[str]:
-    """Verus proof manifests build with their parent crate's non-optional dependencies."""
+    """Verus proof manifests build with their parent crate's default dependencies."""
     errors: list[str] = []
     workspace_deps = tomllib.loads((root / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {})
     for main_rel, verus_rel in VERUS_PAIRS:
@@ -165,13 +178,25 @@ def verus_sync(root: Path) -> list[str]:
         if not (main_path.is_file() and verus_path.is_file()):
             errors.append(f"{main_rel} or {verus_rel} is missing; update VERUS_PAIRS")
             continue
-        main_tables = _dep_tables(tomllib.loads(main_path.read_text()))
-        verus_tables = _dep_tables(tomllib.loads(verus_path.read_text()))
+        main = tomllib.loads(main_path.read_text())
+        verus = tomllib.loads(verus_path.read_text())
+        defaults = _defaults(main)
+        if defaults != _defaults(verus):
+            errors.append(f"{verus_rel}: default features differ from {main_rel}")
+        enabled = {name.removeprefix("dep:").split("/")[0] for name in defaults}
+        main_tables = _dep_tables(main)
+        verus_tables = _dep_tables(verus)
         for target in sorted(set(main_tables) | set(verus_tables)):
             where = f" ({target})" if target else ""
-            required = {name: spec for name, spec in main_tables.get(target, {}).items() if not _optional(spec)}
+            required = {
+                name: spec
+                for name, spec in main_tables.get(target, {}).items()
+                if not _optional(spec) or name in enabled
+            }
             actual = {name: spec for name, spec in verus_tables.get(target, {}).items() if name != "vstd"}
-            if optional := sorted(name for name in set(required) & set(actual) if _optional(actual[name])):
+            if optional := sorted(
+                name for name in set(required) & set(actual) if _optional(actual[name]) and name not in enabled
+            ):
                 errors.append(f"{verus_rel}{where}: optional dependencies {main_rel} requires: {', '.join(optional)}")
             if missing := sorted(set(required) - set(actual)):
                 errors.append(f"{verus_rel}{where}: missing dependencies from {main_rel}: {', '.join(missing)}")

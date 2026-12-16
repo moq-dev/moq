@@ -16,26 +16,29 @@ verify = true
 name = "moq_net"
 path = "../src/lib.rs"
 
-# moq-net's non-optional dependencies, at its versions: the proof covers the default build.
+[features]
+default = ["unsafe"]
+unsafe = ["kio/unsafe", "kixel-net/unsafe"]
+
+# moq-net's default dependencies, at its versions: the proof covers the default build.
 [dependencies]
 arrayvec = "0.7"
 bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
-kio = { path = "../../kio", features = ["macros"] }
+kio = { path = "../../kio", default-features = false, features = ["macros"] }
 kixel-net = { path = "../../kixel-net", default-features = false }
 num_enum = "0.7"
 rand = "0.10.1"
 rangemap = "1.8"
 serde = { version = "1", features = ["derive"] }
-slab = "0.4.12"
 thiserror = "2"
 tracing = "0.1"
 url = "2"
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 
-# moq-net's features, which this package leaves off, the cfgs `cargo verus` sets, and
+# moq-net's remaining features, which this package leaves off, the cfgs `cargo verus` sets, and
 # `kani`, which only `cargo kani` sets but moq-net's sources name.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
