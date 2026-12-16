@@ -697,10 +697,10 @@ impl RecvStream {
 	}
 
 	/// Reserve the connection credit this stream holds while ingest stops reading it, returning
-	/// whether it may stop: not once the session's paused streams hold half its connection
-	/// window, nor on a transport that reports no window.
-	pub(crate) fn pause(&mut self) -> bool {
-		self.0.pause()
+	/// whether it may stop. A reopened shaped stream must fit its slot. All paused streams together
+	/// must fit half the connection window. A transport reporting no window cannot pause.
+	pub(crate) fn pause(&mut self, reopened: bool) -> bool {
+		self.0.pause(reopened)
 	}
 
 	/// Return the credit [`Self::pause`] reserved, as ingest reads the stream again.
@@ -925,7 +925,7 @@ trait ErasedRecv: Send + Sync {
 	fn shape(&mut self, room: Option<u64>, unsealed: u64);
 	fn shaper(&mut self) -> Shaper;
 	fn shaped(&mut self, window: u64);
-	fn pause(&mut self) -> bool;
+	fn pause(&mut self, reopened: bool) -> bool;
 	fn resume(&mut self);
 }
 
@@ -1209,7 +1209,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		}
 	}
 
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, reopened: bool) -> bool {
 		if self.held.is_some() {
 			return true;
 		}
@@ -1235,17 +1235,13 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		if shared.paused.load(Ordering::Acquire).saturating_add(least) > pacing.cap {
 			return false;
 		}
-		// A transport that shapes says what the stream holds; any other holds its full credit.
-		let credit = match unshaped {
-			true => None,
-			false => {
-				let allowance = self.allowance(&pacing);
-				Budgeted::set_window(self, allowance)
-			}
+		// A gate can close again over credit granted while nobody was owed the group.
+		// Shrinking the window cannot revoke that grant. Read on until it fits this slot.
+		let allowance = self.allowance(&pacing);
+		let charge = match Budgeted::set_window(self, allowance) {
+			Some(credit) if reopened && credit > allowance => return false,
+			credit => credit.unwrap_or(receive.stream).min(connection),
 		};
-		let charge = credit.unwrap_or(receive.stream).min(connection);
-		// Refused, it reads on and sheds, still holding only its shaped credit, so it may pause
-		// once others resume.
 		if !shared.reserve(charge, connection) {
 			return false;
 		}

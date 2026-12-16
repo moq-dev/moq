@@ -97,7 +97,7 @@ VARIABLES
     held,       \* whether a reader is owed it: "late" (none picked it up yet, and some cursor
                 \* admits it), "held", or "gone"
     \* history
-    refused     \* some pause was refused
+    refused     \* last refusal, by credit held relative to the slot allowance
 
 vars == <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, held, refused>>
 
@@ -110,13 +110,14 @@ vars == <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, he
 (*   hand:   units taken from a lease still out                            *)
 (*   msd:    the stream limit the peer was sent (`sent_max_stream_data`)   *)
 (*   due:    a `MAX_STREAM_DATA` is queued (`pending.max_stream_data`)     *)
+(*   unpaced: the writer has bypassed the gate or seen unlimited room     *)
 (*   win:    the window `set_window` last set, SW until then               *)
 (*   want, ready, leased (`filled`), ranked, unl (in `unlooked`), out:     *)
 (*           `Leased`'s flags                                              *)
 (*   rdr:    "reading", "evicted", or "stopped" (`Reader`)                 *)
 (***************************************************************************)
 Fresh == [arr |-> 0, filled |-> 0, taken |-> 0, rel |-> 0, hand |-> 0, msd |-> SW, due |-> FALSE,
-          win |-> SW, want |-> FALSE, ready |-> FALSE, leased |-> FALSE, ranked |-> FALSE,
+          win |-> SW, unpaced |-> FALSE, want |-> FALSE, ready |-> FALSE, leased |-> FALSE, ranked |-> FALSE,
           unl |-> FALSE, out |-> FALSE, rdr |-> "reading"]
 
 Unread(r) == r.arr - r.filled
@@ -230,9 +231,10 @@ Room(s, w) ==
 Shape(r, sl, room, unsealed) ==
     LET a == Allowance(sl)
         target == IF room = None THEN SW ELSE Min(Max(room, unsealed) + a, SW)
+        shaped == IF room = None THEN [r EXCEPT !.unpaced = TRUE] ELSE r
     IN IF target < r.win \/ target - r.win >= a \div 2
-       THEN Queue([r EXCEPT !.win = target])
-       ELSE r
+       THEN Queue([shaped EXCEPT !.win = target])
+       ELSE shaped
 
 \* The pace gate, `w` units in: at a frame's start the admit gate, counting the whole next
 \* frame; inside one, `Frame::poll_ready`, counting what of it is in. Open once no reader is
@@ -241,7 +243,7 @@ Paced(s, w) ==
     LET inside == w % FrameLen
         committed == w - inside
         partial == IF inside = 0 THEN FrameLen ELSE inside
-    IN held[s] # "gone" /\ rd[s] < committed /\ committed + partial - rd[s] > PaceWindow
+    IN rd[s] < committed /\ committed + partial - rd[s] > PaceWindow
 
 \* `Frame::unsealed` once `w` units of a frame are in: the rest of the segment being written.
 Unsealed(w) ==
@@ -249,7 +251,7 @@ Unsealed(w) ==
     IF inside = 0 /\ w > 0 THEN 0 ELSE Seg - (inside % Seg)
 
 \* `Budgeted::pause`'s charge: the credit the stream holds once shaped to its allowance.
-Charge(r) == Min(Credit(r), W)
+Charge(r) == Credit(r)
 
 Accept(s) ==
     /\ pc[s] = "new"
@@ -311,27 +313,29 @@ Step(s) ==
     /\ woken[s]
     /\ IF r.rdr = "evicted" \/ r.taken = Len
        THEN Stop(s)
-       ELSE IF sealed /\ Paced(s, wr[s])
+       ELSE IF sealed /\ Paced(s, wr[s]) /\ held[s] # "gone"
        THEN \* `Budgeted::pause`: reserve the credit the stream holds, or read on.
             IF charge[s] # None
             THEN Park(s) /\ UNCHANGED <<q, credited, shrink, stuckWaiting, charge, slot, wr, rd,
                                         held, refused>>
             ELSE LET shrunk == Queue([r EXCEPT !.win = Allowance(sl)])
                      ch == Charge(shrunk)
-                 IN IF PausedTotal(charge) + ch <= Cap
+                 \* A grant made while nobody was owed the group cannot be retracted.
+                 IN IF (~r.unpaced \/ ch <= Allowance(sl)) /\ PausedTotal(charge) + ch <= Cap
                     THEN /\ Park(s)
                          /\ q' = [q EXCEPT ![s] = shrunk]
                          /\ charge' = [charge EXCEPT ![s] = ch]
                          /\ slot' = [slot EXCEPT ![s] = sl]
                          /\ UNCHANGED <<credited, shrink, stuckWaiting, wr, rd, held, refused>>
                     ELSE /\ Lease(s, shrunk, sl, None)
-                         /\ refused' = TRUE
+                         /\ refused' = IF ch > Allowance(sl) THEN "over" ELSE "within"
                          /\ UNCHANGED <<shrink, wr, rd, held>>
        ELSE IF sealed
        THEN \* The gate is open: resume, and shape the window, at a frame's start for the
             \* admission and then for the frame, whose first segment is whole.
             LET room == Room(s, wr[s])
-                admitted == IF wr[s] % FrameLen = 0 THEN Shape(r, sl, room, 0) ELSE r
+                open == IF Paced(s, wr[s]) THEN [r EXCEPT !.unpaced = TRUE] ELSE r
+                admitted == IF wr[s] % FrameLen = 0 THEN Shape(open, sl, room, 0) ELSE open
             IN /\ Lease(s, Shape(admitted, sl, room, Seg), sl, None)
                /\ UNCHANGED <<shrink, wr, rd, held, refused>>
        ELSE Lease(s, r, slot[s], charge[s]) /\ UNCHANGED <<shrink, wr, rd, held, refused>>
@@ -465,7 +469,7 @@ Init ==
     /\ wr = [s \in Streams |-> 0]
     /\ rd = [s \in Streams |-> 0]
     /\ held \in [Streams -> IF Late THEN {"late", "held"} ELSE {"held"}]
-    /\ refused = FALSE
+    /\ refused = "none"
 
 \* The steps weak fairness covers: all but a reader leaving, or the window shrinking, which may
 \* never happen.
@@ -496,8 +500,10 @@ PausedWithinCap ==
     /\ PausedTotal(charge) <= Cap
     /\ \A s \in Streams : charge[s] # None => Credit(q[s]) <= charge[s]
 
-\* Every stream pauses, charged its slot's allowance.
-EveryPauseFits == ~refused
+\* Without reopening, every pause fits. With reopening, only excess credit may prevent one.
+EveryPauseFits == refused = "none"
+WithinAllowanceFits == refused # "within"
+\* A paused stream never borrows another slot's share.
 ChargedAllowance == \A s \in Streams : charge[s] # None => charge[s] <= Allowance(slot[s])
 
 \* Every stream is eventually read whole or evicted, and stopped.

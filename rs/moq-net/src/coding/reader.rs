@@ -176,7 +176,7 @@ pub(crate) trait Pause {
 
 	/// Reserve the credit this stream holds while paused, returning whether it may pause. A
 	/// stream outside any session always may.
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, _reopened: bool) -> bool {
 		true
 	}
 
@@ -201,8 +201,8 @@ impl Pause for crate::transport::boxed::RecvStream {
 		crate::transport::boxed::RecvStream::shaped(self, window)
 	}
 
-	fn pause(&mut self) -> bool {
-		crate::transport::boxed::RecvStream::pause(self)
+	fn pause(&mut self, reopened: bool) -> bool {
+		crate::transport::boxed::RecvStream::pause(self, reopened)
 	}
 
 	fn resume(&mut self) {
@@ -578,7 +578,13 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			let paced = match self.unreleased {
 				0 => {
 					let paced = frame.poll_ready(waiter, window);
-					self.poll_pace(waiter, paced, || frame.room(window, 0), frame.unsealed() as u64)
+					self.poll_pace(
+						waiter,
+						frame.group(),
+						paced,
+						|| frame.room(window, 0),
+						frame.unsealed() as u64,
+					)
 				}
 				_ => Poll::Ready(Ok(())),
 			};
@@ -692,11 +698,12 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		self.frame = group.payload(header);
 		let window = self.stream.window();
 		let paced = group.poll_admit(waiter, header, window);
-		self.poll_pace(waiter, paced, || group.room(window), 0)
+		self.poll_pace(waiter, group, paced, || group.room(window), 0)
 	}
 
 	/// Wait out `paced`, the group's pace gate, if the session has room for the credit this
-	/// stream holds while paused (see [`Pause`]); otherwise read on, and the group sheds.
+	/// stream holds while paused and a reopened gate fits its slot (see [`Pause`]).
+	/// Otherwise read on, and the group sheds.
 	/// Once open, the stream's credit is sized to the `room` the writer has left, at least
 	/// the `unsealed` rest of its segment.
 	///
@@ -705,6 +712,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	fn poll_pace(
 		&mut self,
 		waiter: &kio::Waiter,
+		group: &crate::group::Producer,
 		paced: Poll<()>,
 		room: impl FnOnce() -> Option<u64>,
 		unsealed: u64,
@@ -719,7 +727,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 				self.stream.shape(room, unsealed);
 				Poll::Ready(Ok(()))
 			}
-			Poll::Pending if self.stream.pause() => {
+			Poll::Pending if self.stream.pause(group.was_unpaced()) => {
 				let err = ready!(self.stream.poll_reset(waiter));
 				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, err)))
 			}

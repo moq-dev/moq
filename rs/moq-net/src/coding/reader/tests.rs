@@ -815,7 +815,7 @@ impl Pause for Credited {
 		}
 	}
 
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, _reopened: bool) -> bool {
 		self.paused.push(self.held);
 		true
 	}

@@ -2261,6 +2261,8 @@ fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>>
 #[must_use = "dropping an unfinished group aborts it, as `abort()` does"]
 pub struct Producer {
 	handle: Handle,
+	// Only the writer reads and sets this history. No other state is published with it.
+	unpaced: AtomicBool,
 	stats: stats::Meter,
 	/// The track's timeline at ingest, which a live group's frames sample.
 	timing: stats::Timing,
@@ -2525,6 +2527,7 @@ impl Producer {
 			meta,
 		});
 		Self {
+			unpaced: AtomicBool::new(false),
 			handle: Handle {
 				info,
 				state: SendCell::new(state),
@@ -3315,7 +3318,11 @@ impl Producer {
 			return Poll::Ready(());
 		}
 		// Either wakes the writer: nobody left to read the rest, or the group closing.
-		if self.handle.poll_unowed(waiter).is_ready() || self.handle.state.poll_closed(waiter).is_ready() {
+		if self.handle.poll_unowed(waiter).is_ready() {
+			self.unpaced.store(true, Ordering::Relaxed);
+			return Poll::Ready(());
+		}
+		if self.handle.state.poll_closed(waiter).is_ready() {
 			return Poll::Ready(());
 		}
 		match pace.paced(pace.park(waiter), partial, window) {
@@ -3332,7 +3339,17 @@ impl Producer {
 		if self.handle.state.is_closed() {
 			return None;
 		}
-		self.handle.alive.pace.room(partial, window, || self.handle.owed())
+		let room = self.handle.alive.pace.room(partial, window, || self.handle.owed());
+		if room.is_none() {
+			self.unpaced.store(true, Ordering::Relaxed);
+		}
+		room
+	}
+
+	/// Whether the writer has ever bypassed pacing, even if a new reader now holds it back.
+	#[cfg(feature = "async")]
+	pub(crate) fn was_unpaced(&self) -> bool {
+		self.unpaced.load(Ordering::Relaxed)
 	}
 
 	/// The non-writing observer used by the cache and built-in sessions.

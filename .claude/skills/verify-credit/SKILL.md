@@ -12,7 +12,7 @@ paths:
 
 - `Progress` and `Ends` check liveness through safety (TLC's liveness check is far slower); `Guarded` confirms `Ends` reads the step guards right. Check a witness (`Never*`, expected to fail) after changing a step's guard.
 - The allowance rules hold only because the hand back sets the shaped window (`Lease::set_window`) under the same lock before queueing the grant; set in a later lock hold, a driver thread could grant from the old window, and granted credit cannot be taken back.
-- `ReceiveCreditReopen.cfg` omits `EveryPauseFits` and `ChargedAllowance` on purpose: a reopened gate pauses over credit granted while open, so those fail there, but nothing leaks or hangs.
+- `ReceiveCreditReopen.cfg` checks `ChargedAllowance` and `WithinAllowanceFits`. In this fixed-frame model only excess credit can prevent a pause. With varying frame sizes an ordinary gate can close early, so the slot limit applies only after the writer has bypassed pacing.
 
 ## Run
 
@@ -28,7 +28,7 @@ quest gate just rs tla moq-net/verify/credit/ReceiveCredit.tla -config rs/moq-ne
 | `ReceiveCreditSegments.cfg` | 517k, 10 s |
 | `ReceiveCreditWide.cfg` | 143k, 3 s |
 | `ReceiveCreditThree.cfg` | 1.62M, 30 s |
-| `ReceiveCreditReopen.cfg` | 816k, 19 s |
+| `ReceiveCreditReopen.cfg` | 1.15M, 12 s |
 | `ReceiveCreditGuards.cfg` | 12.1k, 4 min |
 | `ReceiveCreditMixedGuards.cfg` | 1.1k, 2 s |
 | `SendCredit.cfg` | 88.3k, 5 s |
@@ -62,7 +62,7 @@ Sync commit: `a584b6176bdef5733558df3571958f64585d200f`. Run `git log a584b6176b
 | `rs/kuic/src/connection/streams/state.rs` `StreamsState::stream_recv_freed`, `StreamsState::set_receive_window`, `StreamsState::add_read_credits` | `HandBack`, `ShrinkWindow`, `MaxData` |
 | `rs/moq-net/src/coding/reader.rs` `Reader::poll_read_frame`, `Reader::poll_admit`, `Reader::poll_pace` | `Step`, `Park`, `Write` |
 | `rs/moq-net/src/model/frame.rs` `Producer::poll_ready`, `Producer::unsealed`, `Producer::room`, `Producer::unsealed_after`; `rs/moq-net/src/model/pace.rs` `window`, `Pace::paced`, `Pace::ahead`, `Pace::took`, `Pace::park`, `Pace::room` | `Paced`, `Unsealed`, `PaceWindow`, `Take`, `Room` |
-| `rs/moq-net/src/model/group.rs` `Producer::poll_paced`, `Producer::room`, `Handle::poll_unowed`, `Handle::owed`, `Handle::hold`, `Handle::held` | `Paced`, `Room`, `Arrive`, `Drop` |
+| `rs/moq-net/src/model/group.rs` `Producer::poll_paced`, `Producer::was_unpaced`, `Producer::room`, `Handle::poll_unowed`, `Handle::owed`, `Handle::hold`, `Handle::held` | `Paced`, `Room`, `Arrive`, `Drop` |
 | `rs/moq-net/src/model/track/admits.rs` `Admits::admits`, `Admits::poll_passed`, `Counted`, `StandIn`; `rs/moq-net/src/model/track/cursor.rs` `Cursor::count_admitted`; `rs/moq-net/src/model/track/consumer.rs` `Subscribing::reading`, `Subscribing::stand_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::reading`; `rs/moq-net/src/model/resume.rs` `Producer::subscribe` | `Arrive`, `PassOver`, `Again` |
 | `rs/moq-net/src/transport/boxed.rs` `Budgeted::window`, `Budgeted::pause`, `Budgeted::held`, `Budgeted::release`, `Shared::reserve`, `Pacing::cap`, `Pacing::allowance`, `Slots::take`, `Budgeted::shape`, `Budgeted::shaper`, `Shaper::window` | `PaceWindow`, `Charge`, `charge`, `Stop`, `Cap`, `Allowance`, `LowestFree`, `Shape` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::opening`, `TrackRun::gave_way`, `GroupServe::poll_open`, `TrackRun::stuck`, `TrackRun::give_way`, `GroupServe::give_way`, `TrackRun::rerank`, `GroupServe::poll_rank`, `TrackRun::poll_step`, `TrackRun::poll_track`, `TrackRun::recover`, `poll_policy` | `PollOpen`, `Stuck`, `Admitted`, `Outranking`, `Cursor`, `InGroup`, `Age`, `Step` |
