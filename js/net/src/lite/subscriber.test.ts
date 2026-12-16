@@ -2111,13 +2111,9 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 		expect(err).toMatchObject({ code: StreamCode.DeliveryTimeout });
 		expect(await track.recvGroup()).toBeUndefined();
 
-		// The reader that still wants the group asks upstream again, on a new copy whose fill asks
-		// the group on a SUBSCRIBE of its own, and gets it whole.
+		// The reader that still wants the group asks upstream again, on the finished copy, and gets it whole.
 		const fetch = consumer.fetchGroup(0n);
-		await opened(2);
-		await answerTrackInfo(streams[2], version, 1000);
-		await opened(3);
-		const recovery = await opened(4);
+		const recovery = await opened(2);
 		const sent = new Reader(recovery.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
 		const asked = await Subscribe.decode(sent, version);

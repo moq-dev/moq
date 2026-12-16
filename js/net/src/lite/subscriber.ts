@@ -35,6 +35,7 @@ import {
 	hiddenBelow,
 	hooks,
 	insertRun,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Run,
 	removeRun,
@@ -241,7 +242,11 @@ interface SubscribeEntry {
 	// The group streams received, so the subscription can wait for the ones still owed
 	// after the publisher ends it.
 	tail: Tail;
-	// The original lite-07 feed may close while the copy still serves recoveries.
+	// Only open legacy group streams, bounded by stream credit and removed in runGroup's finally.
+	writers?: Set<netGroup.Producer>;
+	// An untyped drop can cross an update. Keep the narrowest finite max ever asked.
+	dropBudget?: number;
+	// The original lite-05+ feed may close while the copy still serves recoveries.
 	feedEnded?: Once<"ended">;
 	// The first group the SUBSCRIBE asked for, if any.
 	requested?: bigint;
@@ -270,7 +275,7 @@ interface SubscribeEntry {
 	// What `#declareFeed` last declared, so an unchanged one is not declared again.
 	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[] };
 	// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked ended at,
-	// undefined once one followed the live edge or two ended apart: the cap a lite-07 stale drop is
+	// undefined once one followed the live edge or two ended apart: the cap a stale drop is
 	// recorded within, so a reader capped alike settles on it. The wire does not say which update a
 	// drop crossed, so a cap that ever varied settles no capped reader.
 	staleCap: bigint | undefined;
@@ -1707,11 +1712,23 @@ export class Subscriber {
 			// subscription nobody wants anymore is a released copy, not finished content.
 			if (tailSettled) {
 				if (entry.feedEnded?.peek() === undefined) entry.feedEnded?.set("ended");
-				if (entry.stream.kind === "finished") producer.finish();
+				// A rejected inclusive lite-05 end leaves FIN to finish at the received edge.
+				if (entry.stream.kind === "finished" || this.version === Version.DRAFT_05) producer.finish();
+				const legacy = hasTrackStream(this.version) && !hasRanges(this.version);
+				if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
+				if (legacy && entry.fills) {
+					// A routed reader takes a clean close as final. Let recoveries already serving
+					// the copy deliver before ending its readers, even though the feed has FINed.
+					const released = hooks.trackReleased(producer);
+					while (!entry.fills.isEmpty() && released.peek() === undefined) {
+						if (this.#quicClosed.peek()) throw await closeError(this.#quic);
+						await Signal.race(entry.fillsChanged, released, this.#quicClosed);
+					}
+				}
 				hooks.settleTail(producer);
+				if (legacy) hooks.finishReaders(producer);
 				entry.fills?.finishFeed();
 				if (entry.feedEnded || (entry.fills && !entry.fills.isEmpty())) {
-					if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 					await this.#serveFinished(broadcast, consumed, entry, demand, responsesEnded);
 				}
 			}
@@ -1753,13 +1770,13 @@ export class Subscriber {
 			while (released.peek() === undefined) {
 				if (this.#quicClosed.peek()) throw await closeError(this.#quic);
 				const read = entry.feedEnded !== undefined && !isAbandoned(demand);
-				const asks = new Set(read ? requested.asks() : []);
+				const asks = new Set(read && hasRanges(this.version) ? requested.asks() : []);
 				const readingProbe = read && [...probes.values()].some(({ recovery }) => recovery.reading());
 				if (
 					(entry.fills?.isEmpty() ?? true) &&
 					!readingProbe &&
 					asks.size === 0 &&
-					!(read && (scoped || responsesEnded.peek() === undefined))
+					!(read && (!hasRanges(this.version) || scoped || responsesEnded.peek() === undefined))
 				)
 					return;
 				const current = requested.peek();
@@ -2022,7 +2039,12 @@ export class Subscriber {
 		const entry: SubscribeEntry = {
 			track: producer,
 			meta: msg.meta,
-			staleCap: capOf(live),
+			dropBudget: msg.maxDelay ?? undefined,
+			staleCap: hasRanges(this.version)
+				? capOf(live)
+				: msg.endGroup === undefined
+					? undefined
+					: msg.endGroup + 1n,
 			...framing,
 			// Before lite-07, the effective max delay is the stopgap grace: the wrong clock (it
 			// bounds presentation-time drift), but it is how long the subscriber was willing to wait
@@ -2031,7 +2053,7 @@ export class Subscriber {
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
 			}),
-			feedEnded: hasSkip(this.version) ? new Once<"ended">() : undefined,
+			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
@@ -2830,7 +2852,9 @@ export class Subscriber {
 					// tail waits only for what lies above the runs it forgot: below them it lost proof, so
 					// that part is refused for the fill to ask again.
 					const lost = () => entry.tail.lost([groups]);
-					if (!covered() || entry.tail.reading) {
+					if (this.version === Version.DRAFT_05 && !started) {
+						failed = new NotFound(`group ${groups.start}`);
+					} else if (!covered() || entry.tail.reading) {
 						const drained = new Once<null>();
 						try {
 							const answered = () => entry.tail.answered(groups.start, groups.end);
@@ -3063,19 +3087,22 @@ export class Subscriber {
 					for (const given of runGaps(entry.fillGroups, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
-				} else if (!hasSkip(this.version)) {
-					// An untyped drop ends an arriving group as OLD. A routed reader
-					// holding it can recover. Leave independent fills to their own answer.
-					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
-					for (const given of runGaps(owed, start, end))
-						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
-					refusal = stale(new StreamError(StreamCode.Old));
-				} else {
-					// A lite-07 drop is this subscription's alone, which says nothing of whether the groups
-					// exist: a copy of one still arriving on it is given up for now, and a reader that still
-					// wants one asks a fill, which another request or route may answer.
+				} else if (hasSkip(this.version)) {
 					hooks.loseTrackGroups(entry.track, start, end);
 					refusal = scoped(new NotFound(`group ${start}`));
+				} else {
+					if (hasTrackStream(this.version)) {
+						for (const writer of entry.writers ?? []) {
+							if (start <= writer.start && writer.start < end) hooks.abortGroup(writer, new LegacyDrop());
+						}
+						if (entry.dropBudget !== undefined) {
+							hooks.dropTrackGroups(entry.track, start, end, staleHole(entry.dropBudget, entry.staleCap));
+							continue;
+						}
+						for (const gap of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
+							hooks.legacyGap(entry.track, gap.start, gap.end);
+					} else hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
+					refusal = stale(new StreamError(StreamCode.Old));
 				}
 				entry.fills?.refuse(start, end, refusal);
 			}
@@ -3430,6 +3457,9 @@ export class Subscriber {
 				this.#reportStarts(entry);
 				this.#declareFeed(entry);
 			} else {
+				const budget = maxAge(ranges);
+				if (budget !== null) entry.dropBudget = Math.min(entry.dropBudget ?? budget, budget);
+				if (entry.staleCap !== span.end) entry.staleCap = undefined;
 				const before = wireSpan(placedAsTimes(last.ranges, last.placed));
 				// An update gets no fresh SUBSCRIBE_START, so the floor follows the requested start in
 				// both directions: one that moves back keeps the floor asked, not the stale START.
@@ -3772,6 +3802,10 @@ export class Subscriber {
 				offset: group.frameStart,
 				fill: entry.filling !== undefined,
 			});
+			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
+				entry.writers ??= new Set();
+				entry.writers.add(producer);
+			}
 			// Before lite-07 no answer says where the live feed is, so its first group does, once the
 			// copy holds it. Mirrors the Rust `Producer::edge_from_groups`.
 			if (!hasRanges(this.version) && !entry.filling) hooks.answerEdge(track);
@@ -3843,6 +3877,7 @@ export class Subscriber {
 			} else hooks.abortGroup(producer, e);
 		} finally {
 			arriving?.release();
+			if (producer) entry.writers?.delete(producer);
 			if (read) entry.reading?.delete(read);
 			counted.done();
 		}

@@ -957,7 +957,7 @@ class TrackState {
 	// Mirrors the Rust `Outcome::Aborted` keeping its error past a settled end.
 	aborted?: Error;
 	// The producer's outcome, settled by its close or by a reached and settled end, whichever
-	// is first. Only the producer's own state uses it.
+	// is first. A legacy feed can finish its readers while still serving their recoveries.
 	outcome = new Once<Error | null>();
 	update: Prefs;
 	/** Resolved once the producer commits the immutable properties. */
@@ -1032,6 +1032,7 @@ async function abandon(group: GroupProducer): Promise<void> {
 function closeTrackState(state: TrackState, abort?: Error): boolean {
 	if (state.closed.peek() !== undefined) return false;
 	state.closed.set(abort ?? null);
+	if (state.outcome.peek() === undefined) state.outcome.set(abort ?? null);
 	return true;
 }
 
@@ -1097,8 +1098,11 @@ interface CheckedStart {
 }
 
 // Only an untyped legacy drop leaves the reason for a lost delivery unknown.
-function legacyDrop(hole: Hole | undefined): boolean {
-	return hole?.reason === "old" && hole.maxAge === undefined;
+function legacyDrop(hole: Hole | undefined, producer?: Producer): boolean {
+	return (
+		hole?.reason === "old" &&
+		(hole.maxAge === undefined || !!(producer && receivedCopy(producer) && !provenOf(producer)))
+	);
 }
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
@@ -1820,7 +1824,7 @@ export class Producer {
 				// see no new gap.
 				if (this.#state.closed.peek() !== undefined) return;
 				this.#keepSettled(start, end);
-				this.#drop(start, end, dropHole(), true);
+				this.#drop(start, end, dropHole(), "abort");
 			},
 			skipGroups: (start, end) => {
 				this.#skipReceived(start, end, true);
@@ -2246,6 +2250,11 @@ export class Producer {
 		hooks.requestProducer = (producer, signal) => producer.#request(signal);
 		hooks.endTrack = (producer, end) => producer.#endPending(end);
 		hooks.settleTail = (producer) => producer.#settleTail();
+		hooks.finishReaders = (producer) => {
+			for (const sink of producer.#sinks) {
+				if (sink.outcome.peek() === undefined) sink.outcome.set(null);
+			}
+		};
 		hooks.tailGrace = (producer) => producer.#grace();
 		hooks.proveTrack = (producer) => {
 			producer.#proven = true;
@@ -2257,7 +2266,8 @@ export class Producer {
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
-		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
+		hooks.legacyGap = (producer, start, end) => producer.#drop(start, end, { reason: "old" }, "preserve");
+		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, "abort");
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
 		hooks.loseTrackGroups = (producer, start, end) => producer.#lose(start, end);
 		hooks.fillsOwe = (producer, start, end) => producer.#fills.owing(start, end);
@@ -2554,7 +2564,7 @@ export class Producer {
 	// and the most authoritative verdict, so a drop never replaces one. An upstream drop (`open`)
 	// also ends the groups still arriving in it with its error, so their readers settle now
 	// rather than once the stream's reset lands. A skip names nothing produced.
-	#drop(start: bigint, end: bigint, hole: Hole, open = false): Run[] {
+	#drop(start: bigint, end: bigint, hole: Hole, open?: "abort" | "preserve"): Run[] {
 		// Nothing at or past the end exists to give up, and a reader would ask for it again.
 		const declared = this.#state.end.peek()?.at;
 		if (hole.reason !== "skip" && declared !== undefined) end = min(end, finalKey(declared));
@@ -2573,7 +2583,7 @@ export class Producer {
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a
 				// group arriving too, which another subscription sharing the copy may be delivering.
-				if (hole.maxAge === undefined && closed === undefined) arriving.push(entry.group);
+				if (open === "abort" && hole.maxAge === undefined && closed === undefined) arriving.push(entry.group);
 				else runs = removeRun(runs, key, key + 1n);
 			}
 		}
@@ -2980,7 +2990,13 @@ export class Producer {
 		if (closed !== undefined) {
 			sink.aborted = this.#state.aborted;
 			closeTrackState(sink, closed instanceof Error ? closed : undefined);
-		}
+		} else if (
+			this.#wire &&
+			!this.#proven &&
+			sink.end.peek()?.tail === "settled" &&
+			sink.outcome.peek() === undefined
+		)
+			sink.outcome.set(null);
 	}
 
 	// Count `sink`'s preferences into the aggregates, then move them by each change it makes, so a
@@ -4164,7 +4180,6 @@ export class Producer {
 		this.#state.aborted = hidden;
 		closeTrackState(this.#state, abort);
 		if (this.#keptDrops() > kept) this.#rearmDrops(kept);
-		if (this.#state.outcome.peek() === undefined) this.#state.outcome.set(abort ?? null);
 		// Closing a copy never supplies the missing tail of a group. Already finished groups
 		// ignore the abort and stay readable; unfinished ones retain their truncation cause.
 		const groupError =
@@ -7010,7 +7025,7 @@ export class Subscriber {
 		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
 			const held = drops.at(key);
-			const drop = lost && legacyDrop(held) ? undefined : held;
+			const drop = lost && legacyDrop(held, subscriber.#state.producer) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -7161,7 +7176,7 @@ export class Subscriber {
 
 	/** Settles once the track closes; see {@link Producer.closed}. */
 	get closed(): GetPromise<Error | null> {
-		return this.#state.closed;
+		return this.#state.outcome;
 	}
 
 	/** This subscriber's current options, including defaults and the last {@link update}. */
@@ -7731,7 +7746,7 @@ export class Subscriber {
 		const { drops, refused } = this.#state;
 		// A recovery asks for just this key. Its own fill decides it, even if
 		// the subscription that lost the delivery still reports OLD to siblings.
-		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start), this.#state.producer)) {
 			const own = dropAt(refused.peek(), start);
 			return own && this.#report(start, start + 1n, own);
 		}
@@ -8024,6 +8039,7 @@ export class Subscriber {
 			// A widened budget re-offers the groups it skipped as stale.
 			this.#state.update.revision.changed(fn),
 			this.#state.closed.changed(fn),
+			this.#state.outcome.changed(fn),
 			this.#state.end.changed(fn),
 			this.#state.received.changed(fn),
 			this.#state.owed.changed(fn),
@@ -8138,7 +8154,7 @@ export class Subscriber {
 		}
 		const next = skips.pop();
 		if (next) return { kind: "skip", start: next.start, end: next.end };
-		if (this.#state.closed.peek() !== undefined) return { kind: "done" };
+		if (this.#state.outcome.peek() !== undefined) return { kind: "done" };
 		return { kind: "idle" };
 	}
 

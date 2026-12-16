@@ -273,7 +273,7 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
-		let (runs, open) = Self::give_up_held(&mut state, groups, &hole);
+		let (runs, open) = Self::give_up_held(&mut state, groups, &hole, hole.stale_budget().is_none());
 		drop(state);
 		Self::abort_open(open, &hole);
 		runs
@@ -303,7 +303,7 @@ impl Writer<'_> {
 			return Err(Error::Closed);
 		}
 		state.record_settled(groups.clone());
-		let (_, open) = Self::give_up_held(&mut state, groups, &Hole::Drop);
+		let (_, open) = Self::give_up_held(&mut state, groups, &Hole::Drop, true);
 		drop(state);
 		Self::abort_open(open, &Hole::Drop);
 		Ok(())
@@ -315,8 +315,8 @@ impl Writer<'_> {
 		state: &mut TrackState,
 		groups: ops::Range<u64>,
 		hole: &Hole,
+		end_open: bool,
 	) -> (RangeSet<u64>, Vec<group::Handle>) {
-		let stale = hole.stale_budget().is_some();
 		let mut left = RangeSet::new();
 		left.insert(groups.clone());
 		let mut open = Vec::new();
@@ -327,14 +327,14 @@ impl Writer<'_> {
 			// A drop ends only the live feed's copy still arriving: a fetched head or
 			// fetch-only backfill may still complete.
 			let arriving = !slot.group.is_aborted() && !slot.group.is_settled();
-			if !stale && arriving {
+			if end_open && arriving {
 				open.push(slot.group.clone());
 			}
 			// A lite-07 publisher may serve a group after its stale drop, and the group's
 			// stream may land first. A group a copy still serves whole stays, whichever
 			// copy serves it, as a re-sent copy the subscriber refused leaves it: naming
 			// it given up would hide it from every reader.
-			let ended = !stale && arriving && std::ptr::eq(slot.serving(), &slot.group);
+			let ended = end_open && arriving && std::ptr::eq(slot.serving(), &slot.group);
 			if !ended
 				&& slot.serves_end()
 				&& let Some(end) = key.checked_add(1)
@@ -1021,6 +1021,20 @@ impl Producer {
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn forget_drops(&self, groups: ops::Range<u64>) {
 		self.modify().unwrap().forget_drops(groups);
+	}
+
+	/// End only the writers owned by the subscription that sent an untyped drop.
+	#[cfg(feature = "async")]
+	pub(crate) fn abort_legacy(writers: Vec<group::Handle>) {
+		Writer::abort_open(writers, &Hole::superseded());
+	}
+
+	/// The sending subscription already ended its writers. Preserve any arriving recovery.
+	#[cfg(feature = "async")]
+	pub(crate) fn legacy_gap(&self, groups: ops::Range<u64>) {
+		if let Ok(mut state) = self.modify() {
+			Writer::give_up_held(&mut state, groups, &Hole::superseded(), false);
+		}
 	}
 
 	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes.

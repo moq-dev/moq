@@ -1051,6 +1051,11 @@ impl Recovery {
 								*draining = Some(Box::new(settle));
 							}
 						}
+						Recv::Ended
+							if version == lite::Version::Lite05 && active.end.is_some() && active.started.is_none() =>
+						{
+							self.end(StreamError::NotFound);
+						}
 						// Or once it finished the track, before every stream it opened landed.
 						Recv::Ended if active.end.is_some() => {
 							// At most the grace: no max delay bounds the tail's own, and before lite-07

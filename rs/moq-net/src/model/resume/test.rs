@@ -7371,32 +7371,39 @@ fn a_fetched_frame_bounds_repeated_delivery_loss() {
 #[test]
 #[cfg(feature = "async")]
 fn a_legacy_drop_recovers_without_a_reset() {
-	let routes = Producer::new();
-	let a = copy();
-	let dynamic = a.requests();
-	routes.serve(a.consume());
-	let logical = logical(&routes);
-	let mut sub = subscribe(&logical, HOUR);
-	let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
-	arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-	let mut bare = arriving.consume();
-	let mut reading = recv(&mut sub);
-	assert_eq!(read(&mut bare), Some(b"a".to_vec()));
-	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-	a.give_up(0..1, track::Hole::superseded());
-	assert!(matches!(
-		bare.read_frame().now_or_never(),
-		Some(Err(Error::Stream(StreamError::Old)))
-	));
-	let result = reading.read_frame().now_or_never();
-	assert!(result.is_none(), "{result:?}");
-	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-	assert_eq!(request.frame_start(), 1);
-	let mut rest = request.accept(None).unwrap().unwrap();
-	rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
-	rest.finish().unwrap();
-	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
-	assert_eq!(read(&mut reading), None);
+	for bounded in [false, true] {
+		let routes = Producer::new();
+		let a = received_copy();
+		let dynamic = a.requests();
+		routes.serve(a.consume());
+		let logical = logical(&routes);
+		let mut sub = subscribe(&logical, HOUR);
+		let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+		arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let mut bare = arriving.consume();
+		let mut reading = recv(&mut sub);
+		assert_eq!(read(&mut bare), Some(b"a".to_vec()));
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+		if bounded {
+			track::Producer::abort_legacy(vec![arriving.handle()]);
+			a.give_up(0..1, track::Hole::stale(HOUR));
+		} else {
+			a.give_up(0..1, track::Hole::superseded());
+		}
+		assert!(matches!(
+			bare.read_frame().now_or_never(),
+			Some(Err(Error::Stream(StreamError::Old)))
+		));
+		let result = reading.read_frame().now_or_never();
+		assert!(result.is_none(), "{result:?}");
+		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+		assert_eq!(request.frame_start(), 1);
+		let mut rest = request.accept(None).unwrap().unwrap();
+		rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+		rest.finish().unwrap();
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut reading), None);
+	}
 }
 
 /// A fill may lose its stream before the reader wakes to take it.

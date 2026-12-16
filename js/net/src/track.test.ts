@@ -4374,6 +4374,21 @@ test("a refill reaching a mid-group end resolves the cut", async () => {
 	}
 });
 
+test("a late subscriber sees an abort after the legacy feed finished with a recovery open", () => {
+	const producer = receivedTrack();
+	const reader = producer.subscribe();
+	hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true });
+	hooks.endTrack(producer, { group: 1n, frame: 0 });
+	hooks.settleTail(producer);
+	hooks.finishReaders(producer);
+	expect(reader.closed.peek()).toBeNull();
+
+	const abort = new Error("revoked");
+	hooks.abortTrack(producer, abort);
+	expect(producer.closed.peek()).toBe(abort);
+	expect(producer.subscribe().closed.peek()).toBe(abort);
+});
+
 test("finish is not terminal: closed settles once the groups below the end finish", async () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();

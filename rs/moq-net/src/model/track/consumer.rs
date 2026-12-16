@@ -282,10 +282,19 @@ impl Consumer {
 		self.with_state(|state| state?.read().cache_ref()?.upstream.judging)
 	}
 
-	/// A legacy drop carries no age. It cannot overrule the typed reset of
-	/// a stream already in the reader's hands.
+	/// A legacy drop has no reason, even when we inferred a budget. It cannot overrule
+	/// a delivery loss on a stream already in the reader's hands.
 	pub(in super::super) fn superseded(&self, key: u64) -> bool {
-		self.with_state(|state| state?.read().cache_ref()?.drops.map.get(&key).cloned()) == Some(Hole::superseded())
+		self.with_state(|state| {
+			let state = state?.read();
+			let cache = state.cache_ref()?;
+			let Hole::Old { max_age, .. } = cache.drops.map.get(&key)? else {
+				return None;
+			};
+			let upstream = &cache.upstream;
+			Some(max_age.is_none() || (upstream.anchors.received() && !upstream.proven && !upstream.moq_transport))
+		})
+		.unwrap_or(false)
 	}
 
 	/// The upstream publisher's Largest Object, independently of which groups are cached.

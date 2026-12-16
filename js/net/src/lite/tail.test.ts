@@ -7,6 +7,7 @@ import { randomHop } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timescale } from "../time.ts";
@@ -318,8 +319,6 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		expect(await reader.closed).toBeNull();
 	});
 
-	// On lite-07 the drop is this subscription's alone, so the copy is given up for now; earlier
-	// versions carry no code, so the same bytes read as OLD there.
 	test("a SUBSCRIBE_DROP ends a group still arriving, before the FIN", async () => {
 		const { subscriber, reader, respond } = await subscribed(version, Duration.millis(60_000));
 		await respond({ start: answer(version, 0n) });
@@ -466,6 +465,11 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			await fin();
 			// Groups 0 and 1 never arrive, so the subscription ends once their grace runs out.
 			expect(await clock.drive(Promise.resolve(reader.closed))).toBeNull();
+			expect((await reader.recvGroup())?.start).toBe(3n);
+			const end = reader.recvGroup();
+			expect(await settlesWithin(end, clock, Duration.ZERO)).toBe(true);
+			expect(await end).toBeUndefined();
+			reader.close();
 		} else {
 			expect(await reader.closed).toBeInstanceOf(ProtocolViolation);
 		}
@@ -476,12 +480,12 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 // fill's recovery: the recovery, asked with no max delay, says what the reader gets, whichever lands
 // first, and its own trailing SUBSCRIBE_DROP leaves the START's answer standing. Mirrors the Rust
 // `a_fill_recovery_answers_a_group_the_subscription_drops`.
-test.each([Version.DRAFT_05, Version.DRAFT_06])(
-	"%s: a fill's recovery answers a group its subscription drops meanwhile",
-	async (version) => {
-		using clock = manual();
+describe.each([Version.DRAFT_05, Version.DRAFT_06])("%s: a fill's recovery", (version) => {
+	async function fixture(bounded = false) {
 		// A reader of group 2 alone, as an earlier fetch asks.
-		const { subscriber, track, reader, respond, accept } = await subscribed(version, null, { start: 2n, end: 2n });
+		const { subscriber, track, reader, respond, accept, fin, subscriberFin } = bounded
+			? await subscribed(version, GRACE)
+			: await subscribed(version, null, { start: 2n, end: 2n });
 		await respond({ start: answer(version, 2n) });
 		const held = groupStream(subscriber, 2n);
 		held.write("2.0");
@@ -489,7 +493,12 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 		await held.handled;
 		expect(await readAll(await reader.recvGroup())).toEqual(["2.0"]);
 
-		const fetching = track.fetchGroup(1n).then(
+		return { subscriber, track, reader, respond, accept, fin, subscriberFin };
+	}
+
+	async function open({ track, accept }: Awaited<ReturnType<typeof fixture>>, clock: ReturnType<typeof manual>) {
+		const fetching = track.fetchGroup(1n);
+		const failure = fetching.then(
 			() => undefined,
 			(err: unknown) => err,
 		);
@@ -498,7 +507,15 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 		const recovery = await opening;
 		if (!recovery) throw new Error("the fill never opened a recovery");
 		expect(await recovery.reader.u53()).toBe(StreamId.Subscribe);
-		await Subscribe.decode(recovery.reader, version);
+		const { id } = await Subscribe.decode(recovery.reader, version);
+		return { fetching, failure, recovery, id };
+	}
+
+	test("answers a group its subscription drops meanwhile", async () => {
+		using clock = manual();
+		const feed = await fixture();
+		const { reader, respond } = feed;
+		const { failure: fetching, recovery } = await open(feed, clock);
 
 		// The subscription's drop lands first.
 		await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
@@ -516,8 +533,87 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 		expect(await settlesWithin(fetching, clock, Duration.ZERO)).toBe(true);
 		expect(await fetching).toMatchObject({ code: StreamCode.NotFound });
 		reader.close();
-	},
-);
+	});
+
+	test("a fetch after END and FIN can start the first recovery", async () => {
+		using clock = manual();
+		const feed = await fixture(true);
+		const skips = feed.reader.fork({ ranges: [{}] }).ordered();
+		const pending = skips.nextSkip();
+		await feed.respond({ end: new SubscribeEnd(3n) });
+		await feed.fin();
+		await feed.subscriberFin();
+		await settle();
+		expect(await settlesWithin(pending, clock, Duration.ZERO)).toBe(true);
+		expect(await pending).toBeUndefined();
+		skips.close();
+		const { failure, recovery } = await open(feed, clock);
+		await encodeSubscribeResponse(recovery.writer, { start: answer(version, 2n) }, version);
+		recovery.writer.close();
+		expect(await failure).toMatchObject({ code: StreamCode.NotFound });
+		feed.reader.close();
+	});
+
+	test("a late bounded drop leaves a miss retryable", async () => {
+		using clock = manual();
+		const feed = await fixture(true);
+		for (const attempt of [1, 2]) {
+			const { failure, recovery } = await open(feed, clock);
+			await encodeSubscribeResponse(recovery.writer, { start: answer(version, 2n) }, version);
+			recovery.writer.close();
+			expect(await failure).toMatchObject({ code: StreamCode.NotFound });
+			if (attempt === 1) {
+				await feed.respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+				await settle();
+			}
+		}
+		feed.reader.close();
+	});
+
+	test("a routed reader waits for a recovery across END and FIN", async () => {
+		using clock = manual();
+		const feed = await fixture(true);
+		const front = new Front();
+		front.serve(feed.subscriber.consume(Path.from("room")));
+		const reader = front.consumer.track("video").subscribe(withMax({ ranges: [{ start: 1n, end: 1n }] }));
+		const read = reader.recvGroup();
+		const { fetching, recovery, id } = await open(feed, clock);
+		await feed.respond({ end: new SubscribeEnd(3n) });
+		await feed.fin();
+		await feed.subscriberFin();
+		await settle();
+		await encodeSubscribeResponse(recovery.writer, { start: answer(version, 1n) }, version);
+		const arriving = groupStream(feed.subscriber, 1n, id);
+		arriving.write("1.0");
+		arriving.finish();
+		await arriving.handled;
+		recovery.writer.close();
+		expect(await readAll(await read)).toEqual(["1.0"]);
+		(await fetching).close();
+		reader.close();
+		front.consumer.close();
+		feed.reader.close();
+	});
+
+	test.each([true, false])("a late drop leaves the recovery streaming (bounded %s)", async (bounded) => {
+		using clock = manual();
+		const feed = await fixture(bounded);
+		const { fetching, recovery, id } = await open(feed, clock);
+		await encodeSubscribeResponse(recovery.writer, { start: answer(version, 1n) }, version);
+		const arriving = groupStream(feed.subscriber, 1n, id);
+		arriving.write("1.0");
+		const group = await fetching;
+		expect(await group.readFrame().then(frameText)).toBe("1.0");
+		await feed.respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+		await settle();
+		arriving.write("1.1");
+		arriving.finish();
+		expect(await readAll(group)).toEqual(["1.1"]);
+		await arriving.handled;
+		recovery.writer.close();
+		feed.reader.close();
+	});
+});
 
 // A group a fill asked for is recovered on its own, so a SUBSCRIBE_OLD naming it records no drop
 // a reader settles on meanwhile, while the rest of the run is recorded. Mirrors the Rust

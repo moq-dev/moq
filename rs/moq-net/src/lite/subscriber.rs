@@ -702,7 +702,7 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if version.has_skip() {
+		if version.has_track_stream() {
 			reading.writing(&group.handle());
 		}
 		Ok(Open::Group(Opened {
@@ -3790,8 +3790,10 @@ struct SubStream {
 	/// The `Subscriber Max Age` a wire before lite-07 carries, echoed in every
 	/// SUBSCRIBE_UPDATE; refreshed as the downstream aggregate changes.
 	max_delay: Option<Duration>,
+	/// A legacy DROP can cross an update, so only the narrowest finite max ever asked is safe.
+	drop_budget: Option<Duration>,
 	/// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked
-	/// ended at, `None` once one followed the live edge or two ended apart: the cap a lite-07
+	/// ended at, `None` once one followed the live edge or two ended apart: the cap a
 	/// stale drop is recorded within, so a reader capped alike settles on it. The wire does not
 	/// say which update a drop crossed, so a cap that ever varied settles no capped reader.
 	stale_cap: Option<u64>,
@@ -4979,6 +4981,9 @@ impl TrackServe {
 						let policy = lite::Policy::top(ranges.iter().map(lite::Range::policy));
 						(active.priority, active.order) = (policy.priority, policy.order);
 						active.max_delay = max_age;
+						if let Some(age) = max_age {
+							active.drop_budget = Some(active.drop_budget.map_or(age, |old| old.min(age)));
+						}
 						// A lowered floor owes groups nobody asked for until now, in the session's
 						// tail as well as in the track's arrivals, which its start declaration
 						// restarts.
@@ -5524,6 +5529,7 @@ impl Establish {
 			stream,
 			id: self.id,
 			max_delay: self.max_age,
+			drop_budget: self.max_age,
 			stale_cap: cap_of(&live),
 			start: self.subscription.start(),
 			live,
@@ -7219,49 +7225,44 @@ impl ServeLoop {
 			// The publisher will never send these groups on this subscription, so each of the
 			// three is accounted for without a stream, and is final on the subscription.
 			//
-			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
-			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
-			// code. Bare readers see OLD, but a routed reader holding the group can recover.
-			// A group a fill still owes is left to the fill's
-			// recovery, which asks with no max delay: the publisher answers both, and which lands
-			// first must not decide what the reader gets.
+			// A recovery may already be streaming the same key on another subscription.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
 					return Ok(());
 				}
 				let now = serve.subscriber.runtime.now();
-				match serve.subscriber.version.has_skip() {
-					true => {
-						let writers = active
-							.tail
-							.write()
-							.map(|mut tail| tail.drop_groups(groups.clone(), now))
-							.unwrap_or_default();
-						self.serving.drop_received(groups.clone(), writers);
-						self.range_fills.refuse(groups, Refusal::Scoped);
+				let version = serve.subscriber.version;
+				if !version.has_track_stream() {
+					if let Ok(mut tail) = active.tail.write() {
+						tail.account(groups.clone(), now);
 					}
-					false => {
-						if let Ok(mut tail) = active.tail.write() {
-							tail.account(groups.clone(), now);
-						}
-						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
-						// drop is recorded for it too.
-						let owed = match serve.subscriber.version.has_track_stream() {
-							true => self.serving.fills_owe(groups.clone()),
-							false => rangemap::RangeSet::new(),
-						};
-						let mut given = rangemap::RangeSet::new();
-						given.insert(groups.clone());
-						for owed in owed.iter() {
-							given.remove(owed.clone());
-						}
-						for given in given.iter() {
-							self.serving.give_up(given.clone(), track::Hole::superseded());
-						}
-						self.feed_fetches.give_up_stale(&owed);
-						self.range_fills.refuse(groups, Refusal::Stale);
+					self.serving.give_up(groups, track::Hole::superseded());
+					return Ok(());
+				}
+				let writers = active
+					.tail
+					.write()
+					.map(|mut tail| tail.drop_groups(groups.clone(), now))
+					.unwrap_or_default();
+				if version.has_skip() {
+					self.serving.drop_received(groups.clone(), writers);
+					self.range_fills.refuse(groups, Refusal::Scoped);
+					return Ok(());
+				}
+				track::Producer::abort_legacy(writers);
+				if let Some(budget) = active.drop_budget {
+					// Wider readers and independent fetches can still ask for these groups.
+					self.serving
+						.give_up(groups, track::Hole::stale(budget).capped(active.stale_cap));
+				} else {
+					// Unbounded feeds must settle ordered gaps without a recovery per gap.
+					let owed = self.serving.fills_owe(groups.clone());
+					for gap in owed.gaps(&groups) {
+						self.serving.legacy_gap(gap);
 					}
+					self.feed_fetches.give_up_stale(&owed);
+					self.range_fills.refuse(groups, Refusal::Stale);
 				}
 			}
 			// Lite-07: starts never produced. A skip ends no reader, replaces any drop of the same

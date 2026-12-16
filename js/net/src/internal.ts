@@ -1083,6 +1083,8 @@ interface Hooks {
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
+	/** Notify subscribers of a clean feed end while keeping the copy available for recovery. */
+	finishReaders: (producer: Producer) => void;
 	/**
 	 * End a wire subscription's copy cleanly without declaring an end, for a session closed
 	 * locally: a dead route, not finished content, so a resumed reader's replacement route
@@ -1141,6 +1143,8 @@ interface Hooks {
 	 * Returns the runs recorded. Mirrors the Rust `give_up`; assigned by `track.ts`.
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
+	/** Record a legacy gap after its subscription ended its own writers. */
+	legacyGap: (producer: Producer, start: bigint, end: bigint) => void;
 	/**
 	 * A skip received from upstream, as `Requests.skipGroups` but superseding each cached copy
 	 * that has not finished the original group, returning the keys of those that did, which the
