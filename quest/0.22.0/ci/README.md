@@ -47,6 +47,12 @@ Decisions (maintainer, 2026-10-13):
   [moq-dev/moq#9624](https://github.com/moq-dev/moq/pull/9624), with
   [R2's teardown](/quest/0.22.0/ci/mbx-b2.md) left. `nix.moq.dev` serves from B2
   since [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625), with its R2 buckets deleted.
+  Superseded 2026-12-15 (triage of [moq-dev/moq#12085](https://github.com/moq-dev/moq/issues/12085)):
+  Backblaze B2 stays strictly for `moq.pro` storage; build caches (shared
+  `nix.kixel.quest` / `nix.moq.dev` and `mbx-public` in
+  [kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144)),
+  `maven.moq.dev`, and `pages-moq-dev` move to Cloudflare R2
+  ([retire-infra-nix](/quest/0.22.0/ci/retire-infra-nix.md)).
 - Untrusted runs only read. Write credentials live in GitHub Environments
   whose deployment policy allows only `main` (plus release tags for the Nix
   signing key), so a pull request job cannot read them even from the same

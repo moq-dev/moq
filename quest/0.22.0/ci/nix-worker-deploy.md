@@ -10,4 +10,4 @@ Merging doesn't deploy the Worker. Run `just infra nix deploy` from `main` with 
 
 ## Related
 
-- [Hand off infra/nix](/quest/0.22.0/ci/retire-infra-nix.md) - carries the resume and the 503 into `nix.kixel.quest`
+- [Hand off infra/nix](/quest/0.22.0/ci/retire-infra-nix.md) - carries the 503 into `nix.kixel.quest` and verifies large/interrupted NAR transfers complete cleanly on R2

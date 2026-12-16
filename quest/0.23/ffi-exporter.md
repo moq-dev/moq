@@ -170,8 +170,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     download, attestation, and upload lines directly (rejected: separate quest;
     Drop).
   - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ keep publishing Kotlin
-    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev` on
-    Backblaze B2 ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905)),
+    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev`
+    ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905); moves from
+    Backblaze B2 to Cloudflare R2 in
+    [retire-infra-nix](/quest/0.22.0/ci/retire-infra-nix.md)),
     waiting on `github-release` so `android-symbols.zip` is public before the
     stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
     template, which still exceeds Central's 78 MB monthly quota past one
@@ -180,14 +182,16 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     `--maven-group dev.moq` to `package.py init` so `bindings.yml` builds
     `<crate>-maven` and `<crate>-android-symbols`. Do not hand-edit the
     generated `release.yml` to swap out Central (a later `rust2` pin bump
-    re-running `package.py init` would restore the Central job and drop B2):
-    instead, add a B2/custom Maven publish mode to `rust2`'s `package.py init`
-    template (or make reapplying the B2 signing and upload jobs an automated
-    part of regeneration) so every `package.py init` run keeps Central off and
-    preserves B2. Because `rust2`'s `<crate>-maven` artifact carries checksums
+    re-running `package.py init` would restore the Central job and drop
+    `maven.moq.dev`):
+    instead, add an R2/custom Maven publish mode to `rust2`'s `package.py init`
+    template (or make reapplying the `maven.moq.dev` signing and R2 upload jobs
+    an automated part of regeneration) so every `package.py init` run keeps
+    Central off and preserves the self-hosted R2 `maven.moq.dev` publisher.
+    Because `rust2`'s `<crate>-maven` artifact carries checksums
     without detached `.asc` PGP signatures and `infra/maven/upload.py` rejects
     unsigned files (and refuses mismatched signatures on retry), sign and stage
-    `<crate>-maven` once into a signed staging artifact before the B2 upload
+    `<crate>-maven` once into a signed staging artifact before the R2 upload
     job, and have the upload job wait on `github-release` so retries reuse the
     same signed files and the stripped AAR publishes only once
     `android-symbols.zip` is live.

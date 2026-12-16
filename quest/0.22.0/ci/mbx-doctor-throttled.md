@@ -2,7 +2,7 @@
 
 ## Goal
 
-`kixel-ai/quest`'s `setup-mbx` action, which `.github/actions/rust-cache/action.yml` runs on hosted runners, tells a throttled B2 remote (`503 SlowDown`) from a rejected key by a typed field of `mbx doctor --json` in its "Check the mbx cache" step, not by matching `detail` text. A key or configuration error still fails the job; throttling alone doesn't.
+`kixel-ai/quest`'s `setup-mbx` action, which `.github/actions/rust-cache/action.yml` runs on hosted runners, tells a throttled remote (`503 SlowDown`) from a rejected key by a typed field of `mbx doctor --json` in its "Check the mbx cache" step, not by matching `detail` text. A key or configuration error still fails the job; throttling alone doesn't.
 
 ## Plan
 
@@ -10,10 +10,12 @@ The throttling fix ([moq-dev/moq#9986](https://github.com/moq-dev/moq/pull/9986)
 
 The probe now lives upstream, and `rust-cache/action.yml` passes `MBX_HTTP_RETRIES=6` to it. When mbx ships the verdict ([discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044)): have `setup-mbx` read it ([kixel-ai/quest#1795](https://github.com/kixel-ai/quest/issues/1795)), bump its pin in `rust-cache/action.yml`, and drop `MBX_HTTP_RETRIES=6` if the verdict makes it unnecessary.
 
+If [Verify the shared R2 Rust cache](/quest/0.22.0/ci/mbx-b2-verify.md) confirms `503 SlowDown` throttling no longer occurs after `mbx-public` moves to R2, drop the `MBX_HTTP_RETRIES=6` override in `.github/actions/rust-cache/action.yml` and close this quest without waiting on upstream.
+
 ## Waiting
 
 - jdx/mr-boxington: `mbx doctor --json` reports a throttled remote separately from an unusable one. Check [discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044) or the mbx release notes.
 
 ## Related
 
-- [mbx-b2-verify](/quest/0.22.0/ci/mbx-b2-verify.md) - counts SlowDown per Nightly
+- [Verify the shared R2 Rust cache](/quest/0.22.0/ci/mbx-b2-verify.md) - verifies the shared R2 `mbx-public` cache and confirms SlowDown throttling is gone
