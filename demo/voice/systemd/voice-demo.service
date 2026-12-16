@@ -9,7 +9,7 @@ Type=simple
 Environment=VOICE_REPO=@VOICE_REPO@
 # MOQ_URL (with ?jwt=...) and provider API keys live here so secrets stay off
 # the command line.
-EnvironmentFile=%E/moq/voice.env
+EnvironmentFile=@ENV_FILE@
 ExecStart=@NIX_BIN@ develop --accept-flake-config ${VOICE_REPO} --command just --justfile ${VOICE_REPO}/justfile voice worker
 # just reports a recipe killed by SIGTERM as exit 143 rather than dying of
 # the signal, which systemd would otherwise log as a failed stop.

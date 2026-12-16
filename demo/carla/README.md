@@ -203,8 +203,10 @@ together, since its image build refuses a mismatch.
 ## Keeping it running
 
 On a Linux workstation, the simulator and worker run as rootless systemd user
-units. The installer records this checkout's path; rerun it after moving the
-checkout.
+units. The installer records this checkout's path and prints the path for
+`carla.env`. To use another config directory, export `CARLA_CONFIG_DIR` with
+its absolute path before installation. Rerun the installer after moving the
+checkout or changing the config directory.
 
 ```bash
 just carla venv
@@ -214,11 +216,12 @@ just carla service-install
 # and subscribe `viewer/carla`, where drivers publish; keeping it here keeps
 # it off the command line. CARLA_IMAGE is the tag the moq-dev/carla build printed, since the worker
 # refuses a stock simulator.
-cat >~/.config/moq/carla.env <<'EOF'
+env_file="${CARLA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/moq}/carla.env"
+cat >"$env_file" <<'EOF'
 MOQ_URL=https://cdn.moq.dev/demo?jwt=...
 CARLA_IMAGE=localhost/moq-carla:0.9.16-bridge-...
 EOF
-chmod 600 ~/.config/moq/carla.env
+chmod 600 "$env_file"
 
 just carla service-enable
 just carla service-status

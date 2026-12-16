@@ -90,18 +90,21 @@ On an always-on Linux host, install the worker as a rootless systemd user servic
 just voice venv
 just voice service-install
 
-cat >~/.config/moq/voice.env <<'EOF'
+env_file="${VOICE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/moq}/voice.env"
+cat >"$env_file" <<'EOF'
 MOQ_URL=https://cdn.moq.pro/<project>?jwt=<worker token>
 DEEPGRAM_API_KEY=<key>
 OPENAI_API_KEY=<key>
 CARTESIA_API_KEY=<key>
 EOF
-chmod 600 ~/.config/moq/voice.env
+chmod 600 "$env_file"
 
 just voice service-enable
 just voice service-status
 just voice service-logs
 ```
+
+The installer prints the path to use for `voice.env`. To use another directory, export `VOICE_CONFIG_DIR` with its absolute path before running the commands above.
 
 Run `sudo loginctl enable-linger "$USER"` once so the service starts at boot.
 
