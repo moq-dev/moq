@@ -43,6 +43,9 @@ before shipping.
 - `just rs gpu` (added by #4975) detects the host's GPU vendors and runs
   each one's ignored tests. `just rs nvidia` is its NVIDIA branch, not a
   second detector.
+- When an Intel or AMD runner is available, run `just rs gpu` there for
+  moq-video and moq-transcode's `vaapi_gpu` tests. Until then the VA-API
+  selection stays local, tracked in `sh/gh/test-inventory.allow`.
 - The selection includes the `vulkan_cuda_` external-image tests in
   `rs/moq-video/src/frame/cuda_test.rs`, which have never run on hardware.
   `vulkan_cuda_auto_external_encode` must pass its per-plane pixel checks

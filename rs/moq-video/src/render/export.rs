@@ -43,6 +43,8 @@ mod metal;
 mod nv12;
 #[cfg(target_os = "linux")]
 mod vulkan;
+#[cfg(all(test, target_os = "linux", feature = "vaapi"))]
+pub(super) use vulkan::render_node;
 
 fn err(message: impl std::fmt::Display) -> Error {
 	Error::render(anyhow::anyhow!("{message}"))

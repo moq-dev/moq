@@ -297,6 +297,8 @@ mod tests {
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	#[path = "hardware.rs"]
 	mod nvidia;
+	#[cfg(all(target_os = "linux", feature = "vaapi"))]
+	mod vaapi_gpu;
 
 	use moq_net::frame::Frame;
 
@@ -699,14 +701,18 @@ mod tests {
 	async fn live_groups(config: Config, names: &[&str]) {
 		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 		let source = source_catalog(320, 240);
-		let rendition = source.catalog.snapshot().video.renditions["video"].clone();
-		let decoders = catalog::Decoders::new(config.decoder());
+		// Probe as the transcoder does. Without a decoder, a live rung would
+		// wait for a decodable group that this fixture will never publish.
+		let mut decoders = catalog::Decoders::new(config.decoder());
+		let (name, rendition) = catalog::choose_source(&source.catalog.snapshot().video, &mut decoders)
+			.await
+			.expect("decode the live source");
 		let mut ladder = pipeline::Pipeline::new(
 			source.broadcast.consume(),
 			config,
 			active::Producer::default(),
 			decoders,
-			"video".into(),
+			name,
 			rendition,
 			hang::container::TIMESCALE,
 		)
@@ -785,91 +791,6 @@ mod tests {
 			..Default::default()
 		};
 		live_groups(config, &["video/120p", "video/60p"]).await;
-	}
-
-	#[cfg(feature = "vaapi")]
-	fn vaapi_decoder_available() -> bool {
-		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			in_band: true,
-			profile: 0x42,
-			constraints: 0,
-			level: 30,
-		});
-		let mut decode = moq_video::decode::Config::new();
-		decode.backend = moq_video::decode::Backend::Named("vaapi".to_string());
-		moq_video::decode::Decoder::new(&video, &decode).is_ok()
-	}
-
-	/// A fetched group drains VAAPI before finishing, so its buffered tail is
-	/// encoded into that group rather than dropped with the decoder.
-	#[cfg(feature = "vaapi")]
-	#[tokio::test(start_paused = true)]
-	async fn vaapi_fetch_keeps_the_buffered_tail() {
-		let source = source_broadcast(1, 5);
-		let config = Config {
-			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Software,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Named("vaapi".to_string()),
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-
-		if !vaapi_decoder_available() {
-			eprintln!("skipping: no VA-API H.264 decoder");
-			return;
-		}
-		let output = moq_net::broadcast::Info::default().produce();
-		let consumer = output.consume();
-		let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
-
-		let track = loop {
-			match consumer.track("video/120p") {
-				Ok(track) => break track,
-				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
-				Err(err) => panic!("rung track: {err}"),
-			}
-		};
-		let mut fetched = track.fetch_group(0, None).await.unwrap();
-		while fetched.read_frame().await.unwrap().is_some() {}
-		assert_eq!(
-			fetched.frame_count(),
-			5,
-			"VAAPI dropped the fetched group's buffered tail"
-		);
-
-		transcoder.abort();
-	}
-
-	/// A live group drains VAAPI before its end marker, so its buffered tail does
-	/// not move past the boundary into the next group.
-	#[cfg(feature = "vaapi")]
-	#[tokio::test(start_paused = true)]
-	async fn vaapi_live_keeps_the_buffered_tail_in_its_group() {
-		if !vaapi_decoder_available() {
-			eprintln!("skipping: no VA-API H.264 decoder");
-			return;
-		}
-
-		let config = Config {
-			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Software,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Named("vaapi".to_string()),
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-		live_groups(config, &["video/120p"]).await;
 	}
 
 	/// Serving encoders share the session budget: a rung's live encoder holds one while it

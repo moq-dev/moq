@@ -609,6 +609,7 @@ mod tests {
 	/// first packet is a keyframe with inline parameter sets).
 	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn backend::Backend>, expect_name: &str) {
 		assert_eq!(decoder.name(), expect_name);
+		let size = encoder.size();
 
 		let mut decoded = Vec::new();
 		let mut decode = |encoded: crate::encode::Encoded| {
@@ -623,7 +624,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+			for encoded in encoder.encode_all(&flat_frame(i, 0x80, size)).unwrap() {
 				decode(encoded);
 			}
 		}
@@ -635,7 +636,7 @@ mod tests {
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
-			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+			assert_gray(&out.surface.to_i420().unwrap(), size.width, size.height);
 		}
 
 		// The timestamp rides through the codec and comes back on each picture,
@@ -1500,31 +1501,8 @@ mod tests {
 		}
 	}
 
-	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
-	/// the render node the two share. Skips without a VA-API H.265 encoder, which
-	/// includes radeonsi at this size (its H.265 minimum width is 384).
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
-	#[test]
-	fn vaapi_hevc_round_trip() {
-		let encoder = match Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Named("vaapi".into()),
-			codec: crate::encode::Codec::H265,
-			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		}) {
-			Ok(encoder) => encoder,
-			// No H.265 encoder, or none this small: AMD's VCN 5 starts at 384 wide.
-			Err(err) => {
-				eprintln!("skipping: no VA-API H.265 encoder at 320x240: {err}");
-				return;
-			}
-		};
-		let decoder = backend::open(
-			&Codec::H265.into(),
-			&decode_config(super::Backend::Named("vaapi".into())),
-		)
-		.expect("a VA-API H.265 decoder beside the encoder");
-		round_trip(encoder, decoder, "vaapi");
-	}
+	mod vaapi_gpu;
 
 	#[cfg(all(target_os = "windows", feature = "openh264"))]
 	#[test]

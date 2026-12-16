@@ -31,6 +31,11 @@ use super::{DmaBuf, DmaBufExport, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFor
 use crate::color::{self, Color};
 use crate::{Error, Size};
 
+#[cfg(test)]
+pub(crate) fn test_node() -> PathBuf {
+	std::env::var_os("VAAPI_TEST_DEVICE").expect("run just rs gpu").into()
+}
+
 /// The render node the VA-API encoders, decoders, and resize share.
 struct Shared {
 	node: PathBuf,
