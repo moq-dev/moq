@@ -5093,3 +5093,25 @@ test("a newer exact copy of an identity does not hide its older plain copy", asy
 		origin.close();
 	}
 });
+
+test("a listing beneath a filing shows an identity's plain copy past its newer exact one", async () => {
+	for (const withOther of [true, false]) {
+		const origin = new Producer();
+		const x = Identity.random();
+		const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+		const other = withOther ? origin.claim(Path.from("room"), { cost: 5n }) : undefined;
+		const newer = origin
+			.scopeExact(Path.empty(), [Path.from("room")])
+			.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+		await settle();
+		// Not rooted at the row, so the row reads its filing's ranking rather than a front.
+		const view = await announcedView(origin.consume(), Path.from("room/b"), { covering: true });
+		const shown = [...view.peek().values()].map((route) => route.identity);
+		await view.close();
+		expect({ withOther, shown }).toEqual({ withOther, shown: [x] });
+		newer.close();
+		other?.close();
+		lower.close();
+		origin.close();
+	}
+});

@@ -82,6 +82,9 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 				filed.get(filing.prefix)?.set(key, filing);
 				front.update(filing.route.identity);
 			};
+			// Without exact paths nothing is ever limited, so the exact-path fallbacks never run.
+			const unlimited = () =>
+				!ranking.limited && !front.limited && !front.hides && [...filed.values()].every((at) => !at.limited);
 			for (const op of ops) {
 				const keys = [...held.keys()];
 				const key = keys[("pick" in op ? op.pick : 0) % Math.max(keys.length, 1)];
@@ -152,6 +155,7 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 				expect(front.best()?.key).toBe(winner);
 				expect(ranking.size).toBe(held.size);
 				expect([...ranking.identities()]).toEqual(order);
+				expect(unlimited()).toBe(true);
 			}
 		}),
 		{ seed: 0x6d6f71, numRuns: 500 },
@@ -200,4 +204,29 @@ test("a bounded front refills from every covering filing as winners leave", () =
 		front.update(winner.route.identity);
 	}
 	check();
+});
+
+// Several copies of one identity, the first limited to exact paths: the ranking says so while that
+// copy is first, and stops once it is not.
+test("a ranking tells while an identity's first copy is limited to exact paths", () => {
+	const at = Path.from("room");
+	const ranking = new Ranking<number>(at);
+	const id = Identity.random();
+	const only = { admits: (p: Path.Valid) => p === at } as unknown as NonNullable<Filing["only"]>;
+	const filing = (arrival: number, cost: bigint, limited: boolean): Filing => ({
+		prefix: at,
+		depth: 1,
+		arrival,
+		route: WireRoute.normalize({ identity: id, cost: cost as Cost }),
+		only: limited ? only : undefined,
+	});
+	ranking.set(0, filing(0, 5n, false));
+	expect(ranking.limited).toBe(false);
+	ranking.set(1, filing(1, 1n, true));
+	expect(ranking.limited).toBe(true);
+	ranking.set(1, filing(1, 9n, true));
+	expect(ranking.limited).toBe(false);
+	ranking.set(1, filing(1, 1n, true));
+	ranking.delete(0);
+	expect(ranking.limited).toBe(false);
 });

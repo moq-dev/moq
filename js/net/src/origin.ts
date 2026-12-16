@@ -3346,8 +3346,8 @@ export class Consumer implements Reader {
 			if (!seen(path)) return undefined;
 			const covers = path === root && coveringRoot;
 			const keep = path === root ? rooted : (filing: Filing) => above(path, filing);
-			const front = covers ? this.#state.front(root) : undefined;
-			let row = front ? front.best() : this.#state.filed.get(path)?.best();
+			const front = covers ? this.#state.front(root) : this.#state.filed.get(path);
+			let row = front?.best();
 			// The front puts the best route first, whoever reads it: past one this reader passes over,
 			// or while an identity's best copy is limited to exact paths and may hide a lower one, the
 			// best of the rest.

@@ -96,6 +96,9 @@ export class Ranking<K> {
 	readonly #rows = new Map<K, Row<K>>();
 	readonly #sorted: Sorted<Row<K>, Row<K>>;
 	readonly #identities = new Map<Identity.Valid | undefined, Row<K> | Copies<K>>();
+	// Identities with several copies whose first is limited to exact paths: it may not serve a path
+	// beneath where a lower copy does. Empty without exact paths.
+	readonly #limited = new Set<Identity.Valid | undefined>();
 
 	constructor(path: Path.Valid) {
 		this.path = path;
@@ -135,7 +138,19 @@ export class Ranking<K> {
 		const first = copies.here.first();
 		if (first) this.#sorted.delete(first);
 		copies.add(row);
-		this.#sorted.insert(copies.here.first() ?? row);
+		const next = copies.here.first() ?? row;
+		this.#sorted.insert(next);
+		this.#limit(identity, next);
+	}
+
+	#limit(identity: Identity.Valid | undefined, first: Row<K> | undefined) {
+		if (first?.only) this.#limited.add(identity);
+		else if (this.#limited.size > 0) this.#limited.delete(identity);
+	}
+
+	/** Whether an identity's first copy here is limited to exact paths while it has others. */
+	get limited(): boolean {
+		return this.#limited.size > 0;
 	}
 
 	/** Drop the route `key`, if held. */
@@ -154,6 +169,7 @@ export class Ranking<K> {
 			if (first) this.#sorted.delete(first);
 			own.delete(row);
 			const next = own.here.first();
+			this.#limit(identity, own.here.size > 1 ? next : undefined);
 			if (next) {
 				if (own.here.size === 1) this.#identities.set(identity, next);
 				this.#sorted.insert(next);
