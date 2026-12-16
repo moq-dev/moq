@@ -20,7 +20,6 @@ import {
 	peerEnded,
 	SessionCode,
 	StreamCode,
-	StreamError,
 	sessionCause,
 } from "../error.ts";
 import { type Cost, type Hop, randomHop } from "../hop.ts";
@@ -36,7 +35,7 @@ import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcastMaybe }
 import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
-import { closeViolation } from "./error.ts";
+import { closeViolation, unsupported } from "./error.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { probeBitrate } from "./probe.ts";
@@ -160,6 +159,9 @@ export class Connection implements Session {
 	 * what crossed us). Random per connection, except a lite-07 publisher's, which is its origin's. */
 	readonly hop: Hop;
 
+	// Serve exactly the capability we advertise, even when a PROBE beats SETUP.
+	readonly #ourProbe?: Promise<ProbeLevel>;
+
 	// The peer's SETUP, recorded once its Setup stream is read (lite-05+). Streams whose
 	// encoding depends on a negotiated capability (e.g. PROBE) wait on this. undefined
 	// until the peer's SETUP arrives; stays undefined forever on older drafts.
@@ -231,6 +233,10 @@ export class Connection implements Session {
 		}
 		this.version = versionName(version);
 		this.#version = version;
+		if (hasSetupStream(version)) {
+			const sample = lines(quic).initial ?? inspect(quic);
+			this.#ourProbe = sample.then((stats) => probeLevel(stats, version));
+		}
 		this.transport = transportOf(quic);
 		detect(this, quic);
 
@@ -409,8 +415,8 @@ export class Connection implements Session {
 		const unis = this.#runUnis();
 		const tasks: Promise<void>[] = [this.#runSession(), this.#runBidis(), unis];
 
-		if (hasSetupStream(this.#version)) {
-			tasks.push(this.#sendSetup());
+		if (this.#ourProbe !== undefined) {
+			tasks.push(this.#sendSetup(this.#ourProbe));
 		}
 
 		const probes = new Effect((effect) => {
@@ -492,12 +498,11 @@ export class Connection implements Session {
 	// declares our session identity so the peer can filter reflected announcements
 	// (lite-06 removed ANNOUNCE_REQUEST's exclude_hop for it). Lite-07 sends none: only a node
 	// that forwards declares a Node ID.
-	async #sendSetup(): Promise<void> {
-		const sample = lines(this.#quic).initial ?? inspect(this.#quic);
+	async #sendSetup(ourProbe: Promise<ProbeLevel>): Promise<void> {
 		const writer = await Writer.open(this.#quic, { version: this.#version });
 		try {
 			await writer.u53(DataType.Setup);
-			const probe = probeLevel(await sample, this.#version);
+			const probe = await ourProbe;
 			await new Setup({
 				probe,
 				cost: this.#cost,
@@ -533,11 +538,14 @@ export class Connection implements Session {
 	}
 
 	async #runBidi(stream: Stream) {
-		const typ = await stream.reader.u53();
+		// Even types outside JS's safe integer range are valid extensions. Rounding
+		// cannot turn one into any of the small assigned types.
+		const typ = Number(await stream.reader.u62());
 
 		// A type this version does not know, including one it predates, is an extension stream
 		// opened without negotiating it: NOT_SUPPORTED resets the stream and keeps the session.
-		if (typ === StreamId.Session) {
+		const sessionStream = this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02;
+		if (typ === StreamId.Session && sessionStream) {
 			throw new ProtocolViolation("duplicate session stream");
 		} else if (typ === StreamId.Announce && !hasRoutes(this.#version)) {
 			// Lite-07 asks on its Announce Stream instead, and knows no such stream type.
@@ -572,10 +580,10 @@ export class Connection implements Session {
 			const msg = await TracksMessage.decode(stream.reader, this.#version);
 			await this.#publisher.runTracks(msg, stream);
 		} else if (typ === StreamId.Probe) {
-			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02) throw unsupported("PROBE");
-			// A peer can open PROBE before inspection has ruled out a stub getStats.
-			await lines(this.#quic).initial;
-			await this.#publisher.runProbe(stream);
+			if (sessionStream) throw unsupported("PROBE");
+			// Before Setup Streams, wait for inspection to rule out a stub getStats.
+			if (!this.#ourProbe) await lines(this.#quic).initial;
+			await this.#publisher.runProbe(stream, this.#ourProbe);
 		} else if (typ === StreamId.Auth) {
 			if (!hasAuth(this.#version)) throw unsupported("AUTH");
 			await this.#auth.serve(stream);
@@ -586,6 +594,7 @@ export class Connection implements Session {
 			if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
 			if (!this.#client && msg.uri !== "") throw new ProtocolViolation("client GOAWAY URI must be empty");
 			this.#goaway.set({ uri: msg.uri });
+			if (!(await stream.reader.done())) throw new ProtocolViolation("trailing bytes after GOAWAY");
 		} else {
 			throw unsupported(`stream type ${typ.toString()}`);
 		}
@@ -615,7 +624,7 @@ export class Connection implements Session {
 	}
 
 	async #runUni(stream: Reader) {
-		const typ = await stream.u53();
+		const typ = Number(await stream.u62());
 		if (typ === DataType.Group) {
 			const msg = await Group.decode(stream, this.#version);
 			await this.#subscriber.runGroup(msg, stream);
@@ -624,7 +633,7 @@ export class Connection implements Session {
 			if (this.#announceSeen) throw new ProtocolViolation("duplicate Announce Stream");
 			this.#announceSeen = true;
 			await this.#runAnnounce(stream);
-		} else if (typ === DataType.Setup) {
+		} else if (typ === DataType.Setup && hasSetupStream(this.#version)) {
 			// Claim the stream before decoding, so two incomplete SETUPs are duplicates too.
 			if (this.#setupSeen) throw new ProtocolViolation("duplicate SETUP");
 			this.#setupSeen = true;
@@ -642,8 +651,9 @@ export class Connection implements Session {
 			this.#peerSetup.set(setup);
 			this.#auth.accept();
 			this.#peerImplementation.resolve(setup.implementation);
+			if (!(await stream.done())) throw new ProtocolViolation("trailing bytes after SETUP");
 		} else {
-			throw new Error(`unknown stream type: ${typ.toString()}`);
+			throw unsupported(`stream type ${typ.toString()}`);
 		}
 	}
 
@@ -692,11 +702,6 @@ export class Connection implements Session {
 	get closed(): GetPromise<Error | null> {
 		return this.#closed;
 	}
-}
-
-// Refuses a bidirectional stream of a type this version does not serve.
-function unsupported(what: string): StreamError {
-	return new StreamError(StreamCode.NotSupported, { message: `${what} is not supported on this version` });
 }
 
 /**

@@ -140,7 +140,13 @@ impl Client {
 
 		let target = match url.scheme() {
 			// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
-			"unix" => url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned(),
+			"unix" => {
+				let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
+				if !target.is_empty() && !target.starts_with('/') {
+					target.insert(0, '/');
+				}
+				target
+			}
 			// A trailing `?` parses as an empty query, which is not a query: appending it
 			// would spell one target two ways.
 			_ => match url.query().filter(|query| !query.is_empty()) {
@@ -149,7 +155,7 @@ impl Client {
 			},
 		};
 
-		(!target.is_empty()).then_some(target)
+		(!target.is_empty()).then(|| lite::encode_target(target))
 	}
 
 	/// The URI authority our SETUP carries, which a raw-QUIC `moqt://` client must send

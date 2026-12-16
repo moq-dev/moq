@@ -33,7 +33,7 @@ fn object_codes_round_trip() {
 	// A plain frame after its predecessor costs one byte.
 	assert_eq!(encode_object(Some(4), 5, false).unwrap(), 0);
 	assert!(matches!(encode_object(Some(4), 4, false), Err(Error::MalformedTrack)));
-	assert!(decode_object(Some(u64::MAX), 0).is_err());
+	assert!(matches!(decode_object(Some(u64::MAX), 0), Err(Error::MalformedTrack)));
 }
 
 #[test]

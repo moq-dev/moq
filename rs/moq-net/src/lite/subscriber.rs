@@ -1257,6 +1257,7 @@ impl SubscriberDriver {
 	pub fn new(
 		subscriber: Subscriber,
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 		client: bool,
 		publish: route_stream::Publish,
 	) -> Self {
@@ -1273,7 +1274,7 @@ impl SubscriberDriver {
 				(tasks, key)
 			}),
 			cleanup: SubscriptionCleanup(subscriber.subscribes.clone(), subscriber.datagrams.clone()),
-			uni: UniAccept::new(subscriber.clone(), early),
+			uni: UniAccept::new(subscriber.clone(), early, trailing),
 			bandwidth: Some(RecvBandwidth::new(subscriber.clone())),
 			datagrams: Some(DatagramRecv::new(subscriber.clone())),
 			sources: kio::Tasks::new(),
@@ -1478,9 +1479,19 @@ struct UniAccept {
 }
 
 impl UniAccept {
-	fn new(subscriber: Subscriber, early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>) -> Self {
+	fn new(
+		subscriber: Subscriber,
+		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
+	) -> Self {
 		let accept = subscriber.session.clone();
 		let mut children = kio::Tasks::new();
+		if let Some(reader) = trailing {
+			children.push(UniServe {
+				subscriber: subscriber.clone(),
+				state: UniState::SetupTrailing { reader },
+			});
+		}
 		for reader in early {
 			children.push(UniServe {
 				subscriber: subscriber.clone(),
@@ -1547,6 +1558,9 @@ enum UniState {
 	Setup {
 		reader: Reader<crate::transport::boxed::RecvStream, Version>,
 	},
+	SetupTrailing {
+		reader: Reader<crate::transport::boxed::RecvStream, Version>,
+	},
 	Group(GroupRecv),
 	Done,
 }
@@ -1572,7 +1586,9 @@ impl UniServe {
 	/// Abort the stream with the given error, wherever the reader currently lives.
 	fn abort(&mut self, err: &Error) {
 		match &mut self.state {
-			UniState::Start { reader } | UniState::Setup { reader } => reader.abort(err),
+			UniState::Start { reader } | UniState::Setup { reader } | UniState::SetupTrailing { reader } => {
+				reader.abort(err)
+			}
 			UniState::Group(recv) => recv.reader.abort(err),
 			UniState::Done => {}
 		}
@@ -1584,18 +1600,21 @@ impl UniServe {
 				UniState::Start { reader } => {
 					// An unknown type is stopped, never the session's failure, so a later
 					// version can add one.
-					let kind = match ready!(reader.poll_decode::<lite::DataType>(waiter)) {
-						Ok(kind) => kind,
-						Err(err) => {
-							tracing::debug!(%err, "unknown uni stream");
-							reader.abort(&Error::UnexpectedStream);
+					let version = self.subscriber.version;
+					let typ = ready!(reader.poll_varint(waiter))?;
+					let kind = match lite::DataType::try_from(typ) {
+						Ok(lite::DataType::Setup) if version.has_setup_stream() => {
+							// Two incomplete SETUPs are duplicates too.
+							self.subscriber.peer_setup.claim()?;
+							lite::DataType::Setup
+						}
+						Ok(lite::DataType::Announce) if version.has_routes() => lite::DataType::Announce,
+						Ok(lite::DataType::Group) => lite::DataType::Group,
+						_ => {
+							reader.abort(&Error::Stream(crate::StreamError::NotSupported));
 							return Poll::Ready(Ok(()));
 						}
 					};
-					// Claim before decoding the body, so two incomplete SETUPs are duplicates too.
-					if matches!(kind, lite::DataType::Setup) && self.subscriber.version.has_setup_stream() {
-						self.subscriber.peer_setup.claim()?;
-					}
 					let UniState::Start { reader } = std::mem::replace(&mut self.state, UniState::Done) else {
 						unreachable!()
 					};
@@ -1608,10 +1627,6 @@ impl UniServe {
 						}
 						lite::DataType::Announce => {
 							let mut reader = reader;
-							if !self.subscriber.version.has_routes() {
-								reader.abort(&Error::UnexpectedStream);
-								return Poll::Ready(Ok(()));
-							}
 							// The route layer reads it, and closes the session on a second.
 							reader.set_priority(crate::priority::RECV_CONTROL);
 							let _ = self.subscriber.announce_streams.try_push(reader);
@@ -1620,17 +1635,15 @@ impl UniServe {
 					};
 				}
 				UniState::Setup { reader } => {
-					if !self.subscriber.version.has_setup_stream() {
-						let err = Error::UnexpectedStream;
-						self.abort(&err);
-						return Poll::Ready(Ok(()));
-					}
 					let res = ready!(reader.poll_decode::<lite::setup::ReceivedSetup>(waiter));
 					match res {
 						Ok(setup) => {
 							tracing::debug!(?setup, "received peer setup");
 							self.subscriber.peer_setup.receive(setup)?;
-							return Poll::Ready(Ok(()));
+							let UniState::Setup { reader } = std::mem::replace(&mut self.state, UniState::Done) else {
+								unreachable!()
+							};
+							self.state = UniState::SetupTrailing { reader };
 						}
 						// The slot is claimed, so no other SETUP can arrive and the streams
 						// waiting on it would hang. The session cannot continue.
@@ -1642,6 +1655,7 @@ impl UniServe {
 					}
 				}
 
+				UniState::SetupTrailing { reader } => return super::session::poll_trailing(reader, waiter),
 				UniState::Group(recv) => {
 					let res = ready!(recv.poll_serve(waiter));
 					if let Err(err) = res {
@@ -1862,7 +1876,7 @@ impl GroupRecv {
 				&& let Poll::Ready(err) = track.poll_aborted(waiter)
 			{
 				Poll::Ready(Err(err))
-			} else if let Poll::Ready(err) = group.handle().poll_aborted(waiter) {
+			} else if let Poll::Ready(err) = group.handle().poll_receive_error(waiter) {
 				// If the entire stream up to FIN already arrived in the transport buffer, the
 				// publisher may already have received the FIN ACK and retired the group stream,
 				// so a STOP_SENDING would not trigger a re-sent skip. Drain locally to extract
@@ -1870,7 +1884,7 @@ impl GroupRecv {
 				// STOP_SENDING reaches the live publisher stream and it re-sends the cut span.
 				if self.subscriber.version.has_group_span()
 					&& let Some(end) = ingest.try_drain_end(&mut self.reader, group.compressed(), group.is_meta())
-					&& group.check_end(end).is_ok()
+					&& group.handle().check_end(end).is_ok()
 				{
 					reading.account(hdr.key..end, self.subscriber.runtime.now());
 					if let OpenedTarget::Copy(track) = &target {
@@ -2074,7 +2088,7 @@ impl FrameIngest {
 				let lite::ietf::Decoded { properties, gap } = lite::ietf::decode_properties(&block, self.framing)?;
 				let plain = id == group.frame_count() as u64 && properties.is_empty();
 				if !plain && !records.relayed {
-					return Err(Error::ProtocolViolation);
+					return Err(Error::MalformedTrack);
 				}
 				// Only a frame we accept names the keys below its group.
 				group.mark_gap(id, gap)?;
@@ -2164,7 +2178,7 @@ impl FrameIngest {
 					let (id, end) = (*id, *end);
 					let records = self.records.as_mut().expect("the Group State came first");
 					if (end && !records.relayed) || (!block.is_empty() && !records.extensions) {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					if end {
 						let decoded = lite::ietf::decode_end(&block, self.framing)?;
@@ -2181,7 +2195,7 @@ impl FrameIngest {
 				}
 				IngestPhase::Ended => {
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					return Poll::Ready(Ok(None));
 				}
@@ -2193,7 +2207,7 @@ impl FrameIngest {
 					// precedes every FRAME, and the group's end is the stream's.
 					let Some(size) = length.checked_sub(1) else {
 						if self.records.is_some() {
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(Error::MalformedTrack));
 						}
 						self.phase = IngestPhase::GroupEnd;
 						continue;
@@ -2350,26 +2364,25 @@ impl FrameIngest {
 		let mut max_ts = 0u64;
 		// Whether no frame began: a stream from frame 0 carries one before GROUP_END.
 		let mut empty = self.empty && matches!(self.phase, IngestPhase::Length);
-		let mut skip = match std::mem::replace(&mut self.phase, IngestPhase::Length) {
-			IngestPhase::Payload { frame } => frame.remaining() as u64,
+		// A partial frame owns the writer. Leave it in the ingest until the receiver has
+		// committed the abort reason, or dropping it here would cancel the group first.
+		let mut skip = 0;
+		let mut phase = match &self.phase {
+			IngestPhase::Payload { frame } => {
+				skip = frame.remaining() as u64;
+				IngestPhase::Length
+			}
 			IngestPhase::Admit { header } => {
 				if header.info.timestamp.scale().is_some() {
 					max_ts = max_ts.max(header.info.timestamp.value());
 				}
 				// A metadata FRAME paused to admit has no payload behind it to skip.
-				if meta { 0 } else { header.info.size }
-			}
-			other @ (IngestPhase::Inflated { timestamp, .. } | IngestPhase::Size { timestamp, .. }) => {
-				if let Some(ts) = timestamp {
-					max_ts = max_ts.max(ts.value());
+				if !meta {
+					skip = header.info.size;
 				}
-				self.phase = other;
-				0
+				IngestPhase::Length
 			}
-			other => {
-				self.phase = other;
-				0
-			}
+			_ => std::mem::replace(&mut self.phase, IngestPhase::Length),
 		};
 		loop {
 			if skip > 0 {
@@ -2378,17 +2391,16 @@ impl FrameIngest {
 					Poll::Ready(Err(_)) | Poll::Pending => return None,
 				}
 			}
-			match &self.phase {
+			match phase {
 				IngestPhase::Length => match reader.poll_varint_maybe(&noop) {
-					Poll::Ready(Ok(Some(0))) => self.phase = IngestPhase::GroupEnd,
+					Poll::Ready(Ok(Some(0))) => phase = IngestPhase::GroupEnd,
 					Poll::Ready(Ok(Some(length))) => {
 						empty = false;
-						self.phase = IngestPhase::Timing { size: Some(length - 1) };
+						phase = IngestPhase::Timing { size: Some(length - 1) };
 					}
 					Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => return None,
 				},
 				IngestPhase::Timing { size } => {
-					let size = *size;
 					if self.framing.stamped() {
 						let next = match self.clock.implicit() {
 							true => self.clock.decode_implicit(),
@@ -2401,10 +2413,13 @@ impl FrameIngest {
 						};
 						max_ts = max_ts.max(next);
 					}
-					self.phase = IngestPhase::Inflated { size, timestamp: None };
+					phase = IngestPhase::Inflated { size, timestamp: None };
 				}
-				IngestPhase::Inflated { size, .. } => {
-					let size = (*size)?;
+				IngestPhase::Inflated { size, timestamp } => {
+					let size = size?;
+					if let Some(ts) = timestamp {
+						max_ts = max_ts.max(ts.value());
+					}
 					if compressed {
 						let Poll::Ready(Ok(_)) = reader.poll_varint(&noop) else {
 							return None;
@@ -2412,7 +2427,7 @@ impl FrameIngest {
 					}
 					// A metadata FRAME has no payload to skip.
 					skip = if meta { 0 } else { size };
-					self.phase = IngestPhase::Length;
+					phase = IngestPhase::Length;
 				}
 				IngestPhase::GroupEnd => {
 					if empty && self.frame_start == 0 {
@@ -2425,10 +2440,9 @@ impl FrameIngest {
 					if end < max_ts {
 						return None;
 					}
-					self.phase = IngestPhase::Finished { end };
+					phase = IngestPhase::Finished { end };
 				}
 				IngestPhase::Finished { end } => {
-					let end = *end;
 					if end < max_ts {
 						return None;
 					}

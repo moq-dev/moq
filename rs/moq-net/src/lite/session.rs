@@ -127,21 +127,22 @@ impl SetupAccept {
 			.as_mut()
 			.map(|reader| reader.poll_decode_sized::<Setup>(waiter))
 			.unwrap_or(Poll::Pending);
-		let (setup, size) = match result {
+		let (message, size) = match result {
 			Poll::Ready(result) => result?,
 			Poll::Pending => match accept_error {
 				Some(err) => return Poll::Ready(Err(err)),
 				None => return Poll::Pending,
 			},
 		};
-		if session.address() == crate::transport::Address::Uri && setup.path.is_some() {
+		if session.address() == crate::transport::Address::Uri && message.path.is_some() {
 			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		// A stream need not have delivered even its type yet. Keep it intact for the
 		// session instead of letting it block SETUP or dropping it at the handoff.
 		early.append(pending);
 		Poll::Ready(Ok(AcceptedSetup {
-			setup,
+			setup: message,
+			stream: setup.take().expect("decoded SETUP"),
 			size,
 			early: std::mem::take(early),
 		}))
@@ -157,12 +158,25 @@ pub(crate) async fn accept_setup(session: &Transport, version: Version) -> Resul
 
 /// The peer's pre-read SETUP and the streams held until it arrived.
 pub struct AcceptedSetup {
+	/// Keep watching after admission, including any bytes buffered with SETUP.
+	pub stream: Reader<crate::transport::boxed::RecvStream, Version>,
 	/// The SETUP decoded before origin binding.
 	pub setup: Setup,
 	/// The SETUP's encoded size, counted once the session's stats are known.
 	pub size: usize,
 	/// Streams with their type still buffered for the session classifier.
 	pub early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+}
+
+/// Only another byte proves a violation. The session can tear down before FIN arrives.
+pub(super) fn poll_trailing(
+	reader: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+	waiter: &kio::Waiter,
+) -> Poll<Result<(), Error>> {
+	match ready!(reader.poll_has_more(waiter)) {
+		Ok(true) => Poll::Ready(Err(Error::ProtocolViolation)),
+		Ok(false) | Err(_) => Poll::Ready(Ok(())),
+	}
 }
 
 /// Everything one moq-lite session needs to start.
@@ -332,11 +346,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	if !version.has_setup_stream() {
 		peer_implementation.set(None);
 	}
-	let early = if let Some(accepted) = peer_setup {
+	let (early, trailing) = if let Some(accepted) = peer_setup {
 		peer_setup_slot.set(accepted.setup)?;
-		accepted.early
+		(accepted.early, Some(accepted.stream))
 	} else {
-		Vec::new()
+		(Vec::new(), None)
 	};
 	let peer_setup = peer_setup_slot;
 
@@ -357,6 +371,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
+		probe: our_setup.probe,
 		estimate: estimate.passive(),
 		runtime: runtime.clone(),
 		session: session.clone(),
@@ -437,7 +452,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		session_stream: setup_stream.map(|stream| stream.with_stats(&stats)),
 		ended: None,
 		publisher,
-		subscriber: SubscriberDriver::new(subscriber, early, client, route_publish),
+		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
 		session,
 	};
 

@@ -307,6 +307,51 @@ impl<'a> Message<'a> for Setup {
 	}
 }
 
+/// RFC 3986 pchar, '/', and '?' (the first '?' begins the query, which permits more).
+fn target_byte(bytes: &[u8], i: usize) -> bool {
+	let byte = bytes[i];
+	byte.is_ascii_alphanumeric()
+		|| b"-._~!$&'()*+,;=:@/?".contains(&byte)
+		|| (byte == b'%'
+			&& bytes
+				.get(i + 1..i + 3)
+				.is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)))
+}
+
+/// URL parsing leaves some delimiters raw, and a Unix target is form-decoded.
+/// Preserve existing percent escapes while quoting bytes outside the request-target grammar.
+#[cfg(feature = "async")]
+pub(crate) fn encode_target(target: String) -> String {
+	use std::fmt::Write as _;
+	let bytes = target.as_bytes();
+	let Some(first) = (0..bytes.len()).find(|&i| !target_byte(bytes, i)) else {
+		return target;
+	};
+	let mut out = target[..first].to_owned();
+	for i in first..bytes.len() {
+		if target_byte(bytes, i) {
+			out.push(char::from(bytes[i]));
+		} else {
+			write!(out, "%{:02X}", bytes[i]).unwrap();
+		}
+	}
+	out
+}
+
+/// RFC 3986 path-abempty [ "?" query ].
+fn request_target(bytes: &[u8]) -> Result<String, DecodeError> {
+	let target = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidValue)?;
+	// TEMPORARY MIGRATION: until the next relay bump, accept released Unix clients'
+	// relative ?path=room targets (path-noscheme excludes ':' in the first segment).
+	if target.split(['/', '?']).next().is_some_and(|first| first.contains(':')) {
+		return Err(DecodeError::InvalidValue);
+	}
+	if !(0..bytes.len()).all(|i| target_byte(bytes, i)) {
+		return Err(DecodeError::InvalidValue);
+	}
+	Ok(target.to_owned())
+}
+
 /// Raw presence is needed even when an unknown Role decodes as bidirectional.
 #[derive(Debug)]
 pub(super) struct ReceivedSetup {
@@ -328,14 +373,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 			.get_varint(PARAM_PROBE, version)?
 			.map(ProbeLevel::from_code)
 			.unwrap_or_default();
-		let path = match params.get_bytes(PARAM_PATH) {
-			Some(bytes) => Some(
-				std::str::from_utf8(bytes)
-					.map_err(|_| DecodeError::InvalidValue)?
-					.to_string(),
-			),
-			None => None,
-		};
+		let path = params.get_bytes(PARAM_PATH).map(request_target).transpose()?;
 		let role_code = params.get_varint(PARAM_ROLE, version)?;
 		let role = role_code.and_then(Role::from_code);
 		let cost = params.get_varint(PARAM_COST, version)?;

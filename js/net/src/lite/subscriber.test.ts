@@ -21,6 +21,7 @@ import {
 	StreamError,
 	toTransport,
 } from "../error.ts";
+import { Encoder } from "../flate/encoder.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -1974,6 +1975,50 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 		running,
 	};
 }
+
+test.each([
+	{ declared: 1, end: false },
+	{ declared: 3, end: true },
+])(
+	"lazy inflation stops the open Group Stream with WRONG_SIZE (declared $declared, GROUP_END $end)",
+	async ({ declared, end }) => {
+		const version = Version.DRAFT_07;
+		const { quic, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const track = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe({ ranges: [{}] });
+		try {
+			const info = await opened(0);
+			info.inbound.enqueue(
+				await Writer.collect(version, (w) => new TrackInfo({ compress: true }).encode(w, version)),
+			);
+			info.inbound.close();
+			const stream = await deliver(subscriber, await opened(1));
+			const slice = new Encoder().frame(new Uint8Array([1, 2]));
+			stream.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(slice.length + 1);
+					await w.u53(declared);
+					await w.write(slice);
+					if (end) {
+						await w.u53(0);
+						await w.u53(1);
+					}
+				}),
+			);
+			const group = await track.recvGroup();
+			await expect(group?.readFrame()).rejects.toMatchObject({ code: StreamCode.WrongSize });
+			await stream.running;
+			expect(await stream.stopped).toMatchObject({ code: StreamCode.WrongSize });
+			group?.close();
+		} finally {
+			track.close();
+			subscriber.close();
+		}
+	},
+);
 
 // A bare reader keeps the first verdict. A legacy drop carries no reset code.
 test.each([

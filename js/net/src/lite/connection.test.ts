@@ -17,6 +17,7 @@ import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
 import { Connection, probeLevel } from "./connection.ts";
+import { Datagrams } from "./datagram.ts";
 import { Goaway } from "./goaway.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
@@ -100,7 +101,7 @@ test("an early PROBE waits for stub detection before sampling", async () => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN_04);
 	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
-	spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const getStats = spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
 	const pending = connect({ url: new URL("https://example.com/"), transport: pair.client });
 	const probe = await Stream.open(pair.server, { version: Version.DRAFT_04 });
 	await probe.writer.u53(StreamId.Probe);
@@ -108,9 +109,10 @@ test("an early PROBE waits for stub detection before sampling", async () => {
 	sample.resolve({ datagrams: {}, smoothedRtt: 0 });
 	const client = await pending;
 	try {
-		const done = probe.reader.done();
-		expect(await settlesWithin(done, clock)).toBe(true);
-		expect(await done).toBe(true);
+		const reset = probe.reader.done().catch(fromTransport);
+		expect(await settlesWithin(reset, clock)).toBe(true);
+		expect(await reset).toMatchObject({ code: StreamCode.NotSupported });
+		expect(getStats).toHaveBeenCalledTimes(1);
 	} finally {
 		probe.close();
 		client.abort();
@@ -657,6 +659,7 @@ async function servedRawSubscription(alpn: string = ALPN_07, version: Version = 
 		closed = true;
 	});
 	return {
+		pair,
 		server,
 		subscriber,
 		closed: () => closed,
@@ -1490,3 +1493,27 @@ test("consumeBroadcast shares one broadcast per path, stamps its path, and ends 
 		server.abort();
 	}
 });
+
+for (const live of [true, false]) {
+	test(`DATAGRAMS reusing a ${live ? "live" : "released"} SUBSCRIBE ID`, async () => {
+		const version = Version.DRAFT_07;
+		const served = await servedRawSubscription();
+		try {
+			if (!live) {
+				served.subscriber.writer.close();
+				await served.subscriber.reader.closed;
+			}
+			const stream = await Stream.open(served.pair.client, { version });
+			await stream.writer.u53(StreamId.Datagrams);
+			await new Datagrams({ id: 0n, broadcast: Path.from("room"), track: "audio", priority: 0 }).encode(
+				stream.writer,
+				version,
+			);
+			await settle();
+			expect(served.closed()).toBe(live);
+			if (live) expect((await served.pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+		} finally {
+			served.cleanup();
+		}
+	});
+}

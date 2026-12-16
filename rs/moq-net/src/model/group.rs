@@ -724,6 +724,9 @@ struct Plain {
 	// once they exist. Changed only under `state`, or the group's lock for the encoder.
 	bill: cache::Extra,
 	state: Mutex<PlainState>,
+	// Every frame builds on the first failure. A receiver watches it separately so it
+	// never waits on a reader holding the decoder lock for an entire frame.
+	receivers: Mutex<Result<kio::WaiterList>>,
 }
 
 #[derive(Default)]
@@ -741,8 +744,6 @@ struct PlainState {
 	// The group's frame count once finished, so the decoder drops after the last frame.
 	// Kept here rather than taken with the slices, which may predate the finish.
 	fin: Option<usize>,
-	// The first failure, sticky: every later frame builds on the one that failed.
-	err: Option<Error>,
 	// The first frame each inflate job in flight still needs, which no shed passes: the job
 	// reads its frames back only after the group's guard is released.
 	pins: Vec<usize>,
@@ -764,7 +765,12 @@ impl Plain {
 			len: AtomicUsize::new(0),
 			bill,
 			state: Mutex::default(),
+			receivers: Mutex::new(Ok(kio::WaiterList::new())),
 		}
+	}
+
+	fn receivers(&self) -> MutexGuard<'_, Result<kio::WaiterList>> {
+		self.receivers.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	fn lock(&self) -> MutexGuard<'_, PlainState> {
@@ -789,7 +795,7 @@ impl Plain {
 		};
 		match state.frames.get(at) {
 			Some(entry) => Ok(entry.frame.payload.clone()),
-			None => Err(state.err.clone().unwrap_or(Error::Dropped)),
+			None => Err(self.receivers().as_ref().err().cloned().unwrap_or(Error::Dropped)),
 		}
 	}
 
@@ -899,8 +905,8 @@ impl Plain {
 
 	/// Whether inflating failed on the group's content, rather than its release.
 	fn malformed(&self) -> bool {
-		let state = self.lock();
-		state.released.is_none() && state.err.is_some()
+		// Stopping the stream releases the copy, but no replacement can repair its content.
+		self.receivers().is_err()
 	}
 
 	fn release(&self, err: Error) {
@@ -962,7 +968,7 @@ impl Inflate {
 				break;
 			}
 			let mut state = self.plain.lock();
-			if state.released.is_some() || state.err.is_some() {
+			if state.released.is_some() || self.plain.receivers().is_err() {
 				break;
 			}
 			if state.base + state.frames.len() > index {
@@ -1006,8 +1012,13 @@ impl Inflate {
 					}
 				}
 				Err(err) => {
-					state.err = Some(err);
 					self.plain.drop_decoder(&mut state);
+					let receivers = std::mem::replace(&mut *self.plain.receivers(), Err(err));
+					drop(state);
+					drop(released);
+					if let Ok(mut receivers) = receivers {
+						receivers.wake();
+					}
 					break;
 				}
 			}
@@ -3187,24 +3198,11 @@ impl Producer {
 	/// group; one equal to either is a group that presents no further. Fails with the abort
 	/// error if the group was already aborted.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
-		if let Err(err) = self.check_end(end) {
+		if let Err(err) = self.handle.check_end(end) {
 			let _ = self.handle.abort(err.clone());
 			return Err(err);
 		}
 		self.end(Some(end))
-	}
-
-	/// Whether [`Self::finish_at`] takes `end`: [`StreamError::TimestampMismatch`] below the
-	/// group's start or below its highest frame timestamp, in its track's timescale.
-	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
-		let highest = match self.handle.state.read().timeline {
-			Timeline::Timed { latest, .. } => latest.value(),
-			Timeline::Empty | Timeline::Untimed => 0,
-		};
-		match end < self.start.max(highest) {
-			true => Err(Error::Stream(StreamError::TimestampMismatch)),
-			false => Ok(()),
-		}
 	}
 
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
@@ -3436,6 +3434,18 @@ impl Finished {
 }
 
 impl Handle {
+	/// Check a GROUP_END even while an in-flight frame owns the writer.
+	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
+		let highest = match self.state.read().timeline {
+			Timeline::Timed { latest, .. } => latest.value(),
+			Timeline::Empty | Timeline::Untimed => 0,
+		};
+		match end < self.start.max(highest) {
+			true => Err(Error::Stream(StreamError::TimestampMismatch)),
+			false => Ok(()),
+		}
+	}
+
 	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.state.read().wire().cloned()
@@ -4562,6 +4572,23 @@ impl Handle {
 		self.state
 			.poll_closed(waiter)
 			.map(|()| self.state.read().abort_reason())
+	}
+
+	/// Stop an incoming stream on a group abort or a plain reader's lazy decode failure.
+	/// Only the receiver aborts its delivery. Track scans still observe the committed outcome.
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_receive_error(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		let aborted = self.poll_aborted(waiter);
+		if aborted.is_pending()
+			&& self.compressed()
+			&& let Some(flate) = &self.state.read().flate
+		{
+			match &mut *flate.plain.receivers() {
+				Ok(receivers) => receivers.register(waiter),
+				Err(err) => return Poll::Ready(err.clone()),
+			}
+		}
+		aborted
 	}
 
 	/// Watch reader demand without keeping the group alive.

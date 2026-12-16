@@ -235,6 +235,7 @@ test("a lite-07 GROUP_END still waiting for its FIN stops once the group closes"
 // than a session's protocol violation.
 test.each([
 	["a byte after GROUP_END", lite07(2, 7, 0, 9, 0), 5n, SCALE],
+	["a second GROUP_END", lite07(2, 7, 0, 9, 0, 9), 5n, SCALE],
 	["a frame after GROUP_END", lite07(2, 7, 0, 9, 2, 0, 7), 5n, SCALE],
 	["no frame before it", lite07(0, 9), 5n, SCALE],
 ] as const)("a lite-07 GROUP_END with %s is malformed", async (_, bytes, start, scale) => {

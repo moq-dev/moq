@@ -365,6 +365,12 @@ fn setup_path_is_the_request_target() {
 	// neither. A peer on published lite-05 rejects an empty value outright.
 	let cases = [
 		("unix:///run/moq.sock?path=/room", Some("/room")),
+		("unix:///run/moq.sock?path=room", Some("/room")),
+		("unix:///run/moq.sock?path=/my+room", Some("/my%20room")),
+		("unix:///run/moq.sock?path=/caf%C3%A9", Some("/caf%C3%A9")),
+		("unix:///run/moq.sock?path=/a%252Fb%23", Some("/a%2Fb%23")),
+		("moqt://relay/room?user=auth0|abc", Some("/room?user=auth0%7Cabc")),
+		("moqt://relay/[room]/%2f?x=%zz", Some("/%5Broom%5D/%2f?x=%25zz")),
 		// The whole resource path is one form-encoded value, so a `?query` inside it
 		// arrives percent-encoded and comes back out whole.
 		("unix:///run/moq.sock?path=/room%3Fjwt%3Dabc", Some("/room?jwt=abc")),

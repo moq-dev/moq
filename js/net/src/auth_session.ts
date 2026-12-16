@@ -5,18 +5,28 @@ import { changes, GrantView, members, Tally } from "./auth_tally.ts";
 import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
+import { decodeUtf8 } from "./util/utf8.ts";
 
 /** Write a grant's prefixes as a count and each one's text, the encoding both wires' AUTH_OK share. @internal */
 export async function encodePrefixes(w: Writer, prefixes: Path.Prefixes) {
 	await w.u53(prefixes.size);
-	for (const prefix of prefixes) await w.string(prefix.text);
+	for (const prefix of prefixes) {
+		const bytes = new TextEncoder().encode(prefix.text);
+		if (bytes.length > Path.MAX_BYTES) throw new Unsupported("AUTH_OK prefix too long");
+		await w.u53(bytes.length);
+		await w.write(bytes);
+	}
 }
 
 /** Read a grant's prefixes, refusing any that is a wildcard or not a valid path. @internal */
 export async function decodePrefixes(r: Reader): Promise<Path.Prefixes> {
 	const count = await r.u53();
 	const prefixes: Path.Prefix[] = [];
-	for (let i = 0; i < count; i++) prefixes.push(Path.Prefix.parse(await r.string()));
+	for (let i = 0; i < count; i++) {
+		const length = await r.u53();
+		if (length > Path.MAX_BYTES) throw new ProtocolViolation("AUTH_OK prefix too long");
+		prefixes.push(Path.Prefix.parse(decodeUtf8(await r.read(length))));
+	}
 	// Sort and sweep once, so a peer's count costs n log n whatever its shape.
 	return new Path.Prefixes(prefixes);
 }

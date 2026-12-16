@@ -69,9 +69,10 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
-import { closeViolation } from "./error.ts";
+import { closeViolation, unsupported } from "./error.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe, probeBitrate } from "./probe.ts";
+import { ProbeLevel } from "./setup.ts";
 import {
 	type Applied,
 	type Edge,
@@ -923,6 +924,14 @@ function cursorFloor(version: Version, startGroup: bigint | undefined, latest: b
  * @internal
  */
 export class Publisher {
+	// SUBSCRIBE and DATAGRAMS share one ID space until their requests finish draining.
+	#subscriptions = new Set<bigint>();
+
+	#claim(id: bigint) {
+		if (this.#subscriptions.has(id)) throw new ProtocolViolation("duplicate Subscribe ID");
+		this.#subscriptions.add(id);
+	}
+
 	#withdrawal = new Withdrawal();
 
 	// Served SUBSCRIBE, DATAGRAMS, and TRACK requests, from dispatch until they end, which a
@@ -1278,6 +1287,7 @@ export class Publisher {
 	 * @internal
 	 */
 	async runSubscribe(msg: Subscribe, stream: Stream) {
+		this.#claim(msg.id);
 		// Serve only what our grant lets us publish, and stop once it no longer does. The
 		// watch is armed before the first check and held to the end, so a shrink while the
 		// broadcast resolves is never missed.
@@ -1294,6 +1304,7 @@ export class Publisher {
 			});
 		} finally {
 			watch.dispose();
+			this.#subscriptions.delete(msg.id);
 		}
 	}
 
@@ -3037,6 +3048,7 @@ export class Publisher {
 
 	/** Serve a lite-07 datagram-track request until its publisher or subscriber ends it. */
 	async runDatagrams(msg: Datagrams, stream: Stream): Promise<void> {
+		this.#claim(msg.id);
 		const cancel = new AbortController();
 		let track: datagram.Consumer | undefined;
 		const watch = this.#gate.watch(msg.broadcast, () => cancel.abort(unauthorized(msg.broadcast)));
@@ -3084,6 +3096,7 @@ export class Publisher {
 			watch.dispose();
 			stream.reader.stop(StreamCode.Cancel);
 			await updates?.catch(() => {});
+			this.#subscriptions.delete(msg.id);
 		}
 	}
 
@@ -3441,14 +3454,10 @@ export class Publisher {
 	 *
 	 * @internal
 	 */
-	async runProbe(stream: Stream) {
+	async runProbe(stream: Stream, ourProbe?: Promise<ProbeLevel>) {
+		if (ourProbe !== undefined && (await ourProbe) === ProbeLevel.None) throw unsupported("PROBE");
 		const getStats = statsOf(this.#quic);
-		if (!getStats) {
-			// Best-effort: we can't supply bandwidth estimates, so close the
-			// whole bidi (FIN + STOP_SENDING) to let the peer release its end.
-			stream.close();
-			return;
-		}
+		if (!getStats) throw unsupported("PROBE");
 
 		let lastSent: Probe | undefined;
 		let lastSentTime: Instant | undefined;

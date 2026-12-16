@@ -1604,7 +1604,7 @@ async fn a_flood_of_uni_streams_yields() {
 		tracks: Default::default(),
 		viewers: Default::default(),
 	});
-	let mut accept = UniAccept::new(subscriber, Vec::new());
+	let mut accept = UniAccept::new(subscriber, Vec::new(), None);
 	// Held open and empty, so each accepted stream waits on its type.
 	let mut opened = Vec::new();
 	for _ in 0..1024 {
@@ -1747,7 +1747,13 @@ async fn an_end_waits_for_the_datagrams_queued_with_it() {
 		tracks: Default::default(),
 		viewers: Default::default(),
 	});
-	let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
+	let mut driver = SubscriberDriver::new(
+		subscriber.clone(),
+		Vec::new(),
+		None,
+		false,
+		route_stream::Publish::idle(),
+	);
 	let producer = datagram::Info::default().produce("datagrams");
 	let mut received = producer.consume();
 	subscriber.datagrams.lock().insert(
@@ -1887,16 +1893,16 @@ async fn early_group_is_delivered() {
 				});
 			let log = session.log.clone();
 			let peer_setup = lite::PeerSetup::new(false, crate::transport::Address::Setup);
-			let early = if pre_read {
+			let (early, trailing) = if pre_read {
 				let accepted = lite::accept_setup(&crate::driver::Transport::new(session.clone()), version)
 					.await
 					.unwrap();
 				assert_eq!(accepted.early.len(), 2);
 				assert!(log.stops().is_empty());
 				peer_setup.set(accepted.setup).unwrap();
-				accepted.early
+				(accepted.early, Some(accepted.stream))
 			} else {
-				Vec::new()
+				(Vec::new(), None)
 			};
 			let subscriber = Subscriber::new(SubscriberConfig {
 				runtime: crate::clock::sim(),
@@ -1933,7 +1939,7 @@ async fn early_group_is_delivered() {
 					Default::default(),
 				),
 			);
-			let mut accept = UniAccept::new(subscriber, early);
+			let mut accept = UniAccept::new(subscriber, early, trailing);
 			assert!(accept.poll(&kio::Waiter::noop()).is_pending());
 			// Only the early stream of an unknown type is stopped.
 			assert_eq!(log.stops().len(), usize::from(pre_read));
@@ -2308,8 +2314,18 @@ async fn group_end_refuses_what_cannot_end_a_group() {
 			assert!(group.end().is_none(), "{reason}: the group finished");
 		}
 	}
-	let (res, ..) = receive_ietf(draft18(None), &[0, 0]).await;
-	assert!(res.is_err(), "accepted GROUP_END under object records");
+	let (res, ..) = receive_ietf(
+		lite::Framing {
+			length_first: true,
+			..draft18(None)
+		},
+		&[0, 0, 0, 0],
+	)
+	.await;
+	assert!(
+		matches!(res, Err(Error::MalformedTrack)),
+		"accepted GROUP_END under object records: {res:?}"
+	);
 }
 
 /// A lite-07 FRAME on a scale-less track carries no timestamp: its time is its group's
@@ -2381,7 +2397,11 @@ async fn ietf_records_refuse_what_their_group_cannot_hold() {
 		(&[0x1, 0, 0], "a stream ending inside a frame"),
 	] {
 		let (res, ..) = receive_ietf(draft18(None), body).await;
-		assert!(res.is_err(), "accepted {reason}");
+		assert_eq!(
+			crate::StreamError::from(&res.unwrap_err()),
+			crate::StreamError::MalformedTrack,
+			"{reason}"
+		);
 	}
 }
 
@@ -2917,6 +2937,74 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"first");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"again");
 		assert!(group.read_frame().await.unwrap().is_none());
+	}
+}
+
+/// Inflation happens on demand, while the Group Stream may still be waiting for another frame or FIN.
+#[kio::test]
+async fn lazy_inflation_stops_the_open_group_stream() {
+	use crate::transport::poll::Session as _;
+
+	enum Waiting {
+		Frame,
+		Fin,
+		Payload,
+	}
+	let version = Version::Lite07;
+	for (declared, waiting) in [(1, Waiting::Frame), (3, Waiting::Fin), (1, Waiting::Payload)] {
+		let mut script = Vec::new();
+		let mut enc = crate::coding::Encoder::new(&mut script, version.into());
+		lite::DataType::Group.encode(&mut enc, version).unwrap();
+		lite::Group {
+			subscribe: 7,
+			key: 0,
+			frame_start: 0,
+		}
+		.encode(&mut enc, version)
+		.unwrap();
+		// A non-final stored DEFLATE block with two payload bytes.
+		let slice = [0, 2, 0, 253, 255, 1, 2];
+		enc.varint(slice.len() as u64 + 1).unwrap();
+		enc.varint(declared).unwrap();
+		script.extend_from_slice(&slice);
+		match waiting {
+			Waiting::Frame => {}
+			Waiting::Fin => script.extend_from_slice(&[0, 1]),
+			Waiting::Payload => script.extend_from_slice(&[8, 2, slice[0]]),
+		}
+		let session = crate::lite::test_transport::ScriptedSession::new(script);
+		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		let info = crate::track::Info::default().with_compression(crate::track::Compression::Deflate);
+		let framing = lite::Framing::new(&info, version);
+		let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
+		let mut reader = track.subscribe(crate::track::Subscription::default().with_range(0..));
+		subscriber
+			.subscribes
+			.lock()
+			.insert(7, TrackEntry::accepted(track, framing, Default::default()));
+		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+		let reader_stream = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
+		let uni = UniServe {
+			subscriber,
+			state: UniState::Start { reader: reader_stream },
+		};
+		// No more transport events arrive. Only the failed read can wake the receiver.
+		let receiving = kio::clock::sim::spawn(kio::Pending::new(uni));
+		let mut group = reader.recv_group().await.unwrap().unwrap();
+		if matches!(waiting, Waiting::Payload) {
+			// Frame 1 now owns the writer. Its tail, GROUP_END and FIN are buffered by the
+			// time the receiver wakes, but the scripted transport sends no wake of its own.
+			session.push(&slice[1..]);
+			session.push(&[0, 1]);
+			session.close(crate::lite::test_transport::Close::Fin);
+		}
+		assert!(matches!(group.read_frame().await, Err(Error::WrongSize)));
+		receiving.await.unwrap();
+		assert!(matches!(
+			group.poll_closed(&kio::Waiter::noop()),
+			Poll::Ready(Err(Error::WrongSize))
+		));
+		assert_eq!(session.log.stops(), [0x37]);
 	}
 }
 
@@ -5485,7 +5573,7 @@ async fn announce_interest_waits_for_credit() {
 			tracks: Default::default(),
 			viewers: Default::default(),
 		});
-		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
+		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), None, false, route_stream::Publish::idle());
 		assert!(driver.poll(&kio::Waiter::noop()).is_pending());
 		kio::clock::sleep(std::time::Duration::from_secs(20)).await;
 		assert!(driver.poll(&kio::Waiter::noop()).is_pending());
@@ -5853,7 +5941,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		.subscribes
 		.lock()
 		.insert(0, TrackEntry::new(None, Default::default()));
-	let mut accept = UniAccept::new(subscriber.clone(), Vec::new());
+	let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
 	assert!(accept.poll(&kio::Waiter::noop()).is_pending());
 	assert_eq!(subscriber.park_waits.load(atomic::Ordering::Relaxed), 1);
 
@@ -5965,7 +6053,7 @@ async fn a_group_that_beats_its_track_info_waits_for_it() {
 		.subscribes
 		.lock()
 		.insert(0, TrackEntry::new(None, Default::default()));
-	let mut accept = UniAccept::new(subscriber.clone(), Vec::new());
+	let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
 	assert!(accept.poll(&kio::Waiter::noop()).is_pending());
 	assert_eq!(subscriber.park_waits.load(atomic::Ordering::Relaxed), 2);
 	assert!(session.log.stops().is_empty(), "a parked stream is kept");
@@ -6055,7 +6143,7 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 		subscriber.runtime.now(),
 	);
 	subscriber.subscribes.lock().insert(0, entry);
-	let mut accept = UniAccept::new(subscriber.clone(), Vec::new());
+	let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
 	assert!(accept.poll(&kio::Waiter::noop()).is_pending());
 
 	for key in 1..=3 {
@@ -6207,7 +6295,7 @@ async fn the_session_end_closes_its_sources_before_its_subscriptions() {
 		source: crate::model::broadcast::SourceGuard::new(source, true),
 		route: Some(route.consume()),
 	});
-	let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
+	let mut driver = SubscriberDriver::new(subscriber, Vec::new(), None, false, route_stream::Publish::idle());
 	let _ = driver.poll(&kio::Waiter::noop());
 	assert_eq!(driver.sources.len(), 1, "the driver took the source");
 	assert!(!consumer.is_closed());
@@ -6232,7 +6320,13 @@ async fn dropping_the_driver_ends_an_unsubscribed_copy() {
 		let (source, consumer, _route) =
 			listed_source(session.clone(), crate::auth::Link::new(false), Default::default());
 		let subscriber = source.subscriber.clone();
-		let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
+		let mut driver = SubscriberDriver::new(
+			subscriber.clone(),
+			Vec::new(),
+			None,
+			false,
+			route_stream::Publish::idle(),
+		);
 		driver.sources.push(source);
 		let mut waiting = consumer
 			.track("video")
@@ -7115,7 +7209,7 @@ async fn a_dropped_final_group_is_recovered_independently_of_the_finished_feed()
 		let mut reader = serving
 			.serving
 			.subscribe(Subscription::default().with_ranges([track::Range::groups(0..)]));
-		let mut uni = UniAccept::new(serve.subscriber.clone(), Vec::new());
+		let mut uni = UniAccept::new(serve.subscriber.clone(), Vec::new(), None);
 		let mut running = TrackServeRun {
 			gate: serve.gate(),
 			serve,

@@ -215,16 +215,29 @@ async function readEach(stream: Reader, producer: netGroup.Producer, format: Fra
 		meta: hooks.groupMeta(producer),
 	});
 
+	// A plain reader can fail the compressed copy while we wait for more bytes. Check before
+	// writing a buffered frame too, so a closed-group error can't replace the decoder's cause.
+	function checkInflation() {
+		const failure = producer.closed.peek();
+		if (
+			failure instanceof StreamError &&
+			(failure.code === StreamCode.WrongSize || failure.code === StreamCode.MalformedTrack)
+		)
+			throw failure;
+	}
+
 	for (;;) {
 		// Every frame already buffered is written without an await, so the reader wakes once
 		// per batch rather than once per frame. Only the group's own stream ends it: a track
 		// that closes first has already closed (or aborted) this group through its cache.
 		const frame = stream.tryDecode(decode) ?? (await race([stream.decodeMaybe(decode), producer.closed]));
+		if (format.compress) checkInflation();
 		if (!frame || frame instanceof Error) return undefined;
 		if ("end" in frame) {
 			// The FIN may never come, so the group's own close, such as an abort or eviction, still
 			// ends the wait.
 			const done = await race([stream.done(), producer.closed]);
+			if (format.compress) checkInflation();
 			if (done === false) throw malformed("bytes after GROUP_END");
 			if (done !== true) return undefined;
 			return frame.end;

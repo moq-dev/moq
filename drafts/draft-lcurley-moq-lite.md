@@ -1048,8 +1048,9 @@ FRAME Message {
 Frame 0, the first `FRAME` of a stream from `Frame Start` 0, carries none: its timestamp is the Group Start.
 The first `FRAME` of a stream from a later `Frame Start` carries an unsigned delta from the Group Start, and every other `FRAME` an unsigned delta from the prior `FRAME`'s timestamp on this stream: a Group's timestamps never decrease, so a publisher MUST NOT write a frame below its predecessor.
 A receiver treats a delta that leaves the timestamp range as malformed.
-When compressed, receivers MUST check `Inflated Size` against resource limits before inflating and treat any mismatching inflated length as malformed.
-A receiver MAY inflate a payload incrementally, and MUST treat it as malformed as soon as its output passes `Inflated Size`, without inflating the rest.
+When compressed, receivers MUST check `Inflated Size` against resource limits before inflating.
+If the inflated length differs, the receiver MUST abandon the Group and reset its Group Stream with `WRONG_SIZE` (`0x37`) if still open.
+A receiver MAY inflate a payload incrementally, and MUST stop as soon as its output passes `Inflated Size`, without inflating the rest.
 On a [metadata subscription](#metadata)'s Group Stream, a `FRAME` carries no `Inflated Size` and no `Payload`, and its `Payload Length` is the inflated size + 1, so an empty frame still reads `1` and `GROUP_END` keeps `0`.
 
 ### GROUP_END {#group-end}
@@ -1108,6 +1109,7 @@ This document has no IANA actions.
 
 - Added session codes `TOO_MANY_REQUESTS` (`0x7`), `MALFORMED_AUTH_TOKEN` (`0x16`), `EXPIRED_AUTH_TOKEN` (`0x18`), and `NOT_SUPPORTED` (`0x30`); removed `KEY_VALUE_FORMATTING_ERROR` (`0x6`).
 - Removed `NO_CAPACITY` and re-resolution; every refusal is terminal.
+- An inflated length mismatch resets the Group Stream with `WRONG_SIZE` (`0x37`).
 - Relays reset streams with `UNROUTABLE` when an upstream serving session ends.
 
 ### Authorization {#changelog-07-auth}

@@ -45,6 +45,7 @@ pub(super) struct PublisherConfig {
 	/// through this handle: tag it with [`origin::Consumer::with_stats`] first.
 	pub origin: origin::Consumer,
 	pub version: Version,
+	pub probe: lite::ProbeLevel,
 	/// The peer's SETUP (lite-05+), shared with the subscriber half that reads
 	/// it. Carries the peer's declared origin id for split-horizon serving.
 	pub peer_setup: super::PeerSetup,
@@ -70,6 +71,9 @@ pub(super) struct PublisherConfig {
 
 /// Context shared by every control-stream child.
 struct Shared {
+	probe: lite::ProbeLevel,
+	// IDs live exactly as long as their requests, bounded by the peer's stream credit.
+	subscribe_ids: Mutex<BTreeSet<u64>>,
 	client: bool,
 	withdrawal: crate::session::Withdrawal,
 	session: Transport,
@@ -295,6 +299,8 @@ impl Publisher {
 		Self {
 			enforce,
 			shared: Arc::new(Shared {
+				probe: config.probe,
+				subscribe_ids: Default::default(),
 				client: config.client,
 				withdrawal: Default::default(),
 				session: config.session,
@@ -436,6 +442,9 @@ enum ControlState {
 	Goaway {
 		stream: Stream<Transport, Version>,
 	},
+	GoawayTrailing {
+		stream: Stream<Transport, Version>,
+	},
 	Done,
 }
 
@@ -467,7 +476,11 @@ impl Control {
 					let kind = kind.filter(|kind| match kind {
 						// Lite-07 says everything about routing on a unidirectional stream.
 						lite::ControlType::Announce => !version.has_routes(),
-						lite::ControlType::Probe => !matches!(version, Version::Lite01 | Version::Lite02),
+						lite::ControlType::Session => !crate::Version::lite(version).hands_off(),
+						lite::ControlType::Probe => {
+							crate::Version::lite(version).hands_off()
+								&& (!version.has_setup_stream() || self.shared.probe != lite::ProbeLevel::None)
+						}
 						lite::ControlType::Goaway => version.has_goaway(),
 						lite::ControlType::Track => version.has_track_stream(),
 						lite::ControlType::Auth => version.has_auth(),
@@ -544,7 +557,14 @@ impl Control {
 						.goaway
 						.record(goaway)
 						.map_err(|err| protocol_violation(&self.shared.session, err))?;
-					return Poll::Ready(Ok(()));
+					let ControlState::Goaway { stream } = std::mem::replace(&mut self.state, ControlState::Done) else {
+						unreachable!()
+					};
+					self.state = ControlState::GoawayTrailing { stream };
+				}
+				ControlState::GoawayTrailing { stream } => {
+					return super::session::poll_trailing(&mut stream.reader, waiter)
+						.map_err(|err| protocol_violation(&self.shared.session, err));
 				}
 				ControlState::Done => return Poll::Ready(Ok(())),
 			}
@@ -1581,9 +1601,10 @@ trait Request: Sized {
 	/// Whether we answer the requester's FIN with our own. Otherwise we reset: the reply
 	/// would end short, and a FIN there would read as a whole one.
 	const GRACEFUL: bool;
-	/// Whether the request counts toward the session's subscriptions peak while it is open.
-	/// Its stream's credit, not a count, bounds how many the peer holds.
-	const SUBSCRIPTION: bool = false;
+	/// The active ID shared by SUBSCRIBE and DATAGRAMS, also counted in the subscriptions peak.
+	fn subscribe_id(_msg: &Self::Message) -> Option<u64> {
+		None
+	}
 	/// Whether the request carries track data (a subscription or a fetch), which keeps
 	/// the session from reading as idle while it is open.
 	const DATA: bool = false;
@@ -1754,8 +1775,8 @@ struct RequestServe<R: Request> {
 	state: RequestState<R::Message, R>,
 	// Counted in `Shared::owed` until the reply is delivered, so a draining close waits for it.
 	owing: bool,
-	// A subscription's place in the session's subscriptions peak.
-	_subscription: Option<crate::session::Slot>,
+	// Retain the ID and its slot through Drain, even after the request message is gone.
+	subscription: Option<(u64, crate::session::Slot)>,
 	// Holds the session busy while a subscription or fetch is open.
 	_working: Option<crate::session::Working>,
 	// What resolves each update, seeded once the request decodes.
@@ -1810,7 +1831,7 @@ impl<R: Request> RequestServe<R> {
 			stream: Some(stream),
 			state: RequestState::Decode,
 			owing: true,
-			_subscription: None,
+			subscription: None,
 			_working,
 			history: None,
 			update: None,
@@ -1919,8 +1940,14 @@ impl<R: Request> RequestServe<R> {
 					self.history = Some(R::Update::state(&msg, version));
 					let (broadcast, track) = R::target(&msg);
 					self.broadcast = broadcast.clone();
-					if R::SUBSCRIPTION {
-						self._subscription = Some(self.shared.subscriptions.hold());
+					if let Some(id) = R::subscribe_id(&msg) {
+						if !self.shared.subscribe_ids.lock().unwrap().insert(id) {
+							return Poll::Ready(Err(protocol_violation(
+								&self.shared.session,
+								"duplicate subscription ID",
+							)));
+						}
+						self.subscription = Some((id, self.shared.subscriptions.hold()));
 					}
 					tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %track, request = ?msg, "{} started", R::KIND);
 					// Checked before anything is resolved, so a broadcast the session does not
@@ -2115,6 +2142,9 @@ impl<R: Request> RequestServe<R> {
 
 impl<R: Request> Drop for RequestServe<R> {
 	fn drop(&mut self) {
+		if let Some((id, _slot)) = self.subscription.take() {
+			self.shared.subscribe_ids.lock().unwrap().remove(&id);
+		}
 		self.settle();
 	}
 }
@@ -2367,10 +2397,14 @@ impl Request for SubscribeServe {
 	const KIND: &'static str = "subscribed";
 	// Ending a subscription early is still a valid end.
 	const GRACEFUL: bool = true;
-	const SUBSCRIPTION: bool = true;
 	const DATA: bool = true;
 	const HOLDS: bool = false;
 	type Message = lite::Subscribe<'static>;
+
+	fn subscribe_id(msg: &Self::Message) -> Option<u64> {
+		Some(msg.id)
+	}
+
 	type Update = lite::SubscribeUpdate;
 
 	fn decode(r: &mut Decoder<'_>, version: Version) -> Result<Self::Message, DecodeError> {
@@ -3062,10 +3096,14 @@ struct DatagramServe {
 impl Request for DatagramServe {
 	const KIND: &'static str = "datagrams";
 	const GRACEFUL: bool = true;
-	const SUBSCRIPTION: bool = true;
 	const DATA: bool = true;
 	const HOLDS: bool = false;
 	type Message = lite::Datagrams<'static>;
+
+	fn subscribe_id(msg: &Self::Message) -> Option<u64> {
+		Some(msg.id)
+	}
+
 	type Update = lite::DatagramsUpdate;
 
 	fn decode(r: &mut Decoder<'_>, version: Version) -> Result<Self::Message, DecodeError> {

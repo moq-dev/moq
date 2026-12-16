@@ -140,7 +140,7 @@ impl Group {
 	/// cancellation cleanup. An `end` the group refuses (see [`group::Producer::finish_at`]) is
 	/// [`Error::MalformedTrack`], which aborts the group; one already aborted stays so.
 	pub fn finish_at(mut self, end: u64) -> Result<(), Error> {
-		if self.check_end(end).is_err() {
+		if self.handle.check_end(end).is_err() {
 			let _ = self.abort(Error::MalformedTrack);
 			return Err(Error::MalformedTrack);
 		}

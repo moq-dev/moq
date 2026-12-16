@@ -216,3 +216,28 @@ test("only INTERNAL_ERROR, TOO_MANY_REQUESTS, and CONTROL_MESSAGE_TIMEOUT leave 
 		expect([code, new AuthError(code, "").undecided()]).toEqual([code, [0x1, 0x7, 0x11].includes(code)]);
 	}
 });
+
+test("AUTH_OK prefix length is limited in UTF-8 bytes", async () => {
+	const version = Lite.Version.DRAFT_07;
+	const limit = "é".repeat(Path.MAX_BYTES / 2);
+	const r = await roundTrip((w) => new AuthOk(prefixes(limit), prefixes()).encode(w, version));
+	expect(await decodeAuthReplyMaybe(r, version)).toBeInstanceOf(AuthOk);
+
+	const excessive = `${limit}a`;
+	const ok = new AuthOk(prefixes(excessive), prefixes());
+	await expect(roundTrip((w) => ok.encode(w, version))).rejects.toThrow("prefix too long");
+
+	const invalid = await roundTrip((w) =>
+		Message.encode(
+			w,
+			async (body) => {
+				await body.u53(1);
+				await body.string(excessive);
+				await body.u53(0);
+				await body.u53(0);
+			},
+			{ id: AuthOk.id },
+		),
+	);
+	await expect(decodeAuthReplyMaybe(invalid, version)).rejects.toThrow("malformed AUTH_OK");
+});

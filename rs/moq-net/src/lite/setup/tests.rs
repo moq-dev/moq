@@ -470,3 +470,31 @@ fn ignores_unknown_parameters() {
 	let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 	assert_eq!(got.path.as_deref(), Some("/foo"));
 }
+
+#[test]
+fn setup_request_target_syntax() {
+	let decode = |path: &str| {
+		let setup = Setup {
+			path: Some(path.to_owned()),
+			..Default::default()
+		};
+		let buf = setup.encode_bytes(Version::Lite07).unwrap();
+		Setup::decode_slice(&buf, Version::Lite07).map(|(msg, _)| msg.path)
+	};
+	for valid in ["", "?a", "/a:b@c/!$&'()*+,;=~%20?x=/??%af", "room", "room/live?auth=a"] {
+		assert_eq!(decode(valid).unwrap().as_deref(), Some(valid));
+	}
+	for invalid in [
+		"/#frag",
+		"/a b",
+		"/%fa%",
+		"/%aZ",
+		"/a?x=[",
+		"/é",
+		"https://host",
+		r"/a\b",
+		"a\nb",
+	] {
+		assert!(matches!(decode(invalid), Err(DecodeError::InvalidValue)), "{invalid:?}");
+	}
+}
