@@ -2095,7 +2095,7 @@ impl Horizon {
 			&& entry.visible_to(self.exclude)
 			&& self.max_hops.is_none_or(|max| entry.hops.len() < max.get())
 			&& self.node.admits(entry.node)
-			&& !(self.whole && entry.alone && entry.source.is_none())
+			&& !(self.whole && entry.alone)
 	}
 
 	/// Whether routes arriving on `link` may be observed through this horizon.
