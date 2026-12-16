@@ -34,24 +34,20 @@ export class Order {
 	}
 }
 
-// One rendition's measured catalog `delay`, in whole milliseconds. Mirrors
-// `moq_mux::catalog::Estimator`, which measures it only for a rendition whose config supplies no
-// `delay` hint; the js/publish encoders supply none, so theirs is always measured.
+// One rendition's measured catalog `delay`, in whole milliseconds. Like moq_mux, measure the
+// least trail per window. In the browser, discount catch-up after a page stall as well.
 //
 // Each window measures the least the rendition's frames trailed the other renditions, and the delay
 // is the largest of those. A window closes at the first group to start once a second of media has
-// passed, so it lasts a second or a group, whichever is larger. A constant offset is in every window, so it
-// shows. Lateness only some frames have, such as B-frame reorder or an interleave, has a frame that
+// passed beyond any catch-up. A constant offset is in every window, so it shows.
+// Lateness only some frames have, such as B-frame reorder or an interleave, has a frame that
 // trails nothing in every window, so it never does: the receiver measures it, and counting it here
 // too would buffer it twice. Since a window has to close first, a rendition that starts on a frame
 // trailing by the reorder never reports it, and the delay only ever rises, as the catalog requires.
 export class Estimator {
 	#delay = 0;
-	// The rendition's highest timestamp, and what it was when the open window started.
-	#high?: number;
-	#open?: number;
-	// The least trail in the open window, in microseconds.
-	#trail?: number;
+	// The leading media time at the start, this rendition's highest timestamp and its least trail.
+	#window?: { open: number; high: number; trail: number };
 
 	// The catalog field measured so far, absent until nonzero.
 	get estimate(): { delay?: Catalog.U53 } {
@@ -61,26 +57,33 @@ export class Estimator {
 	// Place a frame written at `timestamp` in the broadcast's `order`, `keyframe` when it starts a
 	// group. Returns whether the delay rose.
 	write(timestamp: number, order: Order, keyframe: boolean): boolean {
+		const previous = this.#window?.high;
 		const rose = keyframe && this.#close();
 
 		// A frame with no other rendition to trail trails nothing, so a window holding frames from
 		// before another rendition joined never reports the trail of the few after it.
 		const behind = order.write(this, timestamp) ?? 0;
-		this.#trail = Math.min(this.#trail ?? behind, behind);
-		this.#high = Math.max(this.#high ?? timestamp, timestamp);
-		this.#open ??= this.#high;
+		if (!this.#window) {
+			// Count the frame interval across a group boundary toward the new window.
+			this.#window = { open: (previous ?? timestamp) + behind, high: timestamp, trail: behind };
+		} else {
+			this.#window.trail = Math.min(this.#window.trail, behind);
+			this.#window.high = Math.max(this.#window.high, timestamp);
+		}
 		return rose;
 	}
 
 	// Close the open window if it has lasted long enough, at the group boundary before a keyframe.
 	// Returns whether the delay rose.
 	#close(): boolean {
-		if (this.#high === undefined || this.#open === undefined || this.#trail === undefined) return false;
-		if (this.#high - this.#open < WINDOW) return false;
+		if (!this.#window) return false;
+		const { open, high, trail } = this.#window;
+		// Discount media spent catching up. A page resuming with one rendition already at the
+		// live edge can write seconds of another in one burst, with no sustained offset at all.
+		if (high + trail - open < WINDOW) return false;
 
-		const delay = Math.ceil(this.#trail / 1000);
-		this.#open = this.#high;
-		this.#trail = undefined;
+		const delay = Math.ceil(trail / 1000);
+		this.#window = undefined;
 		if (delay <= this.#delay) return false;
 
 		this.#delay = delay;
@@ -89,8 +92,6 @@ export class Estimator {
 
 	// Measure the next window afresh, keeping the delay already measured.
 	restart(): void {
-		this.#high = undefined;
-		this.#open = undefined;
-		this.#trail = undefined;
+		this.#window = undefined;
 	}
 }

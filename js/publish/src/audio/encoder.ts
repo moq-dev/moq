@@ -866,6 +866,13 @@ export class Encoder {
 				// input in order, except for the padding an AAC flush can append.
 				const owed: ({ timestamp: Duration; history: boolean } | { cut: Duration } | { close: Duration })[] =
 					[];
+				// Allow a default group's worth of short packets and enough inputs for codec lookahead
+				// (AAC can prime over four packets) plus a burst of capture. Count from admission through
+				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
+				const limit = Math.max(8, Math.ceil(Container.JOIN.asMicros() / duration.asMicros()));
+				let outstanding = 0;
+				// The prefix of outstanding live inputs already in flight at the last drop.
+				let stale = 0;
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
@@ -895,6 +902,11 @@ export class Encoder {
 							return;
 						}
 						const timestamp = input.timestamp;
+						const measure = !input.history && stale === 0;
+						if (!input.history) {
+							outstanding--;
+							if (stale) stale--;
+						}
 
 						this.#out.stats.update((stats) => ({
 							...stats,
@@ -923,8 +935,8 @@ export class Encoder {
 							} else {
 								live.start = start;
 							}
-							// Catch-up behind the live edge says nothing about steady-state encoding delay.
-							if (!input.history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
+							// Neither replay nor work held across a drop measures steady-state delay.
+							if (measure && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });
 							}
 						}
@@ -1047,6 +1059,15 @@ export class Encoder {
 				const stamp = (at: Duration) => Math.max(0, Math.round(at.asMicros() - shift));
 				const submit = (data: AudioFrame, end: Duration, history: boolean) => {
 					const timestamp = Duration.micros(stamp(data.timestamp));
+					if (!history) {
+						if (outstanding >= limit) {
+							stale = outstanding;
+							this.#estimator.restart();
+							cut();
+							return;
+						}
+						outstanding++;
+					}
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
 
 					send({ data, timestamp, history });

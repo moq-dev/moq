@@ -147,7 +147,20 @@ export async function run(
 			ORIGIN.asMicros() + ((sample + (gap && sample >= BEFORE_GAP ? GAP : 0)) * 1_000_000) / sampleRate;
 		const impulse = gap ? BEFORE_GAP + IMPULSE : IMPULSE;
 		const impulseAt = at(impulse);
+		const waitForOutput = (ready: () => boolean) =>
+			new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => reject(new Error(`stalled at ${frames.at(-1)?.timestamp}`)), 10_000);
+				wrote = () => {
+					if (!ready()) return;
+					clearTimeout(timer);
+					wrote = undefined;
+					resolve();
+				};
+				wrote();
+			});
+		const packet = mime === "opus" ? sampleRate / 50 : 1024;
 		for (let start = 0; start < impulse + LENGTH; start += QUANTUM) {
+			// Install the drain listener before yielding to WebCodecs at the pause boundary.
 			if (start === BEFORE_GAP && (gap === "mute" || gap === "disable")) {
 				await new Promise<void>((resolve) => {
 					drained = resolve;
@@ -159,6 +172,10 @@ export async function run(
 					else enabled.set(!pause);
 					await changed;
 				}
+			}
+			// Pace synthetic capture on actual output while leaving room for AAC priming.
+			if (start >= (frames.length + 6) * packet) {
+				await waitForOutput(() => start < (frames.length + 6) * packet);
 			}
 			const channels = Array.from({ length: channelCount }, () => new Float32Array(QUANTUM));
 			if (mime === "aac" && gap && start < BEFORE_GAP) {
@@ -176,17 +193,7 @@ export async function run(
 
 		// Wait until the encoder has written well past the impulse.
 		const until = impulseAt + 500_000;
-		await new Promise<void>((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error(`stalled at ${frames.at(-1)?.timestamp}`)), 10_000);
-			wrote = () => {
-				const last = frames.at(-1);
-				if (last && last.timestamp >= until) {
-					clearTimeout(timer);
-					resolve();
-				}
-			};
-			wrote();
-		});
+		await waitForOutput(() => (frames.at(-1)?.timestamp ?? 0) >= until);
 
 		if (gap && !marker) throw new Error("missing audio before the discontinuity marker");
 		const resumed = frames.slice(marker ?? 0);

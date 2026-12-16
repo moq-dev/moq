@@ -145,6 +145,14 @@ class FakeAudioEncoder {
 		FakeAudioEncoder.instances.push(this);
 	}
 
+	get outstanding(): number {
+		return this.#held.length;
+	}
+
+	release(count: number): void {
+		for (const chunk of this.#held.splice(0, count)) this.#emit(chunk);
+	}
+
 	fail(error: Error): void {
 		this.state = "closed";
 		this.#error(error as DOMException);
@@ -207,7 +215,7 @@ class FakeAudioEncoder {
 			if (index !== -1) FakeAudioEncoder.instances.splice(index, 1);
 			if (FakeAudioEncoder.probing) await FakeAudioEncoder.probing.promise;
 		}
-		for (const chunk of this.#held.splice(0)) this.#emit(chunk);
+		this.release(this.outstanding);
 		// AAC flush can also deliver the buffered lookahead, past the last submitted chunk.
 		if (!this.#probe && this.#config?.codec === "mp4a.40.2" && this.#pcm.length) {
 			this.#emit({ timestamp: this.#encoded, duration: 0, samples: Float32Array.from(this.#pcm) });
@@ -1238,6 +1246,82 @@ test("the catalog bitrate only rises", async () => {
 	expect((await reconfigured).bitrate).toBe(96_000);
 	await settle();
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(96_000);
+});
+
+test("a stalled live encoder bounds outstanding work and resumes after one precise break", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _clock = manualAt(0);
+	using env = await setup();
+	const codec = FakeAudioEncoder.instances[0];
+	FakeAudioEncoder.LAG = Infinity;
+	for (let i = 0; i < 200; i++) {
+		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
+	}
+	await env.feed.drain();
+	const held = codec.outstanding;
+	expect(held).toBeLessThanOrEqual(8);
+	expect(env.written).toEqual([]);
+
+	await codec.flush();
+	FakeAudioEncoder.LAG = 2;
+	await env.feed.push({ timestamp: Duration.secs(4), channels: [new Float32Array(960 * 4)] });
+	await env.feed.drain();
+	expect(env.written).toEqual([
+		...Array.from({ length: held }, (_, i): [number, number] => [i * 20_000, 1]),
+		[held * 20_000 - 1, 0],
+		[4_000_000, 1],
+		[4_020_000, 1],
+	]);
+});
+
+test("live audio waiting for an AAC drain shares the outstanding input limit", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _clock = manualAt(0);
+	using env = await setup(new Order(), "aac");
+	const codec = FakeAudioEncoder.instances[0];
+	FakeAudioEncoder.LAG = 4;
+	const flush = codec.flush.bind(codec);
+	const resume = Promise.withResolvers<void>();
+	spyOn(codec, "flush").mockImplementationOnce(() => resume.promise.then(flush));
+	await env.feed.push({ timestamp: Duration.secs(1), channels: [new Float32Array(1024 * 4)] });
+	// The gap starts a flush. All the later frames arrive while those four inputs are still owed.
+	await env.feed.push({ timestamp: Duration.secs(2), channels: [new Float32Array(1024 * 100)] });
+	await env.feed.drain();
+	expect(env.written).toEqual([]);
+	resume.resolve();
+	await settle();
+	expect(env.written.filter(([, bytes]) => bytes)).toHaveLength(8);
+	expect(env.written.filter(([, bytes]) => !bytes)).toEqual([
+		[1_085_332, 0],
+		[2_085_332, 0],
+	]);
+	expect(env.encoder.out.error.peek()).toBeUndefined();
+});
+
+test("live callbacks released in late batches do not become permanent catalog delay", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using clock = manualAt(0);
+	const order = new Order();
+	const sibling = new Estimator();
+	using env = await setup(order);
+	const codec = FakeAudioEncoder.instances[0];
+	FakeAudioEncoder.LAG = Infinity;
+	// Video continues at capture time. Hold audio for four seconds, then deliver half-second batches.
+	for (let i = 0; i < 470; i++) {
+		if (i === 400) {
+			await codec.flush();
+			expect(env.encoder.out.catalog.peek()?.delay).toBeUndefined();
+			FakeAudioEncoder.LAG = 0;
+		}
+		clock.set(i * 20);
+		// A real offset after recovery must still be measured.
+		sibling.write(i * 20_000 + (i >= 400 ? 100_000 : 0), order, true);
+		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
+		await env.feed.drain();
+		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(25);
+	}
+	expect(env.written.at(-1)).toEqual([9_380_000, 1]);
+	expect(env.encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
 });
 
 // Another rendition on the same broadcast that already wrote media ahead of this one's frames leaves

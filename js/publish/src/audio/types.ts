@@ -35,6 +35,10 @@ export interface SourceConfig {
  * Samples are delivered in presentation order and consumed by the encoder, which closes each one.
  * Stamp their timestamps with `MediaClock.now()` in microseconds, the clock capture uses, so audio
  * and video stay in sync.
+ *
+ * Pace delivery at playback speed, for example one 20 ms block every 20 ms. Split larger decoded
+ * buffers before enqueueing. The live encoder can drop the tail of a burst and signal a gap if
+ * more than 100 ms of audio arrives before the browser can deliver encoded output.
  */
 export interface SampleSource {
 	/** The samples to encode. Cancelled when the source is dropped. */
