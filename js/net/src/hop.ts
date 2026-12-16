@@ -9,6 +9,7 @@
  */
 import type { Credential } from "./auth.ts";
 import * as Identity from "./identity.ts";
+import { intern } from "./mint.ts";
 import { isLeadingOnes, type StreamVersion } from "./stream.ts";
 
 /**
@@ -98,6 +99,23 @@ export const Cost = {
 	},
 };
 
+const brand = Symbol("incarnation");
+
+/** An opaque stream identity and epoch. Compare with `===` or use as a map key. */
+export type Incarnation = { readonly [brand]: true };
+
+// Signals compare class instances by identity, but plain objects by their string keys.
+class Token implements Incarnation {
+	readonly [brand] = true;
+}
+
+const token = intern(() => Object.freeze(new Token()));
+
+/** The kind and decimal epoch precede the arbitrary identity text so keys cannot collide. @internal */
+export function incarnation(identity: Identity.Valid, epoch = 0n): Incarnation {
+	return token(`${Identity.isMinted(identity)}:${epoch}:${Identity.text(identity)}`);
+}
+
 /**
  * The stream a received route serves and what using it costs: read-only facts on an
  * announcement. Mirrors `RouteInfo` in rs/moq-net.
@@ -112,6 +130,11 @@ export interface RouteInfo {
 	 * pin this stream.
 	 */
 	readonly identity: Identity.Valid;
+	/**
+	 * Match a resolved broadcast to this route, distinguishing reconnects with a new epoch.
+	 * Present on every route the library returns. Optional for existing implementations.
+	 */
+	readonly incarnation?: Incarnation;
 	/** What pulling content via this route costs; lower wins. */
 	readonly cost: Cost;
 	/**
@@ -139,8 +162,10 @@ export interface RouteInfo {
  */
 export function routeInfo(route: WireRoute): RouteInfo {
 	if (route.identity === undefined) throw new Error("a delivered route has an identity");
+	const { identity, epoch } = route;
 	return {
-		identity: route.identity,
+		identity,
+		incarnation: incarnation(identity, epoch),
 		cost: route.cost,
 		available: route.available ?? true,
 		draining: route.draining ?? false,

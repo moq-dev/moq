@@ -1976,7 +1976,7 @@ interface Hooks {
 	/** Name a broadcast handle by the path an origin created or resolved it at. */
 	stampPath: (target: BroadcastProducer | BroadcastConsumer, path: Path.Valid) => void;
 	/** Name the identity of the route an origin resolved a broadcast handle through. */
-	stampIdentity: (target: BroadcastConsumer, identity: Identity.Valid | undefined) => void;
+	stampIdentity: (target: BroadcastConsumer, identity: Identity.Valid | undefined, epoch: bigint | undefined) => void;
 	/** Mark a broadcast handle served through a route claiming a shorter prefix: it lists nothing. */
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */

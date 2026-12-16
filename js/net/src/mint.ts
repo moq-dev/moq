@@ -45,22 +45,24 @@ export class Minted {
 	}
 }
 
-// One live Minted per text, so equality stays `===`. An entry goes once nothing holds its
-// identity, after which nobody can compare against it.
-const interned = new Map<string, WeakRef<Minted>>();
-const released = new FinalizationRegistry<string>((text) => {
-	if (interned.get(text)?.deref() === undefined) interned.delete(text);
-});
+/** Keep one object per key while anyone can compare it with another. @internal */
+export function intern<T extends object>(create: (key: string) => T): (key: string) => T {
+	const live = new Map<string, WeakRef<T>>();
+	const released = new FinalizationRegistry<string>((key) => {
+		if (live.get(key)?.deref() === undefined) live.delete(key);
+	});
+	return (key) => {
+		const previous = live.get(key)?.deref();
+		if (previous) return previous;
+		const value = create(key);
+		live.set(key, new WeakRef(value));
+		released.register(value, key);
+		return value;
+	};
+}
 
 /** The minted identity with `text`. */
-export function mint(text: string): Minted {
-	const live = interned.get(text)?.deref();
-	if (live) return live;
-	const minted = construct(text);
-	interned.set(text, new WeakRef(minted));
-	released.register(minted, text);
-	return minted;
-}
+export const mint = intern((text) => construct(text));
 
 /** 128 random bits as hex. */
 export function hex(): string {

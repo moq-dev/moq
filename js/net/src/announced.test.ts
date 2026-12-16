@@ -3,7 +3,7 @@ import { yieldNow } from "@moq/clock";
 import * as Announce from "./announced.ts";
 import type { Credential } from "./auth.ts";
 import type { Producer as BroadcastProducer } from "./broadcast.ts";
-import { toHop, UNKNOWN_HOP, WireRoute } from "./hop.ts";
+import { incarnation, toHop, UNKNOWN_HOP, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -147,9 +147,16 @@ test("a listing shows a route's facts, never its epoch, hops, or credential", as
 	expect(event).toEqual({
 		kind: "present",
 		prefix: p("a"),
-		route: { identity, cost: 5n, available: true, draining: true },
+		route: { identity, incarnation: incarnation(identity, 3n), cost: 5n, available: true, draining: true },
 	});
-	expect(Object.keys(event?.route ?? {}).sort()).toEqual(["available", "cost", "draining", "identity"]);
+	expect(event?.route.incarnation).toBe(incarnation(identity, 3n));
+	expect(Object.keys(event?.route ?? {}).sort()).toEqual([
+		"available",
+		"cost",
+		"draining",
+		"identity",
+		"incarnation",
+	]);
 });
 
 test("a listing stays quiet as availability flips and reports a let-go path absent", async () => {

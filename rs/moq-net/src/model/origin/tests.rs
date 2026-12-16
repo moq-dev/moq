@@ -4540,12 +4540,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 			.unwrap()
 			.identity
 			.clone();
-		let request = kio::Producer::new(PendingFront {
-			resolved: None,
-			epoch: Some(0),
-			selected,
-			refused: false,
-		});
+		let request = kio::Producer::new(PendingFront::Selected(Incarnation(selected, 0)));
 		state.fronts.insert(
 			key,
 			RemoteFront {
@@ -7191,8 +7186,14 @@ async fn a_front_between_epochs_never_admits_a_fresh_request() {
 	queued(&newer).await.serve(&source);
 	let held = pending.await.unwrap();
 
+	// Join before the source leaves, but collect its answer between sources.
+	let joined = consumer.request("src/a", None);
 	source.close();
 	let fallback = queued(&older).await;
+	assert_eq!(
+		joined.await.unwrap().incarnation().unwrap(),
+		held.incarnation().unwrap()
+	);
 	let mut fresh = Box::pin(consumer.request("src/a", None));
 	assert!((&mut fresh).now_or_never().is_none(), "joined a detached front");
 	let asked = queued(&newer).await;
@@ -7755,6 +7756,38 @@ async fn the_newest_epoch_is_announced_in_place() {
 	drop(new);
 	let back = announced.expect_next_active("room/alice").await;
 	assert_eq!((back.identity, back.epoch), (Some(identity), 1));
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_resolution_matches_its_route_incarnation() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let mut routes = consumer.routes();
+	let standalone = broadcast::Info::new().produce();
+	assert_eq!(standalone.consume().incarnation(), None);
+	let mut held = Vec::new();
+	let mut tokens = std::collections::HashSet::new();
+	for (name, epoch, cost, kind) in [
+		("a", 1, 3, RouteKind::Start),
+		("a", 2, 2, RouteKind::Update),
+		("b", 2, 1, RouteKind::Restart),
+	] {
+		let options = RouteOptions::default()
+			.with_identity(name.parse().unwrap(), epoch)
+			.with_cost(cost);
+		let route = producer.route("live", options).unwrap();
+		let event = routes.expect_next().await;
+		assert_eq!(event.kind, kind);
+		let token = event.announce.route.incarnation();
+		assert!(tokens.insert(token.clone()));
+		let resolved = consumer.request("live", None).await.unwrap();
+		assert_eq!(resolved.incarnation(), Some(token.clone()));
+		held.push((route, resolved, token));
+	}
+	for (_, resolved, token) in held {
+		assert_eq!(resolved.clone().incarnation(), Some(token));
+	}
 }
 
 /// A peer naming one publisher identity is never handed another.

@@ -546,6 +546,12 @@ impl From<i8> for Priority {
 	}
 }
 
+/// An opaque identity and epoch, comparable for equality across route events and
+/// resolved broadcasts. A reconnect with a new epoch changes it even when the
+/// stream identity stays the same. It does not distinguish paths or relay hops.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Incarnation(pub(super) Identity, pub(super) u64);
+
 /// The stream a received route serves and what using it costs: read-only facts on an
 /// announcement.
 ///
@@ -687,6 +693,11 @@ impl RouteInfo {
 	/// [`Consumer::request`] to pin this stream.
 	pub fn identity(&self) -> &Identity {
 		self.identity.as_ref().expect("a delivered route has an identity")
+	}
+
+	/// Match this route to a [resolved broadcast](broadcast::Consumer::incarnation).
+	pub fn incarnation(&self) -> Incarnation {
+		Incarnation(self.identity().clone(), self.epoch)
 	}
 
 	/// What pulling content via this route costs, accumulated per link: lower wins
@@ -4704,8 +4715,13 @@ impl DriverState {
 		// Reject requesters still parked on a remote front's channel: its watcher
 		// was cancelled above and will never resolve them.
 		for producer in fronts {
-			if let Ok(mut request) = producer.write() {
-				request.resolved.get_or_insert(Err(Error::Closed));
+			if let Ok(mut request) = producer.write()
+				&& matches!(*request, PendingFront::Selected(_))
+			{
+				*request = PendingFront::Failed {
+					error: Error::Closed,
+					refused: false,
+				};
 			}
 		}
 		// Reject every pending route request, including those already handed to a
@@ -5345,13 +5361,10 @@ impl FrontServe {
 		if self.resolved.is_none()
 			&& let Some(entry) = best
 			&& let Ok(mut pending) = self.request.write()
+			&& let PendingFront::Selected(selected) = &*pending
+			&& (selected.0 != entry.identity || selected.1 != entry.epoch)
 		{
-			if pending.selected != entry.identity {
-				pending.selected = entry.identity.clone();
-			}
-			if pending.epoch != Some(entry.epoch) {
-				pending.epoch = Some(entry.epoch);
-			}
+			*pending = PendingFront::Selected(Incarnation(entry.identity.clone(), entry.epoch));
 		}
 		// Whether another identity than the front's wins the path, through every route this
 		// origin holds: a request naming the claim's node still resolves the winner on its own
@@ -5770,8 +5783,12 @@ impl kio::Task for FrontServe {
 						.serve_datagrams_from(serving.and_then(|id| self.sources.get(&id)).cloned());
 					if self.resolved.is_some()
 						&& let Ok(mut pending) = self.request.write()
+						&& let PendingFront::Serving(last) | PendingFront::Detached(last) = &*pending
 					{
-						pending.epoch = serving.and_then(|id| self.identities.get(&id)).map(|(_, epoch)| *epoch);
+						*pending = match serving.and_then(|id| self.identities.get(&id)) {
+							Some((_, epoch)) => PendingFront::Serving(Incarnation(last.0.clone(), *epoch)),
+							None => PendingFront::Detached(last.clone()),
+						};
 					}
 				}
 				// The table moved while the serving route still wins: news for every fetched group
@@ -5872,9 +5889,10 @@ impl kio::Task for FrontServe {
 								continue;
 							};
 							self.resolved = Some(identity.clone());
-							if let Ok(mut pending) = self.request.write() {
-								pending.resolved.get_or_insert(Ok(identity));
-								pending.epoch = Some(epoch);
+							if let Ok(mut pending) = self.request.write()
+								&& matches!(*pending, PendingFront::Selected(_))
+							{
+								*pending = PendingFront::Serving(Incarnation(identity, epoch));
 							}
 							// The identity names the routes standbys watch, which a selection
 							// before it could not: read them now, not on the table's next change.
@@ -6045,9 +6063,13 @@ impl kio::Task for FrontServe {
 								.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
 									front.request.is_clone(&self.request)
 								});
-							if let Ok(mut pending) = self.request.write() {
-								pending.refused = refused;
-								pending.resolved.get_or_insert(Err(err.clone()));
+							if let Ok(mut pending) = self.request.write()
+								&& matches!(*pending, PendingFront::Selected(_))
+							{
+								*pending = PendingFront::Failed {
+									error: err.clone(),
+									refused,
+								};
 							}
 							// Ending the broadcast only retracts it: no new requesters or
 							// tracks, and a newcomer at the path gets a fresh front. Tracks
@@ -8511,17 +8533,16 @@ struct PendingBroadcast {
 /// still wins at the epoch the front serves, or before then, while the identity it
 /// selected does. Each requester holds the front's broadcast from the moment it joins, so
 /// this carries no handle that would keep the front held.
-struct PendingFront {
-	resolved: Option<Result<Identity, Error>>,
-	/// The epoch admitting new requests: selected until resolution, then the serving
-	/// source's epoch. None while a resolved front has lost its source and awaits another.
-	epoch: Option<u64>,
-	/// The identity the front resolves on unless the table moves first: the winner it
-	/// was minted for, then each one it selects. Written under the table's lock, so a
-	/// request never joins a front that picked an identity the request saw beaten.
-	selected: Identity,
-	/// The selected serving handler refused, rather than the route disappearing.
-	refused: bool,
+enum PendingFront {
+	/// Selected under the table lock so a requester never joins a beaten route.
+	Selected(Incarnation),
+	Serving(Incarnation),
+	/// Existing requesters still get the last answer, but nobody can join between sources.
+	Detached(Incarnation),
+	Failed {
+		error: Error,
+		refused: bool,
+	},
 }
 
 impl Claim {
@@ -8851,11 +8872,11 @@ impl Lookup {
 
 	/// Stamp a resolved broadcast with the path this cursor asked for, its egress scope,
 	/// and the identity of the route it resolved through.
-	fn hand_out(&self, broadcast: broadcast::Consumer, identity: Identity) -> broadcast::Consumer {
+	fn hand_out(&self, broadcast: broadcast::Consumer, incarnation: Incarnation) -> broadcast::Consumer {
 		broadcast
 			.with_path(self.path.clone())
 			.with_stats(self.stats.clone())
-			.with_identity(Some(identity))
+			.with_incarnation(incarnation)
 	}
 
 	/// Poll for the requested broadcast without blocking.
@@ -8864,15 +8885,16 @@ impl Lookup {
 			RequestState::Failed(error) => Poll::Ready(Err(error.clone())),
 			RequestState::Refused => Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable))),
 			RequestState::Pending { front, broadcast } => Poll::Ready(
-				match ready!(front.poll(waiter, |state| match &state.resolved {
-					Some(result) => Poll::Ready(result.clone()),
-					None => Poll::Pending,
+				match ready!(front.poll(waiter, |state| match &**state {
+					PendingFront::Selected(_) => Poll::Pending,
+					PendingFront::Serving(token) | PendingFront::Detached(token) => Poll::Ready(Ok(token.clone())),
+					PendingFront::Failed { error, .. } => Poll::Ready(Err(error.clone())),
 				})) {
 					// Another identity than the one named: never hand it out.
-					Ok(Ok(identity)) if self.identity.as_ref().is_some_and(|named| *named != identity) => {
+					Ok(Ok(incarnation)) if self.identity.as_ref().is_some_and(|named| *named != incarnation.0) => {
 						Err(Error::Stream(crate::StreamError::Unroutable))
 					}
-					Ok(Ok(identity)) => Ok(self.hand_out(broadcast.clone(), identity)),
+					Ok(Ok(incarnation)) => Ok(self.hand_out(broadcast.clone(), incarnation)),
 					Ok(Err(err)) => Err(err),
 					// The front's driver went away without a verdict: nobody could route it.
 					Err(_closed) => Err(Error::Stream(crate::StreamError::Unroutable)),
@@ -8949,7 +8971,9 @@ impl Requesting {
 						// from route churn; retain that verdict rather than infer it from
 						// unrelated changes a prepared answer makes to the table.
 						let refused = match &request.inner {
-							RequestState::Pending { front, .. } => front.read().refused,
+							RequestState::Pending { front, .. } => {
+								matches!(*front.read(), PendingFront::Failed { refused: true, .. })
+							}
 							RequestState::Refused => true,
 							RequestState::Failed(_) => false,
 						};
@@ -9989,14 +10013,9 @@ impl Consumer {
 		// already have passed its check and be on its way to resolving it.
 		let key = (absolute.clone(), horizon, pin.clone());
 		if let Some(front) = state.fronts.get(&key) {
-			let current = {
-				let pending = front.request.read();
-				pending.epoch == Some(epoch)
-					&& match &pending.resolved {
-						None => pending.selected == best,
-						Some(Ok(resolved)) => *resolved == best,
-						Some(Err(_)) => false,
-					}
+			let current = match &*front.request.read() {
+				PendingFront::Selected(token) | PendingFront::Serving(token) => token.0 == best && token.1 == epoch,
+				PendingFront::Detached(_) | PendingFront::Failed { .. } => false,
 			};
 			// Held from here on, so the front cannot retire under this requester. A
 			// retiring front closes atomically with this mint: found closed, it is
@@ -10030,12 +10049,7 @@ impl Consumer {
 		// Each route's source decides which copy a metadata reader gets; the front keeps
 		// the two apart either way.
 		broadcast.serve_meta();
-		let request = kio::Producer::new(PendingFront {
-			resolved: None,
-			epoch: Some(epoch),
-			selected: best,
-			refused: false,
-		});
+		let request = kio::Producer::new(PendingFront::Selected(Incarnation(best, epoch)));
 		let consumer = request.consume();
 		// The front starts held by this request; see [`Front::new`].
 		let held = broadcast.consume();

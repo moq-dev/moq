@@ -9,6 +9,7 @@ import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
+import { type Incarnation, incarnation } from "./hop.ts";
 import type * as Identity from "./identity.ts";
 import { holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
@@ -599,6 +600,7 @@ interface Shared {
 	state: BroadcastState;
 	path: Path.Valid;
 	identity?: Identity.Valid;
+	epoch?: bigint;
 	unlisted?: boolean;
 }
 
@@ -618,6 +620,7 @@ export class Consumer {
 	#state: BroadcastState;
 	#path: Path.Valid;
 	#identity?: Identity.Valid;
+	#epoch?: bigint;
 	// Served on request through a route claiming a shorter prefix, which names no broadcast to list.
 	#unlisted: boolean;
 
@@ -628,6 +631,7 @@ export class Consumer {
 	protected constructor(shared?: Shared) {
 		this.#path = shared?.path ?? Path.empty();
 		this.#identity = shared?.identity;
+		this.#epoch = shared?.epoch;
 		this.#unlisted = shared?.unlisted ?? false;
 		if (shared) {
 			this.#state = shared.state;
@@ -665,7 +669,8 @@ export class Consumer {
 			if (target instanceof Consumer) target.#path = path;
 			else stampProducer(target, path);
 		};
-		hooks.stampIdentity = (target, identity) => {
+		hooks.stampIdentity = (target, identity, epoch) => {
+			target.#epoch = epoch;
 			target.#identity = identity;
 		};
 		hooks.stampUnlisted = (target) => {
@@ -708,6 +713,11 @@ export class Consumer {
 		return this.#identity;
 	}
 
+	/** The route incarnation at resolution, unchanged by later switches. Standalone broadcasts return undefined. */
+	get incarnation(): Incarnation | undefined {
+		return this.#identity === undefined ? undefined : incarnation(this.#identity, this.#epoch);
+	}
+
 	/**
 	 * Settles with `null` once the broadcast closes; a broadcast end carries no cause.
 	 * Peek it synchronously (`undefined` while open), observe it reactively, or `await` it.
@@ -743,6 +753,7 @@ export class Consumer {
 			state: this.#state,
 			path: this.#path,
 			identity: this.#identity,
+			epoch: this.#epoch,
 			unlisted: this.#unlisted,
 		} satisfies Shared as never;
 	}

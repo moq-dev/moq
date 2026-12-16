@@ -77,8 +77,8 @@ pub mod origin {
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::Mounted;
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Link, Priority, Producer, Request, Requesting, Route, RouteInfo,
-		RouteOptions,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, Priority, Producer, Request, Requesting, Route,
+		RouteInfo, RouteOptions,
 	};
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};

@@ -43,7 +43,7 @@ import {
 	wireOf,
 } from "./wire.ts";
 
-export type { Cost, RouteInfo } from "./hop.ts";
+export type { Cost, Incarnation, RouteInfo } from "./hop.ts";
 
 /** The rooted permissions shared by a handle and every route it inserts. */
 class Scope {
@@ -2878,7 +2878,7 @@ export class Consumer implements Reader {
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);
-					hooks.stampIdentity(handle, resolution?.identity);
+					hooks.stampIdentity(handle, resolution?.identity, resolution?.epoch);
 					// A logical front lists what the route it was made through lists.
 					if (front && hooks.unlisted(front)) hooks.stampUnlisted(handle);
 				}

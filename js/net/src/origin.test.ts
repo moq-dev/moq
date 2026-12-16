@@ -7,7 +7,7 @@ import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } fro
 import { askedFirst } from "./claim.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
-import { type Cost, toHop, WireRoute } from "./hop.ts";
+import { type Cost, type Incarnation, routeInfo, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import {
 	arrival,
@@ -3414,6 +3414,70 @@ test("the newest epoch of an identity is announced in place over a cheaper one",
 });
 
 const NEWER = Identity.parse("01900000-0000-7000-8000-000000000002");
+
+test("signals notify on a new epoch of the same route identity", async () => {
+	const route = WireRoute.normalize({ identity: Identity.random(), epoch: 1n });
+	const first = routeInfo(route);
+	const next = routeInfo({ ...route, epoch: 2n });
+	const token = new Signal(defined(first.incarnation));
+	const info = new Signal(first);
+	let observedToken: Incarnation | undefined;
+	let observedRoute: typeof first | undefined;
+	token.changed((value) => {
+		observedToken = value;
+	});
+	info.changed((value) => {
+		observedRoute = value;
+	});
+
+	token.set(defined(next.incarnation));
+	info.set(next);
+	await yieldNow();
+	expect(observedToken).toBe(next.incarnation);
+	expect(observedRoute).toBe(next);
+});
+
+test("a resolution matches its route incarnation", async () => {
+	const origin = new Producer();
+	const path = Path.from("live");
+	const routes = origin.consume().routes();
+	const source = new BroadcastProducer();
+	const standalone = source.consume();
+	expect(standalone.incarnation).toBeUndefined();
+	standalone.close();
+	const tokens = new Set<Incarnation>();
+	const held = [];
+	for (const [identity, epoch, cost, kind] of [
+		[IDENTITY, 1n, 3n, "start"],
+		[IDENTITY, 2n, 2n, "update"],
+		[NEWER, 2n, 1n, "restart"],
+	] as const) {
+		const close = serve(origin, path, () => source.consume(), { identity, epoch, cost, hops: [PEER] });
+		const event = defined(await routes.next());
+		expect(event.kind).toBe(kind);
+		const token = defined(routeInfo(event.route).incarnation);
+		expect(tokens.has(token)).toBe(false);
+		tokens.add(token);
+		const request = origin.consume().request(path);
+		await settle();
+		const resolved = defined(request.active.peek());
+		expect(resolved.incarnation).toBe(token);
+		const listing = origin.consume().announced();
+		expect((await listing.next())?.route.incarnation).toBe(token);
+		listing.close();
+		held.push({ close, request, resolved, token });
+	}
+	for (const { close, request, resolved, token } of held) {
+		const clone = resolved.clone();
+		expect(clone.incarnation).toBe(token);
+		clone.close();
+		request.close();
+		close();
+	}
+	source.close();
+	routes.close();
+	origin.close();
+});
 
 test("demand held across an identity change asks again, unless it named the old identity", async () => {
 	const origin = new Producer();

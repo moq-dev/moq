@@ -94,6 +94,7 @@ export namespace Broadcast {
 		get closed(): Signals.GetPromise<null>;
 		datagrams(name: string): Datagram.Consumer;
 		get identity(): Identity.Valid | undefined;
+		get incarnation(): Origin.Incarnation | undefined;
 		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
 		track(name: string): Track.Consumer;
@@ -565,6 +566,9 @@ export namespace Origin {
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly path: Path.Valid;
 	}
+	export type Incarnation = {
+		readonly [brand]: true;
+	};
 	export class Producer implements Origin.Table {
 		constructor(options?: Origin.ProducerOptions);
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -622,6 +626,7 @@ export namespace Origin {
 		readonly cost: Origin.Cost;
 		readonly draining: boolean;
 		readonly identity: Identity.Valid;
+		readonly incarnation?: Origin.Incarnation;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
