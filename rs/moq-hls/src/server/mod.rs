@@ -84,14 +84,15 @@ pub use routes::{READY_TIMEOUT, Request};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
 use kio::clock::Instant;
 
-use crate::export::{self, Broadcaster};
+use crate::export::driver::{Owner, Spawner};
+use crate::export::{self, Broadcaster, Driver};
 
 /// How long to wait for the route serving a requested broadcast to answer: a covering
 /// dynamic route may never do so.
@@ -133,6 +134,9 @@ struct Inner {
 	/// client could otherwise name without bound.
 	_watch: moq_net::announce::Consumer,
 	config: Config,
+	spawner: Spawner,
+	/// Taken by the caller or started on Tokio at the first export, once across all clones.
+	driver: Mutex<Option<Driver>>,
 	/// Each requested broadcast, followed until it goes a linger without a request.
 	broadcasts: Mutex<HashMap<String, Arc<Followed>>>,
 }
@@ -152,7 +156,7 @@ struct Followed {
 	/// How many handles [`Server::broadcaster`] gave out are alive; each holds the path followed.
 	leases: kio::Producer<usize>,
 	/// Follows the path. Aborted with the last handle, so a dropped server stops following.
-	task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+	task: OnceLock<Owner>,
 }
 
 struct Identities {
@@ -263,7 +267,7 @@ impl Followed {
 				used: kio::clock::now(),
 			}),
 			leases: kio::Producer::new(0),
-			task: Mutex::new(None),
+			task: OnceLock::new(),
 		}
 	}
 
@@ -393,14 +397,6 @@ impl Followed {
 	}
 }
 
-impl Drop for Followed {
-	fn drop(&mut self) {
-		if let Some(task) = self.task.lock().unwrap().take() {
-			task.abort();
-		}
-	}
-}
-
 /// Whether `broadcast` carries an identity its publisher named.
 fn named(broadcast: &moq_net::broadcast::Consumer) -> bool {
 	broadcast
@@ -414,15 +410,31 @@ impl Server {
 	/// Build a server reading broadcasts from `origin`, which it watches whole while it
 	/// lives. Every request is served; gate access by layering middleware onto
 	/// [`router`](Self::router).
+	///
+	/// The first export starts the driver on Tokio unless you [`take_driver`](Self::take_driver)
+	/// before serving requests.
 	pub fn new(origin: moq_net::origin::Consumer, config: Config) -> Self {
+		let (spawner, driver) = Spawner::new();
 		Self {
 			inner: Arc::new(Inner {
 				_watch: origin.clone().with_hidden(true).announced(),
 				origin,
 				config,
+				spawner,
+				driver: Mutex::new(Some(driver)),
 				broadcasts: Mutex::new(HashMap::new()),
 			}),
 		}
+	}
+
+	/// Take responsibility for driving this server without spawning on Tokio.
+	///
+	/// Call before serving requests. Returns `None` if any clone already took the driver or
+	/// started it on Tokio. Poll it or run [`Driver::run`] alongside requests and keep driving
+	/// it while any broadcaster or rendition still serves, even after the server drops.
+	#[must_use = "dropping the driver stops the server's background work"]
+	pub fn take_driver(&self) -> Option<Driver> {
+		self.inner.driver.lock().unwrap().take()
 	}
 
 	/// The axum router for the HLS endpoints, ready to nest or wrap in middleware.
@@ -439,10 +451,6 @@ impl Server {
 	/// [`renditions`](Broadcaster::renditions) and [`segments`](crate::export::Rendition::segments)
 	/// cursors finish cleanly after the segments it listed before the takeover, even if its
 	/// publisher keeps sending. Ask again for the replacement, which starts on that ask.
-	///
-	/// Spawns the path's follower and each identity's driver on the tokio runtime, since the
-	/// server is an axum edge. The follower ends once the path goes a linger without a request
-	/// or the server drops; a driver lasts while its [`Broadcaster`] or renditions are held.
 	///
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub async fn broadcaster(&self, name: &str) -> Option<Broadcaster> {
@@ -553,6 +561,9 @@ impl Server {
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);
 		}
+		if let Some(driver) = self.take_driver() {
+			tokio::spawn(driver.run());
+		}
 		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
 		{
@@ -570,7 +581,7 @@ impl Server {
 		let leased = followed.lease();
 
 		let linger = self.inner.config.export.window + IDLE_GRACE;
-		let mut follow = Follow {
+		let follow = Follow {
 			inner: Arc::downgrade(&self.inner),
 			name: name.to_string(),
 			followed: Arc::downgrade(&followed),
@@ -580,8 +591,7 @@ impl Server {
 			linger,
 			failed: false,
 		};
-		let task = tokio::spawn(kio::wait(move |waiter| follow.poll(waiter)));
-		*followed.task.lock().unwrap() = Some(task);
+		followed.task.get_or_init(|| self.inner.spawner.spawn(follow));
 		Ok(leased)
 	}
 }
@@ -589,9 +599,8 @@ impl Server {
 impl Inner {
 	/// A broadcaster serving the identity `broadcast`.
 	///
-	/// Its driver runs on its own task rather than the path's follower: a replaced identity
-	/// keeps serving after the follower that started it moves on, and the driver ends with the
-	/// broadcaster.
+	/// The broadcaster owns its tasks independently of the follower, so a replaced identity
+	/// keeps serving after the follower that started it moves on.
 	fn serve(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
@@ -603,9 +612,13 @@ impl Inner {
 			origin: self.origin.clone(),
 			named: self.config.named,
 		};
-		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes), catalog);
-		tokio::spawn(driver.run());
-		broadcaster
+		Broadcaster::start(
+			source,
+			self.config.export.clone(),
+			Some(includes),
+			catalog,
+			&self.spawner,
+		)
 	}
 
 	/// Stop following `name` if `followed` still follows it and has gone `linger` unused,
@@ -664,6 +677,10 @@ impl Follow {
 			None => Poll::Pending,
 		}
 	}
+}
+
+impl kio::Task for Follow {
+	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {

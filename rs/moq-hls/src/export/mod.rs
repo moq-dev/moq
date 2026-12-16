@@ -36,7 +36,7 @@
 
 #[cfg(test)]
 mod archive_tests;
-mod driver;
+pub(crate) mod driver;
 mod grid;
 pub(crate) mod include;
 pub mod master;
@@ -283,7 +283,8 @@ impl Broadcaster {
 	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
 	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
-		let (mut broadcaster, mut driver) = Self::start(source.clone(), config, None, None);
+		let (spawner, driver) = driver::Spawner::new();
+		let mut broadcaster = Self::start(source.clone(), config, None, None, &spawner);
 		// A local handle has no resolved identity to compare with the origin's front.
 		if broadcaster.broadcast.info().identity.is_none() {
 			return (broadcaster, driver);
@@ -299,7 +300,7 @@ impl Broadcaster {
 		// Keep watching even after a clean catalog end: media can still be flowing.
 		let held = broadcaster.broadcast.clone();
 		let guard = Arc::downgrade(&broadcaster._guard);
-		broadcaster._takeover = Some(Arc::new(driver.lead(move |waiter: &kio::Waiter| {
+		broadcaster._takeover = Some(Arc::new(spawner.lead(move |waiter: &kio::Waiter| {
 			if held.poll_closed(waiter).is_ready() {
 				return Poll::Ready(());
 			}
@@ -330,7 +331,8 @@ impl Broadcaster {
 		config: Config,
 		includes: Option<include::Sources>,
 		catalog: Option<InitialCatalog>,
-	) -> (Self, Driver) {
+		spawner: &driver::Spawner,
+	) -> Self {
 		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
 		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
 		let broadcast = source.settle();
@@ -340,19 +342,18 @@ impl Broadcaster {
 			.identity
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
-		let (spawner, mut driver) = driver::Spawner::new();
 		let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
-		let renditions = renditions::Producer::new(config.window, spawner);
+		let renditions = renditions::Producer::new(config.window, spawner.clone());
 		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
-		let watcher = driver.lead(WatchCatalog::new(
+		let watcher = spawner.lead(WatchCatalog::new(
 			source,
 			broadcast.clone(),
 			renditions.clone(),
 			Role::Root(include.clone().map(Box::new)),
 			catalog,
 		));
-		let broadcaster = Self {
+		Self {
 			broadcast,
 			token,
 			_takeover: None,
@@ -365,8 +366,7 @@ impl Broadcaster {
 			include,
 			clock: kio::clock::Clock::current(),
 			_lease: None,
-		};
-		(broadcaster, driver)
+		}
 	}
 
 	/// [`new`](Self::new), with its driver spawned on the ambient runtime.

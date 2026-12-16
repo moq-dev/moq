@@ -1,4 +1,4 @@
-//! The HTTP serve path and the export's lookups, for broadcasts that cross a session.
+//! The HTTP serve path and the export's lookups, through the public API.
 
 #[path = "../fixtures/avc.rs"]
 mod avc;
@@ -7,6 +7,48 @@ use axum::http::StatusCode;
 use moq_hls::export::{Broadcaster, Route, renditions};
 
 use crate::support::*;
+
+/// The caller drives both HTTP export and publisher takeovers without a Tokio runtime.
+#[kio::test]
+async fn caller_drives_the_server() {
+	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+	kio::clock::sim::spawn(moq_net::clock::run(driver));
+	let mut publisher = Publisher::new(&origin, "live", Default::default());
+	publisher.write(0, 5, 1);
+	let server = moq_hls::Server::new(origin.consume(), Default::default());
+
+	let driving = kio::clock::sim::spawn(server.take_driver().unwrap().run());
+	assert!(server.clone().take_driver().is_none());
+	let route = Route::parse("/live/master.m3u8").unwrap();
+	let response = server.respond(&route, Default::default()).await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+	assert!(
+		std::str::from_utf8(&body)
+			.unwrap()
+			.contains(&format!("/video/{TRACK}/media.m3u8"))
+	);
+
+	let current = server.broadcaster("live").await.expect("announced");
+	let mut events = current.renditions();
+	assert!(matches!(
+		events.next().await.unwrap(),
+		Some(renditions::Event::Added(_))
+	));
+	let mut replacement = Publisher::new(&origin, "live", Default::default());
+	while events.next().await.unwrap().is_some() {}
+
+	drop((events, current));
+
+	// A recording outlives the server. Its media still advances until the cursor drops.
+	let mut cursor = rendition(&server, "live").await.segments();
+	drop(server);
+	replacement.write(0, 5, 2);
+	let segment = cursor.next().await.unwrap().expect("recorded segment");
+	assert!(!segment.media.expect("media, not a gap").is_empty());
+	drop(cursor);
+	driving.await.unwrap();
+}
 
 /// An embedder parses the path, rewrites the broadcast into its own scope, and answers through
 /// `respond` with the query propagated to every child URL.
