@@ -1113,6 +1113,10 @@ let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined
 let cachedHolds: (producer: Producer, key: bigint, whole?: boolean) => boolean;
 // Whether the producer is a copy a session receives, whose handler fetches by group alone.
 let receivedCopy: (producer: Producer) => boolean;
+// A received copy stays a copy even after cacheTrack detaches its wire.
+let ownPublisher: (producer: Producer) => boolean;
+// A publisher's append settles every earlier key, even once its cache lets the groups go.
+let appended: (producer: Producer) => bigint;
 // The keys in `[start, end)` the producer caches, unsorted, costing the smaller of the span
 // and the cache; assigned in its static block.
 let cachedIn: (producer: Producer, start: bigint, end: bigint) => bigint[];
@@ -2375,6 +2379,8 @@ export class Producer {
 			return !whole || !hooks.groupHeadless(entry.group);
 		};
 		receivedCopy = (producer) => producer.#wire !== undefined;
+		ownPublisher = (producer) => !producer.#copy;
+		appended = (producer) => producer.#appended ?? 0n;
 		cachedIn = (producer, start, end) => {
 			if (end - start <= BigInt(producer.#cached.size)) {
 				const found: bigint[] = [];
@@ -5110,6 +5116,19 @@ export class Subscriber {
 		if (this.#givenUp.length > 0) this.#givenUp = this.#givenUp.flatMap((run) => this.#reads(run.start, run.end));
 		if (this.#heads.length > 0) this.#heads = this.#heads.flatMap((run) => this.#reads(run.start, run.end));
 		if (this.#asked.length > 0) this.#asked = this.#asked.flatMap((run) => this.#wants(run.start, run.end));
+		// A refusal belongs to the read that asked. Retiring a range frees its verdict too,
+		// so adding it again can reach a fill handler that has since opened.
+		const refused = this.#state.refused;
+		const runs = refused.peek();
+		if (runs.length === 0) return;
+		let changed = false;
+		const kept = runs.flatMap((run) => {
+			const parts = this.#reads(run.start, run.end);
+			if (parts.length === 1 && parts[0].start === run.start && parts[0].end === run.end) return [run];
+			changed = true;
+			return parts.map((part) => ({ ...run, ...part }));
+		});
+		if (changed) refused.set(kept);
 	}
 
 	// Raise the key cursor to `floor`: what lies below it is passed for good.
@@ -5881,11 +5900,11 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (this.#resume || !producer || this.#left) return undefined;
 		const fills = fillsOf(producer);
-		// A wire fetch from a track's own publisher judges its holes with no handler open too, as
-		// a FETCH does: see #askRun.
-		const own = this.#wireFetch && !receivedCopy(producer);
+		// A local append settles history below it even with no fill handler (see #askRun).
+		const own = ownPublisher(producer);
+		const settled = own && (this.#wireFetch || start < appended(producer));
 		// A fill already out can be joined even once its handler's handle closed.
-		if (fills.serving || fills.active || own) {
+		if (fills.serving || fills.active || settled) {
 			drift ??= this.#drift();
 			const asker = this.#askerOf();
 			// A moving read floor retires only its prefix: what lies above it stays asked.
@@ -5926,7 +5945,7 @@ export class Subscriber {
 			const low = max(floor === undefined ? start : max(start, floor), passed);
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
-			const fetches = own && fills.serving;
+			const fetches = this.#wireFetch && own && fills.serving;
 			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
@@ -6336,17 +6355,15 @@ export class Subscriber {
 	#askRun(start: bigint, end: bigint, asker: Asker): void {
 		const producer = this.#state.producer as Producer;
 		const fills = fillsOf(producer);
-		// With no handler open, a wire fetch from a track's own publisher finds a group it skipped
-		// below its newest one not found, as a FETCH does, rather than wait on a group its producer
-		// moved past. A fill already out still brings what it covers. Mirrors the Rust
-		// `TrackState::unfed`.
-		if (!fills.serving && this.#wireFetch && !receivedCopy(producer)) {
-			const skipped: Run[] = [];
-			for (const gap of runGaps(this.#asked, start, end)) {
-				const joined = fills.ask(gap.start, gap.end, asker);
-				for (const run of joined) insertRun(this.#asked, run.start, run.end);
-				skipped.push(...runGaps(joined, gap.start, gap.end));
-			}
+		// A source without a handler still owes an answer below its last append. A wire
+		// fetch judges up to its own edge. Join outstanding fills before refusing misses.
+		if (!fills.serving && ownPublisher(producer)) {
+			const settled = this.#wireFetch ? end : min(end, appended(producer));
+			// A taken fill may have lost a failed answer since the last ask. With no
+			// handler, ask only joins fills that still owe these keys.
+			const joined = fills.ask(start, end, asker);
+			for (const run of joined) insertRun(this.#asked, run.start, run.end);
+			const skipped = runGaps(joined, start, settled);
 			for (const run of skipped) {
 				insertRun(this.#givenUp, run.start, run.end);
 				asker.refuse(run.start, run.end, new StreamError(StreamCode.NotFound, { message: "group not found" }));
@@ -6704,6 +6721,47 @@ export class Subscriber {
 			const filling = subscriber.#filling();
 			if (filling === undefined) return floor;
 			return floor === undefined ? filling : min(floor, filling);
+		};
+		hooks.readsSource = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.readsSource();
+			const producer = subscriber.#state.producer;
+			return producer !== undefined && ownPublisher(producer);
+		};
+		// Mirrors Rust `TrackState::source_start`. Only the source knows which groups it still
+		// holds and which misses a fill handler can restore.
+		hooks.sourceRangeStart = (subscriber, range, reach) => {
+			if (subscriber.#resume) return subscriber.#resume.sourceRangeStart(range, reach);
+			const { start, end } = range;
+			const { producer, received, drops } = subscriber.#state;
+			if (!producer) return { kind: "at", floor: start };
+			const floor = wholeAround(producer, start)?.end ?? start;
+			if (end !== undefined && floor >= end) return { kind: "empty" };
+			// An earlier START would promise a group containing this time, but every candidate is gone.
+			if (reach > floor && drops.covers(0n, reach + 1n)) return { kind: "named", at: reach };
+			if (fillsOf(producer).serving) return { kind: "at", floor, first: floor };
+
+			const keys = keysOf(producer);
+			let first: bigint | undefined;
+			for (let i = keyIndex(keys, floor); i < keys.length; i++) {
+				const key = keys[i];
+				if (end !== undefined && key >= end) break;
+				if (filledAt(producer, key) || !cachedHolds(producer, key)) continue;
+				first = key;
+				break;
+			}
+			// Below the first held group (or an end the source has passed), name the first
+			// non-skip. A time reaching past every group names misses from its time even on a
+			// skip: a lower answer would claim a group contains that time.
+			const until = first ?? (end !== undefined && received.peek() > end ? end : undefined);
+			if (until !== undefined && reach < until && floor < until) {
+				const named = reach > floor ? reach : (holeEnd(drops, floor, false) ?? floor);
+				if (named < until) return { kind: "named", at: named };
+			}
+			return { kind: "at", floor, first };
+		};
+		hooks.rescanDrops = (subscriber) => {
+			subscriber.#dropsSeen = undefined;
+			subscriber.#resume?.rescanDrops();
 		};
 		hooks.placesAsUpstream = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.placesAsUpstream();
@@ -7607,12 +7665,18 @@ export class Subscriber {
 		// A clean close completes this range, retaining groups a later cap raise can read.
 		if (closed !== undefined) return this.#done();
 		// Nothing buffered: ask a fill for what this reader misses, and wait while one owes it.
-		if (this.#askFills(start, end ?? UNBOUNDED, drift) !== undefined) return { kind: "idle" };
+		const owed = this.#askFills(start, end ?? UNBOUNDED, drift);
 		// A time start still looked up may yet take in a group held already.
-		if (this.#window.lookups().length > 0 || this.#awaitsTimeAnswer()) return { kind: "idle" };
-		// A bounded window ends once nothing in it is left to deliver, as in Rust.
-		// Exhausted, nothing kept out is still asked, and what was given up stays given up.
-		if (this.#exhausted()) return (dispositions && this.#tryDrop()) || { kind: "done" };
+		const waiting = owed !== undefined || this.#window.lookups().length > 0 || this.#awaitsTimeAnswer();
+		// Checking a bounded window for exhaustion can ask for fills too.
+		const exhausted = !waiting && this.#exhausted();
+		// A fill can refuse a miss synchronously, before the publisher arms its next wakeup.
+		if (dispositions) {
+			const dropped = this.#tryDrop();
+			if (dropped) return dropped;
+		}
+		if (waiting) return { kind: "idle" };
+		if (exhausted) return { kind: "done" };
 		if (!this.#complete() || this.#starting(groups)) return { kind: "idle" };
 		// An open track can still raise the cap. Keep the groups beyond it.
 		return this.#parked(groups) ? { kind: "boundary" } : this.#done();

@@ -5433,6 +5433,32 @@ test("a route copy's record folds while the reader returns only gaps", () => {
 	for (const sub of copies) expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(4);
 });
 
+// A range widening delivery can owe a drop the wire left untold. Nothing new landed
+// to trigger a scan. Mirrors Rust `an_untold_run_is_reported_again_after_a_rescan`.
+for (const routed of [false, true]) {
+	test(`an untold run is reported again after a rescan (routed=${routed})`, () => {
+		const front = new Front();
+		const source = new BroadcastProducer();
+		const track = copy(source);
+		front.serve(source.consume());
+		const sub = routed ? front.consumer.track("seq").subscribe() : track.producer.subscribe();
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			source.close();
+		});
+		track.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		hooks.dropTrackGroups(track.producer, 2n, 4n, { reason: "drop" });
+		const drop = { kind: "drop", start: 2n, end: 4n, reason: "drop" } as const;
+		expect(hooks.tryDrop(sub)).toEqual(drop);
+		hooks.untell(sub, 2n, 4n);
+		expect(hooks.tryDrop(sub)).toBeUndefined();
+		hooks.rescanDrops(sub);
+		expect(hooks.tryDrop(sub)).toEqual(drop);
+	});
+}
+
 test("a separately polled drop does not deliver its run", () => {
 	const front = new Front();
 	const source = new BroadcastProducer();

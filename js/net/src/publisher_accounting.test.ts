@@ -82,8 +82,8 @@ function joining(max: Duration): Subscription {
 	return everyRange({ ranges: [{ start: { live: { min: null, max } } }] }, { order: "ascending" });
 }
 
-// A known divergence from Rust at `links` hops, warmed or not as `warm` says (either when unset).
-type Known = { links: number; warm?: boolean; early: string[]; ordered: string[] };
+// A known divergence from Rust at `links` hops, whether warmed or not.
+type Known = { links: number; early: string[]; ordered: string[] };
 
 class Publisher {
 	producer?: Producer;
@@ -307,7 +307,7 @@ async function check(c: Case): Promise<void> {
 	for (const links of [0, 1, 2]) {
 		for (const warm of [false, true]) {
 			const [early, ordered, arrived] = await read(c, links, warm);
-			const known = c.known?.find((known) => known.links === links && (known.warm ?? warm) === warm);
+			const known = c.known?.find((known) => known.links === links);
 			const want = known ?? c;
 			const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
 			if (!same(early, want.early) || !same(ordered, want.ordered) || !same(arrived, wantArrived)) {
@@ -430,10 +430,6 @@ const cases: Case[] = [
 			// A read of the publisher, through the front or `producer.subscribe` alike, reports no gap
 			// for the groups the cache let go of before it subscribed.
 			{ links: 0, early: ["group 4"], ordered: ["group 4", "end"] },
-			// A relay copy, warmed by a latest-group reader or not, still waits on the evicted groups
-			// once the readers parked, and names them not found only after the finish.
-			{ links: 1, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
-			{ links: 2, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
 		],
 	},
 	// Groups created in order on an open track, keyed by time, leave the keys between them owed while
@@ -453,10 +449,8 @@ const cases: Case[] = [
 		early: ["group 0", "group 1000", "group 2000"],
 		ordered: ["group 0", "group 1000", "group 2000", "end"],
 	},
-	// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-	// back: every path names the keys from the time to the next group held not found, and a relay
-	// starts the range there rather than at that group, which would pass over them. The idle window
-	// leaves only the newest group, where the Rust case keeps two.
+	// A time start before every group still held. The idle window leaves only group 4000,
+	// where the Rust case keeps two. The relay must name misses from the requested time.
 	{
 		name: "time in evicted",
 		expiry: Duration.millis(1_000),
@@ -466,15 +460,19 @@ const cases: Case[] = [
 		early: ["gap 2500..3001 not found", "group 4000"],
 		ordered: ["gap 2500..3001 not found", "group 4000", "end"],
 		known: [
-			// As for "evicted": the publisher keeps no record of the groups its cache let go of, so
-			// neither a direct read nor a cold relay copy names them.
+			// A direct read still omits the gap. Cold and warm relays report it from the
+			// requested time before finish, but the idle sweep also reclaimed the skips.
 			{ links: 0, early: ["group 4000"], ordered: ["group 4000", "end"] },
-			{ links: 1, warm: false, early: ["group 4000"], ordered: ["group 4000", "end"] },
-			{ links: 2, warm: false, early: ["group 4000"], ordered: ["group 4000", "end"] },
-			// A warmed copy asks a fill below its live group from 0, which the publisher drops whole,
-			// and names it only after the finish.
-			{ links: 1, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
-			{ links: 2, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
+			{
+				links: 1,
+				early: ["gap 2500..4000 not found", "group 4000"],
+				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
+			},
+			{
+				links: 2,
+				early: ["gap 2500..4000 not found", "group 4000"],
+				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
+			},
 		],
 	},
 	// A time start inside a recorded drop names only the portion from the time on.

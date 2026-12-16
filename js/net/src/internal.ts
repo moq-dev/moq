@@ -806,6 +806,15 @@ export interface Land {
 	delivered?: Delivered;
 }
 
+/** Where the track's own publisher starts a range. Mirrors Rust `SourceStart`. */
+export type SourceStart =
+	// No group starts inside a whole group's span.
+	| { kind: "empty" }
+	// A key the reader is told of even below the first group held.
+	| { kind: "named"; at: bigint }
+	// No earlier than the end of an overlapping span. A fill handler can restore from there.
+	| { kind: "at"; floor: bigint; first?: bigint };
+
 /**
  * The reads a resumed {@link Subscriber} delegates: it reads its routes' copies rather than a
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
@@ -887,6 +896,12 @@ export interface ResumeSource {
 	latest(): bigint | undefined;
 	/** The serving copy's declared start, raised to its cursor floor, or `"pending"` until resolved. */
 	start(): bigint | "pending" | undefined;
+	/** Whether the serving copy belongs to the track's own publisher. */
+	readsSource(): boolean;
+	/** Where that publisher starts a range on the serving copy. */
+	sourceRangeStart(range: Resolved, reach: bigint): SourceStart;
+	/** Revisit drops on the serving copy after delivery widens. */
+	rescanDrops(): void;
 	/** Whether the serving copy places ranges as its publisher would; see `hooks.placesAsUpstream`. */
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
@@ -1387,6 +1402,12 @@ interface Hooks {
 	 * the upstream START that resolves it has yet to arrive; assigned by `track.ts`.
 	 */
 	sourceStart: (subscriber: Subscriber) => bigint | "pending" | undefined;
+	/** Whether this reader reads the track's own publisher, whose cache can answer for the source. */
+	readsSource: (subscriber: Subscriber) => boolean;
+	/** Where the source starts a range for a reader told of its misses from `reach`. */
+	sourceRangeStart: (subscriber: Subscriber, range: Resolved, reach: bigint) => SourceStart;
+	/** Revisit held drops that delivery now owes below its previous start. */
+	rescanDrops: (subscriber: Subscriber) => void;
 	/**
 	 * Whether the copy the subscriber reads places a range only where its publisher would, from
 	 * that publisher's answer for it or groups proving it, so `servingResolvedKeys` needs no other

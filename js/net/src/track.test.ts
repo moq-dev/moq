@@ -5055,6 +5055,77 @@ async function subscriberReoffer(kind: string): Promise<void> {
 	producer.close();
 }
 
+// Keep the newest group open so its completion cannot wake a publisher parked after a fill probe.
+async function openAfterEviction() {
+	const clock = manualTime(0);
+	const producer = new TrackProducer("video", { timescale: Timescale.MILLI, maxAge: null });
+	for (let i = 0; i < 4; i++) appendFrozen(producer);
+	const live = hooks.appendNext(producer);
+	live.writeFrame(textFrame("live", Timestamp.fromMillis(4)));
+	await clock.advanceTo(CACHE_WINDOW_MS * 2);
+	expect(hooks.producerHoldsGroup(producer, 3n)).toBe(false);
+	return producer;
+}
+
+test("a failed history fill drops only the failed group after the handler closes", async () => {
+	const producer = await openAfterEviction();
+	const requests = producer.requests();
+	const reader = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	try {
+		expect(drainArrivals(reader)).toEqual([4n]);
+		using fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a history fill");
+		expect([fill.start, fill.end]).toEqual([0n, 4n]);
+		const group = fill.accept(0n);
+		if (!group) throw new Error("expected group 0");
+		hooks.abortGroup(group, new Error("failed history"));
+		requests.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 0n, end: 1n, reason: "drop" });
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const next = fill.accept(1n);
+		if (!next) throw new Error("expected the fill to retain group 1");
+		next.finish();
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
+test("a synchronous history refusal is reported before parking on an open group", async () => {
+	const producer = await openAfterEviction();
+	const reader = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	try {
+		const current = hooks.tryRecvGroup(reader, true);
+		expect(current.kind).toBe("group");
+		if (current.kind === "group") current.group.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 0n, end: 4n, reason: "drop" });
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
+test("a history refusal covers only the ranges still being read", async () => {
+	const producer = await openAfterEviction();
+	const reader = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	try {
+		drainArrivals(reader);
+		expect(hooks.givenUp(reader, 1n).error).toBeDefined();
+		const join = { start: { live: { min: Duration.ZERO, max: null } } };
+		reader.update({ ranges: [{ start: 0n, end: 0n }, join], placed: new Map([[1, 3n]]) });
+		expect(hooks.givenUp(reader, 0n).error).toBeDefined();
+		expect(hooks.givenUp(reader, 1n).error).toBeUndefined();
+		expect(hooks.givenUp(reader, 3n).error).toBeDefined();
+		reader.update(withMax({ delay: { max: null }, ranges: [{ start: 4n }] }));
+		expect(hooks.givenUp(reader, 0n).error).toBeUndefined();
+		expect(hooks.givenUp(reader, 3n).error).toBeUndefined();
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
 test("a drop below the window is reported once the window lowers to it", () => {
 	const producer = new TrackProducer("video", {});
 	const reader = producer

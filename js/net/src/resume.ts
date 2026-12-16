@@ -80,6 +80,7 @@ import {
 	runGaps,
 	type SkipRunCursor,
 	type SkipsSeenState,
+	type SourceStart,
 	settles,
 	skipHole,
 	staleHole,
@@ -3046,6 +3047,23 @@ class Reader implements ResumeSource {
 		this.sync();
 		const serving = this.#serving();
 		return serving && hooks.sourceStart(serving.sub);
+	}
+
+	readsSource(): boolean {
+		const serving = this.serving();
+		return serving !== undefined && hooks.readsSource(serving);
+	}
+
+	sourceRangeStart(range: Resolved, reach: bigint): SourceStart {
+		const serving = this.serving();
+		return serving ? hooks.sourceRangeStart(serving, range, reach) : { kind: "at", floor: range.start };
+	}
+
+	rescanDrops(): void {
+		// The front also remembers skips learned from copies it no longer serves.
+		this.#skipsView = undefined;
+		const serving = this.serving();
+		if (serving) hooks.rescanDrops(serving);
 	}
 
 	/** Whether the copy serving now places ranges as its publisher would; see `hooks.placesAsUpstream`. */

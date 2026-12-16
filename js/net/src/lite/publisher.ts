@@ -1897,26 +1897,11 @@ export class Publisher {
 		// waits for where its whole feed starts. Mirrors the Rust `TrackRun::per_range`.
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
-		// A time range reaching back before the first group held names drops from its time: start
-		// there when a drop is recorded at the time or between it and that group, so the subscriber
-		// does not pass over it. Mirrors the Rust `TrackState::source_start`.
-		const historyStart = (ask: Asked | undefined, range: Resolved, from: bigint): bigint => {
-			const time = ask?.time;
-			// A bounded pause starts at the preceding End, even below live delivery.
-			if (ask && time !== undefined && !ask.live) return range.floored ? range.start : max(time, range.start);
-			const start = max(range.start, from);
-			if (time !== undefined && !range.floored && !perRange() && (range.end === undefined || time < range.end)) {
-				const reach = max(start, time + 1n);
-				const until = range.end === undefined ? reach : min(reach, range.end);
-				for (let at = time; at < until; ) {
-					const run = hooks.nextSettledDrop(track, at, until);
-					if (!run || run === "pending") break;
-					if (run.reason !== "skip") return time;
-					at = run.end;
-				}
-			}
-			return start;
-		};
+		const history = (ask: Asked) => ask.time !== undefined && !ask.live;
+		// A time reaching back past every group names misses only from its time.
+		// Mirrors the Rust `Unstarted::reach`.
+		const rangeReach = (ask: Asked, range: Resolved) =>
+			ask.time !== undefined && !range.floored ? max(ask.time, range.start) : range.start;
 
 		// The ranges this hop can answer at a delivery start, as in TrackRun::starts.
 		const starts = function* (from: bigint, largest: Edge, before?: bigint) {
@@ -1926,22 +1911,32 @@ export class Publisher {
 			const resolution = hooks.servingResolvedKeys(track, ids);
 			// A range reaching back to the oldest group, on a copy placing each range as its upstream
 			// answered it, starts where the copy's feed does, which it may not know yet.
-			const feed = perRange() ? hooks.sourceStart(track) : undefined;
+			const per = perRange();
+			const feed = per ? hooks.sourceStart(track) : undefined;
+			const own = !per && hooks.readsSource(track);
 			for (const [index, id] of ids.entries()) {
 				const range = resolution[index];
 				// An update taken while an earlier start went out may have retired it.
-				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
-				// A live join starts at the history this hop vouches for from where it was placed, whatever
-				// its max, which may be below where delivery starts: a relay serves first the groups it
-				// holds, before those the join is owed arrive. A bounded time lookup keeps its own
-				// placement without moving live delivery.
 				const ask = unstarted.get(id);
-				const source = !ask?.joins && !range.floored ? feed : undefined;
-				if (source === "pending") continue;
-				const start = ask?.joins
-					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
-					: historyStart(ask, range, source ?? from);
-				yield { id, at: range.end === undefined || range.end > start ? start : undefined };
+				if (!range || !ask || !controls.holds(id) || (ask.live && largest === "unknown")) continue;
+				// A live join may reach below delivery. On the source, so can the keys a direct
+				// reader hears about, even for a bounded range ending before delivery.
+				let start: bigint | undefined = max(range.start, from);
+				if (ask.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
+				else if (per && !range.floored) {
+					if (feed === "pending") continue;
+					start = max(range.start, feed ?? from);
+				} else if (own) {
+					const reached = rangeReach(ask, range);
+					const source = hooks.sourceRangeStart(track, range, reached);
+					if (source.kind === "empty") start = undefined;
+					else if (source.kind === "named") start = source.at;
+					else if (history(ask) || (range.end !== undefined && range.end <= from)) start = reached;
+				} else if (history(ask) && range.floored) start = range.start;
+				yield {
+					id,
+					at: start !== undefined && range.end !== undefined && start >= range.end ? undefined : start,
+				};
 			}
 		};
 
@@ -1951,7 +1946,7 @@ export class Publisher {
 		// one following the live edge before this hop knows where it is, is answered later by
 		// `reportStarted`, and the drops given up meanwhile wait for the first answer. The only way out
 		// of an unresolved answer, so none leaves its held drops unsent. Mirrors the Rust
-		// `TrackRun::resolve`.
+		// `TrackRun::resolve` and `TrackRun::starts`.
 		const resolveStart = async (from: bigint, position: track.Position | undefined): Promise<boolean> => {
 			if (answer.kind === "waiting") {
 				const { skipped } = answer;
@@ -1966,7 +1961,7 @@ export class Publisher {
 			for (const { id, at } of starts(from, largest, initial)) {
 				const ask = unstarted.get(id);
 				unstarted.delete(id);
-				if (at !== undefined && (ask?.time === undefined || ask.live)) lowerFrom(at);
+				if (at !== undefined && ask && !history(ask)) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2112,8 +2107,8 @@ export class Publisher {
 		// for delivery to resolve, which `resolveStart` does. Mirrors the Rust
 		// `TrackRun::report_started`.
 		const reportStarted = async (finished: boolean): Promise<boolean> => {
-			const resolved = answerFrom(answer);
-			if (resolved === undefined || unstarted.size === 0) return true;
+			const from = answerFrom(answer);
+			if (from === undefined || unstarted.size === 0) return true;
 			const largest = settledLargest(finished);
 			// An update not taken yet retired one, and taking that update forgets it. In Range ID
 			// order, as the Rust `TrackRun::report_started` reports them.
@@ -2122,8 +2117,10 @@ export class Publisher {
 				.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 			// Every range clamps against where delivery started before this batch, so one reported
 			// later isn't clamped against a start an earlier join in the batch lowered.
-			const from = resolved;
+			let lowest = from;
+			let rescan = false;
 			const per = perRange();
+			const own = !per && hooks.readsSource(track);
 			const resolution = hooks.servingResolvedKeys(track, held);
 			for (const [index, id] of held.entries()) {
 				// Or one taken while an earlier start went out.
@@ -2131,31 +2128,44 @@ export class Publisher {
 				const ask = unstarted.get(id);
 				// Never answered without the largest, even once nothing else can resolve it: this hop's
 				// feed answering or ending tells it.
-				if (ask?.live && largest === "unknown") continue;
+				if (!ask || (ask.live && largest === "unknown")) continue;
 				const range = resolution[index];
 				if (!range && !finished) continue;
 				let start: bigint | undefined;
 				if (range) {
-					// A live join placed behind where delivery started, further from the live edge than
-					// the first ranges, starts at the history this hop vouches for from where it was
-					// placed, even past groups its max expired, which delivery names as old, so a wider max
-					// reads them later: the subscriber reads its answer as the join's start, so its groups
-					// from there are owed, and delivery now starts there too. So does a range naming a
-					// group on a copy that places it as its upstream answered. One reaching back there starts where the copy's
-					// feed does, once the copy knows. Any other range starts no earlier than delivery.
-					if (ask?.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
-					else if (per && range.floored) start = range.start;
+					// A join can reach back into history, even past groups its max expired. A
+					// source can also answer below delivery from its own cache or fill handler.
+					// A relay needs upstream placement to vouch for history below delivery.
+					if (ask.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
+					else if (own) {
+						const reached = rangeReach(ask, range);
+						const source = hooks.sourceRangeStart(track, range, reached);
+						if (source.kind === "named") start = source.at;
+						else if (source.kind === "at" && history(ask)) start = max(source.floor, reached);
+						else if (source.kind === "at") {
+							const clamped = max(source.floor, from);
+							start = source.first === undefined ? clamped : min(source.first, clamped);
+						}
+					} else if ((per || history(ask)) && range.floored) start = range.start;
 					else if (per) {
 						const source = hooks.sourceStart(track);
 						if (source === "pending" && !finished) continue;
 						start = max(range.start, source === "pending" ? from : (source ?? from));
-					} else start = historyStart(ask, range, from);
-					if (range.end !== undefined && range.end <= start) start = undefined;
-					else if (ask?.time === undefined || ask.live) lowerFrom(start);
+					} else start = max(range.start, from);
+					if (start !== undefined) {
+						if (range.end !== undefined && range.end <= start) start = undefined;
+						else if (start < from) {
+							// Bounded history owes earlier drops without moving live delivery.
+							rescan = true;
+							if (!history(ask)) lowest = min(lowest, start);
+						}
+					}
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
 			}
+			if (lowest < from) lowerFrom(lowest);
+			if (rescan) hooks.rescanDrops(track);
 			return true;
 		};
 
@@ -2411,8 +2421,9 @@ export class Publisher {
 							// below the old floor (a quiet catalog) is never served otherwise. One at 0
 							// already keeps where delivery started, as the Rust `lower_floor` does.
 							const requested = bounds.startGroup;
+							// Lite-07 keeps its cursor at zero. Only an answered range lowers delivery.
 							const start = hasRanges(this.version)
-								? 0n
+								? undefined
 								: update.startGroup === undefined &&
 										requested !== undefined &&
 										!resolvesStart(this.version)
