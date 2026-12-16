@@ -103,6 +103,7 @@ sd-notify = { workspace = true }
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
+kla = { workspace = true }
 kongest = { path = "../kongest" }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the

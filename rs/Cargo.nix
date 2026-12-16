@@ -20767,6 +20767,10 @@ rec {
             ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "kongest";
             packageId = "kongest";
           }

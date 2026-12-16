@@ -566,6 +566,9 @@ impl Lease {
 				}
 			};
 			tokio::select! {
+				// A queued renewal cannot revive a grant whose deadline has passed.
+				biased;
+				() = expire => return lease::Reason::Expired,
 				changed = self.consumer.changed() => match changed {
 					Ok(grant) => {
 						if let Err(reason) = still_valid(&grant) {
@@ -633,7 +636,6 @@ impl Lease {
 					},
 					Err(reason) => return reason,
 				},
-				() = expire => return lease::Reason::Expired,
 			}
 		}
 	}

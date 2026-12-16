@@ -3485,6 +3485,9 @@ impl Cluster {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::Config as RelayConfig;

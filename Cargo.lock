@@ -4700,6 +4700,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kio",
+ "kla",
  "kongest",
  "kuic",
  "kuic-sock",

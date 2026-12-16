@@ -102,35 +102,40 @@ mod tests {
 	fn typed_refusals_keep_only_decider_attribution() {
 		let registry = Registry::new(Default::default());
 		let refusals = Refusals::new(&registry);
+		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
 		for reason in [
 			moq_auth::refusal::Reason::Refused,
 			moq_auth::refusal::Reason::Forbidden,
 			moq_auth::refusal::Reason::Expired,
 		] {
-			for root in [None, Some("tenant")] {
+			for root in [None, Some("tenant/a"), Some("tenant/b")] {
 				for tier in [None, Some("edge")] {
 					let mut refusal = moq_auth::Refusal::default();
 					refusal.reason = reason;
 					refusal.root = root.map(str::to_owned);
 					refusal.tier = tier.map(str::to_owned);
 					let error = auth::Error::Refused(refusal);
-					refusals.record_auth(&error, &moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"));
+					refusals.record_auth(&error, &request);
+					refusals.record_auth(&error, &request);
 				}
 			}
 		}
 		let mut report = moq_net::stats::Report::default();
 		registry.report(&mut report, moq_net::clock::Instant::now());
-		assert_eq!(report.sessions.len(), 4);
-		for entry in report.sessions {
-			assert!(["", "tenant"].contains(&entry.label.as_str()));
+		assert_eq!(report.sessions.len(), 6);
+		for entry in &report.sessions {
+			assert!(entry.closed);
+			assert!(["", "tenant/a", "tenant/b"].contains(&entry.label.as_str()));
 			assert!(["", "edge"].contains(&entry.tier.as_str()));
-			let presence = entry.presence;
+			let presence = &entry.presence;
 			assert_eq!(presence.sessions_started, 0);
-			assert_eq!(presence.sessions_refused.refused, 1);
-			assert_eq!(presence.sessions_refused.forbidden, 1);
-			assert_eq!(presence.sessions_refused.expired, 1);
+			assert_eq!(presence.sessions_refused.refused, 2);
+			assert_eq!(presence.sessions_refused.forbidden, 2);
+			assert_eq!(presence.sessions_refused.expired, 2);
 		}
-		assert_eq!(refusals.count(RefusalKind::Expired), 4);
+		registry.report(&mut report, moq_net::clock::Instant::now());
+		assert!(report.sessions.is_empty());
+		assert_eq!(refusals.count(RefusalKind::Expired), 12);
 	}
 
 	/// Nothing prunes a private registry, so it keeps one entry whatever names

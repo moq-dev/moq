@@ -690,6 +690,9 @@ pub(crate) async fn raise(signal: libc::c_int) {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 

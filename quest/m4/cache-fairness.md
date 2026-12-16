@@ -46,6 +46,15 @@ exists today (cluster broadcast fairness in
 [moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
 speculative until auth carries tenant identity).
 
+Decided 2026-12-14 (afk, /quest-afk): Fold the
+[relay audit](https://github.com/moq-dev/moq/pull/11621) observation into
+this measurement. Run `just rs test -p moq-relay --lib -E 'test(session_limits_do_not_add_up_to_a_tenant_limit)'`.
+Two tokens and two IPs on one root each pass a one-session limit and pin
+at least 2 KiB against a 1 KiB target. The sibling root still sees only its
+own route. This gives the measurement a reproducible starting point, but
+doesn't demonstrate a failed admission or eviction for another tenant.
+Keep the tenant key question here until that harm is measured.
+
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge
 whether it was worth doing): ✅ no eviction redesign now, folded into this

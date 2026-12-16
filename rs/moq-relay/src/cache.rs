@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Size;
 
+mod budget;
 mod cgroup;
 #[cfg(target_os = "linux")]
 mod psi;
@@ -366,10 +367,7 @@ async fn governor(
 		// deficit shrinks the target below the current usage, evicting until the
 		// headroom is restored.
 		let used = strong.used();
-		let mut target = used.saturating_add(available).saturating_sub(headroom);
-		if let Some(capacity) = capacity {
-			target = target.min(capacity);
-		}
+		let target = budget::target(used, available, headroom, capacity);
 
 		tracing::trace!(used, available, target, "cache governor sample");
 		strong.resize(target);
