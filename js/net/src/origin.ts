@@ -3322,6 +3322,7 @@ export class Consumer implements Reader {
 		// A row above the listed members serves the listing only through them: from each one
 		// beneath it, an exact listing asking for that member itself.
 		const above = (path: Path.Valid, filing: Filing) => {
+			if (!filing.only) return true;
 			const members = heads.filter((head) => head !== path && Path.hasPrefix(path, head));
 			if (members.length === 0) return sharing(path, filing);
 			return members.some(
@@ -3334,9 +3335,10 @@ export class Consumer implements Reader {
 		// that serves the root itself, as a request there resolves. A listing rooted beneath the root
 		// sees it only through its own members, as a row above them.
 		const rooted = (filing: Filing) => {
+			if (!filing.only) return true;
 			if (!named.has(root) && heads.length > 0) return above(root, filing);
 			return scope.matches(root)
-				? (filing.only?.admits(root) ?? true) && sharing(root, filing)
+				? filing.only.admits(root) && sharing(root, filing)
 				: above(filing.prefix, filing);
 		};
 		const at = (path: Path.Valid): Presented | undefined => {
