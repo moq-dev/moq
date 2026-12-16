@@ -5049,3 +5049,16 @@ test("a read through a withdrawn plain claim ends as it would without an exact c
 	};
 	expect(await outcome(true)).toBe(await outcome(false));
 });
+
+test("an exact copy of an identity is no alternate outside its paths", () => {
+	const origin = new Producer({ standby: true });
+	const id = Identity.random();
+	const plain = origin.claim(Path.empty(), { identity: { id, epoch: 0n } });
+	const exact = origin
+		.scopeExact(Path.empty(), [Path.from("room")])
+		.claim(Path.from("room"), { identity: { id, epoch: 0n } });
+	expect(hooks.alternateRoutes(origin, Path.from("room/b"), id, 0n).length).toBe(1);
+	exact.close();
+	plain.close();
+	origin.close();
+});
