@@ -108,7 +108,7 @@ What the earlier R2 baseline settled:
   near 0, but hits stayed inside each job's depth-1 range while the 5 GiB
   budget bound. Still open: whether full history now raises hits above the
   depth-1 range. Writers keep full history either way:
-  `.github/actions/rust-cache/action.yml` refuses a shallow writer, since full
+  `kixel-ai/quest`'s `setup-mbx` action refuses a shallow writer, since full
   history seeds a new lockfile's manifest for every later job. Measure that
   value by later jobs' hits on a lockfile's first manifest, not the writer's
   own hits; only read-only jobs could go back to `fetch-depth: 1` (found
