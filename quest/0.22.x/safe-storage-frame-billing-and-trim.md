@@ -16,10 +16,6 @@ Decided 2026-12-15 (maintainer, `/quest-import`): ✅ cover both chunked-frame b
 
 Public API: additive `kio::log::Writer` helper; no `moq-net` public API or wire change.
 
-## Required
-
-- [Feature-gate unsafe model storage behind default = ["unsafe"] and test both paths natively](/quest/0.22.x/safe-model-storage-feature.md)
-
 ## Closes
 
 - [#12079](https://github.com/moq-dev/moq/issues/12079)
