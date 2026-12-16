@@ -517,7 +517,7 @@ impl Video {
 			driver,
 		} = rendition;
 
-		// `Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it inside
+		// Decoder setup subscribes (blocking on SUBSCRIBE_OK), so run it inside
 		// the task to keep this entrypoint non-blocking.
 		self.consumer_tasks.spawn(
 			on_frame,
@@ -528,8 +528,9 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
+							let prepared = moq_video::decode::Consumer::prepare(&catalog, options).await?;
 							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
-							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
+							Ok(prepared.subscribe(&binding, name).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());

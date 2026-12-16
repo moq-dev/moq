@@ -823,7 +823,7 @@ impl MoqAudioConsumer {
 	/// one encoded. The rendition comes from the catalog (see
 	/// [`MoqMediaCatalogConsumer::next`](crate::media::MoqMediaCatalogConsumer::next));
 	/// the codec is inferred from it. A codec, layout, or description the decoder cannot open
-	/// returns [`MoqError::UnsupportedConfig`], so a player can try another rendition.
+	/// returns [`MoqError::UnsupportedConfig`] before requesting the broadcast.
 	///
 	/// A [disabled](crate::media::MoqAudio::enabled) rendition returns [`MoqError::NotFound`]: no
 	/// frames are coming.
@@ -840,12 +840,8 @@ impl MoqAudioConsumer {
 			rendition: catalog_audio,
 			output,
 		} = config;
-		// Reject malformed or unknown codec names before resolving the broadcast reference.
-		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
 		let cfg = audio_config(catalog_audio)?;
-		// Through the binding, which follows a cold claim onto its job.
-		let binding = broadcast.binding(reference.as_deref())?;
 
 		let mut config = moq_audio::decode::Options::default();
 		config.output.format = output.format.as_ref().into();
@@ -869,7 +865,10 @@ impl MoqAudioConsumer {
 		broadcast
 			.driver
 			.watch(async {
-				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &cfg, id, config).await?;
+				// Binding can immediately start an on-demand job for a sibling.
+				let prepared = moq_audio::decode::Consumer::prepare(&cfg, config)?;
+				let binding = broadcast.binding(reference.as_deref())?;
+				let consumer = prepared.subscribe(&binding, id).await?;
 				let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
 				Ok(Arc::new(MoqAudioConsumer {
 					sample_rate: consumer.sample_rate(),
@@ -917,6 +916,40 @@ mod tests {
 			container: MoqContainer::Legacy,
 			jitter: None,
 			warmup: None,
+		}
+	}
+
+	#[tokio::test]
+	async fn unsupported_audio_before_sibling_resolution() {
+		let origin = crate::origin::MoqOriginProducer::new(Default::default());
+		let route = origin.route("catalog".into(), Default::default()).unwrap();
+		let _claim = origin.claim("missing".into(), Default::default()).unwrap();
+		let catalog = origin.consume().request("catalog".into(), None).await.unwrap();
+		// The sibling would wait on the claim. Without an origin even binding it would fail.
+		for broadcast in [catalog, route.broadcast().consume().unwrap()] {
+			let mut rendition = catalog_audio("flac");
+			rendition.broadcast = Some("./missing".into());
+			let result = MoqAudioConsumer::subscribe(
+				&broadcast,
+				MoqAudioTrackConfig {
+					id: "audio".into(),
+					rendition,
+					output: MoqAudioDecoderOutput {
+						format: MoqAudioSampleFormat::f32(),
+						sample_rate: None,
+						channels: None,
+						delay: None,
+						estimate: true,
+						start: None,
+					},
+				},
+			)
+			.await;
+			assert!(
+				matches!(result, Err(MoqError::UnsupportedConfig { .. })),
+				"{:?}",
+				result.err()
+			);
 		}
 	}
 

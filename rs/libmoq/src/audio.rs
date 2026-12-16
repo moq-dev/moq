@@ -347,7 +347,7 @@ impl Audio {
 			driver,
 		} = rendition;
 
-		// `decode::Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it
+		// Decoder setup subscribes (blocking on SUBSCRIBE_OK), so run it
 		// inside the task to keep this entrypoint non-blocking.
 		self.consumer_tasks.spawn(
 			on_frame,
@@ -358,8 +358,9 @@ impl Audio {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
+							let prepared = moq_audio::decode::Consumer::prepare(&catalog, config)?;
 							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
-							Ok(moq_audio::decode::Consumer::from_binding(&binding, &catalog, name, config).await?)
+							Ok(prepared.subscribe(&binding, name).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());

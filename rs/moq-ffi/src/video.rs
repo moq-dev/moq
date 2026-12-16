@@ -1289,7 +1289,7 @@ impl MoqVideoConsumer {
 	/// The rendition comes from the catalog (see
 	/// [`MoqMediaCatalogConsumer::next`](crate::media::MoqMediaCatalogConsumer::next)); the codec
 	/// is read from it. A codec or description this build cannot decode, or a stream every
-	/// decoder's device refuses, returns [`MoqError::UnsupportedConfig`] before decoding starts.
+	/// decoder's device refuses, returns [`MoqError::UnsupportedConfig`] before requesting the broadcast.
 	/// Also fails with [`MoqError::Unsupported`] when [`surface`](MoqVideoDecoderOutput::surface)
 	/// is set on a platform or decoder that cannot deliver the surface.
 	///
@@ -1308,8 +1308,6 @@ impl MoqVideoConsumer {
 			rendition: catalog_video,
 			output,
 		} = config;
-		// Reject the codec and output before resolving: resolving reaches the origin, which can
-		// invoke a dynamic handler and open an upstream subscription we would immediately drop.
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
@@ -1317,8 +1315,6 @@ impl MoqVideoConsumer {
 		options.estimate = false;
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
-		// Through the binding, which follows a cold claim onto its job.
-		let binding = broadcast.binding(reference.as_deref())?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
 		options.delay = output.delay.map(Into::into).unwrap_or_default();
@@ -1329,7 +1325,12 @@ impl MoqVideoConsumer {
 
 		let consumer = broadcast
 			.driver
-			.watch(async { Ok(moq_video::decode::Consumer::from_binding(&binding, &cfg, id, options).await?) })
+			.watch(async {
+				// Binding can immediately start an on-demand job for a sibling.
+				let prepared = moq_video::decode::Consumer::prepare(&cfg, options).await?;
+				let binding = broadcast.binding(reference.as_deref())?;
+				Ok(prepared.subscribe(&binding, id).await?)
+			})
 			.await?;
 
 		Ok(Arc::new(MoqVideoConsumer {
@@ -1388,6 +1389,33 @@ mod decode_tests {
 			enabled: true,
 			framerate: Some(30.0),
 			container: MoqContainer::Legacy,
+		}
+	}
+
+	#[tokio::test]
+	async fn unsupported_video_before_sibling_resolution() {
+		let origin = crate::origin::MoqOriginProducer::new(Default::default());
+		let route = origin.route("catalog".into(), Default::default()).unwrap();
+		let _claim = origin.claim("missing".into(), Default::default()).unwrap();
+		let catalog = origin.consume().request("catalog".into(), None).await.unwrap();
+		// The sibling would wait on the claim. Without an origin even binding it would fail.
+		for broadcast in [catalog, route.broadcast().consume().unwrap()] {
+			let mut rendition = catalog_video("vp09.02.10.10");
+			rendition.broadcast = Some("./missing".into());
+			let result = MoqVideoConsumer::subscribe(
+				&broadcast,
+				MoqVideoTrackConfig {
+					id: "video".into(),
+					rendition,
+					output: MoqVideoDecoderOutput::default(),
+				},
+			)
+			.await;
+			assert!(
+				matches!(result, Err(MoqError::UnsupportedConfig { .. })),
+				"{:?}",
+				result.err()
+			);
 		}
 	}
 
