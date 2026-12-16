@@ -77,7 +77,7 @@ const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
 #[non_exhaustive]
 pub struct Config {
 	/// Requested SRT latency in both directions, 500 ms by default. The larger of this
-	/// and the peer's receive latency sets the MPEG-TS export delay, with a one-second floor.
+	/// and the peer's receive latency sets the export delay. Only remuxing needs at least a second.
 	pub latency: Duration,
 }
 
@@ -98,43 +98,53 @@ const SRT_PAYLOAD: usize = 7 * 188;
 /// Each run goes out immediately, including one that only carries a PCR. A slot
 /// without an adjacent successor can be returned whole and needs splitting.
 ///
-/// Each payload is paced on the media clock: the [`Instant`] handed to `send` is
-/// the payload's origin time feeding the receiver's TSBPD, which reconstructs the
-/// inter-frame spacing from it. We don't know the live playhead when a subscriber
-/// attaches, so the pacer anchors it for us -- the newest frame is "now" and
-/// earlier frames map to proportionally earlier instants, re-anchoring whenever
-/// the media outruns wall-clock (a tune-in burst, a catch-up, or producer drift).
-/// The default zero lead is deliberate: the receiver owns the jitter buffer (the
-/// SRT latency parameter), so the sender adds no lookahead of its own.
-#[derive(Default)]
-struct Egress {
-	pacer: moq_mux::Pacer,
-	/// The first payload's send instant, the floor every later one is clamped up to
-	/// (see [`clamp_to_floor`]).
-	floor: Option<Instant>,
-	/// The muxer generation the pacer's anchor belongs to.
-	discontinuity: u64,
+/// Release already follows PCR drift. Mapping its raw timestamps onto a second
+/// fixed-rate clock would eventually make a slow source's packets expire at the sender.
+/// Only the semantic muxer needs a pacer to preserve reordered media timestamps.
+enum Egress {
+	Passthrough,
+	Semantic {
+		pacer: moq_mux::Pacer,
+		floor: Option<Instant>,
+		discontinuity: u64,
+	},
 }
 
 impl Egress {
+	fn new(passthrough: bool) -> Self {
+		if passthrough {
+			Self::Passthrough
+		} else {
+			Self::Semantic {
+				pacer: Default::default(),
+				floor: None,
+				discontinuity: 0,
+			}
+		}
+	}
+
 	/// Stamp one muxer run and split it into SRT payloads.
 	///
-	/// `discontinuity` is the muxer's counter for `frame`. A change means the muxer
-	/// restarted its program clock (a marker breaking the timeline, or a switch to another
-	/// publisher identity, whose timeline starts wherever its own does), so the anchor
-	/// this pacer holds belongs to a timeline that no longer applies: mapping a new
-	/// generation that starts earlier through it puts every frame of that span before the
-	/// first packet, where the floor collapses all of them onto one instant and the
-	/// receiver sees the program stop until the media climbs back. Make the frame
-	/// the live edge instead, and pace the rest of the generation off it.
+	/// A clock change makes this run the new live edge. Keeping the old anchor would
+	/// collapse a rewound timeline onto the first packet's instant or stamp resumed
+	/// packets so far in the past that SRT drops them.
 	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
-		let send_at = if discontinuity == self.discontinuity {
-			self.pacer.pace(frame.timestamp, now)
-		} else {
-			self.pacer.hurry(frame.timestamp, now)
+		let send_at = match self {
+			Self::Passthrough => now,
+			Self::Semantic {
+				pacer,
+				floor,
+				discontinuity: previous,
+			} => {
+				let at = if discontinuity == *previous {
+					pacer.pace(frame.timestamp, now)
+				} else {
+					*previous = discontinuity;
+					pacer.hurry(frame.timestamp, now)
+				};
+				clamp_to_floor(at, floor)
+			}
 		};
-		self.discontinuity = discontinuity;
-		let send_at = clamp_to_floor(send_at, &mut self.floor);
 		(0..frame.payload.len())
 			.step_by(SRT_PAYLOAD)
 			.map(|from| {
@@ -175,7 +185,7 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 ///
 /// The task holds only the report stream, which ends with the connection, so it outlives
 /// neither the socket nor the wait for the last report.
-pub(crate) fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
+fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
 	tokio::spawn(record(reports(socket.statistics()), wire))
 }
 
@@ -192,7 +202,7 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 /// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
 /// connection's last report, so an embedder that drops its stats guard once this returns
 /// has every report counted.
-pub(crate) async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
+async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
 	let result = serve.await;
 	// The task only copies counters, so it ends with the connection and cannot fail.
 	let _ = tracking.await;
@@ -237,9 +247,37 @@ impl Server {
 	/// actionable. Returns `None` only if the listener stops accepting (it
 	/// currently never does).
 	pub async fn accept(&mut self) -> Option<Request> {
+		self.incoming(None).await
+	}
+
+	/// Accept publishes for a single broadcast, rejecting plays. A missing or empty stream ID
+	/// selects `broadcast`, and callers without an explicit mode publish.
+	pub async fn accept_publish(&mut self, broadcast: &moq_net::Path) -> Option<Publish> {
+		while let Some(request) = self.incoming(Some((broadcast.as_str(), ConnectionMode::Publish))).await {
+			match request {
+				Request::Publish(publish) => return Some(publish),
+				Request::Play(play) => reject_log(play.0.request, Reject::Forbidden, play.0.peer),
+			}
+		}
+		None
+	}
+
+	/// Accept plays for a single broadcast, rejecting publishes. A missing or empty stream ID
+	/// selects `broadcast`, and callers without an explicit mode play.
+	pub async fn accept_play(&mut self, broadcast: &moq_net::Path) -> Option<Play> {
+		while let Some(request) = self.incoming(Some((broadcast.as_str(), ConnectionMode::Request))).await {
+			match request {
+				Request::Play(play) => return Some(play),
+				Request::Publish(publish) => reject_log(publish.0.request, Reject::Forbidden, publish.0.peer),
+			}
+		}
+		None
+	}
+
+	async fn incoming(&mut self, default: Option<(&str, ConnectionMode)>) -> Option<Request> {
 		while let Some(request) = self.listener.accept().await {
 			let peer = request.remote();
-			let Some((resource, mode)) = parse_stream_id(request.stream_id()) else {
+			let Some((resource, mode)) = parse_stream_id(request.stream_id(), default) else {
 				// The stream id is where encoders put their token (`#!::m=publish,jwt=...`), so log
 				// only its length: the embedder redacts what it logs from the `Request`.
 				tracing::warn!(%peer, stream_id_len = ?request.stream_id().map(str::len), "rejecting SRT: no usable stream id");
@@ -270,8 +308,7 @@ impl Server {
 /// routing info parsed from its stream id.
 struct Pending {
 	request: Incoming,
-	/// The resource name to route on: the stream id's `r=` value, or the raw
-	/// stream id when it carries no access-control list.
+	/// The `r=` value, bare stream ID, or single-broadcast listener's fallback path.
 	resource: String,
 	/// The raw stream id string, if any. Exposed so an embedder can parse its own
 	/// fields out of it (e.g. a token in `u=` or a custom key).
@@ -316,8 +353,7 @@ pub enum Request {
 }
 
 impl Request {
-	/// The resource name to route on: the stream id's `r=` value, or the raw
-	/// stream id when it carries no access-control list.
+	/// The `r=` value, bare stream ID, or single-broadcast listener's fallback path.
 	pub fn resource(&self) -> &str {
 		match self {
 			Request::Publish(r) => r.resource(),
@@ -351,8 +387,7 @@ impl Request {
 pub struct Publish(Pending);
 
 impl Publish {
-	/// The resource name to route on (the stream id's `r=` value, or the raw
-	/// stream id).
+	/// The stream ID's resource, or the single-broadcast listener's path when omitted.
 	pub fn resource(&self) -> &str {
 		&self.0.resource
 	}
@@ -394,6 +429,7 @@ impl Publish {
 	/// Accept the publish: [`handshake`](Self::handshake) with the [`Import`]'s passphrase,
 	/// then [`serve`](Published::serve) it.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
+		import.selection()?;
 		self.handshake(import.passphrase.as_ref()).await?.serve(import).await
 	}
 
@@ -433,27 +469,14 @@ impl Published {
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn serve(self, import: Import<'_>) -> Result<()> {
-		let Import {
-			publisher,
-			broadcast,
-			ingest,
-			program,
-			wire,
-			passphrase: _,
-		} = import;
 		let Self {
 			socket,
 			peer,
 			encrypted,
 		} = self;
 		let latency = socket.settings().recv_tsbpd_latency;
-		tracing::info!(%peer, path = %broadcast, ?latency, encrypted, "SRT publish accepted");
-		let tracking = track(&socket, wire);
-		settled(
-			tracking,
-			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
-		)
-		.await
+		tracing::info!(%peer, path = %import.broadcast, ?latency, encrypted, "SRT publish accepted");
+		serve_publish(socket, import).await
 	}
 }
 
@@ -466,8 +489,7 @@ impl Published {
 pub struct Play(Pending);
 
 impl Play {
-	/// The resource name to route on (the stream id's `r=` value, or the raw
-	/// stream id).
+	/// The stream ID's resource, or the single-broadcast listener's path when omitted.
 	pub fn resource(&self) -> &str {
 		&self.0.resource
 	}
@@ -525,8 +547,8 @@ pub struct Played {
 }
 
 impl Played {
-	/// Resolve the [`Export`]'s broadcast in its subscriber, re-mux it to MPEG-TS, and stream
-	/// it down to the caller until either side ends.
+	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
+	/// down to the caller until either side ends.
 	///
 	/// The export's passphrase is unused: the handshake already keyed the connection.
 	///
@@ -539,19 +561,9 @@ impl Played {
 			peer,
 			encrypted,
 		} = self;
-		let tracking = track(&socket, export.wire.clone());
 		let send_latency = socket.settings().send_tsbpd_latency;
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
-		let options = crate::ts::Options {
-			latency: send_latency,
-			follow: export.follow,
-			stitch: export.stitch,
-		};
-		settled(
-			tracking,
-			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
-		)
-		.await
+		serve_subscribe(socket, export).await
 	}
 }
 
@@ -566,8 +578,10 @@ pub struct Import<'a> {
 	pub ingest: moq_mux::Ingest,
 	/// Publish one program of a multi-program feed, or each as its own broadcast under
 	/// [`broadcast`](Self::broadcast). `None` (the default) fails an ingest whose PAT lists
-	/// more than one.
+	/// more than one in semantic mode.
 	pub program: Option<Program>,
+	/// Publish the whole multiplex verbatim on one track. Incompatible with [`Self::program`].
+	pub passthrough: bool,
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
@@ -580,6 +594,14 @@ pub struct Import<'a> {
 }
 
 impl<'a> Import<'a> {
+	pub(crate) fn selection(&self) -> Result<crate::ts::Selection> {
+		match (self.passthrough, self.program) {
+			(false, program) => Ok(crate::ts::Selection::Semantic(program)),
+			(true, None) => Ok(crate::ts::Selection::Passthrough),
+			(true, Some(_)) => Err(crate::Error::ProgramWithPassthrough),
+		}
+	}
+
 	/// Publish into `publisher` under `broadcast` with the default [`Ingest`](moq_mux::Ingest),
 	/// refusing a multiplex.
 	pub fn new(publisher: &'a origin::Producer, broadcast: impl Into<moq_net::Path>) -> Self {
@@ -588,6 +610,7 @@ impl<'a> Import<'a> {
 			broadcast: broadcast.into(),
 			ingest: moq_mux::Ingest::default(),
 			program: None,
+			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
 		}
@@ -610,6 +633,8 @@ pub struct Export<'a> {
 	/// the same SRT connection. Off by default, which ends the stream with
 	/// [`moq_mux::Error::Replaced`].
 	pub stitch: bool,
+	/// Release the original multiplex on its PCR clock, with no minimum added to the SRT latency.
+	pub passthrough: bool,
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
@@ -629,6 +654,7 @@ impl<'a> Export<'a> {
 			broadcast: broadcast.into(),
 			follow: Duration::ZERO,
 			stitch: false,
+			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
 		}
@@ -643,106 +669,69 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 	}
 }
 
-/// Pump one accepted SRT socket's MPEG-TS payload into the origin (`m=publish`), publishing
-/// `program` of a multiplex.
-pub(crate) async fn serve_publish(
-	origin: &origin::Producer,
-	path: &str,
-	mut socket: Connection,
-	ingest: &moq_mux::Ingest,
-	program: Option<Program>,
-) -> Result<()> {
-	let mut publisher = crate::ts::Publisher::new(origin, path, ingest.catalog(), program)?;
-
-	// Run the read/feed loop so an error surfaces here instead of unwinding past
-	// the publisher, which would drop it (and its tracks) with a bare Error::Dropped.
-	let result: Result<()> = async {
+/// Pump SRT payloads into the origin and keep the finished broadcast for its linger.
+pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
+	let path = import.broadcast.as_str();
+	let selection = import.selection()?;
+	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
+	let tracking = track(&socket, import.wire);
+	settled(tracking, async move {
 		while let Some((sent, bytes)) = socket.recv().await {
-			// TSBPD releases a payload one receive latency after the sender sent it. Counting the
-			// clock from the send time keeps that latency out of the broadcast's wall clock.
+			// Only semantic ingest anchors on the SRT send time. Passthrough follows PCR.
 			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
 			publisher.feed(bytes, sent)?;
 		}
+		drop(socket);
+		let linger = import.ingest.linger;
+		let publisher = publisher.finish(linger)?;
+		tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
+		publisher.wait().await;
 		Ok(())
-	}
-	.await;
-
-	match result {
-		// The stream ended: serve the finished broadcasts for the linger, so a subscriber
-		// that arrives after the end still gets the tail. The connection ends the same way for
-		// a shutdown and a peer gone silent, so both count as clean here; the media up to that
-		// point is complete either way.
-		Ok(()) => {
-			drop(socket);
-			let linger = ingest.linger;
-			let publisher = publisher.finish(linger)?;
-			tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
-			publisher.wait().await;
-			Ok(())
-		}
-		// The socket or demux failed: returning drops the publisher's tracks unfinished.
-		Err(err) => Err(err),
-	}
+	})
+	.await
 }
 
-/// Mux the requested broadcast back to MPEG-TS and stream it to the SRT caller
-/// (`m=request`).
-///
-/// Waits for the broadcast to be announced (so a caller may connect before the
-/// publisher), then sends the muxer's paced runs as SRT messages of at most
-/// [`SRT_PAYLOAD`] bytes. Returns once the broadcast ends or the caller disconnects.
-pub(crate) async fn serve_subscribe(
-	origin: &origin::Consumer,
-	path: &str,
-	mut socket: Connection,
-	options: crate::ts::Options,
+/// Watch the caller throughout lookup, follow and every potentially backpressured send.
+pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
+	let latency = socket.settings().send_tsbpd_latency;
+	let tracking = track(&socket, export.wire.clone());
+	let (sender, closed) = socket.into_egress();
+	settled(tracking, forward(export, latency, sender, closed)).await
+}
+
+async fn forward(
+	export: Export<'_>,
+	latency: Duration,
+	sender: tokio::sync::mpsc::Sender<(Instant, bytes::Bytes)>,
+	closed: impl Future<Output = ()>,
 ) -> Result<()> {
-	// Resolve the broadcast, but watch the socket while we wait: following it
-	// parks forever for a stream that is never published, and nothing else polls the
-	// socket during that wait, so without this a caller who requests a non-existent
-	// stream (or hangs up before it starts) would leak this task and its socket.
-	let subscriber = tokio::select! {
-		biased;
-		_ = wait_closed(&mut socket) => {
-			tracing::debug!(%path, "SRT subscribe closed before its broadcast was available");
+	let options = crate::ts::Options {
+		latency,
+		follow: export.follow,
+		stitch: export.stitch,
+		passthrough: export.passthrough,
+	};
+	let send = async {
+		let Some(mut subscriber) =
+			crate::ts::Subscriber::new(export.subscriber, export.broadcast.as_str(), options).await?
+		else {
 			return Ok(());
-		}
-		subscriber = crate::ts::Subscriber::new(origin, path, options) => subscriber?,
-	};
-
-	let Some(mut subscriber) = subscriber else {
-		tracing::debug!(%path, "SRT subscribe for an unroutable broadcast");
-		return Ok(());
-	};
-
-	let mut egress = Egress::default();
-	loop {
-		// Keep watching the socket: a follow can hold `next` for as long as it is set, and
-		// nothing is sent meanwhile, so a caller who hangs up would otherwise hold the task.
-		let next = tokio::select! {
-			biased;
-			_ = wait_closed(&mut socket) => {
-				tracing::debug!(%path, "SRT subscribe closed by the caller");
-				return Ok(());
+		};
+		let mut egress = Egress::new(export.passthrough);
+		while let Some(frame) = subscriber.next().await? {
+			for payload in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
+				if sender.send(payload).await.is_err() {
+					return Ok(());
+				}
 			}
-			next = subscriber.next() => next?,
-		};
-		let Some(frame) = next else {
-			break;
-		};
-		// Sample the muxer's generation alongside the frame it describes, so a new
-		// program clock re-anchors the pacing rather than mapping the new timeline
-		// through the old anchor. A late payload keeps its past instant, so TSBPD still sees its
-		// spacing from its neighbors.
-		for (at, payload) in egress.push(&frame, subscriber.discontinuity(), moq_net::clock::Instant::now()) {
-			socket.send(at, payload).await?;
 		}
+		Ok(())
+	};
+	tokio::select! {
+		biased;
+		_ = closed => Ok(()),
+		result = send => result,
 	}
-
-	// Dropping the socket closes it once the payloads are delivered.
-	drop(socket);
-
-	Ok(())
 }
 
 /// Clamp a paced send instant up to the connection's first one, seeding that floor
@@ -758,43 +747,32 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 	send_at.max(*floor.get_or_insert(send_at))
 }
 
-/// Resolve once the SRT caller hangs up (a clean close or an error), draining and
-/// ignoring any unexpected inbound packets. A subscribe caller normally sends
-/// nothing, so this is purely a disconnect signal to race against waiting on the broadcast.
-async fn wait_closed(socket: &mut Connection) {
-	while socket.recv().await.is_some() {}
-}
+/// A routed listener requires a resource and defaults to publish. Only a single-broadcast
+/// listener supplies a fallback path and direction.
+fn parse_stream_id(
+	stream_id: Option<&str>,
+	default: Option<(&str, ConnectionMode)>,
+) -> Option<(String, ConnectionMode)> {
+	let raw = stream_id.unwrap_or_default().trim();
+	if raw.is_empty() {
+		return default.map(|(name, mode)| (name.to_owned(), mode));
+	}
 
-/// Parse an SRT stream id into its resource name and connection mode.
-///
-/// Prefers the standard `#!::r=<resource>,m=<mode>` form, then falls back to the
-/// raw stream-id string (always treated as publish). Returns `None` when there's
-/// nothing usable to route on.
-fn parse_stream_id(stream_id: Option<&str>) -> Option<(String, ConnectionMode)> {
-	let raw = stream_id?.trim();
-
-	// Standard SRT access-control form: `#!::r=<resource>,m=<mode>,...`. Absent
-	// `m=` defaults to publish, matching a bare stream id and OBS-style ingest.
+	let mut mode = default.map_or(ConnectionMode::Publish, |(_, mode)| mode);
+	if !raw.starts_with("#!::") {
+		return Some((raw.to_owned(), mode));
+	}
 	let mut resource = None;
-	let mut mode = ConnectionMode::Publish;
-	if let Ok(acl) = raw.parse::<AccessControlList>() {
-		for entry in acl.0 {
-			match StandardAccessControlEntry::try_from(entry) {
-				Ok(StandardAccessControlEntry::ResourceName(name)) if !name.is_empty() => resource = Some(name),
-				Ok(StandardAccessControlEntry::Mode(m)) => mode = m,
-				_ => {}
-			}
+	for entry in raw.parse::<AccessControlList>().ok()?.0 {
+		match StandardAccessControlEntry::try_from(entry) {
+			Ok(StandardAccessControlEntry::ResourceName(name)) if !name.is_empty() => resource = Some(name),
+			Ok(StandardAccessControlEntry::Mode(m)) => mode = m,
+			_ => {}
 		}
 	}
 
-	// Fall back to the raw stream id (e.g. OBS-style `app/key`), but never to an
-	// unparsed `#!::` control string.
-	let name = match resource {
-		Some(name) => name,
-		None if raw.is_empty() || raw.starts_with("#!::") => return None,
-		None => raw.to_string(),
-	};
-
+	// A mode-only ACL can select a direction, but never a route.
+	let name = resource.or_else(|| default.map(|(name, _)| name.to_owned()))?;
 	Some((name, mode))
 }
 

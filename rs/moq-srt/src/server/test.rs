@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// Dial `addr` with `stream_id` as the gateway's own client does.
 async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-	crate::srt::call(addr, stream_id.parse().unwrap(), options(latency))
+	crate::srt::call(addr, Some(stream_id.parse().unwrap()), options(latency))
 		.await
 		.unwrap()
 }
@@ -35,7 +35,7 @@ async fn rejecting_a_stream_id_logs_no_credentials() {
 	let stream_id = format!("#!::m=publish,jwt={SECRET}").parse().unwrap();
 	let result = kio::clock::timeout(
 		Duration::from_secs(10),
-		crate::srt::call(addr, stream_id, options(DEFAULT_LATENCY)),
+		crate::srt::call(addr, Some(stream_id), options(DEFAULT_LATENCY)),
 	)
 	.await
 	.expect("the caller never heard back");
@@ -297,13 +297,25 @@ fn frame(micros: u64, payload: &[u8]) -> Frame {
 	)
 }
 
+/// At 25 ppm slow, twelve hours of release time cover 1.08 s less PCR time.
+/// A timestamp that far behind would already have expired at the sender.
+#[test]
+fn passthrough_stamps_the_release_even_when_pcr_drifts() {
+	let mut egress = Egress::new(true);
+	let start = Instant::ZERO;
+	egress.push(&frame(0, &[1; SRT_PAYLOAD]), 0, start);
+	let released = start.saturating_add(Duration::from_secs(43_200));
+	let chunks = egress.push(&frame(43_198_920_000, &[2; SRT_PAYLOAD]), 0, released);
+	assert_eq!(chunks[0].0, released);
+}
+
 /// A reordered (B-frame) timestamp arrives on the same generation, so it must be
 /// clamped to the first packet rather than re-anchored: treating every backwards
 /// step as a rewind would drag the whole stream onto the reorder's instant.
 #[test]
 fn a_reorder_is_not_a_rewind() {
 	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-	let mut egress = Egress::default();
+	let mut egress = Egress::new(false);
 
 	let first = egress.push(&frame(1_400_000, &[1; SRT_PAYLOAD]), 0, start);
 	let edge = egress.push(
@@ -334,7 +346,7 @@ fn the_33_bit_wrap_is_not_a_rewind() {
 	// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
 	const WRAP: u64 = (1u64 << 33) * 100 / 9;
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::default();
+	let mut egress = Egress::new(false);
 
 	let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
 	let after = egress.push(
@@ -361,7 +373,7 @@ fn the_33_bit_wrap_is_not_a_rewind() {
 fn a_new_clock_re_anchors_the_pacing() {
 	const SLOT: Duration = Duration::from_millis(25);
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::default();
+	let mut egress = Egress::new(false);
 
 	// Ten minutes into the program, on the muxer's 25ms grid.
 	let first = egress.push(&frame(600_000_000, &[1; SRT_PAYLOAD]), 0, start);
@@ -389,7 +401,7 @@ fn a_new_clock_re_anchors_the_pacing() {
 fn short_runs_leave_immediately_with_their_own_timestamp() {
 	const SLOT: Duration = Duration::from_millis(25);
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::default();
+	let mut egress = Egress::new(false);
 
 	let clock = egress.push(&frame(600_000_000, &[1; 188]), 0, start);
 	assert_eq!(clock, [(start, Bytes::from_static(&[1; 188]))]);
@@ -655,6 +667,7 @@ async fn egress(
 			broadcast: moq_net::Path::from_static("live"),
 			follow,
 			stitch,
+			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
 		})
@@ -780,7 +793,7 @@ fn flags_a_break(payload: &[u8]) -> bool {
 }
 
 fn parse(s: &str) -> Option<(String, ConnectionMode)> {
-	parse_stream_id(Some(s))
+	parse_stream_id(Some(s), None)
 }
 
 #[test]
@@ -813,7 +826,7 @@ fn raw_stream_id() {
 
 #[test]
 fn missing_or_empty_is_rejected() {
-	assert!(parse_stream_id(None).is_none());
+	assert!(parse_stream_id(None, None).is_none());
 	assert!(parse("").is_none());
 	assert!(parse("#!::").is_none());
 }
@@ -866,7 +879,7 @@ async fn handshake(
 					None => panic!("the listener stopped"),
 				}
 			},
-			crate::srt::call(addr, stream_id.parse().unwrap(), caller),
+			crate::srt::call(addr, Some(stream_id.parse().unwrap()), caller),
 		)
 	};
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -936,7 +949,7 @@ async fn a_publish_handshake_reads_no_media() {
 			},
 			async {
 				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
-				let mut caller = crate::srt::call(addr, stream_id, caller).await.unwrap();
+				let mut caller = crate::srt::call(addr, Some(stream_id), caller).await.unwrap();
 				for payload in [&b"first"[..], b"second"] {
 					caller
 						.send(kio::clock::now(), Bytes::from_static(payload))
@@ -1059,6 +1072,284 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 	let (accepted, caller) = handshake(&mut server, "publish", None, options(LATENCY)).await;
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plain caller connects");
+}
+
+#[test]
+fn single_broadcast_defaults_preserve_explicit_modes() {
+	for mode in [ConnectionMode::Request, ConnectionMode::Publish] {
+		let default = Some(("live", mode));
+		for id in [None, Some(""), Some("  ")] {
+			assert_eq!(parse_stream_id(id, default), Some(("live".to_owned(), mode)));
+		}
+		assert_eq!(parse_stream_id(Some("camera"), default).unwrap().1, mode);
+		assert_eq!(
+			parse_stream_id(Some("#!::m=request"), default),
+			Some(("live".to_owned(), ConnectionMode::Request))
+		);
+		assert_eq!(
+			parse_stream_id(Some("#!::r=a,m=request"), default).unwrap().1,
+			ConnectionMode::Request
+		);
+		assert_eq!(
+			parse_stream_id(Some("#!::r=a,m=publish"), default).unwrap().1,
+			ConnectionMode::Publish
+		);
+		assert!(parse_stream_id(Some("#!::"), default).is_none());
+	}
+}
+
+async fn link(from: &origin::Producer, to: &origin::Producer) -> (moq_net::Session, moq_net::Session) {
+	let (client, server) = moq_net::transport::memory::pair(Default::default());
+	let publish = moq_net::Client::new().with_publisher(from.consume());
+	let subscribe = moq_net::Server::new().with_subscriber(to.clone());
+	tokio::join!(
+		async {
+			let (session, driver) = publish.connect(Instant::now(), client).await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			session
+		},
+		async {
+			let (session, driver) = subscribe.accept(Instant::now(), server).await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			session
+		}
+	)
+}
+
+const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
+
+/// Both callers omit their stream ID. The first three packets establish the tables,
+/// then the first video packet marks a random access point and carries the first PCR.
+#[tokio::test]
+async fn passthrough_over_srt_and_a_relay_is_verbatim() {
+	let mut input = loopback().await;
+	let mut output = loopback().await;
+	let origin = |proxy| {
+		let mut config = origin::Config::default();
+		config.proxy = proxy;
+		let (origin, driver) = origin::Producer::new(config);
+		tokio::spawn(moq_net::clock::run(driver));
+		origin
+	};
+	let (source, relay, destination) = (origin(false), origin(true), origin(false));
+	let _up = link(&source, &relay).await;
+	let _down = link(&relay, &destination).await;
+	let name = moq_net::Path::from_static("live");
+	let (encoder, player) = (input.local_addr(), output.local_addr());
+	let serve = async {
+		let play = output.accept_play(&name).await.unwrap();
+		assert_eq!(play.resource(), "live");
+		assert_eq!(play.stream_id(), None);
+		let consumer = destination.consume();
+		let mut export = Export::new(&consumer, name.clone());
+		export.passthrough = true;
+		play.accept(export).await.unwrap();
+	};
+	let import = async {
+		let publish = input.accept_publish(&name).await.unwrap();
+		assert_eq!(publish.resource(), "live");
+		assert_eq!(publish.stream_id(), None);
+		let mut import = Import::new(&source, name.clone());
+		import.passthrough = true;
+		import.ingest.linger = Duration::from_secs(5);
+		publish.accept(import).await.unwrap();
+	};
+	let bridge = async {
+		let latency = Duration::from_millis(300);
+		let mut player = crate::srt::call(player, None, options(latency)).await.unwrap();
+		let mut encoder = crate::srt::call(encoder, None, options(latency)).await.unwrap();
+		let mut clip = CLIP[..48 * 188].to_vec();
+		clip[4 * 188 + 3] |= 0x80; // Scrambled video payload.
+		for chunk in clip.chunks(SRT_PAYLOAD) {
+			encoder
+				.send(Instant::now(), Bytes::copy_from_slice(chunk))
+				.await
+				.unwrap();
+		}
+		drop(encoder);
+		let mut received = Vec::new();
+		while let Some((_, bytes)) = player.recv().await {
+			assert!(bytes.len() <= SRT_PAYLOAD && bytes.len().is_multiple_of(188));
+			received.extend_from_slice(&bytes);
+		}
+		assert_eq!(received.len(), clip.len() - 3 * 188);
+		assert_eq!(received, &clip[3 * 188..]);
+	};
+	kio::clock::timeout(Duration::from_secs(10), async {
+		tokio::select! {
+			() = import => panic!("ingest withdrew before playback ended"),
+			_ = async { tokio::join!(serve, bridge) } => {}
+		}
+	})
+	.await
+	.expect("SRT loopback stalled");
+}
+
+/// Once a payload has filled the queue, the next one must be cancellable even if
+/// the connection task never takes another payload.
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_interrupts_a_blocked_send() {
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut publisher =
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+	publisher.feed(Bytes::from_static(&CLIP[..48 * 188]), None).unwrap();
+	let consumer = origin.consume();
+	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+	export.passthrough = true;
+	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+	let (close, closed) = tokio::sync::oneshot::channel();
+	let delivery = forward(export, Duration::from_millis(300), tx, async { closed.await.unwrap() });
+	tokio::pin!(delivery);
+	tokio::select! {
+		result = &mut delivery => panic!("egress ended: {result:?}"),
+		first = kio::clock::timeout(Duration::from_secs(1), rx.recv()) => assert!(first.unwrap().is_some()),
+	}
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), &mut delivery)
+			.await
+			.is_err()
+	);
+	assert_eq!(rx.len(), 1);
+	close.send(()).unwrap();
+	assert!(matches!(futures::poll!(delivery), std::task::Poll::Ready(Ok(()))));
+}
+
+/// A returning encoder rewinds its PCR. The first packet on the new clock goes out immediately.
+#[tokio::test(start_paused = true)]
+async fn passthrough_reanchors_at_the_pcr_break() {
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut publisher =
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+	let clip = Bytes::from_static(&CLIP[..48 * 188]);
+	publisher.feed(clip.clone(), None).unwrap();
+	let consumer = origin.consume();
+	// The existing backlog shortens the wait for the first run by the same amount
+	// at both latencies. Neither should be floored at the semantic muxer's second.
+	let first_run = async |latency| {
+		let options = crate::ts::Options {
+			passthrough: true,
+			latency,
+			..Default::default()
+		};
+		let mut subscriber = crate::ts::Subscriber::new(&consumer, "live", options)
+			.await
+			.unwrap()
+			.unwrap();
+		let first = subscriber.next().await.unwrap().unwrap();
+		(Instant::now(), first, subscriber)
+	};
+	let (fast, (at, first, mut subscriber)) = tokio::join!(
+		first_run(Duration::from_millis(200)),
+		first_run(Duration::from_millis(300))
+	);
+	assert_eq!(at.saturating_duration_since(fast.0), Duration::from_millis(100));
+	let mut egress = Egress::new(true);
+	let initial = subscriber.discontinuity();
+	egress.push(&first, initial, Instant::now());
+	publisher.feed(clip.clone(), None).unwrap();
+	let _finished = publisher.finish(Duration::from_secs(5)).unwrap();
+	let mut generations = vec![initial];
+	let mut received = first.payload.to_vec();
+	while let Some(frame) = subscriber.next().await.unwrap() {
+		let generation = subscriber.discontinuity();
+		let now = Instant::now();
+		let chunks = egress.push(&frame, generation, now);
+		if generations.last() != Some(&generation) {
+			assert_eq!(received.len(), clip.len());
+			assert_eq!(chunks[0].0, now);
+			generations.push(generation);
+		}
+		received.extend_from_slice(&frame.payload);
+	}
+	assert_eq!(generations.len(), 2);
+	assert_eq!(received, [&clip[3 * 188..], &clip].concat());
+}
+
+/// The encoder pauses without a PCR break. Its first resumed run must get a fresh
+/// SRT timestamp or the sender will discard the whole rest of the stream as late.
+#[tokio::test(start_paused = true)]
+async fn passthrough_reanchors_after_an_encoder_pause() {
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut publisher =
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+	let publish = async move {
+		// This 400 kbit/s capture carries 25 TS packets per 94 ms.
+		for (i, chunk) in CLIP[..800 * 188].chunks(25 * 188).enumerate() {
+			if i == 12 {
+				kio::clock::sleep(Duration::from_secs(2)).await;
+			}
+			publisher.feed(Bytes::from_static(chunk), None).unwrap();
+			kio::clock::sleep(Duration::from_millis(94)).await;
+		}
+		publisher.finish(Duration::from_secs(5)).unwrap()
+	};
+	let read = async {
+		let consumer = origin.consume();
+		let options = crate::ts::Options {
+			passthrough: true,
+			latency: DEFAULT_LATENCY,
+			..Default::default()
+		};
+		let mut subscriber = crate::ts::Subscriber::new(&consumer, "live", options)
+			.await
+			.unwrap()
+			.unwrap();
+		let mut egress = Egress::new(true);
+		let mut last = None;
+		let mut resumed = false;
+		while let Some(frame) = subscriber.next().await.unwrap() {
+			let now = Instant::now();
+			let chunks = egress.push(&frame, subscriber.discontinuity(), now);
+			if let Some(previous) = last.replace(now)
+				&& now.duration_since(previous) > Duration::from_secs(1)
+			{
+				assert_eq!(chunks[0].0, now, "stale by {:?}", now.duration_since(chunks[0].0));
+				resumed = true;
+			}
+		}
+		assert!(resumed);
+	};
+	let (_finished, ()) = tokio::join!(publish, read);
+}
+
+#[tokio::test(start_paused = true)]
+async fn passthrough_rejects_program_selection_before_dialing() {
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+	import.passthrough = true;
+	import.program = Some(Program::All);
+	let client = crate::Client::new("127.0.0.1:0".parse().unwrap(), "live", Config::default()).unwrap();
+	assert!(matches!(client.pull(import).await, Err(Error::ProgramWithPassthrough)));
+}
+
+/// A refused caller cannot change the listener's direction for the next handshake.
+#[tokio::test]
+async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
+	let mut server = loopback().await;
+	let addr = server.local_addr();
+	let name = moq_net::Path::from_static("live");
+	let accept = async {
+		let publish = server.accept_publish(&name).await.unwrap();
+		assert_eq!(publish.resource(), "live");
+		let _published = publish.handshake(None).await.unwrap();
+		let play = server.accept_play(&name).await.unwrap();
+		assert_eq!(play.resource(), "live");
+		play.handshake(None).await.unwrap()
+	};
+	let dial = async {
+		for mode in ["request", "publish"] {
+			let id = format!("#!::r=live,m={mode}").parse().unwrap();
+			let refused = crate::srt::call(addr, Some(id), options(LATENCY)).await;
+			assert_eq!(refusal(refused), Reject::Forbidden.reason());
+			let _connected = call(addr, "", LATENCY).await;
+		}
+	};
+	kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, dial) })
+		.await
+		.unwrap();
 }
 
 #[tokio::test]

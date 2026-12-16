@@ -2333,6 +2333,21 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn srt_passthrough_carries_the_whole_multiplex() {
+		for verb in ["import", "export"] {
+			for endpoint in [["--listen", "[::]:9000"], ["--connect", "srt://localhost:9000/live"]] {
+				let mut argv = vec!["moq", verb, "srt", "--passthrough"];
+				argv.extend(endpoint);
+				Invocation::try_parse_from(&argv).unwrap();
+				if verb == "import" {
+					argv.extend(["--program", "all"]);
+					assert!(Invocation::try_parse_from(argv).is_err());
+				}
+			}
+		}
+	}
+
 	/// `import srt` takes the same `--program` as `import ts`; `export srt` has no program to pick.
 	#[test]
 	fn import_srt_takes_a_program() {

@@ -17,5 +17,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add passthrough mode and single-broadcast listener fixes to moq-srt](/quest/0.22.x/srt-passthrough.md) - exercises SRT passthrough against `libsrt`
 - [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - complementary test cleanup
