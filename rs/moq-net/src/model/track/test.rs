@@ -5572,6 +5572,24 @@ fn an_ordered_read_passes_its_dropped_time_start() {
 	assert_eq!(held_next(&mut ordered), Some(Ok(4000)));
 }
 
+/// Before lite-07 the floor is the requested key, even if a previous group is cached.
+/// A second bounded lookup can miss too, without waiting on the later live group.
+#[test]
+#[cfg(feature = "async")]
+fn a_key_only_copy_settles_both_ticks_of_a_pause() {
+	let mut producer = received_producer(Info::timed());
+	producer.starts_at_keys();
+	producer.start_resolved(1000).unwrap();
+	write_group(&producer, 1000);
+	producer.skip_groups(1001..2000);
+	write_group(&producer, 2000);
+	for key in [1500, 1499] {
+		let mut read = producer.subscribe(from_time(key).with_end(key + 1)).ordered();
+		assert!(read.next_group().now_or_never().unwrap().unwrap().is_none());
+		assert_eq!(read.floor(), Some(key));
+	}
+}
+
 /// A lite-07 copy that evicted the group containing a time start places it where its
 /// upstream answers the range asked from that time: an ordered read goes on rather than
 /// wait for a group that came and went.
@@ -5614,6 +5632,7 @@ fn an_evicted_start_group_still_places_a_time_start() {
 		}
 	}
 	assert_eq!(groups.last(), Some(&3000), "the read goes on past the evicted group");
+	assert_eq!(ordered.floor(), Some(1000), "eviction does not move the placement");
 }
 
 /// A time start is history, so no clock gives up on the group a waiting one resolves to: an

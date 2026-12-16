@@ -6653,3 +6653,79 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		origin.close();
 	}
 });
+
+for (const update of [false, true]) {
+	test(`lite-07: a bounded pause keeps its floor beside a live range on ${update ? "update" : "subscribe"}`, async () => {
+		const pause = { start: { time: 1500n }, end: { time: 1500n } };
+		const live = { start: { time: 2000n } };
+		const version = Version.DRAFT_07;
+		const sub = await servedSubscription({
+			version,
+			maxAge: Duration.millis(3_600_000),
+			ranges: update ? [live] : [live, pause],
+		});
+		try {
+			for (const [key, end] of [
+				[1000, 1200],
+				[1700, 2000],
+				[2000, 2100],
+			] as const) {
+				const group = hooks.appendEmpty(sub.track, Timestamp.fromMillis(key));
+				group.writeFrame(textFrame("x", Timestamp.fromMillis(key)));
+				group.finishAt(BigInt(end));
+			}
+			expect(await sub.servedSequence()).toBe(2000n);
+			const local = sub.track.subscribe({ ranges: [{ start: 1500n, end: 1500n }] }).ordered();
+			try {
+				expect(await local.nextGroup()).toBeUndefined();
+				expect(local.floor()).toBe(1200n);
+			} finally {
+				local.close();
+			}
+			if (update) await replayUpdate({ priority: 0, ranges: [pause] }).encode(sub.client.writer, version);
+			for (;;) {
+				const response = await decodeSubscribeResponse(sub.client.reader, version);
+				if ("start" in response && response.start.id === 1n) {
+					expect(response.start.start).toBe(1200n);
+					break;
+				}
+			}
+			expect(await holesToFinish(sub.client.reader, 1)).toEqual([["skip", 1200n, 1501n]]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
+test("lite-07: a bounded update before the oldest group settles its gaps below live delivery", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		prefill: [1000n, 2000n],
+		maxAge: Duration.millis(3_600_000),
+		ranges: [{ start: { time: 2000n } }],
+	});
+	try {
+		expect(await sub.servedSequence()).toBe(2000n);
+		await replayUpdate({ priority: 0, ranges: [{ start: { time: 500n }, end: { time: 1500n } }] }).encode(
+			sub.client.writer,
+			version,
+		);
+		for (;;) {
+			const response = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in response && response.start.id === 1n) {
+				expect(response.start.start).toBe(500n);
+				break;
+			}
+		}
+		expect(await sub.servedSequence()).toBe(1000n);
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToFinish(sub.client.reader)).toEqual([
+			["drop", 500n, 1000n],
+			["drop", 1001n, 1501n],
+		]);
+	} finally {
+		await sub.close();
+	}
+});

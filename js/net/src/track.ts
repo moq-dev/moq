@@ -8968,6 +8968,11 @@ export class Subscriber {
  * track ends.
  */
 export class Ordered {
+	/** The lowest resolved start of the ranges as of the last read. See {@link Subscriber.floor}. */
+	floor(): bigint | undefined {
+		return this.#subscriber.floor();
+	}
+
 	/** The track name. */
 	readonly name: string;
 

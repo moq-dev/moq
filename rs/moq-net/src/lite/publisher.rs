@@ -4189,6 +4189,8 @@ struct Ranges {
 	/// How many of those waiting start at the oldest group, so a pass with none costs nothing.
 	oldest: usize,
 	delivery: Delivery,
+	/// The end sweep owes history below live delivery, clipped to the active window.
+	earliest: Option<u64>,
 	/// The narrowest max age the subscription asked as each drop it holds was given up, for
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
 	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
@@ -4229,6 +4231,7 @@ impl Answer {
 				feed: BTreeSet::new(),
 				due: BTreeSet::new(),
 				oldest: 0,
+				earliest: None,
 				delivery: Delivery::Unresolved {
 					served: None,
 					skipped: RangeMap::new(),
@@ -4456,6 +4459,11 @@ impl Unstarted {
 			oldest: range.start == Start::Oldest,
 			time: range.time(),
 		}
+	}
+
+	/// A bounded time lookup has its own placement, independent of live delivery.
+	fn history(&self) -> bool {
+		self.time.is_some() && !self.live
 	}
 
 	/// Where its misses are told from once resolved to `resolved`: a time start reaching back
@@ -5186,6 +5194,7 @@ impl TrackRun {
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let mut answers = Vec::new();
 		let mut lowest = from;
+		let mut rescan = false;
 		for (id, resolved) in ids.into_iter().zip(resolved) {
 			let asked = ranges.waiting[&id];
 			ranges.edge.remove(&id);
@@ -5224,6 +5233,12 @@ impl TrackRun {
 						(true, _) => Some(self.track.join_start(resolved.start, Duration::MAX)),
 						(false, Some(SourceStart::Empty)) => None,
 						(false, Some(SourceStart::Named(at))) => Some(at),
+						// A bounded range in a pause starts at the preceding End even
+						// when it also includes a later group.
+						(false, Some(SourceStart::At { floor, .. })) if asked.history() => {
+							Some(floor.max(asked.reach(&resolved)))
+						}
+						(false, None) if asked.history() && resolved.floored => Some(resolved.start),
 						// Never below the floor, as a delivery an earlier range lowered would put it.
 						(false, Some(SourceStart::At { floor, first })) => {
 							let start = floor.max(from);
@@ -5242,7 +5257,10 @@ impl TrackRun {
 					};
 					let start = start.filter(|start| resolved.end.is_none_or(|end| end > *start));
 					if let Some(start) = start {
-						lowest = lowest.min(start);
+						rescan |= start < from;
+						if !asked.history() {
+							lowest = lowest.min(start);
+						}
 					}
 					start
 				}
@@ -5258,7 +5276,7 @@ impl TrackRun {
 		if let Some(ranges) = self.answer.ranges() {
 			ranges.delivery.lower(lowest);
 		}
-		if lowest < from {
+		if rescan {
 			self.track.rescan_drops();
 		}
 		Ok(reported)
@@ -5974,6 +5992,9 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(());
 		};
+		if let Some(at) = start.start {
+			ranges.earliest = Some(ranges.earliest.map_or(at, |first| first.min(at)));
+		}
 		ranges.retire(start.id);
 		let held = match &mut ranges.delivery {
 			Delivery::Withheld { from, held } => {
@@ -6022,6 +6043,11 @@ impl TrackRun {
 		// declared might have existed, so it is not found.
 		let hole = Hole::Drop;
 		let mut dropped = false;
+		let start = self
+			.answer
+			.ranges()
+			.and_then(|ranges| ranges.earliest)
+			.map_or(start, |first| start.min(first));
 		for run in self.track.runs_in_range(start, end) {
 			dropped |= self.drop_range(run, &hole, writer)?;
 		}
@@ -6083,6 +6109,7 @@ impl TrackRun {
 					{
 						(at, resolved.end)
 					}
+					false if asked.history() && (resolved.floored || own) => (asked.reach(&resolved), resolved.end),
 					// Never below a time start's time, which would name a group as containing it.
 					false
 						if resolved.end.is_some_and(|end| end <= start)
@@ -6369,7 +6396,9 @@ impl TrackRun {
 				continue;
 			}
 			// A live join placed below where delivery starts moves delivery down to it.
-			lowest = at.map_or(lowest, |at| lowest.min(at));
+			if !asked.history() {
+				lowest = at.map_or(lowest, |at| lowest.min(at));
+			}
 			self.buffer_start(lite::SubscribeStart { id, start: at, largest }, writer)?;
 		}
 		if let Some(ranges) = self.answer.ranges() {
@@ -6439,11 +6468,17 @@ impl TrackRun {
 		// subscriber settles those ranges with the same verdict as a direct reader.
 		let mut send = rangemap::RangeSet::new();
 		send.insert(reach..u64::MAX);
-		if self.ctx.version.has_ranges() {
-			for range in self.requested.ranges.values() {
+		if self.ctx.version.has_ranges() && !skipped.is_empty() {
+			// Before pinning, a bounded time range still names the requested time,
+			// but its answer owes skips from the preceding End.
+			let resolved = self.track.resolved_keys(self.requested.ranges.keys().copied());
+			for (range, placed) in self.requested.ranges.values().zip(resolved) {
 				let track::Start::Time(from) = range.start else {
 					continue;
 				};
+				let from = placed
+					.filter(|p| range.end.is_some() && p.floored)
+					.map_or(from, |p| p.start);
 				let to = range.end.map_or(u64::MAX, |end| end.saturating_add(1));
 				if from < to {
 					send.insert(from..to);

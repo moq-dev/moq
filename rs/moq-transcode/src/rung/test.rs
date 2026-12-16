@@ -237,7 +237,7 @@ async fn a_fill_over_an_empty_source_drops_the_gap_once_the_source_has_a_group()
 }
 
 /// Filling newest first past a source group that ended whole long before the miss, no group
-/// contains the miss, so the span below it is read from the fill's first group instead.
+/// contains the miss. Its floor still places the gap above the preceding group.
 #[tokio::test(start_paused = true)]
 async fn a_descending_fill_drops_a_gap_past_a_paused_group_at_once() {
 	fill_across(moq_net::track::Order::Descending, false, Held::Paused).await;
@@ -458,6 +458,47 @@ async fn a_time_start_inside_a_group_serves_the_group_containing_it() {
 	assert!(rendition.bytes() > 0);
 	assert_eq!(rendition.lateness().p99(), None, "on-demand fetch");
 	drop(video);
+}
+
+/// Only the first and live groups are cached. The handler knows the predecessor, and
+/// must never be asked to walk the uncached history between it and the first group.
+#[tokio::test(start_paused = true)]
+async fn a_cold_pause_never_walks_history() {
+	for time in [1_200, 1_500] {
+		let (_, source, _retire) = idle_rung();
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let requests = video.requests();
+		stand_in(&video, &requests, 0).finish_at(100).unwrap();
+		stand_in(&video, &requests, 2000).finish().unwrap();
+		let track = video.consume();
+		let seek = newest(&track, 0, time, 0);
+		tokio::pin!(seek);
+		let fill = tokio::select! {
+			_ = &mut seek => panic!("seek ended before placement"),
+			fill = requests.requested_fill() => fill.unwrap().unwrap(),
+		};
+		assert!(fill.is_time_start());
+		assert_eq!(fill.start().group, time);
+		fill.accept(1000, None).unwrap().unwrap().finish_at(1200).unwrap();
+		requests.skip_groups(1200..2000);
+		drop(fill);
+		let lookup = tokio::select! {
+			_ = &mut seek => panic!("seek ended before the predecessor lookup"),
+			fill = requests.requested_fill() => fill.unwrap().unwrap(),
+		};
+		assert!(lookup.is_time_start());
+		assert_eq!((lookup.start().group, lookup.end()), (1199, 1200));
+		// The predecessor is now cached, with no newer group through its last tick.
+		lookup.drop_groups(1199..1200);
+		drop(lookup);
+		tokio::select! {
+			biased;
+			result = seek => assert_eq!(result.unwrap().unwrap().0.start, 1000),
+			fill = requests.requested_fill() => panic!("unexpected history read at {}", fill.unwrap().unwrap().start().group),
+		}
+	}
 }
 
 /// A reader's time start in a pause after a whole source group is answered with that group,

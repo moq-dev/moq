@@ -213,6 +213,11 @@ pub enum Item {
 }
 
 impl Ordered {
+	/// The lowest resolved start of the ranges as of the last read. See [`Subscriber::floor`].
+	pub fn floor(&self) -> Option<u64> {
+		self.inner.floor()
+	}
+
 	/// The track's [`Info`], resolved when the subscription was established.
 	pub fn info(&self) -> &Info {
 		self.inner.info()

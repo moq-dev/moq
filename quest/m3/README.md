@@ -49,7 +49,7 @@ Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit)
 `front-drop-with-next-group` and
 `hls-group-end-timing` moved back to `m2`;
 `js-listing-synced-order` was deleted (already fixed on `main`); and
-[time-placement-predecessor](/quest/0.22.x/time-placement-predecessor.md) moved up
+time-placement-predecessor moved up
 from `m4` for `moq-transcode` rungs.
 
 Amended 2026-12-04 (maintainer, on

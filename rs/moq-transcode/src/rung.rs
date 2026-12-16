@@ -820,8 +820,8 @@ async fn locate(
 			Err(err) => Err(err),
 		};
 	}
-	// The newest group from the floor answers the time even when it ended whole before it: the
-	// reader then starts at its End. Only none there says nothing starts from the floor through it.
+	// FillGroups places a pause by accepting the preceding group and finishing it at
+	// its End. A bounded lookup of End - 1 supplies that group without a new fill API.
 	let found = newest(track, fill.floor(), sequence, fill.priority()).await?;
 	Ok(found.map(|(group, placing)| (group.start, group, Some(placing))))
 }
@@ -829,11 +829,7 @@ async fn locate(
 /// The newest source group starting from `from` through `time`, with the read holding it: the
 /// group containing `time` when one does.
 ///
-/// Otherwise, as when that group ended whole before `time`, a read of the span newest first
-/// names a candidate, all but always the group wanted, and a read in key order from it through
-/// `time` proves nothing newer starts before `time`. Arrival order is not key order, so the
-/// candidate alone could name an older group, but reading from it costs only what lies past it,
-/// rather than the span's whole history.
+/// In a pause the floor names the preceding group's exclusive End.
 async fn newest(
 	track: &moq_net::track::Consumer,
 	from: u64,
@@ -842,11 +838,28 @@ async fn newest(
 ) -> moq_net::Result<Option<(moq_net::group::Consumer, moq_net::track::Ordered)>> {
 	use moq_net::track::{Order, Range, Start, Subscription};
 
-	if let Some((group, read)) = containing(track, time, priority).await?
-		&& group.start <= time
-	{
-		return Ok((group.start >= from).then_some((group, read)));
+	let (group, read) = containing(track, time, priority).await?;
+	if let Some(group) = group {
+		return Ok((from..=time).contains(&group.start).then_some((group, read)));
 	}
+	if let Some(end) = read.floor() {
+		if end <= from {
+			return Ok(None);
+		}
+		// A key-only source or an unplaced time can also name the time itself. Never
+		// recurse: the second read may land in the same pause, or the group may be gone.
+		if end <= time {
+			let (group, placing) = containing(track, end - 1, priority).await?;
+			if let Some(group) = group {
+				return Ok((from..end).contains(&group.start).then_some((group, placing)));
+			}
+		}
+	}
+	drop(read);
+
+	// No usable placement (older wire or a lost predecessor). In particular a descending
+	// fill must not drop the whole span on a miss at one key. Verify the newest available
+	// candidate in key order, since arrival order alone cannot establish it.
 	let span = |from: u64, order: Order| {
 		Subscription::default().with_ranges([Range::from(Start::Time(from))
 			.with_end(time)
@@ -879,12 +892,12 @@ async fn newest(
 
 /// The source group containing `time`, placed as any reader of the source places it: the newest
 /// starting at or before it, unless that group ended whole before it. Returned with the read
-/// holding it, or `None` when no group contains the time.
+/// holding it, whose floor also places a pause when no group contains the time.
 async fn containing(
 	track: &moq_net::track::Consumer,
 	time: u64,
 	priority: i8,
-) -> moq_net::Result<Option<(moq_net::group::Consumer, moq_net::track::Ordered)>> {
+) -> moq_net::Result<(Option<moq_net::group::Consumer>, moq_net::track::Ordered)> {
 	use moq_net::track::{Order, Range, Start, Subscription};
 
 	let subscription = Subscription::default().with_ranges([Range::from(Start::Time(time))
@@ -892,7 +905,7 @@ async fn containing(
 		.with_priority(priority)
 		.with_order(Order::Ascending)]);
 	let mut read = track.subscribe(subscription).await?.ordered();
-	Ok(read.next_group().await?.map(|group| (group, read)))
+	Ok((read.next_group().await?, read))
 }
 
 /// Drop the run of output groups around `sequence`, which the source doesn't have, up to the
@@ -903,8 +916,8 @@ async fn containing(
 /// finds the groups around the miss instead, and the span between them is dropped at once.
 /// Ascending, the read starts at the group containing the miss, already answered, and goes on to
 /// the next one. Descending, it looks up only the newest source group below the miss, which
-/// reads up from the fill's first group only when no group contains the key below the miss, as
-/// when that group ended whole before it.
+/// a pause places by the preceding End. Only a missing placement or predecessor needs
+/// the older span read.
 ///
 /// The miss itself is dropped first. A source holding no group at all resolves no time until it
 /// holds one, as it would for any reader of it, so the lookup for the rest then waits for the

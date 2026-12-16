@@ -625,6 +625,11 @@ class Requested {
 		return this.#ranges.get(id);
 	}
 
+	/** Placement keys in the same order as values(). */
+	keys(): IterableIterator<bigint> {
+		return this.#ranges.keys();
+	}
+
 	/** Every live range. */
 	values(): IterableIterator<WireRange> {
 		return this.#ranges.values();
@@ -1844,9 +1849,13 @@ export class Publisher {
 			if (hasRanges(this.version)) holdMaxAge(requested.narrowest());
 			skipped.set(start, end, run);
 		};
+		// The end sweep owes every reported start, including history below live delivery.
+		// The current window excludes retired ranges and the gaps between ranges.
+		let earliest: bigint | undefined;
 		// Send a range's SUBSCRIBE_START, then whatever was withheld for the first one.
 		const sendStart = async (start: SubscribeStart): Promise<boolean> => {
 			if (!(await controls.response(encodeSubscribeResponse(stream, { start }, this.version)))) return false;
+			if (start.start !== undefined) earliest = min(earliest ?? start.start, start.start);
 			if (answer.kind !== "withheld") return true;
 			const { from, held } = answer;
 			answer = { kind: "answered", from };
@@ -1881,8 +1890,10 @@ export class Publisher {
 		// there when a drop is recorded at the time or between it and that group, so the subscriber
 		// does not pass over it. Mirrors the Rust `TrackState::source_start`.
 		const historyStart = (ask: Asked | undefined, range: Resolved, from: bigint): bigint => {
-			const start = max(range.start, from);
 			const time = ask?.time;
+			// A bounded pause starts at the preceding End, even below live delivery.
+			if (ask && time !== undefined && !ask.live) return range.floored ? range.start : max(time, range.start);
+			const start = max(range.start, from);
 			if (time !== undefined && !range.floored && !perRange() && (range.end === undefined || time < range.end)) {
 				const reach = max(start, time + 1n);
 				const until = range.end === undefined ? reach : min(reach, range.end);
@@ -1911,8 +1922,8 @@ export class Publisher {
 				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
 				// A live join starts at the history this hop vouches for from where it was placed, whatever
 				// its max, which may be below where delivery starts: a relay serves first the groups it
-				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
-				// range starts no earlier than delivery.
+				// holds, before those the join is owed arrive. A bounded time lookup keeps its own
+				// placement without moving live delivery.
 				const ask = unstarted.get(id);
 				const source = !ask?.joins && !range.floored ? feed : undefined;
 				if (source === "pending") continue;
@@ -1942,8 +1953,9 @@ export class Publisher {
 			answer = { kind: "withheld", from, held: [] };
 			const largest = edge(position);
 			for (const { id, at } of starts(from, largest, initial)) {
+				const ask = unstarted.get(id);
 				unstarted.delete(id);
-				if (at !== undefined) lowerFrom(at);
+				if (at !== undefined && (ask?.time === undefined || ask.live)) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -1989,11 +2001,16 @@ export class Publisher {
 			const maxEnd = 1n << 64n;
 			insertRun(send, reach, maxEnd);
 			if (hasRanges(this.version)) {
-				for (const askedRange of requested.values()) {
+				// A bounded time lookup owes skips from the preceding End, even before
+				// the range is pinned and its requested start reflects that placement.
+				const resolved = hooks.servingResolvedKeys(track, [...requested.keys()]);
+				for (const [index, askedRange] of [...requested.values()].entries()) {
 					const model = requestedRange(askedRange);
 					if (typeof model.start !== "bigint") continue;
 					const to = model.end !== undefined ? model.end + 1n : maxEnd;
-					if (model.start < to) insertRun(send, model.start, to);
+					const range = resolved[index];
+					const from = model.end !== undefined && range?.floored ? range.start : model.start;
+					if (from < to) insertRun(send, from, to);
 				}
 			}
 			// Below reach they stay untold: a start lowered to them owes them (see `lowerFrom`), and
@@ -2123,7 +2140,7 @@ export class Publisher {
 						start = max(range.start, source === "pending" ? from : (source ?? from));
 					} else start = historyStart(ask, range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
-					else lowerFrom(start);
+					else if (ask?.time === undefined || ask.live) lowerFrom(start);
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
@@ -2400,7 +2417,16 @@ export class Publisher {
 								// covers them. A raised one sends no early drop: the subscriber already
 								// stops owing below its floor, and a later update may lower it again to
 								// ask for the groups the wire was told nothing of.
-								lowerFrom(start);
+								// A bounded time lookup only owes its own placed span.
+								if (
+									!hasRanges(this.version) ||
+									control.applied.added.length === 0 ||
+									control.applied.added.some(
+										([, range]) => range.start?.time === undefined || range.end === undefined,
+									)
+								) {
+									lowerFrom(start);
+								}
 							}
 							// An update starts the walk of what is owed over: moving the cursor may leave keys
 							// the walk passed untold again. The walk seeks past what is told, so going over it
@@ -2648,7 +2674,7 @@ export class Publisher {
 							// it never declared might have existed, so it is not found.
 							const unserved = dropHole();
 							// Only the groups inside the ranges are owed.
-							for (const run of hooks.servingRuns(track, from, boundary())) {
+							for (const run of hooks.servingRuns(track, min(from, earliest ?? from), boundary())) {
 								if (!(await drop(run.start, run.end, unserved))) return false;
 							}
 						}
