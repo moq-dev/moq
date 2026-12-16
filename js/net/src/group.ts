@@ -24,7 +24,7 @@ import {
 	pollChunk,
 	WAIT,
 } from "./frame.ts";
-import { timestampObjectId } from "./ietf/object.ts";
+import { timestampObjectId } from "./ietf/timestamp.ts";
 import {
 	type Expiry,
 	type Flights,
