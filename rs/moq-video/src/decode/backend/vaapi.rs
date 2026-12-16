@@ -93,12 +93,10 @@ enum Export {
 	Downloading,
 }
 
+type Configuration = (kodecs_vaapi::Codec, Option<(VAProfile::Type, String)>);
+
 impl Vaapi {
-	/// VA-API AV1 decode exists but is not wired up in `kodecs-vaapi`, so this
-	/// handles H.264 and H.265. `config` carries no hardware scaler request we can
-	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
-	/// frames themselves.
-	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(stream: &Stream) -> Result<Configuration, Error> {
 		if stream.interlaced {
 			return Err(Error::UnsupportedCodec(format!(
 				"{NAME} cannot decode interlaced video"
@@ -128,6 +126,15 @@ impl Vaapi {
 			),
 			other => return Err(Error::codec(anyhow::anyhow!("VAAPI cannot decode {}", other.label()))),
 		};
+		Ok((codec, required))
+	}
+
+	/// VA-API AV1 decode exists but is not wired up in `kodecs-vaapi`, so this
+	/// handles H.264 and H.265. `config` carries no hardware scaler request we can
+	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
+	/// frames themselves.
+	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let (codec, required) = Self::configuration(stream)?;
 		if let Some((profile, name)) = required
 			&& offered(codec, config.device.render(), profile) == Some(false)
 		{

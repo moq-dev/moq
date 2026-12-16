@@ -134,14 +134,19 @@ fn new_decoder() -> Result<Decoder, Error> {
 }
 
 impl Openh264 {
-	/// openh264 decodes H.264 only; `config` is accepted for signature parity
-	/// (no hardware scaler; callers scale the CPU frames themselves).
-	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(stream: &Stream) -> Result<(), Error> {
 		if stream.interlaced {
 			return Err(Error::UnsupportedCodec(format!(
 				"{NAME} cannot decode interlaced video"
 			)));
 		}
+		Ok(())
+	}
+
+	/// openh264 decodes H.264 only; `config` is accepted for signature parity
+	/// (no hardware scaler; callers scale the CPU frames themselves).
+	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		Self::configuration(stream)?;
 		let codec = stream.codec;
 		Ok(Box::new(Self::new(codec, config)?))
 	}

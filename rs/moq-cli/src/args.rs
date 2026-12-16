@@ -1212,6 +1212,8 @@ pub enum ExportSink {
 	Report,
 	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Health,
+	/// Inspect one broadcast for a bounded window and print a JSON report.
+	Preflight(Preflight),
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
 	Echo,
 }
@@ -1229,6 +1231,7 @@ impl ExportSink {
 			Self::Archive(_) => "archive",
 			Self::Report => "report",
 			Self::Health => "health",
+			Self::Preflight(_) => "preflight",
 			Self::Echo => "echo",
 		})
 	}
@@ -1249,6 +1252,7 @@ impl ExportSink {
 		self.container()
 			.is_some_and(|container| container.output.is_none() && container.rtp.is_none())
 			|| self.report().is_some()
+			|| matches!(self, Self::Preflight(_))
 	}
 
 	/// The container format and its options, when this sink is one. The fragment cap is
@@ -1314,6 +1318,23 @@ impl ExportSink {
 			_ => return None,
 		})
 	}
+}
+
+/// Limits for one media preflight.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct Preflight {
+	/// Total observation time including broadcast discovery.
+	#[usage(long, default = "10s")]
+	pub window: moq_tokio::cli::Duration,
+
+	/// Maximum difference between audio and video live edges.
+	#[usage(long, default = "125ms")]
+	pub max_skew: moq_tokio::cli::Duration,
+
+	/// Maximum forward step between consecutive media timestamps.
+	#[usage(long, default = "1s")]
+	pub max_jump: moq_tokio::cli::Duration,
 }
 
 /// A container sink's format and the options that apply to it.

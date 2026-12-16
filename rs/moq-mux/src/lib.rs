@@ -58,6 +58,7 @@ mod jitter;
 pub mod json;
 mod linger;
 mod pace;
+pub mod preflight;
 pub mod rate;
 pub mod report;
 pub mod select;

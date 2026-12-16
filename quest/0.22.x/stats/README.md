@@ -113,8 +113,6 @@ feedback moved to m5 and was deleted there on 2026-11-09 for want of a
 consumer. This line publishes, reads, and classifies the
 reports; no encoder acts on them here.
 
-Decided 2026-10-05 (moq.pro audit): the client health model and preflight
-media checks moq.pro planned against the pre-#4510 `.stats` broadcast are
-generic, so they join this line as [client health](/doc/concept/stats.md#health)
-and [preflight](/quest/0.22.x/stats/preflight.md). moq.pro keeps the per-project
-connection view and the dashboard flow.
+The [health verdict](/doc/concept/stats.md#health) and
+[media preflight](/doc/bin/inspect.md#check-a-broadcast) cover generic media
+checks. Project-specific routing and dashboards stay downstream.

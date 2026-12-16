@@ -17,8 +17,7 @@ pub(super) struct Pcm {
 }
 
 impl Pcm {
-	/// Uses the catalog's rate and channel count, and requires an absent `description`.
-	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(catalog: &hang::catalog::AudioConfig) -> Result<(), Error> {
 		if catalog.sample_rate == 0 {
 			return Err(Error::Unsupported("pcm sample rate must be greater than zero".into()));
 		}
@@ -34,7 +33,12 @@ impl Pcm {
 				"pcm catalog bitrate must be {bitrate} bits per second"
 			)));
 		}
+		Ok(())
+	}
 
+	/// Uses the catalog's rate and channel count, and requires an absent `description`.
+	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+		Self::configuration(catalog)?;
 		Ok(Box::new(Self {
 			sample_rate: catalog.sample_rate,
 			layout: Layout::from_channels(catalog.channel_count)?,

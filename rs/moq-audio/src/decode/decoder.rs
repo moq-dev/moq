@@ -46,6 +46,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
+	/// Compiled playback candidates for this catalog entry, before probing any device.
+	pub fn candidates(catalog: &hang::catalog::AudioConfig) -> Vec<&'static str> {
+		backend::available_names(catalog)
+	}
+
 	/// Build a decoder from a catalog [`AudioConfig`](hang::catalog::AudioConfig).
 	///
 	/// Opus decodes at 48 kHz with the pre-skip and gain its OpusHead

@@ -31,16 +31,15 @@ pub(super) struct Libopus {
 	ready: VecDeque<Decoded>,
 }
 
+pub(super) struct Configuration {
+	head: moq_mux::codec::opus::Config,
+	mapping: kodecs_opus::Mapping,
+	layout: Layout,
+	reorder: Option<&'static [usize]>,
+}
+
 impl Libopus {
-	/// Decodes at 48 kHz with the pre-skip and output gain the OpusHead
-	/// `description` declares; its input rate is metadata. A missing description
-	/// falls back to the catalog's channel count, which must then be mono or
-	/// stereo. A description that does not parse is refused: guessing family 0
-	/// would decode those packets with the wrong stream layout.
-	///
-	/// Channel mapping family 1 decodes up to 7.1 in the canonical [`Layout`]
-	/// order; every other family is refused, since none declares speakers.
-	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(catalog: &hang::catalog::AudioConfig) -> Result<Configuration, Error> {
 		let head = opus::head(catalog)?;
 		let channel_count = head.channel_count;
 
@@ -66,7 +65,29 @@ impl Libopus {
 				)));
 			}
 		};
+		Ok(Configuration {
+			head,
+			mapping,
+			layout,
+			reorder,
+		})
+	}
 
+	/// Decodes at 48 kHz with the pre-skip and output gain the OpusHead
+	/// `description` declares; its input rate is metadata. A missing description
+	/// falls back to the catalog's channel count, which must then be mono or
+	/// stereo. A description that does not parse is refused: guessing family 0
+	/// would decode those packets with the wrong stream layout.
+	///
+	/// Channel mapping family 1 decodes up to 7.1 in the canonical [`Layout`]
+	/// order; every other family is refused, since none declares speakers.
+	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+		let Configuration {
+			head,
+			mapping,
+			layout,
+			reorder,
+		} = Self::configuration(catalog)?;
 		let mut inner =
 			kodecs_opus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
 		// Same Q7.8 dB units as OpusHead, and it survives a reset.
@@ -422,9 +443,9 @@ mod tests {
 			head[18] = family;
 			head.extend_from_slice(table);
 
-			let err = Decoder::new(&catalog(head.into(), channels.into()), &Config::default())
-				.err()
-				.expect("refused");
+			let catalog = catalog(head.into(), channels.into());
+			assert!(Decoder::candidates(&catalog).is_empty());
+			let err = Decoder::new(&catalog, &Config::default()).err().expect("refused");
 			assert!(
 				matches!(&err, Error::Unsupported(message) if message.contains("no speaker positions")),
 				"family {family}: {err}"

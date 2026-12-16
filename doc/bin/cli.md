@@ -666,6 +666,12 @@ of `--follow`.
 
 ## Reports and feedback
 
+`export preflight` prints one [media check](/bin/inspect#check-a-broadcast) as
+JSON. `--window` includes discovery (default `10s`). `--max-skew` limits the
+audio/video difference (default `125ms`) and `--max-jump` limits forward
+timestamp steps (default `1s`). Use `export --catalog-format hang` or
+`export --catalog-format msf` before `preflight` to override suffix detection.
+
 `import --report` names a track in the catalog's `stats` section and reports
 what each rendition has written, about once a second while someone subscribes,
 with the connection's RTT, estimated send rate, and loss. The stdin imports, capture, and
@@ -686,7 +692,7 @@ Both read feedback solicitations from a hang catalog.
 Archive imports replay the recorded tracks verbatim, including any publisher
 reports and catalog echo path. They refuse both `--report` and `--echo-path`.
 
-The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
+The continuous sinks print JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`
 prints the same follow as [health](/concept/stats#health) instead, each report graded
 against the one before it over the time their `uptime`s span (a report without one has
