@@ -488,6 +488,9 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	while !matches!(seen.phase, moq_tokio::connection::Phase::Disconnected { .. }) {
 		seen = monitor.state_changed(seen.revision).await.unwrap();
 	}
+	// Reap the draining relay before exiting; `kill_on_drop` only signals it without waiting,
+	// which can leave inherited stdio handles open past test exit under nextest.
+	old.kill().await.unwrap();
 }
 
 /// Wait for a READY notification on `notify`, as a service manager does, failing
