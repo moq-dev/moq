@@ -40,11 +40,14 @@ The CI setup query still uses the common module map, without requiring a JS tool
 
 Every selected package's checks, builds and tests run at once: a workspace dependency
 resolves to its sources, so no build reads a `dist/` another writes, and the suite is
-admitted to the host once as a whole. Static checks overlap the builds; the API reports
-and Node load checks follow them.
+admitted to the host once as a whole. Static checks overlap the builds. One API reporter
+reads each published package as its build finishes. After all selected builds finish, the Node
+check builds any missing runtime dependencies and loads the packages.
 
-Local checks reuse unchanged inputs. The merge gate (`GITHUB_ACTIONS`) always runs the
-reports and site build. `js/common/api.ts` reuses a package's API reports while every file its
+Local checks reuse successful work in `node_modules/.cache/`. The merge gate
+(`GITHUB_ACTIONS`) runs every check afresh.
+Packaging reuses its import scan and publint result for identical files and tools
+(`moq-package`). `js/common/api.ts` reuses a package's API reports while every file its
 last render loaded is unchanged, keyed under `node_modules/.cache/moq-api/`. The `moq-doc`
 site build is skipped while its pages, drafts, Python reference, shared configuration, and
 the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site`).

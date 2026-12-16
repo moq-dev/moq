@@ -8,7 +8,7 @@ the file. Scenarios:
 - dts: a new export from the internal track.ts, so its `.d.ts` changes but no API report does.
 - public: a fresh TSDoc comment on the public Item type, changing the rendered reference.
 - cold: the internal edit after deleting every package's dist/ (but the install's), TypeScript build
-  info, and the local API report and doc site caches. The doc site's machine-wide TypeDoc reference
+  info, and the local package, API report and doc site caches. The doc site's machine-wide TypeDoc reference
   cache stays, as a fresh checkout shares it.
 
 Wall time is the action's; CPU is the user and system time of every process it waited for.
@@ -50,7 +50,7 @@ def cold():
     for info in ROOT.glob("js/*/**/*.tsbuildinfo"):
         if "node_modules" not in info.parts:
             info.unlink()
-    for cache in ("moq-api", "moq-models", "moq-sphinx"):
+    for cache in ("moq-api", "moq-package", "moq-models", "moq-sphinx"):
         shutil.rmtree(ROOT / "node_modules/.cache" / cache, ignore_errors=True)
     (ROOT / "node_modules/.cache/moq-doc-site").unlink(missing_ok=True)
 

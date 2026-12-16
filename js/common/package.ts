@@ -2,7 +2,8 @@
 // This creates a dist/ folder with the correct paths and dependencies for publishing
 // Split from release.ts to allow building packages without publishing
 
-import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { publint } from "publint";
 import { formatMessage } from "publint/utils";
@@ -106,23 +107,6 @@ function files(dir: string): string[] {
 
 bundleDeclarations(process.cwd(), resolve("dist"), pkg.devDependencies);
 
-// What ships imports no @moq package it does not depend on, such as a private one left unbundled.
-const declared = new Set([
-	pkg.name,
-	...Object.keys(pkg.dependencies ?? {}),
-	...Object.keys(pkg.peerDependencies ?? {}),
-]);
-for (const file of files("dist")) {
-	if (!file.endsWith(".js") && !file.endsWith(".d.ts")) continue;
-	for (const specifier of specifiers(readFileSync(file, "utf8"))) {
-		const [scope, base] = specifier.split("/");
-		if (scope === "@moq" && base && !declared.has(`${scope}/${base}`)) {
-			console.error(`${file}: imports ${specifier}, which ${pkg.name} does not depend on`);
-			process.exit(1);
-		}
-	}
-}
-
 pkg.devDependencies = undefined;
 pkg.scripts = undefined;
 
@@ -152,19 +136,59 @@ for (const notice of readdirSync(".").filter((name) => /^[A-Z0-9]+-(LICENSE|PATE
 	copyFileSync(notice, join("dist", notice));
 }
 
-// Lint the package to catch publishing issues
-console.log("🔍 Running publint...");
-const { messages, pkg: lintPkg } = await publint({
-	pkgDir: resolve("dist"),
-	level: "warning",
-	pack: false,
-});
-
-if (messages.length > 0) {
-	for (const message of messages) {
-		console.error(formatMessage(message, lintPkg));
+// A format change can leave both the manifest and file list intact. Reuse a successful
+// import scan and publint only for byte-identical output under the same tools and rules.
+const output = files("dist").sort();
+const cache = resolve("../../node_modules/.cache/moq-package");
+const stamp = join(cache, `${pkg.name.split("/").at(-1)}.sha256`);
+const digest = createHash("sha256").update(Bun.version);
+// Frozen installs also fingerprint patches and the build environment.
+const install = "../../node_modules/.moq-install";
+if (existsSync(install)) digest.update(readFileSync(install));
+for (const path of [import.meta.path, join(import.meta.dir, "deps.ts"), "../../bun.lock", ...output]) {
+	digest
+		.update(path)
+		.update("\0")
+		.update(createHash("sha256").update(readFileSync(path)).digest());
+}
+const key = digest.digest("hex");
+if (process.env.GITHUB_ACTIONS === "true" || !existsSync(stamp) || readFileSync(stamp, "utf8") !== key) {
+	// What ships imports no @moq package it does not depend on, such as a private one left unbundled.
+	const declared = new Set([
+		pkg.name,
+		...Object.keys(pkg.dependencies ?? {}),
+		...Object.keys(pkg.peerDependencies ?? {}),
+	]);
+	for (const file of output) {
+		if (!file.endsWith(".js") && !file.endsWith(".d.ts")) continue;
+		for (const specifier of specifiers(readFileSync(file, "utf8"))) {
+			const [scope, base] = specifier.split("/");
+			if (scope === "@moq" && base && !declared.has(`${scope}/${base}`)) {
+				console.error(`${file}: imports ${specifier}, which ${pkg.name} does not depend on`);
+				process.exit(1);
+			}
+		}
 	}
-	process.exit(1);
+
+	// Lint the package to catch publishing issues
+	console.log("🔍 Running publint...");
+	const { messages, pkg: lintPkg } = await publint({
+		pkgDir: resolve("dist"),
+		level: "warning",
+		pack: false,
+	});
+
+	if (messages.length > 0) {
+		for (const message of messages) {
+			console.error(formatMessage(message, lintPkg));
+		}
+		process.exit(1);
+	}
+
+	mkdirSync(cache, { recursive: true });
+	const staging = `${stamp}.${process.pid}`;
+	writeFileSync(staging, key);
+	renameSync(staging, stamp);
 }
 
 console.log("📦 Package built successfully in dist/");

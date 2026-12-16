@@ -242,6 +242,17 @@ class SelectionTest(unittest.TestCase):
             return type("Result", (), {"returncode": 1 if args[0] == "grep" else 0})()
 
         def script(args, **kwargs):
+            if args[:2] == ["bun", "js/common/api.ts"]:
+                calls.append(args)
+                process = MagicMock(returncode=0)
+                process.__enter__.return_value = process
+                process.stdin.write.side_effect = lambda line: calls.append(["report", json.loads(line)])
+                process.stdin.closed = False
+                if ("report", "api") in failing:
+                    process.stdin.write.side_effect = BrokenPipeError()
+                    process.returncode = 1
+                process.wait.return_value = process.returncode
+                return process
             if args[:2] != ["bun", "run"]:
                 # The real subprocess.run, as for git, starts its process through here.
                 return popen(args, **kwargs)
@@ -330,6 +341,25 @@ class SelectionTest(unittest.TestCase):
         dep_builds = [c for c in dep_calls if c[:3] == ["bun", "run", "build"]]
         self.assertTrue(dep_builds)
         self.assertFalse(any("js/libav" in c for c in dep_builds), dep_builds)
+
+    def test_report_stream_includes_install_builds_and_completes_before_return(self):
+        for directory in ("js/core", "js/view"):
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.packages["js/libav"] = {"name": "@moq/libav", "scripts": {"release": "fixture", "build": "fixture"}}
+        self.write()
+        calls = self.calls(None)
+        self.assertEqual(calls.count(["bun", "js/common/api.ts", "check", "-"]), 1)
+        self.assertCountEqual([c[1] for c in calls if c[0] == "report"], ["js/core", "js/view", "js/libav"])
+        for directory in ("js/core", "js/view"):
+            self.assertLess(calls.index(["bun", "run", "build", directory]), calls.index(["report", directory]))
+
+    def test_early_reporter_failure_preserves_build_errors(self):
+        self.packages["js/core"]["scripts"]["release"] = "fixture"
+        self.write()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.calls(None, failing={("report", "api")})
+        with self.assertRaisesRegex(RuntimeError, "build failed in docs"):
+            self.calls(None, failing={("report", "api"), ("build", "doc")})
 
     def test_a_failed_script_fails_the_run_after_the_others_finish(self):
         # Both failures are named, so neither stopped the other.

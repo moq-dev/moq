@@ -7,8 +7,8 @@
 // broken declaration fails the check. A workspace dependency resolves to its source, so a package's
 // report never depends on whether its dependencies are built.
 //
-// `bun js/common/api.ts check <dir>...` checks built packages, as `just check` and `just fix` run it
-// after their builds, in one process so the reports share the parsed standard library. Outside CI it
+// `bun js/common/api.ts check <dir>...` checks built packages. `just check` and `just fix` stream
+// each finished directory as a JSON line to `check -` to share one compiler cache. Outside CI the check
 // reuses a package's reports while every input of their last render is unchanged. A package's own
 // build does not run it, so a consumer building one from source needs none of this toolchain.
 // TypeDoc comes from moq-doc-api and resolves the TypeScript 6 it needs.
@@ -33,6 +33,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import {
 	Application,
 	type Context,
@@ -99,7 +100,7 @@ async function reports(
 	dir: string,
 	declarations: string,
 	check: boolean,
-	loaded?: Set<string>,
+	loaded?: Map<string, string>,
 ): Promise<Map<string, string>> {
 	const work = mkdtempSync(join(tmpdir(), "moq-api-"));
 	try {
@@ -292,7 +293,10 @@ async function reports(
 			host: compilerHost(options),
 		});
 		for (const file of program.getSourceFiles()) {
-			loaded?.add(own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName);
+			if (!loaded || file.fileName.split("/").includes("node_modules")) continue;
+			// A shared source may have changed on disk since the compiler parsed it.
+			const path = own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName;
+			loaded.set(path, digest(file.text));
 		}
 		const project = app.converter.convert(
 			[...entries.keys()].map((file) => {
@@ -367,9 +371,8 @@ const ts: {
 	forEachChild<T>(node: TypeNode, visit: (child: TypeNode) => T | undefined): T | undefined;
 } = createRequire(import.meta.resolve("typedoc"))("typescript");
 
-// The standard library as parsed once per process, by file and parse options. Each report compiles
-// a fresh program, where parsing the library is most of the work; the compiler binds a shared file
-// only once, as its language service does.
+// Parse shared files once per process and set of parse options. Each report compiles a fresh
+// program, but the compiler binds a shared file only once, as its language service does.
 const libraries = new Map<string, SourceFile>();
 
 // A compiler host that reads the standard library from `libraries`.
@@ -377,8 +380,13 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 	const host = ts.createCompilerHost(options);
 	const read = host.getSourceFile.bind(host);
 	const lib = dirname(ts.getDefaultLibFilePath(options));
+	const checking = import.meta.main && process.argv[2] === "check";
 	host.getSourceFile = (fileName, ...rest) => {
-		if (dirname(fileName) !== lib) return read(fileName, ...rest);
+		// The CLI checks one fixed checkout. Workspace dependencies resolve to those same
+		// sources across reports. Never retain a temporary package copy or a test fixture.
+		if (dirname(fileName) !== lib && !(checking && fileName.startsWith(`${ROOT}/`))) {
+			return read(fileName, ...rest);
+		}
 		const key = `${fileName}\0${JSON.stringify(rest[0])}`;
 		const cached = libraries.get(key);
 		if (cached) return cached;
@@ -1038,9 +1046,17 @@ function declare(dir: string, out: string, manifest: Manifest) {
 // The checkout whose install provides this renderer's toolchain.
 const ROOT = resolve(import.meta.dir, "../..");
 
-async function checkAll(dirs: string[]): Promise<string[]> {
+async function* completed() {
+	for await (const line of createInterface({ input: process.stdin })) {
+		const dir: unknown = JSON.parse(line);
+		if (typeof dir !== "string" || !dir) throw new Error("Expected a package directory");
+		yield dir;
+	}
+}
+
+async function checkAll(dirs: string[] | AsyncIterable<string>): Promise<string[]> {
 	const stale: string[] = [];
-	for (const dir of dirs) {
+	for await (const dir of dirs) {
 		const current =
 			process.env.GITHUB_ACTIONS === "true"
 				? await reports(resolve(dir), join(resolve(dir), "dist"), true)
@@ -1072,7 +1088,7 @@ export async function cached(
 		return new Map(Object.entries(entry.reports));
 	}
 
-	const loaded = new Set<string>();
+	const loaded = new Map<string, string>();
 	const current = await reports(dir, join(dir, "dist"), true, loaded);
 	const manifest: Manifest = JSON.parse(readFileSync(join(dir, "dist/package.json"), "utf8"));
 	const inputs = new Set([import.meta.path, join(ROOT, "bun.lock"), join(dir, "dist/package.json")]);
@@ -1083,8 +1099,7 @@ export async function cached(
 		const installed = installation(dir, name);
 		if (installed) inputs.add(join(installed, "package.json"));
 	}
-	for (const file of loaded) {
-		if (file.split("/").includes("node_modules")) continue;
+	for (const file of loaded.keys()) {
 		inputs.add(file);
 		for (let at = dirname(file); dirname(at) !== at; at = dirname(at)) {
 			if (existsSync(join(at, "package.json"))) {
@@ -1094,7 +1109,7 @@ export async function cached(
 		}
 	}
 	const stored: Entry = {
-		inputs: Object.fromEntries([...inputs].sort().map((file) => [file, fingerprint(file)])),
+		inputs: Object.fromEntries([...inputs].sort().map((file) => [file, loaded.get(file) ?? fingerprint(file)])),
 		reports: Object.fromEntries(current),
 	};
 	// Written then renamed, so a concurrent reader never sees a partial entry.
@@ -1118,7 +1133,7 @@ if (import.meta.main) {
 	const [command, ...args] = process.argv.slice(2);
 	const [checkout, out] = args;
 	if (command === "check" && args.length > 0) {
-		const stale = await checkAll(args);
+		const stale = await checkAll(args.length === 1 && args[0] === "-" ? completed() : args);
 		if (stale.length > 0) {
 			console.error("The public API no longer matches its committed report; run `just fix` and review the diff:");
 			for (const file of stale) console.error(`  ${file}`);
@@ -1127,7 +1142,7 @@ if (import.meta.main) {
 	} else if (command === "baseline" && checkout && out && args.length === 2) {
 		await baseline(checkout, out);
 	} else {
-		console.error("usage: bun js/common/api.ts check <dir>... | baseline <checkout> <out>");
+		console.error("usage: bun js/common/api.ts check (- | <dir>...) | baseline <checkout> <out>");
 		process.exit(2);
 	}
 }
