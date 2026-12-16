@@ -114,6 +114,5 @@ track, falling back cleanly on older workers.
 
 ## Related
 
-- [CARLA simulator blended anarchy](/quest/0.22.x/demo-anarchy/carla-anarchy-sim.md) - worker publishing `drivers` (with per-driver `sequence`)
 - [MoQ Boy per-player input visuals](/quest/0.22.x/demo-anarchy/boy-remote-visuals.md) - sibling demo
 - [moq.dev demo update](https://github.com/moq-dev/moq.dev/issues/368)

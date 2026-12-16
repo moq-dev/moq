@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import moq
 
-from .drive import Accepted, Command, Drive, TimestampEntry
+from .drive import Command, Drive, TimestampEntry
 from .publish import Drivers, Pose, Status, StatusPublisher, Telemetry, status_payload
 from .world import drive_hold, status_hold
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# How long the truck waits for the lease holder before releasing the lease.
+# How long each driver's last input contributes to the blend.
 # The web player heartbeats at 250 ms.
 COMMAND_TIMEOUT = 1.0
 
@@ -40,8 +40,8 @@ COMMAND_QUEUE_DEPTH = 64
 
 # A truck that has not moved this far in this long is wedged or abandoned, not
 # waiting: Traffic Manager would have deleted an autonomous one, which is what
-# the hero role forbids, and a driver's open tab holds its lease, e-stop
-# included, for as long as it stays open. Town10's lights cycle in well under a
+# the hero role forbids, and an open tab can keep sending the
+# same controls indefinitely. Town10's lights cycle in well under a
 # minute, so this clears a light plus the queue behind it. Displacement rather
 # than speed, because a truck grinding against a barrier reports velocity while
 # going nowhere.
@@ -114,8 +114,6 @@ class TruckSession:
         # that driver's own task.
         self._commands: asyncio.Queue[Command] = asyncio.Queue(maxsize=COMMAND_QUEUE_DEPTH)
         self._drivers = Drivers(self._commands)
-        self._media_pipeline: dict[str, list[dict[str, Any]]] = {}
-        self._deadline: float | None = None
         self._stuck = StuckDetector()
         # The route starts hidden; the player discovers trucks by announcement,
         # so advertise once the status and video tracks exist. The stream's are
@@ -165,40 +163,23 @@ class TruckSession:
 
     async def _loop(self) -> None:
         while True:
-            command = await self._next_command()
-            if self._drivers.revoked(command):
-                continue
-            if command.kind == "respawn":
-                # Respawn changes the simulated actor rather than the shared
-                # drive contract. Only the lease holder may move the truck.
-                if not self._drive.holds(command) or self._drive.estopped:
-                    continue
-                self._respawn()
-                self._publish()
-                continue
-            accepted = self._drive.apply(command)
+            self._handle(await self._next_command())
+
+    def _handle(self, command: Command) -> None:
+        if self._drivers.revoked(command):
+            return
+        if command.kind == "respawn":
+            if not self._drive.active(command):
+                return
+            self._respawn()
+        else:
+            if not self._drive.apply(command, now=asyncio.get_running_loop().time()):
+                return
             self._hold_clock()
-            if not accepted:
-                continue
+            self._truck.actuate(self._drive.state, has_driver=bool(self._drive.drivers))
 
-            # Only the lease holder's accepted traffic refreshes the watchdog
-            # and its pipeline timing, which `status` echoes. A bystander's
-            # e-stop still latches, but must not extend the holder's lease, and
-            # an e-stopped holder's refused drive frames must not keep the lease
-            # alive forever.
-            if command.kind in ("drive", "estop", "reset_estop") and self._drive.holds(command):
-                self._media_pipeline = {command.driver_id: latency_breakdown(command.timestamps)}
-                self._deadline = asyncio.get_running_loop().time() + COMMAND_TIMEOUT
-            elif command.kind in ("driver_left", "watchdog_expired"):
-                self._media_pipeline = {}
-                self._deadline = None
-                if command.kind == "watchdog_expired":
-                    log.warning("%s: control watchdog expired, returning to autonomy", self._truck.name)
-
-            # Actuate before publishing, so the world and the status echo can
-            # never disagree about what was accepted.
-            self._actuate()
-            self._publish()
+        # Publish after actuation so the autonomy echo reflects the handoff.
+        self._publish()
 
     async def _report_video(self) -> None:
         """Log the published frame rate per rendition.
@@ -240,11 +221,7 @@ class TruckSession:
 
         The stuck watchdog rides on the same tick, for every truck but one
         handing back, which engages autonomy within a tick once it slows to
-        walking pace. A driver who parked and left the tab open, or e-stopped
-        and never reset, holds the lease for as long as it heartbeats, so the
-        respawn revokes that driver's run: the truck ignores the rest of it, the
-        player lets go once `status` stops naming it, and the fresh gate clears
-        any latch.
+        walking pace. Even a parked tab can keep sending heartbeats.
         """
         while True:
             if not self._clock.running:
@@ -255,51 +232,41 @@ class TruckSession:
             if not self._clock.running:
                 continue
             telemetry = self._truck.telemetry()
-            if self._drive.driver is None and not self._drive.estopped:
+            if not self._drive.drivers:
                 self._truck.release()
-            handing_back = self._drive.driver is None and not (self._drive.estopped or self._truck.autonomous)
+            handing_back = not self._drive.drivers and not self._truck.autonomous
             if handing_back:
                 self._stuck.reset()
             elif self._stuck.update(telemetry.pose, asyncio.get_running_loop().time()):
-                holder = self._drive.holder
-                log.warning(
-                    "%s: no movement in %.0f s%s%s, respawning",
-                    self._truck.name,
-                    STUCK_TIMEOUT,
-                    f", taking the lease from {self._drive.driver}" if holder is not None else "",
-                    f", clearing the e-stop latched by {self._drive.estop_by}" if self._drive.estopped else "",
-                )
-                if holder is not None:
-                    self._drivers.revoke(*holder)
+                log.warning("%s: no movement in %.0f s, respawning", self._truck.name, STUCK_TIMEOUT)
                 self._respawn()
                 telemetry = self._truck.telemetry()
             self._publish(telemetry)
 
     def _respawn(self) -> None:
-        """Return the truck to a spawn point under a fresh gate.
-
-        The fresh gate drops the lease and clears any e-stop latch and its
-        attribution, so the truck comes back autonomous rather than braked.
-        """
+        """Revoke all active runs so queued heartbeats cannot reclaim the new spawn."""
         self._truck.respawn()
+        for name, driver in self._drive.drivers.items():
+            self._drivers.revoke(name, driver.identity)
         self._drive = Drive()
-        self._deadline = None
-        self._media_pipeline = {}
         self._stuck.reset()
         self._hold_clock()
 
     async def _next_command(self) -> Command:
-        """The next driver command, or a synthesized watchdog expiry."""
-        if self._deadline is None:
+        """An overdue run expires even when another driver keeps the queue full."""
+        drivers = self._drive.drivers
+        if not drivers:
             return await self._commands.get()
 
-        timeout = self._deadline - asyncio.get_running_loop().time()
-        if timeout <= 0:
-            return Command(kind="watchdog_expired")
-        try:
-            return await asyncio.wait_for(self._commands.get(), timeout=timeout)
-        except asyncio.TimeoutError:
-            return Command(kind="watchdog_expired")
+        name, driver = min(drivers.items(), key=lambda item: item[1].updated_at)
+        deadline = driver.updated_at + COMMAND_TIMEOUT
+        if deadline > asyncio.get_running_loop().time():
+            try:
+                async with asyncio.timeout_at(deadline):
+                    return await self._commands.get()
+            except TimeoutError:
+                pass
+        return Command(kind="watchdog_expired", driver_id=name, identity=driver.identity)
 
     async def _watch_status_demand(self) -> None:
         """Step the world while anyone subscribes to this truck's status.
@@ -322,31 +289,24 @@ class TruckSession:
 
         Video demand parks the clock, and the two do not have to agree: a driver
         whose viewer has gone would otherwise steer a frozen world, with every
-        command accepted and nothing moving. An e-stop is deliberately not a
-        hold, even under a driver. It latches until reset, so holding for it
-        would keep the world stepping indefinitely for a truck that is meant to
-        be standing still.
+        command accepted and nothing moving.
         """
         reason = drive_hold(self._truck.name)
-        if self._drive.driver is not None and not self._drive.estopped:
+        if self._drive.drivers:
             self._clock.hold(reason)
         else:
             self._clock.release(reason)
-
-    def _actuate(self) -> None:
-        self._truck.actuate(self._drive.accepted(), has_driver=self._drive.driver is not None)
 
     def _publish(self, telemetry: Telemetry | None = None) -> None:
         self._status.publish(
             status_payload(
                 Status(
                     accepted=self._drive.state,
-                    estopped=self._drive.estopped,
-                    estop_by=self._drive.estop_by,
+                    drivers=self._drive.drivers,
                     autonomous=self._truck.autonomous,
-                    driver=self._drive.driver,
-                    sequence=self._drive.sequence,
-                    media_pipeline=self._media_pipeline,
+                    media_pipeline={
+                        name: latency_breakdown(driver.timestamps) for name, driver in self._drive.drivers.items()
+                    },
                     location=self._location,
                     map_name=self._map_name,
                     telemetry=self._truck.telemetry() if telemetry is None else telemetry,
@@ -360,7 +320,6 @@ __all__ = [
     "STUCK_DISTANCE",
     "STUCK_TIMEOUT",
     "TELEMETRY_INTERVAL",
-    "Accepted",
     "StuckDetector",
     "TruckSession",
     "latency_breakdown",
