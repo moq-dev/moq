@@ -1268,14 +1268,21 @@ impl Producer {
 
 	/// Evict group `key` from the cache, as expiry does.
 	#[cfg(all(test, feature = "async"))]
-	pub(crate) fn evict(&self, key: u64) {
+	pub(crate) fn evict_expired_group(&self, key: u64) {
 		self.modify().unwrap().evict_group(key, group::Abort::Evicted);
 	}
 
-	/// Evict group `key` from the cache, as the pool's debt does.
-	#[cfg(all(test, feature = "async"))]
-	pub(crate) fn evict_for_debt(&self, key: u64) {
-		self.modify().unwrap().evict_for_debt(key);
+	/// Force the pool to evict the open or finished group at `key`, if cached.
+	/// Readers missing frames see [`StreamError::Evicted`] or retry through [`Requests`].
+	///
+	/// Behind the `test-support` feature: a test's door, not an API.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn evict(&self, key: u64) {
+		if let Ok(mut state) = self.modify()
+			&& state.cache_ref().is_some_and(|cache| cache.lookup.contains_key(&key))
+		{
+			state.evict_for_debt(key);
+		}
 	}
 
 	/// Forget every group the pool evicted, as a debt or the miss grace does.

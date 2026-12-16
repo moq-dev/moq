@@ -158,7 +158,7 @@ async fn evicting_an_unstarted_successor_restores_live_rank() {
 	assert_eq!(ranked(&mut subscriber), Some(3));
 	assert_eq!(ranked(&mut subscriber), Some(0));
 
-	producer.evict_for_debt(3);
+	producer.evict(3);
 	assert_eq!(ranked(&mut subscriber), Some(2));
 	assert_eq!(ranked(&mut subscriber), Some(1));
 }

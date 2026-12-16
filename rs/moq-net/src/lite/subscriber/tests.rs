@@ -3488,7 +3488,7 @@ async fn a_drained_run_asks_no_flight_for_an_evicted_stream() {
 		"its stream still arrives"
 	);
 
-	copy.evict(0);
+	copy.evict_expired_group(0);
 	assert!(fills.poll(&serve, &copy, None, true, &waiter).unwrap());
 	assert!(fills.ask.groups.is_empty(), "the stream ended with its copy");
 	assert!(requests.poll_requested_fill(&waiter).is_pending(), "no flight is asked");
@@ -3552,7 +3552,7 @@ async fn a_recovered_run_leaves_the_subscription() {
 	// From group 0, which a time start names whatever is held, so the reader asks the
 	// missing groups straight away rather than looking up where its start falls.
 	for key in 0..4 {
-		copy.evict(key);
+		copy.evict_expired_group(key);
 	}
 	let mut reader = copy
 		.subscribe(crate::track::Subscription::default().with_max(None).with_range(0..4))
@@ -3604,7 +3604,7 @@ async fn an_evicted_recovered_group_is_recovered_again() {
 	for key in 0..3 {
 		write(key);
 	}
-	copy.evict(0);
+	copy.evict_expired_group(0);
 	let mut reader = copy
 		.subscribe(crate::track::Subscription::default().with_range(0..1))
 		.ordered();
@@ -3661,7 +3661,7 @@ async fn recovers_again(size: usize, room: impl Fn(&crate::cache::Pool), lands: 
 			.unwrap();
 		group.finish().unwrap();
 	}
-	copy.evict_for_debt(0);
+	copy.evict(0);
 	let mut reader = copy
 		.subscribe(crate::track::Subscription::default().with_range(0..1))
 		.ordered();
@@ -3677,7 +3677,7 @@ async fn recovers_again(size: usize, room: impl Fn(&crate::cache::Pool), lands: 
 			.unwrap();
 		group.finish().unwrap();
 		room(&pool);
-		copy.evict_for_debt(0);
+		copy.evict(0);
 		copy.forget_lost();
 	}
 	let mut fills = fills::RangeFills::default();
@@ -3758,8 +3758,8 @@ async fn an_evicted_group_past_a_skipped_run_is_recovered() {
 	for key in 0..3 {
 		write(key);
 	}
-	copy.evict(0);
-	copy.evict(1);
+	copy.evict_expired_group(0);
+	copy.evict_expired_group(1);
 	let mut reader = copy
 		.subscribe(crate::track::Subscription::default().with_range(0..2))
 		.ordered();
@@ -3887,7 +3887,7 @@ fn recovering_on(
 		group.finish().unwrap();
 	}
 	for key in missing.evicted {
-		copy.evict(key);
+		copy.evict_expired_group(key);
 	}
 	let mut reader = copy
 		.subscribe(
@@ -4160,7 +4160,7 @@ async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
 			group.finish().unwrap();
 		}
 		for key in 2..4 {
-			copy.evict(key);
+			copy.evict_expired_group(key);
 		}
 		let mut reader = copy
 			.subscribe(crate::track::Subscription::default().with_range(2..4))

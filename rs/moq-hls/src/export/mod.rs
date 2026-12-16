@@ -4858,7 +4858,7 @@ mod tests {
 			video0.at(4_000);
 			video0.finish();
 			test.finished("video0").await;
-			lost.evict();
+			video0.track.evict(lost.start);
 			let drop = || requests.drop_groups(0..1);
 			if !mid_read {
 				drop().unwrap();
@@ -4889,7 +4889,7 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		evicted.evict();
+		video0.track.evict(evicted.start);
 		let mut cursor = test.rendition("video0").segments();
 		let next = tokio::spawn(async move {
 			cursor
@@ -5053,7 +5053,7 @@ mod tests {
 			tag: rendition.tag().to_string(),
 			at: segments::At::Sequence(segment),
 		};
-		lost.evict();
+		video0.track.evict(lost.start);
 		drop(video0);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
@@ -5084,7 +5084,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.evict();
+		video0.track.evict(lost.start);
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

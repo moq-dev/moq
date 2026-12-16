@@ -4404,7 +4404,7 @@ fn a_lost_drain_under_a_backfill_is_asked_with_a_time_start_at_the_resume_point(
 	routes.serve(b.consume());
 	assert_eq!(peek(&mut sub, false).key(), 4);
 	assert!(!asked_for(&b, 1), "{:?}", b.subscription());
-	a.evict(1);
+	a.evict_expired_group(1);
 	assert_eq!(drain(&mut sub, false), [4, 1]);
 	assert!(asked_for(&b, 1), "{:?}", b.subscription());
 }
@@ -4432,8 +4432,8 @@ fn a_group_a_draining_copy_loses_is_backfilled() {
 		// for neither.
 		assert_eq!(peek(&mut sub, false).key(), 3);
 		match debt {
-			true => a.evict_for_debt(2),
-			false => a.evict(2),
+			true => a.evict(2),
+			false => a.evict_expired_group(2),
 		}
 		assert_eq!(drain(&mut sub, false), [3, 1], "debt {debt}");
 		// Parked with group 2 lost to a reader that already waits on the rest.
@@ -4470,7 +4470,7 @@ fn an_ordered_read_asks_for_a_lost_drain_before_passing_it() {
 	assert_eq!(group.start, 1);
 	assert!(!asked_for(&b, 2), "{:?}", b.subscription());
 	write(&b, 2);
-	a.evict(2);
+	a.evict_expired_group(2);
 	assert_eq!(drain(&mut sub, true), [2, 3]);
 }
 
@@ -4508,7 +4508,7 @@ fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 		write(&a, 2);
 		write(&a, 3);
 		if before {
-			a.evict(2);
+			a.evict_expired_group(2);
 		}
 		let mut b = received_copy();
 		let fills = b.requests();
@@ -4535,7 +4535,7 @@ fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 		};
 		assert_eq!(group.start, 1);
 		if !before {
-			a.evict(2);
+			a.evict_expired_group(2);
 		}
 		assert_eq!(drain(&mut sub, true), [0u64; 0], "{case}");
 		assert!(asked_for(&b, 2), "{case}: {:?}", b.subscription());
@@ -4593,7 +4593,7 @@ fn an_ordered_bounded_read_waits_for_a_lost_groups_head() {
 		panic!("the replaced copy's group 1");
 	};
 	assert_eq!(group.start, 1);
-	a.evict(2);
+	a.evict_expired_group(2);
 	assert_eq!(drain(&mut sub, true), [0u64; 0]);
 	let track::Received::Group(mut tail) = b.create_group_at(group::Info { start: 2 }, 1, 0..0).unwrap() else {
 		panic!("nothing else holds group 2");
@@ -4625,7 +4625,7 @@ fn an_ordered_read_waits_for_a_lost_group_while_the_serving_route_is_unanswered(
 	for key in 1..4 {
 		write(&a, key);
 	}
-	a.evict(2);
+	a.evict_expired_group(2);
 	let request = track::Request::new(Arc::new(broadcast::Info::default()), "video");
 	routes.serve(request.consume());
 	assert_eq!(drain(&mut sub, true), [1]);
@@ -4658,7 +4658,7 @@ fn an_ordered_read_reads_a_drain_its_copy_got_again_without_its_head() {
 		panic!("the replaced copy's group 1");
 	};
 	assert_eq!(group.start, 1);
-	a.evict(2);
+	a.evict_expired_group(2);
 	let track::Received::Group(mut tail) = a.create_group_at(group::Info { start: 2 }, 1, 0..0).unwrap() else {
 		panic!("nothing else holds group 2");
 	};
@@ -4711,7 +4711,7 @@ async fn a_group_a_draining_copy_gives_up_is_backfilled() {
 		// still does.
 		kio::clock::sleep(Duration::from_millis(1200)).await;
 		if evicted {
-			a.evict(1);
+			a.evict_expired_group(1);
 		}
 		if drops {
 			assert_eq!(dropped(&mut sub), []);

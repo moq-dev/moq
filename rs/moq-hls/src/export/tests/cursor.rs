@@ -20,7 +20,7 @@ async fn a_late_cursor_yields_across_missing_rows() {
 	let snapshot = test.finished("video0").await;
 	assert_eq!(snapshot.segments.len(), segments::MAX_SEGMENTS);
 	for group in lost {
-		group.evict();
+		video.track.evict(group.start);
 	}
 
 	let rendition = test.rendition("video0");

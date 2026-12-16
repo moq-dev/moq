@@ -17241,12 +17241,34 @@ async fn refetched_latest_stays_protected() {
 	drop(straggler);
 }
 
-/// `group::Finished::evict` evicts as the pool does: the track misses the key, and a reader
-/// yet to take its frames reads `Evicted`, or rides a flight when the track has requests.
+#[test]
+fn eviction_ignores_missing_groups_and_closed_tracks() {
+	let producer = track_producer("test", None);
+	producer.append_next().unwrap().finish().unwrap();
+	producer.evict(1);
+	assert!(producer.consume().peek_group(0).is_some());
+	producer.evict(0);
+	producer.evict(0);
+	assert!(producer.consume().peek_group(0).is_none());
+	producer.clone().abort(Error::Dropped).unwrap();
+	producer.evict(0);
+}
+
+/// Forced eviction removes the cached group and lets a reader ride a fill just as the pool does.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_finished_group_evicts_as_the_pool_does() {
-	for (handler, idle) in [(false, false), (true, false), (true, true), (false, true)] {
+async fn group_eviction_and_refill() {
+	use EvictBy::*;
+	#[derive(Clone, Copy, Debug)]
+	enum EvictBy {
+		Open,
+		Finished,
+		Idle,
+	}
+	for (eviction, handler) in [Open, Finished, Idle]
+		.into_iter()
+		.flat_map(|kind| [(kind, false), (kind, true)])
+	{
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 		let producer = track_producer_pooled("test", pool.clone());
 		let dynamic = handler.then(|| producer.requests());
@@ -17256,19 +17278,24 @@ async fn a_finished_group_evicts_as_the_pool_does() {
 		for payload in [&b"a"[..], b"b"] {
 			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
 		}
-		let group = group.finish().unwrap();
 		let mut reader = subscriber.assert_group();
 
-		if idle {
-			producer.append_next().unwrap().finish().unwrap();
-			elapse(&producer, Duration::from_secs(2));
-			pool.sweep();
-		} else {
-			group.evict();
+		match eviction {
+			Open => producer.evict(0),
+			Finished => {
+				group.finish().unwrap();
+				producer.evict(0);
+			}
+			Idle => {
+				group.finish().unwrap();
+				producer.append_next().unwrap().finish().unwrap();
+				elapse(&producer, Duration::from_secs(2));
+				pool.sweep();
+			}
 		}
 		assert!(
 			producer.consume().peek_group(0).is_none(),
-			"handler={handler}: still cached"
+			"{eviction:?}, handler={handler}: still cached"
 		);
 
 		let Some(dynamic) = dynamic else {
@@ -17288,23 +17315,6 @@ async fn a_finished_group_evicts_as_the_pool_does() {
 		refill.finish().unwrap();
 		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"a");
 	}
-}
-
-/// A group no track caches still ends its untaken frames as evicted.
-#[test]
-#[cfg(feature = "async")]
-fn a_detached_group_evicts() {
-	let mut group = group::Info { start: 0 }.produce();
-	for payload in [&b"a"[..], b"b"] {
-		group.write_frame(Frame::new(Timestamp::ZERO, payload)).unwrap();
-	}
-	let group = group.finish().unwrap();
-	let mut reader = group.consume();
-
-	group.evict();
-
-	let read = reader.read_frame().now_or_never().unwrap();
-	assert!(matches!(read, Err(Error::Stream(StreamError::Evicted))), "{read:?}");
 }
 
 /// An evicted group is a cache miss, so a fetch re-fetches it and the accepted
@@ -20533,7 +20543,7 @@ fn a_reader_holds_one_group_however_many_fills_it_waits_on() {
 	};
 	read.push(group.start);
 	for key in (1..41).step_by(2) {
-		producer.evict(key);
+		producer.evict_expired_group(key);
 	}
 	pool.resize(500_000);
 	let mut fills = Vec::new();
@@ -20573,7 +20583,7 @@ fn only_the_front_fill_holds_what_it_accepts() {
 		panic!("group 0 is cached");
 	};
 	for key in [1, 3] {
-		producer.evict(key);
+		producer.evict_expired_group(key);
 	}
 	assert!(subscriber.poll_next_group(&waiter).is_pending(), "group 1 is missed");
 	let mut fills = Vec::new();
@@ -20605,7 +20615,7 @@ fn holds_past_the_capacity_are_evicted() {
 		write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 	}
 	for key in 0..20 {
-		producer.evict(key);
+		producer.evict_expired_group(key);
 	}
 	pool.resize(CAPACITY);
 	let waiter = kio::Waiter::noop();
@@ -20663,8 +20673,8 @@ fn refill_too_big_to_hold(forget: bool) {
 		panic!("group 0 is cached");
 	};
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up yet");
-	producer.evict(0);
-	producer.evict(1);
+	producer.evict_expired_group(0);
+	producer.evict_expired_group(1);
 	// Room for a hold beside the live edge, though not for one of these groups.
 	pool.resize(pool.pinned() + 1_000);
 	assert!(pool.hold_room(1) && !pool.hold_room(SIZE as u64));
@@ -20676,7 +20686,7 @@ fn refill_too_big_to_hold(forget: bool) {
 		// Held past the capacity, so the next write's debt evicts it before the reader looks.
 		if producer.state.read().cache_state().lookup.contains_key(&1) {
 			assert!(!pool.holds_fit(), "its hold does not fit");
-			producer.evict_for_debt(1);
+			producer.evict(1);
 			if forget {
 				producer.forget_lost();
 			}
@@ -25855,8 +25865,8 @@ fn a_widening_asks_again_for_a_lost_stale_skip() {
 		}
 		assert_eq!(drain(&mut subscriber), vec![4, 3]);
 		if lost {
-			producer.evict_for_debt(1);
-			producer.evict_for_debt(2);
+			producer.evict(1);
+			producer.evict(2);
 		}
 		// Handing out a group prunes the skipped runs.
 		append_at(&mut producer, 7000);

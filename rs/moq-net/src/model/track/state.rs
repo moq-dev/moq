@@ -4836,21 +4836,6 @@ impl TrackState {
 		}
 	}
 
-	/// Evict group `key` as the pool's debt does if the track still caches `copy` there,
-	/// returning whether it did; see [`group::Finished::evict`].
-	#[cfg(any(test, feature = "test-support"))]
-	pub(in super::super) fn evict_copy(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
-		let Ok(mut state) = Self::modify(producer) else {
-			return false;
-		};
-		let cached =
-			(state.cache_state().lookup.get(&key)).is_some_and(|slot| slot.copies().any(|held| held.is_copy(copy)));
-		if cached {
-			state.evict_for_debt(key);
-		}
-		cached
-	}
-
 	/// Give up `copy` of group `key`, whose stream this side's transport evicted, returning
 	/// whether the track cached it there. With no other copy left serving the key, the group is
 	/// lost to the cache as when the pool's debt evicts it, so a reader yet to take it asks for

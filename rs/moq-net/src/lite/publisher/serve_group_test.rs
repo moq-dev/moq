@@ -2594,7 +2594,7 @@ async fn lite07_an_added_range_below_delivery_asks_the_source_fill_handler() {
 		write_group(&mut track, key, key);
 	}
 	// The cache let group 1000 go, which the handler restores from the source's store.
-	track.evict(1000);
+	track.evict_expired_group(1000);
 	let live = lite::Range::span(Some(3000), 0, None, None);
 	let subscriber = track.subscribe(
 		track::Subscription::default()

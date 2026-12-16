@@ -3424,23 +3424,6 @@ impl Finished {
 		self.handle.clone()
 	}
 
-	/// Evict the group as the cache pool pays a debt, for a test of a reader's eviction
-	/// handling: forced, whatever would otherwise protect the group (a pin, the live edge, or
-	/// recent access). A reader yet to take its frames reads `Error::Stream(StreamError::Evicted)`,
-	/// or rides a flight of the group when the track has a [`track::Requests`] handler.
-	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(any(test, feature = "test-support"))]
-	pub fn evict(self) {
-		let handle = self.handle;
-		let cached =
-			(handle.cache.track()).is_some_and(|track| track::TrackState::evict_copy(&track, handle.start, &handle));
-		if !cached {
-			// No track caches this copy: end its unread frames as an eviction would.
-			let _ = handle.close_aborted(Abort::Evicted);
-		}
-	}
-
 	/// The number of frames the group holds, counting any it started past.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
