@@ -92,6 +92,7 @@ pub mod render;
 pub mod resize;
 pub mod thumbnail;
 
+mod deinterlace;
 mod device;
 mod error;
 pub mod frame;
@@ -110,6 +111,7 @@ mod vt;
 mod v4l2;
 
 pub use color::Color;
+pub use deinterlace::Deinterlace;
 pub use device::Device;
 pub use error::Error;
 #[cfg(target_os = "linux")]

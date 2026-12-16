@@ -104,6 +104,8 @@ impl Codec {
 #[derive(Clone, Debug)]
 pub(crate) struct Stream {
 	pub codec: Codec,
+	/// Field coding declared by the catalog.
+	pub interlaced: bool,
 	/// The H.264 `profile_idc` the codec string declares.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "vaapi")),
@@ -138,10 +140,36 @@ impl From<Codec> for Stream {
 	fn from(codec: Codec) -> Self {
 		Self {
 			codec,
+			interlaced: false,
 			h264_profile: None,
 			size: None,
 			parameter_sets: None,
 			reorder: None,
+		}
+	}
+}
+
+/// Keep the backend's field information with the picture through reordering.
+pub(crate) struct Picture {
+	pub frame: Frame,
+	pub scan: Scan,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scan {
+	Unknown,
+	#[cfg(target_os = "windows")]
+	Interlaced,
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	/// The backend applied the requested policy before handing out this picture.
+	Handled,
+}
+
+impl From<Frame> for Picture {
+	fn from(frame: Frame) -> Self {
+		Self {
+			frame,
+			scan: Scan::Unknown,
 		}
 	}
 }
@@ -163,7 +191,7 @@ pub(crate) trait Backend {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error>;
 
 	/// Pop the oldest ready picture, or `None` while the codec holds the rest.
-	fn receive(&mut self) -> Result<Option<Frame>, Error>;
+	fn receive(&mut self) -> Result<Option<Picture>, Error>;
 
 	/// Mark the end of input, so [`receive`](Self::receive) returns every picture
 	/// the codec still holds. The next access unit submitted starts new input.
@@ -191,8 +219,8 @@ pub(crate) trait Backend {
 	#[cfg(test)]
 	fn receive_all(&mut self) -> Result<Vec<Frame>, Error> {
 		let mut frames = Vec::new();
-		while let Some(frame) = self.receive()? {
-			frames.push(frame);
+		while let Some(picture) = self.receive()? {
+			frames.push(picture.frame);
 		}
 		Ok(frames)
 	}
@@ -553,7 +581,7 @@ mod tests {
 			Ok(())
 		}
 
-		fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		fn receive(&mut self) -> Result<Option<Picture>, Error> {
 			Ok(None)
 		}
 

@@ -5,7 +5,7 @@ use hang::catalog::{AV1, Container, Video, VideoCodec, VideoConfig};
 use moq_net::path::Relative;
 use moq_video::decode::Codec;
 
-use crate::{Error, Ladder};
+use crate::{Deinterlace, Error, Ladder};
 
 /// A rung resolved against the source: concrete geometry and encoder settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,18 +67,18 @@ pub(crate) struct Published {
 	pub entry: VideoConfig,
 }
 
-/// Which codecs the configured decoder opens on this host, each probed once.
+/// Which codec and field-coding combinations the decoder opens on this host.
 ///
 /// A rendition's codec string says what a decoder must handle, not whether this
 /// host has one: a software-only build decodes H.264 and nothing else, and a
 /// backend forced by name may not be here at all. Only opening a decoder tells,
-/// so each codec is opened (and dropped) the first time a candidate needs it and
+/// so each pair is opened (and dropped) the first time a candidate needs it and
 /// the answer kept for every later snapshot.
 #[derive(Clone)]
 pub(crate) struct Decoders {
 	config: moq_video::decode::Config,
-	/// Each codec probed so far, and whether its decoder opened.
-	probed: Vec<(Codec, bool)>,
+	/// Each (codec, interlaced) pair, and whether its decoder opened.
+	probed: Vec<((Codec, bool), bool)>,
 }
 
 impl Decoders {
@@ -95,7 +95,7 @@ impl Decoders {
 	fn assume(codecs: &[Codec]) -> Self {
 		let probed = [Codec::H264, Codec::H265, Codec::Av1]
 			.into_iter()
-			.map(|codec| (codec, codecs.contains(&codec)))
+			.flat_map(|codec| [false, true].map(|fields| ((codec, fields), codecs.contains(&codec))))
 			.collect();
 		Self {
 			config: moq_video::decode::Config::new(),
@@ -105,18 +105,22 @@ impl Decoders {
 
 	/// Whether `rendition` (in `codec`) has a decoder on this host.
 	async fn probe(&mut self, codec: Codec, rendition: &VideoConfig) -> bool {
-		if let Some((_, decodes)) = self.probed.iter().find(|(probed, _)| *probed == codec) {
+		if let Some((_, decodes)) = self
+			.probed
+			.iter()
+			.find(|(probed, _)| *probed == (codec, rendition.interlaced))
+		{
 			return *decodes;
 		}
 
 		let decodes = match self.open(rendition).await {
 			Ok(()) => true,
 			Err(err) => {
-				tracing::warn!(?codec, %err, "no decoder for this codec; its renditions will not be transcoded");
+				tracing::warn!(?codec, interlaced = rendition.interlaced, %err, "no decoder for this stream format");
 				false
 			}
 		};
-		self.probed.push((codec, decodes));
+		self.probed.push(((codec, rendition.interlaced), decodes));
 		decodes
 	}
 
@@ -131,7 +135,10 @@ impl Decoders {
 			Err(err) => Err(err.into()),
 			Ok(()) => {
 				if let Some(codec) = codec(rendition)
-					&& let Some((_, decodes)) = self.probed.iter_mut().find(|(probed, _)| *probed == codec)
+					&& let Some((_, decodes)) = self
+						.probed
+						.iter_mut()
+						.find(|(probed, _)| *probed == (codec, rendition.interlaced))
 				{
 					*decodes = true;
 				}
@@ -217,7 +224,7 @@ pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
 	};
 	// A rendition that can't be sized, or whose frame rate the encoder refuses,
 	// starts no rung.
-	resolve_rungs(ladder, name, source)
+	resolve_rungs(ladder, Deinterlace::Auto, name, source)
 		.map(|resolved| {
 			resolved
 				.into_iter()
@@ -265,12 +272,15 @@ pub(crate) async fn follow_source(
 
 /// Whether a rung decoding `old` can keep decoding `new` untouched.
 ///
-/// Decoders are opened from the codec, container, and any out-of-band codec
+/// Decoders are opened from the codec, field coding, container, and out-of-band codec
 /// description. They read geometry changes from the bitstream, so a source that
 /// only resized is still the same stream: the shared decode and every rung that
 /// still fits carry on, and only the ladder moves.
 pub(crate) fn same_stream(old: &VideoConfig, new: &VideoConfig) -> bool {
-	old.codec == new.codec && old.container == new.container && old.description == new.description
+	old.codec == new.codec
+		&& old.container == new.container
+		&& old.description == new.description
+		&& old.interlaced == new.interlaced
 }
 
 /// The source geometry a ladder can be sized against, if it's known at all.
@@ -297,11 +307,17 @@ fn is_supported_av1(av1: &AV1) -> bool {
 
 /// Resolve the configured rungs against the source: derive geometry from the
 /// source aspect ratio and drop any rung larger than the source, at or above its
-/// known bitrate, or at its resolution with its bitrate unknown.
+/// known bitrate, or at its resolution with its bitrate unknown. A progressive
+/// replacement at source resolution is useful regardless of bitrate.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
-pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoConfig) -> Result<Vec<Resolved>, Error> {
+pub(crate) fn resolve_rungs(
+	ladder: &Ladder,
+	deinterlace: Deinterlace,
+	source_name: &str,
+	source: &VideoConfig,
+) -> Result<Vec<Resolved>, Error> {
 	let Some((source_width, source_height)) = dimensions(source) else {
 		return Err(Error::SourceDimensions(source_name.to_string()));
 	};
@@ -314,11 +330,13 @@ pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoCo
 		if side > source_side {
 			continue;
 		}
-		// At equal resolution, only a known lower bitrate makes a rung useful.
-		if side == source_side && source.bitrate.is_none() {
-			continue;
-		}
-		if source.bitrate.is_some_and(|rate| rung.bitrate.as_bps() >= rate) {
+		let progressive = side == source_side
+			&& (deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto));
+		if !progressive
+			&& source
+				.bitrate
+				.map_or(side == source_side, |rate| rung.bitrate.as_bps() >= rate)
+		{
 			continue;
 		}
 		let scale = |dimension| ((dimension * side + source_side / 2) / source_side) & !1;
@@ -647,7 +665,7 @@ mod tests {
 	#[test]
 	fn rungs_never_upscale() {
 		let rungs = crate::Config::default().ladder;
-		let resolved = resolve_rungs(&rungs, "video", &source(854, 480, Some(3_000_000))).unwrap();
+		let resolved = resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, Some(3_000_000))).unwrap();
 		let names: Vec<_> = resolved.iter().map(|r| r.name.as_str()).collect();
 		// A 480p source keeps only the strictly-lower rungs: the 480p rung is
 		// admitted only because its bitrate (2.3M) undercuts the source (3M).
@@ -659,14 +677,14 @@ mod tests {
 		let ladder = crate::Config::default().ladder;
 		let mut fractional = source(1280, 720, Some(2_500_000));
 		fractional.framerate = Some(30_000.0 / 1_001.0);
-		let resolved = resolve_rungs(&ladder, "video", &fractional).unwrap();
+		let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &fractional).unwrap();
 		assert_eq!(
 			resolved[0].framerate,
 			Some(moq_video::FrameRate::new(30_000, 1_001).unwrap())
 		);
 
 		fractional.framerate = None;
-		let resolved = resolve_rungs(&ladder, "video", &fractional).unwrap();
+		let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &fractional).unwrap();
 		assert_eq!(resolved[0].framerate, None);
 	}
 
@@ -685,7 +703,7 @@ mod tests {
 			(source(320, 180, None), vec![]),
 			(source(1920, 1080, Some(6_000_000)), vec![240, 360, 480, 720]),
 		] {
-			let resolved = resolve_rungs(&ladder, "video", &picture).unwrap();
+			let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &picture).unwrap();
 			assert_eq!(
 				resolved.iter().map(|rung| rung.short_side).collect::<Vec<_>>(),
 				expected
@@ -699,13 +717,13 @@ mod tests {
 		let rungs = Ladder::new([Rung::new(480, moq_net::bandwidth::Rate::from_bps(1_200_000))]).unwrap();
 		// Unknown source bitrate: a same-short-side rung can't prove it's below.
 		assert!(
-			resolve_rungs(&rungs, "video", &source(854, 480, None))
+			resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, None))
 				.unwrap()
 				.is_empty()
 		);
 		// Source bitrate below the rung: dropped too.
 		assert!(
-			resolve_rungs(&rungs, "video", &source(854, 480, Some(1_000_000)))
+			resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, Some(1_000_000)))
 				.unwrap()
 				.is_empty()
 		);
@@ -715,6 +733,7 @@ mod tests {
 	fn rung_geometry_follows_source_aspect() {
 		let resolved = resolve_rungs(
 			&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
+			Deinterlace::Auto,
 			"video",
 			&source(1920, 1080, Some(6_000_000)),
 		)
@@ -725,6 +744,7 @@ mod tests {
 		// Vertical video keeps the same pixel count and bitrate as a rotated landscape frame.
 		let resolved = resolve_rungs(
 			&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
+			Deinterlace::Auto,
 			"video",
 			&source(1080, 1920, Some(6_000_000)),
 		)
@@ -744,7 +764,7 @@ mod tests {
 			(1920, 1080, Some(90.0), [(640, 360), (1280, 720)]),
 		] {
 			let input = source(width, height, Some(6_000_000));
-			let resolved = resolve_rungs(&ladder, "video", &input).unwrap();
+			let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
 			let sizes: Vec<_> = resolved
 				.iter()
 				.map(|rung| (rung.size.width, rung.size.height))
@@ -766,7 +786,7 @@ mod tests {
 		}
 		// A narrow portrait cannot admit a rung wider than its coded short side.
 		assert!(
-			resolve_rungs(&ladder, "video", &source(320, 1080, None))
+			resolve_rungs(&ladder, Deinterlace::Auto, "video", &source(320, 1080, None))
 				.unwrap()
 				.is_empty()
 		);
@@ -825,6 +845,7 @@ mod tests {
 		assert!(matches!(
 			resolve_rungs(
 				&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
+				Deinterlace::Auto,
 				"video",
 				&config
 			),
@@ -1004,7 +1025,7 @@ mod tests {
 			}
 			let yielded = ladder.yields(&video);
 			let resolved = match choose_source(&video, &mut decodes_all()).await {
-				Ok((name, config)) => resolve_rungs(&ladder, &name, &config)
+				Ok((name, config)) => resolve_rungs(&ladder, Deinterlace::Auto, &name, &config)
 					.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
 					.unwrap_or_default(),
 				Err(_) => Vec::new(),
@@ -1215,7 +1236,7 @@ mod tests {
 		for height in [360, 720, 1080] {
 			assert!(!decoders.probe(Codec::H265, &hevc(height * 16 / 9, height)).await);
 		}
-		assert_eq!(decoders.probed, [(Codec::H265, false)]);
+		assert_eq!(decoders.probed, [((Codec::H265, false), false)]);
 	}
 
 	/// The ladder transcodes video alone: audio is referenced in the source, with every field kept,
@@ -1417,3 +1438,6 @@ mod tests {
 		assert_eq!(frame.timestamp.as_millis().unwrap(), adopted.now().as_millis().unwrap());
 	}
 }
+
+#[cfg(test)]
+mod test;

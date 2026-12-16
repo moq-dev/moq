@@ -155,9 +155,9 @@ pub(crate) struct VideoToolbox {
 	declared_reorder: Option<u8>,
 	sink: Box<Sink>,
 	/// Decoded pictures that a later access unit may still present ahead of.
-	reorder: Reorder<Frame>,
+	reorder: Reorder<super::Picture>,
 	/// Pictures in presentation order, waiting for `receive`.
-	ready: VecDeque<Frame>,
+	ready: VecDeque<super::Picture>,
 }
 
 impl Drop for VideoToolbox {
@@ -172,6 +172,8 @@ impl VideoToolbox {
 	/// Open a decoder for `stream` (H.264 or H.265). The session is built from
 	/// the description's parameter sets when the track has them, otherwise once
 	/// the first keyframe's arrive.
+	/// Leave deinterlacing to the decoder front end. VideoToolbox can accept
+	/// DeinterlaceFields and still blend both fields on MBAFF input.
 	/// `config` is accepted for signature parity; VideoToolbox decodes at the
 	/// stream's native size (callers scale the frames themselves).
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
@@ -373,12 +375,12 @@ impl Backend for VideoToolbox {
 		// None for a picture VideoToolbox dropped.
 		if let Some(picture) = picture? {
 			let frame = Frame::new(timestamp, Surface::PixelBuffer(picture));
-			self.reorder.push(timestamp, frame, &mut self.ready);
+			self.reorder.push(timestamp, frame.into(), &mut self.ready);
 		}
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
 		Ok(self.ready.pop_front())
 	}
 

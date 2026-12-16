@@ -228,7 +228,7 @@ impl Pipeline {
 		source: &VideoConfig,
 		carry: &[Published],
 	) -> Result<(Vec<Published>, bool), Error> {
-		let resolved = catalog::resolve_rungs(&self.config.ladder, source_name, source)?;
+		let resolved = catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?;
 
 		let mut published = Vec::new();
 		let mut refused = None;

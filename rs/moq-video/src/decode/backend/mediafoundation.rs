@@ -41,11 +41,11 @@ use windows::Win32::Media::MediaFoundation::{
 	IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
 	MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
 	MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer,
-	MFCreateSample, MFMediaType_Video, MFOffset, MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_DECODER,
-	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-	MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-	MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea,
-	MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+	MFCreateSample, MFMediaType_Video, MFOffset, MFSampleExtension_Discontinuity, MFSampleExtension_Interlaced,
+	MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+	MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+	MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+	MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::core::{GUID, Interface};
 
@@ -97,7 +97,7 @@ pub(crate) struct MediaFoundation {
 	/// Mark the first accepted sample after a drain as a new stream epoch.
 	discontinuity: bool,
 	/// Pictures the MFT handed back, waiting for `receive`.
-	ready: VecDeque<Frame>,
+	ready: VecDeque<super::Picture>,
 	/// Kept alive for the MFT's lifetime; the MFT holds its own ref but we own the
 	/// pairing. Drops before `_com`.
 	_manager: IMFDXGIDeviceManager,
@@ -362,7 +362,18 @@ impl MediaFoundation {
 					let sample_time = unsafe { sample.GetSampleTime() }.ok();
 					let surface = self.sample_to_surface(&sample)?;
 					let timestamp = self.take_timestamp(sample_time);
-					self.ready.push_back(Frame::new(timestamp, surface));
+					// SAFETY: the decoder returned a live sample. An absent
+					// attribute leaves the decision to the catalog and SPS.
+					let fields = unsafe { sample.GetUINT32(&MFSampleExtension_Interlaced) }.unwrap_or_default();
+					let scan = if fields != 0 {
+						super::Scan::Interlaced
+					} else {
+						super::Scan::Unknown
+					};
+					self.ready.push_back(super::Picture {
+						frame: Frame::new(timestamp, surface),
+						scan,
+					});
 				}
 				Ok(true)
 			}
@@ -477,7 +488,7 @@ impl Backend for MediaFoundation {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
 		Ok(self.ready.pop_front())
 	}
 

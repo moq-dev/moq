@@ -3,7 +3,7 @@
 Just-in-time live transcoding for hang broadcasts.
 
 Consume a source broadcast, publish a derivative broadcast next to it: the
-derivative catalog advertises lower renditions (rungs) of the source video plus
+derivative catalog advertises derived renditions (rungs) of the source video plus
 relative references back to the source renditions, so a player picks from the
 combined ladder and the transcoder never proxies what it doesn't re-encode.
 
@@ -22,9 +22,8 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 The codec work is [`moq-video`](../moq-video): hardware where available (NVDEC +
 NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 as
 the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
-are eligible when a matching decoder is available. On an NVIDIA GPU the pipeline
-is fully GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
-CUDA frame in place, with no CPU copies. macOS also resizes on the GPU. Windows
+are eligible when a matching decoder is available. NVDEC can decode and scale in
+hardware and pass CUDA frames directly to NVENC. macOS also resizes on the GPU. Windows
 uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
@@ -53,9 +52,17 @@ moq_transcode::run(source, route.broadcast().clone(), config).await?;
 ```
 
 Rung sizes measure the coded frame's short side: a 1080x1920 source produces
-720x1280 and 360x640 rungs, while catalog rotation is preserved. Only renditions
-strictly below the source survive: a 480-pixel short side is never upscaled to
-720, and a same-size rung is only offered when it undercuts a known source bitrate.
+720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
+upscale. A same-size rung must undercut a known source bitrate or convert
+interlaced video to progressive video.
+
+`Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
+It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
+keeping one frame per input frame at the original timestamp. NVDEC filters before
+scaling. Other decoders that return fields use a CPU filter that keeps the top
+field and interpolates missing rows before sharing the frame. OpenH264 and VA-API cannot
+open sources advertised as interlaced. Use `always` for combed video marked
+progressive or `off` to leave the decoded rows untouched.
 
 `Config::ladder` is a `Ladder`, built from rungs in any order:
 

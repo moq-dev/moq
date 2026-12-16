@@ -100,6 +100,11 @@ impl Vaapi {
 	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
 	/// frames themselves.
 	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		if stream.interlaced {
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} cannot decode interlaced video"
+			)));
+		}
 		let (codec, required) = match stream.codec {
 			Codec::H264 => {
 				let required = match stream.h264_profile {
@@ -262,8 +267,8 @@ impl Backend for Vaapi {
 		self.convert(decoded)
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	/// Queue the tail held by the DPB at the end of the stream.

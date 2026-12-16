@@ -27,11 +27,10 @@
 //!
 //! Video uses `moq-video`: hardware where available (NVDEC + NVENC on
 //! Linux, VideoToolbox on macOS, Media Foundation on Windows), with the opt-in
-//! `openh264` feature providing H.264 software fallback, which a GPU-less host needs. On an NVIDIA GPU the whole pipeline is
-//! GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
-//! CUDA frame in place, with no CPU copies. macOS and Windows also resize on
-//! the GPU; set [`Config::output`] to `Output::Cpu` to decode to CPU
-//! pixels and resize there.
+//! `openh264` feature providing H.264 software fallback. NVDEC can deinterlace
+//! before scaling and pass CUDA frames directly to NVENC. Other decoders
+//! use a CPU filter when deinterlacing. Set [`Config::output`] to `Output::Cpu`
+//! to always decode to CPU pixels and resize there.
 
 #![warn(missing_docs)]
 
@@ -52,6 +51,7 @@ use moq_mux::catalog::Stream as _;
 
 pub use config::{AudioRung, Config, Decoder, Encoder, Sessions};
 pub use ladder::{Ladder, Rung};
+pub use moq_video::Deinterlace;
 
 pub use error::Error;
 
@@ -69,8 +69,8 @@ pub async fn run(
 
 /// A transcoder, split from the future that drives it.
 ///
-/// Reads the source catalog, publishes the derivative catalog (rungs strictly
-/// below the source, plus source renditions referenced via [`Config::source`]),
+/// Reads the source catalog, publishes the derivative catalog (selected rungs
+/// plus source renditions referenced via [`Config::source`]),
 /// and serves each rung just-in-time: a rung track only materializes when a
 /// consumer asks for it, and only encodes while consumed. Where `output` is
 /// announced (and how its path relates to the source) is the caller's business.
@@ -290,6 +290,7 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	mod deinterlace;
 	mod export;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;

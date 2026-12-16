@@ -2,10 +2,9 @@
 //! transcoded ladder next to it.
 //!
 //! The derivative appears at `<broadcast>/transcode.hang` (or `--output`): its
-//! catalog references the source renditions directly and adds the lower rungs,
+//! catalog references the source renditions directly and adds derived rungs,
 //! which are only decoded and encoded while someone watches (or fetches) them.
-//! On an NVIDIA GPU the whole pipeline is GPU-resident (NVDEC -> CUDA resize ->
-//! NVENC); otherwise it falls back to software codecs.
+//! With NVIDIA hardware, NVDEC can pass CUDA frames directly to NVENC.
 
 use anyhow::Context;
 
@@ -23,7 +22,7 @@ pub struct Args {
 	/// A ladder rung as `size:bitrate` (short-side pixels : bits per second), repeatable,
 	/// e.g. `--rung 720:2500000 --rung 360:600000`. Short sides and bitrates must
 	/// increase together; input order does not matter. Rungs above the source
-	/// are dropped; a same-size rung needs a lower known bitrate.
+	/// are dropped. A same-size rung needs a lower known bitrate or deinterlacing.
 	/// Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
@@ -49,8 +48,13 @@ pub struct Args {
 	#[usage(long, default = "auto")]
 	pub decoder: String,
 
-	/// Where decoded frames live: `native` (GPU-backed frames stay resident from
-	/// decode through encode) or `cpu` (decode to CPU pixels, resize on the CPU).
+	/// Deinterlace once before scaling: `auto` for interlaced video, `off` to
+	/// leave fields untouched, or `always` for mislabelled combed video.
+	#[usage(long, default = "auto")]
+	deinterlace: DeinterlaceArg,
+
+	/// Where decoded frames live: `native` (keep frames on the GPU when supported)
+	/// or `cpu` (decode to CPU pixels, resize on the CPU).
 	#[usage(long, default = "native")]
 	frames: OutputArg,
 
@@ -144,6 +148,23 @@ impl std::str::FromStr for AudioArg {
 }
 
 #[derive(Clone, Copy)]
+struct DeinterlaceArg(moq_transcode::Deinterlace);
+
+impl std::str::FromStr for DeinterlaceArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		use moq_transcode::Deinterlace;
+		match arg {
+			"auto" => Ok(Self(Deinterlace::Auto)),
+			"off" => Ok(Self(Deinterlace::Off)),
+			"always" => Ok(Self(Deinterlace::Always)),
+			_ => Err(format!("expected auto, off or always, got `{arg}`")),
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
 struct OutputArg(moq_video::Output);
 
 impl std::str::FromStr for OutputArg {
@@ -179,6 +200,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::decode::Backend::Software,
 		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
+	config.deinterlace = args.deinterlace.0;
 	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);

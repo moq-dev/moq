@@ -37,11 +37,9 @@ impl AudioRung {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Candidate output renditions, lowest first. Only rungs strictly below the
-	/// source survive: a rung is dropped when its short side exceeds the source, when
-	/// its bitrate is not below the source bitrate (when known), or when it
-	/// matches the source short side without a known source bitrate to undercut. A
-	/// 480p source is never transcoded up to 720p.
+	/// Candidate output renditions, lowest first. Never upscale. Rungs must
+	/// undercut the known source bitrate, and at equal size need a known
+	/// bitrate to undercut, except when converting fields to progressive video.
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
@@ -64,12 +62,14 @@ pub struct Config {
 	/// The source decoder.
 	pub decoder: Decoder,
 
+	/// Filter the source once before scaling any rung, preserving frame rate and timestamps.
+	pub deinterlace: crate::Deinterlace,
+
 	/// The rung encoders.
 	pub encoder: Encoder,
 
-	/// Where decoded and resized frames live. Native output keeps GPU-backed
-	/// frames on the GPU from decode through encode, scaling on the encoders'
-	/// device; CPU output downloads at the decoder and scales on the CPU.
+	/// Native output keeps frames on the GPU when the decoder, filters and
+	/// scaler support it. CPU output downloads at the decoder and scales on the CPU.
 	pub output: moq_video::Output,
 
 	/// How many video encoder sessions may be open at once, shared by every transcoder whose
@@ -122,6 +122,7 @@ impl Config {
 		let mut decoder = moq_video::decode::Config::new();
 		decoder.backend = self.decoder.backend.clone();
 		decoder.output = self.output;
+		decoder.deinterlace = self.deinterlace;
 		decoder.device = self.decoder.device.clone();
 		decoder
 	}

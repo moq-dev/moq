@@ -387,8 +387,8 @@ Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
 
 Publishes `cam.hang/transcode.hang` whose catalog references the source's
-rendition and adds lower rungs that are decoded and encoded only while someone
-watches them. On NVIDIA video stays on the GPU. The source is the
+rendition and adds rungs only encoded while someone watches them. Interlaced
+sources can get a progressive rung at the same size. The source is the
 largest rendition this host can decode, so a software-only host transcodes
 from H.264 rather than a larger H.265 or AV1 one. When the source changes
 resolution, rungs are resolved again: one that no longer fits finishes, and
