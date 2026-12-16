@@ -66,7 +66,7 @@ impl Handoff {
 		let old = accept(setup().await.0).await;
 		idle().await;
 		let connections = || {
-			nodes.snapshot().nodes[0]
+			cluster.peers().snapshot().peers[0]
 				.connections
 				.iter()
 				.map(|c| c.id)

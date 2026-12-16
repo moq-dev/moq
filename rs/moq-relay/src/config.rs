@@ -242,7 +242,16 @@ impl Config {
 			}
 		};
 		config.log.init()?;
-		tracing::trace!(?config, "final config");
+		if tracing::enabled!(tracing::Level::TRACE) {
+			let mut redacted = config.clone();
+			redacted.cluster.node = config
+				.cluster
+				.lan_node()
+				.ok()
+				.flatten()
+				.map(|url| moq_tokio::RedactedUrl::new(&url).to_string());
+			tracing::trace!(config = ?redacted, "final config");
+		}
 		Ok(config)
 	}
 

@@ -92,7 +92,7 @@ pub struct Internal {
 	timeout: Option<std::time::Duration>,
 	config: Config,
 	stats: moq_net::stats::Registry,
-	nodes: Option<crate::nodes::Nodes>,
+	nodes: Option<crate::cluster::Peers>,
 	refusals: Option<crate::refusals::Refusals>,
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
@@ -109,7 +109,7 @@ pub struct Internal {
 #[derive(Clone)]
 struct InternalState {
 	stats: moq_net::stats::Registry,
-	nodes: Option<crate::nodes::Nodes>,
+	nodes: Option<crate::cluster::Peers>,
 	refusals: Option<crate::refusals::Refusals>,
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
@@ -255,7 +255,7 @@ impl Internal {
 	/// Attach the relay cluster used to serve the `/nodes` topology snapshot, and
 	/// the refused-session counts and its cache pool's usage at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
-		self.nodes = Some(cluster.shared.nodes.clone());
+		self.nodes = Some(cluster.peers());
 		self.refusals = Some(cluster.shared.refusals.clone());
 		// Weak: a strong pool keeps the headroom governor running past the cluster.
 		self.pool = Some(cluster.origin.config().pool.downgrade());
@@ -479,8 +479,8 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 
 /// Configured outbound cluster peers, their live sessions and connection history. Accepted
 /// peer sessions are omitted, since a peer declares no URL to list it under.
-async fn serve_nodes(State(state): State<InternalState>) -> Json<crate::nodes::Snapshot> {
-	Json(state.nodes.map(|nodes| nodes.snapshot()).unwrap_or_default())
+async fn serve_nodes(State(state): State<InternalState>) -> Json<crate::cluster::PeerSnapshot> {
+	Json(state.nodes.map(|mut nodes| nodes.snapshot()).unwrap_or_default())
 }
 
 /// Live sessions matching the query filter: the dry run for a selector.
@@ -1721,7 +1721,7 @@ mod tests {
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
-		assert!(snapshot.nodes.is_empty());
+		assert!(snapshot.peers.is_empty());
 	}
 
 	#[tokio::test]
@@ -1730,7 +1730,7 @@ mod tests {
 		let _connection = nodes.dial(&crate::cluster::PeerKey::canonicalize("https://relay-b.example/"));
 		let state = InternalState {
 			stats: moq_net::stats::Registry::disabled(),
-			nodes: Some(nodes),
+			nodes: Some(nodes.observer()),
 			refusals: None,
 			pool: None,
 			sessions: crate::session::Registry::new(),
@@ -1742,7 +1742,8 @@ mod tests {
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
-		assert_eq!(snapshot.nodes[0].node, "https://relay-b.example/");
+		assert_eq!(snapshot, nodes.observer().snapshot());
+		assert_eq!(snapshot.peers[0].url, "https://relay-b.example/");
 	}
 
 	/// The cluster's own pool is what `/metrics` reports, its capacity included.
