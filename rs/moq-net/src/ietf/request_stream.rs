@@ -101,11 +101,29 @@ impl<'a, T: Decode<'a, Version>> Decode<'a, Version> for Next<T> {
 /// The messages on one request stream, closing the session over one that breaks the protocol.
 pub(super) struct Messages {
 	session: Transport,
+	/// Only namespace admission and live renewals are local. Older relays can
+	/// forward upstream token errors on SUBSCRIBE, FETCH and TRACK_STATUS.
+	credential: Option<(crate::auth::Link, u64)>,
 }
 
 impl Messages {
 	pub fn new(session: Transport) -> Self {
-		Self { session }
+		Self {
+			session,
+			credential: None,
+		}
+	}
+
+	pub fn carrying(&mut self, auth: &crate::auth::Link, revision: Option<u64>) {
+		self.credential = revision.map(|revision| (auth.clone(), revision));
+	}
+
+	pub fn refused(&self, code: u64) {
+		if let Some((auth, revision)) = &self.credential
+			&& let Some(error) = super::error::request::token_refusal(code)
+		{
+			auth.refused_carried(*revision, error);
+		}
 	}
 
 	pub fn failed(&mut self, err: Error) -> Error {

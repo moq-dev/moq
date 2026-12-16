@@ -2,7 +2,7 @@ import { Duration, type Instant, now, sleep } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
-import { ended, renewCarried, revision } from "../auth_session.ts";
+import { ended, revision } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
 import { ConnectTimeout, error, reason } from "../error.ts";
 import * as Path from "../path.ts";
@@ -565,9 +565,7 @@ export class Reload {
 			if (this.#dials) return;
 			const connection = effect.get(this.established);
 			if (!connection) return;
-			heldOf(connection)?.update(tokens);
-			// A moq-transport session's requests carry the new connection credential.
-			renewCarried(connection.auth, tokens[0]);
+			heldOf(connection)?.update(tokens, true);
 		});
 
 		this.#url = this.#signals.computed((effect) => effect.get(this.url)?.href);
@@ -1207,7 +1205,8 @@ export class Reload {
 	 *
 	 * It covers the tokens the latest set newly presented, or the initial ones before any set:
 	 * each is granted in band, or is the connection credential a dial carried and the peer
-	 * accepted. A token the set kept, the connection credential included, counts only once the
+	 * accepted. A moq-transport request can succeed under the old grant, so a replacement may wait
+	 * until redial. A token the set kept, the connection credential included, counts only once the
 	 * peer refuses it, and nothing is re-checked after the answer. Rejects with the peer's refusal,
 	 * `Unsupported` when a session cannot carry a token in band, the loop's end, or the failure that
 	 * stopped it retrying its URL while no session answered, such as a refused first dial. A set replaced

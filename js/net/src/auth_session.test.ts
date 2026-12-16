@@ -4,6 +4,7 @@ import { type Getter, Signal } from "@moq/signals";
 import { type Grant, Handle } from "./auth.ts";
 import { AuthSession, enforceGrant, renewCarried } from "./auth_session.ts";
 import { GrantView, Tally } from "./auth_tally.ts";
+import { Held } from "./connection/tokens.ts";
 import * as Path from "./path.ts";
 
 /** How many reactions `run` attached to each promise, by `then` on it. */
@@ -146,6 +147,21 @@ test("a token change renews the carried credential unless the URL pinned it", ()
 	lite.carry(new TextEncoder().encode("first"), false);
 	expect(lite.sessionCredential.peek()).toBeUndefined();
 	lite.close();
+});
+
+test("changing extras while draining leaves the carried primary pending", async () => {
+	const handle = new Handle();
+	let draining = false;
+	const peerGrant = { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() };
+	const session = new AuthSession({ requests: true, peerGrant, handle, draining: () => draining });
+	const held = new Held(handle, { url: new URL("https://relay.example"), connection: "old" });
+	held.update(["replacement"], true);
+	await yieldNow();
+	draining = true;
+	held.update(["replacement", "extra"], true);
+	expect(held.verdict("replacement")).toBeUndefined();
+	expect(held.status("replacement")?.verdict).toBeUndefined();
+	session.close();
 });
 
 test("an unanswered session leaves an absent handle grant quiet", async () => {

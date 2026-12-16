@@ -1594,6 +1594,7 @@ impl Subscriber {
 					request.request_id = Some(request_id);
 					let (token, credential) = self.credential();
 					request.credential = credential;
+					request.messages.carrying(&self.auth, credential);
 
 					let msg = ietf::SubscribeNamespace {
 						authorization_token: token,
@@ -1625,6 +1626,7 @@ impl Subscriber {
 						ietf::RequestOk::ID => ietf::RequestOk::decode_msg(&mut data, self.version)?.active,
 						ietf::RequestError::ID => {
 							let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
+							request.messages.refused(msg.error_code);
 							let err =
 								request::from_code(msg.error_code, request::Kind::SubscribeNamespace, self.version);
 							tracing::warn!(%err, reason = %msg.reason_phrase, "subscribe_namespace error");
@@ -1770,6 +1772,7 @@ impl Subscriber {
 					.stream
 					.writer
 					.buffer_message(ietf::SubscribeUpdate::ID, &update)?;
+				request.messages.carrying(&self.auth, request.credential);
 				request.renewing = true;
 			}
 			let super::request_stream::Framed(type_id, body) =
@@ -1852,6 +1855,7 @@ impl Subscriber {
 					request.renewing = false;
 					if type_id == ietf::RequestError::ID {
 						let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
+						request.messages.refused(msg.error_code);
 						tracing::debug!(%prefix, reason = %msg.reason_phrase, "subscribe_namespace renewal refused");
 					} else {
 						ietf::RequestOk::decode_msg(&mut data, self.version)?;
@@ -5013,6 +5017,8 @@ impl SubscribeOnce {
 				Served::Ended(Ending::Cancelled { err, revoked: false })
 			}
 			ServeEnd::Update(update_id, update, bounds) => {
+				req.messages
+					.carrying(&this.auth, update.token.as_ref().and(live.credential));
 				let changed_range = update.filter.is_some();
 				let (asked, new_group) = (update.priority, update.new_group);
 				if let Err(err) = req.stream.writer.buffer_message(
@@ -5557,6 +5563,7 @@ impl ReadPublishDone {
 				}
 				_ => {
 					let msg = ietf::RequestError::decode_msg(&mut data, version)?;
+					messages.refused(msg.error_code);
 					tracing::debug!(message = ?msg, "subscription update refused");
 					self.refused = true;
 				}

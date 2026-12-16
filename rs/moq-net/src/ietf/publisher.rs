@@ -25,6 +25,16 @@ use crate::{
 
 use super::{Message, Version, cluster, error::request, peer};
 
+/// A track lookup may fail because our upstream credential expired. Only local
+/// admission can tell the reader that its own token expired.
+fn track_failure(err: &Error) -> &Error {
+	if super::error::token_expired(err) {
+		&Error::Stream(StreamError::Internal)
+	} else {
+		err
+	}
+}
+
 /// The REQUEST_ERROR refusing a SUBSCRIBE with `err`. Its Retry Interval is `retry` when an
 /// upstream refusal asked for one, and derived from `err` otherwise.
 fn subscribe_refusal<'a>(
@@ -1456,7 +1466,9 @@ impl SubscribeRequest {
 
 		Ok(match subscribed {
 			Ok(Ok(Subscribed::Served(served, streams))) => Next::PublishDone(Finished { served, streams, kept }),
-			Ok(Ok(Subscribed::Refused(reason, err, retry))) => Next::Step(self.refuse(&err, &reason, retry)?),
+			Ok(Ok(Subscribed::Refused(reason, err, retry))) => {
+				Next::Step(self.refuse(track_failure(&err), &reason, retry)?)
+			}
 			// Nobody is left to answer.
 			Ok(Ok(Subscribed::Withdrawn)) => Next::Step(SubscribeState::Release),
 			Ok(Err(err)) => return Err(err),
@@ -1994,7 +2006,7 @@ impl Serving {
 		err: Error,
 		retry: Option<Duration>,
 	) -> Result<ResolvedStep, Error> {
-		let error = subscribe_refusal(&err, "resume failed", request.publisher.version, retry);
+		let error = subscribe_refusal(track_failure(&err), "resume failed", request.publisher.version, retry);
 		let stream = &mut request.stream;
 		stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
 		Ok(ResolvedStep::ResumeFailed(err))
@@ -5051,10 +5063,12 @@ impl FetchOpen {
 					}
 				}
 				FetchState::Resolve { resolve, gate, .. } => {
-					let resolved = match ready!(poll_gate_refusal(gate, waiter)) {
-						Some(err) => Err(err),
-						None => ready!(resolve.poll(waiter, &self.publisher, stream)),
-					};
+					if let Some(err) = ready!(poll_gate_refusal(gate, waiter)) {
+						self.reject(&err, &err.to_string())?;
+						continue;
+					}
+					let resolved = ready!(resolve.poll(waiter, &self.publisher, stream));
+
 					let FetchState::Resolve { gate, request, .. } =
 						std::mem::replace(&mut self.state, FetchState::Done)
 					else {
@@ -5064,14 +5078,14 @@ impl FetchOpen {
 						Ok(Some(broadcast)) => broadcast,
 						Ok(None) => return Poll::Ready(Ok(FetchEnd::Done)),
 						Err(err) => {
-							self.reject(&err, &err.to_string())?;
+							self.reject(track_failure(&err), &err.to_string())?;
 							continue;
 						}
 					};
 					let track = match broadcast.track(&request.track) {
 						Ok(track) => track,
 						Err(err) => {
-							self.reject(&err, &err.to_string())?;
+							self.reject(track_failure(&err), &err.to_string())?;
 							continue;
 						}
 					};
@@ -5122,7 +5136,7 @@ impl FetchOpen {
 					let (end, cache, namespace, ranking) = match joined {
 						Ok(joined) => joined,
 						Err(JoinRefusal::Error(err, reason)) => {
-							self.reject(&err, reason)?;
+							self.reject(track_failure(&err), reason)?;
 							continue;
 						}
 						Err(JoinRefusal::InvalidJoiningRequestId) => {
@@ -5220,7 +5234,9 @@ impl FetchOpen {
 					};
 					match prepared {
 						Ok((track, Ok(prepared))) => self.answer(admitted, track, prepared, compression, joined)?,
-						Ok((_, Err((err, reason)))) | Err((err, reason)) => self.reject(&err, &reason)?,
+						Ok((_, Err((err, reason)))) | Err((err, reason)) => {
+							self.reject(track_failure(&err), &reason)?
+						}
 					}
 				}
 				FetchState::Answer { admitted, ok, .. } => {
@@ -5547,22 +5563,22 @@ impl TrackStatusOpen {
 					self.state = TrackStatusState::Resolve(resolve);
 				}
 				TrackStatusState::Resolve(resolve) => {
-					let resolved = match ready!(poll_gate_refusal(&mut self.gate, waiter)) {
-						Some(err) => Err(err),
-						None => ready!(resolve.poll(waiter, &self.publisher, stream)),
-					};
-					let broadcast = match resolved {
+					if let Some(err) = ready!(poll_gate_refusal(&mut self.gate, waiter)) {
+						self.reject(&err)?;
+						continue;
+					}
+					let broadcast = match ready!(resolve.poll(waiter, &self.publisher, stream)) {
 						Ok(Some(broadcast)) => broadcast,
 						Ok(None) => return Poll::Ready(Ok(TrackStatusEnd::Done)),
 						Err(err) => {
-							self.reject(&err)?;
+							self.reject(track_failure(&err))?;
 							continue;
 						}
 					};
 					let track = match broadcast.track(&self.track_name) {
 						Ok(track) => track,
 						Err(err) => {
-							self.reject(&err)?;
+							self.reject(track_failure(&err))?;
 							continue;
 						}
 					};
@@ -5611,7 +5627,7 @@ impl TrackStatusOpen {
 								track,
 							}
 						}
-						Err(err) => self.reject(&err)?,
+						Err(err) => self.reject(track_failure(&err))?,
 					}
 				}
 				TrackStatusState::Respond { properties, track } => {

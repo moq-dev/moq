@@ -174,6 +174,9 @@ pub unsafe extern "C" fn moq_session_tokens_set(session: u32, tokens: *const moq
 /// Wait for the peer's first verdict on the tokens the last [moq_session_tokens_set] newly
 /// presented, or on the dialed ones before any set.
 ///
+/// On moq-transport a request can use the old grant, so a replacement primary may
+/// wait until the next dial.
+///
 /// `on_answer` fires exactly once: `0` once each token is granted, in band or as a later
 /// dial's connection credential, or a negative code. A refusal carries the peer's code
 /// through [crate::moq_error_protocol]; `MOQ_ERROR_UNSUPPORTED` means the session cannot carry

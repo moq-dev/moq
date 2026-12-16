@@ -3,8 +3,9 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { AuthSession } from "../auth_session.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { AuthSession, Handle } from "../auth_session.ts";
+import { Held } from "../connection/tokens.ts";
+import { ProtocolViolation, SessionCode, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
@@ -2154,4 +2155,59 @@ test("a subscriber budget is not sent on moq-transport", async () => {
 	tolerant.close();
 	track.close();
 	peer.close();
+});
+
+function rotatedSubscriber() {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const handle = new Handle();
+	const auth = new AuthSession({
+		handle,
+		requests: true,
+		peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+	});
+	const held = new Held(handle, { url: new URL("https://example.com"), connection: "old" });
+	held.update(["new"], true);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true), auth });
+	return { pair, held, subscriber, auth };
+}
+
+test("a forwarded SUBSCRIBE refusal never answers a rotated credential", async () => {
+	for (const errorCode of [0x1, 0x4, 0x5]) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+		const peer = await nextStream(pair.client);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, VERSION);
+		expect(held.status("new")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await track.closed;
+		expect(held.status("new")?.verdict).toBeUndefined();
+		track.close();
+		auth.close();
+	}
+});
+
+test("a namespace renewal refusal answers only the credential sent on the update", async () => {
+	for (const [errorCode, code] of [
+		[0x4, SessionCode.MalformedAuthToken],
+		[0x5, SessionCode.Expired],
+	] as const) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const announced = subscriber.routes();
+		const peer = await acceptSubscribeNamespace(pair.client);
+		held.update(["replacement"], true);
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, VERSION);
+		expect(carried(update.parameters)).toBe("replacement");
+		expect(held.status("replacement")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await peer.reader.done();
+		expect(held.status("replacement")?.verdict).toMatchObject({ code });
+		announced.close();
+		auth.close();
+	}
 });

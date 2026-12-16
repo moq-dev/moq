@@ -328,13 +328,14 @@ interface RunFill {
 // The condition a request that failed for `err` is refused with, mirroring Rust's `to_code`: a
 // verdict stays one, so the peer is never invited to retry it.
 function refusedAs(err: Error): RequestCondition {
-	if (err instanceof SubscribeRefused) return err.condition;
+	// Upstream credential failures say nothing about our reader's token.
+	if (err instanceof SubscribeRefused) return err.condition === "expired" ? "internal" : err.condition;
 	if (err instanceof SessionError) {
 		switch (err.code) {
 			case SessionCode.Unauthorized:
 				return "unauthorized";
 			case SessionCode.Expired:
-				return "expired";
+				return "internal";
 			case SessionCode.Timeout:
 				return "timeout";
 			case SessionCode.Version:

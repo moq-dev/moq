@@ -3339,7 +3339,10 @@ impl Cluster {
 					let set = live.connecting.tokens();
 					set.set(presented.clone());
 					retry = Redial::default();
-					renewal = match (&renewal, presented.is_empty()) {
+					// Only a session with an in-band grant can confirm a replacement.
+					// Requests may succeed under the old grant indefinitely.
+					let replace = presented.is_empty() || set.handle().grant().peek().is_none();
+					renewal = match (&renewal, replace) {
 						// In band only adds a token: a session's connection credential lasts as long
 						// as it does, so dropping every token takes a session dialed without one. So
 						// does a replacement under way, which presents what it was dialed with.
@@ -5662,6 +5665,15 @@ mod tests {
 
 	/// A session that carries no token in band is replaced by one presenting the new
 	/// token, which connects before the old one drains.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_rotated_peer_token_replaces_a_request_only_session() {
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-transport-22", Some("new"), 0));
+		assert!(seen.iter().any(|p| !p.attached && p.token == "new"));
+		assert_eq!(accepted, 2, "one replacement session");
+		assert!(ended, "the old session drained");
+	}
+
 	#[cfg(feature = "test-support")]
 	#[test]
 	fn a_rotated_peer_token_replaces_a_lite_06_session() {

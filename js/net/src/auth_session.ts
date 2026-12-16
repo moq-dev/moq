@@ -392,14 +392,17 @@ export function ending(handle: Handle): Getter<Error | undefined> {
 }
 
 /**
- * A token change: each active moq-transport session built on `handle` carries `token` as its
+ * A token change: the active moq-transport session built on `handle` carries `token` as its
  * session credential from here, unless its dial's URL brought its own.
  *
  * @internal
  */
-export function renewCarried(handle: Handle, token: string | undefined) {
+export function renewCarried(handle: Handle, token: string | undefined, owner?: Pending): boolean {
 	const bytes = token === undefined ? undefined : new TextEncoder().encode(token);
-	for (const session of stateOf(handle).sessions) session.renew(bytes);
+	for (const session of stateOf(handle).sessions) {
+		if (session.renew(bytes, owner)) return true;
+	}
+	return false;
 }
 
 /**
@@ -740,6 +743,7 @@ export class AuthSession {
 	// The session credential this side's moq-transport requests carry, and whether the dial's
 	// URL brought it, which a token change leaves.
 	#carried = new Signal<Uint8Array | undefined>(undefined);
+	#replacement?: Token;
 	#pinned = false;
 
 	// Whoever answers the peer's tokens is decided once, after the task that established
@@ -785,10 +789,18 @@ export class AuthSession {
 	}
 
 	/** A token change: an active session carries `token` from here, unless its URL pinned its own. */
-	renew(token: Uint8Array | undefined): void {
-		if (!this.#requests || this.#pinned || !this.active) return;
-		if (sameBytes(this.#carried.peek(), token)) return;
-		this.#carried.set(token?.length ? token : undefined);
+	renew(token: Uint8Array | undefined, owner?: Pending): boolean {
+		if (!this.#requests || this.#pinned || !this.active) return false;
+		this.#replacement = owner instanceof Token ? owner : undefined;
+		if (!sameBytes(this.#carried.peek(), token)) this.#carried.set(token?.length ? token : undefined);
+		return !!token?.length;
+	}
+
+	/** A token-specific refusal applies only to the exact rotation this request carried. */
+	refusedCarried(token: Uint8Array, code: SessionCode): void {
+		if (this.active && this.#replacement && token === this.#carried.peek()) {
+			this.#state.verdict(this.#replacement, new SessionError(code));
+		}
 	}
 
 	/** Whether the session closed, which ended its tokens without any verdict. */

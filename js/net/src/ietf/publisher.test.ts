@@ -380,7 +380,7 @@ test("a TRACK_STATUS refusal that may pass invites a retry", async () => {
 			[new StreamError(StreamCode.DeliveryTimeout), 0x2, 0n],
 			[new StreamError(StreamCode.MalformedTrack), 0x12, 0n],
 			[new SessionError(SessionCode.Unauthorized), 0x1, 0n],
-			[new SessionError(SessionCode.Expired), 0x5, 0n],
+			[new SessionError(SessionCode.Expired), 0x0, 1000n],
 			[new SessionError(SessionCode.Timeout), 0x2, 0n],
 			[new SessionError(SessionCode.Version), 0x3, 0n],
 			[new SessionError(SessionCode.Unsupported), 0x3, 0n],
@@ -416,9 +416,11 @@ test("a TRACK_STATUS refusal that may pass invites a retry", async () => {
 // and GOING_AWAY derives a retry the upstream declined.
 test("a relay forwards an upstream SUBSCRIBE refusal's retry interval", async () => {
 	for (const version of IETF_VERSIONS) {
-		for (const [errorCode, retryInterval] of [
-			[0x10, 5000n],
-			[0x6, 0n],
+		for (const [errorCode, retryInterval, expected] of [
+			[0x10, 5000n, 0x10],
+			[0x6, 0n, 0x6],
+			[0x5, 0n, 0x0],
+			[0x4, 0n, 0x0],
 		] as const) {
 			const pair = createMockTransportPair(ALPNS[version]);
 			const session = new NativeSession(pair.server, version, true);
@@ -446,7 +448,7 @@ test("a relay forwards an upstream SUBSCRIBE refusal's retry interval", async ()
 			const wire = reader.wire();
 			expect(await wire.u53()).toBe(RequestError.id);
 			const refused = await RequestError.decode(wire, version);
-			expect([refused.errorCode, refused.retryInterval]).toEqual([errorCode, retryInterval]);
+			expect([refused.errorCode, refused.retryInterval]).toEqual([expected, retryInterval]);
 			await requests.return?.();
 			served.close();
 			origin.close();

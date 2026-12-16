@@ -47,7 +47,7 @@ import { wireOf } from "../wire.ts";
 import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
 import * as Cluster from "./cluster.ts";
 import { ObjectDatagram } from "./datagram.ts";
-import { requestReason, SubscribeRefused } from "./error.ts";
+import { requestReason, SubscribeRefused, tokenRefusal } from "./error.ts";
 import { Fetch, FetchHeader, FetchOk } from "./fetch.ts";
 import { isDraft20 } from "./filter.ts";
 import { Join } from "./join.ts";
@@ -610,7 +610,7 @@ export class Subscriber {
 					// A well-formed refusal already ended the request, so end ours cleanly before
 					// failing it. Anything else leaves the stream for the reset.
 					if (framed.type === RequestError.id) {
-						await RequestError.decode(framed.reader, version);
+						this.#refused(token, await RequestError.decode(framed.reader, version));
 						request.close();
 					}
 					throw new Error(`SubscribeNamespace rejected: typeId=0x${framed.type.toString(16)}`);
@@ -688,7 +688,7 @@ export class Subscriber {
 							// The answer to a renewal. A refused one leaves the request to the peer,
 							// which ends it once the credential it holds lapses.
 							if (msgType === RequestOk.id) await RequestOk.decode(framed.reader, version);
-							else await RequestError.decode(framed.reader, version);
+							else this.#refused(renewals.token(), await RequestError.decode(framed.reader, version));
 							renewals.answered();
 						} else {
 							throw new Error(
@@ -728,6 +728,13 @@ export class Subscriber {
 		} finally {
 			release();
 		}
+	}
+
+	// Namespace admission and live renewals are local. Older relays can forward an
+	// upstream token error on SUBSCRIBE, FETCH or TRACK_STATUS.
+	#refused(token: Uint8Array | undefined, err: RequestError) {
+		const code = tokenRefusal(err.errorCode);
+		if (token && code !== undefined) this.#auth?.refusedCarried(token, SessionCode[code]);
 	}
 
 	/** The session credential a new request carries, if any. */
@@ -776,6 +783,7 @@ export class Subscriber {
 		void send();
 		return {
 			owed: () => owed,
+			token: () => held,
 			answered: () => {
 				owed -= 1;
 				void send();
@@ -1049,7 +1057,7 @@ export class Subscriber {
 			// Terminal conditions settle at most once (PublishDone, track close = local
 			// unsubscribe, a revoked grant); race them once so the demand loop doesn't
 			// re-subscribe each pass.
-			const unanswered = new Signal(0);
+			const unanswered = new Signal<{ token?: Uint8Array } | undefined>(undefined);
 			const done = race([
 				this.#runPublishDone(stream, subscription, broadcast, unanswered).then(() => publisherEnded),
 				hooks.trackReleased(producer).then(() => localEnded),
@@ -1453,7 +1461,7 @@ export class Subscriber {
 		stream: RequestStream,
 		subscription: Subscription,
 		broadcast: Path.Valid,
-		unanswered: Signal<number>,
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 	): Promise<void> {
 		const version = this.#session.version;
 		// A refused update is followed by PUBLISH_DONE, which ends the subscription, so no
@@ -1465,13 +1473,15 @@ export class Subscriber {
 			if (framed === undefined) throw new ProtocolViolation("subscribe stream ended without PUBLISH_DONE");
 			const { type } = framed;
 			if (type === PublishDone.id) break;
-			const answer = (type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() > 0;
+			const answer =
+				(type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() !== undefined;
 			if (!answer) throw new ProtocolViolation(`unexpected message on a subscription: 0x${type.toString(16)}`);
 			if (type === RequestOk.id) {
 				await RequestOk.decode(framed.reader, version);
-				unanswered.update((count) => count - 1);
+				unanswered.set(undefined);
 			} else {
 				const err = await RequestError.decode(framed.reader, version);
+				this.#refused(unanswered.peek()?.token, err);
 				console.debug(`subscription update refused: ${err.reasonPhrase}`);
 				refused = true;
 			}
@@ -1530,7 +1540,7 @@ export class Subscriber {
 		requestId: bigint,
 		producer: track.Producer,
 		{ priority: sent, token: held }: { priority: number; token: Uint8Array | undefined },
-		unanswered: Signal<number>,
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 		done: Promise<unknown>,
 	): Promise<void> {
 		const version = this.#session.version;
@@ -1550,7 +1560,7 @@ export class Subscriber {
 			const credential = this.#credential();
 			const renew =
 				held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
-			if ((!reprice && !renew) || unanswered.peek() > 0) {
+			if ((!reprice && !renew) || unanswered.peek() !== undefined) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
 					disposes.push(
@@ -1588,7 +1598,7 @@ export class Subscriber {
 				return;
 			}
 			// Counted before writing: the answer can be read before the write's promise resolves.
-			unanswered.update((count) => count + 1);
+			unanswered.set({ token: renew });
 			try {
 				await stream.writer.write(message);
 			} catch {

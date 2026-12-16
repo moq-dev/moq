@@ -101,7 +101,8 @@ impl Tokens {
 
 	/// The peer's first verdict on the tokens the last [`set`](Self::set) newly presented,
 	/// or on the initial tokens before any set: `Ok` once each is granted, in band or as the
-	/// connection credential a later dial carried.
+	/// connection credential a later dial carried. A successful moq-transport request can
+	/// rely on the previous grant, so a replacement may wait until the next dial.
 	///
 	/// A token the set kept, the connection credential included, counts only once the peer
 	/// refuses it. Nothing is re-checked after the answer: a later revocation, or a new
@@ -186,6 +187,7 @@ impl Tokens {
 			configured.answer = None;
 		}
 		configured.dialed = Some(dial.connection.clone());
+		configured.carried = None;
 		configured.session = None;
 		configured.kept = None;
 		configured.unsupported = false;
@@ -240,6 +242,8 @@ pub(super) struct Configured {
 	/// The latest dial's connection credential, never also held in band. `None` before the
 	/// first dial.
 	dialed: Option<Option<String>>,
+	/// The replacement carried by requests, kept pending across a disconnect until redial.
+	carried: Option<Token>,
 	/// The tokens held on their own AUTH streams, by their id among the handle's tokens.
 	held: Vec<(Token, u64)>,
 	/// Tokens a change replaced, kept presented until every held token has its answer.
@@ -334,7 +338,7 @@ impl Configured {
 		let find = |list: &[(Token, u64)]| list.iter().find(|(held, _)| held == token).map(|(_, id)| *id);
 		let dialed = self.dialed.as_ref().and_then(|dialed| dialed.as_deref()) == Some(token.as_str());
 		if let Some(id) = find(&self.held) {
-			return held_status(state, id);
+			return held_status(state, id, self.carried.as_ref() == Some(token));
 		}
 		// A bound session's SETUP verdict on the token it carried outranks a predecessor's
 		// AUTH stream still retiring it.
@@ -342,7 +346,7 @@ impl Configured {
 			return self.credential_status(state);
 		}
 		if let Some(id) = find(&self.retiring) {
-			return held_status(state, id);
+			return held_status(state, id, self.carried.as_ref() == Some(token));
 		}
 		match dialed {
 			true => self.credential_status(state),
@@ -368,12 +372,7 @@ impl Configured {
 			return slot.verdict.clone().or_else(|| slot.phase.ended().cloned().map(Err));
 		}
 		if let Some((_, id)) = self.held.iter().find(|(held, _)| held == token) {
-			return match state.tokens.get(id)?.answered.clone()? {
-				Ok(Answer::Granted) => Some(Ok(())),
-				// Taken only for the requests that name it, and a configured token rides none.
-				Ok(Answer::Requests) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
-				Err(err) => Some(Err(err)),
-			};
+			return held_verdict(state.tokens.get(id)?, self.carried.as_ref() == Some(token));
 		}
 		match self.named() == Some(token.as_str()) {
 			true => self.credential(state),
@@ -411,6 +410,24 @@ impl Configured {
 	}
 }
 
+impl super::Link {
+	/// Only a refusal naming the token on this request settles the replacement.
+	pub(crate) fn refused_carried(&self, revision: u64, error: crate::SessionError) {
+		self.with_state(|state, link| {
+			let session = &state.links[&link];
+			if !session.active() || session.carried.revision != revision {
+				return;
+			}
+			let Some(configured) = &state.configured else { return };
+			let Some(token) = &configured.carried else { return };
+			let Some(&(_, id)) = configured.held.iter().find(|(held, _)| held == token) else {
+				return;
+			};
+			state.end_token(id, Error::Session(error));
+		});
+	}
+}
+
 impl State {
 	/// Replace every configured token with `tokens`, returning whether that changed them. A
 	/// token still waiting on its verdict stays fresh when the new set keeps it.
@@ -436,13 +453,22 @@ impl State {
 	/// Make the configured connection credential what each active moq-transport session's
 	/// requests carry, unless its dial's URL pinned its own.
 	fn carry(&mut self) {
-		let configured = self.configured.as_ref().expect("built by Tokens::new");
+		let configured = self.configured.as_mut().expect("built by Tokens::new");
+		// While offline, a change to the extras cannot answer the pending primary.
+		configured.carried = configured
+			.carried
+			.take()
+			.filter(|token| Some(token) == configured.tokens.first());
 		let token = configured.tokens.first().map(|token| crate::setup::Token {
 			kind: crate::setup::Token::OUT_OF_BAND,
 			value: token.as_str().as_bytes().to_vec(),
 		});
 		for link in self.links.values_mut() {
-			if !link.requests || link.carried.pinned || !link.active() || link.carried.token == token {
+			if !link.requests || link.carried.pinned || !link.active() {
+				continue;
+			}
+			configured.carried = configured.tokens.first().cloned();
+			if link.carried.token == token {
 				continue;
 			}
 			link.carried.token = token.clone();
@@ -463,6 +489,13 @@ impl State {
 			return;
 		}
 		let configured = self.configured.as_mut().expect("checked configured");
+		if configured
+			.held
+			.iter()
+			.any(|(token, held)| *held == id && configured.carried.as_ref() == Some(token))
+		{
+			return;
+		}
 		if !std::mem::replace(&mut configured.unsupported, true) {
 			tracing::debug!("the peer takes no tokens in band; presenting only the connection credential");
 		}
@@ -654,22 +687,29 @@ impl TokenWatch {
 	}
 }
 
-/// Where the peer stands on the token held on its own AUTH stream as `id`.
-fn held_status(state: &State, id: u64) -> TokenStatus {
+/// A request can succeed under the old grant. Only a token no request carries is unsupported.
+fn held_verdict(entry: &super::Entry, carried: bool) -> Option<Result<()>> {
+	match entry.answered.clone()? {
+		Ok(Answer::Granted) => Some(Ok(())),
+		Ok(Answer::Requests) if carried => None,
+		Ok(Answer::Requests) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
+		Err(err) => Some(Err(err)),
+	}
+}
+
+/// Where the peer stands on the token held as `id`.
+fn held_status(state: &State, id: u64, carried: bool) -> TokenStatus {
 	let grant = Selector::Token(id).current(state);
-	let verdict = state
-		.tokens
-		.get(&id)
-		.and_then(|entry| match (&entry.ended, &entry.answered) {
-			(Some(err), _) => Some(Err(err.clone())),
-			// Granted in band by some session, whatever an earlier one first answered.
-			(None, _) if grant.is_some() || entry.inband => Some(Ok(())),
-			(None, Some(Ok(Answer::Granted))) => Some(Ok(())),
-			// Taken only for the requests that name it, and a configured token rides none.
-			(None, Some(Ok(Answer::Requests))) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
-			(None, Some(Err(err))) => Some(Err(err.clone())),
-			(None, None) => None,
-		});
+	let verdict = state.tokens.get(&id).and_then(|entry| {
+		if let Some(err) = &entry.ended {
+			return Some(Err(err.clone()));
+		}
+		// Granted in band by some session, whatever an earlier one first answered.
+		if grant.is_some() || entry.inband {
+			return Some(Ok(()));
+		}
+		held_verdict(entry, carried)
+	});
 	TokenStatus { verdict, grant }
 }
 

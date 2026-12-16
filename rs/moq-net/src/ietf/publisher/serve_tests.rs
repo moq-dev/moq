@@ -7470,6 +7470,7 @@ async fn a_track_refusal_that_may_pass_invites_a_retry() {
 		] {
 			for (err, expected) in [
 				(Error::GoingAway, (0x6, retry)),
+				(Error::Session(crate::SessionError::Expired), (0x0, retry)),
 				(Error::Stream(StreamError::NotFound), (0x10, 0)),
 				(Error::Stream(StreamError::Unauthorized), (0x1, 0)),
 			] {
@@ -7490,13 +7491,13 @@ async fn a_track_refusal_that_may_pass_invites_a_retry() {
 #[kio::test]
 async fn a_relay_forwards_an_upstream_refusal_s_retry_interval() {
 	for version in ALL_VERSIONS {
-		for refusal in [(0x10, 5000), (0x6, 0)] {
+		for (refusal, expected) in [((0x10, 5000), 0x10), ((0x6, 0), 0x6), ((0x5, 0), 0x0), ((0x4, 0), 0x0)] {
 			let relayed = refused_track(
 				version,
 				request::Kind::Subscribe,
 				Refuser::Upstream(refusal.0, refusal.1),
 			);
-			assert_eq!(relayed.await, refusal, "{version}");
+			assert_eq!(relayed.await, (expected, refusal.1), "{version}");
 		}
 	}
 }

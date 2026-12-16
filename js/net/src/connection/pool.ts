@@ -477,7 +477,8 @@ export class Connection {
 	 * An app that re-signs its credential for each dial can end the connection on a refusal by
 	 * aborting its {@link auth} handle, which makes the loop give up with that error.
 	 *
-	 * Waits while no connection is held, such as before a URL is set.
+	 * A moq-transport request may succeed under the previous grant, so a replacement can wait
+	 * until the next dial. Also waits while no connection is held, such as before a URL is set.
 	 *
 	 * @throws The peer's refusal, an `Unsupported` error when the session cannot carry a token in
 	 * band, the connection's end such as an abort of its auth handle, or the failure that stopped

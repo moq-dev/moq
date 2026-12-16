@@ -238,7 +238,9 @@ func (t *Tokens) Set(tokens ...string) error {
 
 // Answered blocks until the peer's first verdict on the tokens the last Set
 // newly presented: nil once each is granted, in band or as a later dial's
-// connection credential. A token the set kept counts only once refused, and
+// connection credential. On moq-transport a request can use the old grant,
+// so a replacement primary may wait until the next dial.
+// A token the set kept counts only once refused, and
 // nothing is re-checked after the answer. It returns the peer's refusal as a
 // ProtocolError carrying its code, an error for which
 // errors.Is(err, ErrUnsupported) holds when the session cannot carry an

@@ -762,6 +762,9 @@ impl MoqTokens {
 	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly
 	/// presented: `Ok` once each is granted, in band or as a later dial's connection credential.
 	///
+	/// A moq-transport request can succeed under the previous grant, so a replacement may
+	/// wait until the next dial.
+	///
 	/// A token the set kept counts only once refused, and nothing is re-checked after the
 	/// answer. The peer's refusal is a [`MoqError::Protocol`] carrying its code,
 	/// [`MoqError::Unsupported`] when the session cannot carry an in-band token, and the

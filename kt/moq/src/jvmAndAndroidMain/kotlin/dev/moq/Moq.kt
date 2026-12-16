@@ -100,7 +100,8 @@ internal constructor(
      * [Tokens.set] replaces them, such as before the current ones expire: the next dial presents
      * them, and a live session with in-band AUTH presents them at once, withdrawing each replaced
      * token once its replacements are answered, even when one is refused. An empty token throws
-     * `MoqException.Config`. Suspend on [Tokens.answered] for the relay's verdict.
+     * `MoqException.Config`. Suspend on [Tokens.answered] for the relay's verdict. On moq-transport
+     * a request can use the old grant, so a replacement primary may wait until the next dial.
      */
     fun tokens(): Tokens = checkNotNull(session.tokens()) { "a client session presents tokens" }
 
