@@ -17,10 +17,11 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { type Getter, Once, Signal } from "@moq/signals";
 import fc from "fast-check";
+import { RouteTable } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
 import { GrantView, Tally } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
-import { WireRoute } from "../hop.ts";
+import { routesEqual, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
 import type { Advertised, Advertisements } from "../wire.ts";
@@ -123,14 +124,15 @@ class Watched<T> {
 	read: T;
 	getter: Getter<T>;
 
-	constructor(value: T) {
+	constructor(value: T, snapshot: (value: T) => T = (value) => value) {
 		this.signal = new Signal(value);
 		this.read = value;
 		const signal = this.signal;
 		this.getter = {
 			peek: () => {
-				this.read = signal.peek();
-				return this.read;
+				const current = signal.peek();
+				this.read = snapshot(current);
+				return current;
 			},
 			changed: signal.changed.bind(signal),
 			subscribe: signal.subscribe.bind(signal),
@@ -229,7 +231,8 @@ async function shown(
 async function run(c: Case) {
 	const members = HANDLES[c.handle];
 	const allowed = members && patterns(members);
-	const table = new Watched<Advertisements | undefined>(new Map());
+	const routes = new RouteTable();
+	const table = new Watched<Advertisements>(routes, (value) => new Map(value));
 	const granted = new Watched<Grant | undefined>(grant(c.initial));
 	const claims = new Map<number, { scope: number; route: WireRoute }>();
 	let nextIdentity = 0;
@@ -252,7 +255,19 @@ async function run(c: Case) {
 				out.set(at, [...(out.get(at) ?? []), snap]);
 			}
 		}
-		table.signal.set(out);
+		for (const path of new Set([...routes.keys(), ...out.keys()])) {
+			const before = routes.get(path);
+			const after = out.get(path);
+			if (
+				before &&
+				after &&
+				before.length === after.length &&
+				before.every((row, i) => row.ref === after[i].ref && routesEqual(row.route, after[i].route))
+			)
+				continue;
+			routes.write(path, after);
+		}
+		table.signal.set(routes, true);
 	};
 	const advertise = (path: number, scope: number) => {
 		if (claims.has(path)) return;
@@ -297,7 +312,7 @@ async function run(c: Case) {
 				case "synced": {
 					const asked = prefixes.get(msg.prefix);
 					if (!asked) throw new Error(`SYNCED for ${msg.prefix}, which is not in effect`);
-					const read = table.read ?? new Map();
+					const read = table.read;
 					const grant = granted.read;
 					const held = peer.holds();
 					checks.push(
@@ -369,6 +384,12 @@ async function run(c: Case) {
 			await settle();
 		}
 		await Promise.all(checks);
+		// Once all writes settle, the incremental answer must agree with a fresh snapshot.
+		const expected = new Set<string>();
+		for (const { path, hidden } of prefixes.values()) {
+			for (const claim of await shown(routes, granted.signal.peek(), allowed, path, hidden)) expected.add(claim);
+		}
+		expect(peer.holds()).toEqual(expected);
 	} finally {
 		subject.close();
 		for (const release of pending) release();

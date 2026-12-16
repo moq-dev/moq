@@ -1,5 +1,6 @@
 import { Duration, type Instant, now, sleep } from "@moq/clock";
 import { type Dispose, type Getter, Once, race, Signal } from "@moq/signals";
+import { affected, RouteCursor } from "../advertisements.ts";
 import type { Credential, Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
@@ -202,21 +203,23 @@ type NamespaceRequest = {
 type Requests = Map<Path.Valid, NamespaceRequest>;
 
 /** What one announce loop knows about the peer, keyed the way that loop names namespaces. */
-interface Namespaces {
+class Namespaces {
 	/** What the peer holds, by ref plus route. */
-	active: Map<Path.Valid, Advertised>;
+	readonly active = new Map<Path.Valid, Advertised>();
+	/** Missing offers still eligible for retry, including requests dropped without a refusal. */
+	readonly pending = new Set<Path.Valid>();
 
 	/** What the peer refused, and whether coming back is worth anything. */
-	refused: Map<Path.Valid, Refused>;
+	readonly refused = new Map<Path.Valid, Refused>();
 
 	/** The advertisement each refusal was about, so a republish or new epoch at the same path clears it. */
-	offered: Map<Path.Valid, Advertised>;
+	readonly offered = new Map<Path.Valid, Advertised>();
 
 	/**
 	 * How long, in milliseconds, to stay away the next time the peer refuses each namespace
 	 * with a retry interval of 0. Cleared with the refusal it belongs to.
 	 */
-	reoffer: Map<Path.Valid, number>;
+	readonly reoffer = new Map<Path.Valid, number>();
 }
 
 /** The bytes a request carries for a token this session issued. */
@@ -407,9 +410,9 @@ export class Publisher {
 	// told on request. On draft-16 and later {@link runSubscribeNamespace} also carries
 	// every match: a NAMESPACE is discovery, not a second route.
 	#advertised: Getter<Advertisements | undefined>;
-	// Bumped when an idle draft-18+ advertisement ends without an update, so the announce
+	// Paths where an idle draft-18+ advertisement ended without an update, so the announce
 	// loop re-offers it instead of holding a request the peer dropped.
-	#lapsed = new Signal(0);
+	#lapsed = new Signal(new Set<Path.Valid>());
 	#publish?: OriginConsumer;
 
 	// What every advertisement carries on a session that negotiated the MoQ Cluster
@@ -2080,6 +2083,9 @@ export class Publisher {
 				return { update: framed && (await namespaceUpdate(framed, version)) };
 			})().catch((err: unknown) => ({ error: error(err) }));
 		let updating: ReturnType<typeof readUpdate> | undefined = readUpdate();
+		const cursor = new RouteCursor();
+		const reset = changes(this.#grant)?.subscribe(() => cursor.reset());
+		let dispose: Dispose | undefined;
 		try {
 			const answer = async (activeCount?: number) => {
 				const parameters = new Parameters();
@@ -2118,8 +2124,7 @@ export class Publisher {
 			};
 
 			// Keyed by suffix, as the entries name them.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
-			let retry = 0;
+			const ns = new Namespaces();
 
 			for (;;) {
 				// Subscribe BEFORE reconciling, for the same reason as
@@ -2127,13 +2132,15 @@ export class Publisher {
 				// waits for its reply only notifies listeners already registered.
 				// A grant change re-diffs the same way, withdrawing what it no longer covers.
 				// The loop top re-reads the table, so an ended origin still stops it there.
-				// A token that ended leaves the request carrying it to be made again without.
-				const { changed, dispose } = nextChange(this.#advertised, changes(this.#grant), this.#auth?.ended);
-
+				const change = nextChange(this.#advertised, changes(this.#grant));
+				dispose = change.dispose;
+				const { changed } = change;
 				const advertised = this.#advertised.peek();
 				const root = this.#publish && wireOf(this.#publish).root;
+				const paths = cursor.read(advertised);
+				const delta = advertised && paths && affected(advertised, prefix, paths);
 				const updated = advertised
-					? presented(prefix, advertised, carries, { root })
+					? presented(prefix, delta?.rows ?? advertised, carries, { root })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
@@ -2145,20 +2152,14 @@ export class Publisher {
 					break;
 				}
 
-				const outstanding = await this.#reconcile(ns, updated, target);
-
-				retry = outstanding ? Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX) : 0;
-
-				// Wait for the next change, or for the peer to unsubscribe.
-				const next = await (retry
-					? race([
-							changed,
-							this.#withdrawal.closing,
-							ending,
-							...(updating !== undefined ? [updating] : []),
-							retryAfter(retry).then(() => advertised),
-						])
-					: race([changed, this.#withdrawal.closing, ending, ...(updating !== undefined ? [updating] : [])]));
+				// Inline entries are always accepted, so there is nothing to retry.
+				await this.#reconcile(ns, updated, target, delta?.suffixes);
+				const next = await race([
+					changed,
+					this.#withdrawal.closing,
+					ending,
+					...(updating !== undefined ? [updating] : []),
+				]);
 				dispose();
 				if (!next || next === true) break;
 				if (typeof next === "object" && "error" in next) throw next.error;
@@ -2180,8 +2181,7 @@ export class Publisher {
 						ns.refused.clear();
 						ns.reoffer.clear();
 						prefix = update.prefix;
-						// A new cursor starts its backoff fresh, as in Rust.
-						retry = 0;
+						cursor.reset();
 					}
 					await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
 					updating = readUpdate();
@@ -2196,6 +2196,8 @@ export class Publisher {
 			request.abort(e);
 			if (e instanceof ProtocolViolation || this.#withdrawal.closing.peek()) throw e;
 		} finally {
+			reset?.();
+			dispose?.();
 			// Closing stopped the read, which settles it.
 			await updating;
 		}
@@ -2245,14 +2247,18 @@ export class Publisher {
 			() => undefined,
 		);
 
+		const cursor = new RouteCursor();
+		const resetGrant = changes(this.#grant)?.subscribe(() => cursor.reset());
+		const resetAuth = this.#auth?.ended.subscribe(() => cursor.reset());
 		let dispose: Dispose | undefined;
 		try {
 			// Keyed by path.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
+			const ns = new Namespaces();
 			// How long to stay away the next time the peer ends each advertisement while idle,
 			// and the identity that wait is about.
 			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
 			let retry = 0;
+			let timer: Promise<"retry"> | undefined;
 
 			for (;;) {
 				// Subscribe BEFORE reconciling. Each advertisement below waits a round trip
@@ -2268,14 +2274,18 @@ export class Publisher {
 				// The peer no longer holds a namespace whose request ended while idle. The wait
 				// before offering it again doubles each time, so a peer that ends every one it
 				// accepts sees them on a backoff rather than in a loop.
-				for (const [key, snap] of [...ns.active]) {
-					if (requests.has(key)) continue;
+				const lapsed = this.#lapsed.peek();
+				for (const key of lapsed) {
+					const snap = ns.active.get(key);
+					if (!snap || requests.has(key)) continue;
 					ns.active.delete(key);
 					const wait = lapses.get(key)?.wait ?? RETRY_BASE;
 					lapses.set(key, { snap, wait: Math.min(wait * 2, RETRY_MAX) });
 					ns.refused.set(key, now().saturatingAdd(Duration.millis(wait)));
 					ns.offered.set(key, snap);
+					ns.pending.add(key);
 				}
+				lapsed.clear();
 
 				const advertised = this.#advertised.peek();
 				if (!advertised) {
@@ -2283,8 +2293,14 @@ export class Publisher {
 					break;
 				}
 
+				const paths = cursor.read(advertised);
+				// Only revisit outstanding refusals when their retry wakes. Unrelated writes
+				// must neither scan them nor keep postponing their timer.
+				if (paths && timer === undefined) for (const key of ns.pending) paths.add(key);
 				const updated = new Map<Path.Valid, Advertised>();
-				for (const [covered, candidates] of advertised) {
+				for (const covered of paths ?? advertised.keys()) {
+					const candidates = advertised.get(covered);
+					if (!candidates) continue;
 					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
 					// nothing our grant does not cover reaches the peer at all.
 					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
@@ -2292,18 +2308,29 @@ export class Publisher {
 					if (best) updated.set(covered, best);
 				}
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.
-				for (const [key, lapse] of lapses) {
+				for (const key of paths ?? lapses.keys()) {
+					const lapse = lapses.get(key);
+					if (!lapse) continue;
 					const snap = updated.get(key);
 					if (snap === undefined || !sameIdentity(lapse.snap, snap)) lapses.delete(key);
 				}
 
-				const outstanding = await this.#reconcile(ns, updated, target);
-				retry = outstanding ? Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX) : 0;
+				await this.#reconcile(ns, updated, target, paths);
+				if (!ns.pending.size) {
+					retry = 0;
+					timer = undefined;
+				} else if (timer === undefined) {
+					retry = Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX);
+					timer = retryAfter(retry).then(() => "retry" as const);
+				}
 
-				// Wait for the next change, which has already fired if one landed above.
-				const next = await (retry
-					? race([change.changed, this.#withdrawal.closing, closed, retryAfter(retry).then(() => advertised)])
-					: race([change.changed, this.#withdrawal.closing, closed]));
+				const next = await race([
+					change.changed,
+					this.#withdrawal.closing,
+					closed,
+					...(timer !== undefined ? [timer] : []),
+				]);
+				if (next === "retry") timer = undefined;
 				dispose?.();
 				if (!next || next === true) break;
 			}
@@ -2314,6 +2341,8 @@ export class Publisher {
 			if (this.#withdrawal.closing.peek()) throw err;
 		} finally {
 			dispose?.();
+			resetGrant?.();
+			resetAuth?.();
 			// Close out every open PUBLISH_NAMESPACE request.
 			for (const path of [...requests.keys()]) {
 				await this.#withdraw(path, requests);
@@ -2322,8 +2351,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Bring the peer's view in line with `updated`, one namespace at a time, and report
-	 * whether anything it should hold is still missing and worth coming back for.
+	 * Bring the peer's view in line with `updated` for the touched paths (all paths on reset).
 	 *
 	 * Nothing the peer cannot see is sent, a reprice updates the namespace in place, and
 	 * a changed identity is withdrawn before it is advertised again.
@@ -2331,13 +2359,22 @@ export class Publisher {
 	 * advertisement or update stays out of it, so the next turn offers it fresh instead
 	 * of believing it is already up.
 	 */
-	async #reconcile(ns: Namespaces, updated: Map<Path.Valid, Advertised>, target: Target): Promise<boolean> {
+	async #reconcile(
+		ns: Namespaces,
+		updated: Map<Path.Valid, Advertised>,
+		target: Target,
+		paths?: Set<Path.Valid>,
+	): Promise<void> {
+		if (paths) {
+			for (const key of paths) ns.pending.delete(key);
+		} else ns.pending.clear();
 		// A namespace that is gone, or that a republish replaced, takes its refusal with
 		// it: the peer refused a broadcast, not a path forever, so a different one at the
 		// same path is offered again. The origin swaps the front in one mutation, so the
 		// path never leaves `updated` and only the front says they differ. Rust gets this
 		// by rebuilding the watched entry.
-		for (const key of [...ns.refused.keys()]) {
+		for (const key of paths ?? ns.refused.keys()) {
+			if (!ns.refused.has(key)) continue;
 			const snap = updated.get(key);
 			const offered = ns.offered.get(key);
 			// Another publisher identity is another broadcast too.
@@ -2348,8 +2385,10 @@ export class Publisher {
 			}
 		}
 
-		const held = new Map(ns.active);
-		for (const [key, snap] of ns.active) {
+		const held = ns.active;
+		for (const key of paths ?? held.keys()) {
+			const snap = held.get(key);
+			if (!snap) continue;
 			const next = updated.get(key);
 			if (this.#change(key, snap, next, target) !== "restart") continue;
 			await target.withdraw(key);
@@ -2366,7 +2405,10 @@ export class Publisher {
 				answer = await target.update(key, snap, diff);
 			} else {
 				// A fresh offer waits for what a refusal asked for, whatever brought us back.
-				if (!this.#offerable(key, ns.refused)) continue;
+				if (!this.#offerable(key, ns.refused)) {
+					if (this.#pending(key, ns.refused)) ns.pending.add(key);
+					continue;
+				}
 				answer = await target.advertise(key, snap);
 			}
 			// `offered` pairs with `refused`, so a held or withdrawn path leaves nothing behind.
@@ -2389,17 +2431,9 @@ export class Publisher {
 					ns.refused.set(key, answer);
 					ns.offered.set(key, snap);
 				}
+				if (this.#pending(key, ns.refused)) ns.pending.add(key);
 			}
 		}
-
-		ns.active = held;
-
-		// Keep the backoff only for a peer refusal that permits another offer. Local
-		// credit failures and unanswered requests are terminal for this broadcast identity.
-		return [...updated].some(
-			([key, snap]) =>
-				this.#change(key, held.get(key), snap, target) !== "same" && this.#pending(key, ns.refused),
-		);
 	}
 
 	/**
@@ -2567,7 +2601,7 @@ export class Publisher {
 		if (request.updating || requests.get(request.path) !== request) return;
 		requests.delete(request.path);
 		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "advertisement ended" }));
-		this.#lapsed.update((n) => n + 1);
+		this.#lapsed.mutate((paths) => paths.add(request.path));
 	}
 
 	/**

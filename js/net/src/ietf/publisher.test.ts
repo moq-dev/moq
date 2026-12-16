@@ -4,6 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
 import type { Credential, Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
+import { countReads } from "../claim.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -1202,6 +1203,9 @@ test("a broadcast published mid-advertisement is still announced", async () => {
 	const one = await nextStream(pair.client);
 	expect(await readPublishNamespace(one)).toBe(Path.from("first"));
 
+	// Reconciliation after the reply must leave the first, already offered row alone.
+	const reads = countReads(defined(wireOf(origin.consume()).advertised.peek()?.get(Path.from("first"))?.[0]));
+
 	// Publish while the loop is parked on that reply.
 	publish(origin, Path.from("second"));
 	await clock.advance(Duration.ZERO);
@@ -1211,6 +1215,7 @@ test("a broadcast published mid-advertisement is still announced", async () => {
 	const two = await nextStream(pair.client);
 	expect(await readPublishNamespace(two)).toBe(Path.from("second"));
 	await acceptPublishNamespace(two);
+	expect(reads()).toBe(0);
 
 	origin.close();
 });

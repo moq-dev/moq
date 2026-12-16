@@ -5,7 +5,7 @@ import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
-import { askedFirst } from "../claim.test-util.ts";
+import { askedFirst, countReads } from "../claim.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -5601,6 +5601,33 @@ function routedAnswer(origin: OriginProducer, grant?: Signal<Grant | undefined>,
 	};
 }
 
+test("scoped announce forwarding leaves unrelated claims untouched across a burst and withdrawal", async () => {
+	const origin = new OriginProducer();
+	const room = origin.scope(Path.from("room"), Path.Prefixes.all());
+	const held = Path.from("room/held");
+	origin.route(held);
+	const table = wireOf(origin.consume()).advertised;
+	const row = defined(table.peek()?.get(held));
+	const { next, ok, close } = routedAnswer(room);
+	try {
+		await ok();
+		expect(await next()).toMatchObject({ status: "start", suffix: "held" });
+		expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		const reads = countReads(row[0]);
+		const added = room.claim(Path.from("new"));
+		added.setCost(3n);
+		room.claim(Path.from("transient")).close();
+		expect(await next()).toMatchObject({ status: "start", suffix: "new", claim: { cost: 3n } });
+		added.close();
+		expect(await next()).toEqual({ status: "endedId", id: 1n, lost: false });
+		expect(table.peek()?.get(held)).toBe(row);
+		expect(reads()).toBe(0);
+	} finally {
+		close();
+		origin.close();
+	}
+});
+
 test("a lite-07 answer carries this origin's claims", async () => {
 	const origin = new OriginProducer();
 	const cam = publish(origin, Path.from("cam"));
@@ -6025,6 +6052,14 @@ test("a lite-07 rooted answer shows the most specific claim filed on either side
 		const request = origin.consume().request(Path.from("a/b/c/d/x"));
 		expect(await askedFirst(Path.from("a/b/c/d/x"), [narrow, broad])).toBe(narrow);
 		request.close();
+
+		// Both filings land at "d". Withdrawing the winner uncovers the unchanged ancestor.
+		narrow.withdraw();
+		expect(await next()).toMatchObject({ status: "start", suffix: "d", identity: broad.identity });
+		expect(await next()).toEqual({ status: "endedId", id: 0n, lost: false });
+		narrow.announce();
+		expect(await next()).toMatchObject({ status: "start", suffix: "d", identity: narrow.identity });
+		expect(await next()).toEqual({ status: "endedId", id: 1n, lost: true });
 	} finally {
 		narrow.close();
 		broad.close();

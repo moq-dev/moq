@@ -12,10 +12,10 @@
 // the next edit.
 
 import { type GetPromise, type Getter, race } from "@moq/signals";
+import { affected, PathIndex, RouteCursor } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
 import { Cursor, changes, members } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
-import type * as Identity from "../identity.ts";
 import { coveringPrefixes, hiddenBelow, overlapping, presented, within } from "../internal.ts";
 import * as Path from "../path.ts";
 import { type Advertised, type Advertisements, type OriginConsumer, sameIdentity } from "../wire.ts";
@@ -68,10 +68,11 @@ export class Answer {
 	#nextAnnounce = 0n;
 	#grant = new Cursor();
 	#matching = overlapping(new Map<Path.Valid, Prefix>());
-	#table?: Advertisements;
-	#claims = overlapping(new Map<Path.Valid, [Path.Valid, readonly Advertised[]]>());
+	#cursor = new RouteCursor();
+	#claims = new PathIndex();
+	#regions = new PathIndex();
 	// Live names belonging to each disjoint read, so losing one never scans its siblings.
-	#byRead = new Map<Path.Valid, Set<Path.Valid>>();
+	#byRead = new Map<Path.Valid, { prefix: Prefix; paths: Set<Path.Valid> }>();
 	#full = true;
 	/** The session is leaving: nothing more is sent. */
 	#withdrawn = false;
@@ -167,13 +168,7 @@ export class Answer {
 	async #run(): Promise<void> {
 		const { advertised, grant, closing, ready } = this.#publish;
 		// Woken by the origin's claims or our grant.
-		const stops = [
-			advertised.subscribe(() => {
-				this.#full = true;
-				this.#poke();
-			}),
-			changes(grant)?.subscribe(() => this.#poke()),
-		];
+		const stops = [advertised.subscribe(() => this.#poke()), changes(grant)?.subscribe(() => this.#poke())];
 		try {
 			const settled = ready.then(() => "ready" as const);
 			if ((await race([settled, closing])) !== "ready") return;
@@ -252,18 +247,24 @@ export class Answer {
 		const table = origin ? advertised.peek() : undefined;
 		const { gone, came } = this.#grant.read(this.#publish.grant, "publish");
 		const grant = members(this.#publish.grant, "publish");
-		const full = this.#full || table !== this.#table;
+		const changed = this.#cursor.read(table);
+		const full = this.#full || !changed;
 		this.#full = false;
-		if (full) {
-			this.#table = table;
-			this.#claims = overlapping(new Map(Array.from(table ?? [], ([path, claims]) => [path, [path, claims]])));
-			this.#byRead.clear();
-		} else if (!gone.length && !came.length) return [];
+		if (!changed) {
+			this.#claims = new PathIndex();
+			for (const path of table?.keys() ?? []) this.#claims.set(path, true);
+		} else {
+			for (const path of changed) this.#claims.set(path, !!table?.has(path));
+		}
 		const previous = new Set<Path.Valid>();
-		if (!full) {
+		if (full) {
+			this.#regions = new PathIndex();
+			this.#byRead.clear();
+		} else {
 			for (const read of this.#reads(gone).keys()) {
-				for (const path of this.#byRead.get(read) ?? []) previous.add(path);
+				for (const path of this.#byRead.get(read)?.paths ?? []) previous.add(path);
 				this.#byRead.delete(read);
+				this.#regions.set(read, false);
 			}
 		}
 		// The claims the peer is shown, by their path from the session's root: the table under each
@@ -281,30 +282,45 @@ export class Answer {
 		// Whether the advertisement a claim the peer holds came from is still in the table, as when
 		// its presentation moved: the claim is lost to the peer rather than ended, since its publisher
 		// never withdrew it. Another path's advertisement of the same identity proves nothing.
-		// Indexed once per diff, and only when a claim leaves.
-		let advertisements: Map<object, Set<Identity.Valid | undefined>> | undefined;
-		const stillAdvertised = (sent: Sent) => {
-			if (!advertisements) {
-				advertisements = new Map();
-				for (const candidates of table?.values() ?? []) {
-					for (const snap of candidates) {
-						const identities = advertisements.get(snap.ref) ?? new Set();
-						identities.add(snap.route.identity);
-						advertisements.set(snap.ref, identities);
-					}
+		// A claim's filings are fixed, and only a covering filing could have supplied this path.
+		const stillAdvertised = (path: Path.Valid, sent: Sent) => {
+			for (const prefix of coveringPrefixes(path)) {
+				if (table?.get(prefix)?.some((snap) => snap.ref === sent.snap.ref && sameIdentity(snap, sent.snap)))
+					return true;
+			}
+			return false;
+		};
+		// New reads need every overlapping claim. Existing reads need just the affected suffixes.
+		const reads = this.#reads(full ? this.#grant.held.values() : came);
+		const touched = new Map<Path.Valid, Path.Valid[]>();
+		if (!full) {
+			for (const path of changed) {
+				for (const read of this.#regions.overlap(path)) {
+					const paths = touched.get(read);
+					if (paths) paths.push(path);
+					else touched.set(read, [path]);
 				}
 			}
-			return advertisements.get(sent.snap.ref)?.has(sent.snap.route.identity) ?? false;
-		};
-		// The peer can ask above the grant or inside one of its regions. Clip just
-		// the changed regions, then rank only the claims that reach each new read.
-		const reads = this.#reads(full ? this.#grant.held.values() : came);
+		}
 		for (const [read, prefix] of reads) {
-			const candidates = new Map(this.#claims(read));
-			if (!candidates.size) continue;
+			this.#regions.set(read, true);
+			this.#byRead.set(read, { prefix, paths: new Set() });
+		}
+		for (const read of [...reads.keys(), ...touched.keys()]) {
+			const region = this.#byRead.get(read);
+			if (!region || !table) continue;
+			const { prefix, paths } = region;
+			const delta = touched.get(read);
+			const { rows, suffixes } = affected(table, read, delta ?? this.#claims.overlap(read));
+			if (delta) {
+				for (const suffix of suffixes) {
+					const path = Path.join(read, suffix);
+					paths.delete(path);
+					previous.add(path);
+				}
+			}
 			const carries = (covered: Path.Valid) => prefix.hidden || !hiddenBelow(prefix.path, covered);
-			const paths = new Set<Path.Valid>();
-			for (const [suffix, snap] of presented(read, candidates, carries, {
+			for (const [suffix, snap] of presented(read, rows, carries, {
 				root: origin?.root,
 				keepAbove: true,
 				shows,
@@ -313,7 +329,6 @@ export class Answer {
 				latest.set(path, snap);
 				paths.add(path);
 			}
-			if (paths.size) this.#byRead.set(read, paths);
 		}
 
 		const msgs: AnnounceBroadcast[] = [];
@@ -326,7 +341,7 @@ export class Answer {
 			const sent = this.#live.get(path);
 			if (!sent) continue;
 			// No longer granted, it is lost to the peer: its publisher never ended it.
-			if (!latest.has(path)) end(path, sent, !full || !shows(sent.snap, path) || stillAdvertised(sent));
+			if (!latest.has(path)) end(path, sent, !shows(sent.snap, path) || stillAdvertised(path, sent));
 		}
 		for (const [path, snap] of latest) {
 			const { identity, epoch, cost } = snap.route;
@@ -344,7 +359,7 @@ export class Answer {
 				msgs.push({ status: "start", suffix: path, identity, claim });
 				// Another identity is another claim, started before the one it replaces ends, so
 				// the peer sees the broadcast restart rather than go.
-				if (sent) msgs.push({ status: "endedId", id: sent.id, lost: false });
+				if (sent) msgs.push({ status: "endedId", id: sent.id, lost: stillAdvertised(path, sent) });
 			} else if (!claimsEqual(sent.claim, claim)) {
 				this.#live.set(path, { id: sent.id, snap, claim });
 				msgs.push({ status: "change", id: sent.id, claim });

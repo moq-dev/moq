@@ -1,5 +1,6 @@
 import { Duration, type Instant, now, sleep, yieldNow } from "@moq/clock";
 import { type Dispose, type Getter, Once, race, Signal } from "@moq/signals";
+import { affected, RouteCursor } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
@@ -1084,7 +1085,7 @@ export class Publisher {
 
 		// Keyed by suffix, valued by ref plus route, so a republish diffs as a restart
 		// and a re-price as an update.
-		let active = new Map<Path.Valid, Advertised>();
+		const active = new Map<Path.Valid, Advertised>();
 
 		// Lite06+: announce ids. Every active we send implicitly assigns the next per-stream
 		// ordinal; ended/update/restart reference the id instead of repeating the path.
@@ -1181,7 +1182,10 @@ export class Publisher {
 		// afterwards would sleep through it, leaving the change unannounced until something
 		// unrelated moved. A grant change re-diffs the same way, withdrawing what it no longer
 		// covers and announcing what it now does.
-		const arm = () => nextChange(this.#advertised, changes(this.#grant));
+		const cursor = new RouteCursor();
+		const grant = changes(this.#grant);
+		const reset = grant?.subscribe(() => cursor.reset());
+		const arm = () => nextChange(this.#advertised, grant);
 		let { changed, dispose } = arm();
 
 		try {
@@ -1199,6 +1203,7 @@ export class Publisher {
 			const initial = this.#advertised.peek();
 			if (!initial) return; // closed
 
+			cursor.read(initial);
 			for (const [name, snap] of visible(initial)) {
 				active.set(name, snap);
 			}
@@ -1241,10 +1246,12 @@ export class Publisher {
 				const latest = this.#advertised.peek();
 				if (!latest) break;
 
-				const updated = visible(latest);
+				const paths = cursor.read(latest);
+				const delta = paths && affected(latest, msg.prefix, paths);
+				const updated = visible(delta?.rows ?? latest);
 
-				for (const suffix of active.keys()) {
-					if (!updated.has(suffix)) await retract(suffix);
+				for (const suffix of delta?.suffixes ?? active.keys()) {
+					if (!updated.has(suffix) && active.delete(suffix)) await retract(suffix);
 				}
 				for (const [suffix, snap] of updated) {
 					const prev = active.get(suffix);
@@ -1255,9 +1262,8 @@ export class Publisher {
 					} else if (!routesEqual(onWire(prev.route), onWire(snap.route))) {
 						await update(suffix, snap.route);
 					}
+					active.set(suffix, snap);
 				}
-
-				active = updated;
 			}
 			if (this.#withdrawal.closing.peek()) {
 				for (const suffix of active.keys()) await retract(suffix);
@@ -1266,6 +1272,7 @@ export class Publisher {
 			}
 		} finally {
 			dispose();
+			reset?.();
 		}
 	}
 

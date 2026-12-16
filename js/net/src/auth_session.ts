@@ -1,5 +1,6 @@
 import { Duration, type Instant, now, sleep, wall, yieldNow } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
 import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
@@ -1365,6 +1366,7 @@ export async function enforceGrant({
 
 	// Every broadcast admitted so far that is still published.
 	const live = new Set<Path.Valid>();
+	const cursor = new RouteCursor();
 	for (;;) {
 		// After the first answer only new advertisements need judging. A pending
 		// authorization has its own grant waiter.
@@ -1385,13 +1387,18 @@ export async function enforceGrant({
 			return;
 		}
 		if (current) {
-			for (const path of live) {
-				if (!table.has(path)) live.delete(path);
+			const paths = cursor.read(table);
+			if (!paths) {
+				for (const path of live) if (!table.has(path)) live.delete(path);
 			}
 			// The tally mutates in place while ready waits. Admit every covered sibling
 			// against the same grant before yielding to a possible revocation.
 			const pending: Path.Valid[] = [];
-			for (const path of table.keys()) {
+			for (const path of paths ?? table.keys()) {
+				if (!table.has(path)) {
+					live.delete(path);
+					continue;
+				}
 				if (live.has(path)) continue;
 				if (current.matches(path)) live.add(path);
 				else pending.push(path);
