@@ -460,6 +460,7 @@ async function guardedPlayback(
 		track,
 		submitted,
 		decoded,
+		owed,
 		outputs,
 		pictures,
 		sync,
@@ -1420,6 +1421,100 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 		follow.close();
 		playback.close();
 		clock.installed.close();
+	}
+});
+
+it.each(["keyframe", "group"])("holds the picture when the cached %s arrives before the first paint", async (first) => {
+	using clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true, 0, {
+		fields: { codec: "av01.0.04M.08", description: undefined },
+		initial: "auto",
+	});
+	const frame = playback.decoder.out.frame;
+	const presented: number[] = [];
+	const remove = frame.subscribe((picture) => {
+		if (picture) presented.push(picture.timestamp);
+	});
+	try {
+		const group = hooks.createEmpty(defined(playback.track), 0n);
+		for (let i = 0; i <= 36; i++) {
+			await clock.advance(33);
+			const timestamp = Duration.millis(i * 33);
+			playback.audio.received(timestamp, now());
+			group.writeFrame(legacyFrame(timestamp));
+			await clock.advance(0);
+		}
+		const retained = defined(frame.peek());
+		expect(retained.timestamp).toBe(1_056_000);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		expect(frame.peek()).toBe(retained);
+
+		// Hold the deltas inside the resumed codec to force a paint opportunity after the keyframe.
+		if (first === "keyframe") {
+			for (const timestamp of playback.decoded[0].slice(1)) playback.owed.add(timestamp);
+		}
+		presented.length = 0;
+		playback.enabled.set(true);
+		await clock.advance(0);
+		expect(playback.decoded[1]).toEqual(playback.decoded[0]);
+		if (first === "keyframe") {
+			expect(frame.peek()).toBe(retained);
+			playback.release();
+			await clock.advance(0);
+		}
+		expect(frame.peek()?.timestamp).toBe(1_122_000);
+		expect(Math.min(...presented)).toBeGreaterThanOrEqual(retained.timestamp);
+	} finally {
+		remove();
+		playback.close();
+	}
+});
+
+it.each(["reselection", "cached end"])("keeps the retained picture through a %s during resume", async (change) => {
+	using clock = manualAt(0);
+	const feeds = new Feeds();
+	feeds.push(0, sample(1n, 500_000), sample(1n, 1_000_000, false));
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+	try {
+		await clock.advance(0);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		playback.enabled.set(true);
+		await clock.advance(0);
+		// A fresh selection can arrive before the resumed rendition has shown anything.
+		if (change === "reselection") playback.switchRendition();
+		else feeds.push(1, marker(0n, 100_000));
+		const index = change === "reselection" ? 2 : 1;
+		feeds.push(index, sample(1n, 500_000));
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_000_000);
+		feeds.push(index, sample(1n, 1_000_000, false), sample(1n, 1_100_000, false));
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_100_000);
+	} finally {
+		playback.close();
+	}
+});
+
+it.each(["republish", "restart"])("presents video from zero on resume after a %s", async (change) => {
+	using clock = manualAt(0);
+	const feeds = new Feeds();
+	feeds.push(0, sample(0n, 1_000_000));
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+	try {
+		await clock.advance(0);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_000_000);
+		if (change === "republish") playback.republishMedia();
+		else feeds.push(1, marker(0n, 1_000_000));
+		feeds.push(1, sample(1n, 0));
+		playback.enabled.set(true);
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
+	} finally {
+		playback.close();
 	}
 });
 

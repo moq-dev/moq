@@ -172,6 +172,8 @@ export class Decoder {
 	// The path of the media the last rendition read, and its identity. Every handle to one identity
 	// shares `closed`, so it identifies the identity where the handle itself does not.
 	#stream?: { path: Moq.Path.Valid; closed: unknown };
+	// The picture can outlive its rendition and even a selection that hasn't produced a frame yet.
+	#pictureOwner?: Moq.Broadcast.Consumer["closed"];
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
@@ -187,6 +189,7 @@ export class Decoder {
 	}
 
 	#clearCurrentFrame(): void {
+		this.#pictureOwner = undefined;
 		this.#out.paced.set(false);
 		this.#out.frame.update((prev) => {
 			prev?.close();
@@ -374,6 +377,11 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
+			// A selection may change again before the resumed rendition produces its first picture.
+			resume:
+				!outgoing?.frame.peek() && this.#pictureOwner === active.closed
+					? this.#out.timestamp.peek()
+					: undefined,
 			playhead:
 				predecessor && outgoing?.broadcast.closed === active.closed && this.sync.out.buffered.peek()
 					? this.sync.now()
@@ -461,6 +469,7 @@ export class Decoder {
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
+			this.#pictureOwner = active.broadcast.closed;
 			this.#out.timestamp.set(Duration.micros(frame.timestamp));
 			this.#out.interlaced.set(active.config.interlaced);
 			this.#out.frame.update((prev) => {
@@ -589,6 +598,8 @@ interface RenditionProps {
 	predecessor?: Container.Consumer;
 	// Only an active switch within this timeline can seek. A retired consumer carries jitter alone.
 	playhead?: Duration;
+	// A resume still joins live, but must not replay pictures behind the retained one.
+	resume?: Duration;
 
 	stats: Signal<Stats | undefined>;
 	// The rendition's feedback counters, under `key`: its ID in the catalog it was selected from.
@@ -664,6 +675,7 @@ class Rendition {
 	consumer?: Container.Consumer;
 	#predecessor?: Container.Consumer;
 	#seekGroup?: Once<bigint>;
+	#resume?: Duration;
 
 	#signals = new Effect();
 
@@ -684,6 +696,7 @@ class Rendition {
 		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
+		this.#resume = props.resume;
 
 		const playhead = props.playhead;
 		this.#signals.run((effect) => this.#spawn(effect, () => this.#run(effect, playhead)));
@@ -1030,6 +1043,8 @@ class Rendition {
 		if (read.kind === "gap") {
 			if (latest !== undefined) this.#holed = true;
 		} else if (read.kind === "end") {
+			// A live join can replay the marker from before the picture we're still showing.
+			if (this.#resume && read.end.lt(this.#resume)) return;
 			if (latest === undefined || read.group >= latest) this.ended.set(read.group);
 		} else {
 			const ended = this.ended.peek();
@@ -1055,6 +1070,7 @@ class Rendition {
 	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
 	#onBreak(): void {
 		this.#generation++;
+		this.#resume = undefined;
 		this.first.set(undefined);
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
@@ -1093,7 +1109,7 @@ class Rendition {
 
 	// Whether a picture at `timestamp` is behind the one already rendered.
 	#late(timestamp: Duration): boolean {
-		const rendered = this.timestamp.peek();
+		const rendered = this.timestamp.peek() ?? this.#resume;
 		return rendered !== undefined && timestamp.lt(rendered);
 	}
 
