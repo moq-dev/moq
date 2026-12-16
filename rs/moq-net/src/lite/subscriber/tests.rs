@@ -4026,17 +4026,17 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 	let version = Version::Lite07;
 	let ceiling = Duration::from_secs(2);
 	let info = track::Info::default().with_max_age(None);
-	for (bound, age) in [
-		(Some(ceiling), Duration::from_secs(1)),
-		(Some(ceiling), Duration::from_secs(3)),
-		(None, Duration::from_secs(1)),
+	for (bound, age, start) in [
+		(Some(ceiling), Duration::from_secs(1), Some(4)),
+		(Some(ceiling), Duration::from_secs(3), Some(5)),
+		(None, Duration::from_secs(1), None),
 	] {
 		let responses = encode_responses(
 			version,
 			[
 				lite::SubscribeResponse::Start(lite::SubscribeStart {
 					id: 0,
-					start: Some(4),
+					start,
 					largest: lite::Edge::Unknown,
 				}),
 				lite::SubscribeResponse::Old(lite::SubscribeOld {
@@ -4284,6 +4284,50 @@ async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
 			matches!(next, Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))),
 			"{version:?}: {next:?}"
 		);
+	}
+}
+
+#[kio::test]
+async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
+	use crate::StreamError;
+	use crate::lite::test_transport::{Close, ScriptedSession};
+
+	let version = Version::Lite07;
+	let responses = encode_responses(
+		version,
+		[
+			lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: None,
+				largest: lite::Edge::Unknown,
+			}),
+			lite::SubscribeResponse::Old(lite::SubscribeOld {
+				groups: 3..4,
+				max_age: Duration::from_secs(1),
+			}),
+		],
+	);
+	for (close, fallback) in [
+		(Close::Fin, StreamError::NotFound),
+		(Close::ResetStream(StreamError::Cancel.to_code()), StreamError::Cancel),
+	] {
+		let session = ScriptedSession::new(responses.clone());
+		session.close(close);
+		let serve = serve_over(session, version);
+		let copy = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::default(),
+		);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0);
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
+			panic!("the publisher finished the recovery");
+		};
+		for key in 2..5 {
+			let expected = if key == 3 { StreamError::Old } else { fallback.clone() };
+			assert!(matches!(refused.get(&key).unwrap().error(), Error::Stream(err) if err == expected));
+		}
 	}
 }
 

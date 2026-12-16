@@ -90,3 +90,37 @@ async fn an_open_group_past_the_ceiling_reaches_an_oldest_reader() {
 		.unwrap();
 	assert_eq!(&frame.payload[..], b"frame");
 }
+
+/// A hop's finite ceiling, unlike expiry under Publisher Max Age alone, gives the
+/// unlimited fetch an explicit OLD verdict to carry through both sessions.
+#[kio::test]
+async fn an_expired_fetch_stays_old_across_relays() {
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let publisher = produce_origin(1, Some(Duration::ZERO));
+	let relay = produce_origin(2, Some(Duration::ZERO));
+	let reader = produce_origin(3, None);
+	let route = publisher.route("stats", origin::RouteOptions::hidden()).unwrap();
+	let info = track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(None);
+	let producer = route.broadcast().create_track("bucket", info).unwrap();
+	route.announce().unwrap();
+	let at = |ms| Frame::new(Timestamp::from_millis(ms).unwrap(), &b"x"[..]);
+	let _open = producer.append_group(at(0)).unwrap();
+	producer.append_group(at(1)).unwrap().finish().unwrap();
+	let _upstream = upstream(version, &publisher, &relay).await;
+	let _downstream = upstream(version, &relay, &reader).await;
+	for (hop, origin) in [("relay", &relay), ("reader", &reader)] {
+		let remote = origin.consume().request("stats", None).await.unwrap();
+		let result = remote
+			.track("bucket")
+			.unwrap()
+			.fetch_group(0, None)
+			.await
+			.map(|group| group.start);
+		assert!(
+			matches!(result, Err(moq_net::Error::Stream(moq_net::StreamError::Old))),
+			"{hop}: {result:?}"
+		);
+	}
+}

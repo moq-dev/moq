@@ -8401,13 +8401,11 @@ impl kio::Task for SubFillRun {
 					match res {
 						Recv::Message(lite::SubscribeResponse::Start(start)) if !*started && start.id == 0 => {
 							*started = true;
-							if start.start.is_none_or(|s| s > key) {
-								if let Ok(mut tail) = self.tail.write() {
-									tail.account(key..key.saturating_add(1), now);
-								}
-								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::Stream(crate::StreamError::NotFound));
-								}
+							// FIN supplies NotFound only if no explicit verdict follows START.
+							if start.start.is_none_or(|s| s > key)
+								&& let Ok(mut tail) = self.tail.write()
+							{
+								tail.account(key..key.saturating_add(1), now);
 							}
 						}
 						// A lite-07 drop answers this request alone: it will not deliver the groups,

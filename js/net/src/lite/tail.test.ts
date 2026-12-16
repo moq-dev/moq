@@ -623,7 +623,7 @@ test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", as
 	const version = Version.DRAFT_07;
 	const budget = Duration.millis(1000);
 	// A live join reaching back to the oldest group, which settles on a drop judged under its budget.
-	const { subscriber, track, reader, respond, update } = await subscribed(version, budget, { end: 10n });
+	const { subscriber, track, reader, respond, update, accept } = await subscribed(version, budget, { end: 10n });
 	await respond({ start: answer(version, 0n) });
 	const newest = groupStream(subscriber, 3n);
 	newest.write("3.0");
@@ -642,9 +642,25 @@ test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", as
 	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
 	expect(hooks.nextSettledDrop(reader, 2n, 3n)).toMatchObject({ start: 2n, end: 3n });
 
-	// Closing the reader leaves the fetch unanswered.
-	void fetching.catch(() => {});
+	// START and OLD may arrive in separate reads. Only the latter names the refusal.
+	const recovery = await accept();
+	if (!recovery) throw new Error("the fill never opened a recovery");
+	expect(await recovery.reader.u53()).toBe(StreamId.Subscribe);
+	await Subscribe.decode(recovery.reader, version);
+	const verdict = fetching.catch((err: unknown) => err);
+	await encodeSubscribeResponse(recovery.writer, { start: answer(version, undefined) }, version);
+	await settle();
+	await encodeSubscribeResponse(
+		recovery.writer,
+		{
+			old: new SubscribeOld({ start: 1n, end: 2n, maxAge: budget.asMillis() }),
+		},
+		version,
+	);
+	await recovery.writer.close();
+	expect(await verdict).toMatchObject({ code: StreamCode.Old });
 	reader.close();
+	subscriber.close();
 });
 
 test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {

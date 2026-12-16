@@ -2862,6 +2862,22 @@ test("a fetch's SUBSCRIBE goes out before TRACK_INFO answers", async () => {
 	subscriber.close();
 });
 
+test.each([undefined, 1n])("a fetch honors OLD after START at %p", async (start) => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+		await answerTrackInfo(await opened(0), version);
+		const request = await opened(1);
+		await respond(request, version, [{ start: answer(version, start) }]);
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }], true);
+		await expect(fetch).rejects.toMatchObject({ code: StreamCode.Old });
+	} finally {
+		subscriber.close();
+	}
+});
+
 test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));

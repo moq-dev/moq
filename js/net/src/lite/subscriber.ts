@@ -38,7 +38,6 @@ import {
 	LegacyDrop,
 	NO_MAX_DELAY,
 	type Run,
-	removeRun,
 	runGaps,
 	staleHole,
 } from "../internal.ts";
@@ -95,6 +94,7 @@ import {
 	type RecoveryHandle,
 	type Refusal,
 	type Refused,
+	recoveryGaps,
 	refuseRun,
 	Stall,
 	scoped,
@@ -2486,8 +2486,8 @@ export class Subscriber {
 						throw new ProtocolViolation("unexpected fetch subscribe SUBSCRIBE_START");
 					started = true;
 					if (resp.start.start === undefined || resp.start.start > key) {
+						// FIN supplies NotFound only if no explicit verdict follows START.
 						entry.tail.account(key, key + 1n);
-						refused ??= new NotFound(`group ${key}`);
 					}
 				} else if ("drop" in resp || "skip" in resp || "old" in resp) {
 					const { start, end } = "drop" in resp ? resp.drop : "skip" in resp ? resp.skip : resp.old;
@@ -2693,6 +2693,7 @@ export class Subscriber {
 			left.signal.addEventListener("abort", () => resolve(), { once: true }),
 		);
 		let refused: Refused[] = [];
+		const unanswered = (end: bigint) => recoveryGaps(entry.tail, refused, groups.start, end);
 		// Those the fills have yet to take: each refusal is handed over once.
 		let fresh: Refused[] = [];
 		// TEMPORARY MIGRATION, delete at the next version cut with `Stall`, once no relay of the
@@ -2790,6 +2791,7 @@ export class Subscriber {
 						capAtFirst();
 					},
 					giveUp,
+					unanswered,
 					() => fin,
 				).finally(() => this.#endVerdicts(entry));
 				// FIN once every group is accounted for and read, as a subscriber does once its tail
@@ -2882,10 +2884,7 @@ export class Subscriber {
 				entry.tail.close();
 			}
 			// What nothing accounted for is refused, as nothing more arrives on it.
-			let unanswered: Run[] = [{ ...groups }];
-			for (const run of [...entry.tail.accounted(groups.start, groups.end), ...refused])
-				unanswered = removeRun(unanswered, run.start, run.end);
-			for (const gap of unanswered) fresh.push({ ...gap, refusal: passing(failed) });
+			for (const gap of unanswered(groups.end)) fresh.push({ ...gap, refusal: passing(failed) });
 			// Only what was not handed over while it was out.
 			return fresh;
 		})();
@@ -2915,33 +2914,34 @@ export class Subscriber {
 		groups: Run,
 		onStart: (from: bigint | undefined) => void,
 		giveUp: (start: bigint, end: bigint, refusal: Refusal) => void,
+		unanswered: (end: bigint) => Run[],
 		fin: () => boolean,
 	): Promise<void> {
 		let started = false;
 		let finished = false;
-		// Where the SUBSCRIBE_START's answer for the groups below its start ends.
-		let answered: bigint | undefined;
+		// Before lite-07 START itself refuses this prefix. On lite-07 wait for explicit verdicts.
+		let prefixEnd = groups.start;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
 				// The publisher FINs in reply to ours, or once it finished the track.
-				if (fin() || finished) return;
+				if (fin() || finished) {
+					if (hasSkip(this.version) && groups.start < prefixEnd) {
+						for (const gap of unanswered(prefixEnd))
+							giveUp(gap.start, gap.end, passing(new NotFound(`group ${gap.start}`)));
+					}
+					return;
+				}
 				throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
 			}
 			if ("start" in resp) {
 				// One start, for its one range.
 				if (started || resp.start.id !== 0n) throw new ProtocolViolation("unexpected recovery SUBSCRIBE_START");
 				started = true;
-				// Below its start the publisher, asked with no max delay, lacks them.
-				const from = resp.start.start ?? groups.end;
-				giveUp(
-					groups.start,
-					max(groups.start, min(from, groups.end)),
-					passing(new NotFound(`group ${groups.start}`)),
-				);
 				onStart(resp.start.start);
-				// After `onStart`, which narrows a time probe's groups to the group it starts.
-				answered = max(groups.start, min(from, groups.end));
+				prefixEnd = max(groups.start, min(resp.start.start ?? groups.end, groups.end));
+				if (!hasSkip(this.version))
+					giveUp(groups.start, prefixEnd, passing(new NotFound(`group ${groups.start}`)));
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
 				const { start, end } = resp.skip;
@@ -2952,11 +2952,14 @@ export class Subscriber {
 				// Before lite-07 a drop only ever named staleness.
 				const stale = "old" in resp || !hasSkip(this.version);
 				const cause = stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
-				// Final on this subscription. It says nothing of whether the groups exist, so the fills owing them are
-				// refused for now rather than answered. Below its start the SUBSCRIBE_START already
-				// answered them, which a publisher naming them again does not change.
 				this.#dropped(entry, start, end, cause);
-				giveUp(max(start, answered ?? start), end, passing(cause));
+				if ("old" in resp) {
+					const from = max(start, groups.start);
+					const to = min(end, groups.end);
+					if (from < to)
+						hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
+				}
+				giveUp(hasSkip(this.version) ? start : max(start, prefixEnd), end, passing(cause));
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
