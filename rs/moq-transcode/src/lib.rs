@@ -9,9 +9,10 @@
 //! - A subscription reaching the live edge attaches the rung to a shared decode
 //!   (one subscription and one decoder per source, no matter how many rungs
 //!   are active); each rung resizes and encodes its own copy, group for group,
-//!   finishing the current group when demand ends. [`Config::linger`] keeps
-//!   the session encoding across brief gaps in live demand. Track-info queries,
-//!   past-only subscriptions and specific group fetches neither start nor extend it.
+//!   finishing the current group unless it stalls after live demand ends.
+//!   [`Config::linger`] keeps the session encoding across brief gaps in live
+//!   demand. Track-info queries, past-only subscriptions and specific group
+//!   fetches neither start nor extend it.
 //! - Fetching a specific group fetches that same group from the source and
 //!   transcodes just that group, unless every caller leaves before the
 //!   request is accepted, in which case nothing is encoded. Output groups
@@ -73,7 +74,7 @@ pub async fn run(
 /// Reads the source catalog, publishes the derivative catalog (selected rungs
 /// plus source renditions referenced via [`Config::source`]),
 /// and starts encoding each rung when a consumer asks for it. By default
-/// the rung finishes its open group when demand ends. [`Config::linger`]
+/// the rung finishes its open group unless it stalls after demand ends. [`Config::linger`]
 /// keeps it encoding across gaps. The caller chooses where to announce `output`.
 ///
 /// The split exists so a caller can attach [`active`] before any encoding

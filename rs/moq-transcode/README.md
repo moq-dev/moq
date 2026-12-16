@@ -11,10 +11,12 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 
 - **Subscribe** through the live edge to start live encoding. Before a rung
   sees its first source group, use a live join or an open-ended range.
-  Active rungs share one source subscription and decoder. Each finishes its
-  open group when the last live viewer leaves. Set `Config::linger` to keep
-  encoding across brief gaps. A session budget disables linger. Track-info
-  queries, specific group fetches and past-only subscriptions never extend it.
+  Active rungs share one source subscription and decoder. Set `Config::linger`
+  to keep encoding across brief gaps in live demand. A session budget disables
+  linger. Track-info queries, specific group fetches and past-only subscriptions
+  never extend it. After linger, the rung finishes its open group unless it goes
+  eight seconds without a decoded frame. Then it aborts the unwatched group
+  and releases the session.
 - **Fetch** a specific group and the transcoder fetches that same group from
   the source and transcodes just that group. If every caller leaves before the
   request is accepted, nothing is encoded. Output groups mirror source group

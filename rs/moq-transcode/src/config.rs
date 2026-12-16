@@ -79,8 +79,9 @@ pub struct Config {
 	pub sessions: Sessions,
 
 	/// How long each audio or video rung keeps encoding after live demand ends.
-	/// Returning demand reuses the session. At expiry the rung finishes its open
-	/// group and releases the encoder and its share of the source decode.
+	/// Returning demand reuses the session. After expiry the rung finishes its
+	/// open group, aborting it after eight seconds without a decoded frame.
+	/// Either way it releases the encoder and its share of the source decode.
 	/// [`crate::active::Rendition::frames`] includes video encoded while idle.
 	/// Defaults to zero and is ignored when [`Self::sessions`] sets a budget.
 	pub linger: Duration,

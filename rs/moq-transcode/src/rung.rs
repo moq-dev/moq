@@ -5,8 +5,8 @@
 //!
 //! - A subscription reaching the live edge starts the shared source decode
 //!   and a live encoder for this rung. Once the last such subscriber leaves,
-//!   the encoder rides out any linger and finishes the open group so later
-//!   readers get the whole group. Retirement and shutdown cancel linger.
+//!   the encoder rides out any linger and finishes the open group for later
+//!   readers unless it stalls. Retirement and shutdown cancel linger.
 //!   Queries, fetches and past-only subscriptions never keep this loop live.
 //! - A fetch of a specific group (`requested_fill`) fetches that same group
 //!   from the source and transcodes just that group with a fresh encoder. A
@@ -45,6 +45,10 @@ use crate::feed::{Feed, Item};
 /// exhaust them and fail live viewers too. Global admission across rungs and
 /// nodes is the fleet's concern; this is the local backstop.
 const MAX_CONCURRENT_FETCHES: usize = 4;
+
+/// Give an unwatched group a full encoder keyframe interval without a decoded
+/// frame before giving up its tail. A long group making progress can finish.
+const GROUP_STALL: Duration = Duration::from_secs(8);
 
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
@@ -362,36 +366,48 @@ fn reaches_live(subscription: &moq_net::track::Subscription, edge: Option<u64>) 
 enum Phase {
 	Active,
 	Lingering(Box<kio::clock::Sleep>),
-	Leaving,
-	Retiring,
+	Leaving(Box<kio::clock::Sleep>),
+	Retiring(Box<kio::clock::Sleep>),
 }
 
 impl Phase {
 	fn update(&mut self, wanted: bool, linger: Duration) {
 		match (&*self, wanted) {
-			(Self::Retiring, _) => {}
+			(Self::Retiring(_), _) => {}
 			(_, true) => *self = Self::Active,
-			(Self::Active, false) if linger.is_zero() => *self = Self::Leaving,
+			(Self::Active, false) if linger.is_zero() => {
+				*self = Self::Leaving(Box::new(kio::clock::sleep(GROUP_STALL)))
+			}
 			(Self::Active, false) => *self = Self::Lingering(Box::new(kio::clock::sleep(linger))),
-			// Neither another frame nor a new group extends an idle interval.
+			// Neither another frame nor a new group extends linger.
 			_ => {}
 		}
 	}
 
-	async fn expired(&mut self) {
+	async fn expired(&mut self, current: Option<&Writing>, producer: &moq_net::track::Producer, edge: Option<u64>) {
 		match self {
-			Self::Lingering(timer) => timer.await,
-			_ => std::future::pending().await,
+			Self::Active => return std::future::pending().await,
+			Self::Lingering(timer) => return timer.await,
+			Self::Leaving(timer) | Self::Retiring(timer) => timer.await,
+		}
+		// A retired rung no longer resumes, but its live viewers still get the tail.
+		if matches!(self, Self::Retiring(_)) {
+			let _ = until_live(producer, false, edge).await;
+		}
+		// A reader can keep the open group after dropping its subscription.
+		if let Some(group) = current.and_then(|writing| writing.0.as_ref()) {
+			let mut demand = group.demand();
+			while demand.wanted_changed().await.unwrap_or(false) {}
 		}
 	}
 
 	fn stopping(&self) -> bool {
-		matches!(self, Self::Leaving | Self::Retiring)
+		matches!(self, Self::Leaving(_) | Self::Retiring(_))
 	}
 
 	/// An idle session can wait for demand again. A retired rung cannot.
 	fn at_boundary(&self) -> Option<Ended> {
-		matches!(self, Self::Retiring).then_some(Ended::Retired)
+		matches!(self, Self::Retiring(_)).then_some(Ended::Retired)
 	}
 }
 
@@ -464,7 +480,7 @@ async fn live<M: Media>(
 			}
 			let active = matches!(phase, Phase::Active);
 			let lingering = matches!(phase, Phase::Lingering(_));
-			let retiring = matches!(phase, Phase::Retiring);
+			let retiring = matches!(phase, Phase::Retiring(_));
 			let item = tokio::select! {
 				// A queued group must not get ahead of a ready expiry. Give a
 				// returning viewer first chance to keep the existing session.
@@ -478,17 +494,22 @@ async fn live<M: Media>(
 				}
 				_ = producer.closed(), if !active => break 'session Some(Ended::Unfinished),
 				() = retire.fired(), if !retiring => {
-					if lingering {
-						break 'session Some(Ended::Retired);
-					}
-					phase = Phase::Retiring;
+					phase = match phase {
+						Phase::Lingering(_) => break 'session Some(Ended::Retired),
+						Phase::Leaving(timer) => Phase::Retiring(timer),
+						_ => Phase::Retiring(Box::new(kio::clock::sleep(GROUP_STALL))),
+					};
 					continue;
 				}
 				// Active viewers still drain a finishing source through Item::Finished.
 				() = ending.fired(), if lingering => break 'session Some(Ended::Unfinished),
 				() = rung.broadcast.closed(), if lingering => break 'session Some(Ended::Unfinished),
-				() = phase.expired() => {
-					phase = Phase::Leaving;
+				() = phase.expired(live.current.as_ref(), producer, edge) => {
+					let Phase::Lingering(mut timer) = phase else {
+						break 'session phase.at_boundary();
+					};
+					timer.reset(timer.deadline().saturating_add(GROUP_STALL));
+					phase = Phase::Leaving(timer);
 					continue;
 				}
 				item = listener.recv() => item,
@@ -512,9 +533,13 @@ async fn live<M: Media>(
 			if let Item::Skip(groups) = &item {
 				claims.skip_groups(groups.clone());
 			}
+			let frame = matches!(item, Item::Frame { .. });
 			let opening = matches!(item, Item::Group(_));
 			let finished = matches!(item, Item::Finished);
 			M::item(&mut live, item).await?;
+			if frame && let Phase::Leaving(timer) | Phase::Retiring(timer) = &mut phase {
+				timer.reset(kio::clock::now().saturating_add(GROUP_STALL));
+			}
 			if finished {
 				return Ok(Ended::Finished);
 			}
