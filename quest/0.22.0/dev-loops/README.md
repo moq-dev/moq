@@ -31,5 +31,5 @@ Once all children merge, record a before/after table of warm incremental Rust (`
 
 ## Related
 
+- [Audit build and CI cost](/quest/0.24/audit-cost.md) - recurring build and test cost audit
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - breaks the 41-crate rebuild cascade on wire/route edits
-- [Audit build and CI cost](/quest/0.22.x/audit-cost.md) - recurring build and test cost audit
