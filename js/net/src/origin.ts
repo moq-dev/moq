@@ -3361,9 +3361,12 @@ export class Consumer implements Reader {
 			);
 		};
 		// The root's row stands for a request at the root, where this scope may ask for it: only a
-		// candidate that serves the root itself, as a request there resolves.
-		const rooted = (path: Path.Valid, candidates: readonly Candidate[]) =>
-			scope.matches(root) ? sharing(root, claiming(candidates, root)) : above(path, candidates);
+		// candidate that serves the root itself, as a request there resolves. A listing rooted
+		// beneath the root sees it only through its own members, as a row above them.
+		const rooted = (path: Path.Valid, candidates: readonly Candidate[]) => {
+			if (!named.has(root) && heads.length > 0) return above(root, candidates);
+			return scope.matches(root) ? sharing(root, claiming(candidates, root)) : above(path, candidates);
+		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			route: entry.route,

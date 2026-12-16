@@ -4776,3 +4776,33 @@ test("a listing rooted at an exact path shows a claim above it only if it serves
 		origin.close();
 	}
 });
+
+// A listing rooted above its own prefix shows a claim only where it serves that prefix: an exact
+// claim at the reader's root serves nothing at `room/x`, a claim made here or a peer's alike.
+test("a listing beneath its root shows no exact claim that serves only the root", async () => {
+	for (const source of ["claim", "peer"] as const) {
+		for (const options of [{ exact: true }, { covering: true }]) {
+			for (const order of ["before", "after"] as const) {
+				const origin = new Producer();
+				const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
+				const reader = origin.scope(Path.from("room"), Path.Prefixes.all());
+				const open = () => announcedView(reader, Path.from("x"), options);
+				const early = order === "before" ? await open() : undefined;
+				const handle =
+					source === "claim"
+						? exact.claim(Path.from("room"))
+						: wireOf(exact).receive(
+								Path.from("room"),
+								WireRoute.normalize({ identity: Identity.random() }),
+							);
+				await settle();
+				const view = early ?? (await open());
+				const shown = { source, options, order, shown: [...view.peek().keys()] };
+				expect(shown).toEqual({ ...shown, shown: [] });
+				await view.close();
+				handle.close();
+				origin.close();
+			}
+		}
+	}
+});
