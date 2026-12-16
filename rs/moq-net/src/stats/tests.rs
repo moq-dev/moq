@@ -200,10 +200,12 @@ fn presence_transmitted_bytes_tells_an_older_node_apart() {
 	};
 	let output = serde_json::to_value(known).unwrap();
 	assert_eq!(output["transmitted_bytes"], 5);
+	assert_eq!(output["subscribers"], 0);
 	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), known);
 
 	let older: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
 	assert_eq!(older.transmitted_bytes, None);
+	assert_eq!(older.subscribers, None);
 	assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
 
 	let mut sum = Presence::default();
@@ -211,6 +213,7 @@ fn presence_transmitted_bytes_tells_an_older_node_apart() {
 	assert_eq!(sum.transmitted_bytes, Some(5));
 	sum.add(older);
 	assert_eq!(sum.transmitted_bytes, None);
+	assert_eq!(sum.subscribers, None);
 }
 
 #[test]
@@ -1286,6 +1289,35 @@ fn egress_subscribe_drives_subscriptions_and_viewers() {
 }
 
 #[test]
+fn subscribers_follow_sessions_across_broadcasts_and_retags() {
+	let stats = test_stats();
+	let tier = stats.tier(Tier::default());
+	let info = || SessionInfo::new(Path::from_static("room"));
+	let count = |label| session_snapshot(&stats, &Tier::default(), label).unwrap().subscribers;
+	let a = tier.session(info());
+	let b = tier.session(info());
+	let first = Path::from_static("room/one");
+	let second = Path::from_static("room/two");
+	let _publishing = a.ingress(first.clone()).subscribe();
+	let _request = tier.request(info()).egress(first.clone()).subscribe();
+	let _excluded = b.egress(Path::from_static(".stats/node")).subscribe();
+	assert_eq!(count("room"), Some(0));
+
+	let audio = a.egress(first.clone()).subscribe();
+	let video = a.egress(first.clone()).subscribe();
+	let other = a.egress(second.clone()).subscribe();
+	assert_eq!(count("room"), Some(1));
+	let peer = b.egress(second).subscribe();
+	assert_eq!(count("room"), Some(2));
+	drop((audio, other));
+	assert_eq!(count("room"), Some(2));
+	a.retag(Tier::default(), Path::from_static("new"));
+	assert_eq!((count("room"), count("new")), (Some(1), Some(1)));
+	drop((video, peer));
+	assert_eq!((count("room"), count("new")), (Some(0), Some(0)));
+}
+
+#[test]
 fn distinct_contexts_are_distinct_viewers() {
 	// Two contexts (sessions) subscribing to the same broadcast are two viewers.
 	let stats = test_stats();
@@ -1665,11 +1697,13 @@ async fn only_accepted_datagrams_claim_track_activity_slots() {
 	let second = reader.clone();
 	drop(reader.clone());
 	assert_eq!(session.tracks()[0].egress.subscriptions, 2);
+	assert_eq!(drain(&registry).sessions[0].presence.subscribers, Some(0));
 	assert!(drain(&registry).track_activity.is_empty());
 	assert!(windows.snapshot().unwrap().windows.is_empty());
 
 	let _producer = requests.requested().await.unwrap().accept(Default::default());
 	let report = drain(&registry);
+	assert_eq!(report.sessions[0].presence.subscribers, Some(1));
 	assert_eq!(report.track_activity.len(), 1);
 	let row = &report.track_activity[0];
 	assert_eq!(row.name.as_ref(), "audio");
@@ -1684,6 +1718,7 @@ async fn only_accepted_datagrams_claim_track_activity_slots() {
 	lookup.set_priority(2);
 	assert_eq!(drain(&registry).track_activity[0].active_subscriptions(), 3);
 	drop((reader, second, lookup));
+	assert_eq!(drain(&registry).sessions[0].presence.subscribers, Some(0));
 	assert_eq!(drain(&registry).track_activity[0].subscriptions_ended, 3);
 	assert_eq!(windows.snapshot().unwrap().windows[0].end, Some(Instant::now()));
 }

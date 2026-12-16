@@ -86,7 +86,9 @@ async fn monitor_is_cloneable_without_keeping_the_connection_alive() {
 	let snapshot: Option<moq_tokio::connection::Snapshot> = cloned.snapshot();
 	assert!(snapshot.is_none());
 	assert!(monitor.stats().is_none());
-	assert_eq!(monitor.presence(), moq_net::stats::Presence::default());
+	let presence = monitor.presence();
+	assert_eq!((presence.sessions_started, presence.sessions_ended), (0, 0));
+	assert_eq!(presence.subscribers, None);
 
 	drop(connection);
 	assert!(matches!(

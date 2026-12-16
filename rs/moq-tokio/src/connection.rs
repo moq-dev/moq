@@ -927,6 +927,7 @@ impl State {
 		let mut presence = moq_net::stats::Presence::default();
 		presence.sessions_started = self.connects;
 		presence.sessions_ended = self.ended;
+		presence.subscribers = None;
 		presence
 	}
 
@@ -1015,7 +1016,7 @@ impl Monitor {
 
 	/// Cumulative connects and disconnects of this reconnect loop, the same shape as a relay's
 	/// sessions track: `sessions_started - sessions_ended` is 1 while connected, and a rate is a delta over
-	/// any window.
+	/// any window. The reconnect loop does not measure subscribers.
 	pub fn presence(&self) -> moq_net::stats::Presence {
 		self.state.read().presence()
 	}
@@ -1986,7 +1987,7 @@ impl Connection {
 	pub fn monitor(&self) -> Monitor {
 		Monitor {
 			state: self.state.clone(),
-			last_presence: moq_net::stats::Presence::default(),
+			last_presence: State::default().presence(),
 		}
 	}
 }

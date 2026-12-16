@@ -104,6 +104,8 @@ export const PresenceSchema = zeros({
 	requests: counter,
 	sessions_started: counter,
 	sessions_ended: counter,
+	// Connected sessions with at least one accepted subscription. Older nodes omit this gauge.
+	subscribers: z.optional(count),
 	sent_bytes: counter,
 	received_bytes: counter,
 	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node

@@ -148,7 +148,7 @@
 //! when `moq-stats` owns the drain. All three are off by default, add no demand,
 //! and publish no per-track rows in `moq-stats`.
 //!
-//! Counters are cumulative. A counter going
+//! `Presence::subscribers` is a live gauge. Counters are cumulative. A counter going
 //! backwards across reads means the underlying entry was garbage collected
 //! (see [`Registry::report`]) and re-created. Downstream consumers should
 //! treat decreases as a fresh segment, summing across resets when computing
@@ -457,12 +457,13 @@ impl SessionCounters {
 	fn snapshot(&self, now: Instant) -> (Presence, Activity, bool) {
 		let sessions_failed = self.sessions_failed.snapshot();
 		let sessions_ended = self.sessions_ended.load(Ordering::Acquire);
-		let sessions_started = self.sessions_started.load(Ordering::Relaxed);
-		let (payload, activity, empty) = {
+		let (payload, activity, subscribers, empty) = {
 			let mut bytes = self.bytes();
-			let (payload, activity) = bytes.read(now);
-			(payload, activity, bytes.live.is_empty())
+			let (payload, activity, subscribers) = bytes.read(now);
+			(payload, activity, subscribers, bytes.live.is_empty())
 		};
+		// Each session starts before joining the row. Include every start the walk saw.
+		let sessions_started = self.sessions_started.load(Ordering::Relaxed);
 		let payload = payload.add(self.request_payload.load());
 		let routes = self.routes.snapshot();
 		let mut presence = Presence {
@@ -471,6 +472,7 @@ impl SessionCounters {
 			requests: self.requests.load(Ordering::Relaxed),
 			sessions_started,
 			sessions_ended,
+			subscribers: Some(subscribers),
 			sent_bytes: payload.sent,
 			received_bytes: payload.received,
 			transmitted_bytes: Some(payload.transmitted),
@@ -587,10 +589,11 @@ impl SessionBytes {
 	///
 	/// Every readout samples each session, so how precisely a move is dated depends on
 	/// how often the registry is read, by anyone.
-	fn read(&mut self, now: Instant) -> (Payload, Activity) {
+	fn read(&mut self, now: Instant) -> (Payload, Activity, u64) {
 		let Self { folded, live } = self;
 		let mut live_total = Payload::default();
 		let mut activity = Activity::default();
+		let mut subscribers = 0;
 		for arrival in live.values_mut() {
 			// The last meter removes this entry under this lock before dropping its counters.
 			let traffic = arrival.traffic.upgrade().expect("registered payload");
@@ -602,6 +605,7 @@ impl SessionBytes {
 			}
 			sample.seen = current;
 			if traffic.connected.load(Ordering::Relaxed) {
+				subscribers += u64::from(traffic.subscriptions.load(Ordering::Relaxed) > 0);
 				match sample.moved {
 					Some(moved) if now.saturating_duration_since(moved) < Activity::WINDOW => activity.active += 1,
 					_ => activity.idle += 1,
@@ -609,7 +613,7 @@ impl SessionBytes {
 			}
 			live_total = live_total.add(current.since(arrival.start));
 		}
-		(folded.add(live_total), activity)
+		(folded.add(live_total), activity, subscribers)
 	}
 }
 
@@ -764,6 +768,10 @@ pub struct Presence {
 	pub sessions_started: u64,
 	/// Cumulative sessions disconnected.
 	pub sessions_ended: u64,
+	/// Connected sessions holding at least one accepted egress subscription.
+	/// Absent when a contributing node predates the gauge.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub subscribers: Option<u64>,
 	/// Cumulative payload bytes sent by sessions under this label, each once the peer
 	/// acknowledged it.
 	pub sent_bytes: u64,
@@ -828,6 +836,7 @@ impl Default for Presence {
 			requests: 0,
 			sessions_started: 0,
 			sessions_ended: 0,
+			subscribers: Some(0),
 			sent_bytes: 0,
 			received_bytes: 0,
 			transmitted_bytes: Some(0),
@@ -875,7 +884,7 @@ impl Presence {
 	}
 
 	/// Fold another readout into this one. The peaks are per session, so they take the larger,
-	/// and `transmitted_bytes` is unknown once either side lacks it.
+	/// and optional readings are unknown once either side lacks them.
 	pub fn add(&mut self, other: Presence) {
 		self.sessions_refused.add(other.sessions_refused);
 		self.sessions_failed.add(other.sessions_failed);
@@ -893,10 +902,14 @@ impl Presence {
 		self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
 		self.sent_bytes = self.sent_bytes.saturating_add(other.sent_bytes);
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
-		self.transmitted_bytes = match (self.transmitted_bytes, other.transmitted_bytes) {
-			(Some(a), Some(b)) => Some(a.saturating_add(b)),
-			_ => None,
-		};
+		self.subscribers = self
+			.subscribers
+			.zip(other.subscribers)
+			.map(|(a, b)| a.saturating_add(b));
+		self.transmitted_bytes = self
+			.transmitted_bytes
+			.zip(other.transmitted_bytes)
+			.map(|(a, b)| a.saturating_add(b));
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
 		self.routes.add(other.routes);
@@ -2360,6 +2373,8 @@ struct PayloadCounters {
 	transmitted: AtomicU64,
 	/// A connected session that has not ended: its [`Activity`] counts. Requests never set it.
 	connected: AtomicBool,
+	/// Accepted egress subscriptions move with this session across label and tier changes.
+	subscriptions: AtomicUsize,
 }
 
 impl PayloadCounters {
@@ -2596,14 +2611,14 @@ impl Session {
 				let Some(source) = source.upgrade() else { return false };
 				source.sample_on(&current, false)
 			});
-		if let (Some(old), Some(new), Some(payload)) = (&current.presence, &presence, &inner.traffic.payload) {
-			let (cut, sample) = old.bytes().leave(payload);
-			new.bytes().join(payload, cut, sample);
-		}
 		if inner.connected
 			&& let Some(presence) = &presence
 		{
 			presence.sessions_started.fetch_add(1, Ordering::Relaxed);
+		}
+		if let (Some(old), Some(new), Some(payload)) = (&current.presence, &presence, &inner.traffic.payload) {
+			let (cut, sample) = old.bytes().leave(payload);
+			new.bytes().join(payload, cut, sample);
 		}
 		if let Some(presence) = &presence {
 			// Slots still held count on the new tier, but not the old tier's history.
@@ -2739,6 +2754,9 @@ impl Session {
 			}
 		});
 		viewer.subscriptions += 1;
+		if let Some(payload) = &inner.traffic.payload {
+			payload.subscriptions.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// Release one active egress subscription to `path`. The last bumps
@@ -2748,6 +2766,9 @@ impl Session {
 		let mut viewers = inner.viewers.lock().unwrap_or_else(PoisonError::into_inner);
 		let Some(viewer) = viewers.get_mut(path) else { return };
 		viewer.subscriptions -= 1;
+		if let Some(payload) = &inner.traffic.payload {
+			payload.subscriptions.fetch_sub(1, Ordering::Relaxed);
+		}
 		if viewer.subscriptions == 0
 			&& let Some(viewer) = viewers.remove(path)
 		{
@@ -3532,18 +3553,27 @@ impl Scope {
 
 	/// A datagram reader can join before the publisher accepts the track.
 	pub(crate) fn datagram_activity(&self) -> Option<DatagramActivity> {
+		if !matches!(self.side, Side::Publisher) {
+			return None;
+		}
+		let counters = self.counters();
+		let subscriber = counters
+			.as_ref()
+			.and_then(|_| self.session.inner.as_ref()?.traffic.payload.clone());
 		let metered = self
 			.activity_name()
-			.and_then(|name| Some((TrackReader::new(name), self.counters()?)));
+			.zip(counters)
+			.map(|(name, counters)| (TrackReader::new(name), counters));
 		#[cfg(feature = "_relay")]
 		let observed = self.reader();
-		#[cfg(not(feature = "_relay"))]
-		metered.as_ref()?;
-		#[cfg(feature = "_relay")]
-		if metered.is_none() {
+		if metered.is_none() && subscriber.is_none() {
+			#[cfg(feature = "_relay")]
 			observed.as_ref()?;
+			#[cfg(not(feature = "_relay"))]
+			return None;
 		}
 		Some(DatagramActivity {
+			subscriber,
 			metered,
 			#[cfg(feature = "_relay")]
 			observed,
@@ -3703,6 +3733,7 @@ impl Drop for Subscription {
 
 /// Holds the tier until the reader leaves, even if its session changes tier.
 pub(crate) struct DatagramActivity {
+	subscriber: Option<Arc<PayloadCounters>>,
 	metered: Option<(TrackReader, Arc<TierCounters>)>,
 	#[cfg(feature = "_relay")]
 	observed: Option<Reader>,
@@ -3710,6 +3741,9 @@ pub(crate) struct DatagramActivity {
 
 impl DatagramActivity {
 	pub(crate) fn open(&mut self) -> bool {
+		if let Some(payload) = &self.subscriber {
+			payload.subscriptions.fetch_add(1, Ordering::Relaxed);
+		}
 		let metered = self
 			.metered
 			.as_mut()
@@ -3719,10 +3753,13 @@ impl DatagramActivity {
 			reader.open();
 			return true;
 		}
-		metered
+		metered || self.subscriber.is_some()
 	}
 
 	pub(crate) fn close(self) {
+		if let Some(payload) = self.subscriber {
+			payload.subscriptions.fetch_sub(1, Ordering::Relaxed);
+		}
 		if let Some((reader, counters)) = self.metered {
 			reader.close(&counters);
 		}

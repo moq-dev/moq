@@ -4240,6 +4240,42 @@ mod tests {
 		assert!(row.subscriber.drift.is_empty());
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn bucket_counts_a_publisher_watching_two_broadcasts_once() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let (_, stats) = announced(&origin).await;
+		let tier = producer.registry().tier(Tier::default());
+		let session = || tier.session(moq_net::stats::SessionInfo::new(Path::from_static("room")));
+		let a = session();
+		let b = session();
+		let data = produce_origin().with_stats(a.clone());
+		let mut sources = Vec::new();
+		let mut readers = Vec::new();
+		for path in ["room/one", "room/two"] {
+			let source = data.route(path, Default::default()).unwrap();
+			let track = source.broadcast().create_track("audio", timed()).unwrap();
+			let broadcast = data.consume().with_stats(a.clone()).request(path, None).await.unwrap();
+			readers.push(broadcast.track("audio").unwrap().subscribe(None).await.unwrap());
+			sources.push((source, track));
+		}
+		let check = async |want| {
+			drive_tick().await;
+			let frame = read_bucket(&stats, "room").await;
+			let row = &frame.tiers[""];
+			assert_eq!(row.labels["room"].active(), 2);
+			assert_eq!(row.labels["room"].subscribers, Some(want));
+			assert_eq!(row.sessions.subscribers, Some(want));
+		};
+		check(1).await;
+		let broadcast = data.consume().with_stats(b).request("room/two", None).await.unwrap();
+		let second = broadcast.track("audio").unwrap().subscribe(None).await.unwrap();
+		check(2).await;
+		drop(readers);
+		check(1).await;
+		drop(second);
+		check(0).await;
+	}
+
 	/// A bucket's track carries only its own paths and labels, and there are no
 	/// per-tier tracks.
 	#[tokio::test(start_paused = true)]

@@ -360,6 +360,7 @@ impl Mergeable for Presence {
 	/// A departed relay's sessions are gone.
 	fn retire(mut self) -> Self {
 		close(self.sessions_started, &mut self.sessions_ended);
+		self.subscribers = Some(0);
 		self
 	}
 
@@ -3055,6 +3056,7 @@ mod tests {
 			let mut presence = Presence::default();
 			presence.sessions_started = started;
 			presence.sessions_ended = ended;
+			presence.subscribers = Some(started - ended);
 			presence
 		};
 		let node = merged.nodes.get_mut(&key).expect("node");

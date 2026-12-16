@@ -140,7 +140,10 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
-	// A node that predates the transmitted counter leaves it absent, apart from a counted zero.
+	// A node that predates a reading leaves it absent, distinct from a measured zero.
+	expect(PresenceSchema.parse({}).subscribers).toBeUndefined();
+	expect(PresenceSchema.parse({ subscribers: 0 }).subscribers).toBe(0);
+	expect(PresenceSchema.parse({ subscribers: 2 }).subscribers).toBe(2);
 	expect(PresenceSchema.parse({}).transmitted_bytes).toBeUndefined();
 	expect(PresenceSchema.parse({ transmitted_bytes: 0 }).transmitted_bytes).toBe(0);
 	// The pre-rename spellings are neither read nor kept.

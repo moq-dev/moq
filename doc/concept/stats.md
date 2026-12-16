@@ -505,7 +505,7 @@ absent until it has data.
 ```json
 {
   "acme": {
-    "requests": 3, "sessions_started": 12, "sessions_ended": 10,
+    "requests": 3, "sessions_started": 12, "sessions_ended": 10, "subscribers": 1,
     "sent_bytes": 1048576, "received_bytes": 524288, "transmitted_bytes": 1064960,
     "sessions_refused": { "refused": 0, "unavailable": 0, "request": 0, "forbidden": 0, "membership": 0, "expired": 0 },
     "sessions_failed": { "idle_timeout": 1, "transport": 0, "application": 0, "expired": 0 },
@@ -529,8 +529,11 @@ bucket or node on the tier for its totals. A session moved to a new tier ends on
 on the new. `sent_bytes` and `received_bytes` count the payload this node sent
 to and received from those sessions and HTTP requests, the same bytes a
 bucket's `paths` count. A changed label moves later presence and bytes; bytes
-before the change remain under the old label. Older readers ignore these fields
-and newer readers default missing fields to zero.
+before the change remain under the old label.
+
+Use `subscribers` for the number of connected sessions with an accepted stream or
+datagram subscription right now. A session watching several broadcasts counts
+once, even if it also publishes. Older nodes omit this gauge.
 
 `sent_bytes` counts acknowledged payload. On native QUIC, a delayed
 acknowledgment can still add to this counter while a stream reset settles.
@@ -676,22 +679,27 @@ rather than in `rewritten`. On moq-lite-07 a route change updates a broadcast
 in place: the broadcast's `announces_started` and `announces_ended` count it
 coming and going, not its routes changing.
 
-### Counters
+### Counters and gauges
+
+Read `subscribers` directly from the latest presence, label or totals row.
+It can fall when a session stops watching. A decrease in this gauge does
+not reset any counters.
 
 Every counter is a cumulative, monotonic unsigned integer. A rate is the
 difference between two frames divided by the time between them, and a live
-count is started minus ended. A frame never shows ended above started.
+count from paired counters is started minus ended. A frame never shows ended above started.
 
 A new identity starts every counter from zero, so a reader summing a node over
 time adds each identity's counters rather than diffing across them. Within one
-identity the totals never go down. A bucket's path or label counter going **down**
+identity the cumulative totals never go down. A bucket's path or label counter going **down**
 means the entry was dropped and re-created, and a presence or prefix counter going down
 means the track was held again. Treat it as the start of a fresh segment
 rather than a negative rate. On a route whose identity a session minted (an older relay, or
 a session older than moq-lite 07), a counter going down also means the node restarted.
 
-A reader ignores unknown fields, so a newer relay can add counters, and
-defaults a missing field to zero, so it can read an older relay.
+Ignore unknown fields from newer relays. On older relays, a missing
+`subscribers` or `transmitted_bytes` means the value is unknown. Other
+missing counters default to zero.
 
 ## Encoding
 
