@@ -428,7 +428,9 @@ impl<T: Transport> Run<T> {
 	/// records moved since the last one: the driver wakes then even if nothing else would, so
 	/// the last bytes of a burst are counted and an idle connection runs no timer.
 	fn publish_wire(&mut self, now: Instant, moved: bool) -> Option<Instant> {
-		self.socket.as_ref()?;
+		if !self.inner.wire.counts_bytes() {
+			return None;
+		}
 		self.wire_stale |= moved;
 		if !self.wire_stale {
 			return None;
@@ -481,7 +483,9 @@ impl<T> Run<T> {
 	fn read_wire(&mut self, now: Instant) {
 		self.wire_read = Some(now);
 		self.wire_stale = false;
-		if let Some(bytes) = self.socket.as_ref().and_then(|socket| socket.bytes()) {
+		if self.inner.wire.counts_bytes()
+			&& let Some(bytes) = self.socket.as_ref().and_then(|socket| socket.bytes())
+		{
 			self.inner.wire.set_sent_bytes(bytes.sent);
 			self.inner.wire.set_received_bytes(bytes.received);
 		}

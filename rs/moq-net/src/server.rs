@@ -198,8 +198,13 @@ impl Server {
 	fn stat_tagged_origins(
 		&self,
 		allocator: &crate::bandwidth::Allocator,
+		session: &Transport,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
-		let egress = self.stats.clone().with_audience(allocator.audience());
+		let egress = self
+			.stats
+			.clone()
+			.with_audience(allocator.audience())
+			.with_wire(session.wire());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
@@ -226,7 +231,7 @@ impl Server {
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
-		let (publish, subscribe) = self.stat_tagged_origins(&allocator);
+		let (publish, subscribe) = self.stat_tagged_origins(&allocator, &session);
 
 		// We report what the transport actually measures; a server never
 		// advertises a request Path or Role. Versions without a Setup Stream have
@@ -820,7 +825,7 @@ impl PausedIetf {
 		} = self;
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
 		let allocator = server.allocator();
-		let (publish, subscribe) = server.stat_tagged_origins(&allocator);
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator, &session);
 		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back

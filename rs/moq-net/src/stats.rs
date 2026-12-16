@@ -99,8 +99,8 @@
 //!   since a presence track rebases `wire_*` to its hold but not this. It is `None` on a readout
 //!   that sums a node too old to report it, since overhead from part of the sessions behind
 //!   `wire_tx` would read as overhead; take overhead only from a readout where it is `Some`.
-//!   Datagrams count in both as the transport takes them, and payload of a context no wire
-//!   counter reports, such as an HTTP request, counts only in `sent_bytes`.
+//!   Datagrams count in both as the transport takes them, and payload on a connection without
+//!   byte counters or an HTTP request counts only in `sent_bytes`.
 //! * `sessions_started` / `sessions_ended` ([`Presence`]): cumulative count of
 //!   sessions connected/disconnected under a label on this tier.
 //!   Driven by [`Handle::session`] (the [`Session`] context); a
@@ -1423,6 +1423,7 @@ impl Registry {
 		Meter {
 			counters: self.entry(path, &Path::empty(), tier),
 			account: None,
+			connection_bytes: None,
 			side: Side::Publisher,
 			delegated: false,
 			group: false,
@@ -1817,6 +1818,7 @@ impl Handle {
 				wire: Mutex::new(Vec::new()),
 			}))),
 			audience: None,
+			connection_bytes: None,
 		}
 	}
 }
@@ -1965,6 +1967,9 @@ pub struct Session {
 	/// allocator tells apart from other readers (see [`crate::track::Audience`]). Rides along here because this context
 	/// already reaches every handle a session reads through, counted or not.
 	audience: Option<crate::track::Audience>,
+	/// A client can reuse the same context for connections with different byte counters.
+	/// Unbound scopes follow the counters registered directly through [`Session::wire`].
+	connection_bytes: Option<bool>,
 }
 
 /// Which peak a [`Session::hold`] raises.
@@ -2151,6 +2156,12 @@ impl Drop for Carried {
 }
 
 impl Session {
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn with_wire(mut self, wire: Option<crate::transport::Wire>) -> Self {
+		self.connection_bytes = Some(wire.is_some_and(|wire| wire.counts_bytes()));
+		self
+	}
+
 	/// This context with the subscriptions read through it counted in `audience`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
@@ -2177,7 +2188,7 @@ impl Session {
 		let Some(sources) = inner.registry.sources() else {
 			return Wire::default();
 		};
-		inner.traffic.wired.store(true, Ordering::Relaxed);
+		inner.traffic.wired.store(counters.counts_bytes(), Ordering::Relaxed);
 		let source = Arc::new(WireInner {
 			session: inner.clone(),
 			counters,
@@ -2521,6 +2532,7 @@ impl Drop for SessionInner {
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
 	account: Option<Arc<Account>>,
+	connection_bytes: Option<bool>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
@@ -2535,6 +2547,7 @@ impl Clone for Meter {
 		Self {
 			counters: self.counters.clone(),
 			account: self.account.clone(),
+			connection_bytes: self.connection_bytes,
 			side: self.side,
 			delegated: self.delegated,
 			group: false,
@@ -2741,7 +2754,9 @@ impl Meter {
 			return;
 		}
 		if let Some(account) = &self.account
-			&& account.traffic.wired.load(Ordering::Relaxed)
+			&& self
+				.connection_bytes
+				.unwrap_or_else(|| account.traffic.wired.load(Ordering::Relaxed))
 		{
 			account.traffic.record(|payload| {
 				payload.transmitted.fetch_add(n, Ordering::Relaxed);
@@ -3069,6 +3084,7 @@ impl Scope {
 		Meter {
 			counters,
 			account,
+			connection_bytes: self.session.connection_bytes,
 			side: self.side,
 			delegated: self.billed,
 			group: false,

@@ -213,6 +213,53 @@ fn presence_transmitted_bytes_tells_an_older_node_apart() {
 	assert_eq!(sum.transmitted_bytes, None);
 }
 
+#[test]
+fn credit_only_counters_exclude_payload_from_wire_overhead() {
+	let registry = test_stats();
+	let session = registry
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let wire = crate::transport::Wire::without_bytes();
+	let _wire = session.wire(wire.clone());
+	wire.set_sent_bytes(13);
+	wire.set_received_bytes(17);
+	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
+	let us = std::time::Duration::from_micros;
+	wire.set_credit_stalls(2, us(30));
+	wire.set_credit_held(us(40), us(10));
+	session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+	let report = drain(&registry);
+	let row = &report.sessions[0].presence;
+	assert_eq!((row.credit_stalls, row.credit_stalled_us), (2, 30));
+	assert_eq!((row.credit_held_readers_us, row.credit_held_evicted_us), (40, 10));
+	assert_eq!(row.sent_bytes, 7);
+	assert_eq!((row.wire_tx, row.wire_rx, row.transmitted_bytes), (0, 0, Some(0)));
+}
+
+#[test]
+fn shared_context_pairs_payload_with_its_own_connection() {
+	for measured_first in [true, false] {
+		let registry = test_stats();
+		let session = registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(Path::from_static("root")));
+		let measured = counters(11, 0);
+		let credit = crate::transport::Wire::without_bytes();
+		let publisher = session.clone().with_wire(Some(measured.clone()));
+		let other = session.clone().with_wire(Some(credit.clone()));
+		let _guards = if measured_first {
+			[session.wire(measured), session.wire(credit)]
+		} else {
+			[session.wire(credit), session.wire(measured)]
+		};
+		publisher.egress(Path::from_static("demo")).meter().bytes(5);
+		other.egress(Path::from_static("demo")).meter().bytes(7);
+		let report = drain(&registry);
+		let row = &report.sessions[0].presence;
+		assert_eq!((row.wire_tx, row.sent_bytes, row.transmitted_bytes), (11, 12, Some(5)));
+	}
+}
+
 /// Payload counts as transmitted only on a context a wire counter reports, so a label that
 /// also serves requests, which have none, never reads their payload as missing overhead.
 #[test]

@@ -123,9 +123,8 @@ pub struct Stats {
 
 	/// Total bytes sent over the connection, including retransmissions and overhead.
 	///
-	/// A transport that exposes a wire but has no byte count of its own, such as a WebSocket
-	/// where the platform cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
-	/// samples sees no bytes moved, which grades the same as an absent counter.
+	/// Both byte totals are `None` when the transport cannot measure them, even if it
+	/// reports credit stalls. A measured idle connection can report `Some(0)`.
 	///
 	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
 	/// diffs samples detects the reset only when the new count is lower, so one interval can
@@ -1316,11 +1315,12 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::I
 	// Metrics first: a transport that polls its byte counts refreshes its wire while reading them.
 	let metrics = session.metrics();
 	let wire = session.wire();
+	let bytes = wire.as_ref().filter(|wire| wire.counts_bytes());
 	Stats {
 		rtt: metrics.rtt(),
 		estimated_send_rate: metrics.estimated_send_rate(),
-		bytes_sent: wire.as_ref().map(crate::transport::Wire::sent_bytes),
-		bytes_received: wire.as_ref().map(crate::transport::Wire::received_bytes),
+		bytes_sent: bytes.map(crate::transport::Wire::sent_bytes),
+		bytes_received: bytes.map(crate::transport::Wire::received_bytes),
 		bytes_lost: metrics.bytes_lost(),
 		packets_sent: metrics.packets_sent(),
 		packets_received: metrics.packets_received(),

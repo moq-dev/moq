@@ -326,11 +326,16 @@ impl Client {
 		&self,
 		peer_node: crate::Hop,
 		allocator: &crate::bandwidth::Allocator,
+		session: &Transport,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
 			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
-		let egress = self.stats.clone().with_audience(allocator.audience());
+		let egress = self
+			.stats
+			.clone()
+			.with_audience(allocator.audience())
+			.with_wire(session.wire());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
@@ -352,7 +357,7 @@ impl Client {
 		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
-		let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+		let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -474,7 +479,7 @@ impl Client {
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
 				let allocator = self.allocator();
-				let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+				let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.

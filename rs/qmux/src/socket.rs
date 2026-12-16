@@ -29,8 +29,9 @@ pub trait SocketStats: Send + Sync + 'static {
 
 	/// Bytes the connection has carried since it opened, if the transport counts them.
 	///
-	/// Cumulative, so a later read never reports less. TCP counts the payload above it, so a
-	/// TLS session includes its TLS records and a WebSocket one its framing.
+	/// A session checks once at startup. Returning `None` then disables byte accounting for
+	/// that session. Totals never decrease. TCP counts the payload above it, including TLS
+	/// records and WebSocket framing.
 	fn bytes(&self) -> Option<SocketBytes> {
 		None
 	}

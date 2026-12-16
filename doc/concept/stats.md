@@ -536,9 +536,9 @@ UDP bytes, including retransmissions and transport overhead. The transport
 updates a connection's counters as it sends and receives, and a stats tick reads
 them without polling the session or activating its periodic sampler. A retag
 flushes the old tier and label first; closing a session records its final delta.
-An embedder creates a `transport::Wire`, registers it with `stats::Session::wire`,
-records its connection's cumulative totals on it, and holds the returned guard.
-Dropping the guard records the final reading.
+Register a `transport::Wire` with `stats::Session::wire` and record cumulative
+totals on it. Use `Wire::without_bytes()` if you cannot measure transport bytes.
+Hold the guard until the final reading.
 `moq-srt` fills one per connection through the `wire` field of its `Import` and
 `Export`: SRT packet bytes, headers and retransmits included, without IP and
 UDP, refreshed every 250 ms and once more when the connection ends.
@@ -548,8 +548,9 @@ A qmux session over TCP, which is every WebSocket session, counts the kernel's
 framing and TCP retransmits, and excludes TCP and IP headers. `wire_rx` is the
 bytes TCP delivered, so a peer's duplicate retransmissions are not counted. The
 session copies them at most four times a second, and once more when it ends.
-Only Linux (4.19 or later) reports them: a session on another platform, or on a
-socket the relay holds no handle for, contributes zero.
+Only Linux (4.19 or later) reports them. Without socket byte counts, qmux still
+reports credit but contributes zero to `wire_tx`, `wire_rx` and `transmitted_bytes`.
+Overhead then covers only connections with byte counts.
 
 Other unsupported transports, including browsers, contribute zero. Unavailable
 counters are never estimated from payload. Readers default missing wire fields

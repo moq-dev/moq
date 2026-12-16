@@ -639,6 +639,26 @@ async fn stats_reads_prime_the_sampler() {
 	}
 }
 
+#[kio::test]
+async fn credit_only_stats_leave_byte_totals_unknown() {
+	for &version in Version::ALL {
+		let setup = if version.alpn() == ALPN_LITE {
+			mock_server_setup(version)
+		} else {
+			Vec::new()
+		};
+		let mut fake = FakeSession::new(Some(version.alpn()), setup);
+		let wire = crate::transport::Wire::without_bytes();
+		wire.set_credit_stalls(2, std::time::Duration::from_millis(3));
+		Arc::get_mut(&mut fake.state).unwrap().wire = wire;
+		let client = Client::new().with_versions(version.into());
+		let (session, _driver) = client.connect(kio::clock::now(), fake).await.unwrap();
+		let stats = session.stats();
+		assert_eq!(stats.credit_stalls, Some(2));
+		assert_eq!((stats.bytes_sent, stats.bytes_received), (None, None));
+	}
+}
+
 // Sampling stops when the supervisor ends, but `stats()` keeps serving its
 // cell, so the last thing the supervisor does is take a final snapshot.
 // Without one, "what did that session move?" asked at teardown answers with

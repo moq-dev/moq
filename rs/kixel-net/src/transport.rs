@@ -27,10 +27,12 @@ pub enum Address {
 /// Clones share the counters, so stats read them without polling the session or keeping the
 /// connection alive, and the final totals stay readable after it closes. Each counter is
 /// independent: a transport records the ones it tracks, and the rest stay zero.
+/// Use [`Wire::without_bytes`] when the transport cannot measure byte totals so stats
+/// exclude its payload from wire overhead calculations.
 ///
 /// A transport whose counts live outside it, such as a TCP socket's in the kernel, builds its
 /// counters with [`Wire::from_source`] instead of pushing them as it carries traffic.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Wire(std::sync::Arc<WireCounters>);
 
 /// Reads a connection's counters on demand, for a transport that cannot cheaply push them as
@@ -48,12 +50,11 @@ pub trait WireSource: Send + Sync + 'static {
 
 #[derive(Default)]
 struct WireCounters {
+	bytes: Option<ByteCounters>,
 	/// Dropped with the last clone of the counters, so a source must not hold its connection
 	/// open past the connection's own end. Locked across each refresh: a source's setters are
 	/// plain stores, so two overlapping refreshes could leave an older reading over a newer one.
 	source: Option<std::sync::Mutex<Box<dyn WireSource>>>,
-	sent_bytes: std::sync::atomic::AtomicU64,
-	received_bytes: std::sync::atomic::AtomicU64,
 	credit_stalls: std::sync::atomic::AtomicU64,
 	credit_stalled_us: std::sync::atomic::AtomicU64,
 	credit_held_readers_us: std::sync::atomic::AtomicU64,
@@ -61,6 +62,12 @@ struct WireCounters {
 	lost_bytes: std::sync::atomic::AtomicU64,
 	cwnd_blocked_us: std::sync::atomic::AtomicU64,
 	pacing_blocked_us: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct ByteCounters {
+	sent: std::sync::atomic::AtomicU64,
+	received: std::sync::atomic::AtomicU64,
 }
 
 /// A duration in whole microseconds, saturating.
@@ -72,21 +79,41 @@ impl std::fmt::Debug for WireCounters {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("WireCounters")
 			.field("sourced", &self.source.is_some())
-			.field("sent_bytes", &self.sent_bytes)
-			.field("received_bytes", &self.received_bytes)
+			.field("bytes", &self.bytes)
 			.finish_non_exhaustive()
+	}
+}
+
+impl Default for Wire {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
 impl Wire {
 	/// Create counters that start at zero.
 	pub fn new() -> Self {
-		Self::default()
+		Self(std::sync::Arc::new(WireCounters {
+			bytes: Some(ByteCounters::default()),
+			..Default::default()
+		}))
+	}
+
+	/// Create counters for a transport that tracks credit or congestion but has no byte totals.
+	/// Its zero byte readings must be excluded from wire overhead calculations.
+	pub fn without_bytes() -> Self {
+		Self(Default::default())
+	}
+
+	/// Whether the sent and received byte totals are measured, even when both are zero.
+	pub fn counts_bytes(&self) -> bool {
+		self.0.bytes.is_some()
 	}
 
 	/// Create counters that start at zero and that `source` refreshes whenever stats read them.
 	pub fn from_source(source: impl WireSource) -> Self {
 		Self(std::sync::Arc::new(WireCounters {
+			bytes: Some(ByteCounters::default()),
 			source: Some(std::sync::Mutex::new(Box::new(source))),
 			..Default::default()
 		}))
@@ -105,22 +132,32 @@ impl Wire {
 
 	/// The bytes sent so far, including transport framing and retransmissions.
 	pub fn sent_bytes(&self) -> u64 {
-		self.0.sent_bytes.load(std::sync::atomic::Ordering::Relaxed)
+		self.0
+			.bytes
+			.as_ref()
+			.map_or(0, |bytes| bytes.sent.load(std::sync::atomic::Ordering::Relaxed))
 	}
 
 	/// The bytes received so far, including transport framing.
 	pub fn received_bytes(&self) -> u64 {
-		self.0.received_bytes.load(std::sync::atomic::Ordering::Relaxed)
+		self.0
+			.bytes
+			.as_ref()
+			.map_or(0, |bytes| bytes.received.load(std::sync::atomic::Ordering::Relaxed))
 	}
 
-	/// Record the cumulative bytes sent so far.
+	/// Record the cumulative bytes sent so far. Ignored for [`Self::without_bytes`].
 	pub fn set_sent_bytes(&self, total: u64) {
-		self.0.sent_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+		if let Some(bytes) = &self.0.bytes {
+			bytes.sent.store(total, std::sync::atomic::Ordering::Relaxed);
+		}
 	}
 
-	/// Record the cumulative bytes received so far.
+	/// Record the cumulative bytes received so far. Ignored for [`Self::without_bytes`].
 	pub fn set_received_bytes(&self, total: u64) {
-		self.0.received_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+		if let Some(bytes) = &self.0.bytes {
+			bytes.received.store(total, std::sync::atomic::Ordering::Relaxed);
+		}
 	}
 
 	/// The sent bytes declared lost so far, part of [`Self::sent_bytes`].
