@@ -403,12 +403,12 @@ pub enum Error {
 	#[error("unknown ALPN: {0}")]
 	UnknownAlpn(String),
 
-	/// The producer was dropped without finishing or aborting, so the content is incomplete,
+	/// The producer was dropped without finishing, so the content is incomplete,
 	/// with no cause to report. A track's reader sees it only when no request handler can serve
 	/// the track again, when the producer that served such a request drops too before another
 	/// reader joins, or when the next producer could not continue it (a JSON log or window): a
 	/// track nobody wants ends cleanly when its last producer drops.
-	#[error("dropped without a finish or abort")]
+	#[error("dropped without finishing")]
 	Dropped,
 
 	/// The handle was already closed by this side.
@@ -633,7 +633,7 @@ impl From<&Error> for SessionError {
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
 			Error::StreamCredit | Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
-			// A producer dropped without an end is a bug here, so it is never given a meaning.
+			// A local drop has no dedicated wire code.
 			Error::Dropped => Self::Internal,
 		}
 	}
@@ -682,7 +682,7 @@ impl From<&Error> for StreamError {
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
 			// No stream code says so: a fault on our own side.
 			Error::StreamCredit | Error::InvalidRange | Error::Encode(_) => Self::Internal,
-			// A producer dropped without an end is a bug here, so it is never given a meaning.
+			// A local drop has no dedicated wire code.
 			Error::Dropped => Self::Internal,
 		}
 	}

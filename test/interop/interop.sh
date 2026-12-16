@@ -2901,12 +2901,12 @@ run_passes() {
 
 # Report dropped producers even when the case that lost the end passed.
 check_unfinished() {
-    local unfinished log
-    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
+    local unfinished log warning='track::Producer dropped without finish()'
+    unfinished=$(grep -rlF --include='*.log' "$warning" "$HARNESS_RUN" || true)
     if [[ -n "$unfinished" ]]; then
         while IFS= read -r log; do
-            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
-            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
+            echo "  FAIL  $warning in $log"
+            record fail case="unfinished producer" version=all log="$log" detail="$warning"
         done <<<"$unfinished"
         overall=1
     fi

@@ -457,8 +457,8 @@ impl Session {
 	/// transport acknowledged them, then closes the transport. Lite-05 and newer also wait for the subscriber to receive a subscription's tail.
 	/// Older Lite versions and IETF wait only for transport ACKs. Returns
 	/// [`Error::Timeout`] if that takes longer than one second, closing anyway, or
-	/// the session's terminal error if it ended some other way first. A track that
-	/// is still live never finishes, so finish or abort tracks before closing.
+	/// the session's terminal error if it ended some other way first. Before closing,
+	/// finish each live track or drop all its producer handles.
 	///
 	/// Both protocols withdraw this session's announcements and wait for their
 	/// delivery.

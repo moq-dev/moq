@@ -2170,9 +2170,8 @@ async fn json_window_demand() {
 
 /// A demand handle waits without the producer, and fails once the track is gone.
 ///
-/// A raw track's `finish` keeps its handle open for a later `abort`, so its track ends when the
-/// handle is released; a media producer's `finish` hands it to the broadcast, so its track ends
-/// when the broadcast does.
+/// After `finish`, demand stays open until the raw track handle is released or, for a media
+/// track handed to the broadcast, until the broadcast closes.
 #[tokio::test]
 async fn demand_handle_outlives_finish() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -5980,8 +5979,7 @@ async fn assert_left<const N: usize>(readers: [Arc<MoqTrackConsumer>; N]) {
 	}
 }
 
-/// Each reader ends without a cause, as a handle released before its finish or abort leaves it:
-/// `Dropped`, which keeps `Unroutable` for a route losing the content.
+/// Releasing an unfinished producer while the broadcast stays open gives each reader `Dropped`.
 async fn assert_released<const N: usize>(readers: [Arc<MoqTrackConsumer>; N]) {
 	for reader in readers {
 		let read = kio::clock::timeout(TIMEOUT, reader.read_frame()).await;
@@ -6841,9 +6839,8 @@ async fn server_client_run_end_draft22() {
 	server_client_run_end("moq-transport-22").await;
 }
 
-/// Finishing content and withdrawing a run are distinct from aborting an open track, and a
-/// follower picks up the next run by announcement over every protocol. The aborted track keeps
-/// the error its wire carries, so readers follow runs by lifecycle, not by error kind.
+/// Finished media ends cleanly. Withdrawing the broadcast ends the unfinished track with
+/// a protocol-specific error. The follower finds the next run through its announcement.
 async fn server_client_run_end(version: &str) {
 	// Server side: bind, set a publish origin, accept incoming sessions.
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());

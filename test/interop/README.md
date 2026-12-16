@@ -143,8 +143,7 @@ passing as a slow cell, even when the idle-out lands after its cell finished. Th
 check covers runs built from this checkout; the wire-compat lanes, which swap in
 released relays and clients, skip it. The same runs also fail for a publisher still
 up 10 s after its stop (the CLI imports with `--linger 0s`, so it closes on EOF),
-and for any log line saying a `track::Producer` was dropped without `finish()` or
-`abort()`.
+and for any log line saying a `track::Producer` was dropped without `finish()`.
 
 Whenever the browser subscriber is in the run, the matrix ends with a close-code
 case: Chromium dials the relay with a token its public rules refuse, and

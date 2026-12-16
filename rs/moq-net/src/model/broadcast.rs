@@ -603,8 +603,8 @@ impl Producer {
 	/// End the broadcast for good, whether or not other clones are still alive.
 	///
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
-	/// with [`Error::Closed`]. Tracks already handed out carry on and end with their
-	/// own finish or abort. Every later [`Consumer::track`], and every name reserved or
+	/// with [`Error::Closed`]. Tracks already handed out carry on until their producers
+	/// finish them or drop the last handle. Every later [`Consumer::track`], and every name reserved or
 	/// still queued for a handler, answers [`StreamError::Unroutable`](crate::StreamError::Unroutable): the same answer an
 	/// origin gives for a path nobody publishes. A request a [`Requests`] already took is
 	/// left for that handler to answer.
