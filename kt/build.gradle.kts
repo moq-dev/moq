@@ -22,7 +22,7 @@ plugins {
     id("com.vanniktech.maven.publish") version "0.37.0" apply false
     // Generates the KDoc HTML that `:moq` ships as its javadoc jar. Declared once
     // here (see the header note) so the module can request it by id.
-    id("org.jetbrains.dokka") version "2.3.0" apply false
+    id("org.jetbrains.dokka") version "2.3.1" apply false
 }
 
 allprojects {
