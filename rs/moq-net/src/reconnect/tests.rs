@@ -107,7 +107,7 @@ async fn handshake_client(
 
 /// The next action that is neither a wait nor [`Action::Established`], sleeping on the
 /// simulated clock meanwhile.
-async fn next<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
+async fn next<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
 	machine: &mut Reconnect<A, E>,
 ) -> Action<A, E> {
 	loop {
@@ -119,7 +119,7 @@ async fn next<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failu
 }
 
 /// The next action that is not a wait, sleeping on the simulated clock meanwhile.
-async fn next_any<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
+async fn next_any<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
 	machine: &mut Reconnect<A, E>,
 ) -> Action<A, E> {
 	let mut sleep: Option<kio::clock::Sleep> = None;
@@ -2078,6 +2078,73 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
 		}
 	}
+}
+
+#[kio::test]
+async fn direct_url_ignores_tokens_and_leaves_dials_unclaimed() {
+	let dials = Dials::<TestError>::new();
+	let mut policy = Reconnect::direct(Config::default(), vec![url("tcp://peer:1/")], kio::clock::now())
+		.unwrap()
+		.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()]))
+		.with_dials(dials.clone());
+
+	assert!(dials.claim());
+	assert!(matches!(next(&mut policy).await, Action::Dial(a) if a.auth.is_none()));
+}
+
+#[kio::test]
+async fn direct_walk_fails_fast_by_default() {
+	let mut policy = Reconnect::<_, TestError>::direct(Config::default(), vec![1, 2], kio::clock::now()).unwrap();
+	for target in [1, 2] {
+		assert!(matches!(next(&mut policy).await, Action::Dial(a) if *a.target() == target));
+		policy.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	}
+	assert!(matches!(next(&mut policy).await, Action::Done(Err(_))));
+}
+
+#[kio::test]
+async fn direct_restart_ignores_redirect_and_fallback() {
+	let mut policy = Reconnect::<_, TestError>::direct(Config::default(), vec![1], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	let (client, server) = handshake().await;
+	policy.connected(kio::clock::now(), client);
+	policy.fallback(kio::clock::now());
+	assert!(matches!(next_any(&mut policy).await, Action::Established(_)));
+	assert!(matches!(
+		policy.poll(kio::clock::now(), &kio::Waiter::noop()),
+		Action::Wait(None)
+	));
+	server
+		.goaway(goaway::Goaway::redirect("https://other.example/"))
+		.unwrap();
+	assert!(matches!(next(&mut policy).await, Action::Migrating));
+	assert!(matches!(next(&mut policy).await, Action::Dial(a) if *a.target() == 1));
+}
+
+#[kio::test]
+async fn url_targets_can_retry_from_startup() {
+	let mut policy = Reconnect::<_, TestError>::new(Config::default(), vec![url("https://peer/")], kio::clock::now())
+		.unwrap()
+		.with_retry_from_startup(true);
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	policy.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	assert!(matches!(next(&mut policy).await, Action::Retrying(_)));
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+}
+
+#[kio::test]
+async fn an_unanswered_session_cannot_renew_the_startup_retry_window() {
+	let window = Backoff::default().healthy;
+	let mut policy = Reconnect::<_, TestError>::direct(config(INITIAL, Some(window)), vec![()], kio::clock::now())
+		.unwrap()
+		.with_retry_from_startup(true);
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	let (client, server, _requests) = handshake_with(version(), true).await;
+	policy.connected(kio::clock::now(), client);
+	kio::clock::sleep(window * 2).await;
+	server.abort(Error::Closed);
+	assert!(matches!(next_any(&mut policy).await, Action::Offline(Some(_))));
+	assert!(matches!(next_any(&mut policy).await, Action::Done(Err(_))));
 }
 
 #[kio::test]

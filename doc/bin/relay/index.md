@@ -120,15 +120,14 @@ relay.with_web(web).run().await?;
   credentials with `Peer::with_token`. The shared `cluster.token` requires a
   static peer or an API list.
 - To dial a cluster peer on your own transport, take one
-  `relay.cluster().peer_link(Link::Peer)` (or `Link::Upstream`) per link, keep
-  it across reconnects, and hand its publisher, subscriber, limits, and stats
-  to each session. Pin the session's peer node from the identity your
-  transport authenticated, so reconnects count as the same peer. When the peer
-  drains (`session.draining()`), dial a replacement and close the old session,
-  or the peer holds it to its drain deadline and counts it as forced. When
-  `relay.shutdown()` starts, stop redialing, then pass the live session to
-  `PeerLink::drain`, or drop the link if no session is up: the drain waits for
-  every `PeerLink` with no deadline. Never count it with `serve()`.
+  `relay.cluster().peer_link(Link::Peer)` (or `Link::Upstream`) per link and
+  call `link.run(PeerLinkConfig::default(), dial)`. Each dial receives a configured
+  `moq_net::Client`. Pin the peer node from the identity your transport
+  authenticated, start the session driver, and return the session. The link
+  retries with backoff even at startup, handles GOAWAY as a peer restart,
+  and stops dialing and drains when the relay shuts down. If you manage the
+  sessions yourself, call `PeerLink::drain` at shutdown or drop the link
+  when disconnected. The relay waits for every link to leave.
 - To decide admissions yourself, leave `[auth]` empty and answer
   `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
 - To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:

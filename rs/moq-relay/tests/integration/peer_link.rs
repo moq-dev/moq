@@ -667,3 +667,237 @@ async fn a_stalled_setup_reply_ends_at_the_drain_deadline() {
 	let served = served.await.expect("serve task");
 	assert!(served.is_err(), "a stalled reply was answered");
 }
+
+/// The transport side of the runner. Withholding a reply stalls a dial.
+type Dial = tokio::sync::oneshot::Sender<anyhow::Result<memory::Session>>;
+
+struct Runner {
+	dials: tokio::sync::mpsc::UnboundedReceiver<Dial>,
+	task: kio::clock::sim::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Runner {
+	fn new(node: &Node) -> Self {
+		let (tx, dials) = tokio::sync::mpsc::unbounded_channel::<Dial>();
+		let link = node.cluster.peer_link(Link::Peer);
+		let task = kio::clock::sim::spawn(link.run(Default::default(), move |client| {
+			let (reply, result) = tokio::sync::oneshot::channel();
+			tx.send(reply).expect("dial receiver");
+			async move {
+				let transport = result.await??;
+				let (session, driver) = client
+					.with_versions(newest().into())
+					.connect(kio::clock::now(), transport)
+					.await?;
+				drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+				Ok(session)
+			}
+		}));
+		Self { dials, task }
+	}
+
+	async fn next(&mut self) -> Dial {
+		self.dials.recv().await.expect("runner stopped dialing")
+	}
+
+	async fn stop(mut self, node: &Node) {
+		node.trigger.start();
+		let summary = node.shutdown.drained().await;
+		assert_eq!(summary.forced, 0);
+		assert!(summary.elapsed < DRAIN);
+		self.task.await.expect("runner task").expect("shutdown");
+		assert!(self.dials.recv().await.is_none(), "redial during shutdown");
+	}
+}
+
+async fn answer(dial: Dial, peer: &Node) -> moq_net::Session {
+	let mut config = memory::Config::default();
+	config.protocol = Some(newest().alpn().to_string());
+	let (client, server) = memory::pair(config);
+	assert!(dial.send(Ok(client)).is_ok());
+	let handshake = moq_net::Server::new()
+		.with_versions(newest().into())
+		.with_subscriber(peer.cluster.origin.clone())
+		.handshake(kio::clock::now(), server)
+		.await
+		.unwrap();
+	let (session, driver) = handshake.ok().await.unwrap();
+	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+	session
+}
+
+#[kio::test]
+async fn runner_backs_off_and_drains_the_connected_peer() {
+	let (node, peer) = (Node::new(), Node::new());
+	let _route = node.publish("live/start");
+	let mut runner = Runner::new(&node);
+	let mut dial = runner.next().await;
+	for delay in [1, 2] {
+		let start = kio::clock::now();
+		assert!(dial.send(Err(anyhow::anyhow!("peer offline"))).is_ok());
+		dial = runner.next().await;
+		let elapsed = kio::clock::now().saturating_duration_since(start);
+		let cap = Duration::from_secs(delay);
+		assert!((cap / 2..=cap).contains(&elapsed));
+	}
+	let session = answer(dial, &peer).await;
+	routed(&peer.cluster.origin, "live/start").await;
+	// An accepted client keeps the link open until the peer sees GOAWAY.
+	let accepted = node.shutdown.serve();
+	node.trigger.start();
+	kio::wait(|waiter| session.draining().poll(waiter))
+		.await
+		.expect("shutdown GOAWAY");
+	assert!(futures::poll!(Box::pin(session.closed())).is_pending());
+	drop(accepted);
+	runner.stop(&node).await;
+	session.closed().await;
+}
+
+#[kio::test]
+async fn runner_replaces_a_draining_peer_before_retiring_it() {
+	let (node, first, second) = (Node::new(), Node::new(), Node::new());
+	let _route = node.publish("live/switch");
+	let mut runner = Runner::new(&node);
+	let old = answer(runner.next().await, &first).await;
+	routed(&first.cluster.origin, "live/switch").await;
+	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	old.goaway(moq_net::goaway::Goaway::redirect("https://other.example/".to_string()))
+		.unwrap();
+	let next = runner.next().await;
+	assert!(futures::poll!(Box::pin(old.closed())).is_pending());
+	let replacement = answer(next, &second).await;
+	routed(&second.cluster.origin, "live/switch").await;
+	old.closed().await;
+	runner.stop(&node).await;
+	replacement.closed().await;
+}
+
+#[kio::test]
+async fn runner_cancels_a_redial_and_drains_the_only_predecessor() {
+	let (node, peer) = (Node::new(), Node::new());
+	let mut runner = Runner::new(&node);
+	let old = answer(runner.next().await, &peer).await;
+	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	old.goaway(moq_net::goaway::Goaway::new()).unwrap();
+	let pending = runner.next().await;
+	runner.stop(&node).await;
+	assert!(pending.is_closed());
+	old.closed().await;
+}
+
+#[kio::test]
+async fn runner_releases_the_link_while_disconnected() {
+	let node = Node::new();
+	let mut runner = Runner::new(&node);
+	let pending = runner.next().await;
+	runner.stop(&node).await;
+	assert!(pending.is_closed());
+
+	let node = Node::new();
+	node.trigger.start();
+	Runner::new(&node).stop(&node).await;
+}
+
+#[kio::test]
+async fn runner_reconnects_after_the_serving_session_breaks() {
+	let (node, peer) = (Node::new(), Node::new());
+	let _route = node.publish("live/recover");
+	let mut runner = Runner::new(&node);
+	let session = answer(runner.next().await, &peer).await;
+	routed(&peer.cluster.origin, "live/recover").await;
+	let start = kio::clock::now();
+	session.abort(moq_net::Error::Closed);
+	let dial = runner.next().await;
+	assert!(kio::clock::now().saturating_duration_since(start) >= Duration::from_millis(500));
+	let replacement = Node::new();
+	let _session = answer(dial, &replacement).await;
+	routed(&replacement.cluster.origin, "live/recover").await;
+	runner.stop(&node).await;
+}
+
+/// The dial returned a driven session, but its server has not answered SETUP.
+/// Both the old and new sessions still belong to this single link.
+#[kio::test]
+async fn runner_stops_during_an_overlapping_handshake() {
+	let (node, peer) = (Node::new(), Node::new());
+	let mut runner = Runner::new(&node);
+	let old = answer(runner.next().await, &peer).await;
+	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	old.goaway(moq_net::goaway::Goaway::new()).unwrap();
+	let mut config = memory::Config::default();
+	config.protocol = Some(newest().alpn().to_string());
+	let (client, server) = memory::pair(config);
+	assert!(runner.next().await.send(Ok(client)).is_ok());
+	let _handshake = moq_net::Server::new()
+		.with_versions(newest().into())
+		.handshake(kio::clock::now(), server.clone())
+		.await
+		.unwrap();
+	let accepted = node.shutdown.serve();
+	node.trigger.start();
+	// The unanswered replacement must close while the predecessor is still serving.
+	kio::wait(|waiter| poll::Session::poll_closed(&server, waiter)).await;
+	kio::wait(|waiter| old.draining().poll(waiter))
+		.await
+		.expect("predecessor GOAWAY");
+	assert!(futures::poll!(Box::pin(old.closed())).is_pending());
+	drop(accepted);
+	runner.stop(&node).await;
+	old.closed().await;
+}
+
+#[kio::test]
+async fn runner_yields_to_shutdown_even_without_backoff() {
+	let node = Node::new();
+	let mut config = cluster::PeerLinkConfig::default();
+	config.backoff.initial = Duration::ZERO;
+	let mut first = true;
+	let link = node.cluster.peer_link(Link::Peer);
+	let mut run = Box::pin(link.run(config, |_| {
+		assert!(std::mem::take(&mut first), "retried without yielding");
+		std::future::ready(Err(anyhow::anyhow!("offline")))
+	}));
+	assert!(futures::poll!(&mut run).is_pending());
+	node.trigger.start();
+	run.await.unwrap();
+	assert_eq!(node.shutdown.drained().await.forced, 0);
+}
+
+#[kio::test]
+async fn runner_waits_out_a_young_peer_even_when_goaway_names_a_uri() {
+	let (node, peer) = (Node::new(), Node::new());
+	let mut runner = Runner::new(&node);
+	let session = answer(runner.next().await, &peer).await;
+	session
+		.goaway(moq_net::goaway::Goaway::redirect("https://other.example/"))
+		.unwrap();
+	// A redial would have completed its initial backoff by now.
+	kio::clock::sleep(moq_net::reconnect::Backoff::default().initial).await;
+	assert!(futures::poll!(Box::pin(runner.next())).is_pending());
+	session.abort(moq_net::Error::Closed);
+	let pending = runner.next().await;
+	runner.stop(&node).await;
+	assert!(pending.is_closed());
+}
+
+#[kio::test]
+async fn runner_yields_after_an_immediately_closed_session() {
+	let (node, peer) = (Node::new(), Node::new());
+	let _route = node.publish("live/close");
+	let (link, session, _) = node.dial(Link::Peer, &peer, Some(Link::Peer)).await;
+	routed(&peer.cluster.origin, "live/close").await;
+	session.abort(moq_net::Error::Closed);
+	session.closed().await;
+	let mut config = cluster::PeerLinkConfig::default();
+	config.backoff.initial = Duration::ZERO;
+	let mut first = true;
+	let mut run = Box::pin(link.run(config, |_| {
+		assert!(std::mem::take(&mut first), "redialed without yielding");
+		std::future::ready(Ok(session.clone()))
+	}));
+	assert!(futures::poll!(&mut run).is_pending());
+	node.trigger.start();
+	run.await.unwrap();
+	assert_eq!(node.shutdown.drained().await.forced, 0);
+}

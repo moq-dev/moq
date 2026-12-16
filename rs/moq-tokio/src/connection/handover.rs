@@ -152,6 +152,10 @@ fn check(restart: Restart, dials: bool) {
 		state: State::default(),
 	};
 	witnesses(init.clone(), restart, dials);
+	check_handover(init, restart);
+}
+
+fn check_handover(init: Connection, restart: Restart) {
 	let mut properties = Vec::new();
 	for id in 0..2 {
 		properties.push(Property::leads_to(
@@ -179,6 +183,31 @@ fn redial() {
 #[test]
 fn handoff() {
 	check(Restart::Handoff, false);
+}
+
+#[test]
+fn direct() {
+	use Event::*;
+	let init = Connection {
+		policy: Model::direct(),
+		state: State::default(),
+	};
+	let mut peer = init.clone();
+	assert_eq!(peer.walk(&[Poll, Failed, Backoff, Poll]), [Write::Retrying]);
+	assert_eq!(
+		peer.walk(&[
+			Connected {
+				silent: false,
+				fallback: true
+			},
+			Goaway(0, moq_net::reconnect::model::REFUSED),
+			Poll,
+			Poll,
+		]),
+		[Write::Established(0)]
+	);
+	assert_eq!(peer.policy.waiting_for_close(), Some(0));
+	check_handover(init, Restart::Handoff);
 }
 
 #[test]

@@ -121,9 +121,16 @@ impl From<Failure> for Failed {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+enum Mode {
+	Fixed,
+	Dials,
+	Direct,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct World {
 	links: [Link; SESSIONS],
-	dials: bool,
+	mode: Mode,
 	closed: bool,
 	// Previewing a probe must not commit its credential unless it gets through.
 	committed: bool,
@@ -180,7 +187,10 @@ struct Signature {
 	answer: Option<bool>,
 }
 
-impl Signer<Failed, Signature, bool> for World {
+impl Signer<Url, Failed, Signature, bool> for World {
+	fn urls(&self) -> Option<&Urls<Url>> {
+		(self.mode != Mode::Direct).then_some(&Urls::TARGET)
+	}
 	fn jitter(delay: Duration) -> Duration {
 		delay
 	}
@@ -189,7 +199,7 @@ impl Signer<Failed, Signature, bool> for World {
 	}
 	fn request(&mut self, url: &Url, _: Option<&Failed>) -> Option<Signature> {
 		assert!(!self.closed);
-		self.dials.then(|| Signature {
+		(self.mode == Mode::Dials).then(|| Signature {
 			target: endpoint(url),
 			answer: None,
 		})
@@ -201,23 +211,24 @@ impl Signer<Failed, Signature, bool> for World {
 			None => Poll::Pending,
 		}
 	}
-	fn attempt<T: Target>(&mut self, target: T, signed: Option<Vec<auth::Token>>) -> (Attempt<T>, Option<bool>) {
-		assert_eq!(signed.is_some(), self.dials, "unsigned attempt");
+	fn attempt(&mut self, target: Url, signed: Option<Vec<auth::Token>>) -> (Attempt<Url>, Option<bool>) {
+		let dials = self.mode == Mode::Dials;
+		assert_eq!(signed.is_some(), dials, "unsigned attempt");
 		if let Some(tokens) = signed {
-			assert_eq!(tokens[0].as_str(), target.url().as_str(), "stale signature");
+			assert_eq!(tokens[0].as_str(), target.as_str(), "stale signature");
 		}
 		(
 			Attempt {
 				target,
 				token: None,
-				signed: self.dials.then(Vec::new),
+				signed: dials.then(Vec::new),
 				auth: None,
 			},
-			Some(self.dials),
+			Some(dials),
 		)
 	}
 	fn commit(&mut self, presented: Option<&bool>) {
-		assert_eq!(presented, Some(&self.dials));
+		assert_eq!(presented, Some(&(self.mode == Mode::Dials)));
 		assert!(!std::mem::replace(&mut self.committed, true), "double commit");
 	}
 	fn close(&mut self) {
@@ -257,6 +268,15 @@ pub struct Model {
 impl Model {
 	/// Begin a single-address walk, with fixed or per-dial credentials.
 	pub fn new(restart: Restart, dials: bool) -> Self {
+		Self::begin(restart, if dials { Mode::Dials } else { Mode::Fixed })
+	}
+
+	/// Model the direct peer runner with startup retries and in-place handoff.
+	pub fn direct() -> Self {
+		Self::begin(Restart::Handoff, Mode::Direct)
+	}
+
+	fn begin(restart: Restart, mode: Mode) -> Self {
 		let mut config = Config {
 			restart,
 			..Config::default()
@@ -264,12 +284,14 @@ impl Model {
 		config.backoff.max = Some(config.backoff.healthy);
 		let io = World {
 			links: Default::default(),
-			dials,
+			mode,
 			closed: false,
 			committed: false,
 		};
+		let mut core = Core::new(config, vec![A.parse().unwrap()], now(), io).unwrap();
+		core.retry_from_startup = core.io.mode == Mode::Direct;
 		Self {
-			core: Core::new(config, vec![A.parse().unwrap()], now(), io).unwrap(),
+			core,
 			flight: Flight::Idle,
 			target: A,
 			reported: false,
@@ -517,7 +539,11 @@ impl Model {
 		{
 			// The peer's latch survives handback independently of the policy's
 			// watch. Only the turn that owes a redirect can discharge it.
-			if matches!(uri, A | B) {
+			if core.io.mode == Mode::Direct {
+				if pred != Some(p.session) {
+					assert!(live.is_some_and(|(_, since)| since < now()), "DirectHandoff");
+				}
+			} else if matches!(uri, A | B) {
 				self.target = uri;
 				self.misdial |= endpoint(&core.targets[0]) != uri;
 			}
@@ -608,8 +634,18 @@ impl Model {
 		if self.misdial {
 			return Err("RedirectFollowed");
 		}
-		if (matches!(core.phase, Phase::Backoff { .. }) && !core.established) || core.established != self.reported {
+		if core.io.mode == Mode::Direct {
+			if matches!(core.phase, Phase::Done)
+				|| core.targets[0].as_str() != A
+				|| live.is_some_and(|l| l.probe.is_some())
+			{
+				return Err("DirectPeer");
+			}
+		} else if matches!(core.phase, Phase::Backoff { .. }) && !core.established {
 			return Err("FirstWalkFailsFast");
+		}
+		if core.established != self.reported {
+			return Err("EstablishedReported");
 		}
 		if let Some((id, _)) = shown
 			&& matches!(core.io.links[id].life, Life::Gone | Life::Closing)

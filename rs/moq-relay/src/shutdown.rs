@@ -493,12 +493,10 @@ impl Observer {
 	/// [`drain_link`](Self::drain_link) does one the relay dialed: a GOAWAY, then a
 	/// close once every accepted session has left and the session carries nothing,
 	/// or an abort at the deadline.
-	async fn drain_dialed(&self, session: &moq_net::Session, counted: bool) {
+	async fn drain_dialed(&self, session: &moq_net::Session, deadline: Instant) {
 		let now = Instant::now();
-		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
-		let _draining = counted.then(|| self.draining(deadline));
 
-		// A client never names a redirect and this runs once per link, so neither error
+		// A client never names a redirect and this runs once per session, so neither error
 		// is reachable; the deadline closes the session regardless.
 		let goaway = moq_net::goaway::Goaway::new().with_timeout(Some(deadline.saturating_duration_since(now)));
 		if let Err(err) = session.goaway(goaway) {
@@ -597,11 +595,45 @@ impl Serving {
 		self.shutdown.drain_link(link, counted).await;
 	}
 
-	/// Drain the live session of a cluster link an embedder dialed; see
-	/// [`Observer::drain_dialed`].
-	pub(crate) async fn drain_dialed(&self, session: &moq_net::Session) {
-		let counted = !matches!(self.count, Count::Uncounted);
-		self.shutdown.drain_dialed(session, counted).await;
+	/// Count the link once, even while a replacement is still handshaking
+	/// and the predecessor carries all the readers.
+	pub(crate) async fn drain_dialed(
+		&self,
+		live: Option<&moq_net::Session>,
+		predecessor: Option<(&moq_net::Session, Instant)>,
+	) {
+		use futures::future::OptionFuture;
+
+		if live.is_none() && predecessor.is_none() {
+			return;
+		}
+		let deadline = self
+			.shutdown
+			.deadline()
+			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
+		let _draining = matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline));
+		tokio::join!(
+			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
+			OptionFuture::from(predecessor.map(|(old, until)| async move {
+				let until = deadline.min(until);
+				// Only the last serving session needs to stay for accepted clients.
+				if live.is_none() {
+					return self.shutdown.drain_dialed(old, until).await;
+				}
+				tokio::select! {
+					biased;
+					_ = old.closed() => {}
+					() = kio::clock::sleep_until(until) => {
+						old.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+						old.closed().await;
+					}
+					_ = async {
+						kio::wait(|waiter| old.poll_idle(waiter)).await;
+						old.clone().close().await
+					} => {}
+				}
+			})),
+		);
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.
@@ -1076,7 +1108,7 @@ mod tests {
 
 		let link = shutdown.serve_link();
 		trigger.start();
-		let draining = tokio::spawn(async move { link.drain_dialed(&session).await });
+		let draining = tokio::spawn(async move { link.drain_dialed(Some(&session), None).await });
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!draining.is_finished(), "closed the link under a reader");
 

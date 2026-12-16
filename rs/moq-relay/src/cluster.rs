@@ -1998,7 +1998,8 @@ impl std::fmt::Debug for Admitted {
 
 /// A cluster peer link this process dials itself, from [`Cluster::peer_link`].
 ///
-/// Hand clones of [`publisher`](Self::publisher) to each session's
+/// Use [`run`](Self::run) to manage reconnects and shutdown automatically.
+/// To drive the link manually, hand clones of [`publisher`](Self::publisher) to each session's
 /// `with_publisher`, of [`subscriber`](Self::subscriber) to its `with_subscriber`,
 /// and of the [`limits`](Self::limits) and [`stats`](Self::stats) likewise, on the
 /// [`moq_net::Client`] the embedder dials with.
@@ -2037,7 +2038,136 @@ pub struct PeerLink {
 	serving: crate::shutdown::Serving,
 }
 
+#[derive(Clone, Debug, thiserror::Error)]
+enum PeerError {
+	#[error(transparent)]
+	Dial(Arc<anyhow::Error>),
+	#[error(transparent)]
+	Session(#[from] moq_net::Error),
+	#[error(transparent)]
+	Policy(#[from] moq_net::reconnect::Failure),
+}
+
+/// Reconnection settings for [`PeerLink::run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerLinkConfig {
+	/// Retry pacing and the limit on persistent failures, including at startup.
+	pub backoff: moq_net::reconnect::Backoff,
+	/// How long a draining peer can serve while its replacement connects.
+	pub handover: Duration,
+	/// How to handle every GOAWAY. Defaults to [`moq_net::reconnect::Restart::Handoff`].
+	pub restart: moq_net::reconnect::Restart,
+	/// Deadline for each dial and handshake. `None` waits indefinitely.
+	pub timeout: Option<Duration>,
+}
+
+impl Default for PeerLinkConfig {
+	fn default() -> Self {
+		let config = moq_net::reconnect::Config::default();
+		Self {
+			backoff: config.backoff,
+			handover: config.goaway.handover,
+			restart: moq_net::reconnect::Restart::Handoff,
+			timeout: config.timeout,
+		}
+	}
+}
+
 impl PeerLink {
+	/// Run this link until relay shutdown or a terminal reconnect result.
+	///
+	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
+	/// Override it with [`moq_net::Client::with_peer_node`] when the peer identity is known.
+	/// Return a session with its driver already running. Timeout or shutdown may drop the dial.
+	/// GOAWAY always refers to the same peer, even when it names a redirect URI.
+	///
+	/// Dial failures retry from startup so peers can start in either order. Set
+	/// `config.backoff.timeout` to surface persistent errors. Returns an error for
+	/// invalid configuration or exhaustion of the retry window.
+	pub async fn run<F>(self, config: PeerLinkConfig, mut dial: impl FnMut(moq_net::Client) -> F) -> anyhow::Result<()>
+	where
+		F: Future<Output = anyhow::Result<moq_net::Session>>,
+	{
+		use moq_net::reconnect::{Action, Verdict};
+
+		let mut shutdown = self.serving.shutdown.clone();
+		let mut reconnect = moq_net::reconnect::Config::default();
+		reconnect.backoff = config.backoff;
+		reconnect.goaway.handover = config.handover;
+		reconnect.restart = config.restart;
+		reconnect.timeout = config.timeout;
+		let mut policy = moq_net::Reconnect::<_, PeerError>::direct(reconnect, vec![()], kio::clock::now())?
+			.with_retry_from_startup(true);
+		let mut established = false;
+		let client = moq_net::Client::new()
+			.with_peer_node(moq_net::NodeId::random())
+			.with_publisher(self.publisher)
+			.with_subscriber(self.subscriber)
+			.with_limits(self.limits)
+			.with_stats(self.stats);
+		let mut dialing: Option<Pin<Box<F>>> = None;
+		loop {
+			let action = tokio::select! {
+				biased;
+				() = shutdown.started() => break,
+				action = kio::clock::drive(|now, waiter| match policy.poll(now, waiter) {
+					Action::Wait(at) => Ok(at),
+					action => Err(action),
+				}) => action,
+				Some(result) = futures::future::OptionFuture::from(dialing.as_mut()) => {
+					dialing = None;
+					let now = kio::clock::now();
+					match result {
+						Ok(session) => {
+							established = false;
+							policy.connected(now, session);
+						}
+						Err(err) => policy.failed(now, PeerError::Dial(Arc::new(err)), Verdict::Retry),
+					}
+					continue;
+				}
+			};
+			match action {
+				Action::Dial(_) => dialing = Some(Box::pin(dial(client.clone()))),
+				Action::Abandon => dialing = None,
+				Action::Done(result) => return Ok(result?),
+				Action::Established(_) => established = true,
+				Action::Retired => {}
+				Action::Retrying(_) | Action::Offline(_) | Action::Migrating => {
+					if let Action::Retrying(err) | Action::Offline(Some(err)) = action {
+						tracing::warn!(%err, "retrying peer link");
+					}
+					// An immediately failed dial, closed session or GOAWAY can redial
+					// without ever parking, starving the task that initiates shutdown.
+					tokio::task::yield_now().await;
+				}
+				Action::Probe(_) => unreachable!("peer links never report a fallback"),
+				Action::Wait(_) => unreachable!("handled by the clock"),
+			}
+		}
+
+		drop(dialing);
+		// Shutdown can win the same wake as acceptance. Process that answer
+		// before deciding whether the live handshake still needs cancellation.
+		while !established && policy.session().is_some() {
+			match policy.poll(kio::clock::now(), &kio::Waiter::noop()) {
+				Action::Established(_) => established = true,
+				Action::Retired | Action::Offline(None) => {}
+				_ => break,
+			}
+		}
+		let live = match policy.session() {
+			Some(session) if !established => {
+				session.abort(moq_net::Error::Closed);
+				None
+			}
+			live => live,
+		};
+		self.serving.drain_dialed(live, policy.predecessor()).await;
+		Ok(())
+	}
+
 	/// Drains `session`, the link's live session, as the relay drains the links it
 	/// dials itself.
 	///
@@ -2047,7 +2177,7 @@ impl PeerLink {
 	/// this relay. Aborts the session at the drain's deadline. Returns once the
 	/// session has closed.
 	pub async fn drain(self, session: &moq_net::Session) {
-		self.serving.drain_dialed(session).await;
+		self.serving.drain_dialed(Some(session), None).await;
 	}
 }
 
