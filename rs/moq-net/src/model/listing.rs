@@ -726,6 +726,15 @@ impl Lister {
 		state.listing.resync(was);
 	}
 
+	/// Keep the inventory while a new answer is pending. Readers already
+	/// synced keep following live changes.
+	pub(crate) fn unsync(&self) {
+		let mut state = self.state.lock();
+		let was = state.listing.synced();
+		state.listing.answered = false;
+		state.listing.resync(was);
+	}
+
 	/// Withdraw the answer: every track it listed, and its sync.
 	pub fn clear(&self) {
 		self.state.lock().listing.answer_clear();

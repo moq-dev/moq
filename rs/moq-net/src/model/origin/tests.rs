@@ -3339,6 +3339,13 @@ async fn a_front_forwards_the_finishes_before_its_source_closed() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_ends_its_listing_with_its_sources() {
+	for failure in [None, Some(Error::Stream(crate::StreamError::Unroutable))] {
+		listing_withdrawal(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_withdrawal(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3351,7 +3358,10 @@ async fn a_front_ends_its_listing_with_its_sources() {
 	assert_eq!(listed(&mut tracks).await, "+video");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	lister.end();
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
 	assert!(
 		tracks.poll_next(&kio::Waiter::noop()).is_pending(),
@@ -3368,6 +3378,17 @@ async fn a_front_ends_its_listing_with_its_sources() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
+	for failure in [
+		None,
+		Some(Error::Stream(crate::StreamError::Unroutable)),
+		Some(Error::Session(crate::SessionError::Cancel)),
+	] {
+		listing_failover(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_failover(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let serving = producer
@@ -3396,19 +3417,118 @@ async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
 	assert_eq!(listed(&mut tracks).await, "+b");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	// The front takes the end in while its source is still live.
-	lister.end();
+	// Consume the listing failure before the route changes.
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
-	drop(lister);
+	assert!(tracks.next().now_or_never().is_none());
 	drop(serving);
 	let upstream = broadcast::Info::new().produce();
-	let _b = upstream.create_track("b", None).unwrap();
-	let _c = upstream.create_track("c", None).unwrap();
+	let answer = upstream.requests().lister().unwrap();
+	answer.add("b", crate::track::Info::default()).unwrap();
+	answer.add("c", crate::track::Info::default()).unwrap();
 	queued(&standby).await.serve(&upstream);
 
 	assert_eq!(listed(&mut tracks).await, "+c");
+	assert!(tracks.next().now_or_never().is_none(), "a stays until sync");
+	let mut joining = front.tracks().unwrap();
+	for event in ["+a", "+b", "+c"] {
+		assert_eq!(listed(&mut joining).await, event);
+	}
+	assert!(joining.next().now_or_never().is_none(), "partial inventory");
+
+	answer.synced();
 	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+	assert!(tracks.next().now_or_never().is_none(), "only one sync");
 	assert!(!front.is_closed());
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_forwards_terminal_listing_errors() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	for code in [crate::StreamError::NotSupported, crate::StreamError::Unauthorized] {
+		let mut tracks = front.tracks().unwrap();
+		lister.synced();
+		assert_eq!(listed(&mut tracks).await, "synced");
+		let err = Error::Stream(code);
+		lister.abort(err.clone());
+		assert_eq!(listed(&mut tracks).await, format!("error: {err}"));
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_retries_a_listing_when_the_same_route_still_wins() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	assert_eq!(listed(&mut tracks).await, "synced");
+	lister.abort(Error::Session(crate::SessionError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(tracks.next().now_or_never().is_none());
+
+	// Each abandoned inventory adds a different name. Only the last complete
+	// inventory survives, even if the partial answer also listed one of its names.
+	for (cost, name) in [(2, "b"), (3, "c")] {
+		source.set_cost(cost).unwrap();
+		lister.add("a", crate::track::Info::default()).unwrap();
+		lister.add(name, crate::track::Info::default()).unwrap();
+		assert_eq!(listed(&mut tracks).await, format!("+{name}"));
+		lister.abort(Error::Stream(crate::StreamError::Unroutable));
+		kio::clock::sim::yield_now().await;
+		assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("-{name}")));
+	}
+	let mut joining = front.tracks().unwrap();
+	assert_eq!(listed(&mut joining).await, "+a");
+	assert!(joining.next().now_or_never().is_none());
+	source.set_cost(4).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_stream_reset_retries_once_even_before_listing_sync() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	lister.abort(Error::Stream(crate::StreamError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	assert_eq!(listed(&mut tracks).await, "-a");
+	lister.add("b", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+b");
+	assert_eq!(listed(&mut tracks).await, "synced");
+
+	// Sync restores the retry. A second reset without progress must surface.
+	let reset = Error::Stream(crate::StreamError::Internal);
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("error: {reset}")));
+	assert!(lister.poll_unwanted(&kio::Waiter::noop()).is_ready());
 }
 
 /// A same-identity route taking the front over lists the same tracks: readers see

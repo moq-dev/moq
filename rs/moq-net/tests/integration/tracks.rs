@@ -413,3 +413,42 @@ async fn a_listing_follows_its_broadcast_onto_another_route() {
 	let _b = broadcast.broadcast().create_track("b", None).unwrap();
 	assert_eq!(next(&mut listing).await, "+b");
 }
+
+/// The primary loses its listing before its session goes away. The downstream reader
+/// stays on the broadcast and learns the standby's inventory over the surviving link.
+#[kio::test]
+async fn a_listing_survives_an_unroutable_primary_then_link_loss() {
+	use crate::route_change::{link, priced_link, settle};
+
+	let primary = produce_origin(1);
+	let standby = produce_origin(2);
+	let relay = produce_origin(3);
+	let subscriber = produce_origin(4);
+	let identity = moq_net::Identity::random();
+	let options = moq_net::origin::RouteOptions::default().with_identity(identity, 0);
+	let first = primary.route("bcast", options.clone()).unwrap();
+	let second = standby.route("bcast", options).unwrap();
+	let lister = first.broadcast().requests().lister().unwrap();
+	lister.add("a", moq_net::track::Info::default()).unwrap();
+	lister.synced();
+	let _b = second.broadcast().create_track("b", None).unwrap();
+
+	let upstream = link(lite07(), &primary, &relay).await;
+	let _alternate = priced_link(lite07(), &standby, &relay, Some(1_000)).await;
+	let _downstream = link(lite07(), &relay, &subscriber).await;
+	settle().await;
+	let mut listing = resolve(&subscriber).await.tracks().unwrap();
+	assert_eq!(next(&mut listing).await, "+a");
+	assert_eq!(next(&mut listing).await, "synced");
+
+	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	settle().await;
+	assert!(listing.poll_next(&kio::Waiter::noop()).is_pending());
+	upstream
+		.server
+		.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
+	assert_eq!(next(&mut listing).await, "+b");
+	assert_eq!(next(&mut listing).await, "-a");
+	let _c = second.broadcast().create_track("c", None).unwrap();
+	assert_eq!(next(&mut listing).await, "+c");
+}

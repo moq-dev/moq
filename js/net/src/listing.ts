@@ -378,9 +378,9 @@ export class Listing {
 		if (!entry.own) this.#remove(key, finished);
 	}
 
-	answerSynced() {
+	answerSynced(synced: boolean) {
 		const was = this.#synced();
-		this.#answered = true;
+		this.#answered = synced;
 		this.#resync(was);
 	}
 
@@ -541,7 +541,12 @@ export class Lister {
 
 	/** The answer holds everything this hop knows now; later changes are live. */
 	synced(): void {
-		this.#answering?.answerSynced();
+		this.#answering?.answerSynced(true);
+	}
+
+	/** Keep the inventory while a replacement answer is pending. */
+	unsync(): void {
+		this.#answering?.answerSynced(false);
 	}
 
 	/** Withdraw the answer: every track it listed, and its sync. */

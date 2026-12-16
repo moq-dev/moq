@@ -4954,13 +4954,73 @@ impl TrackIo {
 struct FrontListing {
 	/// The source being read.
 	source: Option<u64>,
-	reader: Option<broadcast::Tracks>,
-	/// Every track the front lists, by kind and name.
+	reader: ListingReader,
+	/// The last complete inventory, including subsequent live changes.
 	listed: HashSet<(broadcast::Kind, Arc<str>)>,
-	/// Tracks an earlier source listed that the current one has yet to list. A source of the
-	/// same identity lists the same tracks, so its readers see no churn: what it still lacks
-	/// at its SYNCED is gone.
-	stale: HashSet<(broadcast::Kind, Arc<str>)>,
+}
+
+#[derive(Default)]
+enum ListingReader {
+	Reading {
+		tracks: broadcast::Tracks,
+		/// Even route news that beats a failure is reason to try the same source again.
+		asked: u64,
+		/// Until sync, additions are visible but belong only to this attempt.
+		partial: Option<Box<PartialListing>>,
+	},
+	/// Wait for a route change before asking again, even if the same source wins.
+	Failed { asked: u64 },
+	/// A clean end waits for a different source or the front's own end.
+	#[default]
+	Ended,
+}
+
+struct PartialListing {
+	names: HashSet<(broadcast::Kind, Arc<str>)>,
+	retried: bool,
+}
+
+impl FrontListing {
+	fn open(&mut self, source: Option<&broadcast::Consumer>, asked: u64, retried: bool) {
+		// A closing source lists nothing more; the front moves off it soon.
+		self.reader = match source.and_then(|source| source.tracks().ok()) {
+			Some(tracks) => ListingReader::Reading {
+				tracks,
+				asked,
+				partial: Some(Box::new(PartialListing {
+					names: HashSet::new(),
+					retried,
+				})),
+			},
+			None => ListingReader::Ended,
+		};
+	}
+
+	fn unlist(&mut self, kind: broadcast::Kind, name: Arc<str>) {
+		let key = (kind, name);
+		self.listed.remove(&key);
+		if let ListingReader::Reading {
+			partial: Some(answer), ..
+		} = &mut self.reader
+		{
+			answer.names.remove(&key);
+		}
+	}
+
+	/// An incomplete answer released its upstream slots. Keep only confirmed names
+	/// so repeated failures cannot accumulate one inventory per attempt.
+	fn abandon(&mut self, lister: &broadcast::Lister) {
+		lister.unsync();
+		if let ListingReader::Reading {
+			partial: Some(partial), ..
+		} = &self.reader
+		{
+			for (kind, name) in partial.names.difference(&self.listed) {
+				let _ = lister.remove(*kind, name.clone());
+			}
+		}
+		self.reader = ListingReader::Ended;
+	}
 }
 
 /// A track the ended front left in flight, held until its last reader leaves. It
@@ -5614,11 +5674,13 @@ impl FrontServe {
 				if self.lister.poll_unwanted(waiter).is_ready() {
 					return Poll::Ready(FrontStep::Unlisted);
 				}
-				if state.source != self.front.serving() {
+				if state.source != self.front.serving()
+					|| matches!(state.reader, ListingReader::Failed { asked } if asked != self.front.news())
+				{
 					return Poll::Ready(FrontStep::Listing);
 				}
-				if let Some(reader) = &mut state.reader
-					&& let Poll::Ready(result) = reader.poll_next(waiter)
+				if let ListingReader::Reading { tracks, .. } = &mut state.reader
+					&& let Poll::Ready(result) = tracks.poll_next(waiter)
 				{
 					return Poll::Ready(FrontStep::Listed(result));
 				}
@@ -6374,13 +6436,13 @@ impl kio::Task for FrontServe {
 						continue;
 					}
 					let state = self.listing.get_or_insert_default();
+					state.abandon(&self.lister);
 					state.source = self.front.serving();
-					state.stale = state.listed.clone();
-					// A closing source lists nothing more; the front moves off it soon.
-					state.reader = state
-						.source
-						.and_then(|id| self.sources.get(&id))
-						.and_then(|source| source.tracks().ok());
+					state.open(
+						state.source.and_then(|id| self.sources.get(&id)),
+						self.front.news(),
+						false,
+					);
 					continue;
 				}
 				FrontStep::Unlisted => {
@@ -6390,44 +6452,57 @@ impl kio::Task for FrontServe {
 				}
 				FrontStep::Listed(result) => {
 					let Some(state) = &mut self.listing else { continue };
+					let ListingReader::Reading { asked, partial, .. } = &mut state.reader else {
+						continue;
+					};
 					// The lister refuses only once the broadcast ended, which ends the front too.
 					match result {
 						Ok(Some(broadcast::TracksEvent::Added { name, info })) => {
 							let key = (info.kind(), name);
-							if !state.stale.remove(&key) && state.listed.insert(key.clone()) {
+							let added = match partial {
+								Some(answer) => answer.names.insert(key.clone()) && !state.listed.contains(&key),
+								None => state.listed.insert(key.clone()),
+							};
+							if added {
 								let _ = self.lister.add(key.1, info);
 							}
 						}
-						// Forwarded as the source reported it, finished or not.
 						Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => {
-							let key = (kind, name);
-							state.stale.remove(&key);
-							if state.listed.remove(&key) {
-								let _ = self.lister.remove(kind, key.1);
-							}
+							state.unlist(kind, name.clone());
+							let _ = self.lister.remove(kind, name);
 						}
 						Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => {
-							let key = (kind, name);
-							state.stale.remove(&key);
-							if state.listed.remove(&key) {
-								let _ = self.lister.finish(kind, key.1);
-							}
+							state.unlist(kind, name.clone());
+							let _ = self.lister.finish(kind, name);
 						}
 						Ok(Some(broadcast::TracksEvent::Synced)) => {
-							for (kind, name) in state.stale.drain() {
-								state.listed.remove(&(kind, name.clone()));
-								let _ = self.lister.remove(kind, name);
+							if let Some(answer) = partial.take() {
+								for (kind, name) in state.listed.difference(&answer.names) {
+									let _ = self.lister.remove(*kind, name.clone());
+								}
+								state.listed = answer.names;
 							}
 							self.lister.synced();
 						}
-						// The source's listing ended, as a source's does once its broadcast ended,
-						// even while its retraction is still on the way. The front moves to another
-						// source, which lists again, or ends with it, which ends its readers. Ending
-						// them here instead would show a failover onto a same-identity standby,
-						// which this hop hides from everyone else.
-						Ok(None) => state.reader = None,
+						Ok(None) => state.abandon(&self.lister),
+						// A route failure can beat its withdrawal. Let a replacement
+						// reconcile the last complete inventory or the front end it.
+						Err(err) if err.unroutable() || err.closing() => {
+							let asked = *asked;
+							state.abandon(&self.lister);
+							state.reader = ListingReader::Failed { asked };
+						}
+						// A stream reset need not move the route. Retry once per
+						// setup, including the first, then surface a repeated failure.
+						Err(err) if err.transient() && !partial.as_ref().is_some_and(|answer| answer.retried) => {
+							state.abandon(&self.lister);
+							state.open(
+								state.source.and_then(|id| self.sources.get(&id)),
+								self.front.news(),
+								true,
+							);
+						}
 						Err(err) => {
-							// Its readers fail, and a later reader asks again.
 							self.listing = None;
 							self.lister.abort(err);
 						}

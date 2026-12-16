@@ -7969,6 +7969,125 @@ test.each([
 	expect(await tracks.next()).toMatchObject({ kind: "added", name: "late" });
 });
 
+test.each([StreamCode.Unroutable, StreamCode.SessionClosed])(
+	"a listing survives a route failure (%p) before takeover",
+	async (code) => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const from = a.consume();
+		const to = b.consume();
+		const first = wireOf(from).lister();
+		const second = wireOf(to).lister();
+		front.serve(from);
+		const tracks = front.consumer.tracks();
+		defer(() => {
+			tracks.close();
+			first.close();
+			second.close();
+			front.consumer.close();
+			a.close();
+			b.close();
+		});
+		first.add("a", { type: "track", info: INFO });
+		first.synced();
+		expect(await tracks.next()).toMatchObject({ kind: "added", name: "a" });
+		expect(await tracks.next()).toEqual({ kind: "synced" });
+		first.abort(new StreamError(code));
+		const added = tracks.next();
+		expect(await isPending(added)).toBe(true);
+
+		front.serve(to);
+		second.add("b", { type: "track", info: INFO });
+		expect(await added).toMatchObject({ kind: "added", name: "b" });
+		const joining = front.consumer.tracks();
+		defer(() => joining.close());
+		for (const name of ["a", "b"]) expect(await joining.next()).toMatchObject({ kind: "added", name });
+		const removal = joining.next();
+		expect(await isPending(removal)).toBe(true);
+		second.synced();
+		expect(await removal).toMatchObject({ kind: "removed", name: "a" });
+		expect(await joining.next()).toEqual({ kind: "synced" });
+		expect(await tracks.next()).toMatchObject({ kind: "removed", name: "a" });
+	},
+);
+
+test("a parked listing asks a surviving route again when the table moves", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const from = a.consume();
+	const answer = wireOf(from).lister();
+	front.serve(from);
+	const tracks = front.consumer.tracks();
+	defer(() => {
+		tracks.close();
+		answer.close();
+		front.consumer.close();
+		a.close();
+	});
+	answer.add("a", { type: "track", info: INFO });
+	answer.synced();
+	expect(await tracks.next()).toMatchObject({ kind: "added", name: "a" });
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	answer.abort(new StreamError(StreamCode.SessionClosed));
+	await settle();
+	for (const name of ["b", "c"]) {
+		front.moved();
+		answer.add("a", { type: "track", info: INFO });
+		answer.add(name, { type: "track", info: INFO });
+		expect(await tracks.next()).toMatchObject({ kind: "added", name });
+		answer.abort(new StreamError(StreamCode.Unroutable));
+		const removal = tracks.next();
+		expect(await isPending(removal)).toBe(false);
+		expect(await removal).toMatchObject({ kind: "removed", name });
+	}
+	const joining = front.consumer.tracks();
+	defer(() => joining.close());
+	expect(await joining.next()).toMatchObject({ kind: "added", name: "a" });
+	const next = joining.next();
+	expect(await isPending(next)).toBe(true);
+	front.moved();
+	answer.synced();
+	expect(await next).toMatchObject({ kind: "removed", name: "a" });
+	expect(await joining.next()).toEqual({ kind: "synced" });
+	expect(await tracks.next()).toMatchObject({ kind: "removed", name: "a" });
+	const denied = new StreamError(StreamCode.Unauthorized);
+	answer.abort(denied);
+	await expect(tracks.next()).rejects.toBe(denied);
+});
+
+test("a stream reset retries once even before listing sync", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const from = a.consume();
+	const answer = wireOf(from).lister();
+	front.serve(from);
+	const tracks = front.consumer.tracks();
+	defer(() => {
+		tracks.close();
+		answer.close();
+		front.consumer.close();
+		a.close();
+	});
+	answer.add("a", { type: "track", info: INFO });
+	expect(await tracks.next()).toMatchObject({ kind: "added", name: "a" });
+	answer.abort(new StreamError(StreamCode.Cancel));
+	await settle();
+	expect(answer.wanted.peek()).toBe(true);
+	expect(await tracks.next()).toMatchObject({ kind: "removed", name: "a" });
+	answer.synced();
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+
+	const reset = new StreamError(StreamCode.Internal);
+	answer.abort(reset);
+	await settle();
+	expect(answer.wanted.peek()).toBe(true);
+	answer.abort(reset);
+	await settle();
+	expect(answer.wanted.peek()).toBe(false);
+	await expect(tracks.next()).rejects.toBe(reset);
+});
+
 // A source that finished a track and closed just before the front concluded ended its listing
 // after that finish, so the front's listing ends after it too.
 test("a concluded front's listing keeps its closed source's finishes", async () => {

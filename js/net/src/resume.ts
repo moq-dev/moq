@@ -4074,20 +4074,55 @@ export class Front {
 		const closed = this.consumer.closed;
 		// What the front lists, by kind and name, the source being read, and its pending next event.
 		type Named = { name: string; type: Kind };
-		let listing:
+		type Reader =
 			| {
-					listed: Map<string, Named>;
-					/** Tracks an earlier source listed that the current one has yet to list. */
-					stale: Map<string, Named>;
-					source?: Source;
-					reader?: Tracks;
+					kind: "reading";
+					tracks: Tracks;
+					asked: number;
+					partial?: { names: Map<string, Named>; retried: boolean };
 					next?: Promise<{ event?: TracksEvent; err?: Error }>;
 			  }
-			| undefined;
+			| { kind: "failed"; asked: number }
+			| { kind: "ended" };
+		type Listing = { listed: Map<string, Named>; source?: Source; reader: Reader };
+		let listing: Listing | undefined;
 		const wait = () => race([Signal.race(lister.wanted, this.#changed), closed]);
 		const stop = () => {
-			listing?.reader?.close();
+			if (listing?.reader.kind === "reading") listing.reader.tracks.close();
 			listing = undefined;
+		};
+		// A failed answer releases its upstream slots. Withdraw only its unconfirmed
+		// additions so repeated failures cannot accumulate an inventory per attempt.
+		const abandon = (state: Listing) => {
+			lister.unsync();
+			const reader = state.reader;
+			state.reader = { kind: "ended" };
+			if (reader.kind !== "reading") return;
+			reader.tracks.close();
+			if (reader.partial) {
+				for (const [key, { name, type }] of reader.partial.names) {
+					if (!state.listed.has(key)) lister.remove(name, type);
+				}
+			}
+		};
+		const open = (state: Listing, retried: boolean) => {
+			abandon(state);
+			state.source = this.#source;
+			if (!state.source) return;
+			try {
+				state.reader = {
+					kind: "reading",
+					tracks: state.source.wire.tracks(),
+					asked: this.#moves.peek(),
+					partial: { names: new Map(), retried },
+				};
+			} catch (err) {
+				// A closing source lists nothing more. A live one can refuse a covering prefix.
+				if (state.source.from.closed.peek() === undefined) {
+					stop();
+					lister.abort(err instanceof Error ? err : new Error(String(err)));
+				}
+			}
 		};
 		const read = (reader: Tracks): Promise<{ event?: TracksEvent; err?: Error }> =>
 			reader.next().then(
@@ -4095,14 +4130,10 @@ export class Front {
 				(err: unknown) => ({ err: err instanceof Error ? err : new Error(String(err)) }),
 			);
 		// Forwarded as the source reported it, finished or not.
-		const unlist = (
-			listed: Map<string, Named>,
-			stale: Map<string, Named>,
-			event: { kind: "removed" | "finished"; name: string; type: Kind },
-		) => {
+		const unlist = (state: Listing, event: { kind: "removed" | "finished"; name: string; type: Kind }) => {
 			const key = keyOf(event.name, event.type);
-			stale.delete(key);
-			if (!listed.delete(key)) return;
+			const partial = state.reader.kind === "reading" && state.reader.partial?.names.delete(key);
+			if (!state.listed.delete(key) && !partial) return;
 			if (event.kind === "finished") lister.finish(event.name, event.type);
 			else lister.remove(event.name, event.type);
 		};
@@ -4120,52 +4151,46 @@ export class Front {
 				if (this.#concluded) {
 					// No route will serve it again, so nothing more will be listed. A source that
 					// closed ended its listing after the tracks it finished last: those go first.
-					while (listing?.reader && listing.source?.from.closed.peek() !== undefined) {
-						const { event } = await (listing.next ?? read(listing.reader));
-						listing.next = undefined;
+					while (listing?.reader.kind === "reading" && listing.source?.from.closed.peek() !== undefined) {
+						const { event } = await (listing.reader.next ?? read(listing.reader.tracks));
+						listing.reader.next = undefined;
 						if (!event) break;
-						if (event.kind === "removed" || event.kind === "finished")
-							unlist(listing.listed, listing.stale, event);
+						if (event.kind === "removed" || event.kind === "finished") unlist(listing, event);
 					}
 					stop();
 					lister.end();
 					continue;
 				}
-				listing ??= { listed: new Map(), stale: new Map() };
-				if (listing.source !== this.#source) {
-					listing.reader?.close();
-					listing.source = this.#source;
-					listing.stale = new Map(listing.listed);
-					listing.next = undefined;
-					try {
-						listing.reader = this.#source?.wire.tracks();
-					} catch (err) {
-						// A closing source lists nothing more; the front moves off it soon.
-						listing.reader = undefined;
-						// A live one refuses: served through a route claiming a prefix, it names
-						// nothing to list. A later reader asks again.
-						if (listing.source && listing.source.from.closed.peek() === undefined) {
-							stop();
-							lister.abort(err instanceof Error ? err : new Error(String(err)));
-							continue;
-						}
-					}
-				}
+				listing ??= { listed: new Map(), reader: { kind: "ended" } };
 				const reader = listing.reader;
-				if (!reader) {
-					await wait();
+				if (
+					listing.source !== this.#source ||
+					(reader.kind === "failed" && reader.asked !== this.#moves.peek())
+				) {
+					open(listing, false);
 					continue;
 				}
-				listing.next ??= read(reader);
+				if (reader.kind !== "reading") {
+					await race([Signal.race(lister.wanted, this.#changed, this.#moves), closed]);
+					continue;
+				}
+				reader.next ??= read(reader.tracks);
 				// One flat race: nested, the wait's registrations stay pending whenever the event wins.
 				// What a change or the close settles with is no event, so the loop looks again.
-				const result = await race([listing.next, Signal.race(lister.wanted, this.#changed), closed]);
+				const result = await race([reader.next, Signal.race(lister.wanted, this.#changed), closed]);
 				if (typeof result !== "object" || result === null) continue;
-				listing.next = undefined;
+				reader.next = undefined;
 				// The source was replaced as its answer arrived: the new source's listing supersedes it.
 				if (listing.source !== this.#source) continue;
 				const { event, err } = result;
-				if (err) {
+				if (err && (unroutable(err) || closing(err))) {
+					// A route failure can beat its withdrawal. Wait for a takeover or route news.
+					abandon(listing);
+					listing.reader = { kind: "failed", asked: reader.asked };
+				} else if (err && retry(err) === Retry.Same && !reader.partial?.retried) {
+					// A stream reset need not move the route. Retry once per setup, even before sync.
+					open(listing, true);
+				} else if (err) {
 					// Its readers fail, and a later reader asks again.
 					stop();
 					lister.abort(err);
@@ -4174,26 +4199,29 @@ export class Front {
 					// with it. A live one's handler ended it, as a session does once the peer's
 					// broadcast ended, so the front's listing ends too.
 					if (listing.source?.from.closed.peek() !== undefined) {
-						listing.reader = undefined;
+						abandon(listing);
 					} else {
 						stop();
 						lister.end();
 					}
 				} else if (event.kind === "added") {
 					const key = keyOf(event.name, event.type);
-					if (!listing.stale.delete(key) && !listing.listed.has(key)) {
-						listing.listed.set(key, { name: event.name, type: event.type });
+					const named = { name: event.name, type: event.type };
+					reader.partial?.names.set(key, named);
+					if (!listing.listed.has(key)) {
+						if (!reader.partial) listing.listed.set(key, named);
 						lister.add(event.name, event);
 					}
 				} else if (event.kind === "removed" || event.kind === "finished") {
-					unlist(listing.listed, listing.stale, event);
+					unlist(listing, event);
 				} else {
-					// What the new source still lacks at its SYNCED is gone.
-					for (const [key, { name, type }] of listing.stale) {
-						listing.listed.delete(key);
-						lister.remove(name, type);
+					if (reader.partial) {
+						for (const [key, { name, type }] of listing.listed) {
+							if (!reader.partial.names.has(key)) lister.remove(name, type);
+						}
+						listing.listed = reader.partial.names;
+						reader.partial = undefined;
 					}
-					listing.stale.clear();
 					lister.synced();
 				}
 			}

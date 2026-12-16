@@ -1406,7 +1406,8 @@ export class Subscriber {
 					if (listed(event.type).has(event.name))
 						throw new ProtocolViolation(`track listed twice: ${event.name}`);
 					if (!this.#tracks.tryAcquire()) {
-						throw new SessionError(SessionCode.TooManyRequests, { reason: "too many listed tracks" });
+						// A local refusal ends just this listing. The session can still serve other requests.
+						throw new Error("too many listed tracks");
 					}
 					listed(event.type).add(event.name);
 					if (event.type === "datagrams") {

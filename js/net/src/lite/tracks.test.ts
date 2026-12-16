@@ -11,6 +11,7 @@ import * as Identity from "../identity.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { LIMITS, type Limits } from "../util/limits.ts";
@@ -315,6 +316,23 @@ test("a listing past the tracks cap is reset, and the session stays", async () =
 	for (let i = 0; i < cap; i++) expect(await next(again)).toBe(`+t${i}`);
 	expect(await next(again)).toBe("synced");
 	again.close();
+});
+
+test("a front reports the local listing limit while its session stays open", async () => {
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, tracks: 0 } });
+	const front = new Front();
+	front.serve(subscriber.consume(Path.from("room")));
+	const tracks = front.consumer.tracks();
+	try {
+		const peer = await listed();
+		await peer.send({ kind: "added", name: "a", type: "track", info });
+		await expect(tracks.next()).rejects.toThrow("too many listed tracks");
+		expect(closing).not.toHaveBeenCalled();
+	} finally {
+		tracks.close();
+		front.consumer.close();
+		subscriber.close();
+	}
 });
 
 test("a listing draws on the tracks cap, not the announces cap", async () => {
