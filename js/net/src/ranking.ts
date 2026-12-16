@@ -180,6 +180,12 @@ export class Ranking<K> {
 		return this.#identities.keys();
 	}
 
+	/** How many copies of this identity it holds. */
+	count(identity: Identity.Valid | undefined): number {
+		const own = this.#identities.get(identity);
+		return own instanceof Copies ? own.here.size : own ? 1 : 0;
+	}
+
 	/** Every copy of this identity, including standbys that cannot currently win. */
 	*copies(identity: Identity.Valid): Generator<Row<K>> {
 		const own = this.#identities.get(identity);
@@ -241,6 +247,10 @@ export class Front<K> {
 	readonly #rows: Row<K>[] = [];
 	// While truncated, every omitted candidate ranks behind every retained one.
 	#truncated = true;
+	// Identities with more than one copy here whose best is from a handle limited to exact paths,
+	// and those of them it does not even admit at this path: a lower copy may serve where it does not.
+	readonly #limited = new Set<Identity.Valid | undefined>();
+	readonly #hiding = new Set<Identity.Valid | undefined>();
 
 	constructor(path: Path.Valid, filed: ReadonlyMap<Path.Valid, Ranking<K>>) {
 		this.path = path;
@@ -253,11 +263,23 @@ export class Front<K> {
 		return this.#rows.length;
 	}
 
+	/** Whether an identity's best copy here, limited to exact paths, may hide a lower one that serves the path. */
+	get hides(): boolean {
+		return this.#hiding.size > 0;
+	}
+
+	/** Whether an identity's best copy here is limited to exact paths while it has others. */
+	get limited(): boolean {
+		return this.#limited.size > 0;
+	}
+
 	/** Reconsider just this identity after its filing changed. */
 	update(identity: Identity.Valid | undefined): void {
 		if (this.#truncated && !this.size) return; // Next best() rebuilds.
 		const i = this.#rows.findIndex((row) => row.route.identity === identity);
 		if (i >= 0) this.#rows.splice(i, 1);
+		this.#limited.delete(identity);
+		this.#hiding.delete(identity);
 		this.#insert(identity);
 	}
 
@@ -269,6 +291,8 @@ export class Front<K> {
 			const exact = this.#filed.get(this.path)?.best();
 			if (exact && (exact.route.above ?? 0n) === 0n) return exact;
 			this.#truncated = false;
+			this.#limited.clear();
+			this.#hiding.clear();
 			const identities = new Set<Identity.Valid | undefined>();
 			for (const at of this.#prefixes) {
 				for (const id of this.#filed.get(at)?.identities() ?? []) identities.add(id);
@@ -280,21 +304,33 @@ export class Front<K> {
 
 	/** The best serving or shadowing claim of one pinned identity, regardless of the front. */
 	of(identity: Identity.Valid | undefined): Row<K> | undefined {
-		// Within one identity, specificity comes first, then epoch within that tier.
-		// Only the winner competes with the other identities, irrespective of epoch.
+		return this.#own(identity)[0];
+	}
+
+	// Within one identity, specificity comes first, then epoch within that tier.
+	// Only the winner competes with the other identities, irrespective of epoch.
+	#own(identity: Identity.Valid | undefined): [Row<K> | undefined, number] {
 		let best: Row<K> | undefined;
+		let copies = 0;
 		for (const at of this.#prefixes) {
-			for (const filing of this.#filed.get(at)?.of(identity, this.path) ?? []) {
+			const ranking = this.#filed.get(at);
+			if (!ranking) continue;
+			for (const filing of ranking.of(identity, this.path)) {
 				const row = at === this.path ? filing : rank(this.path, filing.key, filing);
 				if (!best || compareOwn(row, best) < 0) best = row;
 			}
+			copies += ranking.count(identity);
 		}
-		return best;
+		return [best, copies];
 	}
 
 	#insert(identity: Identity.Valid | undefined): void {
-		const best = this.of(identity);
+		const [best, copies] = this.#own(identity);
 		if (!best) return;
+		if (best.only && copies > 1) {
+			this.#limited.add(identity);
+			if (!admitted(best, this.path)) this.#hiding.add(identity);
+		}
 		const rows = this.#rows;
 		let i = rows.length;
 		while (i > 0 && compare(best, rows[i - 1]) < 0) i--;

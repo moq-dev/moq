@@ -5062,3 +5062,34 @@ test("an exact copy of an identity is no alternate outside its paths", () => {
 	plain.close();
 	origin.close();
 });
+
+test("a newer exact copy of an identity does not hide its older plain copy", async () => {
+	for (const withOther of [true, false]) {
+		const origin = new Producer();
+		const x = Identity.random();
+		const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+		const other = withOther ? origin.claim(Path.from("room"), { cost: 5n }) : undefined;
+		const newer = origin
+			.scopeExact(Path.empty(), [Path.from("room")])
+			.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+		await settle();
+		const shown: (Identity.Valid | undefined)[] = [];
+		for (const [root, at] of [[Path.from("room/b"), Path.empty()]] as const) {
+			const view = await announcedView(origin.scope(root, Path.Prefixes.all()), at, { covering: true });
+			shown.push([...view.peek().values()][0]?.identity);
+			await view.close();
+		}
+		const request = origin.consume().request(Path.from("room/b"));
+		const first = await askedFirst(Path.from("room/b"), [lower, newer, ...(other ? [other] : [])]);
+		expect({ withOther, asked: first === lower ? "lower" : first === other ? "other" : "newer" }).toEqual({
+			withOther,
+			asked: "lower",
+		});
+		expect({ withOther, shown }).toEqual({ withOther, shown: [x] });
+		request.close();
+		newer.close();
+		other?.close();
+		lower.close();
+		origin.close();
+	}
+});

@@ -875,7 +875,7 @@ class OriginState {
 	best(path: Path.Valid, identity?: Identity.Valid, table = this.filed): Source | undefined {
 		const front = table === this.filed ? this.front(path) : new RouteFront(path, table);
 		let row = identity === undefined ? front.best() : front.of(identity);
-		if (row && !admitted(row, path)) {
+		if (row && (!admitted(row, path) || (identity === undefined && front.hides))) {
 			const pinned = identity === undefined ? undefined : { id: identity };
 			row = bestAmong(path, table, (filing) => admitted(filing, path), undefined, pinned);
 		}
@@ -3344,10 +3344,13 @@ export class Consumer implements Reader {
 			if (!seen(path)) return undefined;
 			const covers = path === root && coveringRoot;
 			const keep = path === root ? rooted : (filing: Filing) => above(path, filing);
-			let row = covers ? this.#state.front(root).best() : this.#state.filed.get(path)?.best();
+			const front = covers ? this.#state.front(root) : undefined;
+			let row = front ? front.best() : this.#state.filed.get(path)?.best();
 			// The front puts the best route first, whoever reads it: past one this reader passes over,
-			// the best of the rest.
-			if (row && !keep(row)) row = bestAmong(path, this.#state.filed, keep, covers ? undefined : [path]);
+			// or while an identity's best copy is limited to exact paths and may hide a lower one, the
+			// best of the rest.
+			if (row && (!keep(row) || front?.limited))
+				row = bestAmong(path, this.#state.filed, keep, covers ? undefined : [path]);
 			return row && present(row);
 		};
 		return {
