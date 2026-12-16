@@ -164,9 +164,19 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             at_cut[$name]=$version
         done <<<"$snapshot"
     fi
-    packages=$(cargo metadata --locked --no-deps --format-version 1 |
-        jq --binary -r --arg cut "$cut" '.packages[] | select(.publish != []) |
-            "\(.name) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"')
+    local workspace flags rustdoc_version script_hash cache key copy staged
+    local i keys=() baseline_json=() hits=0 misses=0
+    workspace=$(cargo metadata --locked --no-deps --format-version 1)
+    target=$(jq --binary -r .target_directory <<<"$workspace")
+    flags="-Z unstable-options --output-format json"
+    rustdoc_version=$(rustdoc -Vv)
+    script_hash=$(git hash-object sh/api-diff/run.sh)
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
+    mkdir -p "$cache" "$target/api-diff-baseline/cached"
+    find "$cache" -maxdepth 1 -type f -mtime +30 -delete
+
+    packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.publish != []) |
+            "\(.name) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"' <<<"$workspace")
     while read -r name lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ "$lib" != - ]] || continue
@@ -228,6 +238,22 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         else
             current+=(-p "$id")
         fi
+        # Keep hits in the manifest so partial hits resolve the same dependencies
+        # as cold builds. The cut also changes which targets count as libraries.
+        i=${#crates[@]}
+        if [[ -n "$version" ]]; then
+            key=$(printf '%s\n' "$rustdoc_version" "$flags" "$script_hash" "$cut" "$name" "$version" \
+                "$features" "${isolated_released[$i]:-}" | git hash-object --stdin)
+            keys[i]=$cache/$key.json
+            copy=$target/api-diff-baseline/cached/$name.json
+            if cp "${keys[i]}" "$copy" 2>/dev/null; then
+                touch -c "${keys[i]}"
+                baseline_json[i]=$copy
+                hits=$((hits + 1))
+            else
+                misses=$((misses + 1))
+            fi
+        fi
         crates+=("$name")
         libs+=("$lib")
         versions+=("$version")
@@ -236,28 +262,41 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
 
     # The baseline resolves its own lockfile, as a consumer of those releases
     # would. A release without a library, or with another name for it, shows here.
-    local metadata
-    metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
-    packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.source != null) |
-        "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-")"' <<<"$metadata")
-    while read -r name version lib; do
-        released["$name $version"]=$lib
-    done <<<"$packages"
+    if ((hits)); then
+        echo "api-diff: reusing $hits cached Rust baseline(s)" >&2
+    fi
+    if ((misses)); then
+        local metadata
+        metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
+        packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.source != null) |
+            "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-")"' <<<"$metadata")
+        while read -r name version lib; do
+            released["$name $version"]=$lib
+        done <<<"$packages"
+    fi
     for i in "${!crates[@]}"; do
-        if [[ "${released["${crates[$i]} ${versions[$i]}"]:--}" == - ]]; then
-            if [[ -n "$cut" ]]; then
-                versions[i]=
-            else
-                row "${crates[$i]}" "${versions[$i]} (no library)" new
-                unset "crates[$i]"
+        [[ -n "${versions[i]}" ]] || continue
+        if [[ -v "baseline_json[i]" ]]; then
+            # A zero-byte entry records a release without a Rust library.
+            [[ ! -s "${baseline_json[i]}" ]] || continue
+        elif [[ "${released["${crates[$i]} ${versions[$i]}"]:--}" == - ]]; then
+            staged=$(mktemp "$cache/.staged.XXXXXX")
+            mv "$staged" "${keys[i]}"
+        else
+            if [[ ! -v "isolated[$i]" ]]; then
+                baseline+=(-p "${crates[$i]}@${versions[$i]}")
             fi
-        elif [[ ! -v "isolated[$i]" ]]; then
-            baseline+=(-p "${crates[$i]}@${versions[$i]}")
+            continue
+        fi
+        if [[ -n "$cut" ]]; then
+            versions[i]=
+        else
+            row "${crates[$i]}" "${versions[$i]} (no library)" new
+            unset "crates[$i]"
         fi
     done
 
-    export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
-    target=$(cargo metadata --locked --no-deps --format-version 1 | jq --binary -r .target_directory)
+    export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="$flags"
     # Without a `-p`, Cargo would document every default member.
     if ((${#current[@]})); then
         cargo doc --locked --no-deps --all-features "${current[@]}"
@@ -269,7 +308,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
         cargo doc --locked --no-deps --features "${isolated[$i]}" -p "${ids[$i]}"
-        [[ -n "${versions[$i]}" ]] || continue
+        [[ -n "${versions[$i]}" && ! -v "baseline_json[i]" ]] || continue
         dir=$out/rust/baseline-${crates[$i]}
         mkdir -p "$dir/src"
         : >"$dir/src/lib.rs"
@@ -288,8 +327,14 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             rust_row "$name" "absent at $cut" new "$target/doc/${libs[$i]//-/_}.json" ""
             continue
         fi
-        lib=${released["$name ${versions[$i]}"]}
-        old=$target/api-diff-baseline/doc/${lib//-/_}.json
+        if [[ ! -v "baseline_json[i]" ]]; then
+            lib=${released["$name ${versions[$i]}"]}
+            baseline_json[i]=$target/api-diff-baseline/doc/${lib//-/_}.json
+            staged=$(mktemp "$cache/.staged.XXXXXX")
+            cp "${baseline_json[i]}" "$staged"
+            mv "$staged" "${keys[i]}"
+        fi
+        old=${baseline_json[i]}
         new=$target/doc/${libs[$i]//-/_}.json
         log=$out/rust/$name.log
         status=0
@@ -319,7 +364,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     # source with its public features alone overwrites its JSON from the shared build.
     for i in "${relocated[@]}"; do
         name=${crates[$i]}
-        lib=${released["$name ${versions[$i]}"]}
+        old=${baseline_json[i]}
         result=re-exported
         logs=("$out/rust/$name.log")
         for source in ${sources[$i]}; do
@@ -342,7 +387,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             fi
             status=0
             cargo semver-checks check-release --color never --release-type minor -p "$name" \
-                --baseline-rustdoc "$target/api-diff-baseline/doc/${lib//-/_}.json" \
+                --baseline-rustdoc "$old" \
                 --current-rustdoc "$view.json" >"$view.log" 2>&1 || status=$?
             case "$status" in
                 0) ;;
@@ -358,7 +403,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             esac
         done
         rust_row "$name" "${versions[$i]}" "$result" "$target/doc/${libs[$i]//-/_}.json" \
-            "$target/api-diff-baseline/doc/${lib//-/_}.json" "$(semver_body "${logs[@]}")"
+            "$old" "$(semver_body "${logs[@]}")"
     done
 }
 
