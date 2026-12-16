@@ -1325,15 +1325,22 @@ fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProd
 #[tokio::test]
 async fn raw_track_datagram_roundtrip() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast
-		.create_datagrams(
-			"events".into(),
-			Some(MoqDatagramInfo {
-				priority: 0,
-				timescale: Some(1_000_000),
-			}),
-		)
-		.unwrap();
+	// A datagram track captures its clock at creation. Freeze just that clock so a
+	// scheduling pause between write and recv cannot expire the only datagram, while
+	// leaving the runtime and recv timeout on their own clocks.
+	let track = {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+		broadcast
+			.create_datagrams(
+				"events".into(),
+				Some(MoqDatagramInfo {
+					priority: 0,
+					timescale: Some(1_000_000),
+				}),
+			)
+			.unwrap()
+	};
 	let consumer = track.consume().unwrap();
 	let payload = b"hello datagram".to_vec();
 
