@@ -1456,8 +1456,16 @@ class OriginState {
 				if (row && row.route.identity === identity && (!row.exact || prefix === path) && admitted(row, path))
 					return true;
 			} else {
-				for (const row of ranking.of(identity, path))
+				let hidden = false;
+				for (const row of ranking.of(identity, path)) {
 					if ((!row.exact || prefix === path) && admitted(row, path)) return true;
+					hidden ||= row.only !== undefined;
+				}
+				// A copy from an exact handle can stand in the identity's place without serving the
+				// path, ahead of a lower copy of the identity that does: look past it.
+				if (hidden)
+					for (const row of ranking.copies(identity))
+						if ((!row.exact || prefix === path) && admitted(row, path)) return true;
 			}
 		}
 		return false;

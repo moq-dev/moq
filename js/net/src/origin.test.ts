@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, sleep, yieldNow } from "@moq/clock";
 import { getter, Once, race, Signal } from "@moq/signals";
 import fc from "fast-check";
 import { announcedView } from "./announced.test-util";
@@ -4990,4 +4990,62 @@ test("a listing beneath its root shows no exact claim that serves only the root"
 			}
 		}
 	}
+});
+
+// One identity may hold a claim through an exact handle and a plain one covering the same path.
+// The exact copy can rank first in that identity's place, yet serve nothing outside its paths:
+// it must not hide a lower copy of the same identity that does.
+
+test("a read through a plain claim stays open when an exact copy of its identity ranks first", async () => {
+	const origin = new Producer();
+	const id = Identity.random();
+	const plain = origin.claim(Path.from("room"), { identity: { id, epoch: 0n }, cost: 5n });
+	const request = origin.consume().request(Path.from("room/b"));
+	const { value: asked } = await plain.requested().next();
+	const upstream = new BroadcastProducer();
+	asked.serve(upstream.consume());
+	await yieldNow();
+	expect(request.active.peek()).toBeDefined();
+	// Cheaper, so the identity's first copy: a route change over room/b checks the read again.
+	const exact = origin
+		.scopeExact(Path.empty(), [Path.from("room")])
+		.claim(Path.from("room"), { identity: { id, epoch: 0n }, cost: 1n });
+	await settle();
+	await settle();
+	expect(request.closed.peek()).toBeUndefined();
+	expect(request.active.peek()).toBeDefined();
+	exact.close();
+	request.close();
+	upstream.close();
+	plain.close();
+	origin.close();
+});
+
+test("a read through a withdrawn plain claim ends as it would without an exact copy", async () => {
+	const outcome = async (withExact: boolean) => {
+		const origin = new Producer();
+		const z = Identity.random();
+		const exact = withExact
+			? origin
+					.scopeExact(Path.empty(), [Path.from("room")])
+					.claim(Path.from("room"), { identity: { id: z, epoch: 0n } })
+			: undefined;
+		const plain = origin.claim(Path.empty(), { identity: { id: z, epoch: 0n } });
+		const request = origin.consume().request(Path.from("room/b"));
+		const { value: asked } = await plain.requested().next();
+		const upstream = new BroadcastProducer();
+		asked.serve(upstream.consume());
+		await yieldNow();
+		plain.close();
+		const closed = await Promise.race([
+			Promise.resolve(request.closed).then((err) => (err ? String(err) : "closed")),
+			sleep(Duration.millis(500)).then(() => "open"),
+		]);
+		request.close();
+		upstream.close();
+		exact?.close();
+		origin.close();
+		return closed;
+	};
+	expect(await outcome(true)).toBe(await outcome(false));
 });
