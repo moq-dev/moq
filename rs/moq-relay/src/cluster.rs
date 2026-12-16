@@ -1806,7 +1806,31 @@ pub struct Cluster {
 	pub(crate) shared: Arc<Shared>,
 }
 
+/// The serving session's view of one configured outbound cluster peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutboundLink {
+	/// Canonical peer identity without credentials, as listed on `/nodes`.
+	pub node: String,
+	/// Our handshake-path address as reported by this peer, if known. The peer may lie.
+	pub observed_address: Option<std::net::SocketAddr>,
+}
+
 impl Cluster {
+	/// Every peer we dial, regardless of its upstream routing policy, including offline peers.
+	///
+	/// During credential renewal only the serving leg reports an address. A replacement
+	/// takes over once it serves. Offline and non-QUIC links report no address.
+	pub fn outbound_links(&self) -> Vec<OutboundLink> {
+		self.shared.nodes.outbound_links()
+	}
+
+	/// Wait until the outbound peers or their observed addresses differ from a previous
+	/// [snapshot](Self::outbound_links). Intermediate changes may coalesce.
+	pub async fn outbound_links_changed(&self, previous: &[OutboundLink]) -> Vec<OutboundLink> {
+		self.shared.nodes.outbound_links_changed(previous).await
+	}
+
 	/// The shared state to configure, copied first so no clone changes.
 	pub(crate) fn shared_mut(&mut self) -> &mut Shared {
 		Arc::make_mut(&mut self.shared)
@@ -3278,7 +3302,7 @@ impl Cluster {
 		let mut retiring = futures::stream::FuturesUnordered::new();
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
-			dial.observe(live.id, &live.observation);
+			dial.serving(live.id, &live.observation);
 			*connected |= live.observation.connects > 0;
 			tokio::select! {
 				biased;
@@ -3367,7 +3391,11 @@ impl Cluster {
 		let ((), ()) = tokio::join!(
 			// A first dial still running just stops, and a session published before the
 			// drain's stop decision gets the GOAWAY too.
-			serving.drain_link(live.connecting),
+			async {
+				serving.drain_link(live.connecting).await;
+				// The monitor may still be live until the aborted reconnect task exits.
+				dial.serving_drained(live.id);
+			},
 			async { while retiring.next().await.is_some() {} }
 		);
 		Ok(())

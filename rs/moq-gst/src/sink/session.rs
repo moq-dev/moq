@@ -464,7 +464,7 @@ async fn forward_registered(
 	let mut connection_stats = monitor.clone();
 	// None until the first observation, which reports too: a session may connect before
 	// registration ends.
-	let mut revision = None;
+	let mut previous = None;
 
 	loop {
 		tokio::select! {
@@ -473,9 +473,9 @@ async fn forward_registered(
 			// closed sources for this select while the state wake delivers the terminal reason.
 			biased;
 
-			result = next_state(&monitor, revision) => match result {
+			result = next_state(&monitor, previous) => match result {
 				Ok(observed) if !matches!(observed.phase, Phase::Closed { .. }) => {
-					revision = Some(observed.revision);
+					previous = Some(observed.lifecycle_revision);
 					// A GOAWAY's migration still serves on the old session.
 					let (connection, version) = match &observed.phase {
 						Phase::Connected { version, .. } | Phase::Migrating { version, .. } => {
@@ -548,7 +548,7 @@ impl Watched {
 async fn next_state(monitor: &Monitor, after: Option<u64>) -> moq_tokio::Result<Observation> {
 	match after {
 		None => Ok(monitor.state()),
-		Some(after) => monitor.state_changed(after).await,
+		Some(after) => monitor.lifecycle_changed(after).await,
 	}
 }
 

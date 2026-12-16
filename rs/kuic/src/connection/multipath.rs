@@ -1524,7 +1524,7 @@ impl Conn<Many> {
 		if numbers.ping_pending
 			|| numbers.immediate_ack_pending
 			|| !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
-			|| self.can_send_1rtt::<true>(path, room)
+			|| self.can_send_1rtt::<true>(&self.paths[path], room)
 			|| self.route_frames_due().other
 		{
 			return;
@@ -1882,6 +1882,8 @@ impl Conn<One> {
 			authentication_failures,
 			early_1rtt,
 			ack_frequency,
+			next_report,
+			observed,
 			early_crypto_sent,
 			acked,
 			receive_timestamps,
@@ -1989,6 +1991,8 @@ impl Conn<One> {
 			authentication_failures,
 			early_1rtt,
 			ack_frequency,
+			next_report,
+			observed,
 			early_crypto_sent,
 			acked,
 			receive_timestamps,

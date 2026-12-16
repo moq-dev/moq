@@ -320,5 +320,4 @@ and how to read per-path stats.
 
 ## Related
 
-- [QUIC address discovery](/quest/0.22.x/quic-address-discovery.md) - reports an observed address per path
 - [kuic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one

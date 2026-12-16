@@ -14,6 +14,7 @@ use std::time::Duration;
 /// The transport config the resolved quic knobs describe, for either role.
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
+	transport.address_discovery = quic.address_discovery.into();
 	transport.idle_timeout = quic.idle_timeout;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// The windows replace kuic's own defaults, so every runtime honors the same section.
@@ -706,7 +707,11 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(crate::client::Reached { session, chain })
+		Ok(crate::client::Reached {
+			watch: Some(session.connection().watch()),
+			session,
+			chain,
+		})
 	}
 }
 

@@ -576,7 +576,7 @@ impl Client {
 		// Each compiled backend adds state to this dispatch future. Keep it off the
 		// caller's stack so all-feature builds remain safe on standard 2 MiB threads.
 		let dialed = Box::pin(self.connect_inner(&moq, addr)).await?;
-		tracing::info!(version = %dialed.session.version(), transport = %dialed.transport, "connected");
+		tracing::info!(version = %dialed.session.version(), transport = %dialed.info.transport, "connected");
 		Ok(dialed)
 	}
 
@@ -618,11 +618,10 @@ impl Client {
 		let reached = self.quic()?.connect(&self.tls, addr, &self.versions).await?;
 		let identity = self.identity(reached.chain);
 		Ok(Box::pin(async move {
-			Ok(Dialed::new(
-				connect_session(&moq, reached.session).await?,
-				transport,
-				identity,
-			))
+			Ok(
+				Dialed::new(connect_session(&moq, reached.session).await?, transport, identity)
+					.with_watch(reached.watch),
+			)
 		}))
 	}
 
@@ -696,7 +695,7 @@ impl Client {
 		let reached = quic_handle.await?;
 		let identity = self.identity(reached.chain);
 		let session = connect_session(moq, reached.session).await?;
-		Ok(Dialed::new(session, quic_transport(&url), identity))
+		Ok(Dialed::new(session, quic_transport(&url), identity).with_watch(reached.watch))
 	}
 
 	/// Connect over WebSocket alone.
@@ -748,15 +747,21 @@ impl Client {
 			.map(|res| res.map_err(Error::from))
 		};
 
-		let (session, transport, chain) = match race_transport_connect(&url, quic, websocket).await? {
-			TransportRace::Quic(quic) => (connect_session(moq, quic.session).await?, transport, quic.chain),
+		let (session, transport, chain, watch) = match race_transport_connect(&url, quic, websocket).await? {
+			TransportRace::Quic(quic) => (
+				connect_session(moq, quic.session).await?,
+				transport,
+				quic.chain,
+				quic.watch,
+			),
 			TransportRace::WebSocket(websocket) => (
 				connect_session(moq, websocket.session).await?,
 				crate::Transport::WebSocket,
 				websocket.chain,
+				None,
 			),
 		};
-		Ok(Dialed::new(session, transport, self.identity(chain)))
+		Ok(Dialed::new(session, transport, self.identity(chain)).with_watch(watch))
 	}
 
 	/// The server a TLS dial reached, from the `chain` its handshake verified.
@@ -810,19 +815,38 @@ fn quic_transport(url: &Url) -> crate::Transport {
 /// A session [`Client::dial`] brought up.
 pub(crate) struct Dialed {
 	pub session: moq_net::Session,
-	/// What `session` runs on.
+	pub info: DialInfo,
+}
+
+/// Properties that must switch together when the serving session changes.
+#[derive(Clone)]
+pub(crate) struct DialInfo {
+	pub watch: Option<crate::quic::driver::connection::Watch>,
+	/// What the session runs on.
 	pub transport: crate::Transport,
 	/// The server its TLS handshake verified against the configured trust.
 	pub identity: Option<crate::tls::PeerIdentity>,
 }
 
 impl Dialed {
-	fn new(session: moq_net::Session, transport: crate::Transport, identity: Option<crate::tls::PeerIdentity>) -> Self {
+	pub(crate) fn new(
+		session: moq_net::Session,
+		transport: crate::Transport,
+		identity: Option<crate::tls::PeerIdentity>,
+	) -> Self {
 		Self {
 			session,
-			transport,
-			identity,
+			info: DialInfo {
+				transport,
+				identity,
+				watch: None,
+			},
 		}
+	}
+
+	fn with_watch(mut self, watch: Option<crate::quic::driver::connection::Watch>) -> Self {
+		self.info.watch = watch;
+		self
 	}
 }
 
@@ -830,6 +854,7 @@ impl Dialed {
 /// verified against the configured trust.
 pub(crate) struct Reached<S> {
 	pub session: S,
+	pub watch: Option<crate::quic::driver::connection::Watch>,
 	/// `None` off TLS, or when something other than the configured trust, such as an
 	/// `http://` fingerprint fetched over plaintext, verified the chain.
 	pub chain: Option<Vec<CertificateDer<'static>>>,
@@ -838,7 +863,11 @@ pub(crate) struct Reached<S> {
 impl From<qmux::Session> for Reached<qmux::Session> {
 	fn from(session: qmux::Session) -> Self {
 		let chain = session.peer_certificates().map(<[_]>::to_vec);
-		Self { session, chain }
+		Self {
+			session,
+			chain,
+			watch: None,
+		}
 	}
 }
 
@@ -1514,7 +1543,7 @@ tls.insecure = true
 		.expect("client connect timed out")
 		.expect("a fallback refused on auth must not end a connect whose QUIC arm succeeds");
 
-		assert_eq!(dialed.transport, crate::Transport::WebTransport);
+		assert_eq!(dialed.info.transport, crate::Transport::WebTransport);
 		drop(dialed);
 		accepted.await.unwrap().expect("server handshake failed");
 	}

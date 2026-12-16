@@ -28,7 +28,14 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 		state: shared.state.consume(),
 		last_presence: Default::default(),
 	};
-	shared.connected(&session, crate::Transport::Quic, None);
+	shared.connected(
+		&session,
+		crate::client::DialInfo {
+			transport: crate::Transport::Quic,
+			identity: None,
+			watch: None,
+		},
+	);
 	shared.migrating(&session, now, Estimates::default());
 	assert!(matches!(monitor.state().phase, Phase::Migrating { .. }));
 	session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
@@ -58,6 +65,10 @@ impl std::fmt::Debug for Connection {
 	}
 }
 
+fn address(id: usize) -> SocketAddr {
+	SocketAddr::from(([127, 0, 0, 1], u16::try_from(id).unwrap() + 1))
+}
+
 impl Machine for Connection {
 	type Event = Event;
 	type Output = Write;
@@ -66,12 +77,12 @@ impl Machine for Connection {
 		if let Some(write) = self.policy.step(event) {
 			out.push(write);
 			match write {
-				Write::Established(id) => {
-					self.state
-						.connected(id, crate::Transport::Quic, Some(id), kio::clock::Instant::ZERO)
-				}
+				Write::Established(id) => self
+					.state
+					.connected(id, id, Some(address(id)), kio::clock::Instant::ZERO),
 				Write::Migrating(id, deadline) => {
-					self.state.migrating(&id, deadline, Estimates::default());
+					self.state
+						.migrating(&id, deadline, Estimates::default(), Some(address(id)));
 				}
 				Write::Retired => {
 					self.state.retired();
@@ -83,7 +94,7 @@ impl Machine for Connection {
 				}
 			}
 			// No transition consults the absolute revision, which grows on each failed retry.
-			self.state.revision = 0;
+			self.state.lifecycle_revision = 0;
 			let pairs = self.state.connects.min(self.state.ended);
 			self.state.connects -= pairs;
 			self.state.ended -= pairs;
@@ -97,8 +108,11 @@ impl Machine for Connection {
 		if self.state.connects != self.state.ended + u64::from(serving.is_some()) {
 			return Err("PresenceBalanced");
 		}
-		if serving.is_some_and(|live| live.identity != Some(live.session)) {
+		if serving.is_some_and(|live| live.info != live.session) {
 			return Err("RestoredIdentity");
+		}
+		if serving.is_some_and(|live| live.observed_address != Some(address(live.session))) {
+			return Err("ServingAddress");
 		}
 		self.policy.check(
 			serving.map(|live| (live.session, live.migrating.is_some())),
@@ -262,7 +276,7 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		returned.walk(&[Close(1), Poll, Poll])[..],
 		[Write::Migrating(0, _), Write::Retrying]
 	));
-	assert_eq!(returned.state.lifecycle.live().unwrap().identity, Some(0));
+	assert_eq!(returned.state.lifecycle.live().unwrap().info, 0);
 	let mut drained = second.clone();
 	assert_eq!(
 		drained.walk(&[Idle, Poll, Close(1), Poll, Close(0), Poll]),

@@ -46,9 +46,23 @@ impl Challenge {
 	}
 }
 
+/// One report per validated tuple. Packet numbers are unique in this path's data space,
+/// so a loss can only re-arm the latest report. An acknowledged number never fires again.
+#[derive(Default, Clone, Copy)]
+pub(super) enum Report {
+	#[default]
+	None,
+	Pending(crate::VarInt),
+	Sent {
+		sequence: crate::VarInt,
+		packet: u64,
+	},
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
 	pub(super) remote: SocketAddr,
+	pub(super) report: Report,
 	pub(super) rtt: RttEstimator,
 	/// Whether we're enabling ECN on outgoing packets
 	pub(super) sending_ecn: bool,
@@ -129,6 +143,7 @@ impl PathData {
 		}
 		Self {
 			remote,
+			report: Report::None,
 			rtt: RttEstimator::new(config.initial_rtt),
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
@@ -151,6 +166,7 @@ impl PathData {
 	pub(super) fn from_previous(remote: SocketAddr, prev: &Self, generation: u64) -> Self {
 		Self {
 			remote,
+			report: Report::None,
 			rtt: prev.rtt,
 			sending_ecn: true,
 			congestion: prev.congestion.clone_box(),
@@ -454,14 +470,21 @@ impl<R: Route> Path<R> {
 			|| numbers.ping_pending
 			|| numbers.immediate_ack_pending
 			|| numbers.pending_acks.can_send()
-			|| !self.responses.is_empty()
+			|| self.probes_due()
+			// Only path 0 holds the handshake's spaces, until it is confirmed
+			|| self.spaces.has(SpaceId::Initial)
+	}
+
+	/// Path-local probing frames that can trigger a packet of their own.
+	#[inline]
+	pub(super) fn probes_due(&self) -> bool {
+		!self.responses.is_empty()
+			|| matches!(self.data.report, Report::Pending(_))
 			|| self.data.challenge.is_some_and(|challenge| challenge.pending)
 			|| self
 				.prev
 				.as_deref()
 				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
-			// Only path 0 holds the handshake's spaces, until it is confirmed
-			|| self.spaces.has(SpaceId::Initial)
 	}
 
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went

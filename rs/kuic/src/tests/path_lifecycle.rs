@@ -1108,13 +1108,20 @@ fn silent_path_idles_out() {
 	let id = open_second(&mut pair, client_ch, server_ch);
 	pair.extra[0].to_server.loss = 1.0;
 	pair.extra[0].to_client.loss = 1.0;
-	let start = pair.time;
-	// Keep path 0 busy enough that the connection itself never idles
-	while pair.time < start.saturating_add(Duration::from_secs(15)) {
-		pair.client_conn_mut(client_ch).ping();
-		pair.drive_bounded();
-		pair.time = pair.time.saturating_add(Duration::from_millis(500));
+	// The last report's ACK leaves the two idle deadlines a flight apart. Advance
+	// both clocks before delivering either PATH_ABANDON, so each end has to time
+	// out the path itself rather than learning of its abandonment from the peer.
+	let deadlines = both(&mut pair).map(|conn| conn.path_idle_at(id).unwrap());
+	let first = deadlines[0].min(deadlines[1]);
+	let before = first.saturating_sub(pair.latency);
+	let span = before - pair.time;
+	keep_busy(&mut pair, client_ch, span);
+	pair.time = deadlines[0].max(deadlines[1]);
+	let now = pair.time;
+	for conn in both(&mut pair) {
+		conn.handle_timeout(now);
 	}
+	pair.drive();
 	for conn in both(&mut pair) {
 		assert_eq!(conn.path_state(id), None);
 		assert!(!conn.is_closed());
@@ -2075,6 +2082,9 @@ fn rebinding_on_a_second_path() {
 	assert_eq!(server.path_remote(id), Some(moved));
 	assert_eq!(server.path_remote(PathId::ZERO), Some(client_addr));
 	assert_eq!(server.path_state(id), Some(State::Live));
+	assert!(server.stats().frame_tx.observed_address >= 3);
+	assert_eq!(server.stats().frame_rx.observed_address, 0);
+	assert_eq!(pair.client_conn_mut(client_ch).observed_address(), Some(client_addr));
 }
 
 /// A live path that moves to a new address validates it anew, which the server reports as the path
@@ -2637,21 +2647,17 @@ fn paced(pair: &mut Pair, client_ch: ConnectionHandle) -> Instant {
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
 		.unwrap();
-	let deadline = pair.time.saturating_add(Duration::from_secs(10));
-	loop {
-		assert!(pair.time < deadline, "never paced");
-		let _ = pair.client_send(client_ch, s).write(&mut &[0xab; 1200][..]);
-		pair.drive_client();
-		let now = pair.time;
-		let client = pair.client_conn_mut(client_ch);
-		let next = client.poll_timeout().unwrap();
-		if client.pacing_release(now).is_some() && next < now.saturating_add(Duration::from_millis(2)) {
-			return next;
-		}
-		pair.drive_server();
-		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).unwrap();
-		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1)));
-	}
+	// Queue a burst before driving either end. A write per wakeup can leave the
+	// sender congestion-limited until the unread stream runs out of credit.
+	pair.client_send(client_ch, s)
+		.write(&mut &[0xab; 64 * 1024][..])
+		.unwrap();
+	pair.drive_client();
+	let now = pair.time;
+	let client = pair.client_conn_mut(client_ch);
+	let next = client.poll_timeout().unwrap();
+	assert!(client.pacing_release(now).is_some() && next < now.saturating_add(Duration::from_millis(2)));
+	next
 }
 
 /// The data path's pacing deadline stands when its own transmit sends a keep-alive probe first,

@@ -7,10 +7,7 @@
 //! leaves the dial set. Accepted peer sessions are not listed: a peer declares
 //! no URL, so there is nothing to name it by.
 
-use std::{
-	collections::BTreeMap,
-	sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::BTreeMap, task::Poll};
 
 use serde::Serialize;
 
@@ -19,7 +16,7 @@ use crate::cluster::PeerKey;
 /// Outbound cluster peers by dial identity.
 #[derive(Clone, Default)]
 pub(crate) struct Nodes {
-	state: Arc<Mutex<State>>,
+	state: kio::Shared<State>,
 }
 
 #[derive(Default)]
@@ -32,6 +29,9 @@ struct State {
 
 #[derive(Default)]
 struct Peer {
+	/// Only the newest dial's live leg publishes the address.
+	dial: u64,
+	observed_address: Option<std::net::SocketAddr>,
 	/// Live sessions by `conn` id, each with the dial that owns it.
 	connections: BTreeMap<u64, (u64, moq_tokio::Transport)>,
 	/// The latest successful handshake of any dial of this peer.
@@ -80,17 +80,15 @@ pub(crate) struct Dial {
 }
 
 impl Nodes {
-	fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-		self.state.lock().unwrap_or_else(PoisonError::into_inner)
-	}
-
 	/// Register a dial of `peer`, the dial set's identity for it, keeping any
 	/// history an earlier dial of the same peer left.
 	pub(crate) fn dial(&self, peer: &PeerKey) -> Dial {
-		let mut state = self.lock();
-		state.peers.entry(peer.clone()).or_default();
+		let mut state = self.state.lock();
 		let id = state.next_dial;
 		state.next_dial += 1;
+		let peer_state = state.peers.entry(peer.clone()).or_default();
+		peer_state.dial = id;
+		peer_state.observed_address = None;
 		Dial {
 			nodes: self.clone(),
 			peer: peer.clone(),
@@ -100,11 +98,36 @@ impl Nodes {
 
 	/// Retire the history of every peer `keep` rejects, once it leaves the dial set.
 	pub(crate) fn retain(&self, mut keep: impl FnMut(&PeerKey) -> bool) {
-		self.lock().peers.retain(|peer, _| keep(peer));
+		self.state.lock().peers.retain(|peer, _| keep(peer));
+	}
+
+	pub(crate) fn outbound_links(&self) -> Vec<crate::cluster::OutboundLink> {
+		self.state.read().outbound_links().collect()
+	}
+
+	pub(crate) async fn outbound_links_changed(
+		&self,
+		previous: &[crate::cluster::OutboundLink],
+	) -> Vec<crate::cluster::OutboundLink> {
+		self.state
+			.wait(|state| {
+				let live = state
+					.peers
+					.iter()
+					.map(|(key, peer)| (key.as_str(), peer.observed_address));
+				if live.eq(previous.iter().map(|link| (link.node.as_str(), link.observed_address))) {
+					Poll::Pending
+				} else {
+					Poll::Ready(())
+				}
+			})
+			.await
+			.outbound_links()
+			.collect()
 	}
 
 	pub(crate) fn snapshot(&self) -> Snapshot {
-		let state = self.lock();
+		let state = self.state.read();
 		let nodes = state
 			.peers
 			.iter()
@@ -123,14 +146,34 @@ impl Nodes {
 	}
 }
 
+impl State {
+	fn outbound_links(&self) -> impl Iterator<Item = crate::cluster::OutboundLink> {
+		self.peers.iter().map(|(key, peer)| crate::cluster::OutboundLink {
+			node: key.to_string(),
+			observed_address: peer.observed_address,
+		})
+	}
+}
+
 impl Dial {
 	/// Apply one lifecycle observation of session `id`, which this dial owns.
 	pub(crate) fn observe(&self, id: u64, observation: &moq_tokio::connection::Observation) {
-		let mut state = self.nodes.lock();
+		self.record(id, observation, false);
+	}
+
+	pub(crate) fn serving(&self, id: u64, observation: &moq_tokio::connection::Observation) {
+		self.record(id, observation, true);
+	}
+
+	fn record(&self, id: u64, observation: &moq_tokio::connection::Observation, serving: bool) {
+		let mut state = self.nodes.state.lock();
 		// A retired peer's dial is being cancelled; it records nothing more.
 		let Some(peer) = state.peers.get_mut(&self.peer) else {
 			return;
 		};
+		if self.id == peer.dial && serving {
+			peer.observed_address = observation.observed_address;
+		}
 		if let Some(at) = observation.last_connected {
 			peer.last_connected = Some(peer.last_connected.map_or(at, |prev| prev.max(at)));
 		}
@@ -146,9 +189,22 @@ impl Dial {
 		}
 	}
 
+	/// Clear the serving leg even if other sessions of this dial still drain.
+	pub(crate) fn serving_drained(&self, id: u64) {
+		if let Some(peer) = self.nodes.state.lock().peers.get_mut(&self.peer) {
+			if peer.dial == self.id {
+				peer.observed_address = None;
+			}
+			peer.connections.remove(&id);
+		}
+	}
+
 	/// Clear this dial's session once it ends, keeping the peer's history.
 	pub(crate) fn disconnected(&self) {
-		if let Some(peer) = self.nodes.lock().peers.get_mut(&self.peer) {
+		if let Some(peer) = self.nodes.state.lock().peers.get_mut(&self.peer) {
+			if peer.dial == self.id {
+				peer.observed_address = None;
+			}
 			peer.connections.retain(|_, (dial, _)| *dial != self.id);
 		}
 	}
@@ -175,10 +231,39 @@ mod tests {
 		}
 	}
 
+	#[kio::test]
+	async fn only_the_live_leg_changes_the_observed_address() {
+		let nodes = Nodes::default();
+		let peer = key("https://peer.example");
+		let dial = nodes.dial(&peer);
+		let before = nodes.outbound_links();
+		let mut changed = std::pin::pin!(nodes.outbound_links_changed(&before));
+		let mut observation = observation(Some(moq_tokio::Transport::Quic));
+		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
+		dial.observe(2, &observation);
+		assert!(futures::poll!(changed.as_mut()).is_pending());
+		dial.serving(2, &observation);
+		let Poll::Ready(links) = futures::poll!(changed.as_mut()) else {
+			panic!("no serving report")
+		};
+		assert_eq!(links[0].observed_address, observation.observed_address);
+		dial.observe(1, &observation);
+		dial.serving_drained(2);
+		assert_eq!(nodes.outbound_links_changed(&links).await, before);
+		assert_eq!(nodes.snapshot().nodes[0].connections.len(), 1);
+		let _new = nodes.dial(&peer);
+		dial.serving(2, &observation);
+		assert_eq!(nodes.outbound_links(), before);
+	}
+
 	#[test]
 	fn configured_peers_list_before_they_connect_without_credentials() {
 		let nodes = Nodes::default();
 		let _dial = nodes.dial(&key("https://user:secret@peer.example//relay/"));
+		let links = nodes.outbound_links();
+		assert_eq!(links.len(), 1);
+		assert_eq!(links[0].node, "https://peer.example/relay");
+		assert_eq!(links[0].observed_address, None);
 
 		assert_eq!(
 			serde_json::to_value(nodes.snapshot()).unwrap(),

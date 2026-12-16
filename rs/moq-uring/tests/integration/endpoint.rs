@@ -38,15 +38,15 @@ fn dial_and_accept_share_one_socket() {
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
+	let mut dial = dial_config();
+	dial.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
 	let endpoint = |handle: &moq_uring::Handle| {
+		let mut server = server_config(&certs);
+		server.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
 		let sock = handle
 			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 			.expect("socket");
-		quic::Endpoint::new(
-			quic::endpoint::Config::default().with_server(server_config(&certs)),
-			sock,
-		)
-		.expect("endpoint")
+		quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint")
 	};
 	let a = endpoint(&handle);
 	let b = endpoint(&handle);
@@ -55,22 +55,24 @@ fn dial_and_accept_share_one_socket() {
 
 	worker
 		.block_on(async move {
-			let a_to_b = a
-				.connect(&dial_config(), b.local_addr(), "localhost")
-				.await
-				.expect("a dials b");
+			let a_to_b = a.connect(&dial, b.local_addr(), "localhost").await.expect("a dials b");
 			let b_in = b.accept().await.expect("b accepts a");
-			let b_to_a = b
-				.connect(&dial_config(), a.local_addr(), "localhost")
-				.await
-				.expect("b dials a");
+			let b_to_a = b.connect(&dial, a.local_addr(), "localhost").await.expect("b dials a");
 			let a_in = a.accept().await.expect("a accepts b");
 
 			for conn in [&a_to_b, &b_in, &b_to_a, &a_in] {
 				assert_eq!(conn.protocol(), Some(ALPN), "negotiated ALPN");
 			}
-			for (conn, peer) in [(&a_to_b, b_addr), (&b_in, a_addr), (&b_to_a, a_addr), (&a_in, b_addr)] {
+			for (conn, peer, local) in [
+				(&a_to_b, b_addr, a_addr),
+				(&b_in, a_addr, b_addr),
+				(&b_to_a, a_addr, b_addr),
+				(&a_in, b_addr, a_addr),
+			] {
 				assert_eq!(conn.remote_address(), peer, "peer address");
+				let observed = conn.observed_address_changed(None).await.unwrap();
+				assert_eq!(observed, local);
+				assert_eq!(conn.observed_address(), Some(local));
 			}
 			for conn in [&b_in, &a_in] {
 				assert_eq!(conn.server_name(), Some("localhost"), "accepted SNI");

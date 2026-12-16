@@ -70,7 +70,7 @@ mod packet_crypto;
 use packet_crypto::PrevCrypto;
 
 mod paths;
-use paths::{Challenge, Path, PathData, PathState};
+use paths::{Challenge, Path, PathData, PathState, Report};
 
 pub(crate) mod qlog;
 use qlog::QlogSink;
@@ -258,6 +258,9 @@ pub(crate) struct Conn<R: Route> {
 	// ACK frequency
 	//
 	ack_frequency: AckFrequencyState,
+	/// Sequence numbers span all paths, but the public view follows the handshake path alone.
+	next_report: u64,
+	observed: Option<frame::ObservedAddress>,
 
 	/// When handshake CRYPTO was last recovered ahead of the PTO ([`Self::recover_crypto_early`])
 	early_crypto_sent: Option<Instant>,
@@ -387,6 +390,8 @@ impl<R: Route> Conn<R> {
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
 
+			next_report: 0,
+			observed: None,
 			ack_frequency: AckFrequencyState::new(
 				get_max_ack_delay(&TransportParameters::default()),
 				config.local_max_ack_delay(),
@@ -790,7 +795,7 @@ impl<R: Route> Conn<R> {
 			}
 
 			let room = self.room_1rtt(path, dst_cid.len(), Ord::min(segment_size, usize::from(min_mtu)));
-			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(path, room);
+			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(&self.paths[path], room);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
 			let pending = &mut self.spaces[space].pending;
@@ -1713,7 +1718,8 @@ impl<R: Route> Conn<R> {
 		}
 		// The path has the space: only path 0 sends while the handshake's keys are kept
 		// (`Self::sends_on`)
-		let numbers = &self.paths[path].spaces[space_id];
+		let path = &self.paths[path];
+		let numbers = &path.spaces[space_id];
 		let mut can_send = match DATA {
 			true => self.spaces[space_id].can_send(numbers, &self.streams),
 			false => SendableFrames {
@@ -1721,8 +1727,8 @@ impl<R: Route> Conn<R> {
 				other: numbers.ping_pending || numbers.immediate_ack_pending,
 			},
 		};
-		if space_id == SpaceId::Data {
-			can_send.other |= self.can_send_1rtt::<DATA>(path, frame_space_1rtt);
+		if space_id == SpaceId::Data && !can_send.other {
+			can_send.other = self.can_send_1rtt::<DATA>(path, frame_space_1rtt);
 		}
 		can_send
 	}
@@ -2837,6 +2843,9 @@ impl<R: Route> Conn<R> {
 		if pn_space == SpaceId::Data
 			&& let Some(conn) = R::many(self)
 		{
+			if matches!(conn.paths[R::id(path)].data.report, Report::Pending(_)) {
+				conn.may_owe(R::id(path));
+			}
 			conn.requeue_lost_path_frames(R::id(path));
 		}
 	}
@@ -4079,6 +4088,7 @@ impl<R: Route> Conn<R> {
 
 				self.streams.waits.connected();
 				self.state = State::Established;
+				self.report_address(path);
 				// Swap the handshake idle timeout for the negotiated one.
 				self.reset_idle_timeout(now, SpaceId::Data);
 				self.arm_keep_alive(None);
@@ -4271,7 +4281,11 @@ impl<R: Route> Conn<R> {
 			ack_eliciting |= frame.is_ack_eliciting();
 			// Check whether this could be a probing packet
 			match frame {
-				Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) | Frame::NewConnectionId(_) => {}
+				Frame::Padding
+				| Frame::PathChallenge(_)
+				| Frame::PathResponse(_)
+				| Frame::NewConnectionId(_)
+				| Frame::ObservedAddress(_) => {}
 				_ => {
 					is_probing_packet = false;
 				}
@@ -4422,6 +4436,21 @@ impl<R: Route> Conn<R> {
 					}
 					if self.datagrams.received(&datagram.data, window) {
 						self.streams.waits.wake_datagram();
+					}
+				}
+				Frame::ObservedAddress(report) => {
+					use crate::transport_parameters::AddressDiscovery;
+					if !matches!(
+						self.config.address_discovery.resolve(self.side.is_server()),
+						Some(AddressDiscovery::Receive | AddressDiscovery::Both)
+					) {
+						return Err(TransportError::PROTOCOL_VIOLATION("unsolicited OBSERVED_ADDRESS"));
+					}
+					if path == R::ZERO && self.observed.is_none_or(|prev| report.sequence > prev.sequence) {
+						let previous = self.observed.replace(report);
+						if previous.is_none_or(|prev| prev.address != report.address) {
+							self.streams.waits.observed_address.wake();
+						}
 					}
 				}
 				Frame::AckFrequency(ack_frequency) => {
@@ -4643,7 +4672,27 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
+	/// Only the handshake and completed validation get here. A candidate that falls back
+	/// never consumes amplification credit or supersedes the previous tuple's report.
+	fn report_address(&mut self, path: R::Path) {
+		use crate::transport_parameters::AddressDiscovery;
+		if matches!(
+			self.config.address_discovery.resolve(self.side.is_server()),
+			Some(AddressDiscovery::Send | AddressDiscovery::Both)
+		) && matches!(
+			self.peer_params.address_discovery,
+			Some(AddressDiscovery::Receive | AddressDiscovery::Both)
+		) && let Ok(sequence) = VarInt::from_u64(self.next_report)
+		{
+			debug_assert!(self.paths[path].data.validated);
+			self.next_report += 1;
+			self.paths[path].data.report = Report::Pending(sequence);
+			self.may_owe(path);
+		}
+	}
+
 	fn finish_validation(&mut self, now: Instant, path: R::Path) {
+		self.report_address(path);
 		let p = &mut self.paths[path];
 		p.timers.stop(PathTimer::PathValidation);
 		p.data.challenge = None;
@@ -5201,6 +5250,23 @@ impl<R: Route> Conn<R> {
 			buf.write(frame::FrameType::PATH_RESPONSE);
 			buf.write(token);
 			self.stats.frame_tx.path_response += 1;
+		}
+
+		// This is path-local even on a backup. All application data here uses 1-RTT keys.
+		if space_id == SpaceId::Data
+			&& let data = &mut self.paths[path].data
+			&& let Report::Pending(sequence) = data.report
+			&& buf.len() + frame::ObservedAddress::SIZE_BOUND <= max_size
+		{
+			frame::ObservedAddress {
+				sequence,
+				// A dual-stack listener receives IPv4 peers as mapped IPv6 addresses.
+				address: SocketAddr::new(data.remote.ip().to_canonical(), data.remote.port()),
+			}
+			.encode(buf);
+			data.report = Report::Sent { sequence, packet: pn };
+			sent.non_retransmits = true;
+			self.stats.frame_tx.observed_address += 1;
 		}
 
 		// Everything that follows belongs to the connection, and goes on the data path alone, but
@@ -6053,14 +6119,9 @@ impl<R: Route> Conn<R> {
 	/// Whether we have 1-RTT data to send
 	///
 	/// See also `self.space(SpaceId::Data).can_send()`
-	fn can_send_1rtt<const DATA: bool>(&self, path: R::Path, max_size: usize) -> bool {
-		let p = &self.paths[path];
-		(DATA && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
-			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
-			|| p.prev
-				.as_deref()
-				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
-			|| !p.responses.is_empty()
+	#[inline]
+	fn can_send_1rtt<const DATA: bool>(&self, path: &Path<R>, max_size: usize) -> bool {
+		(DATA && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked())) || path.probes_due()
 	}
 
 	/// Record why the connection was lost, failing every wait once it drains what it can
@@ -6600,14 +6661,18 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 					streams.retransmit(frame);
 				}
 			}
+			let tuple = sent_on(data, prev.as_deref_mut(), info.path_generation);
 			if pn_space == SpaceId::Data {
 				ack_frequency.on_lost(path, packet);
+				if let Report::Sent { sequence, packet: sent } = tuple.report
+					&& sent == packet
+				{
+					tuple.report = Report::Pending(sequence);
+				}
 			}
 			*pending |= info.retransmits;
 			// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
-			sent_on(data, prev.as_deref_mut(), info.path_generation)
-				.mtud
-				.on_non_probe_lost(pn_space, packet, info.size);
+			tuple.mtud.on_non_probe_lost(pn_space, packet, info.size);
 
 			space.lost_packets.insert(
 				packet,

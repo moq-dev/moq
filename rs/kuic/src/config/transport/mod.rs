@@ -23,6 +23,23 @@ const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
 /// The stream limit [`Limits::max_streams`] defaults to
 const MAX_STREAMS: u64 = 100;
 
+/// Which directions to advertise for QUIC address discovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AddressDiscovery {
+	/// Send observations as a server and receive them as a client.
+	#[default]
+	Auto,
+	/// Omit the extension, for example behind a source NAT that hides peer addresses.
+	Off,
+	/// Report the peer's address after validation.
+	Send,
+	/// Request reports of our address.
+	Receive,
+	/// Send and request reports.
+	Both,
+}
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications.
@@ -176,6 +193,9 @@ pub struct Config {
 	///
 	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 	pub(crate) max_paths: Option<NonZeroU8>,
+
+	/// How this endpoint exchanges peer address observations.
+	pub address_discovery: AddressDiscovery,
 
 	/// How unreliable datagrams are buffered
 	pub datagram: datagram::Config,
@@ -354,6 +374,7 @@ impl Default for Config {
 			// kuic-many`), so each test that does not set it also runs the many-path route
 			#[cfg(test)]
 			max_paths: test_max_paths(),
+			address_discovery: AddressDiscovery::Auto,
 
 			datagram: datagram::Config {
 				receive_buffer: Some(STREAM_RWND as usize),
@@ -393,6 +414,7 @@ impl fmt::Debug for Config {
 			receive_timestamps,
 			congestion: _,
 			max_paths,
+			address_discovery,
 			datagram,
 			crypto_buffer_size,
 			allow_spin,
@@ -422,6 +444,7 @@ impl fmt::Debug for Config {
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
 			.field("max_paths", max_paths)
+			.field("address_discovery", address_discovery)
 			.field("datagram", datagram)
 			.field("crypto_buffer_size", crypto_buffer_size)
 			.field("allow_spin", allow_spin)

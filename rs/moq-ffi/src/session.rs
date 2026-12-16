@@ -515,6 +515,16 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn binding_revision_ignores_address_reports() {
+		let mut observation =
+			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
+		let initial = MoqConnectionState::from(observation.clone());
+		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
+		observation.revision += 1;
+		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
+	}
+
+	#[test]
 	fn maps_native_auth_connect_errors() {
 		assert!(matches!(
 			map_closed_error(moq_tokio::ConnectError::Unauthorized.into()),
@@ -878,7 +888,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.revision,
+			revision: state.lifecycle_revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -1140,7 +1150,7 @@ impl MoqSession {
 			match &*inner {
 				Inner::Connection(connection) => Ok(connection
 					.monitor()
-					.state_changed(after)
+					.lifecycle_changed(after)
 					.await
 					.map_err(map_closed_error)?
 					.into()),

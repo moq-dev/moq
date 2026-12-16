@@ -43,6 +43,7 @@ use util::*;
 mod ack_delay;
 mod ack_frequency;
 mod acked;
+mod address_discovery;
 mod admission;
 pub(crate) mod allocation;
 mod characterize;

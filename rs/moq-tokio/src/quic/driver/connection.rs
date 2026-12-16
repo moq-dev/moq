@@ -271,10 +271,30 @@ fn internal(reason: &str) -> Error {
 
 /// A connection as its endpoint sees it: enough to say why it has not stopped being active,
 /// without keeping it alive or waiting on it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Watch(std::sync::Weak<ConnectionInner>);
 
 impl Watch {
+	pub(crate) fn observed_address(&self) -> Option<SocketAddr> {
+		let conn = self.0.upgrade()?;
+		conn.state.lock().inner.observed_address()
+	}
+
+	pub(crate) fn poll_observed_address(
+		&self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Option<SocketAddr>> {
+		let Some(conn) = self.0.upgrade() else {
+			return Poll::Ready(None);
+		};
+		conn.state
+			.lock()
+			.inner
+			.poll_observed_address(waiter, previous)
+			.map(Result::ok)
+	}
+
 	/// Whether the connection or its driver is still around.
 	pub(crate) fn is_live(&self) -> bool {
 		self.0.strong_count() > 0
@@ -574,6 +594,31 @@ impl Connection {
 	/// switching to a cellular internet connection.
 	pub fn remote_address(&self) -> SocketAddr {
 		self.0.state.lock().inner.remote_address()
+	}
+
+	pub(crate) fn watch(&self) -> Watch {
+		Watch(Arc::downgrade(&self.0.0))
+	}
+
+	/// Our address as reported by the peer on the handshake path, if any.
+	pub fn observed_address(&self) -> Option<SocketAddr> {
+		self.0.state.lock().inner.observed_address()
+	}
+
+	/// Wait for the peer to report an address different from `previous`.
+	pub async fn observed_address_changed(&self, previous: Option<SocketAddr>) -> Result<SocketAddr, Error> {
+		kio::wait(|waiter| self.poll_observed_address(waiter, previous)).await
+	}
+
+	/// Poll for an address different from `previous`, draining the last change before close.
+	pub fn poll_observed_address(
+		&self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Result<SocketAddr, Error>> {
+		let mut state = self.0.state.lock();
+		let result = ready!(state.inner.poll_observed_address(waiter, previous));
+		Poll::Ready(result.map_err(|err| state.lost_as(err)))
 	}
 
 	/// Current best estimate of this connection's latency (round-trip-time)

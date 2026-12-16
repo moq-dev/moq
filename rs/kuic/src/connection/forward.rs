@@ -47,6 +47,32 @@ fn replace_inner(inner: &mut Inner, f: impl FnOnce(Inner) -> Inner) {
 }
 
 impl Connection {
+	/// Our address as reported by the peer on the handshake path, if any. The peer may lie.
+	pub fn observed_address(&self) -> Option<SocketAddr> {
+		route!(&self.inner, c => c.observed.map(|report| report.address))
+	}
+
+	/// Return the latest handshake-path report whose address differs from `previous`.
+	///
+	/// Start each observer at `None`. Intermediate reports may coalesce. After the last
+	/// report, closing the connection fails this wait even if the peer never supported it.
+	pub fn poll_observed_address(
+		&mut self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Result<SocketAddr, Error>> {
+		route!(&mut self.inner, c => {
+			if let Some(report) = c.observed && previous != Some(report.address) {
+				Poll::Ready(Ok(report.address))
+			} else if let Some(err) = c.streams.waits.lost() {
+				Poll::Ready(Err(err.clone()))
+			} else {
+				waiter.register(&mut c.streams.waits.observed_address);
+				Poll::Pending
+			}
+		})
+	}
+
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
 		#[cfg(test)]
 		if args.transport_config.many_route {

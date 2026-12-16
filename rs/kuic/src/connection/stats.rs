@@ -48,6 +48,7 @@ pub struct FrameStats {
 	pub max_streams_uni: u64,
 	pub new_connection_id: u64,
 	pub new_token: u64,
+	pub observed_address: u64,
 	pub path_challenge: u64,
 	pub path_response: u64,
 	pub ping: u64,
@@ -71,6 +72,7 @@ impl FrameStats {
 			Frame::Crypto(_) => self.crypto += 1,
 			Frame::Datagram(_) => self.datagram += 1,
 			Frame::NewToken(_) => self.new_token += 1,
+			Frame::ObservedAddress(_) => self.observed_address += 1,
 			Frame::MaxData(_) => self.max_data += 1,
 			Frame::MaxStreamData { .. } => self.max_stream_data += 1,
 			Frame::MaxStreams { dir, .. } => {
@@ -116,6 +118,7 @@ impl std::fmt::Debug for FrameStats {
 		f.debug_struct("FrameStats")
 			.field("ACK", &self.acks)
 			.field("ACK_FREQUENCY", &self.ack_frequency)
+			.field("OBSERVED_ADDRESS", &self.observed_address)
 			.field("CONNECTION_CLOSE", &self.connection_close)
 			.field("CRYPTO", &self.crypto)
 			.field("DATA_BLOCKED", &self.data_blocked)

@@ -344,6 +344,26 @@ impl Connection {
 		self.shared.conn.borrow().remote_address()
 	}
 
+	/// Our address as reported by the peer on the handshake path, if any.
+	pub fn observed_address(&self) -> Option<SocketAddr> {
+		self.shared.conn.borrow().observed_address()
+	}
+
+	/// Wait for the peer to report an address different from `previous`.
+	pub async fn observed_address_changed(&self, previous: Option<SocketAddr>) -> Result<SocketAddr, Error> {
+		kio::wait(|waiter| self.poll_observed_address(waiter, previous)).await
+	}
+
+	/// Poll for an address different from `previous`, draining the last change before close.
+	pub fn poll_observed_address(
+		&self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Result<SocketAddr, Error>> {
+		let result = self.shared.conn.borrow_mut().poll_observed_address(waiter, previous);
+		result.map_err(|_| self.shared.lost())
+	}
+
 	/// The SNI the client presented, or `None` if it sent none. Always `None`
 	/// on a dialed connection.
 	pub fn server_name(&self) -> Option<&str> {

@@ -125,6 +125,7 @@ fn exporting(url: String, name: &str) -> moq_relay::cluster::Peer {
 /// arrives from the dialer's listener.
 #[tokio::test]
 async fn relays_dialing_each_other_hold_their_links_on_their_listeners() {
+	kio::clock::host_time();
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (a, b) = (free_port(), free_port());
@@ -137,6 +138,7 @@ async fn relays_dialing_each_other_hold_their_links_on_their_listeners() {
 	let (a_addr, a_relay) = start(relay_config(&a_dir, a, peer(b, "a"))).await;
 	let (b_addr, b_relay) = start(relay_config(&b_dir, b, peer(a, "b"))).await;
 
+	let cluster = a_relay.cluster().clone();
 	let (a_origin, b_origin) = (a_relay.cluster().origin.clone(), b_relay.cluster().origin.clone());
 	let (a_sessions, b_sessions) = (a_relay.sessions().clone(), b_relay.sessions().clone());
 	let _a_route = a_origin
@@ -169,6 +171,16 @@ async fn relays_dialing_each_other_hold_their_links_on_their_listeners() {
 			"{name}'s link arrived from another socket than its listener"
 		);
 	}
+	kio::clock::timeout(TIMEOUT, async {
+		let mut links = cluster.outbound_links();
+		while !links.iter().any(|link| link.observed_address.is_some()) {
+			links = cluster.outbound_links_changed(&links).await;
+		}
+		assert_eq!(links.len(), 1);
+		assert_eq!(links[0].observed_address, Some(a_addr));
+	})
+	.await
+	.expect("no peer observation for the outbound link");
 	a_running.abort();
 	b_running.abort();
 }
