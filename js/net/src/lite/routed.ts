@@ -554,16 +554,14 @@ export class Routed {
 		for (const [key, next] of now) {
 			const was = prev.get(key);
 			if (was && routesEqual(was, next)) continue;
-			const event: announce.RouteEvent =
+			announced.append(
 				was && (was.identity !== next.identity || was.epoch !== next.epoch)
 					? { prefix: path, kind: "restart", route: next, old: was, lost }
-					: { prefix: path, kind: was ? "update" : "start", route: next };
-			console.debug(`announced: broadcast=${path} ${event.kind} identity=${next.identity}`);
-			announced.append(event);
+					: { prefix: path, kind: was ? "update" : "start", route: next },
+			);
 		}
 		for (const [key, was] of scoped ? [[only, prev.get(only)] as const] : prev) {
 			if (!was || now.has(key)) continue;
-			console.debug(`announced: broadcast=${path} active=false lost=${lost}`);
 			announced.append({ prefix: path, kind: lost ? "offline" : "end", route: was });
 		}
 		if (scoped) {
@@ -664,6 +662,7 @@ export class Routed {
 				asked.state = "synced";
 				if (this.#editing?.kind === "sent" && this.#editing.remove.has(msg.prefix)) break;
 				this.#ready.set(asked.path, asked.hidden);
+				console.debug(`announced: synced prefixId=${msg.prefix} sessionClaims=${this.#claims.size}`);
 				// A grant may have changed before its signal callback ran.
 				this.#ask(false);
 				this.#matching ??= overlapping(this.#scopes);
