@@ -79,7 +79,7 @@ async fn a_declared_depth_bounds_malformed_video_by_count_and_payload() {
 					}
 					assert!(export.held() <= 2, "a depth-two clock");
 				}
-				assert!(refused, "backwards={backwards} count={count} size={size}");
+				assert_eq!(refused, backwards, "count={count} size={size}");
 				assert!(export.held() <= 2 && export.buffered() <= 4);
 			}
 		}
@@ -97,7 +97,7 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	for start in [0, 400_000] {
-		for (index, offset) in [0, 160_000, 80_000, 40_000, 120_000].into_iter().enumerate() {
+		for (index, offset) in [0, 160_000, 80_000, 40_000, 120_000, 120_000].into_iter().enumerate() {
 			let payload = if index == 0 {
 				&b"\x00\x00\x00\x01\x65"[..]
 			} else {
@@ -136,7 +136,10 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 			}
 		}
 	}
-	assert_eq!(timestamps, [0, 160, 80, 0, 40, 120, 400, 560, 480, 400, 440, 520]);
+	assert_eq!(
+		timestamps,
+		[0, 160, 80, 0, 40, 120, 120, 400, 560, 480, 400, 440, 520, 520]
+	);
 }
 
 #[tokio::test(start_paused = true)]

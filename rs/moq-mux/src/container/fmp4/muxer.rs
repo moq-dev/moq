@@ -48,12 +48,14 @@ enum Kind {
 ///    synthesized from the in-band parameter sets).
 /// 2. [`init`](Self::init) builds the rendition's init segment (ftyp+moov).
 /// 3. [`fragment`](Self::fragment) encodes frames as one moof+mdat whose `tfdt` carries their
-///    real presentation time, so a fragment built from a mid-stream group stands alone.
+///    decode time, so a fragment built from a mid-stream group stands alone.
 ///
 /// For video missing codec configuration or geometry, [`init`](Self::init) returns `None` until a
 /// group has been [`read`](Self::read) to resolve the missing fields from a keyframe.
 pub struct Muxer {
 	kind: Kind,
+	/// Highest PTS emitted into the current fetched group, across polls.
+	latest: Option<Timestamp>,
 	container: HangWire,
 	transform: Option<VideoTransform>,
 	/// Resolved codec config record: the catalog `description`, or synthesized by the
@@ -81,6 +83,7 @@ impl Muxer {
 			config.coded_height = Some(height);
 		}
 		Ok(Self {
+			latest: None,
 			container,
 			transform: build_video_transform(&config),
 			description,
@@ -95,6 +98,7 @@ impl Muxer {
 	pub fn audio(config: &AudioConfig) -> crate::Result<Self> {
 		let container = config.try_into()?;
 		Ok(Self {
+			latest: None,
 			container,
 			transform: None,
 			description: config.description.as_ref().filter(|b| !b.is_empty()).cloned(),
@@ -162,34 +166,40 @@ impl Muxer {
 	) -> Poll<crate::Result<Vec<Frame>>> {
 		use crate::container::Container as _;
 
+		if out.is_empty() {
+			self.latest = None;
+		}
 		while let Some(wire) = ready!(group.poll_read_frame(waiter))? {
-			for frame in self.container.decode(wire)? {
+			for mut frame in self.container.decode(wire)? {
 				if let Some(bound) = self.container.end(&frame) {
 					if matches!(self.kind, Kind::Video(_))
 						&& let Some(last) = out.last_mut()
 						&& last.duration.is_none()
+						&& let Some(latest) = self.latest
 					{
-						last.duration = super::export::timestamp_gap(last.timestamp, bound, self.timescale)?;
+						last.duration = timestamp_gap(latest, bound, self.timescale)?;
 					}
 					continue;
 				}
-				let Some(transform) = self.transform.as_mut() else {
+				if let Some(transform) = self.transform.as_mut() {
+					let payload = transform.transform(frame.payload.clone(), frame.keyframe)?;
+					// Track mid-stream reconfiguration even on parameter-only frames.
+					if let Some(d) = transform.codec_private()
+						&& self.description.as_ref() != Some(d)
+					{
+						self.description = Some(d.clone());
+					}
 					self.resolve_video_dimensions(&frame.payload)?;
-					out.push(frame);
-					continue;
-				};
-				let payload = transform.transform(frame.payload.clone(), frame.keyframe)?;
-				// Track the transform's record even after it is first set: a mid-stream
-				// reconfiguration rebuilds the avcC/hvcC with new parameter sets.
-				if let Some(d) = transform.codec_private()
-					&& self.description.as_ref() != Some(d)
-				{
-					self.description = Some(d.clone());
+					let Some(payload) = payload else { continue };
+					frame.payload = payload;
+				} else {
+					self.resolve_video_dimensions(&frame.payload)?;
 				}
-				self.resolve_video_dimensions(&frame.payload)?;
-				if let Some(payload) = payload {
-					out.push(Frame { payload, ..frame });
-				}
+				self.latest = Some(
+					self.latest
+						.map_or(frame.timestamp, |pts| crate::container::later(pts, frame.timestamp)),
+				);
+				out.push(frame);
 			}
 		}
 		let mut out = std::mem::take(out);
@@ -298,7 +308,7 @@ impl Muxer {
 
 	/// Encode frames as one moof+mdat fragment.
 	///
-	/// The `tfdt` base decode time is the first frame's real presentation timestamp (at the
+	/// The `tfdt` base decode time is the first frame's presentation timestamp (at the
 	/// init segment's timescale), so the fragment is self-contained regardless of which group
 	/// it came from. Frames without a duration get one inferred from the following frame's
 	/// timestamp (falling back to the catalog frame rate / sample rate), so multi-sample
@@ -317,30 +327,64 @@ impl Muxer {
 	/// orders. Decode spans can still overlap when boundary timestamps round to the same
 	/// tick or a fixed-duration codec packet extends into the next segment.
 	pub fn fragment(&self, sequence: u32, frames: &[Frame], end: Option<Timestamp>) -> crate::Result<Bytes> {
-		let frames = self.resolve_durations(frames, end)?;
-		Ok(super::encode_fragment(self.fragment_info(sequence), &frames)?)
-	}
-
-	/// Give every frame a duration: the one its codec states, else `end` for the last presented
-	/// one, else the gap to its successor in this slice, else the catalog frame rate / sample
-	/// rate. A duration a frame carries itself stops at `end`.
-	fn resolve_durations(&self, frames: &[Frame], end: Option<Timestamp>) -> crate::Result<Vec<Frame>> {
-		let mut frames = frames.to_vec();
-		// A frame's own duration, such as a passthrough sample's, never runs past where its
-		// content ends, as one overshooting the next group's start would: the next segment starts
-		// there. Capped before codec durations, which a millisecond-rounded end would cut short.
-		if let Some(end) = end {
-			for frame in &mut frames {
-				if let Some(duration) = frame.duration
-					&& let Some(gap) = timestamp_gap(frame.timestamp, end, self.timescale)?
-				{
-					frame.duration = Some(crate::container::earlier(duration, gap));
-				}
+		// Cap stated durations before adding codec durations, which a rounded end could cut short.
+		let cap = |mut frame: Frame| -> crate::Result<Frame> {
+			if let (Some(end), Some(duration)) = (end, frame.duration)
+				&& let Some(gap) = timestamp_gap(frame.timestamp, end, self.timescale)?
+			{
+				frame.duration = Some(crate::container::earlier(duration, gap));
 			}
+			Ok(frame)
+		};
+		if let Kind::Video(config) = &self.kind
+			&& let Some(depth) = crate::container::declared::depth(config)?
+			&& !frames.is_empty()
+		{
+			let scale = self.timescale.as_u64();
+			let mut clock = super::export::Clock::segment(depth);
+			let mut out = std::collections::VecDeque::with_capacity(frames.len());
+			let mut groups = Vec::new();
+			for group in frames.chunk_by(|_, next| !next.keyframe) {
+				let start = out.len();
+				if start > 0 {
+					clock.start(Some(depth));
+				}
+				for frame in group {
+					clock.push(cap(frame.clone())?, scale, &mut out)?;
+				}
+				clock.release(true, scale, &mut out)?;
+				groups.push((start..out.len(), clock.finish_cadence()));
+			}
+			let mut frames: Vec<_> = out.into();
+			// DASH and the preceding segment use the opening keyframe, even
+			// when leading pictures present before it. Signed offsets keep their PTS.
+			let base = super::timestamp_ticks(frames[0].timestamp, self.timescale)?;
+			let end = end
+				.map(|time| super::timestamp_ticks(time, self.timescale))
+				.transpose()?;
+			for (range, cadence) in groups {
+				let (prior, next) = frames.split_at_mut(range.end);
+				let successor = next.first();
+				super::export::time_group(
+					&mut prior[range],
+					None,
+					successor,
+					if successor.is_none() { end } else { None },
+					cadence,
+					self.timescale,
+					self.default_frame,
+				)?;
+			}
+			if let Some(end) = end {
+				cap_segment_end(&mut frames, base, end, self.timescale)?;
+			}
+			return Ok(super::encode_at(self.fragment_info(sequence), base, &frames)?.0);
 		}
+
+		let mut frames = frames.iter().cloned().map(cap).collect::<crate::Result<Vec<_>>>()?;
 		apply_codec_durations(&mut frames, self.opus);
-		if let Some(end) = end
-			&& let Some(last) = frames.iter_mut().max_by_key(|frame| frame.timestamp.as_micros().ok())
+		let last = frames.iter_mut().max_by_key(|frame| frame.timestamp.as_micros().ok());
+		if let (Some(end), Some(last)) = (end, last)
 			&& last.duration.is_none()
 			// Quantized at the output scale like the gaps between samples, so any end gap is
 			// whole ticks; one within a tick falls back like a sample with no successor.
@@ -349,7 +393,8 @@ impl Muxer {
 			last.duration = Some(duration);
 		}
 		infer_missing_durations(&mut frames, None, self.default_frame, self.timescale, Run::Whole)?;
-		Ok(frames)
+		let info = self.fragment_info(sequence);
+		Ok(super::encode_fragment(info, &frames)?)
 	}
 
 	/// Where a fragment sits: this muxer's single track, at its resolved timescale.
@@ -364,6 +409,24 @@ impl Muxer {
 			},
 		}
 	}
+}
+
+/// A single trun accumulates durations from tfdt even across pauses. Reserve
+/// one tick per remaining sample without filling unused presentation time.
+fn cap_segment_end(frames: &mut [Frame], base: u64, end: u64, scale: moq_net::Timescale) -> super::Result<()> {
+	let count = frames.len();
+	// Rounding can leave fewer ticks than pictures. Overlap the next segment
+	// only by the ticks needed to keep every decode time distinct.
+	let mut ticks = end.saturating_sub(base).max(count as u64);
+	for (i, frame) in frames.iter_mut().enumerate() {
+		let remaining = (count - i - 1) as u64;
+		let room = ticks - remaining;
+		let duration =
+			crate::container::earlier(frame.duration.ok_or(Error::PtsOverflow)?, Timestamp::new(room, scale)?);
+		frame.duration = Some(duration);
+		ticks -= u64::from(super::trun_duration(duration, scale)?);
+	}
+	Ok(())
 }
 
 #[cfg(test)]

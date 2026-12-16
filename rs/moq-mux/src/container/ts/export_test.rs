@@ -1526,15 +1526,14 @@ async fn trimmed_leading_pictures_keep_their_slots() {
 /// timeline step and starts a new clock period instead of inferring a decode delay.
 #[tokio::test(start_paused = true)]
 async fn export_declared_zero_reorder_decodes_at_presentation() {
-	let (mut export, _keep) = export_declared(0, &[&[0, 40, 80, 120]]).await;
+	let (mut export, _keep) = export_declared(0, &[&[0, 40, 40, 120]]).await;
 	let bytes: Vec<u8> = drain_frames(&mut export)
 		.await
 		.iter()
 		.flat_map(|frame| frame.payload.iter().copied())
 		.collect();
 	let timing = video_pes_timing(&bytes);
-	assert_eq!(timing.len(), 4);
-	assert!(timing.iter().all(|(pts, dts)| pts == dts), "{timing:?}");
+	assert_eq!(timing, [0, 3600, 3601, 10800].map(|tick| (tick, tick)));
 
 	let (mut export, _keep) = export_declared(0, &[&[0, 80, 40, 120, 80, 160], &[200, 240]]).await;
 	let frames = drain_frames(&mut export).await;

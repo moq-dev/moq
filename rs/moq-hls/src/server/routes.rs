@@ -598,7 +598,7 @@ mod tests {
 		let server = Server::new(origin.consume(), Default::default());
 		let app = server.router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		wait_listed(&app, &playlist, "seg/523b5cf0.0.m4s").await;
+		wait_listed(&app, &playlist, ".0.m4s").await;
 		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
 		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
 
@@ -682,11 +682,16 @@ mod tests {
 			publish_video(&mut old.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut old_media);
 
-		let app = Server::new(origin.consume(), Default::default()).router();
+		let server = Server::new(origin.consume(), Default::default());
+		let app = server.router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		let old_segment = format!("/live/@{AT}/video/video0/seg/523b5cf0.0.m4s");
 		wait_listed(&app, "/live/master.m3u8", &format!("@{AT}/video/video0/media.m3u8")).await;
-		wait_listed(&app, &old_playlist, "seg/523b5cf0.0.m4s").await;
+		wait_listed(&app, &old_playlist, ".0.m4s").await;
+
+		let broadcaster = server.broadcaster("live").await.expect("broadcaster");
+		let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		let tag = rendition.tag();
+		let old_segment = format!("/live/@{AT}/video/video0/seg/{tag}.0.m4s");
 
 		let next = moq_net::Identity::random();
 		let new = origin
@@ -705,7 +710,7 @@ mod tests {
 			&format!("@{}/video/video0/media.m3u8", crate::export::token(&next)),
 		)
 		.await;
-		wait_listed(&app, &new_playlist, "seg/523b5cf0.0.m4s").await;
+		wait_listed(&app, &new_playlist, ".0.m4s").await;
 		assert_eq!(status(&app, &old_playlist).await, StatusCode::OK);
 		assert_eq!(status(&app, &old_segment).await, StatusCode::OK);
 
@@ -734,7 +739,7 @@ mod tests {
 		let server = Server::new(origin.consume(), Default::default());
 		let app = server.router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		wait_listed(&app, &old_playlist, "seg/523b5cf0.1.m4s").await;
+		wait_listed(&app, &old_playlist, ".1.m4s").await;
 		let replaced = server.broadcaster("live").await.expect("announced");
 		let mut old_renditions = replaced.renditions();
 		let old_rendition = replaced.rendition(Kind::Video, "video0").expect("listed");
@@ -795,7 +800,10 @@ mod tests {
 		assert_eq!(recorded, [0, 1], "exactly what was listed before the takeover");
 		let playlist = old_rendition.media_playlist(None).unwrap().expect("listed");
 		assert!(playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
-		assert!(!playlist.contains("seg/523b5cf0.2.m4s"), "{playlist}");
+		assert!(
+			!playlist.contains(&format!("seg/{}.2.m4s", old_rendition.tag())),
+			"{playlist}"
+		);
 
 		let mut added = 0;
 		while let Some(event) = kio::clock::timeout(TIMEOUT, old_renditions.next())
@@ -819,16 +827,15 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 
-		let app = Server::new(origin.consume(), Default::default()).router();
-		wait_listed(
-			&app,
-			&format!("/live/@{AT}/video/video0/media.m3u8"),
-			"seg/523b5cf0.1.m4s",
-		)
-		.await;
+		let server = Server::new(origin.consume(), Default::default());
+		let app = server.router();
+		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".1.m4s").await;
 
+		let broadcaster = server.broadcaster("live").await.expect("broadcaster");
+		let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		let tag = rendition.tag();
 		// Segment 2 lists once the keyframe after it arrives.
-		let uri = format!("/live/@{AT}/video/video0/seg/523b5cf0.2.m4s");
+		let uri = format!("/live/@{AT}/video/video0/seg/{tag}.2.m4s");
 		let next = tokio::spawn({
 			let app = app.clone();
 			async move { oneshot(app, &uri).await }
@@ -842,7 +849,7 @@ mod tests {
 		// A listed segment answers without waiting.
 		let start = kio::clock::now();
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/523b5cf0.1.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/{tag}.1.m4s")).await,
 			StatusCode::OK
 		);
 		assert_eq!(start.elapsed(), Duration::ZERO, "a listed segment waited");
@@ -901,13 +908,10 @@ mod tests {
 
 		let server = Server::new(origin.consume(), Default::default());
 		let app = server.router();
-		wait_listed(
-			&app,
-			&format!("/live/@{AT}/video/video0/media.m3u8"),
-			"seg/523b5cf0.0.m4s",
-		)
-		.await;
+		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 		let broadcaster = server.broadcaster("live").await.expect("broadcaster");
+		let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		let tag = rendition.tag();
 		broadcaster.set_generation(Some("run-1")).unwrap();
 
 		let response = oneshot(app.clone(), &format!("/live/@{AT}/video/video0/media.m3u8")).await;
@@ -918,7 +922,7 @@ mod tests {
 		assert!(response.extensions().get::<Sources>().unwrap().iter().eq([&expected]));
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let playlist = String::from_utf8(body.to_vec()).unwrap();
-		assert!(playlist.contains("\nseg/run-1.523b5cf0.0.m4s\n"), "{playlist}");
+		assert!(playlist.contains(&format!("\nseg/run-1.{tag}.0.m4s\n")), "{playlist}");
 		let map = playlist.lines().find(|line| line.starts_with("#EXT-X-MAP:")).unwrap();
 		let init = map
 			.strip_prefix("#EXT-X-MAP:URI=\"")
@@ -930,7 +934,7 @@ mod tests {
 			"/live/master.m3u8".to_string(),
 			"/live/manifest.mpd".to_string(),
 			format!("/live/@{AT}/video/video0/{init}"),
-			format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s"),
+			format!("/live/@{AT}/video/video0/seg/run-1.{tag}.0.m4s"),
 		] {
 			let response = oneshot(app.clone(), &uri).await;
 			assert_eq!(response.status(), StatusCode::OK, "{uri}");
@@ -949,22 +953,22 @@ mod tests {
 		);
 
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.t0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.{tag}.t0.m4s")).await,
 			StatusCode::OK
 		);
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/523b5cf0.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/{tag}.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-0.523b5cf0.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-0.{tag}.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 
 		// A new run: the previous generation's URLs are refused even for numbers it reuses.
 		broadcaster.set_generation(Some("run-2")).unwrap();
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.{tag}.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 	}

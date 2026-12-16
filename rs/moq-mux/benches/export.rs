@@ -438,7 +438,7 @@ fn reordered(case: Reorder) -> Reordered {
 	}
 }
 
-/// Exporting video whose PTS run as the pattern says; MKV refuses any but the pyramid.
+/// Exporting video whose PTS run as the pattern says; MKV refuses backward PTS and advances ties by one tick.
 mod video_reorder {
 	use std::time::Duration;
 
@@ -471,7 +471,7 @@ mod video_reorder {
 				}
 			}
 		});
-		assert_eq!(refused, pattern != "pyramid");
+		assert_eq!(refused, pattern == "backward");
 		fixture
 	}
 
