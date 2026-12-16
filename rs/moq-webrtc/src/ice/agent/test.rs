@@ -29,7 +29,7 @@ async fn outbox_is_bounded() {
 	for _ in 0..crate::ice::INBOX + 10 {
 		agent.send(&[1; 100], dst, None);
 	}
-	assert_eq!(agent.outbox.len(), crate::ice::INBOX);
+	assert_eq!(agent.driver.outbox.len(), crate::ice::INBOX);
 }
 
 /// A peer that answers but never sends: DTLS gives up on its handshake before ICE
@@ -60,10 +60,10 @@ async fn a_handshake_giving_up_before_ice_connects_is_a_timeout() {
 	// Hold the deadline past the handshake's retransmissions, so DTLS
 	// deterministically gives up first.
 	let held = Instant::now().saturating_add(Duration::from_secs(3600));
-	agent.phase = Phase::Establishing {
+	agent.driver.phase = Phase::Establishing {
 		started: held,
-		checks: VecDeque::new(),
-		answered: Vec::new(),
+		closing: false,
+		checks: None,
 	};
 
 	let err = loop {

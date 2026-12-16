@@ -138,17 +138,15 @@ pub(crate) struct Route {
 
 impl Route {
 	pub(crate) fn learn(&mut self, peer: SocketAddr, candidate: SocketAddr, ip: IpAddr) {
-		let pair = (peer, candidate);
+		let pair = (crate::ice::canonical(peer), candidate);
 		self.paths.retain(|(key, _)| *key != pair);
 		self.paths.push_front((pair, ip));
 		self.paths.truncate(MAX_ADDRS);
 	}
 
 	pub(crate) fn source(&self, peer: SocketAddr, candidate: SocketAddr) -> Option<IpAddr> {
-		self.paths
-			.iter()
-			.find(|(key, _)| *key == (peer, candidate))
-			.map(|(_, ip)| *ip)
+		let pair = (crate::ice::canonical(peer), candidate);
+		self.paths.iter().find(|(key, _)| *key == pair).map(|(_, ip)| *ip)
 	}
 
 	/// Take `src` if this session claimed it: its ICE connected, and `src` answered a check
@@ -165,6 +163,21 @@ impl Route {
 }
 
 impl Registry {
+	fn register(&mut self, creds: &IceCreds, sender: mpsc::Sender<Packet>) {
+		let entry = Arc::new(Entry {
+			ufrag: creds.ufrag.clone(),
+			pass: creds.pass.clone(),
+			sender,
+		});
+		self.by_ufrag.insert(
+			creds.ufrag.clone(),
+			Session {
+				entry,
+				addrs: VecDeque::new(),
+			},
+		);
+	}
+
 	/// The sessions a datagram from `src` goes to.
 	///
 	/// A binding request goes to the session it names. Signed with that session's password,
@@ -325,20 +338,7 @@ impl Mux {
 	pub(crate) fn register(&self) -> (IceCreds, Inbound, Registration) {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
-		let entry = Arc::new(Entry {
-			ufrag: creds.ufrag.clone(),
-			pass: creds.pass.clone(),
-			sender: tx,
-		});
-		let session = Session {
-			entry,
-			addrs: VecDeque::new(),
-		};
-		self.registry
-			.lock()
-			.unwrap()
-			.by_ufrag
-			.insert(creds.ufrag.clone(), session);
+		self.registry.lock().unwrap().register(&creds, tx);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
@@ -849,3 +849,6 @@ mod tests {
 		drop(registration);
 	}
 }
+
+#[cfg(test)]
+mod model;

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -29,6 +30,7 @@ const CHECKS: usize = 64;
 
 /// Why an [`Agent`] stopped.
 #[derive(Clone, Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq, Eq, Hash))]
 pub enum Error {
 	/// str0m finished draining the connection.
 	#[error("peer connection closed")]
@@ -45,22 +47,33 @@ pub enum Error {
 }
 
 impl Error {
+	fn output(err: str0m::RtcError, phase: &Phase) -> Self {
+		// Before ICE connects no DTLS record can reach the peer. Its jittered
+		// retransmissions race the establishment deadline, so report either as timeout.
+		if matches!(phase, Phase::Establishing { .. }) && matches!(err, str0m::RtcError::Dtls(_)) {
+			Self::Timeout
+		} else {
+			Self::rtc(err)
+		}
+	}
+
 	fn rtc(err: impl std::fmt::Display) -> Self {
 		Self::Rtc(err.to_string())
 	}
 }
 
 /// Where the connection is in its life.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
 enum Phase {
 	/// ICE has yet to connect; the [`ESTABLISH_TIMEOUT`] runs from `started`.
 	Establishing {
 		started: Instant,
-		/// Where each recent binding request went, newest last, at most [`CHECKS`].
-		checks: VecDeque<(TransId, SocketAddr)>,
-		/// The addresses that answered one of `checks` themselves, at most [`CHECKS`].
-		answered: Vec<SocketAddr>,
+		checks: Option<Checks>,
+		closing: bool,
 	},
-	Connected,
+	Connected {
+		closing: bool,
+	},
 	/// The connection ended, for this reason: every later [`Agent::next`] reports it.
 	Failed(Error),
 }
@@ -79,14 +92,167 @@ pub struct Agent {
 	/// Never empty.
 	locals: Vec<SocketAddr>,
 	inbound: Inbound,
-	events: VecDeque<Event>,
-	/// When str0m next wants a timeout, as of the last drain.
+	driver: Driver<Event>,
+}
+
+/// The part of the drive loop that needs neither an Rtc nor a socket.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(crate) struct Driver<E, const N: usize = CHECKS> {
+	events: VecDeque<E>,
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
-	outbox: VecDeque<(Vec<u8>, SocketAddr, Option<IpAddr>)>,
+	outbox: VecDeque<Outgoing>,
 	phase: Phase,
-	/// Close once connected with nothing due, which [`Agent::close`] asked for.
-	closing: bool,
+}
+
+/// A datagram to send: its contents, destination, and the local IP to send from.
+type Outgoing = (Vec<u8>, SocketAddr, Option<IpAddr>);
+
+#[derive(Debug)]
+enum Action<'a, E> {
+	Event(E),
+	Send(&'a Outgoing),
+	Close,
+	Timeout,
+	Wait(Instant),
+	Failed(Error),
+}
+
+impl<E, const N: usize> Driver<E, N> {
+	pub(crate) fn new(now: Instant, shared: bool) -> Self {
+		Self {
+			events: VecDeque::new(),
+			timeout: now,
+			outbox: VecDeque::new(),
+			phase: Phase::Establishing {
+				started: now,
+				checks: shared.then(Checks::default),
+				closing: false,
+			},
+		}
+	}
+
+	fn close(&mut self) {
+		match &mut self.phase {
+			Phase::Establishing { closing, .. } | Phase::Connected { closing } => *closing = true,
+			Phase::Failed(_) => {}
+		}
+	}
+
+	fn next(&mut self, now: Instant, alive: bool, connected: bool) -> Action<'_, E> {
+		if let Some(event) = self.events.pop_front() {
+			return Action::Event(event);
+		}
+		// Keep a pending send in the queue across cancellation, even after failure
+		// (it may be a close_notify).
+		if let Some(packet) = self.outbox.front() {
+			return Action::Send(packet);
+		}
+		if let Phase::Failed(err) = &self.phase {
+			return Action::Failed(err.clone());
+		}
+		// A dead Rtc asks for a never-firing timeout.
+		if !alive {
+			self.phase = Phase::Failed(Error::Closed);
+			return Action::Failed(Error::Closed);
+		}
+		let mut deadline = self.timeout;
+		if let Phase::Establishing { started, .. } = self.phase {
+			let establish = started.saturating_add(ESTABLISH_TIMEOUT);
+			if establish <= now {
+				self.phase = Phase::Failed(Error::Timeout);
+				return Action::Failed(Error::Timeout);
+			}
+			deadline = deadline.min(establish);
+		}
+		// Only once SRTP is up with nothing due has str0m packetized every frame.
+		if deadline <= now {
+			Action::Timeout
+		} else if connected
+			&& let Phase::Establishing { closing, .. } | Phase::Connected { closing } = &mut self.phase
+			&& std::mem::take(closing)
+		{
+			Action::Close
+		} else {
+			Action::Wait(deadline)
+		}
+	}
+
+	pub(crate) fn transmit(
+		&mut self,
+		data: &[u8],
+		dst: SocketAddr,
+		ip: Option<IpAddr>,
+		result: Poll<std::io::Result<()>>,
+	) {
+		match result {
+			// Changes can keep coming while the socket stays full, so the backlog is
+			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
+			Poll::Pending if self.outbox.len() < crate::ice::INBOX => self.outbox.push_back((data.to_vec(), dst, ip)),
+			Poll::Pending => {
+				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
+			}
+			Poll::Ready(result) => self.sent(data, dst, result),
+		}
+	}
+
+	fn complete_send(&mut self, result: std::io::Result<()>) {
+		let (data, dst, _) = self.outbox.pop_front().expect("pending send");
+		self.sent(&data, dst, result);
+	}
+
+	// Only a check accepted by the socket can prove a path. A queued check
+	// may still be dropped, so it must not displace a sent one in the ring.
+	fn sent(&mut self, data: &[u8], dst: SocketAddr, result: std::io::Result<()>) {
+		if let Err(err) = result {
+			tracing::warn!(%err, %dst, "send failed");
+		} else if let Phase::Establishing {
+			checks: Some(checks), ..
+		} = &mut self.phase
+			&& let Some(check) = stun(data).filter(|m| m.is_binding_request())
+		{
+			if checks.recent.len() == N {
+				checks.recent.pop_front();
+			}
+			checks.recent.push_back((check.trans_id(), canonical(dst)));
+		}
+	}
+
+	/// Whether the datagram newly answered a sent check, proving the path from `src`.
+	pub(crate) fn receive(&mut self, data: &[u8], src: SocketAddr) -> bool {
+		if let Phase::Establishing {
+			checks: Some(checks), ..
+		} = &mut self.phase
+			&& checks.answered.len() < N
+			&& !checks.answered.contains(&src)
+			&& answers_check(&checks.recent, data, src)
+		{
+			checks.answered.push(src);
+			return true;
+		}
+		false
+	}
+
+	/// Only the first ICE connection can transfer claims, and only on proved paths.
+	pub(crate) fn ice(&mut self, state: IceConnectionState) -> Vec<SocketAddr> {
+		if state == IceConnectionState::Disconnected {
+			self.fail(Error::Rtc("ICE disconnected".into()));
+		} else if state.is_connected()
+			&& let Phase::Establishing { checks, closing, .. } = &mut self.phase
+		{
+			let answered = checks.take().map(|checks| checks.answered).unwrap_or_default();
+			self.phase = Phase::Connected { closing: *closing };
+			return answered;
+		}
+		Vec::new()
+	}
+
+	/// Keep the first reason the connection ended.
+	fn fail(&mut self, err: Error) {
+		if !matches!(self.phase, Phase::Failed(_)) {
+			self.phase = Phase::Failed(err);
+		}
+	}
 }
 
 impl Agent {
@@ -104,16 +270,8 @@ impl Agent {
 			socket,
 			socket_v6,
 			locals,
+			driver: Driver::new(now, inbound.route.is_some()),
 			inbound,
-			events: VecDeque::new(),
-			timeout: now,
-			outbox: VecDeque::new(),
-			phase: Phase::Establishing {
-				started: now,
-				checks: VecDeque::new(),
-				answered: Vec::new(),
-			},
-			closing: false,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
 		// it a side that hears no checks, such as one facing an ICE-lite peer, would never
@@ -121,7 +279,7 @@ impl Agent {
 		// and signaling produced.
 		let result = agent.rtc_mut().handle_input(Input::Timeout(now.into_std()));
 		if let Err(err) = result {
-			agent.fail(Error::rtc(err));
+			agent.driver.fail(Error::rtc(err));
 		}
 		Ok(agent)
 	}
@@ -139,7 +297,7 @@ impl Agent {
 
 	/// An event str0m already surfaced, without driving the connection.
 	pub fn queued(&mut self) -> Option<Event> {
-		self.events.pop_front()
+		self.driver.events.pop_front()
 	}
 
 	/// Close the connection with an RTCP BYE and a DTLS close_notify once it has sent
@@ -149,7 +307,7 @@ impl Agent {
 	/// SRTP are up, so the close waits for a connection with nothing due. A peer that never
 	/// connects still ends with [`Error::Timeout`].
 	pub fn close(&mut self) {
-		self.closing = true;
+		self.driver.close();
 	}
 
 	/// Drive the connection until str0m surfaces an [`Event`]. Losing ICE consent fails the session.
@@ -158,111 +316,65 @@ impl Agent {
 	/// the socket could not take yet is kept and sent first on the next call.
 	pub async fn next(&mut self) -> Result<Event, Error> {
 		loop {
-			if let Some(event) = self.events.pop_front() {
-				return Ok(event);
-			}
-			// Sent before reporting an end too, which may have queued a close_notify.
-			while let Some((data, dst, ip)) = self.outbox.front() {
-				match self
-					.socket
-					.writable()
-					.await
-					.and_then(|()| self.try_send(data, *dst, *ip))
-				{
-					Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
-					Ok(_) => {}
-					Err(err) => tracing::warn!(%err, dst = %dst, "send failed"),
+			match self
+				.driver
+				.next(Instant::now(), self.rtc.is_alive(), self.rtc.is_connected())
+			{
+				Action::Event(event) => return Ok(event),
+				Action::Failed(err) => return Err(err),
+				Action::Send((data, dst, ip)) => {
+					let result = match self.socket.writable().await {
+						Ok(()) => try_send(&self.socket, &self.inbound, data, *dst, *ip),
+						Err(err) => Poll::Ready(Err(err)),
+					};
+					if let Poll::Ready(result) = result {
+						self.driver.complete_send(result);
+					}
+					continue;
 				}
-				self.outbox.pop_front();
-			}
-			if let Phase::Failed(err) = &self.phase {
-				return Err(err.clone());
-			}
-
-			// A dead Rtc (DTLS failure, explicit disconnect) reports a never-firing
-			// timeout instead of an error, which would park this loop forever.
-			if !self.rtc.is_alive() {
-				self.fail(Error::Closed);
-				continue;
-			}
-			let establish = self.establish();
-			if establish.is_some_and(|at| at <= Instant::now()) {
-				self.fail(Error::Timeout);
-				continue;
-			}
-			let deadline = establish.map_or(self.timeout, |at| at.min(self.timeout));
-
-			let now = Instant::now();
-			// Once SRTP is up with nothing due, str0m has packetized and sent every frame
-			// written to it.
-			if deadline > now && self.rtc.is_connected() && std::mem::take(&mut self.closing) {
-				let result = self.rtc_mut().close();
-				if let Err(err) = result {
-					self.fail(Error::rtc(err));
+				Action::Close => {
+					let result = self.rtc_mut().close();
+					if let Err(err) = result {
+						self.driver.fail(Error::rtc(err));
+					}
+					continue;
 				}
-				continue;
-			}
-			if deadline > now {
-				tokio::select! {
+				Action::Timeout => {}
+				Action::Wait(deadline) => tokio::select! {
 					packet = self.inbound.packets.recv() => {
 						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
-							self.fail(Error::Rtc("media socket closed".into()));
+							self.driver.fail(Error::Rtc("media socket closed".into()));
 							continue;
 						};
 						self.receive(packet);
 						continue;
 					}
 					_ = kio::clock::sleep_until(deadline) => {}
-				}
+				},
 			}
 
 			let result = self.rtc_mut().handle_input(Input::Timeout(Instant::now().into_std()));
 			if let Err(err) = result {
-				self.fail(Error::rtc(err));
+				self.driver.fail(Error::rtc(err));
 			}
-		}
-	}
-
-	/// When [`ESTABLISH_TIMEOUT`] expires, or `None` once ICE connected or the connection ended.
-	fn establish(&self) -> Option<Instant> {
-		match &self.phase {
-			Phase::Establishing { started, .. } => Some(started.saturating_add(ESTABLISH_TIMEOUT)),
-			_ => None,
 		}
 	}
 
 	/// Poll str0m until it asks for a timeout: transmits are sent, events queued.
 	fn drain(&mut self) {
-		while !matches!(self.phase, Phase::Failed(_)) {
+		while !matches!(self.driver.phase, Phase::Failed(_)) {
 			let output = match self.rtc.poll_output() {
 				Ok(output) => output,
-				// Before ICE connects no DTLS record can reach the peer, so a DTLS failure
-				// is its handshake giving up on retransmitting into the void. Its flights
-				// (~31s, randomly jittered) race the establishment deadline, so report
-				// either as ICE never connecting.
-				Err(str0m::RtcError::Dtls(_)) if !matches!(self.phase, Phase::Connected) => {
-					return self.fail(Error::Timeout);
-				}
-				Err(err) => return self.fail(Error::rtc(err)),
+				Err(err) => return self.driver.fail(Error::output(err, &self.driver.phase)),
 			};
 			match output {
 				// str0m runs on std's clock.
 				Output::Timeout(timeout) => {
-					self.timeout = Instant::from_std(timeout);
+					self.driver.timeout = Instant::from_std(timeout);
 					return;
 				}
 				Output::Transmit(transmit) => {
-					// Only a shared socket's route needs to know where checks went.
-					if self.inbound.route.is_some()
-						&& let Phase::Establishing { checks, .. } = &mut self.phase
-						&& let Some(check) = stun(&transmit.contents).filter(|m| m.is_binding_request())
-					{
-						if checks.len() == CHECKS {
-							checks.pop_front();
-						}
-						checks.push_back((check.trans_id(), transmit.destination));
-					}
 					let ip = self
 						.inbound
 						.route
@@ -273,63 +385,27 @@ impl Agent {
 				Output::Event(event) => {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
 						tracing::debug!(?state, "ice state");
-						if *state == IceConnectionState::Disconnected {
-							return self.fail(Error::Rtc("ICE disconnected".into()));
-						}
-						if state.is_connected() {
-							// Take each claimed address the peer proved it is at.
-							if let Phase::Establishing { answered, .. } = &self.phase
-								&& let Some(route) = &self.inbound.route
-							{
-								answered.iter().for_each(|addr| route.confirm(*addr));
+						let confirmed = self.driver.ice(*state);
+						if let Some(route) = &self.inbound.route {
+							for addr in confirmed {
+								route.confirm(addr);
 							}
-							self.phase = Phase::Connected;
+						}
+						if matches!(self.driver.phase, Phase::Failed(_)) {
+							return;
 						}
 					}
-					self.events.push_back(event);
+					self.driver.events.push_back(event);
 				}
 			}
 		}
 	}
 
-	/// Keep the first reason the connection ended.
-	fn fail(&mut self, err: Error) {
-		if !matches!(self.phase, Phase::Failed(_)) {
-			self.phase = Phase::Failed(err);
-		}
-	}
-
-	fn try_send(&self, data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> std::io::Result<()> {
-		let Some(route) = &self.inbound.route else {
-			return self.socket.try_send_to(data, dst).map(|_| ());
-		};
-		let transmit = kuic_sock::udp::Transmit {
-			destination: dst,
-			src_ip,
-			contents: data,
-			ecn: None,
-			segment_size: None,
-		};
-		self.socket.try_io(tokio::io::Interest::WRITABLE, || {
-			route.state.try_send(self.socket.as_ref().into(), &transmit)
-		})
-	}
-
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
 		let dst = to_family(dst, self.socket_v6);
-		match self.try_send(data, dst, ip) {
-			Ok(_) => {}
-			// Changes can keep coming while the socket stays full, so the backlog is
-			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
-				self.outbox.push_back((data.to_vec(), dst, ip))
-			}
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
-			}
-			Err(err) => tracing::warn!(%err, %dst, "send failed"),
-		}
+		let result = try_send(&self.socket, &self.inbound, data, dst, ip);
+		self.driver.transmit(data, dst, ip, result);
 	}
 
 	fn receive(&mut self, packet: Packet) {
@@ -361,13 +437,7 @@ impl Agent {
 		};
 		// Before str0m sees it, since the answer may be what connects ICE.
 		let mut learn = signed;
-		if self.inbound.route.is_some()
-			&& let Phase::Establishing { checks, answered, .. } = &mut self.phase
-			&& answered.len() < CHECKS
-			&& !answered.contains(&src)
-			&& answers_check(checks, data, src)
-		{
-			answered.push(src);
+		if self.driver.receive(data, src) {
 			learn = true;
 		}
 		if learn && let (Some(route), Some(ip)) = (&mut self.inbound.route, dst_ip) {
@@ -377,9 +447,48 @@ impl Agent {
 			.rtc_mut()
 			.handle_input(Input::Receive(Instant::now().into_std(), receive));
 		if let Err(err) = result {
-			self.fail(Error::rtc(err));
+			self.driver.fail(Error::rtc(err));
 		}
 	}
+}
+
+fn try_send(
+	socket: &UdpSocket,
+	inbound: &Inbound,
+	data: &[u8],
+	dst: SocketAddr,
+	src_ip: Option<IpAddr>,
+) -> Poll<std::io::Result<()>> {
+	let result = if let Some(route) = &inbound.route {
+		let transmit = kuic_sock::udp::Transmit {
+			destination: dst,
+			src_ip,
+			contents: data,
+			ecn: None,
+			segment_size: None,
+		};
+		socket.try_io(tokio::io::Interest::WRITABLE, || {
+			route.state.try_send(socket.into(), &transmit)
+		})
+	} else {
+		socket.try_send_to(data, dst).map(|_| ())
+	};
+	if result
+		.as_ref()
+		.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+	{
+		Poll::Pending
+	} else {
+		Poll::Ready(result)
+	}
+}
+
+/// Paths proved during ICE establishment on a shared socket.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+struct Checks {
+	recent: VecDeque<(TransId, SocketAddr)>,
+	answered: Vec<SocketAddr>,
 }
 
 /// Whether a datagram from `src` answers a check this agent sent to `src`, which proves
@@ -457,3 +566,6 @@ fn pick_local(locals: &[SocketAddr], src: SocketAddr) -> SocketAddr {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod model;

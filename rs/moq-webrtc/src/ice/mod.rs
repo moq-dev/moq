@@ -18,5 +18,7 @@
 mod agent;
 mod wire;
 
+#[cfg(test)]
+pub(crate) use agent::Driver;
 pub(crate) use agent::{Agent, Error, canonical};
 pub(crate) use wire::{INBOX, Inbound, Packet, Socket, reader};

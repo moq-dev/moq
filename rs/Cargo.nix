@@ -22789,6 +22789,10 @@ rec {
         ];
         devDependencies = [
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "rind";
             packageId = "rind";
             usesDefaultFeatures = false;
