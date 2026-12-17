@@ -3,7 +3,9 @@
 # not ignored) instead of walking the directory tree. Biome warns "Dereferenced symlink" on a
 # dangling symlink even inside an ignored directory, and mbx's `target` link dangles while
 # another check is still creating the build directory it points to. Git never lists ignored
-# paths, so the link stays out of Biome's sight, and no check has to wait for another.
+# paths, so the link stays out of the checked files, and no check has to wait for another.
+# Biome's project scanner still walks ignored directories; biome.jsonc's `!!` includes keep
+# it out of build output.
 #
 # Usage: sh/js/biome.sh [--files=LIST] [BIOME_ARGS...]
 # --files=LIST checks only the NUL-separated paths in LIST instead, as sh/dispatch.sh
