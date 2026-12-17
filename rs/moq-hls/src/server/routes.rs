@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, Sources, segments};
+use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -46,12 +46,18 @@ pub struct Request<'a> {
 	/// live. A cache in front of several servers asks this, since only the server a request
 	/// lands on knows whether a tail still lingers there.
 	pub live: bool,
+	/// The bytes of a segment asked for, from its `Range` header; ignored on any other resource.
+	pub range: Option<super::Range>,
 }
 
 impl<'a> Request<'a> {
 	/// A request carrying `query` to its child URLs.
 	pub fn new(query: Option<&'a str>) -> Self {
-		Self { query, live: false }
+		Self {
+			query,
+			live: false,
+			range: None,
+		}
 	}
 }
 
@@ -59,11 +65,23 @@ pub fn router(server: Server) -> Router {
 	Router::new().route("/{*path}", get(request)).with_state(server)
 }
 
-async fn request(State(server): State<Server>, uri: Uri, RawQuery(query): RawQuery) -> Response {
-	match Route::parse(uri.path()) {
-		Some(route) => server.respond(&route, Request::new(query.as_deref())).await,
-		None => refused(StatusCode::NOT_FOUND, "unknown resource"),
-	}
+async fn request(
+	State(server): State<Server>,
+	uri: Uri,
+	RawQuery(query): RawQuery,
+	headers: axum::http::HeaderMap,
+) -> Response {
+	let Some(route) = Route::parse(uri.path()) else {
+		return refused(StatusCode::NOT_FOUND, "unknown resource");
+	};
+	let mut request = Request::new(query.as_deref());
+	// Several Range fields ask for several ranges, which a server may ignore as it does a list.
+	let mut ranges = headers.get_all(header::RANGE).iter();
+	request.range = match (ranges.next(), ranges.next()) {
+		(Some(value), None) => value.to_str().ok().and_then(super::Range::parse),
+		_ => None,
+	};
+	server.respond(&route, request).await
 }
 
 impl Server {
@@ -79,9 +97,13 @@ impl Server {
 	/// A refusal answers `no-store` with a short plain-text reason. Init and segment bytes
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
+	///
+	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
+	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
+	/// or gone mid-stream aborts its body rather than ending it early.
 	pub async fn respond(&self, route: &Route, request: Request<'_>) -> Response {
 		let broadcast = route.broadcast.as_str();
-		let Request { query, live } = request;
+		let Request { query, live, range } = request;
 		match &route.resource {
 			Resource::Master => master(self, broadcast, query, live).await,
 			Resource::Manifest => manifest(self, broadcast, query, live).await,
@@ -99,7 +121,7 @@ impl Server {
 				kind,
 				rendition,
 				segment: id,
-			} => segment(self, At::new(route, token, *kind, rendition, live), id).await,
+			} => segment(self, At::new(route, token, *kind, rendition, live), id, range).await,
 		}
 	}
 }
@@ -161,9 +183,11 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 
 async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 	if rendition.is_lazy() {
-		let demand = rendition.demand();
+		let demand = rendition.demand(None);
 		// An idle source may have nothing to replay. Its retained playlist is still servable.
-		let _ = kio::clock::timeout(READY_TIMEOUT, rendition.replayed()).await;
+		if let Some(demand) = &demand {
+			let _ = kio::clock::timeout(READY_TIMEOUT, demand.replayed()).await;
+		}
 		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
 		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
 		// the rendition is missing while it is still starting. The wait ends with the client's
@@ -184,39 +208,237 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let (_visit, rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	// The init comes from the catalog or a listed group. Neither needs the live feed.
-	visit.answer(media_result(
+	media_result(
 		rendition.init_with_sources(hash).await,
 		server,
 		"init segment not available",
-	))
+	)
 }
 
-async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
-	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<super::Range>) -> Response {
+	// Another build's rules may cut that segment into other bytes, so its URL never names one
+	// here, however long anything is waited for.
+	if !segments::current(&id.tag) {
+		return refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	}
+	// The visit holds the path followed until the response is ready, or streamed. A segment's
+	// parts may be served before any segment is listed, so only its rendition is waited for.
+	let (visit, rendition) = match rendition_found(server, at, Found::Rendition).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	// A listed row only needs its bounded group span. A cold edge may still need the live
-	// index to catch up with a playlist another edge rendered.
-	let demand = if rendition.poll_indexed(&kio::Waiter::noop(), id).is_pending() {
-		let demand = rendition.demand();
-		let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
-		demand
-	} else {
-		None
+	let mut demand = rendition.demand(Some(id));
+	// A cold server may have yet to index a segment another server listed, so give its index a
+	// moment rather than answering a spurious 404.
+	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	let response = match range {
+		None => whole(server, &rendition, id).await,
+		Some(range) => ranged(server, &rendition, id, range).await,
 	};
-	let response = visit.answer(media_result(
-		rendition.segment_with_sources(id).await,
-		server,
-		"segment not available",
-	));
-	demanded(response, demand)
+	let (response, streaming) = match response {
+		Ok(Served::Bytes(response)) => (response, false),
+		Ok(Served::Streaming(stream)) => (stream.response(server), true),
+		Err(response) => return response,
+	};
+	if !response.status().is_success() {
+		return response;
+	}
+	if let Some(demand) = &mut demand {
+		demand.prewarm();
+	}
+	visit.segment();
+	if streaming || demand.is_some() {
+		// Keep the path followed through the stream or the lazy cache fill.
+		held(response, Some(visit), demand)
+	} else {
+		response
+	}
+}
+
+const SEGMENT_MISSING: &str = "segment not available";
+
+/// A segment response: whole bytes, or parts streamed as they are cut.
+enum Served {
+	Bytes(Response),
+	Streaming(Stream),
+}
+
+/// The whole segment `id` names: its bytes once listed, else streamed part by part while open.
+async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -> Result<Served, Response> {
+	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+		return Err(missing());
+	};
+	if parts.listed() {
+		// The cut ends unavailable if a generation change while fetching swapped the rows.
+		return match kio::wait(|waiter| parts.poll_whole(waiter))
+			.await
+			.map_err(server_error)?
+		{
+			Some(body) => Ok(Served::Bytes(segment_bytes((body, sources), server))),
+			None => Err(missing()),
+		};
+	}
+	// Nothing is answered before a part is cut, so a segment gone before then is still a 404.
+	let first = match kio::wait(|waiter| parts.poll_cut(waiter)).await.map_err(server_error)? {
+		Cutting::Part(part) => part.bytes,
+		Cutting::Whole(_) | Cutting::Unavailable => return Err(missing()),
+	};
+	Ok(Served::Streaming(Stream {
+		first: Some(first),
+		parts,
+		sources,
+		park: kio::Park::default(),
+	}))
+}
+
+/// The bytes `range` asks for of the segment `id` names, once the parts holding them are cut.
+async fn ranged(
+	server: &Server,
+	rendition: &Arc<Rendition>,
+	id: &segments::Id,
+	range: super::Range,
+) -> Result<Served, Response> {
+	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+		return Err(missing());
+	};
+	// A listed segment answers once whole, with its length. One still growing answers once the
+	// parts the range needs are cut, its length unknown, unless it finishes first.
+	let growing = !parts.listed();
+	// The parts read so far, each shared with every other reader.
+	let mut cut = Vec::new();
+	let mut read = 0u64;
+	let whole = loop {
+		if growing && range.reached(read) {
+			break None;
+		}
+		match kio::wait(|waiter| parts.poll_cut(waiter)).await.map_err(server_error)? {
+			Cutting::Part(part) => {
+				read += part.bytes.len() as u64;
+				cut.push(part.bytes);
+			}
+			Cutting::Whole(body) => break Some(body),
+			Cutting::Unavailable => return Err(missing()),
+		}
+	};
+	let response = match whole {
+		Some(body) => {
+			let total = body.len() as u64;
+			let Some((first, last)) = range.within(total) else {
+				return Ok(Served::Bytes(unsatisfiable(total)));
+			};
+			let body = body.slice(first as usize..=last as usize);
+			partial(body, first, last, Some(total), sources, server)
+		}
+		None => {
+			let (first, last) = range.growing(read);
+			partial(span(&cut, first, last), first, last, None, sources, server)
+		}
+	};
+	Ok(Served::Bytes(response))
+}
+
+/// Bytes `first` through `last` of `parts` back to back: a slice of one part when they fall within
+/// it, else the slices of each joined.
+fn span(parts: &[Bytes], first: u64, last: u64) -> Bytes {
+	let mut slices = Vec::new();
+	let mut offset = 0u64;
+	for part in parts {
+		let end = offset + part.len() as u64;
+		if end > first && offset <= last {
+			let from = first.max(offset) - offset;
+			let to = last.min(end - 1) - offset;
+			slices.push(part.slice(from as usize..=to as usize));
+		}
+		offset = end;
+	}
+	match slices.len() {
+		1 => slices.pop().expect("one slice"),
+		_ => slices.concat().into(),
+	}
+}
+
+/// A `206 Partial Content` answering bytes `first` to `last` of a segment `total` long, when known.
+fn partial(body: Bytes, first: u64, last: u64, total: Option<u64>, sources: Sources, server: &Server) -> Response {
+	let length = total.map_or_else(|| "*".to_string(), |total| total.to_string());
+	(
+		StatusCode::PARTIAL_CONTENT,
+		axum::Extension(sources),
+		[(header::CONTENT_RANGE, format!("bytes {first}-{last}/{length}"))],
+		media_bytes(body, server),
+	)
+		.into_response()
+}
+
+/// A `416 Range Not Satisfiable` for a segment `total` long, or as long as read so far.
+fn unsatisfiable(total: u64) -> Response {
+	(
+		StatusCode::RANGE_NOT_SATISFIABLE,
+		[
+			(header::CACHE_CONTROL, "no-store".to_string()),
+			(header::CONTENT_RANGE, format!("bytes */{total}")),
+		],
+	)
+		.into_response()
+}
+
+/// A segment's parts streamed as they are cut, after the first.
+struct Stream {
+	first: Option<Bytes>,
+	parts: segments::Parts,
+	sources: Sources,
+	park: kio::Park,
+}
+
+impl Stream {
+	/// A chunked `200 OK` streaming the segment.
+	fn response(self, server: &Server) -> Response {
+		let sources = self.sources.clone();
+		let mut response = media_bytes(Bytes::new(), server);
+		*response.body_mut() = axum::body::Body::new(self);
+		(axum::Extension(sources), response).into_response()
+	}
+}
+
+impl http_body::Body for Stream {
+	type Data = Bytes;
+	type Error = crate::Error;
+
+	fn poll_frame(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+	) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+		let this = &mut *self;
+		if let Some(first) = this.first.take() {
+			return Poll::Ready(Some(Ok(http_body::Frame::data(first))));
+		}
+		let parts = &mut this.parts;
+		// Cut short, the body fails rather than ends, so the player never takes it for whole.
+		match std::task::ready!(this.park.poll(cx, |waiter| parts.poll_next(waiter))) {
+			Ok(Some(part)) => Poll::Ready(Some(Ok(http_body::Frame::data(part.bytes)))),
+			Ok(None) => Poll::Ready(None),
+			Err(err) => Poll::Ready(Some(Err(err))),
+		}
+	}
+}
+
+/// Hold `visit` and `demand` through the HTTP body's lifetime.
+fn held(response: Response, visit: Option<Visit>, demand: Option<crate::export::Demand>) -> Response {
+	let (parts, body) = response.into_parts();
+	Response::from_parts(
+		parts,
+		axum::body::Body::new(Demanded {
+			body,
+			demand,
+			_visit: visit,
+		}),
+	)
 }
 
 /// Retain demand through the HTTP body's lifetime, including backpressure from a slow player.
@@ -224,13 +446,13 @@ fn demanded(response: Response, demand: Option<crate::export::Demand>) -> Respon
 	if demand.is_none() {
 		return response;
 	}
-	let (parts, body) = response.into_parts();
-	Response::from_parts(parts, axum::body::Body::new(Demanded { body, demand }))
+	held(response, None, demand)
 }
 
 struct Demanded {
 	body: axum::body::Body,
 	demand: Option<crate::export::Demand>,
+	_visit: Option<Visit>,
 }
 
 impl http_body::Body for Demanded {
@@ -301,6 +523,20 @@ impl Refusal {
 /// Resolve a rendition and the visit to the broadcaster serving it, waiting for the catalog to
 /// populate.
 async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendition>), Refusal> {
+	rendition_found(server, at, Found::Playable).await
+}
+
+/// What a request waits for before looking up its rendition.
+#[derive(Clone, Copy)]
+enum Found {
+	/// Any rendition with a playable playlist, as a playlist request needs.
+	Playable,
+	/// The rendition itself, as a segment request needs: its parts may be cut before it lists one.
+	Rendition,
+}
+
+/// [`rendition_for`], waiting for what `found` says.
+async fn rendition_found(server: &Server, at: At<'_>, found: Found) -> Result<(Visit, Arc<Rendition>), Refusal> {
 	let visit = server
 		.identity(at.route.broadcast.as_str(), at.identity, at.live)
 		.await
@@ -318,10 +554,17 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendit
 				Ok(Err(err)) => return Err(Refusal::Failed(err)),
 			}
 		}
-		None => {
-			let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
-			broadcaster.rendition(at.kind, at.rendition).ok_or(Refusal::Unknown)?
-		}
+		None => match found {
+			Found::Playable => {
+				let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
+				broadcaster.rendition(at.kind, at.rendition).ok_or(Refusal::Unknown)?
+			}
+			Found::Rendition => kio::clock::timeout(READY_TIMEOUT, broadcaster.found(at.kind, at.rendition))
+				.await
+				.ok()
+				.flatten()
+				.ok_or(Refusal::Unknown)?,
+		},
 	};
 	Ok((visit, rendition))
 }
@@ -352,6 +595,15 @@ fn media_result(result: crate::Result<Option<(Bytes, Sources)>>, server: &Server
 		Ok(None) => refused(StatusCode::NOT_FOUND, missing),
 		Err(err) => server_error(err),
 	}
+}
+
+/// A whole segment: its bytes, saying ranges of it are served.
+fn segment_bytes((bytes, sources): (Bytes, Sources), server: &Server) -> Response {
+	let mut response = (axum::Extension(sources), media_bytes(bytes, server)).into_response();
+	response
+		.headers_mut()
+		.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+	response
 }
 
 fn media_bytes(body: Bytes, server: &Server) -> Response {
@@ -397,6 +649,7 @@ fn server_error(err: crate::Error) -> Response {
 #[cfg(test)]
 mod tests {
 	mod cold_master;
+	mod parts;
 
 	use super::*;
 
@@ -604,7 +857,7 @@ mod tests {
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, &playlist, ".0.m4s").await;
 		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
-		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
+		let half = super::super::IDLE_GRACE / 2;
 
 		for _ in 0..4 {
 			kio::clock::sleep(half).await;

@@ -321,6 +321,8 @@ async fn an_idle_predecessor_does_not_strand_a_requested_reconfigure() {
 		axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
 	};
 	let original = bytes().await;
+	let mut old = include.video.demand();
+	while old.wanted_changed().await.unwrap() {}
 	let next = include
 		.route
 		.broadcast()
@@ -449,11 +451,18 @@ async fn lazy_responses_release_demand_and_replay_the_window() {
 	assert!(demand.wanted());
 	let segment = playlist.lines().find(|line| line.ends_with(".1.m4s")).unwrap();
 	let url = uri.replace("media.m3u8", segment);
-	let original = read(get(&url).await).await;
 	drop(second);
 	released().await;
-	tokio::time::advance(Duration::from_secs(4)).await;
+	let segment_one = get(&url).await;
+	let segment_two = get(&url).await;
+	let original = read(segment_one).await;
+	kio::clock::sleep(Duration::from_secs(6)).await;
+	assert!(demand.wanted(), "the second segment response is still open");
+	drop(segment_two);
+	let cancelled = kio::clock::now();
 	frames(&include.video, 3);
+	kio::clock::sleep(Duration::from_secs(4)).await;
+	assert!(demand.wanted(), "the cache stays warm through a target duration");
 	let reload = String::from_utf8(read(get(&uri).await).await.to_vec()).unwrap();
 	assert!(reload.contains("#EXT-X-MEDIA-SEQUENCE:0"), "{reload}");
 	assert!(reload.contains(segment), "{reload}");
@@ -462,7 +471,14 @@ async fn lazy_responses_release_demand_and_replay_the_window() {
 		!reload.contains("#EXT-X-GAP") && !reload.contains("#EXT-X-DISCONTINUITY"),
 		"{reload}"
 	);
-	released().await;
+	let mut media = include.video.demand();
+	while media.wanted_changed().await.unwrap() {}
+	assert_eq!(
+		cancelled.elapsed(),
+		Duration::from_secs(5),
+		"the reload did not renew the hold"
+	);
+	assert!(include.catalog.demand().wanted());
 	let init = playlist
 		.lines()
 		.find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
@@ -472,16 +488,17 @@ async fn lazy_responses_release_demand_and_replay_the_window() {
 	assert!(!demand.wanted());
 	drop(init);
 	let retained = get(&url).await;
-	assert!(
-		include.video.subscription().is_none(),
-		"a listed segment needs no live subscription"
-	);
 	assert_eq!(read(retained).await, original);
 	// The time-addressed URL selects the same bytes on the original media timeline.
 	assert_eq!(read(get(&url.replace(".1.m4s", ".t2000.m4s")).await).await, original);
-	released().await;
+	let finished = kio::clock::now();
+	let mut media = include.video.demand();
+	while media.wanted_changed().await.unwrap() {}
+	assert_eq!(finished.elapsed(), Duration::from_secs(5));
 	// Past both the live replay horizon and the playlist window, but still on the same path.
-	tokio::time::advance(Duration::from_secs(35)).await;
+	kio::clock::sleep(Duration::from_secs(15)).await;
+	master(&server, "include/", true).await;
+	kio::clock::sleep(Duration::from_secs(15)).await;
 	frames(&include.video, 24);
 	let (status, later) = request(&server, &uri).await;
 	assert_eq!(status, StatusCode::OK);
@@ -497,6 +514,96 @@ async fn lazy_responses_release_demand_and_replay_the_window() {
 	}
 	assert!(!later.contains(segment), "{later}");
 	assert!(later.contains(".24.m4s") && later.contains(".25.m4s"), "{later}");
+	// Downloading media renews only its five-second hold, not the catalog's.
+	kio::clock::sleep(Duration::from_secs(10)).await;
+	let recent = later.lines().find(|line| line.ends_with(".25.m4s")).unwrap();
+	assert!(!read(get(&uri.replace("media.m3u8", recent)).await).await.is_empty());
+	kio::clock::sleep(Duration::from_secs(19)).await;
+	assert!(!demand.wanted());
+	assert!(include.catalog.demand().wanted());
+	let mut catalog = include.catalog.demand();
+	kio::clock::timeout(Duration::from_secs(2), async {
+		while catalog.wanted_changed().await.unwrap() {}
+	})
+	.await
+	.expect("the idle catalog is released after 30 seconds");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lazy_replay_waits_for_new_rows_and_hands_over_the_open_slot() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let parent = publish(&origin, "room/live", &root, &parent_catalog());
+	frames(&parent.video, 0);
+	let mut value = catalog();
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	frames(&include.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	master(&server, "include/", true).await;
+	let uri = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}/media.m3u8",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	let first = request(&server, &uri).await.1;
+	assert!(first.contains(".1.m4s") && !first.contains(".2.m4s"), "{first}");
+	// The old groups are cached, but the rest of the replay has yet to arrive.
+	let mut reload = Box::pin(request(&server, &uri));
+	assert!(
+		kio::clock::timeout(Duration::from_millis(150), &mut reload)
+			.await
+			.is_err()
+	);
+	assert!(include.video.demand().wanted());
+	frames(&include.video, 3);
+	let updated = reload.await.1;
+	assert!(updated.contains(".4.m4s"), "{updated}");
+
+	// The last unlisted group and the next one straddle a same-track catalog change.
+	value.video.renditions.get_mut("same").unwrap().coded_width = Some(640);
+	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	master(&server, "RESOLUTION=640x240", true).await;
+	frames(&include.video, 6);
+	let updated = request(&server, &uri).await.1;
+	assert!(updated.contains(".5.m4s") && updated.contains(".7.m4s"), "{updated}");
+	assert!(
+		updated.contains("#EXT-X-DISCONTINUITY") && !updated.contains("#EXT-X-GAP"),
+		"{updated}"
+	);
+
+	// A stop marker supersedes the last media group too. Replaying it must
+	// neither spend the entire readiness timeout nor refresh expired media.
+	let at = Timestamp::from_secs(18).unwrap();
+	let mut buf = bytes::BytesMut::new();
+	hang::container::Frame {
+		timestamp: at,
+		payload: bytes::Bytes::new(),
+	}
+	.encode(&mut buf)
+	.unwrap();
+	include
+		.video
+		.append_group(Frame::new(at, buf.freeze()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let before = kio::clock::now();
+	let paused = request(&server, &uri).await.1;
+	assert!(paused.contains(".7.m4s"), "{paused}");
+	assert_eq!(before.elapsed(), Duration::ZERO);
+	assert_eq!(request(&server, &uri).await.1, paused);
+	assert_eq!(before.elapsed(), Duration::ZERO);
+	tokio::time::advance(hang::container::MAX_AGE).await;
+	let mut resumed = Box::pin(request(&server, &uri));
+	assert!(
+		kio::clock::timeout(Duration::from_millis(150), &mut resumed)
+			.await
+			.is_err()
+	);
+	frames(&include.video, 25);
+	let resumed = resumed.await.1;
+	assert!(resumed.contains(".25.m4s") && !resumed.contains(".7.m4s"), "{resumed}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -825,7 +932,9 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
 		assert_eq!(ids, expected);
 	}
-	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
+	// A segment URL of this build's rules, since another's answers 404 before anything is looked up.
+	let segment = format!("seg/r{}-abcd.0.m4s", crate::export::RULES);
+	for resource in ["media.m3u8", "init.abcd.mp4", &segment] {
 		assert_eq!(
 			request(
 				&denied,

@@ -236,6 +236,8 @@ async fn serves_its_tail_until_idle(end: End) {
 		.await
 		.expect("remote resolve timed out")
 		.expect("remote broadcast");
+	// A cached segment asked for once the catalog emptied waits for the ended tail to serve it.
+	let mut waiting = None;
 	if let End::TracksFirst = end {
 		drop(publisher.media.take());
 		// The emptied catalog reaches the export before the route ends.
@@ -247,11 +249,21 @@ async fn serves_its_tail_until_idle(end: End) {
 			);
 			kio::clock::sleep(std::time::Duration::from_millis(50)).await;
 		}
+		let (app, cached) = (app.clone(), tail.cached.clone());
+		let request = tokio::spawn(async move { get(&app, &cached).await });
+		kio::clock::sleep(std::time::Duration::from_millis(100)).await;
+		assert!(!request.is_finished(), "the emptied rendition waits for the tail");
+		waiting = Some(request);
 	}
 	drop(publisher);
 	kio::clock::timeout(TIMEOUT, remote.closed())
 		.await
 		.expect("publisher close timed out");
+	if let Some(request) = waiting {
+		let response = request.await.unwrap();
+		assert_eq!(response.status(), StatusCode::OK, "the tail serves it");
+		assert_eq!(response.body(), &tail.bytes);
+	}
 
 	tail.assert_cached_only(&app).await;
 	let master = listed(&app, "/live/master.m3u8", TRACK).await;

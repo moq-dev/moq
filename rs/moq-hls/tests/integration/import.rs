@@ -40,6 +40,19 @@ async fn mirror(app: &axum::Router, media: &str, dir: &Path) -> Vec<String> {
 	gaps
 }
 
+/// Every file under `dir`.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+	let mut files = Vec::new();
+	for entry in std::fs::read_dir(dir).unwrap() {
+		let path = entry.unwrap().path();
+		match path.is_dir() {
+			true => files.extend(walk(&path)),
+			false => files.push(path),
+		}
+	}
+	files
+}
+
 /// The first timestamp of every group on `track`, in seconds.
 fn groups(track: &mut moq_net::track::Ordered) -> Vec<u64> {
 	let mut out = Vec::new();
@@ -70,6 +83,13 @@ async fn a_paused_export_imports_past_its_gaps() {
 	let media = media_uri(&app, "live").await;
 	listed(&app, &media, ".1.m4s").await;
 	assert!(mirror(&app, &media, dir.path()).await.is_empty());
+	// Each segment is a run of parts, one a frame here.
+	let segment = walk(dir.path())
+		.into_iter()
+		.find(|path| path.extension().is_some_and(|ext| ext == "m4s"))
+		.expect("a mirrored segment");
+	let bytes = std::fs::read(segment).unwrap();
+	assert_eq!(bytes.windows(4).filter(|window| window == b"moof").count(), 4);
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
