@@ -2150,4 +2150,120 @@ fn an_upstream_waits_out_the_debounce_on_the_claim_it_was_shown() {
 	);
 }
 
+/// What `out` says to `peer`, one line a message or claim change: a marker, or a claim's path,
+/// Identity, and whether it is live, at how many segments above, or gone.
+fn said(out: &[(usize, Msg<u64, Run>)], peer: usize) -> Vec<String> {
+	let mut said = Vec::new();
+	for (_, msg) in out.iter().filter(|(to, _)| *to == peer) {
+		match msg {
+			Msg::Edited => said.push("Edited".to_string()),
+			Msg::Synced(prefix) => said.push(format!("Synced {prefix}")),
+			Msg::Announce { changes } => said.extend(changes.iter().map(|((path, id), change)| match change {
+				Change::Live(claim) => format!("{path} {id} live^{}", claim.item.above),
+				Change::Ended => format!("{path} {id} ended"),
+				Change::Lost => format!("{path} {id} lost"),
+			})),
+			msg => said.push(format!("{msg:?}")),
+		}
+	}
+	said
+}
+
+fn reshape(router: &mut Router<usize, u64, Run>, peer: usize, remove: &[&str], add: &[&str]) -> Vec<String> {
+	let edit = Edit {
+		remove: remove.iter().map(|path| p(path)).collect(),
+		add: add.iter().map(|path| p(path)).collect(),
+	};
+	router.reshape(peer, edit).unwrap();
+	said(&router.drain(), peer)
+}
+
+/// An endpoint giving claims at `a` (1), `a/live` (2), `a/live/x` (3), and `a/other` (4), and
+/// another asking for `a`.
+fn reshaping() -> Router<usize, u64, Run> {
+	let mut router: Router<usize, u64, Run> = Router::new(node(1), debounce(HOP));
+	open(&mut router, 2, Role::Endpoint);
+	let changes = [("a", 1), ("a/live", 2), ("a/live/x", 3), ("a/other", 4)]
+		.map(|(path, id)| ((p(path), id), claim(run(0), 0)))
+		.to_vec();
+	router.recv(2, Msg::Announce { changes }).unwrap();
+	open(&mut router, 3, Role::Endpoint);
+	let edit = Edit {
+		remove: Vec::new(),
+		add: vec![p("a")],
+	};
+	router.edit(3, edit).unwrap();
+	router.drain();
+	router
+}
+
+/// Reshaping what a neighbour asks for tells it only what reads otherwise, after a marker and
+/// before each added prefix's SYNCED: narrowing `a` to `a/live` ends what lay beside `a/live`
+/// and presents the claim of `a` at `a/live`, and widening back undoes just that. The claims
+/// within `a/live`, which both read alike, are never told again, and the router's check
+/// rebuilds what it was told from scratch after each.
+#[test]
+fn a_reshape_tells_only_what_reads_otherwise() {
+	let mut router = reshaping();
+	assert_eq!(
+		reshape(&mut router, 3, &["a"], &["a/live"]),
+		[
+			"Edited",
+			"a 1 lost",
+			"a/other 4 lost",
+			"a/live 1 live^1",
+			"Synced a/live"
+		]
+	);
+	assert_eq!(
+		reshape(&mut router, 3, &["a/live"], &["a"]),
+		["Edited", "a/live 1 lost", "a 1 live^0", "a/other 4 live^0", "Synced a"]
+	);
+	// Asking for the same prefix again in place reads it alike: only the marker and its SYNCED.
+	assert_eq!(reshape(&mut router, 3, &["a"], &["a"]), ["Edited", "Synced a"]);
+	// Moving beside it ends all of it, even what lay below the new prefix's sibling.
+	assert_eq!(
+		reshape(&mut router, 3, &["a"], &["b"]),
+		[
+			"Edited",
+			"a 1 lost",
+			"a/live 2 lost",
+			"a/live/x 3 lost",
+			"a/other 4 lost",
+			"Synced b"
+		]
+	);
+	assert_eq!(router.kept().told, 0);
+	// A routing neighbour asks for the whole tree or nothing, and an edit is checked as one.
+	open(&mut router, 4, Role::Routing(node(4)));
+	let edit = Edit {
+		remove: Vec::new(),
+		add: vec![p("a")],
+	};
+	assert_eq!(router.reshape(4, edit), Err(Error::Partial));
+	let edit = Edit {
+		remove: vec![p("a")],
+		add: Vec::new(),
+	};
+	assert_eq!(router.reshape(3, edit), Err(Error::UnknownPrefix));
+}
+
+/// Reshaping costs what moves, however many claims both sides keep showing: narrowing and
+/// widening a read over ten claims does the same work as over a thousand.
+#[test]
+fn a_reshape_costs_what_moves_not_what_stays() {
+	let work = |kept: u64| {
+		let mut router = reshaping();
+		let changes = (0..kept).map(|n| ((p(&format!("a/live/x/{n}")), 10 + n), claim(run(0), 0)));
+		let changes = changes.collect();
+		router.recv(2, Msg::Announce { changes }).unwrap();
+		router.drain();
+		let before = router.work_done();
+		reshape(&mut router, 3, &["a"], &["a/live"]);
+		reshape(&mut router, 3, &["a/live"], &["a"]);
+		router.work_done() - before
+	};
+	assert_eq!(work(10), work(1_000));
+}
+
 mod limits;

@@ -96,7 +96,7 @@ use kio::clock::Instant;
 
 use crate::Path;
 
-use super::prefix::{ancestors, below, heads, within_any, within_set};
+use super::prefix::{ancestors, below, heads, reshaped, within_any, within_set};
 use super::reader::Reader;
 use super::{Error, Event, Id, Item, Key, MAX_COST, MAX_HOPS, Metric, Rev, Shown};
 
@@ -1542,42 +1542,106 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			edited.clear = Clear::Prefixes(edit.remove);
 		}
 		self.out.push((peer, edited));
-		let added = edit.add;
-		for prefix in &added {
+		// The peer dropped what the removed prefixes covered, so an added one reads all of its own.
+		let fresh = BTreeSet::new();
+		for prefix in &edit.add {
 			let askers = self.askers.entry(prefix.clone()).or_default();
 			askers.insert(peer);
 			if askers.len() == 1 {
-				self.rewatch(prefix);
+				self.rewatch(prefix, &fresh);
 			}
-			// Every broadcast within it, at its own path, claimed or a lost one waiting out
-			// the debounce.
-			let claimed = (self.claimants.get_key_value(prefix).into_iter())
-				.chain(below(&self.claimants, prefix))
-				.flat_map(|(path, claims)| claims.keys().map(move |identity| (path.clone(), identity.clone())));
-			let waiting = (self.gone.get_key_value(prefix).into_iter())
-				.chain(below(&self.gone, prefix))
-				.flat_map(|(path, gone)| gone.keys().map(move |identity| (path.clone(), identity.clone())));
-			let inside: BTreeSet<(Path, I)> = claimed.chain(waiting).collect();
-			// Every Identity claimed or waiting above it, presented at the prefix itself.
-			let above: BTreeSet<I> = (ancestors(prefix).filter(|above| above != prefix))
+			self.tell(peer, prefix, &fresh);
+		}
+		for prefix in edit.add {
+			self.send(peer, Msg::Synced(prefix));
+		}
+		self.done();
+		Ok(())
+	}
+
+	/// Edit in place what `peer` asks this node for, as the node reading for it does when what
+	/// it may be shown changes. Unlike [`Self::edit`], neither side drops anything: what the
+	/// removed and added prefixes both show stays told, and `peer` is told only what reads
+	/// otherwise, behind an `Edited` where it takes effect, then `Synced` for each added
+	/// prefix. The work grows with what changed and the claims at its boundaries, never with
+	/// what both sides show.
+	pub fn reshape(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
+		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
+		if state.routing().is_some() {
+			return Err(Error::Partial);
+		}
+		edit.apply(&mut state.asks, false)?;
+		// Of what it asked for before, only a removed prefix can overlap an added one, and the
+		// reverse, so what both sides read alike lies strictly below the other side's edit.
+		let removed: BTreeSet<Path> = edit.remove.iter().cloned().collect();
+		let added: BTreeSet<Path> = edit.add.iter().cloned().collect();
+		self.out.push((peer, Queued::new(Msg::Edited)));
+		let mut flipped = Vec::new();
+		for prefix in &edit.remove {
+			if let Some(peers) = self.askers.get_mut(prefix) {
+				peers.remove(&peer);
+				if peers.is_empty() {
+					self.askers.remove(prefix);
+					flipped.push((prefix, &added));
+				}
+			}
+		}
+		for prefix in &edit.add {
+			let askers = self.askers.entry(prefix.clone()).or_default();
+			askers.insert(peer);
+			if askers.len() == 1 {
+				flipped.push((prefix, &removed));
+			}
+		}
+		for (prefix, kept) in flipped {
+			self.rewatch(prefix, kept);
+		}
+		// What it is no longer shown goes first, so a peer at its cap has room for what arrives.
+		let told = &self.peers[&peer].told;
+		let held: Vec<Broadcast<I>> = (edit.remove.iter())
+			.flat_map(|prefix| reshaped(told, prefix, &added))
+			.flat_map(|(path, told)| told.keys().map(move |identity| (path.clone(), identity.clone())))
+			.collect();
+		for (path, identity) in held {
+			self.export(peer, &path, &identity);
+		}
+		for prefix in &edit.add {
+			self.tell(peer, prefix, &removed);
+		}
+		for prefix in edit.add {
+			self.send(peer, Msg::Synced(prefix));
+		}
+		self.done();
+		Ok(())
+	}
+
+	/// Tell `peer`, which now asks for `prefix`, what it shows there that reads otherwise than
+	/// while it asked for `before` instead: every broadcast within it, at its own path, claimed
+	/// or a lost one waiting out the debounce, and every Identity claimed or waiting above it,
+	/// presented at the prefix itself. Past the subtrees both read alike.
+	fn tell(&mut self, peer: N, prefix: &Path, before: &BTreeSet<Path>) {
+		let claimed = reshaped(&self.claimants, prefix, before)
+			.flat_map(|(path, claims)| claims.keys().map(move |identity| (path.clone(), identity.clone())));
+		let waiting = reshaped(&self.gone, prefix, before)
+			.flat_map(|(path, gone)| gone.keys().map(move |identity| (path.clone(), identity.clone())));
+		let inside: BTreeSet<(Path, I)> = claimed.chain(waiting).collect();
+		// Asked for before, it presents the same claims there as it did.
+		let above: BTreeSet<I> = match before.contains(prefix) {
+			true => BTreeSet::new(),
+			false => (ancestors(prefix).filter(|above| above != prefix))
 				.flat_map(|above| {
 					let claimed = self.claimants.get(&above).into_iter().flat_map(BTreeMap::keys);
 					claimed.chain(self.gone.get(&above).into_iter().flat_map(BTreeMap::keys))
 				})
 				.cloned()
-				.collect();
-			for (path, identity) in inside {
-				self.export(peer, &path, &identity);
-			}
-			for identity in above {
-				self.export(peer, prefix, &identity);
-			}
+				.collect(),
+		};
+		for (path, identity) in inside {
+			self.export(peer, &path, &identity);
 		}
-		for prefix in added {
-			self.send(peer, Msg::Synced(prefix));
+		for identity in above {
+			self.export(peer, prefix, &identity);
 		}
-		self.done();
-		Ok(())
 	}
 
 	/// Whether `peer` sent the initial set of `prefix`, which this node asks it for, or
@@ -2625,10 +2689,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// `prefix` gained its first asker or lost its last: file again every broadcast whose
-	/// claims it is shown, at, below, or above it.
-	fn rewatch(&mut self, prefix: &Path) {
-		let near: Vec<Broadcast<I>> = (ancestors(prefix).filter_map(|above| self.claimants.get_key_value(&above)))
-			.chain(below(&self.claimants, prefix))
+	/// claims it is shown, at, below, or above it, past the subtrees strictly below one of
+	/// `kept`, which the neighbour that asked for it asks for instead, or did before, and so
+	/// stay watched alike.
+	fn rewatch(&mut self, prefix: &Path, kept: &BTreeSet<Path>) {
+		let above = ancestors(prefix).filter(|above| above != prefix);
+		let near: Vec<Broadcast<I>> = (above.filter_map(|above| self.claimants.get_key_value(&above)))
+			.chain(reshaped(&self.claimants, prefix, kept))
 			.flat_map(|(path, claims)| claims.keys().map(move |identity| (path.clone(), identity.clone())))
 			.collect();
 		for broadcast in near {
@@ -3630,7 +3697,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			peers.remove(&peer);
 			if peers.is_empty() {
 				self.askers.remove(prefix);
-				self.rewatch(prefix);
+				self.rewatch(prefix, &BTreeSet::new());
 			}
 		}
 	}
@@ -3970,6 +4037,41 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		assert_eq!(self.ranked, ranked, "ranked claims");
 		// Rebuilt with what the work count leaves out.
 		let work = self.work.get();
+		// Each endpoint and scoped neighbour was told what it is shown now, as one that just
+		// asked for its prefixes would be: within each, every broadcast at its own path, and at
+		// each, every Identity above it.
+		fn inside<'a, I: Clone, V>(
+			map: &'a BTreeMap<Path, BTreeMap<I, V>>,
+			prefix: &'a Path,
+		) -> impl Iterator<Item = Broadcast<I>> + 'a {
+			(map.get_key_value(prefix).into_iter().chain(below(map, prefix)))
+				.flat_map(|(path, at)| at.keys().map(move |identity| (path.clone(), identity.clone())))
+		}
+		for (peer, state) in &self.peers {
+			if state.routing().is_some() {
+				continue;
+			}
+			let mut told: BTreeMap<Path, BTreeMap<I, Told<A>>> = BTreeMap::new();
+			for prefix in &state.asks {
+				let mut shown: BTreeSet<Broadcast<I>> = inside(&self.claimants, prefix).collect();
+				shown.extend(inside(&self.gone, prefix));
+				for above in ancestors(prefix).filter(|above| above != prefix) {
+					let claimed = self.claimants.get(&above).into_iter().flat_map(BTreeMap::keys);
+					let waiting = self.gone.get(&above).into_iter().flat_map(BTreeMap::keys);
+					shown.extend(
+						claimed
+							.chain(waiting)
+							.map(|identity| (prefix.clone(), identity.clone())),
+					);
+				}
+				for (path, identity) in shown {
+					if let Some(now) = self.shown_to(*peer, &path, &identity) {
+						told.entry(path).or_default().insert(identity, now);
+					}
+				}
+			}
+			assert_eq!(state.told, told, "what {peer:?} was told");
+		}
 		let origins: BTreeSet<&NodeName> = self.heard.keys().chain(self.ways.keys()).collect();
 		for origin in origins {
 			let routes: Vec<_> = (self.usable(*origin).iter())

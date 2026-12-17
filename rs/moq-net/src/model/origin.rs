@@ -2468,6 +2468,11 @@ impl Mounted {
 	pub fn beneath(&self, path: &Path) -> u64 {
 		path.parts().count().saturating_sub(self.mount.at.parts().count()) as u64
 	}
+
+	/// Whether `other` reads through the same mount, whatever either reads of its target.
+	pub fn same_mount(&self, other: &Self) -> bool {
+		self.mount == other.mount
+	}
 }
 
 impl Mount {
