@@ -75,6 +75,11 @@ release *args:
 alert *args:
     sh/gh/alert.sh "$@"
 
+# Validate a WinGet dry run's installer, or fast-forward the WinGet token owner's winget-pkgs fork.
+[positional-arguments]
+winget *args:
+    bash sh/gh/winget.sh "$@"
+
 # Render a Homebrew formula template for a release.
 [positional-arguments]
 formula *args:

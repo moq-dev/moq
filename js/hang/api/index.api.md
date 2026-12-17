@@ -36,6 +36,7 @@ export namespace Echo {
 		wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Wall, number>>;
 	}, $strip>;
 	export type Rendition = infer<typeof Echo.RenditionSchema>;
+	export type RenditionInput = input<typeof Echo.RenditionSchema>;
 	export const RenditionSchema: ZodMiniObject<{
 		arrival: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
 			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>;

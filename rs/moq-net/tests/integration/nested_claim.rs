@@ -128,3 +128,139 @@ async fn a_claim_above_a_rooted_export_keeps_the_session() {
 	assert_eq!(pair.client_transport.close_reason(), None);
 	assert_eq!(pair.server_transport.close_reason(), None);
 }
+
+/// The paths `node` lists now.
+fn listed(node: &origin::Producer) -> Vec<String> {
+	let mut routes = node.consume().routes();
+	let mut seen = Vec::new();
+	while let Some(event) = routes.try_next() {
+		match event.kind {
+			origin::RouteKind::Start | origin::RouteKind::Restart => seen.push(event.announce.prefix.to_string()),
+			origin::RouteKind::End | origin::RouteKind::Offline => {
+				seen.retain(|prefix| *prefix != event.announce.prefix.as_str())
+			}
+			_ => {}
+		}
+	}
+	seen.sort();
+	seen.dedup();
+	seen
+}
+
+/// How the claim filed at `room` goes away while one of the same identity stays filed at
+/// `room/a/b`.
+#[derive(Clone, Copy, Debug)]
+enum Upper {
+	/// Its handle lets go of it.
+	Ended,
+	/// Another identity claims `room`.
+	ClaimedOver,
+	/// A broadcast is published at `room`.
+	RoutedOver,
+}
+
+/// Two handles of one origin, scoped to `room` and `room/a/b`, claim `""` under one
+/// identity, so the origin files it at both. Taking away the filing at `room` leaves the
+/// independent one at `room/a/b` listed one and two hops away, and to a peer that connects
+/// afterwards: only copies of the filing at `room` end with it.
+async fn nested_filing_survives(upper: Upper) {
+	let source = produce_origin(10);
+	let relay = produce_origin(1);
+	let viewer = produce_origin(2);
+	let identity: moq_net::Identity = "nested".parse().unwrap();
+	let options = || origin::RouteOptions::default().with_identity(identity.clone(), 0);
+	let scoped = |prefix: &str| {
+		let prefixes = Prefixes::from(Prefix::try_from(prefix).unwrap());
+		source.scope("", &prefixes).unwrap()
+	};
+	let mut above = Some(scoped("room").claim("", options()).unwrap());
+	let beneath = scoped("room/a/b").claim("", options()).unwrap();
+	let _links = [link(&source, &relay).await, link(&relay, &viewer).await];
+	settle().await;
+	let both = vec!["room".to_string(), "room/a/b".to_string()];
+	assert_eq!(listed(&relay), both, "{upper:?}: one hop before");
+	assert_eq!(listed(&viewer), both, "{upper:?}: two hops before");
+
+	let mut _taken = None;
+	let mut _routed = None;
+	match upper {
+		Upper::Ended => above = None,
+		Upper::ClaimedOver => _taken = Some(source.claim("room", origin::RouteOptions::default()).unwrap()),
+		Upper::RoutedOver => _routed = Some(publish(&source, "room", "other")),
+	}
+	settle().await;
+	let expected = match upper {
+		Upper::Ended => vec!["room/a/b".to_string()],
+		_ => both,
+	};
+	assert_eq!(listed(&source), expected, "{upper:?}: the origin");
+	assert_eq!(listed(&relay), expected, "{upper:?}: one hop");
+	assert_eq!(listed(&viewer), expected, "{upper:?}: two hops");
+	let late = produce_origin(3);
+	let _late = link(&relay, &late).await;
+	settle().await;
+	assert_eq!(listed(&late), expected, "{upper:?}: a peer connecting later");
+
+	if let Upper::Ended = upper {
+		// Still reachable through its own filing, at every hop.
+		let served = moq_net::broadcast::Info::new().produce();
+		let track = served
+			.create_track(
+				"video",
+				track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+			)
+			.unwrap();
+		track.append_next(b"beneath".to_vec()).unwrap().finish().unwrap();
+		let serve = Box::pin(async {
+			while let Some(request) = beneath.requested().await {
+				assert_eq!(request.path().as_str(), "room/a/b");
+				request.serve(&served);
+			}
+		});
+		let read = Box::pin(async {
+			for (node, hop) in [(&relay, "one hop"), (&viewer, "two hops"), (&late, "a later peer")] {
+				assert_eq!(first(node, "room/a/b").await, "beneath", "{upper:?}: read {hop} away");
+			}
+		});
+		match futures::future::select(serve, read).await {
+			futures::future::Either::Left(_) => panic!("the claim closed"),
+			futures::future::Either::Right(_) => {}
+		}
+	}
+	drop((above, beneath));
+}
+
+#[kio::test]
+async fn a_nested_filing_survives_the_end_of_the_one_above() {
+	nested_filing_survives(Upper::Ended).await;
+}
+
+#[kio::test]
+async fn a_nested_filing_survives_another_claim_above() {
+	nested_filing_survives(Upper::ClaimedOver).await;
+}
+
+#[kio::test]
+async fn a_nested_filing_survives_a_broadcast_above() {
+	nested_filing_survives(Upper::RoutedOver).await;
+}
+
+/// A viewer following `room/a/b` is shown the claim at `room` presented there: with no
+/// filing at `room/a/b` of its own, that copy ends with the claim.
+#[kio::test]
+async fn a_presented_copy_ends_with_the_claim_above() {
+	let source = produce_origin(10);
+	let relay = produce_origin(1);
+	let viewer = produce_origin(2);
+	let options = || origin::RouteOptions::default().with_identity("nested".parse().unwrap(), 0);
+	let prefixes = Prefixes::from(Prefix::try_from("room").unwrap());
+	let above = source.scope("", &prefixes).unwrap().claim("", options()).unwrap();
+	let _links = [link(&source, &relay).await, follow(&relay, &viewer, "room/a/b").await];
+	settle().await;
+	assert_eq!(listed(&viewer), vec!["room/a/b".to_string()], "presented");
+
+	drop(above);
+	settle().await;
+	assert_eq!(listed(&relay), Vec::<String>::new(), "one hop");
+	assert_eq!(listed(&viewer), Vec::<String>::new(), "the presented copy");
+}

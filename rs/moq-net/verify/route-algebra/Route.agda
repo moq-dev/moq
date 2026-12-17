@@ -1,6 +1,6 @@
 --------------------------------------------------------------------------------
 -- Routes between forwarding nodes, as `route::relay::Router` ranks and extends
--- them (`rs/moq-net/src/route/relay.rs`).
+-- them (`rs/kixel-net/src/route/relay.rs`).
 --
 -- A node is a Node ID: one run of one relay, a restarted relay being a new relay,
 -- and its marked identity, which announces what the node took over a marked link.

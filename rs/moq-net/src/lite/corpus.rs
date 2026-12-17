@@ -93,7 +93,8 @@ fn run(case: &Case, data: &[u8]) -> String {
 	};
 	let decoder = || Decoder::new(data, version.into());
 	match case.message {
-		Message::Fetch | Message::RequestOk => panic!("expected a moq-lite message"),
+		Message::Fetch => outcome(data, version, super::Fetch::decode_slice(data, version)),
+		Message::RequestOk => panic!("expected a moq-lite message"),
 		Message::SubscribeStart => outcome(data, version, super::SubscribeStart::decode_slice(data, version)),
 		Message::SubscribeEnd => outcome(data, version, super::SubscribeEnd::decode_slice(data, version)),
 		Message::SubscribeDrop => outcome(data, version, super::SubscribeDrop::decode_slice(data, version)),

@@ -1,7 +1,7 @@
 ------------------------------ MODULE WarmSettle ------------------------------
 (***************************************************************************)
 (* Where each relay pulls one broadcast from, under the warmth rules the   *)
-(* simulator in `rs/moq-net/src/route/tests/warm.rs` measures, and whether *)
+(* simulator in `rs/kixel-net/src/route/tests/warm.rs` measures, and whether *)
 (* the pulls settle once readers, links, and the publisher stop changing.  *)
 (*                                                                         *)
 (* Each relay with demand (a reader, or a neighbour pulling through it)    *)

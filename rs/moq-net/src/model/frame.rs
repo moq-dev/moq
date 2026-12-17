@@ -21,9 +21,9 @@ mod segment;
 #[path = "frame/safe.rs"]
 mod segment;
 
-use segment::Open;
 #[cfg(feature = "unsafe")]
-use segment::{Segment, share};
+use segment::{OWNER_HEAP, SEGMENT_HEAP, Segment, share};
+use segment::{Open, SEALED_HEAP};
 
 use crate::cache;
 use crate::clock::Instant;
@@ -655,7 +655,7 @@ impl FrameContent {
 			let fresh = written
 				.checked_sub(bill.size())
 				.expect("transferred payload cannot exceed published bytes");
-			bill.add(fresh + FrameBuf::CONTENT_HEAP as u64);
+			bill.add(fresh + (FrameBuf::CONTENT_HEAP + self.storage_heap()) as u64);
 			if let Some(identity) = self.identity.get() {
 				identity.owner.charge_frame(bill.size());
 			}
@@ -684,6 +684,17 @@ impl FrameContent {
 		// until it ends, and passes to any producer still active then.
 		if self.creator_admitted.load(Ordering::Relaxed) {
 			publication.producers += 1;
+		}
+	}
+
+	/// Heap the storage holds besides the payload bytes, which are billed as written.
+	fn storage_heap(&self) -> usize {
+		match self.storage.get() {
+			Some(FrameStorage::Chain(segments)) => segments.lock().unwrap_or_else(PoisonError::into_inner).heap(),
+			// The segment, and the readers' owner of it that the frozen payload keeps.
+			#[cfg(feature = "unsafe")]
+			Some(FrameStorage::Fixed { .. } | FrameStorage::Growing(_)) => SEGMENT_HEAP + OWNER_HEAP,
+			Some(FrameStorage::Shared(_)) | None => 0,
 		}
 	}
 
@@ -815,6 +826,19 @@ struct Segments {
 }
 
 impl Segments {
+	/// Heap this holds besides the payload bytes: its box, the sealed list and what each
+	/// segment adds, and the list a frozen chain of several segments copies, billed once
+	/// the list is sized for the whole frame.
+	fn heap(&self) -> usize {
+		let list = self.sealed.capacity() * size_of::<Bytes>();
+		let frozen = match self.sealed.capacity() > 1 {
+			true => 2 * size_of::<usize>() + list,
+			false => 0,
+		};
+		let segments = self.sealed.len() * SEALED_HEAP + self.open.as_ref().map_or(0, |_| Open::HEAP);
+		size_of::<Mutex<Self>>() + list + frozen + segments
+	}
+
 	/// Copy `src` in at frame offset `offset`, sealing each segment it fills.
 	fn append(&mut self, mut offset: usize, mut src: &[u8], size: usize, grow: bool) {
 		while !src.is_empty() {
@@ -826,6 +850,11 @@ impl Segments {
 			open.append(within, &src[..take], len);
 			if within + take == len {
 				let open = self.open.take().expect("written above");
+				// Sized for the whole frame once its first segment is sealed, so the list
+				// holds no spare slots (a frame is at most a few dozen segments).
+				if self.sealed.is_empty() {
+					self.sealed.reserve_exact(size.div_ceil(SEGMENT));
+				}
 				self.sealed.push(open.seal(len));
 			}
 			offset += take;
@@ -1126,16 +1155,26 @@ impl FrameBuf {
 		let size = self.size();
 		let content = &self.content;
 		let grow = content.grow.load(Ordering::Relaxed);
-		let storage = content.storage.get_or_init(|| match grow {
-			#[cfg(feature = "unsafe")]
-			true if size <= SEGMENT => FrameStorage::Growing(Mutex::new(Open::new(0))),
-			#[cfg(feature = "unsafe")]
-			false if size <= SEGMENT => FrameStorage::Fixed {
-				segment: Arc::new(Segment::new(size)),
-				shared: Mutex::default(),
-			},
-			_ => FrameStorage::Chain(Box::default()),
+		let mut created = false;
+		let storage = content.storage.get_or_init(|| {
+			created = true;
+			match grow {
+				#[cfg(feature = "unsafe")]
+				true if size <= SEGMENT => FrameStorage::Growing(Mutex::new(Open::new(0))),
+				#[cfg(feature = "unsafe")]
+				false if size <= SEGMENT => FrameStorage::Fixed {
+					segment: Arc::new(Segment::new(size)),
+					shared: Mutex::default(),
+				},
+				_ => FrameStorage::Chain(Box::default()),
+			}
 		});
+		// Billed as it is allocated: the storage once created, and a chain's sealed list as
+		// it grows.
+		let mut grown = match created {
+			true => content.storage_heap(),
+			false => 0,
+		};
 		match storage {
 			// Only reachable if the frame is already complete via shared storage, which
 			// `Producer::write` rejects for a non-empty chunk. Nothing to copy.
@@ -1151,8 +1190,13 @@ impl FrameBuf {
 			}
 			FrameStorage::Chain(segments) => {
 				let mut segments = segments.lock().unwrap_or_else(PoisonError::into_inner);
+				let before = segments.heap();
 				segments.append(prev, src, size, grow);
+				grown += segments.heap() - before;
 			}
+		}
+		if grown > 0 {
+			content.add_charge(grown as u64);
 		}
 		self.store_written(prev + src.len());
 	}

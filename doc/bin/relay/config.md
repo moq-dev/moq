@@ -311,7 +311,7 @@ cert = "cert.pem"                    # cert, key, and root need listen.
 key = "key.pem"
 
 [internal]
-listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private.
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private. Defaults stats.mode to aggregate.
 ```
 
 `listen.timeout` also closes HTTP connections with no complete request in flight,
@@ -510,6 +510,8 @@ roots = true                         # Also give each root its own stats under <
 For node totals on the internal [`/metrics`](./http#get-metrics) endpoint alone,
 set `mode = "aggregate"` (`--stats-mode=aggregate`). It combines all tiers under
 the empty label and publishes no broadcast. Omit `enabled` and `roots` in this mode.
+It is the default when [`internal.listen`](#web) is set and neither `mode` nor
+`enabled` is; only `mode = "off"` (`--stats-mode=off`) skips collection then.
 
 In full mode each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this

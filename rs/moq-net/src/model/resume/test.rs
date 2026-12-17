@@ -3581,6 +3581,10 @@ fn a_fronts_held_group_waits_for_a_time_start_that_may_place_at_it() {
 
 /// A front's key-order reader reports a run its copy gave up before the group above it,
 /// even when both land before the next read, exactly as a reader of the copy itself does.
+/// On a copy whose wire reports where each range starts, the upstream places the time start
+/// first. A received stale verdict that does not settle the reader is unknown to it, and with
+/// no fill to ask, the reader gives the run up itself. Mirrored by the JS "a front's ordered
+/// read reports a drop landing with the group above it", which reads an anchored copy.
 #[test]
 fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
 	// Every item a key-order reader hands out right now.
@@ -3595,36 +3599,74 @@ fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
 		items
 	}
 	let holes = [track::Hole::Drop, track::Hole::stale(HOUR), track::Hole::superseded()];
-	// The copy's own lowest group, if any, and where the read starts.
-	for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
-		for hole in &holes {
-			let case = format!("{hole:?}, {below:?} from {from}");
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = received_copy();
-			if let Some(key) = below {
-				write(&a, key);
+	for anchored in [false, true] {
+		// The copy's own lowest group, if any, and where the read starts.
+		for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
+			for hole in &holes {
+				let case = format!("anchored {anchored}, {hole:?}, {below:?} from {from}");
+				let routes = Producer::new();
+				let logical = logical(&routes);
+				let a = received_copy();
+				if anchored {
+					a.anchored();
+				}
+				if let Some(key) = below {
+					write(&a, key);
+				}
+				routes.serve(a.consume());
+				let subscription = Subscription::default()
+					.with_ranges([track::Range::groups(from..)])
+					.with_max(HOUR);
+				let front = logical.consume().subscribe(subscription.clone());
+				let mut front = front.now_or_never().unwrap().unwrap().ordered();
+				let plain = a.consume().subscribe(subscription);
+				let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
+				// The upstream places time `from` at the group below it, else at `from` itself. A
+				// copy resolving starts against what it holds places it there itself.
+				if anchored {
+					assert_eq!(read(&mut front), Vec::<String>::new(), "front: {case}");
+					assert_eq!(read(&mut plain), Vec::<String>::new(), "plain: {case}");
+					a.time_starts([(from, Some(below.unwrap_or(from)))]);
+				}
+				let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
+				assert_eq!(read(&mut front), first, "front: {case}");
+				assert_eq!(read(&mut plain), first, "plain: {case}");
+				a.give_up(from..4, hole.clone());
+				write(&a, 4);
+				let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
+				let (front, plain) = (read(&mut front), read(&mut plain));
+				assert_eq!(front, plain, "front vs plain: {case}");
+				assert_eq!(front, expected, "front: {case}");
 			}
-			routes.serve(a.consume());
-			let subscription = Subscription::default()
-				.with_ranges([track::Range::groups(from..)])
-				.with_max(HOUR);
-			let front = logical.consume().subscribe(subscription.clone());
-			let mut front = front.now_or_never().unwrap().unwrap().ordered();
-			let plain = a.consume().subscribe(subscription);
-			let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
-			// A time start at `from` places at the group below it, when the copy holds one.
-			let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
-			assert_eq!(read(&mut front), first, "front: {case}");
-			assert_eq!(read(&mut plain), first, "plain: {case}");
-			a.give_up(from..4, hole.clone());
-			write(&a, 4);
-			let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
-			let (front, plain) = (read(&mut front), read(&mut plain));
-			assert_eq!(front, plain, "front vs plain: {case}");
-			assert_eq!(front, expected, "front: {case}");
 		}
 	}
+}
+
+/// A copy whose wire reports where each range starts, holding nothing below a time start,
+/// places it only where its upstream answers: a later drop and group leave the read waiting,
+/// since the upstream may place the start below them. Mirrored by the JS "a sparse received
+/// copy waits for its upstream to place a time start".
+#[test]
+fn a_sparse_anchored_copy_waits_for_its_upstream_to_place_a_time_start() {
+	let a = received_copy();
+	a.anchored();
+	let subscription = Subscription::default()
+		.with_ranges([track::Range::groups(1..)])
+		.with_max(HOUR);
+	let ordered = a.consume().subscribe(subscription);
+	let mut ordered = ordered.now_or_never().unwrap().unwrap().ordered();
+	a.drop_groups(1..4);
+	write(&a, 4);
+	assert!(ordered.poll_next_item(&kio::Waiter::noop()).is_pending());
+	a.time_starts([(1, Some(1))]);
+	let Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) = ordered.poll_next_item(&kio::Waiter::noop()) else {
+		panic!("expected a gap");
+	};
+	assert_eq!(range, 1..4);
+	let Poll::Ready(Ok(Some(track::Item::Group(group)))) = ordered.poll_next_item(&kio::Waiter::noop()) else {
+		panic!("expected group 4");
+	};
+	assert_eq!(group.start, 4);
 }
 
 /// A front's held group with no end of its own is bounded by the next key its copies hold,

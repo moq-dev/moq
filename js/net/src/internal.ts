@@ -1149,6 +1149,11 @@ interface Hooks {
 	 * Mirrors the Rust `Demand::asked`; assigned by `track.ts`.
 	 */
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
+	/**
+	 * {@link demandAsked} read without marking the request sent, so its callers keep waiting while a
+	 * relay holds it back. Mirrors the Rust `Producer::peek_asked`; assigned by `track.ts`.
+	 */
+	demandPending: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
 	/**
@@ -1469,7 +1474,7 @@ interface Hooks {
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
 	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
-	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
+	/** How many runs the subscriber holds for its fills: asked, given up, heads, adopted verdicts, and refusals. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
 	fillFloorSteps: (subscriber: Subscriber) => number;
@@ -1802,9 +1807,10 @@ interface Hooks {
 	/**
 	 * A fetch's group `key`, before it reads: `true` once it is cached or asked of a fill,
 	 * written yet or not, as the Rust `fetch_group` queues one; `false` with no handler to ask;
-	 * `"pending"` while the track awaits its accept, which opens its handler.
+	 * `"pending"` while the track awaits its accept, which opens its handler. With `cached`, asks
+	 * no fill: `false` unless the cache holds the group.
 	 */
-	askFetch: (subscriber: Subscriber, key: bigint) => boolean | "pending";
+	askFetch: (subscriber: Subscriber, key: bigint, cached?: boolean) => boolean | "pending";
 	/**
 	 * Bind a group to its track's info, so a frame whose timestamp doesn't `rescale` to the track
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.

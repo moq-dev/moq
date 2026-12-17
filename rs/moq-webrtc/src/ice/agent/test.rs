@@ -235,10 +235,11 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(to_family(v4, false), v4);
 }
 
-/// The mux fans out answers during a re-offer, even for the connected holder's
-/// consent checks. Only the agent that sent the check counts the reply.
+/// The mux fans out answers and DTLS during a re-offer, even for the connected holder's
+/// consent checks. Only the agent that sent the check counts the reply, and only the
+/// holder counts DTLS.
 #[tokio::test]
-async fn a_shared_answer_counts_once() {
+async fn a_shared_datagram_counts_once() {
 	use moq_net::stats;
 
 	let server = crate::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
@@ -318,11 +319,19 @@ async fn a_shared_answer_counts_once() {
 		assert_eq!(packet.data, answer);
 		agent.receive(packet);
 	}
+	// DTLS reaches the claimant too, but counts once.
+	let dtls = [22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	peer.send_to(&dtls, mux.local_addr()).await.unwrap();
+	for agent in [&mut holder, &mut claimant] {
+		let packet = agent.socket.packets.recv().await.unwrap();
+		assert_eq!(packet.data, dtls);
+		agent.receive(packet);
+	}
 	drop((holder, claimant));
 	let rows = registry.snapshot().sessions();
 	assert_eq!(
 		(rows[0].1.wire_tx, rows[0].1.wire_rx),
-		(len as u64, (keepalive.len() + answer.len()) as u64)
+		(len as u64, (keepalive.len() + answer.len() + dtls.len()) as u64)
 	);
 	assert_eq!((rows[1].1.wire_tx, rows[1].1.wire_rx), (0, 0));
 }

@@ -51,6 +51,7 @@ harness:
     ./lib/harness.test.sh
     python3 lib/pulse.test.py
     python3 lib/growth.test.py
+    python3 steady/revise.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
     python3 ../rs/moq-gst/smoke.test.py
@@ -62,10 +63,10 @@ harness:
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
 
-# macOS platform audio encoders. Enable Safari remote automation before running locally.
+# macOS platform audio encoders and installed Firefox. Enable Safari remote automation before running locally.
 priming-macos:
     uv run --no-project python ../sh/js/install.py frozen
-    cd interop/clients/js && PRIMING_ENGINES=chrome,safari bun test ./priming.browser.ts
+    cd interop/clients/js && PRIMING_ENGINES=chrome,safari,moz-firefox bun test ./priming.browser.ts
 
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
@@ -236,23 +237,18 @@ mesh-replay *args:
 # Check the subscriber's MPEG-TS output for IRD compliance.
 [positional-arguments]
 ts *args:
-    python3 ./ts/fragment_pes.test.py
-    python3 ./ts/drop_nulls.test.py
-    python3 ./ts/compliance.test.py
-    python3 ./ts/pcr-timing.test.py
-    python3 ./ts/open-gop.test.py
-    python3 ./ts/holes.test.py
-    python3 ./ts/passthrough.test.py
-    python3 ./ts/klv.test.py
-    python3 ./ts/revision.test.py
-    python3 ./ts/clockless.test.py
-    python3 ./ts/splice.test.py
     ./ts/run.sh "$@"
 
 # Carry a hardware encoder's capture, which the T-STD model passes, whole through the round-trip.
 [positional-arguments]
 ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
+
+# Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
+# TSDuck grade each round-trip.
+ts-captures:
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:
@@ -270,9 +266,24 @@ ts-eit *args:
 ts-tstd:
     bash ./ts/tstd-controls.sh
 
-# Prove FFmpeg decode/content and TSDuck structure/PCR assertions reject damaged TS.
+# Unit-test the graders and generators, and prove FFmpeg decode/content and TSDuck
+# structure/PCR assertions reject damaged TS.
 ts-controls:
+    python3 ./ts/fragment_pes.test.py
+    python3 ./ts/drop_nulls.test.py
+    python3 ./ts/compliance.test.py
+    python3 ./ts/pcr-timing.test.py
+    python3 ./ts/open-gop.test.py
+    python3 ./ts/holes.test.py
+    python3 ./ts/passthrough.test.py
+    python3 ./ts/klv.test.py
+    python3 ./ts/revision.test.py
+    python3 ./ts/clockless.test.py
+    python3 ./ts/splice.test.py
     python3 ./ts/decode.test.py
+    python3 ./ts/wrap.test.py
+    python3 ./ts/gst.test.py
+    python3 ./ts/recovery.test.py
     bash ./ts/controls.sh
 
 # A JS viewer watching a live track through a relay that drains (SIGTERM, after
@@ -289,7 +300,8 @@ soak backend="both":
 
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
+# warm-up. Runs lite-07, then lite-06; `--version` picks one. `--semantic` demultiplexes instead,
+# its PMT and SDT revised every 10 s, on jemalloc then the system allocator. See steady/README.md.
 
 # Memory growth on one steady broadcast.
 steady *args:
@@ -339,6 +351,10 @@ json-properties: audio-properties
 # Check resume against its model of one logical track from a fresh replayable seed.
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
+
+# Fuzz js/hang's binary parsers from a fresh replayable seed.
+hang-fuzz:
+    bash ../sh/local.sh bash hang-fuzz.sh
 
 # Model-check every TLA+ config under the given paths (default: all): open findings must still break.
 tla *paths:

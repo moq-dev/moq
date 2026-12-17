@@ -24,8 +24,8 @@ import json
 import sys
 from pathlib import Path
 
-import compliance
 import klv
+import tslib
 
 PID = 0x112
 STREAM = (0x06, PID, klv.KLVA)
@@ -41,9 +41,9 @@ class Failure(Exception):
 
 def revise(packet, version, streams):
     """A PMT packet whose section is at `version` with `streams` appended, its CRC recomputed."""
-    body = klv.payload(packet)
+    body = tslib.payload(packet)
     start = len(packet) - len(body) + 1 + body[0]
-    section = bytearray(klv.single_section(packet))
+    section = bytearray(tslib.single_section(packet))
     section[5] = (section[5] & 0xC1) | version << 1
     entries = b"".join(
         bytes([kind, 0xE0 | route >> 8, route & 0xFF, 0xF0 | len(info) >> 8, len(info) & 0xFF]) + info
@@ -53,11 +53,11 @@ def revise(packet, version, streams):
     length = len(section) + 4 - 3
     section[1] = (section[1] & 0xF0) | length >> 8
     section[2] = length & 0xFF
-    section += compliance.crc32_mpeg(bytes(section)).to_bytes(4, "big")
-    if start + len(section) > klv.SIZE:
+    section += tslib.crc32_mpeg(bytes(section)).to_bytes(4, "big")
+    if start + len(section) > tslib.SIZE:
         raise ValueError("the PMT outgrows its packet")
     out = bytearray(packet[:start]) + section
-    out += b"\xff" * (klv.SIZE - len(out))
+    out += b"\xff" * (tslib.SIZE - len(out))
     return bytes(out)
 
 
@@ -65,8 +65,8 @@ def clock_span(source, pcr_pid):
     """The first and last PCR on `pcr_pid`, unwrapped."""
     values = []
     for packet in source:
-        if klv.pid(packet) == pcr_pid and (now := klv.pcr(packet)) is not None:
-            values.append(now if not values else values[-1] + (now - values[-1] % klv.PCR_WRAP) % klv.PCR_WRAP)
+        if tslib.pid(packet) == pcr_pid and (now := tslib.pcr(packet)) is not None:
+            values.append(now if not values else values[-1] + (now - values[-1] % tslib.PCR_WRAP) % tslib.PCR_WRAP)
     if len(values) < 2:
         raise ValueError("fewer than two PCRs")
     return values[0], values[-1]
@@ -74,7 +74,7 @@ def clock_span(source, pcr_pid):
 
 def inject(data):
     """`data` with the KLV stream and its two PMT revisions, and a report of what went in."""
-    source = klv.packets(data)
+    source = tslib.packets(data)
     prog = klv.program(data)
     if PID in prog.streams:
         raise ValueError(f"the clip already carries PID {PID:#x}")
@@ -90,9 +90,9 @@ def inject(data):
     revised = []
     out = []
     for index, packet in enumerate(source):
-        route = klv.pid(packet)
-        if route == prog.pcr_pid and (value := klv.pcr(packet)) is not None:
-            now = value if now is None else now + (value - now % klv.PCR_WRAP) % klv.PCR_WRAP
+        route = tslib.pid(packet)
+        if route == prog.pcr_pid and (value := tslib.pcr(packet)) is not None:
+            now = value if now is None else now + (value - now % tslib.PCR_WRAP) % tslib.PCR_WRAP
             if phase == 0 and now >= start:
                 phase, deadline = 1, now
             while phase == 1 and deadline < end and now >= deadline:
@@ -103,8 +103,8 @@ def inject(data):
                 deadline += klv.ASYNC_PERIOD
         if phase == 1 and now >= end and not queue:
             phase = 2
-        if route == prog.pmt_pid and (klv.single_section(packet) or b"\0")[0] == 0x02:
-            version = (klv.single_section(packet)[5] >> 1) & 0x1F if version is None else version
+        if route == prog.pmt_pid and (tslib.single_section(packet) or b"\0")[0] == 0x02:
+            version = (tslib.single_section(packet)[5] >> 1) & 0x1F if version is None else version
             if phase:
                 packet = revise(packet, (version + phase) % 32, [STREAM] if phase == 1 else [])
                 if len(revised) < phase:
@@ -123,9 +123,9 @@ def layouts(data):
     run of repeats once."""
     prog = klv.program(data)
     found = []
-    for index, packet in enumerate(klv.packets(data)):
-        section = klv.single_section(packet)
-        if klv.pid(packet) != prog.pmt_pid or section is None or section[0] != 0x02:
+    for index, packet in enumerate(tslib.packets(data)):
+        section = tslib.single_section(packet)
+        if tslib.pid(packet) != prog.pmt_pid or section is None or section[0] != 0x02:
             continue
         table = ((section[5] >> 1) & 0x1F, klv.read_pmt(section)[1])
         if not found or found[-1][1:] != table:
@@ -157,8 +157,8 @@ def grade(source, capture):
         raise Failure("pmt", f"PID {PID:#x}: {cap[listed][2][PID]} in the capture, not {(STREAM[0], STREAM[2])}")
     opened = cap[listed][0]
     closed = cap[listed + 1][0] if listed + 1 < len(cap) else None
-    for index, packet in enumerate(klv.packets(capture)):
-        if klv.pid(packet) == PID and not (opened < index and (closed is None or index < closed)):
+    for index, packet in enumerate(tslib.packets(capture)):
+        if tslib.pid(packet) == PID and not (opened < index and (closed is None or index < closed)):
             raise Failure(
                 "window", f"a packet on PID {PID:#x} at {index}, outside the PMTs listing it ({opened} to {closed})"
             )

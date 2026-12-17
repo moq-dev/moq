@@ -21,7 +21,3 @@ Steps:
 - Mark PR with `!` and document the removal under `## Impact` for `MIGRATE.md`.
 
 Public API: breaking removal of `moq_relay::stats::Config::enabled`, `--stats-enabled`, `MOQ_STATS_ENABLED`, and `stats.enabled`. Wire: none.
-
-## Related
-
-- [Default moq-relay stats.mode to aggregate when internal.listen is set](/quest/0.22.x/relay-stats-aggregate-default.md) - makes aggregate mode the default for `/metrics`

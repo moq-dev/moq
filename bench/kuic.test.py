@@ -130,17 +130,11 @@ class Negotiated(unittest.TestCase):
         self.assertIsNone(kuic.one_path(LEASE))
 
     def test_the_four_path_handshake_has_its_own_budget(self):
-        # Within its own budget, over the one every other negotiated row shares
-        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1300)})
+        # Within its own budget, over the one every other negotiated row shares. A count exactly at
+        # it is inside, though its float ratio lands just over 0.294.
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1294)})
         self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
-        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1351)})
-        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
-
-    def test_a_count_exactly_at_its_budget_is_inside_it(self):
-        # 35% of this one-path count is a whole number, which a float product lands just under
-        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155803)})
-        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
-        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155804)})
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1295)})
         self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
 
     def test_a_four_path_packet_row_keeps_the_per_packet_budget(self):

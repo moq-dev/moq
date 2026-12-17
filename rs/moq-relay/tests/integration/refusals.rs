@@ -113,7 +113,12 @@ async fn admission_refusals_are_counted_by_reason() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), true);
 	config.auth.public_subscribe = vec!["anon".parse().unwrap()];
+	config.stats.mode = Some(moq_relay::stats::Mode::Off);
 	let relay = start(config).await;
+	assert!(
+		!relay.stats.is_enabled(),
+		"explicit off overrides the internal-listen default"
+	);
 
 	assert_eq!(relay.refused("refused").await, 0);
 	for (index, url) in [

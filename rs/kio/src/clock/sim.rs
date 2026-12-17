@@ -2148,6 +2148,25 @@ mod tests {
 		});
 	}
 
+	/// A deadline another task moves later wakes nobody, as [`Deadlines`] leaves a postponed
+	/// alarm: the machine's earlier timer still fires and it re-polls then. Probed at the
+	/// stall, `drive` keeps that earlier timer rather than re-arm it later, which the probe
+	/// would count as progress a missed wake held back.
+	#[test]
+	fn the_probe_ignores_a_drive_deadline_moved_later() {
+		run_with(0, probing(), async {
+			let deadline = Rc::new(Cell::new(at(1)));
+			let postpone = deadline.clone();
+			drop(spawn(async move { postpone.set(at(3)) }));
+			let err = crate::clock::drive(|now, _waiter| match now >= at(3) {
+				true => Err(now),
+				false => Ok(Some(deadline.get())),
+			})
+			.await;
+			assert_eq!(err, at(3));
+		});
+	}
+
 	/// Draws of every kind across awaits and spawned tasks, so replay covers the run's whole schedule.
 	async fn draws() -> (u64, Vec<u64>) {
 		use rand::Rng as _;

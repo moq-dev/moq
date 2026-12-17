@@ -851,3 +851,6 @@ fn stalled_readers_see_one_loss_before_reconciliation() {
 		Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)))
 	));
 }
+
+#[path = "lifecycle_model.rs"]
+mod lifecycle_model;

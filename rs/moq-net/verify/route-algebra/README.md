@@ -1,13 +1,15 @@
 # The route rule's convergence proof
 
-The route rule `route::relay::Router` runs (`rs/moq-net/src/route/relay.rs`), and
+The route rule `route::relay::Router` runs (`rs/kixel-net/src/route/relay.rs`), and
 the claims that ride on it, stated as increasing path algebras in Agda, with
 Daggitt and Griffin's Theorem 5 applied to them
 ([arXiv 2106.01184](https://arxiv.org/abs/2106.01184), library
 [MatthewDaggitt/agda-routing](https://github.com/MatthewDaggitt/agda-routing)):
 on every network, from every state, with messages delayed, reordered, lost, and
 repeated, the asynchronous iteration reaches the network's unique fixed point
-once the network holds still long enough.
+once the network holds still long enough. The rule as it runs, which stays on the
+next hop in use among equal routes, settles too, on the same rank and mark at
+every node (`Sticky`).
 
 "Long enough" is a premise on progress, not only on time (the paper's
 Definitions 14 to 17): while the network holds still, every node must keep
@@ -21,7 +23,7 @@ stream, so it delivers or it closes, and a close is a change to the network.
 (`nix/route-proof.nix`: Agda 2.6.4.3, standard-library 2.0, agda-routing at a
 fixed commit), so neither the dev shell nor `nix flake check` fetches it. Nightly
 runs it. Every module is `--safe` and nothing is postulated. The check takes
-about a minute and a half; building the library the first time adds about 40 s.
+about two and a half minutes; building the library the first time adds about 40 s.
 
 | Module | What it holds |
 |---|---|
@@ -33,6 +35,8 @@ about a minute and a half; building the library the first time adds about 40 s.
 | `Vectors.agda` | Route results the router computed, each a `refl` (generated). |
 | `ClaimVectors.agda` | Claim results the router computed, each a `refl` (generated). |
 | `Accelerate.agda` | The floor and the named drains leave the rule's fixed point unchanged. |
+| `Sticky.agda` | The rule as it runs, staying on the next hop in use, on any algebra whose rank every hop raises: it settles, and every state it can settle in holds the same rank and mark. |
+| `StickyRoute.agda` | `Sticky` for `Route`, at the priorities and costs Rust can hold. |
 
 ## The algebra
 
@@ -106,8 +110,25 @@ where it holds another node's claim.
   covers a live session (`FloorsClosed`) and that a node is named draining only
   once it sent GOAWAY on every live link (`DrainNamed`)
   (`Accelerate.accelerated-fixed`).
+- The rule as it runs settles (`Sticky.settles`, `StickyRoute`'s
+  `route-settles`). On any finite network, from any state, each node acts at
+  times of its own choosing, reading its own route as it stands and each
+  neighbour's as it stood at some earlier time, delayed, reordered, or
+  repeated. Among its candidates of least rank and mark it keeps the one from
+  the next hop in use, and otherwise takes any of them, so `order`'s path length,
+  neighbour, and session are one choice among many. Given that every node keeps
+  acting and every read eventually comes from after any given moment, the run
+  reaches a state it never leaves. All it needs of the algebra is a height under
+  the rank that every hop raises: every link that is up costs at least 1, and a
+  route Rust can hold has an `i8` priority and a `u64` cost, so it has finitely
+  many heights.
+- Every state the rule can settle in holds the same rank and mark at every node
+  as the fixed order's fixed point (`Sticky.same-keys`, `StickyRoute`'s
+  `route-same-keys` and `fixed-optimal`), given that the routes they hold fit
+  the links they are offered over (`StickyRoute.Fits`, argued on paper below).
+  Only the next hop can differ.
 
-**Bound to the router by tests** (`rs/moq-net/src/route/tests/algebra.rs`): the
+**Bound to the router by tests** (`rs/kixel-net/src/route/tests/algebra.rs`): the
 router's own functions, which it calls itself, meet the axioms on random links,
 routes, and claims, and 649 of their results are written into the two vector
 files, where Agda must compute the same results by `refl`: for routes,
@@ -128,30 +149,44 @@ or the claimant left out of `claim_order`, a join that keeps the claim's cost or
 drops the route's mark, a claim exported over a marked link, an adopter taking a
 chain that names it, keeping the priority, ignoring the port's mark, or never
 naming itself, and an older run ranked as the newer. The exporter's own chain
-limit is not, since the adopter's is stricter. This is a sample: no test shows
-the Rust functions equal the Agda definitions on every input.
+limit is not, since the adopter's is stricter.
+
+**Bound to the router by proof** (`rs/kixel-net/src/route/relay/proofs.rs`,
+`just rs kani`): Kani proves the same functions equal to a restatement of
+`extend`, the order, and the `Route` and `Claim` policies on every input up to a
+bound: routes learned across up to two nodes, `arrive` over a floor and a named
+drain across up to three, chains of up to three relays, and `arrive`,
+`exported`, and `adopted` alone at the hop and chain limits. No step panics or
+improves a rank, and a forwarding hop over a port costing at least 1 strictly
+worsens one; a claim's path grows by exactly the relay that took it. The one difference is a claim's cost, which Rust saturates at
+`MAX_COST` where the algebra always adds: they agree exactly up to it. Planting
+any of fifteen bugs fails a harness, among them each filter ignored, the hop or
+chain limit off by one, the mark left out of `order` or `claim_order` or
+dropped by a join, the priority not lowered, and an older run ranked as the
+newer.
 
 **Argued on paper** (below): the fixed point is unique with and without the
 accelerators; the two hypotheses hold in the router; advertising once per
 burst changes no fixed point; what a node advertises is a function of the
 latest it heard; the dead-hop and ended withdrawals remove only what the floor
 does; `claimed` removes only routes no request names; claims settle once routes
-do; the tree is loop-free at the fixed point; and the rule as it runs, with the
-next hop in use, still settles.
+do; the tree is loop-free at the fixed point; and the routes the rule settles on
+fit the links they are offered over.
 
-**Only tested**: the rule as it runs settles, on the rank and mark the fixed
-order gives (`sticky.rs`, on `relay::Router`); the floor refuses every route the
-dead-hop withdrawal ends (`algebra.rs`, `the_floor_refuses_every_dead_hop`); a
-claim's path in Rust grows by exactly the relay that took it
-(`a_claim_step_never_improves_a_claim`).
+**Only tested**: `relay::Router` itself, not only its functions, settles on the
+rank and mark the fixed order gives (`sticky.rs`); the floor refuses every route the
+dead-hop withdrawal ends (`algebra.rs`, `the_floor_refuses_every_dead_hop`).
 
 ## What this does not give
 
-- **The rule as it runs.** The theorem is for ties broken by one fixed order.
-  The router puts the next hop in use ahead of the shorter path and the
-  neighbour, so which of two equal routes a node settles on depends on which
-  came first, and the stable state is not unique. The argument that it still
-  settles is on paper and tested, not mechanized (below).
+- **One state the rule as it runs settles in.** The router puts the next hop in
+  use ahead of the shorter path and the neighbour, so which of two equal routes
+  a node settles on depends on which came first, and the stable state is not
+  unique: only its rank and mark are (`Sticky`), and that only given the
+  settled routes fit their links (`StickyRoute.Fits`), which is argued on paper
+  (below), not derived in Agda from `FloorsClosed` and `DrainNamed`. Where a
+  neighbour's longer path of equal rank meets the 32-hop limit even rank and
+  mark can differ.
 - **The router's state machine.** The binding runs the functions that rank,
   extend, and refuse one route or claim, not the state around them: which offers
   a node keeps, the floors and drains it learns, the revisions that order a
@@ -190,8 +225,9 @@ claim's path in Rust grows by exactly the relay that took it
   one per pair, which is why a relay never names a session that closes while an
   older one to that relay lives (`a_second_session_keeps_the_route`).
 - **A saturated claim cost.** A claim's cost saturates at the metric, so a step
-  past it adds nothing, where the algebra's always adds. The binding samples
-  costs far below it.
+  past it adds nothing, where the algebra's always adds. The vectors sample costs
+  far below it; the Kani harnesses prove the two agree up to it and that Rust's
+  stays there past it.
 - **An application's claims.** A router that does not forward names itself in no
   chain, so its own claims' paths are a step shorter than a relay's. The binding
   samples relays only.
@@ -259,30 +295,28 @@ route's path is its next hop's route with that hop added.
 
 **The rule as it runs.** Sobrinho's liveness theorem for strictly monotone
 algebras ("An algebraic theory of dynamic network routing", IEEE/ACM ToN 13(5),
-2005, Theorem 6) does not cover it as stated. His model assumes a fixed total
-preference among couplets of equal weight, and his proof's fourth case uses that
-the couplet a node chose was preferred to every couplet it could choose then.
-Staying on the next hop in use prefers by state instead. The argument here rests
-only on the rank R = (draining, priority, cost) being strictly increasing: every
-port to a forwarding node costs at least 1 (`Router::connect` refuses a free one) and drain and priority
-never improve. Order the finitely many values of R a path of at most 32 hops can
-take. Suppose that from some time on, no node's selection of rank below r
-changes. Once every message sent before then is delivered, every candidate of
-rank r at a node extends a neighbour's settled selection of rank below r, so the
-candidates of rank r at each node are fixed: filters read only the route, the
-link, and what the node knows of closed sessions and draining nodes, which stops
-changing once the epoch's news is delivered. A node whose best candidate has rank r picks among
-those by mark, then the next hop in use, then length and neighbour; with the
-candidates fixed it changes at most once more, and then stays. So selections of
-rank at most r settle too, and by induction all do.
+2005, Theorem 6) does not cover it as stated: his model assumes a fixed total
+preference among couplets of equal weight, and staying on the next hop in use
+prefers by state instead. `Sticky` proves it directly, by induction on the
+height: once the selections below a height hold still and every read comes from
+after then, the candidates of that height at each node are fixed, and a node
+whose best candidate has that height changes at most once more.
 
-Which route a node settles on can differ, but not its rank or mark. A candidate
-a path-dependent filter refuses at node i is one whose path names i, and then i
-already holds that path's prefix at a strictly lower rank; or one past the hop
-limit; or one through a floored session, and no settled path crosses one. So
-every node settles on the rank and mark the fixed order gives it, except where a
-neighbour's longer path meets the 32-hop limit, and only the next hop varies.
-`sticky.rs` checks this: 150 random networks, through churn, each settled twice
+**Settled routes fit.** `route-same-keys` takes as given that a route neighbour
+j holds where the rule settles fits the link from i, when it is up
+(`StickyRoute.Fits`). Its path starts at j: j holds its own route, which names
+no other node, or one it took over a link, whose path it starts. No floor covers
+it: a settled path crosses only live sessions, and no floor covers a live one
+(`FloorsClosed`). It names no node known draining unless it drains already or j
+sent GOAWAY: a node is named draining only once it sent GOAWAY on every live
+link (`DrainNamed`), so the hop past it on the path drains the route, or that
+node is j. It is not j's own route with no claim behind it: only the node a
+route leads to holds its own route, and it claims. And it falls short of the
+hop limit, which is the one place the two states can differ: a neighbour's
+longer path of equal rank that meets the limit is refused where a shorter one
+is not.
+
+`sticky.rs` checks the router itself: 150 random networks, through churn, each settled twice
 from cold in two delivery orders, differ in next hop at 29 of 2,282 routes and
 never in rank, mark, or reachability. With the mark below the next hop in use
 the same sweep differed in the mark at 20, and

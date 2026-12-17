@@ -23,7 +23,7 @@
 (*    and nothing a replaced copy may still deliver is missing             *)
 (*    (`OnceEach`, `CleanEndIsComplete`, `EndWaitsForReplaced` there).     *)
 (*  - A group's delivery over a hop is the subscribe model's accounting    *)
-(*    with an hour's budget (`verify-subscribe`): a group handed out       *)
+(*    with an hour's budget (Rust `accounting_model`): a group handed out  *)
 (*    arrives unless its session dies, and nothing is dropped as stale.    *)
 (*                                                                         *)
 (* What this model adds is frames: a group is F frames, and a group whose  *)

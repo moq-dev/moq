@@ -114,6 +114,35 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			+ crate::arc_heap::<T>() * (entries.len() + usize::from(self.reserved))
 	}
 
+	/// Each index whose eviction frees heap, in increasing order, with [`Self::heap`] once
+	/// [`Self::evict`] runs to it from here: every entry, and the deques' spare capacity
+	/// once they shrink.
+	pub fn evictions(&self) -> impl Iterator<Item = Eviction> + '_ {
+		let (base, end) = (self.base(), self.end());
+		let capacity = self.local.entries.capacity();
+		let current = self.heap();
+		// Evicting to the base frees only an empty log's reservation.
+		let first = match base == end {
+			true => base,
+			false => base + 1,
+		};
+		(first..=end).filter_map(move |index| {
+			let len = (end - index) as usize;
+			// As `State::evict` shrinks.
+			let capacity = match len <= capacity / 4 {
+				true => 2 * len,
+				false => capacity,
+			};
+			let reserved = self.reserved && index < end;
+			let heap =
+				Self::SHARED + Self::POINTERS * capacity + crate::arc_heap::<T>() * (len + usize::from(reserved));
+			(heap < current).then_some(Eviction {
+				index,
+				heap_after: heap,
+			})
+		})
+	}
+
 	/// Reserve the next entry's space without publishing it.
 	///
 	/// # Panics
@@ -244,3 +273,7 @@ impl<T> Read<'_, T> {
 #[cfg(test)]
 #[path = "trace.rs"]
 mod trace;
+
+#[path = "eviction.rs"]
+mod eviction;
+pub use eviction::Eviction;

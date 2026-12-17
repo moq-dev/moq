@@ -66,9 +66,16 @@ pub fn answer(
 	spec: &usage_rs::argv::spec::Spec<'_>,
 	root: &usage_rs::Command<'_>,
 	argv: &[&OsStr],
-	err: usage_rs::Error<'_, '_>,
+	mut err: usage_rs::Error<'_, '_>,
 ) -> Answer {
 	use usage_rs::help::{Page, Style};
+
+	// Usage echoes a rejected value whole, and a URL that failed to parse never reached
+	// `RedactedUrl`, so its credentials, query tokens, or path stream key would print.
+	// The flag and reason say what was wrong; the user already has what they typed.
+	if let usage_rs::Error::InvalidValue(invalid) = &mut err {
+		invalid.value = "[redacted]".into();
+	}
 
 	let page = |cmd, want, style| usage_rs::help::page(spec, root, argv, cmd, want, style).unwrap_or_default();
 

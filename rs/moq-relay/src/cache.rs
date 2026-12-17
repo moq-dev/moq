@@ -206,6 +206,19 @@ impl Config {
 	}
 }
 
+impl Cache {
+	/// A pool with no byte budget, reclaiming groups only after the standard idle window,
+	/// for an embedder or test that bounds memory some other way
+	#[expect(deprecated, reason = "the deprecated field still has to be set")]
+	pub fn unbounded() -> Self {
+		Self {
+			pool: cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)),
+			duration: None,
+			governor: None,
+		}
+	}
+}
+
 /// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
 /// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {

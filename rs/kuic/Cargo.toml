@@ -50,7 +50,9 @@ lru-slab = "0.1.2"
 moq-crypto = { workspace = true, features = ["provider"] }
 qlog = { workspace = true }
 rand = { workspace = true }
-# The Retry integrity tag, which rustls offers no other provider's AES-128 for.
+# The Retry integrity tag, which rustls offers no other provider's AES-128 for, and the
+# reset key's HMAC on a rind provider, which keeps the padded key's midstates rustls has no
+# type for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
 # 0.23.47 added `read_hs_in_space`, which refuses a handshake message split across spaces
@@ -69,8 +71,9 @@ hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
 kla = { workspace = true }
-# The candidate controllers and BBR3's delay bound the simulated comparisons run.
-kongest = { path = "../kongest", features = ["lab"] }
+# The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
+# ablations the probe suite's nightly guards hold KBR against.
+kongest = { path = "../kongest", features = ["lab", "_ablation"] }
 # The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
 # tests drive, and the path limit the benches set.
 kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }

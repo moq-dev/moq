@@ -202,6 +202,21 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
 }
 
+/// A serve that ends before its connection's last report still returns only once that report
+/// is on the wire counters, so an embedder dropping its stats guard right after counts it.
+#[tokio::test]
+async fn settled_waits_for_the_last_report() {
+	let (reporter, statistics) = watch::channel(SocketStatistics::default());
+	let wire = Wire::new();
+	// The connection reports after the serve has already ended, then closes.
+	tokio::spawn(async move {
+		tokio::task::yield_now().await;
+		reporter.send_replace(report(3, 1316));
+	});
+	assert_eq!(settled(statistics, wire.clone(), async { 7 }).await, 7);
+	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
+}
+
 /// A play's connection counts at least the SRT packets of the payload it sent.
 /// kodecs-srt's own data-only counters give the ground truth: payload plus a 16 byte SRT
 /// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
@@ -227,7 +242,10 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	let mut receiver = caller.await.unwrap();
 
 	let (sent, received) = (Wire::new(), Wire::new());
-	let tracking = [track(&sender, sent.clone()), track(&receiver, received.clone())];
+	let tracking = [
+		tokio::spawn(record(reports(sender.statistics()), sent.clone())),
+		tokio::spawn(record(reports(receiver.statistics()), received.clone())),
+	];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
 	for _ in 0..MESSAGES {

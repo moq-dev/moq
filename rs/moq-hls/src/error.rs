@@ -176,6 +176,11 @@ pub enum Error {
 		/// The failure the importer reported.
 		source: moq_mux::Error,
 	},
+	/// [`Config::set_fallback_interval`](crate::export::Config::set_fallback_interval) was given
+	/// zero, which numbers no segment grid.
+	#[error("the fallback sync interval must be positive")]
+	InvalidFallbackInterval,
+
 	/// A recording source closed without confirming its complete end.
 	#[error("recording closed before finishing")]
 	IncompleteRecording,

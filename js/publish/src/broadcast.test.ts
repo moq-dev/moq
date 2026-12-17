@@ -257,6 +257,43 @@ test("rendition.close() unregisters the name and drops it from the catalog", asy
 	broadcast.close();
 });
 
+test("out.renditions lists each registered rendition with its config and stats", async () => {
+	const broadcast = new Broadcast({ enabled: true });
+	const renditions = broadcast.out.renditions;
+	if (!renditions) throw new Error("expected out.renditions");
+	const seen: string[][] = [];
+	const effect = new Effect();
+	effect.run((inner) => {
+		seen.push([...inner.get(renditions).keys()]);
+	});
+
+	const hd = broadcast.video("video/hd");
+	const audio = broadcast.audio("audio");
+	await settle();
+	expect(seen.at(-1)).toEqual(["video/hd", "audio"]);
+
+	const info = renditions.peek().get("video/hd");
+	expect(info?.kind).toBe("video");
+	if (info?.kind !== "video") throw new Error("expected video");
+	expect(info.config.peek()).toBeUndefined();
+	hd.config.set(videoConfig);
+	hd.stats.set({ frames: 3, bytes: 300 });
+	// The view reads what the producer writes.
+	expect(info.config.peek()?.codec).toBe(videoConfig.codec);
+	expect(info.stats.peek()).toEqual({ frames: 3, bytes: 300 });
+
+	hd.close();
+	await settle();
+	expect(seen.at(-1)).toEqual(["audio"]);
+
+	audio.close();
+	await settle();
+	expect(seen.at(-1)).toEqual([]);
+
+	effect.close();
+	broadcast.close();
+});
+
 test("hands the producer to the rendition without a subscriber and clears it when the track closes", async () => {
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("test.hang") });
 	await settle();

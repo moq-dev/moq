@@ -1,11 +1,31 @@
 import type { Duration } from "@moq/clock";
 import type { Stats } from "@moq/hang";
+import type * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
 import type { Slot } from "./publication.ts";
 
 /** The media kind of a rendition, selecting its catalog section (`video`, `audio`, or `text`). */
 export type Kind = "video" | "audio" | "text";
+
+/**
+ * A registered rendition, read-only: its catalog ID, kind, and what its producer wrote. Narrow on
+ * `kind` to read the config of its catalog section.
+ */
+export type RenditionInfo = {
+	[K in Kind]: {
+		/** The stable catalog ID and initial track name, e.g. `"video/hd"`. */
+		readonly name: string;
+		/** Which catalog section this rendition lands in. */
+		readonly kind: K;
+		/** The catalog entry its producer wrote, or `undefined` while it is left out of the catalog. */
+		readonly config: Getter<
+			{ video: Catalog.VideoConfig; audio: Catalog.AudioConfig; text: Catalog.TextConfig }[K] | undefined
+		>;
+		/** What its producer has sent, as the stats track reports it, or `undefined` while unreported. */
+		readonly stats: Getter<Stats.RenditionInput | undefined>;
+	};
+}[Kind];
 
 /** @internal Register a handle whose track and teardown belong to its broadcast. */
 export let makeRendition: <Config>(

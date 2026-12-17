@@ -739,6 +739,11 @@ impl PresentToken {
 	fn poll_present(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Withdrawal must wake a presentation even while opening the stream
+			// or flushing AUTH. Neither wait has to make progress on its own.
+			if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
+				return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
+			}
 			match &mut self.state {
 				PresentState::Open { token, answered } => {
 					// After a GOAWAY, sent or received, the peer must not see new streams.
@@ -765,10 +770,6 @@ impl PresentToken {
 				PresentState::Run { stream, answered } => {
 					if let Err(err) = ready!(stream.writer.poll_flush(waiter)) {
 						return Poll::Ready(err);
-					}
-					// Withdrawn: closing the stream is what tells the peer.
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
 					let reply = match ready!(stream.reader.poll_recv::<super::AuthReply>(waiter)) {
 						Recv::Message(reply) => reply,
@@ -823,9 +824,6 @@ impl PresentToken {
 					}
 				}
 				PresentState::Retry { deadline, answered } => {
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
-					}
 					ready!(deadline.poll(waiter));
 					let answered = *answered;
 					let token = match self.handle.reopen(self.id) {

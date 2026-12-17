@@ -403,3 +403,20 @@ fn swap_restarts_the_bandwidth_probe() {
 		);
 	}
 }
+
+/// A probe sitting out after a miss wakes the connection when it ends, though nothing else is
+/// due then, and stops naming the instant once handled
+#[test]
+fn a_probe_sitting_out_wakes_the_connection() {
+	for many in [false, true] {
+		let (mut pair, client_ch, _) = connected(many, Arc::new(Recorders::default()));
+		let now = pair.time;
+		let conn = pair.client_conn_mut(client_ch);
+		let resume = now.saturating_add(Duration::from_micros(1));
+		assert!(conn.poll_timeout().is_some_and(|at| at > resume), "many={many}");
+		conn.sit_out_bandwidth_probe(resume);
+		assert_eq!(conn.poll_timeout(), Some(resume), "many={many}");
+		conn.handle_timeout(resume);
+		assert!(conn.poll_timeout().is_some_and(|at| at > resume), "many={many}");
+	}
+}

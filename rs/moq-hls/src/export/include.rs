@@ -43,6 +43,8 @@ struct Context {
 	/// [`Sources::named`]).
 	named: bool,
 	window: Duration,
+	/// The root's grid, which an include's renditions are numbered on too.
+	grid: super::Grid,
 	spawner: driver::Spawner,
 	/// The root catalog's `sync`. An include is part of the root broadcast, so its
 	/// renditions share the root's timeline and segment on the root's grid.
@@ -90,13 +92,14 @@ impl Drop for Identity {
 }
 
 impl Producer {
-	pub fn new(sources: Sources, window: Duration, spawner: driver::Spawner) -> Self {
+	pub fn new(sources: Sources, window: Duration, grid: super::Grid, spawner: driver::Spawner) -> Self {
 		Self {
 			state: kio::Producer::default(),
 			context: Context {
 				origin: sources.origin,
 				named: sources.named,
 				window,
+				grid,
 				spawner,
 				root: kio::Producer::default(),
 			},
@@ -294,7 +297,10 @@ impl Context {
 			source,
 			broadcast,
 			renditions.clone(),
-			super::Role::Include(self.root.consume()),
+			super::Role::Include {
+				root: self.root.consume(),
+				grid: self.grid.clone(),
+			},
 			None,
 		));
 		Current::Online(Arc::new(Identity {
@@ -380,6 +386,7 @@ mod tests {
 				named: false,
 			},
 			Duration::from_secs(16),
+			super::super::Grid::new(None),
 			spawner,
 		);
 		include.clear();
@@ -424,6 +431,7 @@ mod tests {
 				named: false,
 			},
 			Duration::from_secs(16),
+			super::super::Grid::new(None),
 			spawner,
 		);
 		include.sync(&source, &catalog);

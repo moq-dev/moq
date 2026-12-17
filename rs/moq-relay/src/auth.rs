@@ -19,7 +19,7 @@ use moq_auth::{Bytes, Grant, Request, lease};
 use moq_auth::{Prefix, Prefixes};
 use moq_net::{Path, stats::Tier};
 use serde::{Deserialize, Serialize};
-use serde_with::{OneOrMany, serde_as};
+use serde_with::{DisplayFromStr, OneOrMany, serde_as};
 use tokio::sync::{Notify, oneshot};
 use url::Url;
 
@@ -47,6 +47,8 @@ pub struct Config {
 	/// For `/announced` and `/fetch`, POSTs also carry valid W3C `traceparent`
 	/// and `tracestate` headers. These are client-supplied and untrusted.
 	#[usage(long = "auth-url", env = "MOQ_AUTH_URL", setting = "auth.url")]
+	// `DisplayFromStr` keeps a malformed URL out of the config file's error.
+	#[serde_as(as = "Option<DisplayFromStr>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub url: Option<Url>,
 

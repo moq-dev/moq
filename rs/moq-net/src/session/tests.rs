@@ -346,3 +346,5 @@ async fn clean_local_close_with_open_subscription_logs_no_warnings() {
 	drop(setup.pair.server);
 	assert!(sub.recv_group().await.is_err());
 }
+
+mod lifecycle_model;

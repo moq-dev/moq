@@ -28,8 +28,8 @@ classifiers = [
     "Topic :: Multimedia :: Video",
 ]
 # Compatible-release pin: consumers float to newer bindings patches without
-# a wrapper re-release. Shared cuts move the floor to the new minor; raise
-# its patch when the wrapper requires newer FFI API.
+# a wrapper re-release. Shared cuts move the floor to the new minor; release
+# builds (sh/py/package.py) raise its patch to the moq-ffi they ship against.
 dependencies = ["moq-ffi ~= 0.22.0"]
 
 [project.urls]

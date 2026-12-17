@@ -4,6 +4,16 @@ use std::{mem::MaybeUninit, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 
+/// Heap a segment's `Arc` adds to its bytes.
+pub(super) const SEGMENT_HEAP: usize = 2 * size_of::<usize>() + size_of::<Segment>();
+
+/// Heap a `Bytes` owning part of a segment adds: `Bytes::from_owner`'s reference count
+/// beside the owner.
+pub(super) const OWNER_HEAP: usize = size_of::<usize>() + size_of::<Filled>();
+
+/// Heap a sealed segment holds besides its bytes: its `Arc` and the `Bytes` owning it.
+pub(super) const SEALED_HEAP: usize = SEGMENT_HEAP + OWNER_HEAP;
+
 /// A segment that is still being written, and may still grow.
 pub(super) struct Open {
 	pub(super) segment: Arc<Segment>,
@@ -12,6 +22,9 @@ pub(super) struct Open {
 }
 
 impl Open {
+	/// Heap it holds besides its bytes: the segment's `Arc`.
+	pub(super) const HEAP: usize = SEGMENT_HEAP;
+
 	pub(super) fn new(capacity: usize) -> Self {
 		Self {
 			segment: Arc::new(Segment::new(capacity)),

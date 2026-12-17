@@ -506,8 +506,11 @@ pub(crate) mod tests {
 	};
 
 	/// A device opened the way a caller is told to, or `None` without a GPU.
+	/// On Windows the tests open Direct3D12 alone (see
+	/// [`instance`](crate::render::tests::instance)), so they never cover a
+	/// Vulkan device there.
 	pub(crate) async fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-		let instance = wgpu::Instance::default();
+		let instance = crate::render::tests::instance();
 		let adapter = instance
 			.request_adapter(&wgpu::RequestAdapterOptions::default())
 			.await

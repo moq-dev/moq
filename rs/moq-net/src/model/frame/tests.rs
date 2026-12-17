@@ -269,11 +269,13 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	let active = a.admit(&Budget::new(0)).unwrap();
 	a.append(b"abcd").unwrap();
 	assert_eq!(pool.used(), baseline, "the content has not attached its account yet");
+	// The storage the first bytes allocated, besides the bytes themselves.
+	let storage = a.content.storage_heap() as u64;
 	a.bill_content(charge.extra());
 	a.bill_view(charge.extra());
 	assert_eq!(
 		pool.used(),
-		baseline + FrameBuf::CONTENT_HEAP as u64 + 4,
+		baseline + FrameBuf::CONTENT_HEAP as u64 + storage + 4,
 		"the creating delivery's progress is billed with its content"
 	);
 	let b = a.fork();
@@ -281,7 +283,7 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	b.bill_view(charge.extra());
 	let reader = b.clone();
 	reader.bill_view(charge.extra());
-	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64;
+	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64 + storage;
 	assert_eq!(
 		pool.used(),
 		baseline + metadata + 4,
@@ -294,6 +296,8 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 		"overlap contributes only two new bytes"
 	);
 	a.append(b"efgh").unwrap();
+	// Completing a chained frame seals its segment into a list.
+	let metadata = metadata + a.content.storage_heap() as u64 - storage;
 	assert_eq!(pool.used(), baseline + metadata + 8);
 	a.release(active);
 	drop(a);

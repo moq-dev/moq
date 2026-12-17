@@ -127,6 +127,13 @@ also counts `skips`, each jump that dropped buffered audio rather than playing
 it faster, which the stats panel shows and the feedback track leaves out. The token must allow
 publishing under the echo path.
 
+A health overlay reads the same numbers without publishing: `player.feedback()`
+returns the counters the feedback track would report, keyed by rendition ID.
+Parse them with `Hang.Report.transport("receive", ...)` through
+`Hang.Echo.SnapshotSchema`, and grade two consecutive snapshots with
+`Hang.Health.viewer`. `player.out.grant` is the viewer claim's grant, and
+`player.audio.out.jitter` is the arrival jitter measured on the playing audio.
+
 ## Binding from a framework
 
 `import "@moq/watch/element"` registers `<moq-watch>` when the module

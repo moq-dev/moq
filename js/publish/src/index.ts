@@ -31,7 +31,7 @@ export type { CatalogProducer } from "./catalog.ts";
 export * as MediaClock from "./media-clock.ts";
 /** The local canvas preview. */
 export * as Preview from "./preview.ts";
-export { type Kind, Rendition } from "./rendition.ts";
+export { type Kind, Rendition, type RenditionInfo } from "./rendition.ts";
 /** Capture sources: camera, microphone, screen, and file. */
 export * as Source from "./source/index.ts";
 /** Video capture and encoding. */

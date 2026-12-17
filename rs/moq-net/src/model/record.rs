@@ -906,3 +906,6 @@ fn count_runs(span: &Range<u64>, limit: usize, next: impl Fn(u64) -> Option<(u64
 
 #[cfg(test)]
 mod test;
+
+#[cfg(all(test, feature = "async"))]
+mod pressure_model;

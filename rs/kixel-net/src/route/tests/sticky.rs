@@ -1,12 +1,11 @@
 //! The route rule as [`relay::Router`] runs it, with the next hop in use ahead of the
 //! path length and the neighbour in [`relay::order`].
 //!
-//! The route proof (`rs/moq-net/verify/route-algebra`) breaks ties between routes of
-//! equal draining, priority, cost, and mark by a fixed order, so it has one fixed point.
-//! Staying on the next hop in use makes the choice depend on what came first, which the
-//! proof does not cover. `rs/moq-net/verify/route-algebra/README.md` argues on paper that
-//! the rule still settles, at every node on the rank and mark the fixed order would give
-//! it; these tests check both.
+//! Staying on the next hop in use makes the choice depend on what came first, so the
+//! stable state is not unique. The route proof (`rs/moq-net/verify/route-algebra`,
+//! `Sticky.agda` and `StickyRoute.agda`) shows the rule still settles, at every node on
+//! the rank and mark the fixed order would give it; these tests check both on the router
+//! itself, around the functions the proof binds.
 
 use crate::route::relay::{self, Best, NodeName};
 

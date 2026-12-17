@@ -20,7 +20,12 @@ pub struct Limits {
 	/// Max concurrent streams the peer may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
 	pub max_streams: Option<NonZeroU64>,
-	/// Connection-wide receive window, in bytes
+	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
+	/// 1 MiB on kuic's mux
+	///
+	/// Bounds what one peer can make this side buffer across all of its streams. A window as
+	/// large as a QUIC varint allows ([`VarInt::MAX`]) leaves the connection unbounded, so only
+	/// `max_streams * stream_receive_window` limits it.
 	pub receive_window: Option<NonZeroU64>,
 	/// Receive window of each stream, in bytes
 	///

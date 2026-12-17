@@ -125,22 +125,40 @@ export async function run(
 		enabled,
 		config: { codec: (bitrate === undefined ? mime : { mime, bitrate }) satisfies Codec },
 	});
+	let cleanup = () => {};
 	try {
 		const catalog = await new Promise<Catalog.AudioConfig>((resolve, reject) => {
-			const dispose = encoder.out.catalog.subscribe((config) => {
-				if (config) resolve(config);
-			});
-			const disposeError = encoder.out.error.subscribe((error) => {
-				if (error) reject(error);
-			});
+			// A failed codec probe only logs and counts a failure, which settles the encoder without a
+			// catalog. Keep what it logged so the case reports the codec's error, not a timeout.
+			const logged: string[] = [];
+			const consoleError = console.error;
+			console.error = (...args: unknown[]) => {
+				logged.push(args.map(String).join(" "));
+				consoleError(...args);
+			};
+			const failed = (settled: boolean | undefined) => {
+				if (settled && !encoder.out.catalog.peek())
+					reject(new Error(`the encoder settled without a catalog: ${logged.join("; ") || "no error"}`));
+			};
+			const disposers = [
+				encoder.out.catalog.subscribe((config) => {
+					if (config) resolve(config);
+				}),
+				encoder.out.error.subscribe((error) => {
+					if (error) reject(error);
+				}),
+				encoder.settled.subscribe(failed),
+			];
 			const initial = encoder.out.catalog.peek();
 			if (initial) resolve(initial);
-			setTimeout(() => {
-				dispose();
-				disposeError();
-				reject(new Error("no catalog"));
-			}, 10_000);
-		});
+			failed(encoder.settled.peek());
+			const timer = setTimeout(() => reject(new Error("no catalog: the codec probe never finished")), 10_000);
+			cleanup = () => {
+				clearTimeout(timer);
+				console.error = consoleError;
+				for (const dispose of disposers) dispose();
+			};
+		}).finally(() => cleanup());
 
 		// Keep the resumed capture silent until the impulse. Any earlier tone came across the gap.
 		const at = (sample: number) =>

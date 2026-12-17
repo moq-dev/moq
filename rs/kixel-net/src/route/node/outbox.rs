@@ -64,7 +64,7 @@ pub(super) struct Outbox {
 	muted: bool,
 	/// Coalesce everything, as if the peer had fallen behind.
 	#[cfg(test)]
-	eager: bool,
+	pub(super) eager: bool,
 }
 
 /// A route the peer holds.

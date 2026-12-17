@@ -1,12 +1,14 @@
 //! The entropy behind keys, connection IDs, and seeds that no configuration supplies
 //!
-//! Secret keys come from the crypto provider's random source; the rest from `rand`.
+//! Secret keys come from the crypto provider's random source; the rest from kio's ambient
+//! generator, which is the thread's outside a simulation and the simulator's seeded one inside
+//! `kio::clock::sim::run`, so a simulated run's seed replays connection IDs and PING jitter too.
 //!
 //! Tests replace it with a per-thread seeded generator, so one seed reproduces a whole run.
 
 #[cfg(not(test))]
-pub(crate) fn rng() -> rand::rngs::ThreadRng {
-	rand::rng()
+pub(crate) fn rng() -> kio::clock::Rng {
+	kio::clock::rng()
 }
 
 /// A generator seeded straight from the OS, not the thread rng, so forked processes diverge

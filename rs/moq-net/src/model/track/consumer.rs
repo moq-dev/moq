@@ -766,22 +766,24 @@ impl Consumer {
 	/// that drop rather than asked upstream again, as the copy's own readers are.
 	pub(crate) fn fetch_range(&self, key: u64, mut request: FetchOptions) -> kio::Pending<Fetching> {
 		let state = self.resolve(None).0;
+		// Whether the track is compressed, or `None` until TRACK_INFO says.
 		let (cold, compressed) = match &state {
 			Backend::Cached(copy) => {
 				let state = copy.read();
 				(
 					state.data.lookup.get(&key).is_none_or(Slot::is_aborted),
-					state.info.as_ref().is_none_or(Info::compressed),
+					state.info.as_ref().map(Info::compressed),
 				)
 			}
-			Backend::Routed(front) => (true, front.read().info.as_ref().is_none_or(Info::compressed)),
+			Backend::Routed(front) => (true, front.read().info.as_ref().map(Info::compressed)),
 		};
-		if cold || compressed {
+		if cold || compressed != Some(false) {
 			request.options.frame_start = 0;
 		}
-		// A compressed stream needs the entire dictionary. An unknown track is conservative
-		// until TRACK_INFO has told the relay which representation it will receive.
-		if compressed {
+		// A compressed stream needs the entire dictionary. An unknown track keeps its cap, so
+		// which upstream may serve it never depends on whether TRACK_INFO landed first: the
+		// lite-07 fill widens what it asks on the wire until the track is known plain.
+		if compressed == Some(true) {
 			request.end = None;
 		}
 		self.fetching(key, request)

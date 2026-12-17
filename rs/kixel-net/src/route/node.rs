@@ -752,6 +752,21 @@ impl Stream {
 		result
 	}
 
+	/// Edit in place what the peer asks for, as the session reading for it does when what it
+	/// may be shown changes: nothing goes to the peer to ask for it, and what the old and new
+	/// prefixes both show stays told ([`relay::Router::reshape`]). The queue then holds an
+	/// `Edited` where it takes effect, behind everything queued before, what changed, and
+	/// `Synced` for each added prefix, ahead of anything a later edit queues. What it changes
+	/// reaches the other sessions at the next [`Self::flush`].
+	pub fn reshape(&self, edit: relay::Edit) -> Result<(), Error> {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		let result = state.router.reshape(self.key, edit);
+		state.note(Some(self.key));
+		result
+	}
+
 	/// Tell the other sessions what the messages taken in changed.
 	pub fn flush(&self) {
 		self.node.lock().flush(&self.node);

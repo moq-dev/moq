@@ -426,11 +426,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..4 not found", "group 4"],
 		ordered: ["gap 0..4 not found", "group 4", "end"],
-		known: [
-			// A read of the publisher, through the front or `producer.subscribe` alike, reports no gap
-			// for the groups the cache let go of before it subscribed.
-			{ links: 0, early: ["group 4"], ordered: ["group 4", "end"] },
-		],
 	},
 	// Groups created in order on an open track, keyed by time, leave the keys between them owed while
 	// the `Requests` handle lives; closing it skips them.
@@ -460,19 +455,13 @@ const cases: Case[] = [
 		early: ["gap 2500..3001 not found", "group 4000"],
 		ordered: ["gap 2500..3001 not found", "group 4000", "end"],
 		known: [
-			// A direct read still omits the gap. Cold and warm relays report it from the
-			// requested time before finish, but the idle sweep also reclaimed the skips.
-			{ links: 0, early: ["group 4000"], ordered: ["group 4000", "end"] },
-			{
-				links: 1,
+			// Every read reports the gap from the requested time, but the idle sweep also reclaimed
+			// the skips, so it runs up to the one group held.
+			...[0, 1, 2].map((links) => ({
+				links,
 				early: ["gap 2500..4000 not found", "group 4000"],
 				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
-			},
-			{
-				links: 2,
-				early: ["gap 2500..4000 not found", "group 4000"],
-				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
-			},
+			})),
 		],
 	},
 	// A time start inside a recorded drop names only the portion from the time on.

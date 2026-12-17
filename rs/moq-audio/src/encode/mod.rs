@@ -33,4 +33,4 @@ pub use encoder::{Backend, Codec, Config, Encoder, Finish, Input, Kind};
 pub use producer::{Clock, Finished, Opened, Options, Producer};
 
 #[cfg(feature = "capture")]
-pub use capture::{Capture, Driver, Publication, State, Status, publish_capture};
+pub use capture::{Capture, Driver, PacketWrite, Publication, State, Stats, Status, publish_capture};

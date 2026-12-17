@@ -63,7 +63,8 @@ busy, and the target bitrate. Its `transport` carries uptime, PROBE round-trip
 time, and any send rate and counters WebTransport supplies. The encoders'
 `out.stats` and the stats panel read the same counters, and a custom producer
 reports through its rendition's `stats` signal. The `Broadcast` takes the same
-options as `stats`, `probe`, and `echoPath` inputs.
+options as `stats`, `probe`, and `echoPath` inputs, and `broadcast.out.renditions`
+lists each registered rendition's kind, config and `stats`, read-only.
 
 `echo-path` only asks for feedback: a `<moq-watch echo="alice">` that reads the
 catalog publishes `room/viewers/alice.echo`, and `moq export echo` or a dashboard

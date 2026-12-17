@@ -27,6 +27,7 @@ import {
 	servedError,
 	sessionClosed,
 	TimestampMismatch,
+	TooFarBehind,
 	toStreamCode,
 	unauthorized,
 } from "../error.ts";
@@ -64,13 +65,14 @@ import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
 import { isEmpty, type Resolved, rangeKey } from "../window.ts";
-import { type Advertised, type Advertisements, sameIdentity, trackMetaOf, wireOf } from "../wire.ts";
+import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, trackMetaOf, wireOf } from "../wire.ts";
 import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, unsupported } from "./error.ts";
+import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe, probeBitrate } from "./probe.ts";
 import { ProbeLevel, type Setup, trackResync } from "./setup.ts";
@@ -782,13 +784,35 @@ interface Asked {
 	live: boolean;
 	/** It starts at the oldest group, which places it at group 0 on a track with none yet. */
 	oldest: boolean;
-	/** The time from which a time range names its misses. */
+	/**
+	 * The time from which a time range names its misses. An absolute start is one too, placed at
+	 * its exact group, as the Rust `Start::Time` it maps to, so a bounded one is history.
+	 */
 	time: bigint | undefined;
 }
 
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
-	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time: range.start?.time };
+	const time = range.start?.time ?? range.start?.absolute;
+	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time };
+}
+
+/**
+ * What places a lite-07 range on the copy a subscription reads, which decides where it starts:
+ * the track's own publisher (`source`), a relay's copy placing each range only where its upstream
+ * would (`upstream`, with where its feed starts, polled once per batch), or any other copy placing
+ * ranges from whatever groups it holds (`held`). Mirrors the Rust `Placer`.
+ */
+type Placer = { kind: "source" } | { kind: "upstream"; feed: bigint | "pending" | undefined } | { kind: "held" };
+
+/**
+ * Where delivery starts, as a lite-07 range being answered sees it: `resolving` now with the range
+ * in view, so it passed every group held below it that it can't serve, or `started` before the
+ * range was asked, which may still reach below it. Mirrors the Rust `DeliveryStart`.
+ */
+interface DeliveryStart {
+	kind: "resolving" | "started";
+	at: bigint;
 }
 
 /**
@@ -1668,6 +1692,145 @@ export class Publisher {
 	}
 
 	/**
+	 * Answers a lite-05/06 FETCH stream (0x3): one group, or a slice of its frames, as bare frame
+	 * records closed with a FIN. Mirrors the Rust `FetchServe`.
+	 *
+	 * @internal
+	 */
+	async runFetch(msg: Fetch, stream: Stream) {
+		// Like a subscription, the fetch holds its watch until the last frame: a group can stay
+		// open as long as its track, so a check at accept alone would keep serving after a shrink.
+		const revoked = unauthorized(msg.broadcast);
+		let fetched: group.Consumer | undefined;
+		const watch = this.#gate.watch(msg.broadcast, () => {
+			console.debug(`fetch revoked: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
+			if (fetched) hooks.releaseGroupReader(fetched, revoked);
+			stream.abort(revoked);
+		});
+		// FETCH has no message after the request, so only a reset or a lost session cancels it.
+		const left = new AbortController();
+		void stream.reader.closed.catch(() => left.abort());
+		void stream.writer.closed.catch(() => left.abort());
+		// Judges the group's budget until the FIN is acknowledged.
+		const drain = new AbortController();
+		let givenUp: GivenUp | undefined;
+		try {
+			if (watch.revoked()) throw revoked;
+			// The lookups hold the broadcast and track only until the track info answers.
+			const hold = new AbortController();
+			let info: TrackInfoMessage;
+			let front: broadcast.Consumer | undefined;
+			try {
+				const holding = AbortSignal.any([left.signal, hold.signal]);
+				front = await this.#resolve(msg, holding);
+				if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
+				// The timescale is immutable, so serve exactly what TRACK_INFO advertised.
+				info = await this.#resolveTrackInfo(front, msg.track, holding);
+			} finally {
+				hold.abort();
+			}
+			// Revoked while the lookups ran: the watch already reset the stream.
+			if (watch.revoked()) return;
+
+			// The subscriber opened this stream, so its send order only ranked the request. Rank the
+			// response here, on the same scale as the group streams it competes with.
+			stream.writer.setPriority(sendOrder({ priority: msg.priority }));
+			// A cached group, or one the track's request handler fills from frame 0, which the reply
+			// then slices: a compressed group cannot start without its prefix.
+			const options: FetchOptions = {
+				priority: msg.priority,
+				signal: left.signal,
+				frameEnd: msg.endFrame,
+				drain: drain.signal,
+			};
+			const group = await front.track(msg.track).fetchGroup(msg.group, options);
+			fetched = group;
+			if (watch.revoked()) throw revoked;
+			// The group's budget gives it up while a write waits on flow control and while its FIN
+			// waits for the acknowledgement: stale bytes must not hold the send window.
+			givenUp = new GivenUp(group);
+			await this.#runFetchGroup(group, stream.writer, {
+				stamp: stamping(this.version, info),
+				start: msg.startFrame,
+				end: msg.endFrame,
+				givenUp,
+			});
+			console.debug(`fetch done: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
+		} catch (err: unknown) {
+			const e = error(err);
+			// Giving up a group past its budget is routine, as in Rust's `RequestServe`.
+			const log = e === givenUp?.peek() || e instanceof NotFound ? console.debug : console.warn;
+			log(`fetch error: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group} error=${reason(e)}`);
+			if (fetched) hooks.releaseGroupReader(fetched, e);
+			stream.abort(servedError(e));
+		} finally {
+			givenUp?.close();
+			drain.abort();
+			watch.dispose();
+		}
+	}
+
+	// Writes a fetched group's frames as lite-05/06 bare records: a zigzag timestamp delta from 0
+	// (at the track's wire timescale, if any), the size, and the payload, then the FIN.
+	async #runFetchGroup(
+		group: group.Consumer,
+		stream: Writer,
+		{
+			stamp,
+			start,
+			end,
+			givenUp,
+		}: { stamp: Stamp | undefined; start: number; end: number | undefined; givenUp: GivenUp },
+	) {
+		const write = async (op: () => Promise<unknown>) => {
+			const stop = await givenUp.write(op);
+			if (stop) throw stop;
+		};
+		// The response carries no header, so the receiver numbers the first frame it gets as
+		// `start`: serve only a range this cursor covers exactly, resetting as Rust's `Lagged` does.
+		if (hooks.groupIndex(group) > start) throw new TooFarBehind();
+		let prevTs = 0n;
+		let reached = hooks.groupIndex(group) === start;
+		for (;;) {
+			// From the requested start, so a fill from frame 0 is sliced here.
+			const read = await race([hooks.readGroupFrame(group, false, start), stream.closed]);
+			if (!read) {
+				// A group that ends before the start can't serve the range: a FIN would claim it empty.
+				if (!reached && group.frameCount < start) throw new TooFarBehind();
+				break;
+			}
+			if (read.index + 1 >= start) reached = true;
+			if (read.index < start) continue;
+			if (end !== undefined && read.index > end) break;
+
+			let delta: bigint | undefined;
+			if (stamp !== undefined) {
+				const ts = wireTime(read.frame.timestamp, stamp);
+				delta = ts - prevTs;
+				prevTs = ts;
+			}
+			const header = frameHeader(stream.version, delta, undefined, readSize(read), false, false);
+			const chunks = read.chunks;
+			const payload = chunks ? undefined : read.frame.payload;
+			// One budget race covers the frame's header and payload.
+			await write(async () => {
+				await stream.frame(header, payload);
+				if (chunks) await sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed);
+			});
+			if (end !== undefined && read.index >= end) break;
+		}
+		stream.close();
+		group.close();
+		// Free stale bytes from the send window unless only the FIN remains: a reset then could
+		// turn a clean end into loss.
+		const stop = await givenUp.write(() => stream.closed);
+		if (stop) {
+			if (!(await stream.acknowledged())) throw stop;
+			await stream.closed;
+		}
+	}
+
+	/**
 	 * Runs a track and sends its data to the stream.
 	 * @param sub - The subscription ID
 	 * @param broadcast - The broadcast name
@@ -1910,40 +2073,64 @@ export class Publisher {
 		const rangeReach = (ask: Asked, range: Resolved) =>
 			ask.time !== undefined && !range.floored ? max(ask.time, range.start) : range.start;
 
+		// What places ranges on the copy this run reads, with an upstream-placed copy's feed start
+		// polled once per batch. Mirrors the Rust `TrackRun::placer`.
+		const placer = (): Placer => {
+			if (perRange()) return { kind: "upstream", feed: hooks.sourceStart(track) };
+			return { kind: hooks.readsSource(track) ? "source" : "held" };
+		};
+
+		// Where a range starts once resolved to `range`: undefined for no group there, "pending" while
+		// it waits on where the copy's feed starts, unless `finished`. The one rule for a range the
+		// SUBSCRIBE carried and one an update added. A join can reach back into history, even past
+		// groups its max expired. The source answers from its own cache or fill handler, below a
+		// delivery that started before the range was asked too, but never below one resolving with
+		// it in view, which passed every group it can't serve. A relay needs upstream placement to
+		// vouch for history below delivery. Mirrors the Rust `Unstarted::start`.
+		const rangeStart = (
+			ask: Asked,
+			range: Resolved,
+			delivery: DeliveryStart,
+			on: Placer,
+			finished: boolean,
+		): bigint | undefined | "pending" => {
+			const from = delivery.at;
+			let start: bigint | undefined;
+			if (ask.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
+			else if (on.kind === "source") {
+				const reached = rangeReach(ask, range);
+				const source = hooks.sourceRangeStart(track, range, reached);
+				if (source.kind === "named") start = source.at;
+				else if (source.kind === "at" && history(ask)) start = max(source.floor, reached);
+				else if (source.kind === "at") {
+					const clamped = max(source.floor, from);
+					const below = delivery.kind === "started" ? source.first : undefined;
+					start = below === undefined ? clamped : min(below, clamped);
+				}
+			} else if ((on.kind === "upstream" || history(ask)) && range.floored) start = range.start;
+			else if (on.kind === "upstream") {
+				if (on.feed === "pending" && !finished) return "pending";
+				start = max(range.start, on.feed === "pending" ? from : (on.feed ?? from));
+			} else start = max(range.start, from);
+			return start !== undefined && range.end !== undefined && range.end <= start ? undefined : start;
+		};
+
 		// The ranges this hop can answer at a delivery start, as in TrackRun::starts.
 		const starts = function* (from: bigint, largest: Edge, before?: bigint) {
 			const ids = [...unstarted.keys()].filter(
 				(id) => (before === undefined || id < before) && controls.holds(id),
 			);
 			const resolution = hooks.servingResolvedKeys(track, ids);
-			// A range reaching back to the oldest group, on a copy placing each range as its upstream
-			// answered it, starts where the copy's feed does, which it may not know yet.
-			const per = perRange();
-			const feed = per ? hooks.sourceStart(track) : undefined;
-			const own = !per && hooks.readsSource(track);
+			const on = placer();
 			for (const [index, id] of ids.entries()) {
 				const range = resolution[index];
 				// An update taken while an earlier start went out may have retired it.
 				const ask = unstarted.get(id);
 				if (!range || !ask || !controls.holds(id) || (ask.live && largest === "unknown")) continue;
-				// A live join may reach below delivery. On the source, so can the keys a direct
-				// reader hears about, even for a bounded range ending before delivery.
-				let start: bigint | undefined = max(range.start, from);
-				if (ask.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
-				else if (per && !range.floored) {
-					if (feed === "pending") continue;
-					start = max(range.start, feed ?? from);
-				} else if (own) {
-					const reached = rangeReach(ask, range);
-					const source = hooks.sourceRangeStart(track, range, reached);
-					if (source.kind === "empty") start = undefined;
-					else if (source.kind === "named") start = source.at;
-					else if (history(ask) || (range.end !== undefined && range.end <= from)) start = reached;
-				} else if (history(ask) && range.floored) start = range.start;
-				yield {
-					id,
-					at: start !== undefined && range.end !== undefined && start >= range.end ? undefined : start,
-				};
+				// As a range an update adds starts (see `reportStarted`).
+				const at = rangeStart(ask, range, { kind: "resolving", at: from }, on, false);
+				if (at === "pending") continue;
+				yield { id, at };
 			}
 		};
 
@@ -2126,8 +2313,7 @@ export class Publisher {
 			// later isn't clamped against a start an earlier join in the batch lowered.
 			let lowest = from;
 			let rescan = false;
-			const per = perRange();
-			const own = !per && hooks.readsSource(track);
+			const on = placer();
 			const resolution = hooks.servingResolvedKeys(track, held);
 			for (const [index, id] of held.entries()) {
 				// Or one taken while an earlier start went out.
@@ -2140,32 +2326,13 @@ export class Publisher {
 				if (!range && !finished) continue;
 				let start: bigint | undefined;
 				if (range) {
-					// A join can reach back into history, even past groups its max expired. A
-					// source can also answer below delivery from its own cache or fill handler.
-					// A relay needs upstream placement to vouch for history below delivery.
-					if (ask.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
-					else if (own) {
-						const reached = rangeReach(ask, range);
-						const source = hooks.sourceRangeStart(track, range, reached);
-						if (source.kind === "named") start = source.at;
-						else if (source.kind === "at" && history(ask)) start = max(source.floor, reached);
-						else if (source.kind === "at") {
-							const clamped = max(source.floor, from);
-							start = source.first === undefined ? clamped : min(source.first, clamped);
-						}
-					} else if ((per || history(ask)) && range.floored) start = range.start;
-					else if (per) {
-						const source = hooks.sourceStart(track);
-						if (source === "pending" && !finished) continue;
-						start = max(range.start, source === "pending" ? from : (source ?? from));
-					} else start = max(range.start, from);
-					if (start !== undefined) {
-						if (range.end !== undefined && range.end <= start) start = undefined;
-						else if (start < from) {
-							// Bounded history owes earlier drops without moving live delivery.
-							rescan = true;
-							if (!history(ask)) lowest = min(lowest, start);
-						}
+					const at = rangeStart(ask, range, { kind: "started", at: from }, on, finished);
+					if (at === "pending") continue;
+					start = at;
+					if (start !== undefined && start < from) {
+						// Bounded history owes earlier drops without moving live delivery.
+						rescan = true;
+						if (!history(ask)) lowest = min(lowest, start);
 					}
 				}
 				unstarted.delete(id);

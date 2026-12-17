@@ -671,6 +671,34 @@ fn skipping_the_largest_settles_the_reader_at_the_end() {
 	assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 }
 
+/// A bounded fetch of a track whose TRACK_INFO is still unknown keeps its cap, so which
+/// upstream may serve it never depends on whether TRACK_INFO landed first; only a track known
+/// compressed widens it to the whole group.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_bounded_fetch_keeps_its_cap_until_the_track_is_known_compressed() {
+	let bounded = FetchOptions {
+		options: group::Fetch::default(),
+		end: Some(3),
+	};
+	let broadcast = broadcast::Info::default().produce();
+	let request = broadcast.reserve_track("unknown").unwrap();
+	let dynamic = request.requests();
+	let _fetch = request.consume().fetch_range(4, bounded.clone());
+	let asked = dynamic.requested_fill_group().await.unwrap();
+	assert_eq!((asked.frame_start(), asked.frame_end()), (0, Some(3)));
+
+	let compressed = broadcast
+		.reserve_track("compressed")
+		.unwrap()
+		.stage(Info::timed().with_compression(crate::track::Compression::Deflate))
+		.commit();
+	let dynamic = compressed.requests();
+	let _fetch = compressed.consume().fetch_range(4, bounded);
+	let asked = dynamic.requested_fill_group().await.unwrap();
+	assert_eq!(asked.frame_end(), None, "a compressed group needs its whole dictionary");
+}
+
 /// A copy a transport bound cut short finishes only its own range, so the largest group
 /// may still grow and the stream stays open past the end.
 #[kio::test]

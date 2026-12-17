@@ -117,6 +117,7 @@ async fn first_catalog_identifies_lazy_audio() {
 		assert_eq!(entry.pid, AUDIO_PID);
 		assert_eq!(entry.descriptors[0].tag, 0x0a);
 		assert_eq!(entry.descriptors[0].data, &b"eng\0"[..]);
+		assert_eq!(first.audio.renditions[name].lang.as_deref(), Some("en"), "{kind:#04x}");
 
 		let offset = mux.bytes().len();
 		mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, &[], 0);

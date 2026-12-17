@@ -575,7 +575,7 @@ fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Resu
 	}
 	Ok(match video {
 		true => Config::Video(config::video(entry, Container::Legacy)?),
-		false => Config::Audio(config::audio(entry, Container::Legacy)?),
+		false => Config::Audio(config::audio(trak, Container::Legacy)?),
 	})
 }
 

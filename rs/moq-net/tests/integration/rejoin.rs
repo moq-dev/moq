@@ -372,7 +372,7 @@ async fn rejoin_during_the_cancel_skips_the_cache() {
 			options.server_publish = Some(publisher.consume());
 			options.client_subscribe = Some(relay.clone());
 			options.latency = Duration::from_millis(50);
-			let _pair = connect_mock(options).await;
+			let pair = connect_mock(options).await;
 
 			let consumer = relay.consume();
 			let remote = consumer
@@ -398,6 +398,21 @@ async fn rejoin_during_the_cancel_skips_the_cache() {
 				group.finish().unwrap();
 			}
 
+			// Lite01/02 name no start, so the publisher replays every group it holds there,
+			// the cached one included, and the copy's edge is whichever lands first. There the
+			// reader must wait for that replay rather than take the cache, then reach the edge.
+			if ["moq-lite-01", "moq-lite-02"].contains(&version.as_str()) {
+				pair.server_transport.hold_unis();
+				let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
+				let early = kio::clock::timeout(Duration::from_millis(500), sub.recv_group()).await;
+				assert!(
+					early.is_err(),
+					"{version}: the rejoining reader got the stale cache first"
+				);
+				pair.server_transport.release_unis();
+				while sub.recv_group().await.unwrap().unwrap().start != 3000 {}
+				return;
+			}
 			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 			let group = sub.recv_group().await.unwrap().unwrap();
 			// A track that arrives untimed skips the cached group by the wall clock instead.

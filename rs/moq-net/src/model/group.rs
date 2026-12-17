@@ -1615,7 +1615,9 @@ impl GroupState {
 	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
 	/// (a slice's DEFLATE overhead), plus its fields and slot, all bounded per frame.
 	///
-	/// Slots free a segment at a time, so each shed frame counts as one slot's worth.
+	/// Each shed frame credits the slots its eviction frees, which the log frees a segment
+	/// at a time (or, in the safe log, an entry at a time, with spare capacity once its
+	/// deques shrink), and an adopted head frees its slots once all of it goes.
 	///
 	/// A reflyable copy keeps its warm head, and once past the cap with nobody reading it any
 	/// more (a reader held it and every one left, `wanted` false) keeps only [`FLOOR`] of its
@@ -1632,15 +1634,45 @@ impl GroupState {
 		if tail.saturating_add(slots) <= cap {
 			return;
 		}
+		// A head due to be kept is kept before predicting the rest, since keeping it moves its
+		// frames' slots out of the log.
+		if let Some(warm) = self.warm_end()
+			&& self.entry(warm).is_some()
+		{
+			self.keep_warm(warm);
+			slots = self.slots();
+		}
 		let mut end = self.shed_start();
+		let base = self.log.base() as usize;
+		let heap = kio::log::Writer::<Entry>::HEAP;
+		let mut log = self.log.heap().saturating_sub(heap);
+		let mut evictions = self.log.evictions().peekable();
+		let warm = std::mem::size_of_val(self.warm());
 		while tail.saturating_add(slots) > cap
 			&& let Some(entry) = self.entry(end)
 		{
 			tail -= entry.frame_bytes();
-			slots = slots.saturating_sub(size_of::<Entry>() as u64);
 			end += 1;
+			// The log evicts only past its base; frames below it are the adopted head's.
+			while end > base
+				&& let Some(step) = evictions.next_if(|step| step.index <= end as u64)
+			{
+				log = step.heap_after.saturating_sub(heap);
+			}
+			let front = match end < base {
+				true => self.front.capacity() * size_of::<Entry>(),
+				false => 0,
+			};
+			slots = (log + front + warm) as u64;
 		}
+		drop(evictions);
 		self.shed_to(end);
+		// Crediting what each eviction frees predicts the slots left exactly.
+		debug_assert!(
+			self.slots() == slots,
+			"predicted {slots} slot bytes, left {}",
+			self.slots()
+		);
 	}
 
 	/// Shed whole frames from the front toward `debt`, freeing at most about `cap`, and
@@ -2961,7 +2993,7 @@ impl Producer {
 			let index = state.next_index as u64;
 			state.relayed(index, index, start, timestamp, self.handle.track.timescale.is_some());
 			// Make room first: a lone DEFLATE slice may exceed the plain frame cap.
-			state.trim(size, wanted);
+			state.trim_frame(size, wanted);
 			now = state.commit(entry);
 			state.next_index += 1;
 			stored += size;

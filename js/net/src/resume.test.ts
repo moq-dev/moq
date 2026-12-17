@@ -1018,17 +1018,27 @@ test("a front's held group sees its serving copy's fatal abort", async () => {
 
 /**
  * A front's ordered reader reports a run its copy gave up before the group above it, even when both
- * land before the next read, exactly as a reader of the copy itself does. Mirrors the Rust
- * `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it`.
+ * land before the next read, exactly as a reader of the copy itself does. A received stale verdict
+ * that does not settle the reader is unknown to it, and with no fill to ask, the reader gives the run
+ * up itself. Mirrors the Rust
+ * `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it` on an anchored copy.
  */
 test("a front's ordered read reports a drop landing with the group above it", async () => {
 	const HOUR = 3_600_000;
 	const holes: Hole[] = [{ reason: "drop" }, staleHole(HOUR), { reason: "old" }];
+	const codes = new Map([
+		[StreamCode.NotFound, "NotFound"],
+		[StreamCode.Old, "Old"],
+	]);
 	// Every item an ordered reader hands out right now.
 	const items = (ordered: track.Ordered) => {
 		const read: string[] = [];
 		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
-			read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+			read.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} ${codes.get(toStreamCode(item.error))}`
+					: `group ${item.group?.start}`,
+			);
 		return read;
 	};
 	// The copy's own lowest group, if any, and where the read starts.
@@ -1052,22 +1062,21 @@ test("a front's ordered read reports a drop landing with the group above it", as
 			const direct = ta.producer.subscribe(budget).ordered();
 			try {
 				await clock.advance(Duration.ZERO);
-				const first = items(routed);
-				expect(first, name).toEqual(items(direct));
+				// The upstream places time `from` at the group below it, else at `from` itself.
+				hooks.timeStarts(ta.producer, [[from, below ?? from]]);
+				await clock.advance(Duration.ZERO);
+				const first = below === undefined ? [] : [`group ${below}`];
+				expect(items(routed), name).toEqual(first);
+				expect(items(direct), name).toEqual(first);
 				hooks.dropTrackGroups(ta.producer, from, 4n, hole);
 				ta.write(4n);
 				await clock.advance(Duration.ZERO);
-				const got = items(routed);
-				expect(got, name).toEqual(items(direct));
-				// Where the drop settles the read and its time start places, the gap goes out before
-				// group 4, as in Rust. The plain reader differs from Rust's for the rest, as the front
-				// follows it: see https://github.com/moq-dev/moq/issues/10497.
-				if (hole.maxAge === undefined && (from === 0n || below !== undefined))
-					expect([...first, ...got], name).toEqual([
-						...(below === undefined ? [] : [`group ${below}`]),
-						`gap ${from}..4`,
-						"group 4",
-					]);
+				// A superseded group is told as such; the rest, the stale run this reader gave up itself
+				// with no fill to ask included, are not found.
+				const code = hole.reason === "old" && hole.maxAge === undefined ? "Old" : "NotFound";
+				const expected = [`gap ${from}..4 ${code}`, "group 4"];
+				expect(items(routed), name).toEqual(expected);
+				expect(items(direct), name).toEqual(expected);
 			} finally {
 				routed.close();
 				direct.close();
@@ -1076,6 +1085,80 @@ test("a front's ordered read reports a drop landing with the group above it", as
 				source.close();
 				installed.close();
 			}
+		}
+	}
+});
+
+/**
+ * A received copy holding nothing below a time start places it only where its upstream answers: a
+ * later drop and group leave the read waiting, since the upstream may place the start below them.
+ * Mirrors the Rust `a_sparse_anchored_copy_waits_for_its_upstream_to_place_a_time_start`.
+ */
+test("a sparse received copy waits for its upstream to place a time start", async () => {
+	const { clock } = manual();
+	const source = new BroadcastProducer();
+	const ta = copy(source);
+	hooks.receiveTrack(ta.producer);
+	const ordered = ta.producer
+		.subscribe(withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(3_600_000) } }))
+		.ordered();
+	defer(() => {
+		ordered.close();
+		source.close();
+	});
+	hooks.dropTrackGroups(ta.producer, 1n, 4n, { reason: "drop" });
+	ta.write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	hooks.timeStarts(ta.producer, [[1n, 1n]]);
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 4n });
+	expect(ordered.tryNextItem()?.group?.start).toBe(4n);
+});
+
+/**
+ * A received copy's reader that gives up the keys above a held group, with no fill to ask, still
+ * waits for its upstream to place a time start that group may contain: its own verdict proves no
+ * group boundary. Once the upstream places the start at the held group, the group goes out first.
+ */
+test("a reader's own give-up leaves a time start waiting on a held group", async () => {
+	for (const routedRead of [false, true]) {
+		const { clock, installed } = manual();
+		const front = new Front();
+		const source = new BroadcastProducer();
+		const handle = source.consume();
+		const ta = copy(source);
+		hooks.receiveTrack(ta.producer);
+		ta.write(0n);
+		front.serve(handle);
+		const budget = withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(3_600_000) } });
+		const ordered = routedRead
+			? front.consumer.track("seq").subscribe(budget).ordered()
+			: ta.producer.subscribe(budget).ordered();
+		const items = () => {
+			const read: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+				read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+			return read;
+		};
+		try {
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			hooks.dropTrackGroups(ta.producer, 1n, 4n, staleHole(3_600_000));
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			ta.write(4n);
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			hooks.timeStarts(ta.producer, [[1n, 0n]]);
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual(["group 0", "gap 1..4", "group 4"]);
+		} finally {
+			ordered.close();
+			front.consumer.close();
+			handle.close();
+			source.close();
+			installed.close();
 		}
 	}
 });

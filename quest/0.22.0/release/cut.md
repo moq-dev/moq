@@ -51,10 +51,6 @@ since that puts more work on the critical path).
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
 
-## Required
-
-- [Python token watch dependency floor](/quest/0.22.0/py-token-watch-ffi-floor.md) - prevent upgrades from retaining bindings that break `import moq`
-
 ## Closes
 
 - [#11073](https://github.com/moq-dev/moq/issues/11073)

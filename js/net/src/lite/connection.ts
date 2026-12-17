@@ -37,6 +37,7 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
 import { closeViolation, unsupported } from "./error.ts";
+import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { probeBitrate } from "./probe.ts";
@@ -52,6 +53,7 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
+	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -318,6 +320,7 @@ export class Connection implements Session {
 			undefined,
 			this.#auth,
 			{ cost, priority },
+			liveness,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -470,12 +473,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
 	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	wireRoutes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	async #runSession() {
@@ -570,6 +573,14 @@ export class Connection implements Session {
 				(async () => {
 					const msg = await Datagrams.decode(stream.reader, this.#version);
 					await this.#publisher.runDatagrams(msg, stream);
+				})(),
+			);
+		} else if (typ === StreamId.Fetch) {
+			if (!hasFetch(this.#version)) throw unsupported("FETCH");
+			await this.#publisher.owe(
+				(async () => {
+					const msg = await Fetch.decode(stream.reader, this.#version);
+					await this.#publisher.runFetch(msg, stream);
 				})(),
 			);
 		} else if (typ === StreamId.Track) {

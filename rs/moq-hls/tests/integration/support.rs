@@ -112,9 +112,30 @@ impl Publisher {
 		options: moq_net::origin::RouteOptions,
 		config: hang::catalog::VideoConfig,
 	) -> Self {
+		Self::build(origin, path, options, config, catalog_config())
+	}
+
+	/// Publish a catalog declaring no join interval until it measures one from the media, as a
+	/// publisher that knows no GOP does.
+	pub fn measured(origin: &moq_net::origin::Producer, path: &str) -> Self {
+		Self::build(
+			origin,
+			path,
+			Default::default(),
+			video_config(),
+			moq_mux::catalog::Config::default(),
+		)
+	}
+
+	fn build(
+		origin: &moq_net::origin::Producer,
+		path: &str,
+		options: moq_net::origin::RouteOptions,
+		config: hang::catalog::VideoConfig,
+		catalog: moq_mux::catalog::Config,
+	) -> Self {
 		let route = origin.route(path, options).expect("publish");
-		let catalog =
-			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), catalog_config()).expect("catalog");
+		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), catalog).expect("catalog");
 		let reserved = catalog.reserve();
 		let track = route.broadcast().create_track(TRACK, timed()).expect("track");
 		let media = reserved

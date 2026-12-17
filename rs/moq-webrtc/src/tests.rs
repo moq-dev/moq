@@ -165,7 +165,8 @@ async fn raw_view(
 	tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
 	let udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	raw_view_on(url, udp).await
+	let (task, viewer, _client_hellos) = raw_view_on(url, udp).await;
+	(task, viewer)
 }
 
 /// [`raw_view`] from `udp`.
@@ -175,11 +176,13 @@ async fn raw_view_on(
 ) -> (
 	tokio::task::JoinHandle<()>,
 	tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+	std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
 	use str0m::media::{Direction, MediaKind};
 
 	let local = udp.local_addr().unwrap();
 	let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+	let client_hellos = socket.client_hellos();
 	let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
 	for addr in socket.locals() {
 		rtc.add_local_candidate(str0m::Candidate::host(*addr, "udp").unwrap());
@@ -204,7 +207,7 @@ async fn raw_view_on(
 			}
 		}
 	});
-	(task, rx)
+	(task, rx, client_hellos)
 }
 
 /// The next payload `viewer` receives, or `None` once the server closed.
@@ -421,7 +424,9 @@ async fn a_whep_viewer_joining_after_the_catalog_ends_plays_the_rest() {
 }
 
 /// A viewer re-offering from the address its abandoned session still holds plays on its
-/// new session: the new session's ICE confirms the path, so the address moves to it.
+/// new session: the new session's ICE confirms the path, so the address moves to it. Its
+/// first DTLS flight, which can beat that confirm, reaches the new session, so it plays
+/// without resending its ClientHello.
 #[tokio::test]
 async fn a_reoffer_from_the_same_address_plays() {
 	kio::clock::host_time(); // real sockets
@@ -431,16 +436,21 @@ async fn a_reoffer_from_the_same_address_plays() {
 
 	let (url, http, mut sessions) = serve_whep(&origin).await;
 	let udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	let (old, mut viewer) = raw_view_on(url.clone(), udp.clone()).await;
+	let (old, mut viewer, _) = raw_view_on(url.clone(), udp.clone()).await;
 	let _old_session = sessions.recv().await.unwrap();
 	assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
 
 	// The peer drops its connection without a word, then offers again from the same address.
 	old.abort();
 	let _ = old.await;
-	let (_new, mut viewer) = raw_view_on(url, udp).await;
+	let (_new, mut viewer, client_hellos) = raw_view_on(url, udp).await;
 	let _new_session = sessions.recv().await.unwrap();
 	assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
+	assert_eq!(
+		client_hellos.load(std::sync::atomic::Ordering::Relaxed),
+		1,
+		"the first flight was lost and retransmitted"
+	);
 	http.abort();
 }
 

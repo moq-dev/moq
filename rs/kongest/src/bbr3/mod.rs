@@ -1254,12 +1254,14 @@ impl Bbr3 {
 
     /// equivalent to BBRIsTimeToCruise <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     ///
-    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw.
+    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw, here capped by
+    /// `bw_delay`: once the delay bound or KBR's step-down has measured the path slower than a
+    /// stale max_bw, Down drains the queue to that rate's BDP instead of the old rate's.
     fn maybe_update_budget_and_time_to_cruise(&mut self) -> bool {
         if self.inflight > self.inflight_with_headroom() {
             return false;
         }
-        if self.inflight > self.get_inflight(self.max_bw, 1.0) {
+        if self.inflight > self.get_inflight(self.max_bw.min(self.bw_delay), 1.0) {
             return false;
         }
         true
@@ -8925,6 +8927,27 @@ mod test {
         step_round(&mut sim, &mut t, 120);
         assert!(sim.bbr.bw_delay.is_infinite(), "bw_delay must be lifted");
         assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+    }
+
+    /// After a cut, ProbeBW_DOWN drains to the BDP at the cut rate, not the stale max_bw's: a
+    /// queue of half the old BDP is still far more than the path now carries in a round trip.
+    #[test]
+    fn rtt_step_down_drains_down_to_the_cut_rate() {
+        let (mut sim, _) = cut_kbr(Config::kbr());
+        assert_eq!(
+            sim.bbr.max_bw, 500_000.0,
+            "max_bw stays stale until its filter ages"
+        );
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
+        let (max_bw, bw_delay) = (sim.bbr.max_bw, sim.bbr.bw_delay);
+        let stale_bdp = sim.bbr.get_inflight(max_bw, 1.0);
+        let cut_bdp = sim.bbr.get_inflight(bw_delay, 1.0);
+        assert!(cut_bdp < stale_bdp / 2, "cut {cut_bdp}, stale {stale_bdp}");
+
+        sim.bbr.inflight = stale_bdp / 2;
+        assert!(!sim.bbr.maybe_update_budget_and_time_to_cruise());
+        sim.bbr.inflight = cut_bdp;
+        assert!(sim.bbr.maybe_update_budget_and_time_to_cruise());
     }
 
     /// A loss under a standing queue stands the detector down and lifts the cut, even when the

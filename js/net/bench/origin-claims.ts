@@ -36,8 +36,8 @@ for (const mode of ["routes", "announced", "covering", "pending", "resolved"]) {
 				? []
 				: paths.map((path) => {
 						if (mode === "covering")
-							return origin.scope(path, Path.Prefixes.all()).routes(undefined, { covering: true });
-						return mode === "routes" ? origin.routes() : origin.announced();
+							return origin.scope(path, Path.Prefixes.all()).wireRoutes(undefined, { covering: true });
+						return mode === "routes" ? origin.wireRoutes() : origin.announced();
 					});
 			if (held && mode === "resolved") await answer(held, paths, broadcast);
 			await yieldNow();

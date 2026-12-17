@@ -93,6 +93,7 @@ DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DIR)
 
 import compliance  # noqa: E402
+import tslib  # noqa: E402
 
 FIXTURE = os.path.join(DIR, "../../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts")
 
@@ -102,24 +103,6 @@ SPS = bytes.fromhex("6764 0028 acd1 0078 044f de03 6a02 0202 8000 01f4 8000 7530
 VIDEO_PID, TELETEXT_PID, PMT_PID, MOVED_PID = 0x100, 0x101, 0x1000, 0x1001
 RATE = 10_000_000
 SLOT_S = 188 * 8 / RATE
-
-
-def crc32_mpeg(data: bytes) -> int:
-    """The MPEG-2 section CRC: polynomial 0x04C11DB7, not reflected, initial all ones."""
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc ^= byte << 24
-        for _ in range(8):
-            crc = (crc << 1) ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1
-        crc &= 0xFFFFFFFF
-    return crc
-
-
-def section(table_id: int, extension: int, body: bytes, version: int = 0, number: int = 0, last: int = 0) -> bytes:
-    """A long-form PSI section, CRC included."""
-    head = bytes([table_id, 0xB0 | ((len(body) + 9) >> 8), (len(body) + 9) & 0xFF])
-    head += extension.to_bytes(2, "big") + bytes([0xC1 | version << 1, number, last])
-    return head + body + crc32_mpeg(head + body).to_bytes(4, "big")
 
 
 def packet(pid: int, cc: int, payload: bytes = b"", pusi: bool = False, adaptation: bytes | None = None) -> bytes:
@@ -140,31 +123,18 @@ def clock(flag: int, ticks: int) -> bytes:
     return bytes([flag]) + ((ticks // 300) << 15 | 0x7E00 | ticks % 300).to_bytes(6, "big")
 
 
-def stamp(prefix: int, ticks: int) -> bytes:
-    """A 5-byte PES PTS/DTS field."""
-    return bytes(
-        [
-            prefix << 4 | (ticks >> 29) & 0x0E | 1,
-            (ticks >> 22) & 0xFF,
-            (ticks >> 14) & 0xFE | 1,
-            (ticks >> 7) & 0xFF,
-            (ticks << 1) & 0xFE | 1,
-        ]
-    )
-
-
 def synthetic(path: str, layout: str) -> None:
     """Write a compliant 2 s stream, bent into `layout` at one access unit."""
-    pat = section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | PMT_PID).to_bytes(2, "big"))
+    pat = tslib.long_section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | PMT_PID).to_bytes(2, "big"))
     # The PAT's next version, which moves the PMT.
-    moved = section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | MOVED_PID).to_bytes(2, "big"), version=1)
+    moved = tslib.long_section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | MOVED_PID).to_bytes(2, "big"), version=1)
     pcr_pid = 0x1FF if layout == "PCR PID mismatch" else VIDEO_PID
     streams = bytes([0x1B, 0xE1, 0x00, 0xF0, 0x00])
     if layout == "teletext burst":
         # Private data with a teletext_descriptor (EN 300 468 6.2.43): English, initial page 100.
         teletext = bytes([0x56, 0x05]) + b"eng" + bytes([0x09, 0x00])
         streams += bytes([0x06, 0xE1, 0x01, 0xF0, len(teletext)]) + teletext
-    pmt = section(0x02, 1, (0xE000 | pcr_pid).to_bytes(2, "big") + bytes([0xF0, 0x00]) + streams)
+    pmt = tslib.long_section(0x02, 1, (0xE000 | pcr_pid).to_bytes(2, "big") + bytes([0xF0, 0x00]) + streams)
     cc: dict[int, int] = {}
     out: list[bytes] = []
 
@@ -177,7 +147,12 @@ def synthetic(path: str, layout: str) -> None:
 
     def pes(units: list[bytes], dts_s: float) -> None:
         ticks = round((1.0 + dts_s) * compliance.PTS_HZ)
-        data = bytes.fromhex("000001e0 0000 80c0 0a") + stamp(3, ticks) + stamp(1, ticks) + b"".join(units)
+        data = (
+            bytes.fromhex("000001e0 0000 80c0 0a")
+            + tslib.timestamp_field(3, ticks)
+            + tslib.timestamp_field(1, ticks)
+            + b"".join(units)
+        )
         first = True
         for at in range(0, len(data), 184):
             made = emit(VIDEO_PID, data[at : at + 184], pusi=first)
@@ -234,7 +209,12 @@ def synthetic(path: str, layout: str) -> None:
             # One PES of eight packets, sent back to back: at 10 Mb/s against a 6.75 Mb/s
             # drain each adds 61 bytes to the transport buffer, 489 by the eighth.
             ticks = round((1.0 + 0.5 + k * 0.04) * compliance.PTS_HZ)
-            data = bytes.fromhex("000001bd 05be 8480 05") + stamp(2, ticks) + b"\x10" + b"\xff" * (8 * 184 - 15)
+            data = (
+                bytes.fromhex("000001bd 05be 8480 05")
+                + tslib.timestamp_field(2, ticks)
+                + b"\x10"
+                + b"\xff" * (8 * 184 - 15)
+            )
             for at in range(0, len(data), 184):
                 emit(TELETEXT_PID, data[at : at + 184], pusi=at == 0)
         slots = round(0.04 / SLOT_S)
@@ -261,13 +241,13 @@ def synthetic(path: str, layout: str) -> None:
 def synthetic_audio(path: str, frames: int, decode_s: float, enhanced: bool = False) -> None:
     """MPEG audio or DVB E-AC-3, `frames` per PES, decoded `decode_s` after arrival."""
     audio_pid, pcr_pid = 0x101, 0x102
-    pat = section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | PMT_PID).to_bytes(2, "big"))
-    pmt = section(0x02, 1, bytes([0xE1, 0x02, 0xF0, 0x00, 0x03, 0xE1, 0x01, 0xF0, 0x00]))
+    pat = tslib.long_section(0x00, 1, (1).to_bytes(2, "big") + (0xE000 | PMT_PID).to_bytes(2, "big"))
+    pmt = tslib.long_section(0x02, 1, bytes([0xE1, 0x02, 0xF0, 0x00, 0x03, 0xE1, 0x01, 0xF0, 0x00]))
     frame = bytes([0xFF, 0xFD, 0xA4, 0x00]) + b"\xaa" * 572
     interval = 0.024
     if enhanced:
         # DVB private-data E-AC-3, six 48 kHz blocks per 512-byte sync frame.
-        pmt = section(0x02, 1, bytes.fromhex("e102 f000 06 e101 f003 7a0100"))
+        pmt = tslib.long_section(0x02, 1, bytes.fromhex("e102 f000 06 e101 f003 7a0100"))
         frame = bytes.fromhex("0b7700ff3f80") + b"\xaa" * 506
         interval = 0.032
     # An audio packet every six slots, past TB's 0.75 ms drain, so each one meets an
@@ -280,7 +260,7 @@ def synthetic_audio(path: str, frames: int, decode_s: float, enhanced: bool = Fa
         while len(out) < begin:
             out.append(packet(0x1FFF, 0, b"\xff" * 184))
         ticks = round((1.0 + begin * SLOT_S + decode_s) * compliance.PTS_HZ)
-        data = bytes.fromhex("000001c0 0000 8080 05") + stamp(2, ticks) + frame * frames
+        data = bytes.fromhex("000001c0 0000 8080 05") + tslib.timestamp_field(2, ticks) + frame * frames
         chunks = [data[at : at + 184] for at in range(0, len(data), 184)]
         if n == 19:
             chunks = chunks[:-1]  # the capture ends inside the last frame
@@ -307,19 +287,19 @@ def synthetic_system(path: str, layout: str) -> None:
     old, new, second = 0x102, 0x103, 0x104
     one = (1).to_bytes(2, "big") + (0xE000 | PMT_PID).to_bytes(2, "big")
     two = (2).to_bytes(2, "big") + (0xE000 | MOVED_PID).to_bytes(2, "big")
-    pat = section(0x00, 1, one)
+    pat = tslib.long_section(0x00, 1, one)
     if layout == "program removal":
         # Seen first as the second of two sections, which lists both programs.
-        pat = section(0x00, 1, one + two, number=1, last=1)
+        pat = tslib.long_section(0x00, 1, one + two, number=1, last=1)
     elif layout == "program restored":
-        pat = section(0x00, 1, one + two)
+        pat = tslib.long_section(0x00, 1, one + two)
     # The PAT's next versions: one dropping the second program, one adding it.
-    dropped = section(0x00, 1, one, version=1)
-    added = section(0x00, 1, one + two, version=2)
-    pmt = section(0x02, 1, (0xE000 | old).to_bytes(2, "big") + bytes([0xF0, 0x00]))
+    dropped = tslib.long_section(0x00, 1, one, version=1)
+    added = tslib.long_section(0x00, 1, one + two, version=2)
+    pmt = tslib.long_section(0x02, 1, (0xE000 | old).to_bytes(2, "big") + bytes([0xF0, 0x00]))
     # The PMT's next version, which moves the PCR.
-    moved = section(0x02, 1, (0xE000 | new).to_bytes(2, "big") + bytes([0xF0, 0x00]), version=1)
-    other = section(0x02, 2, (0xE000 | second).to_bytes(2, "big") + bytes([0xF0, 0x00]))
+    moved = tslib.long_section(0x02, 1, (0xE000 | new).to_bytes(2, "big") + bytes([0xF0, 0x00]), version=1)
+    other = tslib.long_section(0x02, 2, (0xE000 | second).to_bytes(2, "big") + bytes([0xF0, 0x00]))
     moving = ("PCR PID move", "PCR switch in burst", "PCR move, new base", "PCR move, jump")
     adding = ("program addition", "program restored")
     burst = [6_650 + n * 107 for n in range(9)]
@@ -614,7 +594,7 @@ def timed_video_pairs(kind: str, hrd: bool = True, reordered: bool = False):
             if kind == "avc" and pid == 0x1000 and pkt[1] & 0x40:
                 descriptor = bytes.fromhex("2a027edf")
                 body = bytes.fromhex("e100f000 1be100f004") + descriptor
-                pmt = section(2, 1, body)
+                pmt = tslib.long_section(2, 1, body)
                 pkt = packet(pid, pkt[3] & 15, b"\0" + pmt, pusi=True)
             elif pid == 0x100 and pkt[1] & 0x40 and pkt[3] & 0x10:
                 if pictures % 2:

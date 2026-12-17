@@ -34,6 +34,7 @@ bun sh/gh/queue.test.ts
 python3 sh/gh/dependabot.test.py
 python3 sh/gh/install-formula.test.py
 sh/gh/release.test.sh
+bun test ./sh/gh/winget.test.ts
 sh/api-diff/breaks.test.sh
 python3 sh/api-diff/ffi_baseline.test.py
 python3 sh/api-diff/scope.test.py
@@ -61,3 +62,4 @@ python3 sh/gh/nightly.test.py
 python3 sh/gh/bench-report.test.py
 sh/go/publish-wrapper.test.sh
 python3 sh/notices.test.py
+python3 sh/py/package.test.py

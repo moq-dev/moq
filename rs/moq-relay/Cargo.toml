@@ -160,5 +160,11 @@ name = "relay_endpoints"
 harness = false
 required-features = ["test-support"]
 
+# A relay crashing under a reconnecting fleet, on kio's simulator.
+[[bench]]
+name = "relay_reconnect_burst"
+harness = false
+required-features = ["test-support"]
+
 [lints]
 workspace = true
