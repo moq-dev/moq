@@ -9,7 +9,8 @@
 //! session puts the ones it is handed into the origin, minting a source per request.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+	cmp::Reverse,
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	sync::Arc,
 	task::Poll,
 };
@@ -61,8 +62,10 @@ struct WireClaim {
 	claim: Claim,
 	/// The node whose claim it is, once a floor closed the batch that started it.
 	origin: Option<NodeName>,
-	/// The absolute paths the node holds it at (see [`Routed::filing`]): none when the
-	/// session may carry nothing beneath it.
+	/// The absolute paths the node holds it at (see [`filing`]), sorted: none when the session
+	/// may carry nothing beneath it. Another of the peer's claims of the same identity may be
+	/// filed at one of them too; the node holds whichever ranks first (see
+	/// [`Routed::reconcile`]).
 	filed: Vec<Path>,
 	/// The bytes of its path, charged to the session's budget while it lives.
 	_bytes: crate::session::Slot,
@@ -229,9 +232,10 @@ pub(in crate::lite) struct Routed {
 	by_relative: BTreeMap<Path, BTreeSet<u64>>,
 	/// Claims whose wire path itself could not be resolved.
 	unresolved: BTreeSet<u64>,
-	/// The path and Identity of each live claim of a peer that exchanges no routes, which
-	/// names each at most once.
-	shown: HashSet<(Path, Identity)>,
+	/// The Announce ID of each live claim of a peer that exchanges no routes, by its Identity
+	/// and then its wire path, which the peer names each at most once: the claims of one
+	/// identity that may be filed at a path are those shown at or above it.
+	shown: HashMap<Identity, BTreeMap<Path, u64>>,
 	/// The peer sent its first ANNOUNCE_OK: before it, the stream answers nothing asked.
 	answered: bool,
 	/// The claim changes since the last floor.
@@ -411,7 +415,7 @@ impl Routed {
 			claims: HashMap::new(),
 			by_relative: BTreeMap::new(),
 			unresolved: BTreeSet::new(),
-			shown: HashSet::new(),
+			shown: HashMap::new(),
 			answered: false,
 			pending: Batch::default(),
 			decoder: Default::default(),
@@ -721,6 +725,9 @@ impl Routed {
 			if !survives {
 				gone.extend(self.unresolved.iter().copied());
 			}
+			// The node lets go of every claim within a removed prefix itself, and no claim that
+			// stays is filed there: the prefixes in effect never nest, so one shown above it
+			// lies in the removed prefix too.
 			for id in gone {
 				self.retire(id)?;
 			}
@@ -827,11 +834,12 @@ impl Routed {
 				let relative = self.decoder.start(Some(suffix))?;
 				let id = self.decoder.last();
 				// Kept per path the wire names, so a claim this node cannot file still counts.
-				if !self.routing
-					&& let Some(relative) = &relative
-					&& !self.shown.insert((relative.clone(), identity.clone()))
-				{
-					return Err(Error::ProtocolViolation);
+				if !self.routing && let Some(relative) = &relative {
+					let shown = self.shown.entry(identity.clone()).or_default();
+					if shown.contains_key(relative) {
+						return Err(Error::ProtocolViolation);
+					}
+					shown.insert(relative.clone(), id);
 				}
 				let path = relative.as_ref().and_then(|relative| self.root.join(relative).ok());
 				// Fields valid alone can still resolve to a path this node cannot hold. The
@@ -865,13 +873,14 @@ impl Routed {
 					self.unresolved.insert(id);
 				}
 				self.claims.insert(id, wire);
-				self.changed(id, true)?;
+				self.changed(id, None)?;
 			}
 			Wire::Change { id, claim } => {
 				let wire = self.claims.get(&id).ok_or(Error::ProtocolViolation)?;
 				self.above(wire.relative.as_ref(), &claim)?;
-				self.claims.get_mut(&id).expect("checked above").claim = claim;
-				self.changed(id, false)?;
+				let held = &mut self.claims.get_mut(&id).expect("checked above").claim;
+				let was = std::mem::replace(held, claim);
+				self.changed(id, Some(was))?;
 			}
 			Wire::End { id, lost } => {
 				let wire = self.retire(id)?;
@@ -879,7 +888,7 @@ impl Routed {
 					true => Change::Lost,
 					false => Change::Ended,
 				};
-				let broadcast = wire.path.map(|path| (path, wire.identity.clone()));
+				let broadcast = wire.path.clone().map(|path| (path, wire.identity.clone()));
 				if self.routing {
 					if let Some((_, claims)) = wire
 						.origin
@@ -890,13 +899,11 @@ impl Routed {
 					// Every forwarding node holds every path another does.
 					let broadcast = broadcast.ok_or(Error::ProtocolViolation)?;
 					self.pending.end(id, broadcast, change, wire.origin.is_some());
-				} else if !wire.filed.is_empty() {
-					let changes = (wire.filed.into_iter())
-						.map(|path| ((path, wire.identity.clone()), change.clone()))
-						.collect();
-					self.stream
-						.recv(Msg::Announce { changes })
-						.map_err(|err| refused(err, &mut self.cause))?;
+				} else if let Some(path) = &wire.path {
+					// Another of the peer's claims of the identity may still be filed where it was.
+					let was = (wire.filed.as_slice(), &wire.claim);
+					let changes = self.reconcile(id, &wire.identity, path, was, (&[], &wire.claim), &change);
+					self.announce(changes)?;
 				}
 			}
 			// The peer's own requests go to the half answering them, and lite-07 has its
@@ -944,15 +951,21 @@ impl Routed {
 		self.decoder.end(id)?;
 		let wire = self.forget(id).ok_or(Error::ProtocolViolation)?;
 		self.held.pop();
-		if let Some(relative) = &wire.relative {
-			self.shown.remove(&(relative.clone(), wire.identity.clone()));
+		if let Some(relative) = &wire.relative
+			&& let Some(shown) = self.shown.get_mut(&wire.identity)
+		{
+			shown.remove(relative);
+			if shown.is_empty() {
+				self.shown.remove(&wire.identity);
+			}
 		}
 		Ok(wire)
 	}
 
-	/// The claim with Announce ID `id` started, when `fresh`, or changed: a routing
+	/// The claim with Announce ID `id` started, or changed from the claim `was`: a routing
 	/// neighbour's waits for its floor, and any other goes to the node at once.
-	fn changed(&mut self, id: u64, fresh: bool) -> Result<(), Error> {
+	fn changed(&mut self, id: u64, was: Option<Claim>) -> Result<(), Error> {
+		let fresh = was.is_none();
 		let wire = self.claims.get_mut(&id).expect("a live claim");
 		let broadcast = wire.path.clone().map(|path| (path, wire.identity.clone()));
 		let change = Change::Live(wire.claim.clone());
@@ -971,14 +984,80 @@ impl Routed {
 		if filing.is_empty() && (fresh || !wire.filed.is_empty()) {
 			self.origin.stats().refuse_route(RouteRefusal::Scope);
 		}
-		let changes = refile(wire, &identity, filing, true);
-		match changes.is_empty() {
-			true => Ok(()),
-			false => self
-				.stream
-				.recv(Msg::Announce { changes })
-				.map_err(|err| refused(err, &mut self.cause)),
+		let filed = std::mem::replace(&mut wire.filed, filing);
+		let wire = &self.claims[&id];
+		let was = (filed.as_slice(), was.as_ref().unwrap_or(&wire.claim));
+		let now = (wire.filed.as_slice(), &wire.claim);
+		let changes = self.reconcile(id, &identity, &path, was, now, &Change::Lost);
+		self.announce(changes)
+	}
+
+	/// Tell the node `changes` to the peer's claims, if any.
+	fn announce(&mut self, changes: Vec<(node::Broadcast, Change)>) -> Result<(), Error> {
+		if changes.is_empty() {
+			return Ok(());
 		}
+		self.stream
+			.recv(Msg::Announce { changes })
+			.map_err(|err| refused(err, &mut self.cause))
+	}
+
+	/// What the node should hear as the claim `id` of `identity`, shown at the absolute `path`,
+	/// moves from its filing and claim `was` to `now`. The node holds one claim of the peer's per
+	/// identity and place: of its live claims filed there, the one that ranks first by
+	/// [`relay::precedence`], then the deepest shown. Each place the claim wins is told it, each it
+	/// stops winning is told the one that wins there now, and each left with none is told `gone`.
+	/// A place it keeps with an unchanged claim is not looked at.
+	fn reconcile(
+		&self,
+		id: u64,
+		identity: &Identity,
+		path: &Path,
+		was: (&[Path], &Claim),
+		now: (&[Path], &Claim),
+		gone: &Change,
+	) -> Vec<(node::Broadcast, Change)> {
+		let depth = path.parts().count();
+		let mine = |held: bool, claim: &Claim, at: &Path| held.then(|| ranked(claim, depth, at));
+		let mut changes = Vec::new();
+		for (at, before, after) in merged(was.0, now.0) {
+			if before && after && was.1 == now.1 {
+				continue;
+			}
+			let other = self.contributor(at, identity, id);
+			let wins = |mine: &Option<(Rank, Claim)>| {
+				(mine.as_ref()).is_some_and(|(rank, _)| other.as_ref().is_none_or(|(theirs, _)| rank < theirs))
+			};
+			let (before, after) = (mine(before, was.1, at), mine(after, now.1, at));
+			let (won, winning) = (wins(&before), wins(&after));
+			let change = match (winning, after, other) {
+				(true, Some((_, claim)), _) if !won || before.is_none_or(|(_, held)| held != claim) => {
+					Change::Live(claim)
+				}
+				(false, _, Some((_, claim))) if won => Change::Live(claim),
+				(false, _, None) if won => gone.clone(),
+				_ => continue,
+			};
+			changes.push(((at.clone(), identity.clone()), change));
+		}
+		changes
+	}
+
+	/// The peer's live claim of `identity` other than `except` that the node should hold at the
+	/// absolute `at`, ranked: looked up at each path at or above it, as only a claim shown there
+	/// is filed there.
+	fn contributor(&self, at: &Path, identity: &Identity, except: u64) -> Option<(Rank, Claim)> {
+		let shown = self.shown.get(identity)?;
+		let relative = at.strip_prefix(&self.root)?;
+		(route::heads(&relative))
+			.filter_map(|head| shown.get(head))
+			.filter(|id| **id != except)
+			.filter_map(|id| {
+				let wire = self.claims.get(id)?;
+				wire.filed.binary_search(at).ok()?;
+				Some(ranked(&wire.claim, wire.path.as_ref()?.parts().count(), at))
+			})
+			.min_by(|(a, _), (b, _)| a.cmp(b))
 	}
 
 	/// ANNOUNCE_FLOOR: the claim changes since the last one are those of the node the
@@ -1071,19 +1150,16 @@ impl Routed {
 			.flat_map(|region| region.reach(&self.by_relative))
 			.flat_map(|(_, ids)| ids.iter().copied())
 			.collect();
-		let mut changes = Vec::new();
 		for id in moved {
 			let wire = self.claims.get_mut(&id).expect("indexed claims are held");
 			let Some(path) = wire.path.clone() else { continue };
 			let filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
-			let identity = wire.identity.clone();
-			changes.extend(refile(wire, &identity, filing, false));
-		}
-		for change in changes {
-			let changes = vec![change];
-			self.stream
-				.recv(Msg::Announce { changes })
-				.map_err(|err| refused(err, &mut self.cause))?;
+			let filed = std::mem::replace(&mut wire.filed, filing);
+			let wire = &self.claims[&id];
+			let (was, now) = ((filed.as_slice(), &wire.claim), (wire.filed.as_slice(), &wire.claim));
+			let changes = self.reconcile(id, &wire.identity, &path, was, now, &Change::Lost);
+			// One claim at a time, so each is judged against the others as the node holds them.
+			self.announce(changes)?;
 		}
 		self.stream.flush();
 		Ok(())
@@ -1332,51 +1408,52 @@ fn filing(
 		return Vec::new();
 	}
 	let covers = |at: &Path| at.strip_prefix(root).is_some_and(|at| scope.matches(at.as_str()));
-	if let Some(filed) = origin.filed_exact(path, claim.item.above > 0, covers) {
-		return filed.into_iter().map(|(at, _)| at).collect();
-	}
-	if scope.matches(relative.as_str()) {
-		return vec![path.clone()];
-	}
-	let Ok(prefix) = crate::Prefix::try_from(relative.as_str()) else {
-		return Vec::new();
+	let mut filed: Vec<Path> = match origin.filed_exact(path, claim.item.above > 0, covers) {
+		Some(filed) => filed.into_iter().map(|(at, _)| at).collect(),
+		None if scope.matches(relative.as_str()) => return vec![path.clone()],
+		None => {
+			let Ok(prefix) = crate::Prefix::try_from(relative.as_str()) else {
+				return Vec::new();
+			};
+			(scope.beneath(&prefix))
+				.filter_map(|p| Path::new(p.as_str()).ok())
+				.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
+				.filter_map(|p| root.join(&p).ok())
+				.filter(|p| origin.publishable(p))
+				.collect()
+		}
 	};
-	scope
-		.beneath(&prefix)
-		.filter_map(|p| Path::new(p.as_str()).ok())
-		.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
-		.filter_map(|p| root.join(&p).ok())
-		.filter(|p| origin.publishable(p))
-		.collect()
+	// Sorted, so the claims filed at a place are found by lookup and a refiling by a merge.
+	filed.sort_unstable();
+	filed.dedup();
+	filed
 }
 
-/// File `wire`, a claim of `identity`, at `filing` instead of where it is: what the node
-/// should hear, each place it holds live, as many segments above it as it lies beneath the
-/// claim's path, then each it leaves lost. With `changed`, the claim itself changed, so
-/// every place it stays is told again.
-fn refile(
-	wire: &mut WireClaim,
-	identity: &Identity,
-	filing: Vec<Path>,
-	changed: bool,
-) -> Vec<(node::Broadcast, Change)> {
-	let depth = wire.path.as_ref().map_or(0, |path| path.parts().count());
-	let mut changes = Vec::new();
-	for path in &filing {
-		if !changed && wire.filed.contains(path) {
-			continue;
+/// How the node ranks one of the peer's claims of an identity at a place: by
+/// [`relay::precedence`], then the deepest shown.
+type Rank = (relay::Precedence, Reverse<usize>);
+
+/// `claim`, shown at a path `depth` segments deep, as filed at the absolute `at` at or beneath
+/// it: as many segments more above it as it lies beneath, ranked there.
+fn ranked(claim: &Claim, depth: usize, at: &Path) -> (Rank, Claim) {
+	let mut claim = claim.clone();
+	claim.item.above = (claim.item.above).saturating_add((at.parts().count() - depth) as u64);
+	((relay::precedence(&claim.item), Reverse(depth)), claim)
+}
+
+/// Each path of the sorted `was` and `now` once, in order, with whether it is in each.
+fn merged<'a>(was: &'a [Path], now: &'a [Path]) -> impl Iterator<Item = (&'a Path, bool, bool)> {
+	let (mut was, mut now) = (was.iter().peekable(), now.iter().peekable());
+	std::iter::from_fn(move || match (was.peek(), now.peek()) {
+		(Some(a), Some(b)) if a == b => {
+			now.next();
+			was.next().map(|path| (path, true, true))
 		}
-		let mut claim = wire.claim.clone();
-		claim.item.above = claim.item.above.saturating_add((path.parts().count() - depth) as u64);
-		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
-	}
-	for path in &wire.filed {
-		if !filing.contains(path) {
-			changes.push(((path.clone(), identity.clone()), Change::Lost));
-		}
-	}
-	wire.filed = filing;
-	changes
+		(Some(a), Some(b)) if a < b => was.next().map(|path| (path, true, false)),
+		(_, Some(_)) => now.next().map(|path| (path, false, true)),
+		(Some(_), None) => was.next().map(|path| (path, true, false)),
+		(None, None) => None,
+	})
 }
 
 /// The entries of `map` at or beneath `region`, and at each path above it: those a change at

@@ -1289,7 +1289,7 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 							.map(|filed| filed.into_iter().map(|(at, _)| at).collect()),
 						false => Some(Vec::new()),
 					};
-					let filing: Vec<_> = exact.unwrap_or_else(|| {
+					let mut filing: Vec<_> = exact.unwrap_or_else(|| {
 						crate::origin::filed(&scope, &relative, |p| {
 							routed
 								.root
@@ -1300,6 +1300,7 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 						.map(|(p, _)| routed.root.join(&p).unwrap())
 						.collect()
 					});
+					filing.sort();
 					assert_eq!(wire.filed, filing, "{path} under {permit:?}");
 				}
 			}
@@ -1364,9 +1365,16 @@ async fn a_second_live_claim_of_one_broadcast_is_refused() {
 
 /// The paths a fresh listing of `consumer` shows a route at that a route reaches.
 async fn reachable(consumer: &crate::origin::Consumer) -> Vec<String> {
-	use crate::origin::RouteKind;
 	let mut cursor = consumer.routes();
-	let mut shown = std::collections::BTreeMap::new();
+	listed(&mut cursor, &mut Default::default()).await
+}
+
+/// The paths `cursor` shows a route at that a route reaches, with what it showed before in `shown`.
+async fn listed(
+	cursor: &mut crate::origin::Routes,
+	shown: &mut std::collections::BTreeMap<String, bool>,
+) -> Vec<String> {
+	use crate::origin::RouteKind;
 	while let Ok(Some(event)) = kio::clock::timeout(std::time::Duration::from_secs(1), cursor.next()).await {
 		let prefix = event.announce.prefix.to_string();
 		match event.kind {
@@ -1374,10 +1382,9 @@ async fn reachable(consumer: &crate::origin::Consumer) -> Vec<String> {
 			_ => shown.insert(prefix, event.announce.route.available),
 		};
 	}
-	shown
-		.into_iter()
-		.filter(|(_, available)| *available)
-		.map(|(prefix, _)| prefix)
+	(shown.iter())
+		.filter(|(_, available)| **available)
+		.map(|(prefix, _)| prefix.clone())
 		.collect()
 }
 
@@ -1466,4 +1473,219 @@ async fn a_permit_change_after_finish_files_nothing() {
 	routed.limit(&Permit::default()).unwrap();
 	pump(&mut routed, &subscriber);
 	assert!(reachable(&consumer).await.is_empty());
+}
+
+/// A claim of `identity` at `path` from the peer.
+fn started_as(path: &str, identity: &Identity, claim: Claim<Attr>) -> Wire {
+	Wire::Start {
+		suffix: PathRef::literal(Path::new(path).unwrap()),
+		identity: identity.clone(),
+		claim,
+	}
+}
+
+/// What the session serves into the origin that a route reaches: each path and identity with the
+/// Above, epoch and cost of the claim the node holds there.
+fn held(routed: &Routed) -> std::collections::BTreeMap<(Path, Identity), (u8, u64, crate::origin::Cost)> {
+	(routed.served.iter())
+		.filter(|(_, served)| served.route.route.available)
+		.map(|((_, path, identity), served)| {
+			let route = &served.route.route;
+			(
+				(path.clone(), identity.clone()),
+				(route.lane.above, route.epoch, route.cost),
+			)
+		})
+		.collect()
+}
+
+/// A source claiming the root through exact `room` and `room/a/b` shows its claim at both, and a
+/// node limited to those paths files the first at both too. Either claim ending leaves the other
+/// filed at `room/a/b`, and the filing goes only with the last of them.
+#[kio::test]
+async fn overlapping_filings_of_one_identity_outlive_either_claim() {
+	for first in [0, 1] {
+		let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+		let mut routed = asking(&subscriber, &Permit::default());
+		let identity = Identity::random();
+		routed.receive(started_as("room", &identity, claim(1))).unwrap();
+		routed.receive(started_as("room/a/b", &identity, claim(3))).unwrap();
+		pump(&mut routed, &subscriber);
+		assert_eq!(served(&routed), ["room", "room/a/b"], "{first}");
+
+		// A broadcast takes over one of the source's paths, which moves the claim it showed there:
+		// lost, since the claim itself goes on. An ended claim ends every copy the node holds.
+		routed.receive(Wire::End { id: first, lost: true }).unwrap();
+		pump(&mut routed, &subscriber);
+		let left: &[&str] = match first {
+			0 => &["room/a/b"],
+			_ => &["room", "room/a/b"],
+		};
+		assert_eq!(served(&routed), left, "{first}");
+		let deeper = (Path::from_static("room/a/b"), identity.clone());
+		assert_eq!(held(&routed)[&deeper].0, 3, "{first}");
+
+		routed
+			.receive(Wire::End {
+				id: 1 - first,
+				lost: true,
+			})
+			.unwrap();
+		pump(&mut routed, &subscriber);
+		assert!(served(&routed).is_empty(), "{first}");
+	}
+}
+
+/// The node holds, at each place and for each identity, the claim a fresh look at every live claim
+/// of the peer ranks first, however the peer's claims of one identity overlap as they start,
+/// change and end and as the permit moves: checked over seeded runs on origins limited to exact
+/// paths drawn from one small tree, so they nest, with claims of two identities shown at or
+/// beneath where they were made.
+#[kio::test]
+async fn overlapping_claims_are_held_as_a_fresh_look_would() {
+	const PATHS: [&str; 8] = ["a", "a/b", "a/b/c", "a/b/c/d", "a/c", "b", "b/a", "b/a/d"];
+	let mut seed: u64 = 0x5eed_0f1a;
+	let mut next = move |below: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % below as u64) as usize
+	};
+	let identities = [Identity::random(), Identity::random()];
+	for _ in 0..128 {
+		let exact: Vec<&str> = (0..4).map(|_| PATHS[next(PATHS.len())]).collect();
+		let (subscriber, _consumer) = self::exact(&exact);
+		let mut routed = asking(&subscriber, &Permit::default());
+		// The live claims by Announce ID: path, identity and claim.
+		let mut live: std::collections::BTreeMap<u64, (Path, Identity, Claim<Attr>)> = Default::default();
+		let mut started = 0;
+		for _ in 0..24 {
+			match next(6) {
+				0..=2 => {
+					let path = Path::new(PATHS[next(PATHS.len())]).unwrap();
+					let identity = identities[next(identities.len())].clone();
+					if live.values().any(|(at, of, _)| *at == path && *of == identity) {
+						continue;
+					}
+					// Of a cost of its own, so the node shows which of two claims tying otherwise it holds.
+					let claim = Claim {
+						item: Attr {
+							epoch: next(2) as u64,
+							above: next(path.parts().count() + 1) as u64,
+						},
+						cost: next(4) as u64,
+						..claim(0)
+					};
+					routed
+						.receive(started_as(path.as_str(), &identity, claim.clone()))
+						.unwrap();
+					live.insert(started, (path, identity, claim));
+					started += 1;
+				}
+				3 if !live.is_empty() => {
+					let id = *live.keys().nth(next(live.len())).unwrap();
+					let (path, _, claim) = live.get_mut(&id).unwrap();
+					claim.item.above = next(path.parts().count() + 1) as u64;
+					let claim = claim.clone();
+					routed.receive(Wire::Change { id, claim }).unwrap();
+				}
+				4 if !live.is_empty() => {
+					let id = *live.keys().nth(next(live.len())).unwrap();
+					live.remove(&id);
+					// Lost, as a claim moved off a path is: an ended one ends every copy of it.
+					routed.receive(Wire::End { id, lost: true }).unwrap();
+				}
+				5 => {
+					let permit = match next(3) {
+						0 => Permit::default(),
+						_ => limited(PATHS[next(PATHS.len())]),
+					};
+					routed.limit(&permit).unwrap();
+				}
+				_ => continue,
+			}
+			pump(&mut routed, &subscriber);
+
+			// Each live claim's filing, and the claim ranking first at each place: the closest to
+			// its own path, then the newest, then the one shown deepest. Its cost carries the link's.
+			let mut expected: std::collections::BTreeMap<(Path, Identity), _> = Default::default();
+			for (path, identity, claim) in live.values() {
+				let depth = path.parts().count();
+				for at in super::filing(&subscriber.origin, &routed.root, &routed.scope, path, claim) {
+					let above = claim.item.above + (at.parts().count() - depth) as u64;
+					let rank = (above, std::cmp::Reverse(claim.item.epoch), std::cmp::Reverse(depth));
+					let held = (above as u8, claim.item.epoch, crate::origin::Cost::new(claim.cost + 1));
+					let first = expected.entry((at, identity.clone())).or_insert((rank, held));
+					if rank < first.0 {
+						*first = (rank, held);
+					}
+				}
+			}
+			let expected: std::collections::BTreeMap<_, _> =
+				(expected.into_iter()).map(|(key, (_, held))| (key, held)).collect();
+			assert_eq!(held(&routed), expected, "exact {exact:?}");
+		}
+	}
+}
+
+/// A peer's claim at exact `room` with nested exact `room/a/b` changes how far above `room` it was
+/// made, in the same run: shown where it was made, the filing at `room` serves `room/a/b` too, and
+/// shown beneath, it serves only `room`, whichever way the change goes. A covering listing for a
+/// reader limited to `room/a/b`, open across the change, shows it at `room` only while it serves
+/// that, and a request for `room/a/b` is served through it.
+#[kio::test]
+async fn a_change_of_above_moves_what_an_exact_filing_serves() {
+	const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+	let (subscriber, consumer) = exact(&["room", "room/a/b"]);
+	let deeper = consumer.scope_exact("", &[Path::from_static("room/a/b")]).unwrap();
+	let identity = Identity::random();
+	let change = |above| Wire::Change {
+		id: 0,
+		claim: claim(above),
+	};
+	for (start, then) in [(1, 0), (0, 1)] {
+		let mut routed = asking(&subscriber, &Permit::default());
+		// The peer's initial set is in, so a request no longer waits for it.
+		routed.receive(Wire::Synced { prefix: 0 }).unwrap();
+		routed.release();
+		routed.receive(started_as("room", &identity, claim(start))).unwrap();
+		pump(&mut routed, &subscriber);
+		let mut listing = deeper.clone().covering().routes();
+		let mut shown = Default::default();
+		let before: &[&str] = match start {
+			0 => &["room"],
+			_ => &["room/a/b"],
+		};
+		assert_eq!(listed(&mut listing, &mut shown).await, before);
+		routed.receive(change(then)).unwrap();
+		pump(&mut routed, &subscriber);
+		match then {
+			0 => {
+				assert_eq!(served(&routed), ["room"]);
+				assert_eq!(listed(&mut listing, &mut shown).await, ["room"]);
+				let _request = kio::clock::sim::spawn({
+					let consumer = consumer.clone();
+					async move { consumer.request("room/a/b", None).await.map(|_| ()) }
+				});
+				let minted = kio::clock::timeout(
+					TIMEOUT,
+					kio::wait(|waiter| {
+						routed.poll(&subscriber, waiter);
+						subscriber.sources.poll_pop(waiter)
+					}),
+				)
+				.await
+				.expect("the request reaches the claim at `room`")
+				.unwrap();
+				assert_eq!(minted.path.as_str(), "room/a/b");
+			}
+			_ => {
+				assert_eq!(served(&routed), ["room", "room/a/b"]);
+				assert_eq!(listed(&mut listing, &mut shown).await, ["room/a/b"]);
+			}
+		}
+		routed.receive(Wire::End { id: 0, lost: false }).unwrap();
+		pump(&mut routed, &subscriber);
+		assert!(served(&routed).is_empty());
+	}
 }

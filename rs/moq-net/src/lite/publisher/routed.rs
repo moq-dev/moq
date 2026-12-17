@@ -1219,8 +1219,14 @@ impl Answer {
 	fn sync(&mut self, writer: &mut Writer, key: Named, lost: bool) -> Result<(), Error> {
 		let depth = self.depth(&key.0);
 		// A claim through a handle limited to exact paths is shown only where it serves a path the
-		// peer may ask for, as a covering listing shows it. One through a mount is named for it.
-		let serves = |source: &Source| self.mounts.contains_key(source) || self.origin.serves(&key.0, &key.1);
+		// peer may ask for, as a covering listing shows it: one through a mount where the origin
+		// holds it, judged as the listing through that mount judges it.
+		let serves = |source: &Source| match self.mounts.get(source) {
+			Some(mount) => {
+				(mount.mount.resolve(&key.0)).is_some_and(|path| self.origin.serves(&path, &key.1, Some(&mount.mount)))
+			}
+			None => self.origin.serves(&key.0, &key.1, None),
+		};
 		let wanted = (self.told.get(&key))
 			.filter(|(source, _)| self.shows(&key.0) && serves(source))
 			.map(|(_, claim)| {

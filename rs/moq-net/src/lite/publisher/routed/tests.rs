@@ -1037,6 +1037,42 @@ fn an_exact_mount_shows_no_claim_beneath_its_target() {
 	assert!(presented(mounted(), "m/b").is_empty());
 }
 
+/// A claim through a handle limited to exact `room` is shown through a mount only where it serves
+/// what the mount reads: at the point of a mount of `room`, never beneath it, and through an exact
+/// mount of a path beneath `room` not at all, as a listing through each mount judges it.
+#[test]
+fn a_mount_shows_a_claim_only_where_its_exact_producer_serves() {
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room")]).unwrap();
+	let _claim = exact.claim("room", origin::RouteOptions::default()).unwrap();
+	origin.route_node();
+	let mounted = |at: &str, exact: bool| {
+		let mounted = match exact {
+			true => origin.mount_exact(at, "room/private").unwrap(),
+			false => origin.mount(at, "room").unwrap(),
+		};
+		mounted.scope("", &prefixes(&[at])).unwrap().consume()
+	};
+	assert_eq!(presented(mounted("view", false), "view"), [("view".to_string(), 0)]);
+	assert!(presented(mounted("view", false), "view/private").is_empty());
+	assert!(presented(mounted("private", true), "private").is_empty());
+	assert!(presented(mounted("private", true), "").is_empty());
+
+	// An exact mount reads its target alone: a route at `room` serving a path beneath the target,
+	// but not the target, is not shown at its point either.
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room"), path("room/private/x")]).unwrap();
+	let _room = exact.announce("room", origin::RouteInfo::new()).unwrap();
+	origin.route_node();
+	let mounted = || {
+		(origin.mount_exact("private", "room/private").unwrap())
+			.scope("", &prefixes(&["private"]))
+			.unwrap()
+			.consume()
+	};
+	assert!(presented(mounted(), "private").is_empty());
+}
+
 /// A mount names the claim beneath its point: filed at its grant beneath the target, it is
 /// shown at the same place beneath the mount point.
 #[test]

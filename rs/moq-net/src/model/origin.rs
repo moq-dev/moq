@@ -1790,9 +1790,10 @@ struct RouteEntry {
 	hidden: Arc<[Path]>,
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
 	exact: Exact,
-	/// Whether, with exact paths, the claim is filed at every one it covers beneath this entry,
-	/// so the entry serves only its own path: filed beneath its prefix, made here, or a peer's
-	/// shown beneath the prefix it was made at ([`Producer::forward_alone`]).
+	/// Whether, with exact paths, the claim is spread over every one it covers, as one made here
+	/// is, so each filing serves only its own path. Fixed when filed; a filing shown beneath its
+	/// claim's prefix serves only its own path too, by its current [`Lane::above`] (see
+	/// [`Self::serves_only_its_prefix`]).
 	alone: bool,
 	hops: Hops,
 	cost: Cost,
@@ -1884,9 +1885,12 @@ impl RouteEntry {
 		self.permits(path) && self.exact.admits(path) && (!self.serves_only_its_prefix() || *path == self.prefix)
 	}
 
-	/// Whether this filing serves its own path alone: see [`Self::authorizes`].
+	/// Whether this filing serves its own path alone (see [`Self::authorizes`]): with exact paths,
+	/// a claim spread over them, or one shown beneath the prefix it was made at, which is filed at
+	/// every exact path it covers. Read from the current [`Lane::above`], which an update of a
+	/// peer's claim may move across zero.
 	fn serves_only_its_prefix(&self) -> bool {
-		self.alone
+		self.alone || (!self.exact.is_whole() && self.lane.above > 0)
 	}
 
 	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
@@ -2351,13 +2355,15 @@ struct TableCursor {
 	/// The exact paths the cursor is limited to, in the space it reads: a route beneath them
 	/// is not this cursor's to present unless it is one of them.
 	exact: Exact,
-	/// What [`Self::shares`] found for each route entry with exact paths, by entry id: neither
-	/// the cursor's scope nor an entry's paths, prefix or exclusions change once made, so a
-	/// route change asks each entry once, however long both lists are. An entry that leaves
-	/// is dropped from it; one that leaves unnamed stays until the map holds [`SHARES_KEPT`]
-	/// ids, when it is replaced by an empty one. Only reached under the origin's lock, so its
-	/// own lock is never contended; it lets [`Self::visible`] stay `&self` inside ranking closures.
-	shared: std::sync::Mutex<HashMap<u64, bool>>,
+	/// What [`Self::shares`] found for each route entry with exact paths, by entry id and
+	/// whether it serves only its own path: neither the cursor's scope nor an entry's paths,
+	/// prefix or exclusions change once made, and an update moving a peer's Above across zero
+	/// asks again under the other key, so a route change asks each entry once, however long both
+	/// lists are. An entry that leaves is dropped from it; one that leaves unnamed stays until the
+	/// map holds [`SHARES_KEPT`] ids, when it is replaced by an empty one. Only reached under the
+	/// origin's lock, so its own lock is never contended; it lets [`Self::visible`] stay `&self`
+	/// inside ranking closures.
+	shared: std::sync::Mutex<HashMap<(u64, bool), bool>>,
 	/// For a cursor reading through a mount: the mount, which must be able to name what
 	/// it presents.
 	mount: Option<Mount>,
@@ -2440,15 +2446,16 @@ impl TableCursor {
 		if entry.exact.is_whole() {
 			return true;
 		}
+		let key = (entry.id, entry.serves_only_its_prefix());
 		let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		if let Some(&shares) = shared.get(&entry.id) {
+		if let Some(&shares) = shared.get(&key) {
 			return shares;
 		}
 		let shares = self.serves_any(entry);
 		if shared.len() >= SHARES_KEPT {
 			*shared = HashMap::new();
 		}
-		shared.insert(entry.id, shares);
+		shared.insert(key, shares);
 		shares
 	}
 
@@ -2725,6 +2732,14 @@ impl Exact {
 	}
 }
 
+/// What a reader through a mount may ask for, in the space of its target; see
+/// [`OriginScope::through`].
+struct Through {
+	allowed: Prefixes,
+	holes: Vec<Path>,
+	exact: Exact,
+}
+
 /// A subtree a handle reads from elsewhere on the origin: `at/rest` resolves at
 /// `target/rest`. Both absolute. An exact mount reads only `target` itself, at `at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2756,6 +2771,11 @@ impl Mounted {
 	/// or beneath the interest: at or beneath the mount point.
 	pub fn name(&self, path: &Path) -> Option<Path> {
 		self.mount.name(path)
+	}
+
+	/// Where the origin holds what the handle names at `path`, at or beneath the mount point.
+	pub fn resolve(&self, path: &Path) -> Option<Path> {
+		self.mount.resolve(path)
 	}
 
 	/// How many segments the handle-side `path` lies beneath the mount point: the most a
@@ -2934,6 +2954,22 @@ impl OriginScope {
 			}
 		}
 		Some(holes)
+	}
+
+	/// What a reader through `mount` may ask for, in the space of its target: the prefixes it
+	/// may read, the excluded subtrees beneath the mount point, and the exact paths, which for
+	/// an exact mount are the target alone. `None` when the mount reaches nothing.
+	fn through(&self, mount: &Mount) -> Option<Through> {
+		let holes = self.holes(Some(mount))?;
+		let exact = match (self.exact.through(mount)?, mount.exact) {
+			(Exact::Whole, true) => Exact::Only([mount.target.clone()].into()),
+			(exact, _) => exact,
+		};
+		Some(Through {
+			allowed: mount.translate(&self.allowed),
+			holes,
+			exact,
+		})
 	}
 
 	/// What this view reaches, named from `root`.
@@ -3633,13 +3669,13 @@ impl Producer {
 	/// authoritative and are refused when the scope does not cover them.
 	pub fn claim(&self, prefix: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Claim, Error> {
 		let advertised = !options.hidden;
-		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options, false)
+		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options)
 	}
 
 	/// Land a peer's route with its wire metadata. With exact paths, one shown beneath the prefix
 	/// its claim was made at ([`Lane::above`]) serves only the path it is filed at
-	/// ([`RouteEntry::alone`]), since such a claim is filed at every exact path it covers (see
-	/// [`Self::filed_exact`]).
+	/// ([`RouteEntry::serves_only_its_prefix`]), since such a claim is filed at every exact path
+	/// it covers (see [`Self::filed_exact`]); an update moving Above across zero moves that too.
 	#[cfg(any(feature = "async", test))]
 	pub(crate) fn forward(
 		&self,
@@ -3654,8 +3690,7 @@ impl Producer {
 			auth: info.auth.clone(),
 			identity: Some((identity, info.epoch)),
 		};
-		let alone = info.lane.above > 0;
-		self.serving_route(prefix, info, None, true, options, alone)
+		self.serving_route(prefix, info, None, true, options)
 	}
 
 	fn serving_route(
@@ -3665,10 +3700,8 @@ impl Producer {
 		publisher: Option<Producer>,
 		advertised: bool,
 		options: RouteOptions,
-		alone: bool,
 	) -> Result<Claim, Error> {
 		let mut announcing = Announcing::new(self, prefix, publisher.is_some())?;
-		announcing.alone |= alone;
 		// A handle's priority ranks the link a session lands its routes through, never a claim
 		// created here: that would outrank the jobs answering it, which an exact route never
 		// takes, and keep winning their paths.
@@ -3951,8 +3984,8 @@ struct Announcing {
 	hidden: Arc<[Path]>,
 	/// The exact paths the producer is limited to.
 	exact: Exact,
-	/// Whether, with exact paths, each filing serves only its own path: a claim made here, filed
-	/// at every exact path it covers, or a peer's filed beneath the prefix it was made at.
+	/// Whether, with exact paths, the claim is spread over every exact path it covers, as one made
+	/// here is, so each filing serves only its own path.
 	alone: bool,
 	local: bool,
 	/// The link the producer's routes arrive on.
@@ -4030,7 +4063,7 @@ impl Announcing {
 				excluded: self.excluded.clone(),
 				hidden: self.hidden.clone(),
 				exact: self.exact.clone(),
-				alone: !self.exact.is_whole() && (self.alone || *below > 0),
+				alone: !self.exact.is_whole() && self.alone,
 				hops: route.hops.clone(),
 				cost: route.cost,
 				auth: route.auth.clone(),
@@ -8945,11 +8978,12 @@ impl OriginState {
 				&& changed_entry.is_some_and(|changed| !cursor.visible(changed));
 			// The entry that left is asked about once more just above, and never again.
 			if let Some(left) = left {
-				cursor
+				let shared = cursor
 					.shared
 					.get_mut()
-					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.remove(&left);
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				shared.remove(&(left, false));
+				shared.remove(&(left, true));
 			}
 			if unseen {
 				continue;
@@ -10519,7 +10553,7 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn mounted(&self, prefix: &Path) -> Vec<Mounted> {
 		(self.scope.mounts.iter())
-			.filter(|mount| self.scope.holes(Some(mount)).is_some() && self.scope.exact.through(mount).is_some())
+			.filter(|mount| self.scope.through(mount).is_some())
 			.filter_map(|mount| {
 				Some(Mounted {
 					interest: mount.translate_head(prefix)?,
@@ -10543,19 +10577,37 @@ impl Consumer {
 	/// or beneath it that this handle may ask for, as a covering listing judges each route it
 	/// shows: only one through a handle limited to exact paths
 	/// ([`Producer::scope_exact`]) may serve none, such as a filing that serves only its own path,
-	/// shown beneath it. A claim the origin no longer holds there is not judged here.
+	/// shown beneath it. Read `through` a mount, `path` is where the origin holds it, judged as the
+	/// listing through that mount judges it. A claim the origin no longer holds there is not
+	/// judged here.
+	///
+	/// Reads only that identity's routes at each node covering `path`, however many others share
+	/// them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn serves(&self, path: &Path, identity: &Identity) -> bool {
-		let holes: Vec<Path> = (self.scope.excluded.iter().cloned())
-			.chain(self.scope.mounts.iter().map(|mount| mount.at.clone()))
-			.collect();
+	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> bool {
+		let mounted;
+		let (allowed, exact, holes) = match through {
+			Some(mount) => {
+				let Some(Through { allowed, holes, exact }) = self.scope.through(&mount.mount) else {
+					return false;
+				};
+				mounted = (allowed, exact);
+				(&mounted.0, &mounted.1, holes)
+			}
+			None => {
+				let holes = (self.scope.excluded.iter().cloned())
+					.chain(self.scope.mounts.iter().map(|mount| mount.at.clone()))
+					.collect();
+				(&self.scope.allowed, &self.scope.exact, holes)
+			}
+		};
 		let state = self.shared.lock();
 		let mut held = false;
-		for entry in state.routes.covering(path) {
-			if entry.identity != *identity || !entry.live() {
+		for entry in state.routes.nodes(path).flat_map(|entries| entries.of(identity)) {
+			if !entry.live() {
 				continue;
 			}
-			if serves_from(entry, path, &self.scope.allowed, &self.scope.exact, &holes) {
+			if serves_from(entry, path, allowed, exact, &holes) {
 				return true;
 			}
 			held = true;
@@ -10761,11 +10813,7 @@ impl Consumer {
 		if let Some(mount) = self.scope.mount(&self.root) {
 			// A root the mount resolves past the depth limit, or an excluded one, has
 			// nothing to announce.
-			let (Some(root), Some(holes), Some(exact)) = (
-				mount.resolve(&self.root),
-				self.scope.holes(Some(mount)),
-				self.scope.exact.through(mount),
-			) else {
+			let (Some(root), Some(through)) = (mount.resolve(&self.root), self.scope.through(mount)) else {
 				return Routes::new(
 					self.root.clone(),
 					Vec::new(),
@@ -10777,12 +10825,12 @@ impl Consumer {
 			};
 			let cursors = vec![cursor(
 				root,
-				mount.translate(&self.scope.allowed),
+				through.allowed,
 				self.hidden.translate(mount),
 				Some(mount),
 				Path::default(),
-				holes,
-				exact,
+				through.holes,
+				through.exact,
 			)];
 			return Routes::new(
 				self.root.clone(),
@@ -10805,11 +10853,10 @@ impl Consumer {
 				continue;
 			};
 			holes.push(mount.at.clone());
-			let (Some(mount_holes), Some(exact)) = (self.scope.holes(Some(mount)), self.scope.exact.through(mount))
-			else {
+			let Some(through) = self.scope.through(mount) else {
 				continue;
 			};
-			let allowed = mount.translate(&self.scope.allowed);
+			let allowed = through.allowed;
 			// Hidden at the mount point means hidden throughout: the dot segment is above
 			// everything the mount holds. A top-up feed's rule moves onto the target.
 			if allowed.is_empty()
@@ -10826,8 +10873,8 @@ impl Consumer {
 				self.hidden.translate(mount),
 				Some(mount),
 				under.clone(),
-				mount_holes,
-				exact,
+				through.holes,
+				through.exact,
 			));
 		}
 		cursors.insert(
