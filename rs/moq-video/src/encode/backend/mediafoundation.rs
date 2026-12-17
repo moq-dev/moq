@@ -20,7 +20,10 @@
 //! ([`MIN_QP`] unless [`Config::qp`] sets another), where the MFT supports one,
 //! is the quality: a calm scene the floor already codes cleanly spends less
 //! than the cap. A ceiling, where [`Config::qp`] sets one and the MFT supports
-//! it, bounds how coarse a frame the cap squeezes can get. Microsoft's own H.265
+//! it, bounds how coarse a frame the cap squeezes can get. An MFT that keeps
+//! its buffer through a retune (NVIDIA's accepts a new size mid-stream and
+//! ignores it) holds a lowered cap plus the buffer it opened with, and says so.
+//! Microsoft's own H.265
 //! MFT, for one, runs CBR when asked for a mode it lacks, so what the MFT lists
 //! decides, not whether setting the mode succeeds.
 
@@ -331,10 +334,14 @@ impl MediaFoundation {
 			false => vec![Knob::Peak, Knob::Mean],
 		};
 		knobs.retain(|knob| *knob != Knob::Peak || self.rate.mode == Mode::Capped);
-		// Mid-stream, only where the MFT says the buffer can change now: one
-		// that cannot keeps the buffer it opened with, and the mean and peak
-		// still hold the cap.
-		if self.rate.buffer && (from.is_none() || self.modifiable(&CODECAPI_AVEncCommonBufferSize)) {
+		// Mid-stream, only where the MFT said at open that the buffer can
+		// change: one that cannot keeps the buffer it opened with.
+		let resize = match self.rate.buffer {
+			Buffer::Own => false,
+			Buffer::Follows => true,
+			Buffer::Kept => from.is_none(),
+		};
+		if resize {
 			knobs.push(Knob::Buffer);
 		}
 		for (done, knob) in knobs.iter().enumerate() {
@@ -363,12 +370,6 @@ impl MediaFoundation {
 				"rate control buffer",
 			),
 		}
-	}
-
-	/// Whether the MFT accepts `api` in its current state. Only `S_OK` says so,
-	/// as with [`supports`].
-	fn modifiable(&self, api: &GUID) -> bool {
-		unsafe { self.codec_api.IsModifiable(api) == S_OK }
 	}
 
 	/// Set a codec property the encoder cannot run correctly without.
@@ -900,9 +901,8 @@ struct Rate {
 	/// The quantizer floor, [`MIN_QP`] unless [`Config::qp`] sets another, or
 	/// `None` when the MFT supports none.
 	floor: Option<u8>,
-	/// Whether the MFT supports sizing the buffer, set at [`BUFFER_FRAMES`];
-	/// otherwise it keeps its own.
-	buffer: bool,
+	/// The rate controller's buffer.
+	buffer: Buffer,
 	/// The quantizer ceiling [`Config::qp`] asked for.
 	ceiling: Ceiling,
 }
@@ -916,6 +916,20 @@ enum Ceiling {
 	Set(u8),
 	/// Asked for, but the MFT supports none.
 	Unsupported,
+}
+
+/// The rate controller's buffer, settled at open from what the MFT supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Buffer {
+	/// The MFT supports no size, so it keeps its own.
+	Own,
+	/// [`BUFFER_FRAMES`] of the bitrate, resized with it.
+	Follows,
+	/// [`BUFFER_FRAMES`] of the bitrate the stream opened at, kept through a
+	/// retune: the MFT says the size cannot change mid-stream (NVIDIA's
+	/// accepts a new one and ignores it). Only `S_OK` from `IsModifiable`
+	/// says it can, as with [`supports`].
+	Kept,
 }
 
 /// One of the codec properties `set_rate` moves with the bitrate.
@@ -970,7 +984,11 @@ impl Rate {
 		Ok(Self {
 			mode: if capped { Mode::Capped } else { Mode::Constant },
 			floor,
-			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+			buffer: match supports(codec_api, &CODECAPI_AVEncCommonBufferSize) {
+				false => Buffer::Own,
+				true if unsafe { codec_api.IsModifiable(&CODECAPI_AVEncCommonBufferSize) } == S_OK => Buffer::Follows,
+				true => Buffer::Kept,
+			},
 			ceiling,
 		})
 	}
@@ -1038,8 +1056,9 @@ impl std::fmt::Display for Rate {
 			(None, Ceiling::Unsupported) => f.write_str(", no QP floor or ceiling")?,
 		}
 		match self.buffer {
-			true => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
-			false => f.write_str(", the MFT's own buffer"),
+			Buffer::Follows => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
+			Buffer::Kept => write!(f, ", {BUFFER_FRAMES}-frame buffer at the opening bitrate"),
+			Buffer::Own => f.write_str(", the MFT's own buffer"),
 		}
 	}
 }

@@ -13,9 +13,9 @@ fn a_missing_adapter_never_selects_another_encoder() {
 	assert!(error.to_string().contains(&format!("{luid:#018x}")), "{error}");
 }
 
-/// How the first hardware MFT for `codec` settles `qp`, or `None` without
-/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather
-/// than skipping it.
+/// How the hardware MFT the encoder picks for `codec` settles `qp`, or `None`
+/// without one. Panics if the MFT refuses `qp`, so a refusal fails the test
+/// rather than skipping it.
 fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
 	let _com = ComGuard::new().ok()?;
 	let (transform, name) = enumerate_encoder(OutputFormat::for_codec(codec).subtype, None).ok()?;
@@ -173,10 +173,12 @@ fn output_leaves_with_its_frame() {
 
 /// A calm scene spends well under a generous cap, held there by the
 /// quantizer floor; a busy one, and a still one turning busy, are held to
-/// the cap plus the buffer, and to a lower cap once `set_bitrate` moves it.
-/// An MFT keeping its own buffer is allowed a second of it. One opening
-/// keyframe, so the seconds measured are rate control's alone. Skips without
-/// a hardware MFT, which GitHub's Windows runners lack.
+/// the cap plus the buffer in any second and to the cap over the run, and to
+/// a lower cap once `set_bitrate` moves it. An MFT keeping its own buffer is
+/// allowed a second of it, and one keeping the buffer it opened with through
+/// a retune is allowed that buffer. One opening keyframe, so the seconds
+/// measured are rate control's alone. Skips without a hardware MFT, which
+/// GitHub's Windows runners lack.
 #[test]
 fn quality_under_a_cap() {
 	for codec in [Codec::H264, Codec::H265] {
@@ -193,9 +195,16 @@ fn quality_under_a_cap() {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
 			..config.clone()
 		};
-		let ceiling = |cap: u64| match rate.buffer {
-			true => cap + cap * u64::from(BUFFER_FRAMES) / 30,
-			false => 2 * cap,
+		// What the buffer lets past `cap` in a second, for a stream opened at
+		// `opened`.
+		let buffer = |cap: u64, opened: u64| match rate.buffer {
+			Buffer::Follows => cap * u64::from(BUFFER_FRAMES) / 30,
+			Buffer::Kept => opened * u64::from(BUFFER_FRAMES) / 30,
+			Buffer::Own => cap,
+		};
+		// The two seconds measured hold the buffer at most once on top of the cap.
+		let held = |spent: &super::super::test_util::Spent, cap: u64, opened: u64| {
+			spent.peak <= cap + buffer(cap, opened) && spent.mean <= cap + buffer(cap, opened) / 2
 		};
 
 		let calm = spend(&at(8_000_000), Scene::Calm, None).unwrap();
@@ -214,21 +223,21 @@ fn quality_under_a_cap() {
 			"{codec:?}: a busy scene fell short of the cap: {busy:?}"
 		);
 		assert!(
-			busy.peak <= ceiling(2_000_000),
+			held(&busy, 2_000_000, 2_000_000),
 			"{codec:?}: a busy scene broke the cap: {busy:?}"
 		);
 
 		let waking = spend(&at(2_000_000), Scene::Waking, None).unwrap();
 		eprintln!("{codec:?} still turning busy under 2 Mbit/s: {waking:?}");
 		assert!(
-			waking.peak <= ceiling(2_000_000),
+			held(&waking, 2_000_000, 2_000_000),
 			"{codec:?}: a still scene turning busy broke the cap: {waking:?}"
 		);
 
 		let moved = spend(&at(2_000_000), Scene::Busy, Some(1_000_000)).unwrap();
 		eprintln!("{codec:?} busy, cap moved to 1 Mbit/s: {moved:?}");
 		assert!(
-			moved.peak <= ceiling(1_000_000),
+			held(&moved, 1_000_000, 2_000_000),
 			"{codec:?}: the cap did not follow set_bitrate: {moved:?}"
 		);
 	}
