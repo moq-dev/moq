@@ -10169,463 +10169,472 @@ rec {
           "v2_90" = [ "v2_88" ];
         };
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2" = rec {
-        crateName = "uniffi";
-        version = "0.32.2";
-        edition = "2021";
-        crateBin = [ ];
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
-        };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "camino";
-            packageId = "camino";
-            optional = true;
-          }
-          {
-            name = "cargo_metadata";
-            packageId = "cargo_metadata";
-            optional = true;
-          }
-          {
-            name = "clap";
-            packageId = "clap";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "cargo"
-              "derive"
-              "error-context"
-              "help"
-              "suggestions"
-              "std"
-              "usage"
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi@0.32.2" =
+        rec {
+          crateName = "uniffi";
+          version = "0.32.2";
+          edition = "2021";
+          crateBin = [ ];
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "camino";
+              packageId = "camino";
+              optional = true;
+            }
+            {
+              name = "cargo_metadata";
+              packageId = "cargo_metadata";
+              optional = true;
+            }
+            {
+              name = "clap";
+              packageId = "clap";
+              optional = true;
+              usesDefaultFeatures = false;
+              features = [
+                "cargo"
+                "derive"
+                "error-context"
+                "help"
+                "suggestions"
+                "std"
+                "usage"
+              ];
+            }
+            {
+              name = "uniffi_bindgen";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_bindgen@0.32.2";
+              optional = true;
+              usesDefaultFeatures = false;
+            }
+            {
+              name = "uniffi_core";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_core@0.32.2";
+            }
+            {
+              name = "uniffi_macros";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_macros@0.32.2";
+            }
+            {
+              name = "uniffi_pipeline";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_pipeline@0.32.2";
+            }
+          ];
+          features = {
+            "bindgen" = [ "dep:uniffi_bindgen" ];
+            "bindgen-tests" = [
+              "dep:uniffi_bindgen"
+              "uniffi_bindgen?/bindgen-tests"
             ];
-          }
-          {
-            name = "uniffi_bindgen";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "uniffi_core";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2";
-          }
-          {
-            name = "uniffi_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2";
-          }
-          {
-            name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
-          }
-        ];
-        features = {
-          "bindgen" = [ "dep:uniffi_bindgen" ];
-          "bindgen-tests" = [
-            "dep:uniffi_bindgen"
-            "uniffi_bindgen?/bindgen-tests"
-          ];
-          "build" = [ "dep:uniffi_build" ];
-          "cargo-metadata" = [
-            "dep:cargo_metadata"
-            "uniffi_bindgen?/cargo-metadata"
-          ];
-          "cli" = [
+            "build" = [ "dep:uniffi_build" ];
+            "cargo-metadata" = [
+              "dep:cargo_metadata"
+              "uniffi_bindgen?/cargo-metadata"
+            ];
+            "cli" = [
+              "bindgen"
+              "dep:clap"
+              "dep:camino"
+            ];
+            "default" = [ "cargo-metadata" ];
+            "ffi-trace" = [
+              "uniffi_core/ffi-trace"
+              "uniffi_bindgen?/ffi-trace"
+            ];
+            "scaffolding-ffi-buffer-fns" = [
+              "uniffi_core/scaffolding-ffi-buffer-fns"
+              "uniffi_macros/scaffolding-ffi-buffer-fns"
+            ];
+            "tokio" = [ "uniffi_core/tokio" ];
+            "wasm-unstable-single-threaded" = [
+              "uniffi_core/wasm-unstable-single-threaded"
+              "uniffi_macros/wasm-unstable-single-threaded"
+            ];
+          };
+          resolvedDefaultFeatures = [
             "bindgen"
-            "dep:clap"
-            "dep:camino"
-          ];
-          "default" = [ "cargo-metadata" ];
-          "ffi-trace" = [
-            "uniffi_core/ffi-trace"
-            "uniffi_bindgen?/ffi-trace"
-          ];
-          "scaffolding-ffi-buffer-fns" = [
-            "uniffi_core/scaffolding-ffi-buffer-fns"
-            "uniffi_macros/scaffolding-ffi-buffer-fns"
-          ];
-          "tokio" = [ "uniffi_core/tokio" ];
-          "wasm-unstable-single-threaded" = [
-            "uniffi_core/wasm-unstable-single-threaded"
-            "uniffi_macros/wasm-unstable-single-threaded"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "bindgen"
-          "cargo-metadata"
-          "cli"
-          "default"
-        ];
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2" = rec {
-        crateName = "uniffi_bindgen";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
-        };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "askama";
-            packageId = "askama";
-            usesDefaultFeatures = false;
-            features = [
-              "config"
-              "derive"
-              "alloc"
-            ];
-          }
-          {
-            name = "camino";
-            packageId = "camino";
-          }
-          {
-            name = "cargo_metadata";
-            packageId = "cargo_metadata";
-            optional = true;
-          }
-          {
-            name = "fs-err";
-            packageId = "fs-err";
-          }
-          {
-            name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
-          }
-          {
-            name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
-          }
-          {
-            name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
-          }
-          {
-            name = "uniffi_udl";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2";
-          }
-          {
-            name = "glob";
-            packageId = "glob";
-          }
-          {
-            name = "goblin";
-            packageId = "goblin";
-          }
-          {
-            name = "heck";
-            packageId = "heck";
-          }
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-            features = [ "serde" ];
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "tempfile";
-            packageId = "tempfile";
-          }
-          {
-            name = "textwrap";
-            packageId = "textwrap";
-            usesDefaultFeatures = false;
-            features = [ "smawk" ];
-          }
-          {
-            name = "toml";
-            packageId = "toml 1.2.3+spec-1.1.0";
-          }
-        ];
-        features = {
-          "bindgen-tests" = [
             "cargo-metadata"
-            "dep:uniffi_testing"
+            "cli"
+            "default"
           ];
-          "cargo-metadata" = [ "dep:cargo_metadata" ];
-          "default" = [ "cargo-metadata" ];
-          "ffi-trace" = [ "uniffi_testing?/ffi-trace" ];
         };
-        resolvedDefaultFeatures = [ "cargo-metadata" ];
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2" = rec {
-        crateName = "uniffi_core";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
-        };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-          }
-          {
-            name = "static_assertions";
-            packageId = "static_assertions";
-          }
-        ];
-        features = {
-          "tokio" = [ "dep:async-compat" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2" = rec {
-        crateName = "uniffi_internal_macros";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
-        };
-        procMacro = true;
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [
-              "full"
-              "visit-mut"
-              "extra-traits"
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_bindgen@0.32.2" =
+        rec {
+          crateName = "uniffi_bindgen";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "askama";
+              packageId = "askama";
+              usesDefaultFeatures = false;
+              features = [
+                "config"
+                "derive"
+                "alloc"
+              ];
+            }
+            {
+              name = "camino";
+              packageId = "camino";
+            }
+            {
+              name = "cargo_metadata";
+              packageId = "cargo_metadata";
+              optional = true;
+            }
+            {
+              name = "fs-err";
+              packageId = "fs-err";
+            }
+            {
+              name = "uniffi_internal_macros";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_internal_macros@0.32.2";
+            }
+            {
+              name = "uniffi_meta";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_meta@0.32.2";
+            }
+            {
+              name = "uniffi_pipeline";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_pipeline@0.32.2";
+            }
+            {
+              name = "uniffi_udl";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_udl@0.32.2";
+            }
+            {
+              name = "glob";
+              packageId = "glob";
+            }
+            {
+              name = "goblin";
+              packageId = "goblin";
+            }
+            {
+              name = "heck";
+              packageId = "heck";
+            }
+            {
+              name = "indexmap";
+              packageId = "indexmap 2.14.2";
+              features = [ "serde" ];
+            }
+            {
+              name = "once_cell";
+              packageId = "once_cell";
+            }
+            {
+              name = "serde";
+              packageId = "serde";
+              features = [ "derive" ];
+            }
+            {
+              name = "tempfile";
+              packageId = "tempfile";
+            }
+            {
+              name = "textwrap";
+              packageId = "textwrap";
+              usesDefaultFeatures = false;
+              features = [ "smawk" ];
+            }
+            {
+              name = "toml";
+              packageId = "toml 1.2.3+spec-1.1.0";
+            }
+          ];
+          features = {
+            "bindgen-tests" = [
+              "cargo-metadata"
+              "dep:uniffi_testing"
             ];
-          }
-        ];
-        features = {
+            "cargo-metadata" = [ "dep:cargo_metadata" ];
+            "default" = [ "cargo-metadata" ];
+            "ffi-trace" = [ "uniffi_testing?/ffi-trace" ];
+          };
+          resolvedDefaultFeatures = [ "cargo-metadata" ];
         };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2" = rec {
-        crateName = "uniffi_macros";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_core@0.32.2" =
+        rec {
+          crateName = "uniffi_core";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "bytes";
+              packageId = "bytes";
+            }
+            {
+              name = "once_cell";
+              packageId = "once_cell";
+            }
+            {
+              name = "static_assertions";
+              packageId = "static_assertions";
+            }
+          ];
+          features = {
+            "tokio" = [ "dep:async-compat" ];
+          };
+          resolvedDefaultFeatures = [ "default" ];
         };
-        procMacro = true;
-        dependencies = [
-          {
-            name = "camino";
-            packageId = "camino";
-          }
-          {
-            name = "fs-err";
-            packageId = "fs-err";
-          }
-          {
-            name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [
-              "full"
-              "visit-mut"
-            ];
-          }
-          {
-            name = "toml";
-            packageId = "toml 1.2.3+spec-1.1.0";
-          }
-        ];
-        features = {
-          "trybuild" = [ "dep:uniffi_build" ];
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_internal_macros@0.32.2" =
+        rec {
+          crateName = "uniffi_internal_macros";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          procMacro = true;
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "indexmap";
+              packageId = "indexmap 2.14.2";
+            }
+            {
+              name = "proc-macro2";
+              packageId = "proc-macro2";
+            }
+            {
+              name = "quote";
+              packageId = "quote";
+            }
+            {
+              name = "syn";
+              packageId = "syn 2.0.119";
+              features = [
+                "full"
+                "visit-mut"
+                "extra-traits"
+              ];
+            }
+          ];
+          features = {
+          };
+          resolvedDefaultFeatures = [ "default" ];
         };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2" = rec {
-        crateName = "uniffi_meta";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_macros@0.32.2" =
+        rec {
+          crateName = "uniffi_macros";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          procMacro = true;
+          dependencies = [
+            {
+              name = "camino";
+              packageId = "camino";
+            }
+            {
+              name = "fs-err";
+              packageId = "fs-err";
+            }
+            {
+              name = "uniffi_meta";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_meta@0.32.2";
+            }
+            {
+              name = "once_cell";
+              packageId = "once_cell";
+            }
+            {
+              name = "proc-macro2";
+              packageId = "proc-macro2";
+            }
+            {
+              name = "quote";
+              packageId = "quote";
+            }
+            {
+              name = "serde";
+              packageId = "serde";
+              features = [ "derive" ];
+            }
+            {
+              name = "syn";
+              packageId = "syn 2.0.119";
+              features = [
+                "full"
+                "visit-mut"
+              ];
+            }
+            {
+              name = "toml";
+              packageId = "toml 1.2.3+spec-1.1.0";
+            }
+          ];
+          features = {
+            "trybuild" = [ "dep:uniffi_build" ];
+          };
+          resolvedDefaultFeatures = [ "default" ];
         };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
-          }
-          {
-            name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
-          }
-          {
-            name = "siphasher";
-            packageId = "siphasher";
-          }
-        ];
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_meta@0.32.2" =
+        rec {
+          crateName = "uniffi_meta";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "uniffi_internal_macros";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_internal_macros@0.32.2";
+            }
+            {
+              name = "uniffi_pipeline";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_pipeline@0.32.2";
+            }
+            {
+              name = "siphasher";
+              packageId = "siphasher";
+            }
+          ];
 
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2" = rec {
-        crateName = "uniffi_pipeline";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
-          }
-          {
-            name = "heck";
-            packageId = "heck";
-          }
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-          }
-          {
-            name = "tempfile";
-            packageId = "tempfile";
-          }
-        ];
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_pipeline@0.32.2" =
+        rec {
+          crateName = "uniffi_pipeline";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "uniffi_internal_macros";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_internal_macros@0.32.2";
+            }
+            {
+              name = "heck";
+              packageId = "heck";
+            }
+            {
+              name = "indexmap";
+              packageId = "indexmap 2.14.2";
+            }
+            {
+              name = "tempfile";
+              packageId = "tempfile";
+            }
+          ];
 
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2" = rec {
-        crateName = "uniffi_udl";
-        version = "0.32.2";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
-          }
-          {
-            name = "weedle2";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0";
-          }
-          {
-            name = "textwrap";
-            packageId = "textwrap";
-            usesDefaultFeatures = false;
-            features = [ "smawk" ];
-          }
-        ];
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_udl@0.32.2" =
+        rec {
+          crateName = "uniffi_udl";
+          version = "0.32.2";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          dependencies = [
+            {
+              name = "anyhow";
+              packageId = "anyhow";
+            }
+            {
+              name = "uniffi_meta";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_meta@0.32.2";
+            }
+            {
+              name = "weedle2";
+              packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#weedle2@5.0.0";
+            }
+            {
+              name = "textwrap";
+              packageId = "textwrap";
+              usesDefaultFeatures = false;
+              features = [ "smawk" ];
+            }
+          ];
 
-      };
-      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0" = rec {
-        crateName = "weedle2";
-        version = "5.0.0";
-        edition = "2021";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/kixelated/uniffi-rs";
-          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
-          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
-        libName = "weedle";
-        authors = [
-          "Sharad Chand <sharad.d.chand@gmail.com>"
-          "Jan-Erik Rediger <jrediger@mozilla.com>"
-        ];
-        dependencies = [
-          {
-            name = "nom";
-            packageId = "nom 7.1.3";
-          }
-        ];
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#weedle2@5.0.0" =
+        rec {
+          crateName = "weedle2";
+          version = "5.0.0";
+          edition = "2021";
+          workspace_member = null;
+          src = pkgs.fetchgit {
+            url = "https://github.com/kixelated/uniffi-rs";
+            rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+            sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
+          };
+          libName = "weedle";
+          authors = [
+            "Sharad Chand <sharad.d.chand@gmail.com>"
+            "Jan-Erik Rediger <jrediger@mozilla.com>"
+          ];
+          dependencies = [
+            {
+              name = "nom";
+              packageId = "nom 7.1.3";
+            }
+          ];
 
-      };
+        };
       "gl_generator" = rec {
         crateName = "gl_generator";
         version = "0.14.0";
@@ -53615,7 +53624,7 @@ rec {
         dependencies = [
           {
             name = "uniffi";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi@0.32.2";
             optional = true;
             features = [ "cli" ];
           }

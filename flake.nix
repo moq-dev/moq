@@ -738,6 +738,32 @@
           };
         };
 
+        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
+        # stale rs/Cargo.nix with this, run from the merged tree's root. It
+        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
+        # read, crate2nix included, so it runs no nested `nix build`.
+        apps.cargo-nix-land = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "cargo-nix-land";
+              runtimeInputs = with pkgs; [
+                bash
+                rust-stable
+                cargo-hakari
+                nixfmt
+                git
+                coreutils
+                diffutils
+                gnugrep
+                gnused
+              ];
+              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
+              text = "exec bash sh/rs/cargo-nix.sh --land";
+            }
+          );
+        };
+
         devShells = {
           base = mkDevShell { };
           rs = mkDevShell {

@@ -14,6 +14,13 @@ invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
 
+# `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
+# Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack
+# would change, since those carry upgrade intent or need a verified git revision.
+[land.generated]
+paths = ["rs/Cargo.nix"]
+command = ["nix", "run", ".#cargo-nix-land"]
+
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
 # them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
