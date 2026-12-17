@@ -125,6 +125,25 @@ export class Player {
 }
 /** A clock. */
 export class Sync {}
+
+/** Constructors for {@link Read}, whose default is {@link Read.make}. */
+export const Read: {
+	/** Make one. */
+	make(): Value;
+	/** Make one or two. */
+	pair(): Value;
+	pair(both: true): [Value, Value];
+} = {
+	make: () => ({ text: "" }),
+	pair: (() => ({ text: "" })) as never,
+};
+
+/** A setting. */
+export const Setting: {
+	/** Its value. */
+	get value(): string;
+	set value(next: string);
+} = { value: "" };
 `,
 				"node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", types: "index.d.ts" }),
 				"node_modules/dep/index.d.ts": `/** A dependency's public value. */
@@ -150,6 +169,17 @@ export declare class Thing {}
 		expect(user).toContain("### First {#first}");
 		expect(user).toContain("A dependency's public value.");
 		expect(user).toMatch(/### Second \{#second\}\n\nRenames and re-exports \[First\]\(#first\)/);
+	});
+
+	test("a link to a method in a type declaration table lands on its row", () => {
+		const user = page("user.md");
+		const anchor = /\[Read\.make\]\(#([^)]+)\)/.exec(user)?.[1];
+		expect(anchor).toBeDefined();
+		expect(user).toContain(`<a id="${anchor}"></a> \`make()\``);
+		// Each overload is its own row; only the first carries the method's anchor.
+		expect(user.match(/<a id="[^"]*pair"><\/a>/g)).toHaveLength(1);
+		// An accessor's getter and setter rows stand apart from the accessor's anchor.
+		expect(user.match(/<a id="[^"]*value"><\/a>/g)).toBeNull();
 	});
 
 	test("a namespace export keeps its public name", () => {
