@@ -670,7 +670,9 @@ sooner or leave the replacement acquiring past the window, causing a gap. With
 `--passthrough`, the old identity keeps playing for up to `--follow` until the
 replacement's live subscription delivers the first object of a group; then the
 old identity's buffered tail goes out on its clock, followed by the replacement's
-packets verbatim from that group start, so the seam is each PID's continuity break.
+packets verbatim from that group start, each PID's first one after the seam
+flagging the break in its adaptation field, or with none behind an added packet
+flagging it.
 Timestamps across identities are not aligned. Without `--stitch` the export
 stays on the old publisher while it is up. Only lite-07 sessions carry
 identities, so on the default version every return is a replacement. A failure other than the

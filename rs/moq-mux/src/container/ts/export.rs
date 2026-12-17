@@ -5050,27 +5050,33 @@ impl<E: catalog::Catalog> Export<crate::catalog::Consumer<E>> {
 }
 
 /// One adaptation-field-only TS packet carrying `ticks` (continuous 90 kHz) as its
-/// PCR, laid out by hand: the `mpeg2ts` serializer writes the six reserved bits
-/// between PCR base and extension as zeros where ISO 13818-1 requires ones, and
-/// strict analyzers flag that.
-///
-/// There is no payload, so the field's stuffing fills the packet; its continuity counter
-/// is numbered when it goes out ([`Export::number`]).
+/// PCR ([`clock_packet`]). Its continuity counter is numbered when it goes out
+/// ([`Export::number`]).
 fn pcr_packet(pid: u16, pcr: u64) -> Result<Vec<u8>> {
 	ensure!(pid <= 0x1FFF, "PID out of range: {pid}");
-	let mut p = Vec::with_capacity(TsPacket::SIZE);
-	p.push(0x47);
-	p.push((pid >> 8) as u8);
-	p.push(pid as u8);
+	Ok(clock_packet(pid, 0, false, Some(pcr)).to_vec())
+}
+
+/// One adaptation-field-only TS packet on `pid` under continuity counter `cc`, setting
+/// `discontinuity_indicator` when `discontinuity` and carrying `pcr` (27 MHz) if any, laid out
+/// by hand: the `mpeg2ts` serializer writes the six reserved bits between PCR base and
+/// extension as zeros where ISO 13818-1 requires ones, and strict analyzers flag that.
+///
+/// There is no payload, so the field's stuffing fills the packet.
+pub(super) fn clock_packet(pid: u16, cc: u8, discontinuity: bool, pcr: Option<u64>) -> [u8; TsPacket::SIZE] {
+	let mut p = [0xff; TsPacket::SIZE];
+	p[0] = 0x47;
+	p[1] = (pid >> 8) as u8 & 0x1f;
+	p[2] = pid as u8;
 	// adaptation_field_control = adaptation field only, no scrambling.
-	p.push(0x20);
+	p[3] = 0x20 | (cc & 0x0f);
 	// adaptation_field_length covers the rest of the packet.
-	p.push(183);
-	// PCR_flag alone.
-	p.push(0x10);
-	p.extend_from_slice(&super::schedule::pcr_field(pcr));
-	p.resize(TsPacket::SIZE, 0xff);
-	Ok(p)
+	p[4] = 183;
+	p[5] = (u8::from(discontinuity) << 7) | (u8::from(pcr.is_some()) << 4);
+	if let Some(pcr) = pcr {
+		p[6..12].copy_from_slice(&super::schedule::pcr_field(pcr));
+	}
+	p
 }
 
 /// PES header bytes ahead of the optional region: start code, stream id and packet length.

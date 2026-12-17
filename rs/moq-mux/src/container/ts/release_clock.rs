@@ -33,6 +33,8 @@ pub(super) struct Clock {
 	samples: VecDeque<Sample>,
 	last: Option<(u16, u64, Sample)>,
 	last_micros: Option<u64>,
+	/// The PID and value of the first PCR sampled.
+	first_pcr: Option<(u16, u64)>,
 	pending: VecDeque<(u64, Timed)>,
 	ready: VecDeque<Timed>,
 	pending_bytes: u64,
@@ -279,7 +281,13 @@ impl Clock {
 		Ok(())
 	}
 
+	/// The PID and value of the first PCR the packets carry, read before any run is timed.
+	pub(super) fn first_pcr(&self) -> Option<(u16, u64)> {
+		self.first_pcr
+	}
+
 	fn sample(&mut self, pid: u16, raw: u64, at: u64) -> crate::Result<()> {
+		self.first_pcr.get_or_insert((pid, raw));
 		let flagged = std::mem::take(&mut self.pending_break);
 		let mut ticks = raw;
 		if let Some((last_pid, last_raw, last)) = self.last {
@@ -406,6 +414,6 @@ fn unknown_pcr_pid(when: &str) -> crate::Error {
 	.into()
 }
 
-fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
+pub(super) fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
 	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
 }

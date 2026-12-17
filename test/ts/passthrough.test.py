@@ -73,6 +73,51 @@ class Place(unittest.TestCase):
         with self.assertRaises(passthrough.Mismatch):
             passthrough.place(SOURCE, [packet(0x200, n) for n in range(20)])
 
+    def test_seam_packets_declaring_a_stitch_are_taken_out(self):
+        # Each flags the counter its PID's next packet continues: one less for a payload packet.
+        capture = SOURCE[:60] + [seam(0x100, after(0x100) - 1), seam(0x1ABC, after(0x1ABC) - 1)] + SOURCE[120:]
+        placement = passthrough.place(SOURCE, capture, seams=True)
+        self.assertEqual((placement.gaps, placement.seams), ([(60, 60)], 2))
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(SOURCE, capture)
+
+    def test_a_seam_flag_set_in_place_is_cleared(self):
+        # The clock packet's own adaptation field takes the flag; the table, with none, a packet.
+        first = interval(120)
+        capture = PROGRAM[: interval(100)] + [seam(0, after_in(PROGRAM, first, 0) - 1)]
+        capture += [flag(PROGRAM[first])] + PROGRAM[first + 1 :]
+        placement = passthrough.place(PROGRAM, capture, seams=True)
+        self.assertEqual(
+            (placement.gaps, placement.seams, placement.flagged), ([(interval(100), first - interval(100))], 1, 1)
+        )
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(PROGRAM, capture)
+
+    def test_a_seam_packet_off_its_pids_counter_fails(self):
+        capture = SOURCE[:60] + [seam(0x100, after(0x100))] + SOURCE[120:]
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(SOURCE, capture, seams=True)
+
+
+def after(pid):
+    """The counter of the first packet on `pid` from source packet 120 on."""
+    return after_in(SOURCE, 120, pid)
+
+
+def after_in(source, start, pid):
+    """The counter of the first packet on `pid` in `source` from packet `start` on."""
+    return next(p[3] & 0x0F for p in source[start:] if passthrough.pid(p) == pid)
+
+
+def flag(pkt):
+    """The packet with discontinuity_indicator set in its adaptation field."""
+    return pkt[:5] + bytes([pkt[5] | 0x80]) + pkt[6:]
+
+
+def seam(pid, n):
+    """An adaptation-only packet on `pid` flagging a break under counter `n`."""
+    return bytes([0x47, pid >> 8, pid & 0xFF, 0x20 | n & 0x0F, 183, 0x80]) + b"\xff" * 182
+
 
 def section_packet(pid, table_id, body, n):
     """A packet starting a PSI section, `n` in its stuffing so no two are equal."""
