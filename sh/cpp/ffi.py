@@ -203,9 +203,13 @@ def notices(directory, output):
     # An input of a release from before they were staged gets them regenerated from its
     # tag, but only if the tag is the commit its manifest says it was built from.
     source = ["--from-tag", "--source", manifest["source"]] if manifest.get("source") else []
+    # Resolve bash on PATH: Windows' CreateProcess finds System32's WSL bash.exe first.
+    bash = shutil.which("bash")
+    if bash is None:
+        raise FileNotFoundError("bash is not on PATH")
     subprocess.run(
         [
-            "bash",
+            bash,
             NOTICES,
             "collect",
             "--version",
