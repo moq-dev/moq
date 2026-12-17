@@ -2432,11 +2432,20 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_spurious_loss();
 		}
 
+		// Whether it first shows the peer validated the path, which may take over from those that
+		// idled out once the ACK is handled. Checked against the ranges, not what is newly
+		// acknowledged, so a late ACK of a response declared lost still counts.
+		let response_heard =
+			space == SpaceId::Data && R::many(self).is_some_and(|conn| conn.responses_acked(R::id(path), &ack));
+
 		let p = &self.paths[path];
 		let mut newly_acked = crate::range_set::ArrayRangeSet::new();
 		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
+			if response_heard && let Some(conn) = R::many(self) {
+				conn.on_response_heard(now, R::id(path));
+			}
 			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
 			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
 			// sent history before their ACKs return, while each new one pushes the PTO back.
@@ -2559,6 +2568,9 @@ impl<R: Route> Conn<R> {
 			&& let Some(conn) = R::many(self)
 		{
 			conn.on_path_up(now, R::id(path));
+		}
+		if response_heard && let Some(conn) = R::many(self) {
+			conn.on_response_heard(now, R::id(path));
 		}
 
 		// Explicit congestion notification
@@ -5252,6 +5264,7 @@ impl<R: Route> Conn<R> {
 		{
 			sent.non_retransmits = true;
 			sent.requires_padding = true;
+			p.route.on_response_sent(pn);
 			trace!("PATH_RESPONSE {:08x}", token);
 			buf.write(frame::FrameType::PATH_RESPONSE);
 			buf.write(token);

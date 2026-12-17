@@ -334,6 +334,8 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn on_sent(&mut self, now: Instant);
 	/// The peer acknowledged a 1-RTT packet on the path it had not before
 	fn on_acked(&mut self);
+	/// 1-RTT packet `pn` carries a PATH_RESPONSE on the path
+	fn on_response_sent(&mut self, pn: u64);
 	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on
 	/// the path left, if the route counts a probe timeout that decides whether it went silent from it
 	fn unacked_since(&self) -> Option<Instant>;
@@ -378,6 +380,9 @@ impl PathState for () {
 
 	#[inline(always)]
 	fn on_acked(&mut self) {}
+
+	#[inline(always)]
+	fn on_response_sent(&mut self, _: u64) {}
 
 	#[inline(always)]
 	fn unacked_since(&self) -> Option<Instant> {
