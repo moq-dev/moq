@@ -23,7 +23,7 @@ use std::{
 	marker::PhantomData,
 	panic::Location,
 	path::{Path, PathBuf},
-	process::Command,
+	process::{Command, ExitStatus},
 	sync::Arc,
 };
 
@@ -225,7 +225,8 @@ where
 	/// # Panics
 	///
 	/// When the case fails, printing a command that replays it, or when the two runs
-	/// differ, naming the first difference; either keeps the case's files. Also when a
+	/// differ, naming the first difference and each failed replica's status and log
+	/// ending; either keeps the case's files. Also when a
 	/// process cannot start or its files cannot be written or read.
 	pub fn run(&self, seed: u64, input: &I) -> O {
 		let config = Config::from_env();
@@ -281,7 +282,7 @@ where
 				(out, child)
 			})
 			.collect();
-		let replicas: Vec<(PathBuf, std::process::ExitStatus)> = replicas
+		let replicas: Vec<(PathBuf, ExitStatus)> = replicas
 			.into_iter()
 			.map(|(out, mut child)| {
 				let status = child.wait().expect("wait for a replica");
@@ -297,17 +298,17 @@ where
 		if let Some(difference) = diverge(a, b, [status.success(), other.success()]) {
 			panic!(
 				"kio::clock::sim::Replay: two fresh-process runs of one case diverged {difference}; its files are kept \
-				 in {}; replay one with\n{command}",
-				kept.display()
+				 in {}; replay one with\n{command}{}",
+				kept.display(),
+				failures(&replicas)
 			);
 		}
 		if !status.success() {
-			let text = std::fs::read_to_string(a.join("log")).unwrap_or_default();
 			panic!(
 				"kio::clock::sim::Replay: the case failed ({status}) the same way in both fresh-process runs; its \
 				 files are kept in {}; replay it with\n{command}\nreplica a's log ends:\n{}",
 				kept.display(),
-				ending(&text)
+				log_ending(a)
 			);
 		}
 		let output = a.join("output.json");
@@ -411,6 +412,26 @@ fn ending(log: &str) -> String {
 	}
 	let lines: Vec<&str> = log.lines().collect();
 	lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n")
+}
+
+/// The end of the log in replica directory `dir`, as [`ending`] picks it.
+fn log_ending(dir: &Path) -> String {
+	match std::fs::read(dir.join("log")) {
+		Ok(log) => ending(&String::from_utf8_lossy(&log)),
+		Err(err) => format!("(unreadable: {err})"),
+	}
+}
+
+/// Each failed replica's status and log ending, which a divergence report appends: a
+/// replica that fails for a reason of its own, such as a full disk, diverges first, and
+/// only its log names the cause.
+fn failures(replicas: &[(PathBuf, ExitStatus)]) -> String {
+	REPLICAS
+		.iter()
+		.zip(replicas)
+		.filter(|(_, (_, status))| !status.success())
+		.map(|(name, (dir, status))| format!("\nreplica {name} failed ({status}); its log ends:\n{}", log_ending(dir)))
+		.collect()
 }
 
 /// A panic's message, when it has one.
@@ -517,4 +538,83 @@ fn read(path: &Path) -> Vec<u8> {
 
 fn write(path: &Path, contents: &[u8]) {
 	std::fs::write(path, contents).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+}
+
+// The fixtures build exit statuses from raw wait statuses, as only Unix spells them.
+#[cfg(all(test, unix))]
+mod tests {
+	use std::os::unix::process::ExitStatusExt;
+
+	use super::*;
+
+	/// A replica directory holding `trace` and, when given, `log`.
+	fn replica(root: &Path, name: &str, trace: &str, log: Option<&str>) -> PathBuf {
+		let dir = root.join(name);
+		std::fs::create_dir(&dir).unwrap();
+		write(&dir.join("trace"), trace.as_bytes());
+		if let Some(log) = log {
+			write(&dir.join("log"), log.as_bytes());
+		}
+		dir
+	}
+
+	/// Replica a fails writing its trace: the panic's cleanup wakes a task where b goes on to
+	/// its next probe. The report names that first trace difference, then a's status and the
+	/// end of its log, which alone says why.
+	#[test]
+	fn a_divergence_carries_the_failed_replica_log() {
+		let root = tempfile::tempdir().unwrap();
+		let shared = "spawn 1 src/probe.rs:10:5\npoll 1\nprobe 1\nspawn 2 src/cleanup.rs:20:9\npoll 2\n";
+		let noise: String = (0..LOG_TAIL * 2).map(|line| format!("noise {line}\n")).collect();
+		let log = format!(
+			"{noise}kio::clock::sim::Replay: the case made at src/test.rs:1:1 panicked: write a kio::clock::sim \
+			 replay trace: No space left on device (os error 28)\n"
+		);
+		let a = replica(root.path(), "a", &format!("{shared}wake 2\nwake 2\n"), Some(&log));
+		let b = replica(root.path(), "b", &format!("{shared}poll 1\nprobe 1\n"), Some("noise\n"));
+		let replicas = [(a, ExitStatus::from_raw(101 << 8)), (b, ExitStatus::from_raw(0))];
+
+		let [(a, _), (b, _)] = &replicas;
+		assert_eq!(
+			diverge(a, b, [false, true]).as_deref(),
+			Some(
+				"at trace line 6: `wake 2` (the task spawned at src/cleanup.rs:20:9) against `poll 1` (the task \
+				 spawned at src/probe.rs:10:5)"
+			)
+		);
+		let failures = failures(&replicas);
+		assert!(
+			failures
+				.starts_with("\nreplica a failed (exit status: 101); its log ends:\nkio::clock::sim::Replay: the case"),
+			"{failures}"
+		);
+		assert!(failures.contains("No space left on device"), "{failures}");
+		assert!(!failures.contains("noise"), "{failures}");
+		assert!(!failures.contains("replica b"), "{failures}");
+	}
+
+	/// A replica killed before its closing report still shows its status and last lines,
+	/// and one whose log is gone says so.
+	#[test]
+	fn a_failure_without_a_report_shows_a_bounded_tail() {
+		let root = tempfile::tempdir().unwrap();
+		let log: String = (0..LOG_TAIL * 2).map(|line| format!("line {line}\n")).collect();
+		let a = replica(root.path(), "a", "", Some(&log));
+		let b = replica(root.path(), "b", "", None);
+		let failures = failures(&[(a, ExitStatus::from_raw(9)), (b, ExitStatus::from_raw(101 << 8))]);
+		let first = format!("line {LOG_TAIL}\n");
+		let tail: String = (LOG_TAIL..LOG_TAIL * 2).map(|line| format!("line {line}\n")).collect();
+		assert!(
+			failures.starts_with(&format!(
+				"\nreplica a failed (signal: 9 (SIGKILL)); its log ends:\n{first}"
+			)),
+			"{failures}"
+		);
+		assert!(failures.contains(tail.trim_end()), "{failures}");
+		assert!(!failures.contains(&format!("line {}\n", LOG_TAIL - 1)), "{failures}");
+		assert!(
+			failures.contains("\nreplica b failed (exit status: 101); its log ends:\n(unreadable: "),
+			"{failures}"
+		);
+	}
 }
