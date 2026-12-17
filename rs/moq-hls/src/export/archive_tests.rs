@@ -570,8 +570,6 @@ async fn a_fallback_interval_exports_a_recording_without_one() {
 	added.sort();
 	assert_eq!(added, ["1080p", "360p", "audio"]);
 
-	let master = replay.broadcaster.master_playlist(None);
-	assert!(master.contains("video/1080p/media.m3u8") && master.contains("audio/audio/media.m3u8"));
 	for (kind, name) in [(Kind::Video, "1080p"), (Kind::Video, "360p"), (Kind::Audio, "audio")] {
 		let tag = replay.rendition(kind, name).tag().to_string();
 		let playlist = replay
@@ -585,7 +583,9 @@ async fn a_fallback_interval_exports_a_recording_without_one() {
 		}
 		let media = replay.rendition(kind, name).listed_segment(2).await.unwrap().unwrap();
 		assert_eq!(&media[4..8], b"moof");
-	}
+	} // Every rendition has indexed the whole recording by now.
+	let master = replay.broadcaster.master_playlist(None);
+	assert!(master.contains("video/1080p/media.m3u8") && master.contains("audio/audio/media.m3u8"));
 }
 
 /// A catalog that declares its join interval keeps it over the fallback.

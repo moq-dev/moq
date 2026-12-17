@@ -182,10 +182,11 @@ pub struct Config {
 	///
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
 	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
-	/// where no other edge has to agree. A catalog that declares an interval before any rendition is
-	/// numbered keeps it; once a broadcaster numbers a rendition or include on this one, it keeps
-	/// this grid for its life, whatever the catalog declares later, so no player's segment
-	/// numbering shifts. Zero fails the export with [`InvalidFallbackInterval`](crate::Error::InvalidFallbackInterval).
+	/// where no other edge has to agree. With it set, the first grid a broadcaster numbers any
+	/// rendition on, its own or an include's, is kept for its life: the interval the catalog
+	/// declared by then, or else this one. A later catalog declaring another is ignored with a
+	/// warning, so no player's segment numbering shifts. Zero fails the export with
+	/// [`InvalidFallbackInterval`](crate::Error::InvalidFallbackInterval).
 	pub fallback_interval: Option<Duration>,
 }
 
@@ -356,9 +357,8 @@ impl Broadcaster {
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let renditions = renditions::Producer::new(config.window, spawner.clone());
 		let grid = match config.fallback_interval {
-			None => Ok(Grid::Declared),
 			Some(Duration::ZERO) => Err(crate::Error::InvalidFallbackInterval),
-			Some(interval) => Ok(Grid::Fallback(interval)),
+			fallback => Ok(Grid::new(fallback)),
 		};
 		let (include, watcher) = match grid {
 			Err(err) => {
@@ -367,7 +367,8 @@ impl Broadcaster {
 				(None, None)
 			}
 			Ok(grid) => {
-				let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
+				let include = includes
+					.map(|sources| include::Producer::new(sources, config.window, grid.clone(), spawner.clone()));
 				// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 				// standing catalog subscription stops when nobody's serving from this broadcaster.
 				let watcher = spawner.lead(WatchCatalog::new(
@@ -749,35 +750,48 @@ enum Role {
 	},
 	/// A broadcast included in a root broadcast. Its renditions take the root catalog's
 	/// `sync`, so they share the root's timeline and grid whatever the include declares.
-	Include(kio::Consumer<hang::catalog::Timeline>),
+	Include {
+		root: kio::Consumer<hang::catalog::Timeline>,
+		grid: Grid,
+	},
 }
 
-/// The join interval a root broadcast numbers its segments on (see [`Config::fallback_interval`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Grid {
-	/// The catalog's declared `sync.interval`, if any.
+/// The join interval a root broadcast and its includes number segments on (see
+/// [`Config::fallback_interval`]), shared by their catalog watchers so whichever numbers a
+/// rendition first pins it for all.
+#[derive(Clone)]
+struct Grid(Arc<Mutex<Interval>>);
+
+enum Interval {
+	/// The root catalog's declared `sync.interval`, if any.
 	Declared,
-	/// The catalog's declared interval, or this one while it declares none and nothing was
-	/// numbered on it yet.
+	/// The root catalog's declared interval, or this one while it declares none, until a
+	/// rendition is numbered on either.
 	Fallback(Duration),
-	/// This one for good, since a rendition or include was numbered on it. `warned` once a
-	/// catalog declared another, so a republish does not repeat the warning.
+	/// The interval a rendition was numbered on, for good. `warned` once a catalog declared
+	/// another, so a republish does not repeat the warning.
 	Pinned { interval: Duration, warned: bool },
 }
 
 impl Grid {
-	/// The interval to number segments on for a catalog declaring `declared`.
-	fn resolve(&mut self, declared: Option<Duration>) -> Option<Duration> {
-		match self {
-			Self::Declared => declared,
-			Self::Fallback(interval) => declared.or(Some(*interval)),
-			Self::Pinned { interval, warned } => {
+	fn new(fallback: Option<Duration>) -> Self {
+		Self(Arc::new(Mutex::new(
+			fallback.map_or(Interval::Declared, Interval::Fallback),
+		)))
+	}
+
+	/// The interval to number segments on for a root catalog declaring `declared`.
+	fn resolve(&self, declared: Option<Duration>) -> Option<Duration> {
+		match &mut *self.0.lock().unwrap() {
+			Interval::Declared => declared,
+			Interval::Fallback(fallback) => declared.or(Some(*fallback)),
+			Interval::Pinned { interval, warned } => {
 				if !*warned && declared.is_some_and(|declared| declared != *interval) {
 					*warned = true;
 					tracing::warn!(
 						?declared,
-						fallback = ?interval,
-						"keeping the fallback sync interval segments were numbered on"
+						kept = ?interval,
+						"keeping the sync interval segments were numbered on"
 					);
 				}
 				Some(*interval)
@@ -785,10 +799,11 @@ impl Grid {
 		}
 	}
 
-	/// Keep the fallback for good once a catalog declaring `declared` was numbered on it.
-	fn pin(&mut self, declared: Option<Duration>) {
-		if let (Self::Fallback(interval), None) = (*self, declared) {
-			*self = Self::Pinned {
+	/// Keep `interval` for good, since a rendition was numbered on it.
+	fn numbered(&self, interval: Option<Duration>) {
+		let mut state = self.0.lock().unwrap();
+		if let (Interval::Fallback(_), Some(interval)) = (&*state, interval) {
+			*state = Interval::Pinned {
 				interval,
 				warned: false,
 			};
@@ -867,7 +882,7 @@ impl WatchCatalog {
 				err.into()
 			}));
 		}
-		if let (Role::Include(root), Some(catalog)) = (&self.role, &latest)
+		if let (Role::Include { root, .. }, Some(catalog)) = (&self.role, &latest)
 			&& let Poll::Ready(Ok(())) = root.poll(waiter, |sync| match **sync != catalog.sync {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
@@ -879,24 +894,25 @@ impl WatchCatalog {
 
 	/// Reconcile the renditions with `catalog`.
 	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
-		let declared = catalog.sync.interval;
-		match &mut self.role {
+		let grid = match &self.role {
 			Role::Root { include, grid } => {
-				catalog.sync.interval = grid.resolve(declared);
+				catalog.sync.interval = grid.resolve(catalog.sync.interval);
 				if let Some(include) = include {
 					include.sync(&self.source, &catalog);
 				}
+				grid
 			}
-			Role::Include(root) => catalog.sync = *root.read(),
+			Role::Include { root, grid } => {
+				catalog.sync = *root.read();
+				grid
+			}
+		};
+		// A catalog that numbers nothing, such as one listing no media yet, leaves a later
+		// declaration free to take over.
+		if self.renditions.sync(&self.source, &catalog) {
+			grid.numbered(catalog.sync.interval);
 		}
-		self.renditions.sync(&self.source, &catalog);
-		// A metadata-only catalog numbers nothing, so a later declaration can still take over.
-		if let Role::Root { include, grid } = &mut self.role
-			&& (!self.renditions.is_empty() || include.is_some() && !catalog.include.is_empty())
-		{
-			grid.pin(declared);
-		}
-		if let (Role::Include(_), Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
+		if let (Role::Include { .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
 			*latest = Some(catalog);
 		}
 	}

@@ -64,8 +64,9 @@ impl Discontinuities {
 /// A change to the rendition set, yielded by [`Consumer::next`].
 #[non_exhaustive]
 pub enum Event {
-	/// A rendition appeared, once the catalog declares its join interval (or was reconfigured: a
-	/// `Removed` for the old one precedes it).
+	/// A rendition appeared, once the catalog declares its join interval or
+	/// [`Config::fallback_interval`](super::Config::fallback_interval) supplies one (or was
+	/// reconfigured: a `Removed` for the old one precedes it).
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
 	Removed {
@@ -761,12 +762,13 @@ impl Producer {
 		}
 	}
 
-	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
+	/// Returns whether it numbered a new rendition on the catalog's interval.
+	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
 		let clock = catalog.sync.clock;
 		let interval = catalog.sync.interval;
 
 		let Ok(mut current) = self.state.write() else {
-			return;
+			return false;
 		};
 		current.sync = Some(catalog.sync);
 
@@ -858,7 +860,9 @@ impl Producer {
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
-		for rendition in self.register(added) {
+		let added = self.register(added);
+		let numbered = !added.is_empty();
+		for rendition in added {
 			current
 				.renditions
 				.insert((rendition.kind, rendition.name.clone()), rendition);
@@ -885,6 +889,7 @@ impl Producer {
 		} else if !removed.is_empty() {
 			current.emptied = Some((removed, audio));
 		}
+		numbered
 	}
 }
 
