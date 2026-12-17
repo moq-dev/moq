@@ -235,8 +235,6 @@ async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 	assert_eq!(monitor.observed_address(), None);
 
 	fail(&reconnect).await;
-	assert!(proxy.sources.try_recv().is_err(), "one failed dial changed the port");
-	fail(&reconnect).await;
 	let second = socket_step(proxy.sources.recv()).await.unwrap();
 	assert_ne!(first.port(), second.port());
 	socket_step(reconnected(&reconnect)).await;
@@ -264,27 +262,30 @@ async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 	drop((healthy, reconnect));
 }
 
+/// Only a failed dial moves the port: a session that ends while its flow still works redials
+/// from the same one.
 #[tokio::test(start_paused = true)]
-async fn a_successful_dial_resets_the_failure_count() {
+async fn a_dropped_session_keeps_its_port() {
 	let (peer, mut sessions) = peer().await;
 	let client = client("127.0.0.1:0".parse().unwrap());
 	let mut proxy = proxy(peer).await;
 	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	let first = socket_step(proxy.sources.recv()).await.unwrap();
+	socket_step(proxy.sources.recv()).await.unwrap();
 	let (_, mut session) = socket_step(sessions.recv()).await.unwrap();
 
-	// One failed walk each time, so only a count the session in between failed to reset
-	// reaches the second failure that moves to a fresh port.
 	for _ in 0..2 {
-		drop_flow(&proxy, first, session, &reconnect).await;
-		fail(&reconnect).await;
-		proxy.blocked.lock().unwrap().remove(&first);
+		// Past the healthy bar, so the end is retried rather than ending the loop.
+		tokio::time::advance(Duration::from_secs(1)).await;
+		let monitor = reconnect.monitor();
+		let revision = monitor.state().revision;
+		drop(session);
+		socket_step(monitor.state_changed(revision)).await.unwrap();
 		socket_step(reconnected(&reconnect)).await;
 		(_, session) = socket_step(sessions.recv()).await.unwrap();
 	}
 	assert!(
 		proxy.sources.try_recv().is_err(),
-		"success did not reset the failed-dial count"
+		"a redial that never failed moved the port"
 	);
 	assert_eq!(reconnect.connects(), 3);
 	drop(session);

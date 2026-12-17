@@ -90,7 +90,7 @@ fn auth_error(err: &Error) -> moq_net::Error {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Backoff {
-	/// Delay before the first reconnect attempt. Defaults to 1s; zero retries at once.
+	/// Delay before the first reconnect attempt. Defaults to 200ms; zero retries at once.
 	///
 	/// Later delays grow from it, so zero turns retry waiting off entirely: an immediate
 	/// close still counts as a failed attempt and spends the timeout.
@@ -1634,9 +1634,9 @@ impl Connection {
 		// establish, published only once it does, so a refused session never shows as connected.
 		let mut pending = None;
 		let mut timer: Option<kio::clock::Sleep> = None;
-		// Consecutive walks that failed since the last session, and whether a dial failed
-		// since then, which tells a failed walk from a session that ended too soon.
-		let (mut failed_walks, mut dial_failed) = (0, false);
+		// Whether a dial failed since the last session, which tells a failed walk from a
+		// session that ended too soon.
+		let mut dial_failed = false;
 
 		loop {
 			let action = kio::wait(|waiter| {
@@ -1649,7 +1649,7 @@ impl Connection {
 							Ok(crate::client::Dialed { session, info }) => {
 								let transport = info.transport;
 								tracing::info!(peer = %Endpoint(&url), %transport, "connected");
-								(failed_walks, dial_failed) = (0, false);
+								dial_failed = false;
 								pending = Some(info);
 								policy.connected(kio::clock::now(), session);
 								if client.on_fallback(&url, transport) {
@@ -1784,21 +1784,16 @@ impl Connection {
 				Action::Offline(None) => {}
 				Action::Retrying(err) => {
 					shared.retrying(&err);
-					// A failed walk of a QUIC peer: retry one transient failure on the same
-					// socket, then try another flow before the next walk. Only a retry window
-					// that allows a third walk gets there: a black-holed handshake outlasts the
-					// default window after the first walk.
-					if std::mem::take(&mut dial_failed) && policy.targets().iter().any(|addr| quic_scheme(addr.url())) {
-						failed_walks += 1;
-						if failed_walks >= 2 {
-							match client.fresh_port() {
-								Ok(()) => failed_walks = 0,
-								// The old flow may have recovered, so dial it anyway. The count
-								// stays at the threshold, so the next failed walk retries the
-								// allocation.
-								Err(err) => tracing::warn!(%err, "no fresh UDP port; redialing from the old one"),
-							}
-						}
+					// A failed walk of a QUIC peer: a NAT or path that wedged its flow drops every
+					// later packet on it too, so the next walk leaves from another. A failure that
+					// was transient costs only the new port.
+					if std::mem::take(&mut dial_failed)
+						&& policy.targets().iter().any(|addr| quic_scheme(addr.url()))
+						&& let Err(err) = client.fresh_port()
+					{
+						// The old flow may have recovered, so dial it anyway; the next failed walk
+						// retries the allocation.
+						tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
 					}
 				}
 				// The terminal snapshot does the offline bookkeeping, so a watcher never sees a

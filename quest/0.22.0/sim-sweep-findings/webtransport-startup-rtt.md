@@ -15,10 +15,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Tune QUIC startup defaults and reconnect recovery in moq-tokio, kuic, and moq-net](/quest/0.22.x/quic-startup-reconnect-tuning.md) - open PR #11579 also edits `rs/moq-tokio/tests/integration/sim_client.rs`
-
 ## Closes
 
 - [#12056](https://github.com/moq-dev/moq/issues/12056)

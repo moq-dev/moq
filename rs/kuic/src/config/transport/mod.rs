@@ -103,7 +103,11 @@ pub struct Config {
 	/// as a factor of RTT. Defaults to 9/8.
 	pub(crate) time_threshold: f32,
 
-	/// The RTT used before an RTT sample is taken, 333ms by default as RFC 9002 recommends
+	/// The RTT used before an RTT sample is taken, 100ms by default.
+	///
+	/// RFC 9002 recommends 333ms, which leaves a client whose first Initial is lost waiting 999ms
+	/// for its first probe; 100ms, as Chrome's QUICHE uses, probes at 300ms. A path slower than
+	/// that costs one duplicate Initial before its first RTT sample.
 	pub(crate) initial_rtt: Duration,
 
 	/// Number of consecutive PTOs after which the network is considered to be experiencing
@@ -357,7 +361,8 @@ impl Default for Config {
 
 			packet_threshold: 3,
 			time_threshold: 9.0 / 8.0,
-			initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+			// Not RFC 9002's 333ms: see the field. Distinct from EXPECTED_RTT, which tunes windows.
+			initial_rtt: Duration::from_millis(100),
 			persistent_congestion_threshold: 3,
 			initial_mtu: INITIAL_MTU,
 			min_mtu: INITIAL_MTU,

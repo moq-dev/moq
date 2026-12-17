@@ -925,6 +925,20 @@ impl RttEstimator {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 	}
 
+	/// The [`Self::pto_base`] a path validation waits three of (RFC 9000 section 8.2.4)
+	///
+	/// With no RTT sample, it is floored at what RFC 9002's 333 ms `kInitialRtt` gives: the lower
+	/// configured initial RTT is there to hasten a lost first Initial's probe, not to give up on a
+	/// slow new path sooner. A sampled path, such as one a NAT rebinding kept, is trusted.
+	pub(super) fn validation_pto_base(&self) -> Duration {
+		/// The probe timeout RFC 9002's 333 ms initial RTT gives: 333 ms plus four times its half
+		const RFC_INITIAL_PTO: Duration = Duration::from_millis(999);
+		match self.smoothed {
+			Some(_) => self.pto_base(),
+			None => self.pto_base().max(RFC_INITIAL_PTO),
+		}
+	}
+
 	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
 	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]

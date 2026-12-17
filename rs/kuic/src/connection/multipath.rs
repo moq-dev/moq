@@ -976,9 +976,9 @@ impl Conn<Many> {
 		if !self.sends_on(id) {
 			return;
 		}
+		let timeout = self.validation_window(id);
 		let path = &mut self.paths[id];
-		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
-		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		path.timers.set(PathTimer::PathValidation, now.saturating_add(timeout));
 		path.route.heard = now;
 		self.route.others_owe = true;
 		self.reset_path_idle(now, id);
@@ -1334,6 +1334,11 @@ impl Conn<Many> {
 		}
 		match &mut p.route.lifecycle {
 			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
+				// An unsampled path can have a longer validation window than its idle timeout.
+				if let Some(deadline) = p.timers.get(PathTimer::PathValidation).filter(|&at| at > now) {
+					*idle = Idle::At(deadline);
+					return;
+				}
 				*idle = Idle::Expired;
 				trace!(%path, "path idle");
 				self.on_path_idle(now, path);

@@ -191,7 +191,10 @@ impl Signer<Url, Failed, Signature, bool> for World {
 	fn urls(&self) -> Option<&Urls<Url>> {
 		(self.mode != Mode::Direct).then_some(&Urls::TARGET)
 	}
-	fn jitter(delay: Duration) -> Duration {
+	fn probe_jitter(delay: Duration) -> Duration {
+		delay
+	}
+	fn retry_jitter(delay: Duration) -> Duration {
 		delay
 	}
 	fn ended(&self) -> Option<Error> {

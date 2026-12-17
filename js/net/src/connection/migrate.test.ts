@@ -535,12 +535,12 @@ test.each([
 
 	try {
 		// The first move is a healthy migration. Every return after it is a loop that waits out
-		// the jittered backoff, between half and all of a delay that escalates to the cap.
+		// the jittered backoff, between a quarter and all of a delay that escalates to the cap.
 		const delays = [0, 10, 40, 160, 640, 1000, 1000];
 		for (const [hop, delay] of delays.entries()) {
 			const other = await bounce(clock, reload, dials, hop, rotate);
 			const waited = await elapse(clock, () => dials.length === hop + 2);
-			expect(waited, `hop ${hop}`).toBeGreaterThanOrEqual(delay / 2);
+			expect(waited, `hop ${hop}`).toBeGreaterThanOrEqual(delay / 4);
 			expect(waited, `hop ${hop}`).toBeLessThanOrEqual(delay);
 			// The ping-pong is a loop to slow down, not a failure: the redirects are honoured.
 			expect(dials[hop + 1]?.url).toBe(other);

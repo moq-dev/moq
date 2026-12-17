@@ -8862,7 +8862,7 @@ async fn client_reconnects_and_resumes_announcements() {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
 		consume: Some(client_origin.clone()),
-		// Fast retries so the test doesn't wait out the default 1s backoff.
+		// Fast retries so the test doesn't wait out the default backoff.
 		backoff: fast_backoff(),
 		..Default::default()
 	})
