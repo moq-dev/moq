@@ -4535,6 +4535,94 @@ impl Unstarted {
 			_ => resolved.start,
 		}
 	}
+
+	/// Where it starts once resolved to `resolved` on `track`, which `placer` places, with
+	/// delivery starting as `delivery` says: `None` for no group there. The one rule for a range
+	/// the SUBSCRIBE carried and one an update added, so both get the same answer from the same
+	/// state. Pending while it waits on where the copy's feed starts, unless `finished`.
+	///
+	/// A live join starts at the history this hop vouches for from where it was placed, even
+	/// past groups its max expired, which delivery names as old, so a wider max reads them
+	/// later; that may be below where delivery starts, since a relay serves first the groups it
+	/// holds, before those the join is owed arrive, and delivery then starts there too. On the
+	/// track's own publisher, whose groups are the source's answer, any other range starts where
+	/// the source does (see [`track::Subscriber::source_start`]), so a relay's fill reaching back
+	/// past its live join is served the history the source still keeps, and one in which no group
+	/// will start has none. Elsewhere, a time lookup or a range a copy placed as its upstream answered starts
+	/// where it was placed; one reaching back there starts where the copy's feed does, once the
+	/// copy knows; and any other starts no earlier than delivery.
+	fn start(
+		&self,
+		track: &mut track::Subscriber,
+		placer: Placer,
+		resolved: &track::Resolved,
+		delivery: DeliveryStart,
+		finished: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<u64>> {
+		let from = delivery.at();
+		let start = match placer {
+			_ if self.joins => Some(track.join_start(resolved.start, Duration::MAX)),
+			Placer::Source => match track.source_start(resolved.start, self.reach(resolved), resolved.end, waiter) {
+				SourceStart::Empty => None,
+				SourceStart::Named(at) => Some(at),
+				// A bounded range in a pause starts at the preceding End even when it also
+				// includes a later group.
+				SourceStart::At { floor, .. } if self.history() => Some(floor.max(self.reach(resolved))),
+				// Never below the floor, as a delivery an earlier range lowered would put it, nor
+				// below a delivery resolving with it in view, which passed every group below it
+				// that it can't serve. Below one that started before it was asked, at what the
+				// handler restores or the first group held there.
+				SourceStart::At { floor, first } => {
+					let start = floor.max(from);
+					Some(match delivery {
+						DeliveryStart::Resolving(_) => start,
+						DeliveryStart::Started(_) => first.map_or(start, |first| first.min(start)),
+					})
+				}
+			},
+			_ if resolved.floored && (self.history() || matches!(placer, Placer::Upstream(_))) => Some(resolved.start),
+			Placer::Upstream(feed) => match feed {
+				Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
+				Poll::Pending if finished => Some(resolved.start.max(from)),
+				Poll::Pending => return Poll::Pending,
+			},
+			Placer::Held => Some(resolved.start.max(from)),
+		};
+		Poll::Ready(start.filter(|start| resolved.end.is_none_or(|end| end > *start)))
+	}
+}
+
+/// Where delivery starts, as a lite-07 range being answered sees it (see [`Unstarted::start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryStart {
+	/// At this key, resolving now with the range in view: it starts no lower than every group
+	/// held below it that delivery can't serve, given up or stale, which it passed over.
+	Resolving(u64),
+	/// At this key, since before the range was asked, which may still reach below it.
+	Started(u64),
+}
+
+impl DeliveryStart {
+	fn at(self) -> u64 {
+		match self {
+			Self::Resolving(at) | Self::Started(at) => at,
+		}
+	}
+}
+
+/// What places a lite-07 range on the copy a run reads, which decides where it starts (see
+/// [`Unstarted::start`]).
+#[derive(Clone, Copy, Debug)]
+enum Placer {
+	/// The track's own publisher's copy, which holds every group it produced and still keeps.
+	Source,
+	/// A relay's copy placing each range only where its upstream would (see
+	/// [`TrackRun::per_range`]), with where its feed starts, polled once per batch of answers
+	/// (see [`track::Subscriber::poll_start`]).
+	Upstream(Poll<Option<u64>>),
+	/// Any other copy, placing ranges from whatever groups it holds.
+	Held,
 }
 
 /// Lite-07 ranges whose start or end may still resolve, by Range ID, each due
@@ -5233,7 +5321,6 @@ impl TrackRun {
 			return Ok(false);
 		}
 		let largest = self.settled_largest(finished, waiter);
-		let per_range = self.per_range(waiter);
 		let ranges = self.answer.ranges().expect("lite-07");
 		if finished {
 			ranges.due.extend(ranges.waiting.keys().copied());
@@ -5243,14 +5330,20 @@ impl TrackRun {
 		if largest != lite::Edge::Unknown {
 			ranges.due.append(&mut ranges.edge);
 		}
-		if !ranges.feed.is_empty() && (!per_range || self.track.poll_start(waiter).is_ready()) {
+		// Placed only once some range may be answered: polling an upstream copy's feed can walk
+		// every group it holds.
+		if ranges.due.is_empty() && ranges.feed.is_empty() {
+			return Ok(false);
+		}
+		let placer = self.placer(waiter);
+		let ranges = self.answer.ranges().expect("lite-07");
+		if !ranges.feed.is_empty() && !matches!(placer, Placer::Upstream(Poll::Pending)) {
 			ranges.due.append(&mut ranges.feed);
 		}
 		if ranges.due.is_empty() {
 			return Ok(false);
 		}
 		let ids = std::mem::take(&mut ranges.due);
-		let own = !per_range && self.track.reads_source(waiter);
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let mut answers = Vec::new();
 		let mut lowest = from;
@@ -5267,55 +5360,13 @@ impl TrackRun {
 			}
 			let start = match resolved {
 				Some(resolved) => {
-					// A live join placed behind where delivery started, further from the live edge
-					// than the first ranges, starts at the history this hop vouches for from where it
-					// was placed, even past groups its max expired, which delivery names as old, so a
-					// wider max reads them later. So it does even once pinned there: the subscriber
-					// reads its answer as the join's start, so its groups from there are owed, and
-					// delivery now starts there too.
-					// So does a range naming a group on a copy that places it as its upstream
-					// answered. One reaching back there starts where the copy's feed does, once the
-					// copy knows. Any other range starts no earlier than delivery, except on the
-					// track's own publisher, whose groups are the source's answer: there it starts
-					// where the source does (see [`track::Subscriber::source_start`]), so a relay's
-					// fill reaching back past the live join is served the history the source still
-					// keeps, and one in which no group will start has none.
-					let source = match own && !asked.joins {
-						true => Some((self.track).source_start(
-							resolved.start,
-							asked.reach(&resolved),
-							resolved.end,
-							waiter,
-						)),
-						false => None,
+					let delivery = DeliveryStart::Started(from);
+					let Poll::Ready(start) =
+						asked.start(&mut self.track, placer, &resolved, delivery, finished, waiter)
+					else {
+						ranges.feed.insert(id);
+						continue;
 					};
-					let start = match (asked.joins, source) {
-						(true, _) => Some(self.track.join_start(resolved.start, Duration::MAX)),
-						(false, Some(SourceStart::Empty)) => None,
-						(false, Some(SourceStart::Named(at))) => Some(at),
-						// A bounded range in a pause starts at the preceding End even
-						// when it also includes a later group.
-						(false, Some(SourceStart::At { floor, .. })) if asked.history() => {
-							Some(floor.max(asked.reach(&resolved)))
-						}
-						(false, None) if asked.history() && resolved.floored => Some(resolved.start),
-						// Never below the floor, as a delivery an earlier range lowered would put it.
-						(false, Some(SourceStart::At { floor, first })) => {
-							let start = floor.max(from);
-							Some(first.map_or(start, |first| first.min(start)))
-						}
-						(false, _) if per_range && resolved.floored => Some(resolved.start),
-						(false, _) if per_range => match self.track.poll_start(waiter) {
-							Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
-							Poll::Pending if finished => Some(resolved.start.max(from)),
-							Poll::Pending => {
-								ranges.feed.insert(id);
-								continue;
-							}
-						},
-						(false, _) => Some(resolved.start.max(from)),
-					};
-					let start = start.filter(|start| resolved.end.is_none_or(|end| end > *start));
 					if let Some(start) = start {
 						rescan |= start < from;
 						if !asked.history() {
@@ -6134,60 +6185,28 @@ impl TrackRun {
 			.iter()
 			.copied()
 			.zip(self.track.waiting_keys(unresolved.iter().copied()));
-		// A range reaching back to the oldest group, on a copy placing each range as its
-		// upstream answered it, starts where the copy's feed does, which it may not know yet.
-		let per_range = self.per_range(&kio::Waiter::noop());
-		let feed = per_range.then(|| self.track.poll_start(&kio::Waiter::noop()));
-		let own = !per_range && self.track.reads_source(&kio::Waiter::noop());
+		let waiter = kio::Waiter::noop();
+		let placer = self.placer(&waiter);
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
-			let (from, end) = match resolved {
-				// A live join starts at the history this hop vouches for from where it was placed,
-				// whatever its max, which may be below where delivery starts: a relay serves first
-				// the groups it holds, before those the join is owed arrive.
-				Some(resolved) => match asked.joins {
-					true => (self.track.join_start(resolved.start, Duration::MAX), resolved.end),
-					false
-						if !resolved.floored
-							&& let Some(feed) = feed =>
-					{
-						match feed {
-							Poll::Ready(source) => (resolved.start.max(source.unwrap_or(start)), resolved.end),
-							Poll::Pending => continue,
-						}
+			let at = match resolved {
+				// As a range an update adds starts (see [`Self::report_started`]).
+				Some(resolved) => {
+					let delivery = DeliveryStart::Resolving(start);
+					match asked.start(&mut self.track, placer, &resolved, delivery, false, &waiter) {
+						Poll::Ready(at) => at,
+						Poll::Pending => continue,
 					}
-					// On the track's own publisher, at the keys the source names from where it
-					// starts, as a range an update adds starts (see [`Self::report_started`]).
-					false
-						if own
-							&& let SourceStart::Named(at) = (self.track).source_start(
-								resolved.start,
-								asked.reach(&resolved),
-								resolved.end,
-								&kio::Waiter::noop(),
-							) =>
-					{
-						(at, resolved.end)
-					}
-					false if asked.history() && (resolved.floored || own) => (asked.reach(&resolved), resolved.end),
-					// Never below a time start's time, which would name a group as containing it.
-					false
-						if resolved.end.is_some_and(|end| end <= start)
-							&& self.track.reads_source(&kio::Waiter::noop()) =>
-					{
-						(asked.reach(&resolved), resolved.end)
-					}
-					false => (resolved.start.max(start), resolved.end),
-				},
+				}
 				// A time start still waiting at or below the floor, as an update before the start
 				// leaves one: whichever group contains it is out of range, so the range starts
 				// where delivery does, the answer placing it would give.
 				None => match waiting.find(|(key, _)| *key == id).and_then(|(_, waits)| waits) {
-					Some((time, end)) if time <= self.floor => (start, end),
+					Some((time, end)) if time <= self.floor => end.is_none_or(|end| end > start).then_some(start),
 					_ => continue,
 				},
 			};
-			starts.push((id, end.is_none_or(|end| end > from).then_some(from)));
+			starts.push((id, at));
 		}
 		starts
 	}
@@ -6198,6 +6217,16 @@ impl TrackRun {
 	/// local track, waits for where its whole feed starts.
 	fn per_range(&mut self, waiter: &kio::Waiter) -> bool {
 		self.ctx.version.has_ranges() && self.track.places_as_upstream(waiter)
+	}
+
+	/// What places a range on the copy this run reads. Polls where a copy placing ranges as its
+	/// upstream does (see [`Self::per_range`]) starts its feed, registering `waiter`.
+	fn placer(&mut self, waiter: &kio::Waiter) -> Placer {
+		match self.per_range(waiter) {
+			true => Placer::Upstream(self.track.poll_start(waiter)),
+			false if self.track.reads_source(waiter) => Placer::Source,
+			false => Placer::Held,
+		}
 	}
 
 	/// While the source has yet to say where its whole feed starts: whether a range still
@@ -6455,7 +6484,8 @@ impl TrackRun {
 			if asked.live && largest == lite::Edge::Unknown {
 				continue;
 			}
-			// A live join placed below where delivery starts moves delivery down to it.
+			// A range answered below where delivery starts, a live join placed there or one placed
+			// as the source or upstream does, moves delivery down to it.
 			if !asked.history() {
 				lowest = at.map_or(lowest, |at| lowest.min(at));
 			}
