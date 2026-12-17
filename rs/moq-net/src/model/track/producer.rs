@@ -31,6 +31,9 @@ impl Writer<'_> {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
+		if state.meta.is_some() {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
 		// A request not yet accepted has no timescale to place the frame by.
 		let timestamp = state
 			.info
@@ -418,16 +421,21 @@ impl Producer {
 		name: impl Into<Arc<str>>,
 		info: impl Into<Option<Info>>,
 	) -> Self {
-		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), false)
+		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), None)
 	}
 
 	/// [`Self::new`] for a metadata copy, which a test reads a metadata Group Stream into.
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn new_meta(broadcast: Arc<broadcast::Info>, name: impl Into<Arc<str>>, info: Info) -> Self {
-		Self::create(broadcast, name.into(), info, true)
+		Self::create(broadcast, name.into(), info, Some(crate::meta::Format::Sizes))
 	}
 
-	pub(super) fn create(broadcast: Arc<broadcast::Info>, name: Arc<str>, info: Info, meta: bool) -> Self {
+	pub(crate) fn create(
+		broadcast: Arc<broadcast::Info>,
+		name: Arc<str>,
+		info: Info,
+		meta: Option<crate::meta::Format>,
+	) -> Self {
 		let state = TrackState::spawn(broadcast.clone(), meta);
 		state.write().ok().expect("a new track is open").publish(info.clone());
 		let alive = Alive::new(name.clone(), state.clone());
@@ -545,7 +553,7 @@ impl Producer {
 	/// This includes first frames committed through [`Self::append_frame`]. Rewinds are
 	/// reported once per publication. Release builds keep no such history.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, None)?;
 		frame.timestamp = timestamp;
 		#[cfg(debug_assertions)]
 		let reuse = self.state.read().reuse.get().cloned();
@@ -559,10 +567,36 @@ impl Producer {
 		Ok(group)
 	}
 
+	/// Append a group to a [metadata copy](broadcast::Producer::serve_meta) with its first
+	/// frame's header. The timestamp and plain byte length must match the payload frame.
+	/// Write subsequent headers with [`group::Producer::write_header`].
+	pub fn append_header(&self, header: frame::Info) -> Result<group::Producer> {
+		let (mut group, timestamp) =
+			self.append_first(header.timestamp, header.size, Some(crate::meta::Format::Sizes))?;
+		if let Err(err) = group.write_header(frame::Info { timestamp, ..header }) {
+			group.abort();
+			return Err(err);
+		}
+		Ok(group)
+	}
+
+	/// Open a metadata group at its payload group's start. Write only the prefix
+	/// of frame timestamps known to match the payload, possibly none, then
+	/// [finish at the payload group's end](group::Producer::finish_at).
+	/// See [`broadcast::Producer::serve_timestamps`].
+	pub fn append_metadata(&self, start: Timestamp) -> Result<group::Producer> {
+		let state = self.modify()?;
+		if state.meta != Some(crate::meta::Format::Times) {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let start = self.info.rescale(start)?;
+		self.append_locked(state, start.value(), Some(start))
+	}
+
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.size)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, None)?;
 		// It ends the group itself when it refuses the frame.
 		let frame = group.create_frame(frame::Info { timestamp, ..frame })?;
 		#[cfg(debug_assertions)]
@@ -571,11 +605,19 @@ impl Producer {
 	}
 
 	/// Validate the first frame and reserve its group with one track lock.
-	fn append_first(&self, timestamp: Timestamp, size: u64) -> Result<(group::Producer, Timestamp)> {
+	fn append_first(
+		&self,
+		timestamp: Timestamp,
+		size: u64,
+		meta: Option<crate::meta::Format>,
+	) -> Result<(group::Producer, Timestamp)> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
+		if state.meta != meta {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
 		let timestamp = self.info.rescale(timestamp)?;
 		let group = self.append_locked(state, timestamp.value(), Some(timestamp))?;
 		Ok((group, timestamp))

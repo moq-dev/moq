@@ -3,10 +3,9 @@
  * Rust `meta` module.
  *
  * A metadata subscription is a subscription of its own beside any payload subscription to the
- * same track, with its mode fixed for its life. Where the hop carries the mode (moq-lite-07), it
- * travels upstream as a metadata subscription and no payload crosses that hop for it. Over an
- * older version it rides the track's payload subscription and drops the payload, so it never
- * downloads the payload twice.
+ * same track, with its mode fixed for its life. Lite-08 carries timestamps alone.
+ * Lite-07 also carries exact plain lengths. Where the upstream cannot supply the
+ * requested metadata, the reader shares the payload copy and drops its bytes.
  *
  * A reader that wants the payload after all opens a payload subscription from the group it reached
  * and reads on from its first missing frame (`Group.Consumer.readFrameIndex` with `from`): nothing
@@ -16,6 +15,7 @@
  */
 
 import type { Instant } from "@moq/clock";
+import { StreamCode, StreamError } from "./error.ts";
 import type * as frame from "./frame.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import { hooks } from "./internal.ts";
@@ -165,6 +165,14 @@ export class Ordered {
 	}
 }
 
+/** A frame timestamp and its exact plain byte length when known. @public */
+export interface Frame {
+	/** The frame timestamp in the track timescale. */
+	timestamp: frame.Info["timestamp"];
+	/** An empty payload has size zero. An absent length means only timing is known. */
+	size: number | undefined;
+}
+
 /**
  * One group of a metadata subscription, read header by header.
  *
@@ -206,14 +214,25 @@ export class Group {
 
 	/**
 	 * The next frame's header: its timestamp and declared plain size, without its payload, or
-	 * undefined once the group ends. A real empty frame reads as size 0.
+	 * undefined once the group ends. A real empty frame reads as size 0. When a copy carries only timing, this rejects with NotSupported. Use {@link nextFrame} to read either kind.
 	 */
 	async nextHeader(): Promise<frame.Info | undefined> {
+		const frame = await this.nextFrame();
+		if (!frame) return undefined;
+		if (frame.size === undefined) throw new StreamError(StreamCode.NotSupported);
+		return { size: frame.size, timestamp: frame.timestamp };
+	}
+
+	/** Read the next timestamp and plain size when known, or undefined at group end. */
+	async nextFrame(): Promise<Frame | undefined> {
 		// A stored read carries each frame's plain size beside it, so it never inflates a frame.
 		const read = await hooks.readGroupFrame(this.#inner, true, 0, true);
 		if (!read) return undefined;
 		this.#index = read.index + 1;
-		return { size: read.inflated ?? readSize(read), timestamp: read.frame.timestamp };
+		return {
+			size: read.timestampsOnly ? undefined : (read.inflated ?? readSize(read)),
+			timestamp: read.frame.timestamp,
+		};
 	}
 
 	/** Release this reader, like dropping a Rust consumer. Idempotent. */

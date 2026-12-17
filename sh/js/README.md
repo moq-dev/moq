@@ -54,8 +54,14 @@ the documented packages are unchanged since its last local pass (`node_modules/.
 A documented package built in the same run counts by the declaration text reachable
 from its published entrypoints, including TSDoc. An internal export alone can skip the site.
 A rebuild reuses unchanged TypeDoc models and Sphinx HTML under `node_modules/.cache/moq-models`
-and `node_modules/.cache/moq-sphinx`. Run `python3 bench/js-loop.py` to time implementation,
-internal declaration and public TSDoc edits, and a clean build.
+and `node_modules/.cache/moq-sphinx`. The changed packages convert on one shared parse and skip
+TypeDoc's TypeScript 6 compiler diagnostics; each selected package's `check` script type-checks the
+same sources with `bun check` (TypeScript 7), and the merge gate still runs TypeDoc's diagnostics.
+A local check renders the site on the server alone (`vitepress build --mpa`): every page, with its
+dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle, search index and
+`llms.txt`, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
+The merge gate builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
+implementation, internal declaration and public TSDoc edits, and a clean build.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks
 require every npm `playwright` dependency outside `test/smoke` to pin that exact

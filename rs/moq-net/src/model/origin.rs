@@ -4966,7 +4966,7 @@ impl Watching {
 	) -> super::standby::Standby {
 		let meta = track::Key {
 			name: name.name.clone(),
-			meta: true,
+			meta: Some(crate::meta::Format::Times),
 		};
 		// No source yet: the standby reports only quiet, once its patience runs out with the
 		// route still unanswered.
@@ -5447,8 +5447,8 @@ struct FrontServe {
 /// and otherwise its payload copy, whose headers a metadata reader takes.
 fn source_track(source: &broadcast::Consumer, key: &track::Key) -> Result<track::Consumer, Error> {
 	match key.meta {
-		true => source.track_meta(&key.name),
-		false => source.track(&key.name),
+		Some(format) => source.track_meta_as(&key.name, format),
+		None => source.track(&key.name),
 	}
 }
 

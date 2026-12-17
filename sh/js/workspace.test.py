@@ -227,7 +227,8 @@ class SelectionTest(unittest.TestCase):
         )
 
     def calls(self, paths, action="check", github_actions=False, failing=(), units=None):
-        calls = []
+        # Kept on the test too, for a run that raises.
+        calls = self.ran = []
         self.configurations = []
 
         run = subprocess.run
@@ -385,10 +386,10 @@ class SelectionTest(unittest.TestCase):
 
     def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
         self.site_workspace()
-        build = ["bun", "run", "build", "doc"]
 
-        def builds(paths, **kwargs):
-            return build in self.calls(paths, **kwargs)
+        def builds(paths, github_actions=False):
+            build = ["bun", "run", "build", *(() if github_actions else selector.local_site(self.root)), "doc"]
+            return build in self.calls(paths, github_actions=github_actions)
 
         self.assertTrue(builds(["js/core/src/index.ts"]))
         # An edit that keeps the declarations reuses the last pass.
@@ -414,6 +415,35 @@ class SelectionTest(unittest.TestCase):
                 selector.run("check", self.plan(["doc/index.md"]))
         self.assertTrue(builds(["doc/index.md"]))
 
+    def test_local_site_build_starts_from_empty_output(self):
+        self.site_workspace()
+        stale = self.root / selector.LOCAL_SITE_OUTPUT / "stale.html"
+
+        def plant():
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_text("stale")
+
+        plant()
+        self.calls(["js/core/src/index.ts"])
+        self.assertFalse(stale.exists())
+        # A skipped build leaves its last output alone.
+        plant()
+        self.calls(["js/core/src/index.ts"])
+        self.assertTrue(stale.exists())
+        # Output it cannot empty fails the check before it builds or records a pass.
+        (self.root / "doc/index.md").write_text("# Changed\n")
+        stamp = self.root / "node_modules/.cache/moq-doc-site"
+        before = stamp.read_text()
+        # A file where the output directory goes cannot be emptied as one, even by root.
+        output = self.root / selector.LOCAL_SITE_OUTPUT
+        shutil.rmtree(output)
+        output.write_text("not a directory")
+        with self.assertRaises(OSError):
+            self.calls(["js/core/src/index.ts"])
+        self.assertTrue(output.is_file())
+        self.assertNotIn(["bun", "run", "build", *selector.local_site(self.root), "doc"], self.ran)
+        self.assertFalse(stamp.exists() and stamp.read_text() != before)
+
     def test_split_site_check_only_trusts_builds_from_this_dispatch(self):
         self.site_workspace()
         source = self.root / "js/core/src/index.ts"
@@ -424,7 +454,8 @@ class SelectionTest(unittest.TestCase):
                 (Path(scratch) / "moq-js-built").touch()
                 for unit in units:
                     self.calls(None, units=[unit])
-                return ["bun", "run", "build", "doc"] in self.calls(None, units=[selector.SITE])
+                build = ["bun", "run", "build", *selector.local_site(self.root), "doc"]
+                return build in self.calls(None, units=[selector.SITE])
 
         self.assertTrue(builds("@example/core", "@example/view"))
         source.write_text("export const a = 1; // internal")

@@ -648,6 +648,8 @@ export interface GroupSpans {
 
 /** A package-internal frame read as the group stores it. */
 export interface ReadGroupFrame {
+	/** A metadata frame with no declared byte length. */
+	timestampsOnly?: boolean;
 	/** The frame's index within the group. */
 	index: number;
 	/** The frame, holding its DEFLATE slice on a compressed read. */
@@ -1131,7 +1133,7 @@ interface Hooks {
 	 * Make a new track a metadata copy, before it holds any group: each group it creates holds
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.
 	 */
-	metaTrack: (producer: Producer) => void;
+	metaTrack: (producer: Producer, format?: "sizes" | "times") => void;
 	/**
 	 * Settles once the producer is released (closed or aborted), unlike its public `closed`,
 	 * which also settles on a reached end while the producer keeps serving. Assigned by `track.ts`.
@@ -1845,15 +1847,15 @@ interface Hooks {
 	 * which {@link writeGroupHeader} writes, and refuses a payload. It stores no compressed stream,
 	 * whatever its track declares. Assigned by `group.ts`.
 	 */
-	metaGroup: (group: GroupProducer) => void;
+	metaGroup: (group: GroupProducer, format?: "sizes" | "times") => void;
 	/** Whether a group is a metadata copy; see {@link metaGroup}. Assigned by `group.ts`. */
-	groupMeta: (group: GroupProducer) => boolean;
+	groupMeta: (group: GroupProducer) => "sizes" | "times" | undefined;
 	/**
 	 * Write the header of a frame of `size` plain bytes at `timestamp` into a metadata copy, as a
 	 * metadata subscription delivers it: an empty payload, which readers get with `size` as its
 	 * declared plain size. Throws on a payload group. Assigned by `group.ts`.
 	 */
-	writeGroupHeader: (group: GroupProducer, timestamp: Timestamp, size: number) => void;
+	writeGroupHeader: (group: GroupProducer, timestamp: Timestamp, size: number | undefined) => void;
 	/** Payload footprint including a shared inflated copy, for measurements. */
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
@@ -2004,7 +2006,7 @@ interface Hooks {
 	 * session asking upstream with a metadata subscription. Mirrors the Rust `serve_meta`; assigned
 	 * by `broadcast.ts`.
 	 */
-	serveMeta: (broadcast: BroadcastConsumer) => void;
+	serveMeta: (broadcast: BroadcastConsumer, format?: "sizes" | "times") => void;
 	/** Transfer a metadata-opened request to its session's producer lifetime. */
 	keepRequest: (request: Request) => void;
 	/** Observe the peer's reset without waiting for routed delivery recovery. */

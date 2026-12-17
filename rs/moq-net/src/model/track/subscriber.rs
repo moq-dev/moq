@@ -3047,11 +3047,10 @@ impl Request {
 		TrackWeak::new(self.name.clone(), &self.state)
 	}
 
-	/// Whether the request is for the metadata copy, which its handler fills with each
-	/// frame's header alone: a metadata subscription where its session carries one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn meta(&self) -> bool {
-		self.state.read().meta
+	/// Whether this request is for the metadata copy, which takes frame headers alone.
+	/// See [`broadcast::Producer::serve_meta`].
+	pub fn meta(&self) -> bool {
+		self.state.read().meta.is_some()
 	}
 }
 

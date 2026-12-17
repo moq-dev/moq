@@ -1,5 +1,5 @@
 diff --git a/dist/node-utils.js b/dist/node-utils.js
-index 96a483d44c9ca066a5128dc40abcffdb8a3aee4b..cb6b0d1005ab6d30624c0d5d7523f4c0afb48147 100644
+index 96a483d44c9ca066a5128dc40abcffdb8a3aee4b..0085156277fc47d84e6a7925379d6ee5dfc9e267 100644
 --- a/dist/node-utils.js
 +++ b/dist/node-utils.js
 @@ -325,12 +325,7 @@ function glob(pattern, root, options = {}) {
@@ -16,3 +16,29 @@ index 96a483d44c9ca066a5128dc40abcffdb8a3aee4b..cb6b0d1005ab6d30624c0d5d7523f4c0
      },
      matchDirectories: options.includeDirectories,
      followSymlinks: options.followSymlinks
+@@ -1842,7 +1837,8 @@ function getEntryPrograms(inputFiles, logger, options) {
+   }) : ts2.createProgram({
+     rootNames: options.getFileNames(),
+     options: options.getCompilerOptions(logger),
+-    projectReferences: options.getProjectReferences()
++    projectReferences: options.getProjectReferences(),
++    host: options.compilerHost?.(options.getCompilerOptions(logger))
+   });
+   addInferredDeclarationMapPaths(
+     options.getCompilerOptions(logger),
+diff --git a/dist/types/utils/options/options.d.ts b/dist/types/utils/options/options.d.ts
+index 696cb2b1e41a61e1fa55af873e872cc56ef2110e..afc8541d4a4388f43c84f7fc0f853a901d9b0159 100644
+--- a/dist/types/utils/options/options.d.ts
++++ b/dist/types/utils/options/options.d.ts
+@@ -157,6 +157,11 @@ export declare class Options {
+      * Gets the set compiler options.
+      */
+     getCompilerOptions(logger: Logger): ts.CompilerOptions;
++    /**
++     * Builds the compiler host for the program read from the tsconfig, such as one sharing parsed
++     * files across several conversions. Unset, TypeScript creates its own.
++     */
++    compilerHost?: (options: ts.CompilerOptions) => ts.CompilerHost;
+     /** @internal */
+     fixCompilerOptions(options: Readonly<ts.CompilerOptions>, logger: Logger): ts.CompilerOptions;
+     /**

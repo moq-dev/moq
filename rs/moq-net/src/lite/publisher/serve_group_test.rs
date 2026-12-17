@@ -550,7 +550,7 @@ async fn lite07_meta_serves_each_frame_header_alone() {
 		assert!(bytes.ends_with(tail), "{compression:?}: {bytes:?}");
 		let info = crate::track::Info::timed().with_compression(compression);
 		assert_eq!(
-			ingest_meta_group(&bytes, info),
+			ingest_meta_group(&bytes, info, Version::Lite07),
 			(0, vec![300, 0, 5], vec![0, 1, 2], Some(3)),
 			"{compression:?}: the ingest reads it back"
 		);
@@ -589,7 +589,11 @@ fn read_meta_group(bytes: &[u8]) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
 /// A metadata Group Stream read through the subscriber's ingest into a metadata copy of a
 /// track with `info`: the group's key, each frame's declared size and timestamp, and the End
 /// its GROUP_END names.
-fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
+fn ingest_meta_group(
+	bytes: &[u8],
+	info: crate::track::Info,
+	version: Version,
+) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
 	use crate::coding::Decode;
 
 	/// The rest of the stream in one read, then its FIN.
@@ -606,13 +610,17 @@ fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, 
 		fn stop(&mut self, _: u32) {}
 	}
 
-	let version = Version::Lite07;
 	let mut r = crate::coding::Decoder::new(bytes, version.into());
 	assert_eq!(r.varint().unwrap(), 0, "a group stream");
 	let header = lite::Group::decode(&mut r, version).unwrap();
 	let rest = bytes::Bytes::copy_from_slice(r.rest());
 	let mut reader = crate::coding::Reader::new(crate::transport::poll::Buffered::new(Once(Some(rest))), version);
-	let track = track::Producer::new_meta(Arc::new(broadcast::Info::default()), "test", info.clone());
+	let track = track::Producer::create(
+		Arc::new(broadcast::Info::default()),
+		"test".into(),
+		info.clone(),
+		version.meta_format(),
+	);
 	let producer = track.create_empty(group::Info { start: header.key }).unwrap();
 	let mut consumer = producer.consume();
 	let mut group = crate::recv::Group::new(producer);
@@ -638,7 +646,7 @@ fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, 
 	let (mut sizes, mut times) = (Vec::new(), Vec::new());
 	while let std::task::Poll::Ready(Ok(Some(object))) = consumer.poll_read_object(&waiter) {
 		assert!(object.frame.payload.is_empty(), "a metadata frame holds no payload");
-		sizes.push(object.inflated.expect("a metadata frame declares its size"));
+		sizes.extend(object.inflated);
 		times.push(object.frame.timestamp.as_millis().unwrap() as u64);
 	}
 	(header.key, sizes, times, end)
@@ -709,7 +717,7 @@ fn metadata_ingest_waits_for_its_reader() {
 /// publisher's, and Rust a JS publisher's answer to a Rust-encoded metadata SUBSCRIBE.
 #[kio::test]
 #[ignore = "requires Bun; run by just test interop"]
-async fn lite07_meta_interop() {
+async fn lite_meta_interop() {
 	#[derive(serde::Deserialize)]
 	struct Read {
 		key: String,
@@ -717,64 +725,72 @@ async fn lite07_meta_interop() {
 		times: Vec<String>,
 		end: Option<String>,
 	}
-	for compression in [crate::track::Compression::None, crate::track::Compression::Deflate] {
-		let log = Log::default();
-		let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
-		subscription.meta = true;
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed().with_compression(compression),
-		);
-		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
-			.unwrap();
-		group.finish_at(3).unwrap();
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		subscription
-			.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
-			.await
-			.unwrap();
-		let (bytes, _) = first_stream(&log);
-		let input = serde_json::json!({ "mode": "read", "bytes": bytes });
-		let read: Read = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
-		assert_eq!(read.key, "0");
-		assert_eq!(read.sizes, [300, 0, 5], "{compression:?}");
-		assert_eq!(read.times, ["0", "1", "2"], "{compression:?}");
-		assert_eq!(read.end.as_deref(), Some("3"), "{compression:?}");
+	for version in [Version::Lite07, Version::Lite08] {
+		let expected = if version == Version::Lite07 {
+			vec![300, 0, 5]
+		} else {
+			vec![]
+		};
+		for compression in [crate::track::Compression::None, crate::track::Compression::Deflate] {
+			let log = Log::default();
+			let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
+			subscription.version = version;
+			subscription.meta = true;
+			let track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed().with_compression(compression),
+			);
+			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
+				.unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
+				.unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
+				.unwrap();
+			group.finish_at(3).unwrap();
+			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+			subscription
+				.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
+				.await
+				.unwrap();
+			let (bytes, _) = first_stream(&log);
+			let input = serde_json::json!({ "mode": "read","timesOnly":version==Version::Lite08, "bytes": bytes });
+			let read: Read = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
+			assert_eq!(read.key, "0");
+			assert_eq!(read.sizes, expected, "{compression:?}");
+			assert_eq!(read.times, ["0", "1", "2"], "{compression:?}");
+			assert_eq!(read.end.as_deref(), Some("3"), "{compression:?}");
 
-		let subscribe = lite::Subscribe {
-			id: 0,
-			broadcast: crate::Path::from_static("room"),
-			identity: None,
-			node: None,
-			track: "video".into(),
-			priority: 0,
-			max_delay: None,
-			ranges: vec![lite::Range::OPEN],
-			order: crate::track::Order::Descending,
-			meta: true,
-		};
-		let bytes = subscribe.encode_bytes(Version::Lite07).unwrap();
-		let info = crate::track::Info::timed().with_compression(compression);
-		let compression = match compression {
-			crate::track::Compression::None => serde_json::Value::Null,
-			crate::track::Compression::Deflate => "deflate".into(),
-		};
-		let input = serde_json::json!({ "mode": "serve", "bytes": bytes.to_vec(), "compression": compression });
-		let served: Vec<u8> = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
-		assert_eq!(
-			ingest_meta_group(&served, info),
-			(0, vec![300, 0, 5], vec![0, 1, 2], Some(3)),
-			"{compression}"
-		);
+			let subscribe = lite::Subscribe {
+				id: 0,
+				broadcast: crate::Path::from_static("room"),
+				identity: None,
+				node: None,
+				track: "video".into(),
+				priority: 0,
+				max_delay: None,
+				ranges: vec![lite::Range::OPEN],
+				order: crate::track::Order::Descending,
+				meta: true,
+			};
+			let bytes = subscribe.encode_bytes(version).unwrap();
+			let info = crate::track::Info::timed().with_compression(compression);
+			let compression = match compression {
+				crate::track::Compression::None => serde_json::Value::Null,
+				crate::track::Compression::Deflate => "deflate".into(),
+			};
+			let input = serde_json::json!({ "mode": "serve","timesOnly":version==Version::Lite08, "bytes": bytes.to_vec(), "compression": compression });
+			let served: Vec<u8> = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
+			assert_eq!(
+				ingest_meta_group(&served, info, version),
+				(0, expected.clone(), vec![0, 1, 2], Some(3)),
+				"{compression}"
+			);
+		}
 	}
 }
 
