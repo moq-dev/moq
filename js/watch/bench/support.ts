@@ -31,7 +31,13 @@ export async function run(): Promise<void> {
 			]),
 		);
 		const catalog = new Signal<Catalog.Root>({ audio: { renditions } });
-		const source = new Source({ broadcast: { out: { catalog } } as unknown as Broadcast });
+		const source = new Source({
+			broadcast: {
+				out: { catalog },
+				origin: new Signal(undefined),
+				snapshot: new Signal(undefined),
+			} as unknown as Broadcast,
+		});
 		try {
 			// Every fixture shares one decoder key, so the first verdict covers all of them.
 			await source.pending.changed();

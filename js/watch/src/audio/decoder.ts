@@ -8,7 +8,16 @@ import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { audioStalled } from "../flow.ts";
-import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "../media.ts";
+import {
+	type Exhausted,
+	type Failure,
+	failureMoved,
+	mediaOrder,
+	nextMedia,
+	resolving,
+	subscribeDvr,
+	subscribeMedia,
+} from "../media.ts";
 import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
@@ -131,6 +140,10 @@ type Attempt = {
 	active: Signal<boolean>;
 	identity: string;
 	order: Moq.Track.Order;
+	// The DVR origin it reads from, so a seek replaces it.
+	origin?: number;
+	// Where a history read starts playing, in microseconds. Audio before it only primes the codec.
+	playhead?: number;
 	resample?: { rate: number; channels: number; converter: Browser.Resampler };
 	frame?: Duration;
 
@@ -237,6 +250,14 @@ export class Decoder {
 
 	#signals = new Effect();
 	#phase = new Signal<Phase>({ kind: "stopped" });
+
+	readonly #exhausted = new Signal<Exhausted | undefined>(undefined);
+	/**
+	 * The catalog snapshot this decoder has nothing to start from: its source selected nothing there
+	 * (absent), or the rendition it selected finished without audio (finished). A disabled decoder
+	 * holding a selection judges nothing, since it may still play once enabled. @internal
+	 */
+	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
 	readonly #running: Computed<boolean>;
 
 	// What each rendition delivered, for the feedback a viewer reports.
@@ -328,6 +349,7 @@ export class Decoder {
 		this.#signals.cleanup(() => this.#active?.effect.close());
 		this.#signals.run(this.#runDecoder.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
+		this.#signals.run(this.#runExhausted.bind(this));
 		this.#signals.run((effect) =>
 			this.#out.ended.set(
 				!effect.get(this.#pending) && !effect.get(this.source.pending) && effect.get(this.#finish) === "played",
@@ -400,7 +422,8 @@ export class Decoder {
 	#runSubscribeMaxDelay(effect: Effect): void {
 		const budget = this.#budget(effect);
 		const delay = budget.delay;
-		const warmup = Duration.millis(effect.get(this.source.out.config)?.warmup ?? 0).min(DELAY_MAX);
+		const config = effect.get(this.source.out.config);
+		const lead = config ? warmup(config) : Duration.ZERO;
 		const ring = effect.get(this.#ring);
 		if (ring) effect.get(ring.output);
 		const held = ring ? ring.held(delay) : delay;
@@ -415,9 +438,9 @@ export class Decoder {
 		const readMax = holeWait(held, bound(budget)).max(floor);
 		const max = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
 		this.#delay.set({ min: join, max });
-		this.#subscribeMinDelay.set(join.add(warmup));
-		this.#subscribeMaxDelay.set(max.add(warmup));
-		this.#readMaxDelay.set(readMax.add(warmup));
+		this.#subscribeMinDelay.set(join.add(lead));
+		this.#subscribeMaxDelay.set(max.add(lead));
+		this.#readMaxDelay.set(readMax.add(lead));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
@@ -578,11 +601,31 @@ export class Decoder {
 		ring.setLatency(budget.delay, bound(budget));
 	}
 
+	#runExhausted(effect: Effect): void {
+		const snapshot = effect.get(this.source.snapshot);
+		if (snapshot === undefined || effect.get(this.source.pending)) return;
+		const track = effect.get(this.source.out.track);
+		const config = effect.get(this.source.out.config);
+		if (track !== undefined && config) {
+			if (!effect.get(this.in.enabled)) return;
+			// The finish is the active attempt's, which speaks only for the selection it was opened for.
+			const finish = effect.get(this.#finish);
+			if (!finish || effect.get(this.#decodeBuffered).length) return;
+			const dvr = effect.get(this.sync.mode) === "dvr";
+			const origin = dvr ? effect.get(this.sync.origin).id : undefined;
+			const active = this.#active;
+			if (active?.key.id !== track) return;
+			if (active.identity !== JSON.stringify([dvr, origin, playbackIdentity(config)])) return;
+		} else if (track !== undefined) return;
+		effect.set(this.#exhausted, { snapshot, finished: track !== undefined });
+	}
+
 	#runDecoder(effect: Effect): void {
 		// The group order and the head hold belong to the playback mode, so a mode change subscribes
 		// and reads anew.
 		const order = mediaOrder(effect.get(this.sync.out.buffered));
 		const dvr = effect.get(this.sync.mode) === "dvr";
+		const origin = dvr ? effect.get(this.sync.origin).id : undefined;
 		const running = effect.get(this.in.enabled) && !effect.get(this.sync.out.instant);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
@@ -596,7 +639,7 @@ export class Decoder {
 			broadcast && track && playback && (running || phase.kind === "failed")
 				? broadcast.relativeBroadcast(effect, playback.broadcast)
 				: undefined;
-		const key = playback && JSON.stringify([dvr, playback]);
+		const key = playback && JSON.stringify([dvr, origin, playback]);
 
 		// A failure belongs to its source: selecting another clears it, even while muted or paused.
 		if (phase.kind === "failed") {
@@ -605,6 +648,13 @@ export class Decoder {
 				this.#phase.set({ kind: "stopped" });
 				this.#out.error.set(undefined);
 			}
+		}
+
+		if (broadcast && resolving(effect, this.sync, broadcast, this.source.origin)) {
+			// The ring holds the timeline a seek left.
+			this.reset();
+			this.#retire();
+			return;
 		}
 
 		// A source that already failed waits for another.
@@ -633,8 +683,10 @@ export class Decoder {
 			this.#stream === active.closed
 		)
 			return;
-		if (current && !!current.refill !== dvr) this.reset();
-		if (this.#stream !== active.closed || current?.order !== order || !!current?.refill !== dvr) this.#stopActive();
+		// A seek leaves everything the ring holds behind.
+		const moved = !!current?.refill !== dvr || current?.origin !== origin;
+		if (current && moved) this.reset();
+		if (this.#stream !== active.closed || current?.order !== order || moved) this.#stopActive();
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
@@ -661,7 +713,7 @@ export class Decoder {
 		});
 		spawnFatal(run, failure, async () => {
 			const props = { broadcast: active, track: Catalog.track(playback, track), priority: this.in.priority };
-			const history = dvr ? await subscribeDvr(run, this.sync, props) : undefined;
+			const history = dvr ? await subscribeDvr(run, this.sync, { ...props, preroll: warmup(config) }) : undefined;
 			if (run.abort.aborted) return;
 			const read =
 				history?.sub ??
@@ -702,11 +754,13 @@ export class Decoder {
 				observer: history ? undefined : observer,
 				read,
 				refill: history && { ...history.refill, priming: this.sync.now() === undefined },
+				playhead: history?.playhead.asMicros(),
 				effect: run,
 				terminal: new Terminal(),
 				active: new Signal(false),
 				identity: key,
 				order,
+				origin,
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
@@ -774,12 +828,8 @@ export class Decoder {
 							: new Container.Legacy.Format(config);
 		}
 		const preSkip = config.codec === "opus" && header ? Catalog.Opus.preSkip(header) : 0;
-		terminal.clear(
-			preSkip,
-			Duration.millis(config.warmup ?? 0)
-				.min(DELAY_MAX)
-				.asMicros(),
-		);
+		// A history read starts a warmup early, and plays from its playhead.
+		terminal.clear(preSkip, warmup(config).asMicros(), attempt.playhead);
 		const description = decoderDescription(config.codec, header);
 		// Where the PCM written so far ends, in microseconds.
 		let written: number | undefined;
@@ -1011,7 +1061,7 @@ export class Decoder {
 			format,
 			delay: this.#delay,
 			refill: attempt.refill,
-			warmup: Duration.millis(config.warmup ?? 0).min(DELAY_MAX),
+			warmup: warmup(config),
 			predecessor: continues ? outgoing.consumer : this.#track.predecessor(path),
 			observer: attempt.observer,
 		});
@@ -1291,6 +1341,11 @@ export class Decoder {
 
 // Run `task` for one decode attempt. A setup, read, or decode failure that is not the attempt's
 // cancellation fails its source through `failure`, which latches it and tears the attempt down.
+// How far before where it plays a join reads, so the codec converges first.
+function warmup(config: { warmup?: number }): Duration {
+	return Duration.millis(config.warmup ?? 0).min(DELAY_MAX);
+}
+
 function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: () => Promise<void>): void {
 	effect.spawn(async () => {
 		try {

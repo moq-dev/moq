@@ -763,6 +763,15 @@ export default class MoqWatch extends HTMLElement {
 		this.#player.reset();
 	}
 
+	/**
+	 * Play from `timestamp`, a media time, in `mode="dvr"`; throws in live mode. A `timestamp` in a gap
+	 * or before the oldest retained media plays from the next group. See `Player.seek`.
+	 */
+	seek(timestamp: Duration): void {
+		if (!Duration.is(timestamp)) throw new TypeError(`seek expects a Duration, got ${String(timestamp)}`);
+		this.#player.seek(timestamp);
+	}
+
 	/** The catalog format to read, mirrored by the `catalog-format` attribute; undefined detects it. */
 	get catalogFormat(): CatalogFormat | undefined {
 		return this.#catalogFormat.peek();

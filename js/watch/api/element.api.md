@@ -81,6 +81,7 @@ export default class extends HTMLElement {
 	set paused(value: boolean);
 	readonly renderer: Video.Renderer;
 	reset(): void;
+	seek(timestamp: Duration): void;
 	readonly signals: Effect;
 	get stretch(): Duration;
 	set stretch(value: Duration);

@@ -1,5 +1,9 @@
 import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
 import { type Effect, type Getter, Signal } from "@moq/signals";
+import type { Origin } from "./sync.ts";
+
+/** The catalog snapshot a probe result came from: the origin it was read at, and its sequence. */
+export type Tag = { origin?: Origin; snapshot?: number };
 
 /** How a decoder answers whether it can play a rendition, and which config fields change that answer. */
 export interface Probe<Config> {
@@ -36,6 +40,9 @@ export class SupportProbe<Config extends { codec: string; enabled?: boolean }> {
 	/** Supported renditions in catalog order, so ties never depend on probe completion order. */
 	readonly available = new Signal<Record<string, Config>>({});
 
+	/** The catalog snapshot `available` was published from, set with it. */
+	readonly tag = new Signal<Tag>({});
+
 	/** A `NotSupportedError` once no rendition of a non-empty catalog is supported. */
 	readonly error = new Signal<Error | undefined>(undefined);
 
@@ -61,6 +68,7 @@ export class SupportProbe<Config extends { codec: string; enabled?: boolean }> {
 		renditions: Record<string, Config>,
 		choose: (candidates: Record<string, Config>) => string | undefined,
 		order: readonly string[] = Object.keys(renditions),
+		tag: Tag = {},
 	): void {
 		this.error.set(undefined);
 		const entries = Object.entries(renditions);
@@ -118,6 +126,7 @@ export class SupportProbe<Config extends { codec: string; enabled?: boolean }> {
 			}
 			this.#codecs = codecs;
 			this.available.set(Object.fromEntries(entries.filter(([name]) => codecs.has(name))));
+			this.tag.set(tag);
 			this.#pending.set(false);
 			if (entries.length && !unresolved.size && !codecs.size) {
 				console.warn(`[Source] no supported ${this.#kind} renditions found (${entries.length} checked)`);

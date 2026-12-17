@@ -38,6 +38,8 @@ function watchBroadcast(catalog: Signal<Catalog.Root>): Broadcast {
 		in: { name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active: new Signal(undefined) },
 		relativeBroadcast: () => media,
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast;
 }
 
@@ -395,6 +397,8 @@ async function guardedPlayback(
 		in: { name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const closeAll = () => {
 		active.peek().close();

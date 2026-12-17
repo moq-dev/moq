@@ -167,6 +167,7 @@ export class Player {
 	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
 	readonly renderer: Video.Renderer;
 	reset(): void;
+	seek(timestamp: Duration): void;
 	readonly sync: Sync;
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;

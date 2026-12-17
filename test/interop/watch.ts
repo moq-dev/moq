@@ -82,6 +82,29 @@ try {
 	await clock.advance(Duration.millis(FRAME));
 	assert(player.video.out.ended.peek());
 	assert(player.audio.out.ended.peek());
+
+	// Seek back into a group, then before the pruned opening, which plays from the oldest group.
+	// Between two pictures, the one showing at the target comes first.
+	for (const [target, first] of [
+		[4500, 4480],
+		[0, 3000],
+	]) {
+		const start = Math.max(target, 3000);
+		player.seek(Duration.millis(target));
+		// Each track probes its own way to the opening, so wait for both: the newest arrival may be one's.
+		await waitFor(player.sync.out.timestamp, (at) => (at?.asMillis() ?? 0) >= first + GOP / 2);
+		await waitFor(player.audio.out.buffered, (ranges) =>
+			ranges.some(({ start, end }) => start.asMillis() <= first + GOP / 2 && end.asMillis() > first),
+		);
+		await clock.advance(Duration.millis(DECODE));
+		assert.equal(player.sync.now()?.asMillis(), start);
+		assert.equal(device.refresh()?.timestamp, first * 1000);
+		// Real time from there on.
+		await clock.advance(Duration.millis(GOP / 2));
+		assert.equal(player.sync.now()?.asMillis(), start + GOP / 2);
+		const shown = (device.refresh()?.timestamp ?? 0) / 1000;
+		assert(shown > start + GOP / 2 - 2 * FRAME && shown <= start + GOP / 2, `showing ${shown}`);
+	}
 } finally {
 	player.close();
 	session.abort();

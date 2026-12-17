@@ -31,6 +31,8 @@ function mockBroadcast(renditions: Record<string, Catalog.VideoConfig>): Broadca
 		out: {
 			catalog: new Signal({ video: { renditions } }),
 		},
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast;
 }
 
@@ -43,6 +45,8 @@ function mutableBroadcast(renditions: Record<string, Catalog.VideoConfig>): {
 		broadcast: {
 			in: { connection: new Signal(undefined) },
 			out: { catalog },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 		catalog,
 	};
@@ -553,6 +557,8 @@ describe("rotated renditions", () => {
 			const broadcast = {
 				in: { connection: new Signal(undefined) },
 				out: { catalog: new Signal({ video: { renditions, rotation } }) },
+				origin: new Signal(undefined),
+				snapshot: new Signal(undefined),
 			} as unknown as Broadcast;
 			const source = new Source({ broadcast, target: { width: 720, height: 1280 } });
 			await waitFor(source.out.track, (value) => value === track);

@@ -4,7 +4,7 @@ import * as Container from "@moq/hang/container";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "../media.ts";
+import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import * as Cea608 from "./cea608/index.ts";
 import * as Grid from "./grid.ts";
@@ -287,6 +287,7 @@ export class Renderer {
 		]);
 		if (!values) return;
 		const [_enabled, container, track, config, broadcast] = values;
+		if (resolving(effect, this.sync, broadcast, this.source.origin)) return;
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);
@@ -312,6 +313,8 @@ export class Renderer {
 		}
 
 		const dvr = effect.get(this.sync.mode) === "dvr";
+		// A seek reads the captions again from its origin.
+		if (dvr) effect.get(this.sync.origin);
 		const props = { broadcast: active, track: Catalog.track(config, track), priority: Catalog.PRIORITY.text };
 		const delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
 		const order = new Derived([this.sync.out.buffered], mediaOrder);
