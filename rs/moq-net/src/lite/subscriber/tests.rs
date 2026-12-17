@@ -8232,6 +8232,29 @@ async fn refresh_joins_coalesce_upstream() {
 		wanted
 	};
 
+	// The publisher answers each live join still waiting at `group`, which a join's refresh
+	// waits on before it goes out.
+	let answer = |serving: &mut ServeLoop, group| {
+		let Sub::Active(active) = &serving.sub else {
+			unreachable!("the reader opens the upstream");
+		};
+		let waiting: Vec<u64> = (active.live.iter())
+			.map(|(id, _)| id)
+			.filter(|id| !active.starts.contains_key(id))
+			.collect();
+		for id in waiting {
+			let position = track::Position { group, frame: 2 };
+			let start = lite::SubscribeStart {
+				id,
+				start: Some(group),
+				largest: lite::Edge::Largest(lite::Largest { position, ended: false }),
+			};
+			let moved = serving.record_start(&h.serve, &start).unwrap();
+			serving.apply_starts(&h.serve, start.largest, moved).unwrap();
+		}
+		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	};
+
 	// The deltas outweigh the first frame, so every join asks for group 1. Each joins
 	// after another track's answer, so the joins differ in the tick they wait past.
 	arrive(&serving, 0);
@@ -8241,17 +8264,22 @@ async fn refresh_joins_coalesce_upstream() {
 		joins.push(track.subscribe(None).await.unwrap());
 		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	}
+	assert!(wanted(&h).is_empty(), "the joins wait on their answer");
+	answer(&mut serving, 0);
 	assert_eq!(wanted(&h), [1], "joins coalesce into one request");
 
 	arrive(&serving, 1);
 	joins.push(track.subscribe(None).await.unwrap());
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2], "the requested group re-arms the next request");
+	// The join's range goes out first, restating the request already sent.
+	assert_eq!(wanted(&h), [1, 1], "a join's refresh waits on its answer");
+	answer(&mut serving, 1);
+	assert_eq!(wanted(&h), [1, 1, 2], "the requested group re-arms the next request");
 
 	// A parameter change restates the pending wanted group rather than clearing it.
 	let _urgent = track.subscribe(Subscription::default().prioritized(9)).await.unwrap();
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
+	assert_eq!(wanted(&h), [1, 1, 2, 2], "every update restates the wanted group");
 }
 
 /// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can
