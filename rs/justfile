@@ -552,8 +552,8 @@ quic-sim:
     MOQ_QUIC_CASES=$(((MOQ_QUIC_CASES + 3) / 4)) bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::path_schedules::/)'
     # Exhaust the larger receive-credit graphs with the same assertions as the fast guard checks.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^connection::streams::lease::model::/)'
-    # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
+    # The bandwidth probe's acceptance suite, over fixed seeds, and the guards logging KBR's ProbeRTT skip and simulcast probing against controls without them: the merge gate runs only its short cases.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --success-output immediate -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.

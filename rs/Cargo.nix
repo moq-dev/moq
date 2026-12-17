@@ -16254,7 +16254,10 @@ rec {
           {
             name = "kongest";
             packageId = "kongest";
-            features = [ "lab" ];
+            features = [
+              "lab"
+              "_ablation"
+            ];
           }
           {
             name = "kuic";
