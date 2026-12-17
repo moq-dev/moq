@@ -744,6 +744,8 @@ class Reader implements ResumeSource {
 	#record: (info: track.Info, source: Source) => void;
 	/** The first frame of each group the reader reads whole from, applied to every copy; see `hooks.wholeGroups`. */
 	#whole?: (key: bigint) => number | undefined;
+	/** Whether the reader is a wire fetch, and whether a change since it registered joined it to the demand; see `hooks.fetches`. */
+	#fetches?: { fetches: boolean; joined: boolean };
 	/** The connection whose subscription this is, which every copy counts in. */
 	readonly #audience?: Audience;
 
@@ -943,6 +945,7 @@ class Reader implements ResumeSource {
 				lease: 0,
 			};
 			source.retain();
+			this.#markFetch(copy);
 			this.#bound(copy);
 			this.#rerouted.push(copy);
 		}
@@ -1004,6 +1007,7 @@ class Reader implements ResumeSource {
 		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
+		this.#markFetch(copy);
 		this.#bound(copy);
 		copy.unplace = hooks.placements(copy.sub).subscribe(() => this.placements.update((n) => n + 1));
 		this.#copies.splice(index, 0, copy);
@@ -2951,6 +2955,23 @@ class Reader implements ResumeSource {
 				disposes.push(signal.changed(once));
 		}
 		return dispose;
+	}
+
+	// Mark the reader a wire fetch or not, as `hooks.fetches` does, on every copy, rerouted ones too: each judges
+	// whether it reads only history its source reached, as the serving copy does in Rust.
+	fetches(fetches: boolean): void {
+		const joined = this.#fetches !== undefined;
+		this.#fetches = { fetches, joined };
+		for (const copy of [...this.#copies, ...this.#rerouted]) hooks.fetches(copy.sub, fetches);
+	}
+
+	// Mark `copy`, newly read, as the reader is: a copy arriving after a change joined the reader
+	// to the demand joins too.
+	#markFetch(copy: Copy): void {
+		const marked = this.#fetches;
+		if (!marked) return;
+		hooks.fetches(copy.sub, marked.fetches);
+		if (marked.joined) hooks.fetches(copy.sub, marked.fetches);
 	}
 
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void {

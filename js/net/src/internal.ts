@@ -909,6 +909,8 @@ export interface ResumeSource {
 	untell(start: bigint, end: bigint): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
+	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
+	fetches(fetches: boolean): void;
 	/** The newest key any copy has seen. */
 	latest(): bigint | undefined;
 	/** The serving copy's declared start, raised to its cursor floor, or `"pending"` until resolved. */
@@ -1800,10 +1802,12 @@ interface Hooks {
 	asFetch: (subscriber: Subscriber, recovering?: boolean) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
-	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
+	/** The aggregate across every reader, one-shot fetches included except those reading only reached history: what the wire asks for. */
 	requested: (producer: Producer) => Subscriptions;
 	/** Leave a wire copy serving its cache and fills without a live feed. */
 	cacheTrack: (producer: Producer) => void;
+	/** Mark a track a received copy that no subscription feeds yet, served by its fills alone. */
+	historyTrack: (producer: Producer) => void;
 	/** Fail subscriptions reaching beyond `edge`, keeping history readers and one-shot fetches. */
 	refuseLive: (producer: Producer, edge: bigint, error: Error) => void;
 	/**
