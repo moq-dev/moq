@@ -223,7 +223,6 @@ let
   profile =
     {
       root,
-      features,
       rustflags,
       rootAttrs,
       host,
@@ -306,6 +305,7 @@ let
       }
       // lib.optionalAttrs isRoot (
         let
+          # The root's resolved features, as its build enables them.
           rootNotices = notices crate features;
         in
         {
@@ -376,12 +376,7 @@ in
             p: crate:
             hideProcMacroDeps crate (
               profile {
-                inherit
-                  root
-                  features
-                  rustflags
-                  rootAttrs
-                  ;
+                inherit root rustflags rootAttrs;
                 host = p.moqHost or false;
               } crate
             );
