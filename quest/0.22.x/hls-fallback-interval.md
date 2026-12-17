@@ -7,7 +7,7 @@
 ## Plan
 
 Decided 2026-12-15 (maintainer, `/quest-import` of [moq-dev/moq#11985](https://github.com/moq-dev/moq/issues/11985)):
-- ✅ Split `#11985` into two parallel quests: (1) static Hang catalogs + eager hinted `sync.interval` ([Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish](/quest/0.22.x/static-hang-catalog-interval.md)), and (2) explicit opt-in fallback `Duration` on `moq_hls::export::Config` when `sync.interval` is absent (this quest) (rejected: keeping live jitter/delay catalog republishes; closing HLS fallback; keeping current behavior).
+- ✅ Split `#11985` into two parallel quests: (1) static Hang catalogs + eager hinted `sync.interval` (landed), and (2) explicit opt-in fallback `Duration` on `moq_hls::export::Config` when `sync.interval` is absent (this quest) (rejected: keeping live jitter/delay catalog republishes; closing HLS fallback; keeping current behavior).
 - ✅ Opt-in fallback on `moq_hls::export::Config` takes an explicit fallback `Duration` (e.g., `fallback_interval: Option<Duration>`, default `None` keeping strict multi-edge wait) (rejected: auto-measuring from held media tracks; enum supporting both `Measure` and `Default`).
 - ✅ Pin the fallback HLS segment grid for the life of a `Broadcaster` identity once fallback export starts (logging a warning if a later catalog declares a different `sync.interval`) (rejected: switching grids mid-stream via `Rendition::after`; minting a new HLS identity on grid change; settled in [moq-dev/moq#11992](https://github.com/moq-dev/moq/pull/11992#issuecomment-7737459043)).
 
@@ -36,10 +36,6 @@ Implementation guidance:
   - Run `just api-diff --deny` to confirm additive-only compatibility.
 
 Public API: additive `fallback_interval: Option<Duration>` field on `#[non_exhaustive] moq_hls::export::Config`. Wire: none.
-
-## Related
-
-- [Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish](/quest/0.22.x/static-hang-catalog-interval.md) - sibling quest from [#11985](https://github.com/moq-dev/moq/issues/11985)
 
 ## Closes
 

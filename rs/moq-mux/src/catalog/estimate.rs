@@ -27,11 +27,10 @@ const FRAMERATES: [f64; 11] = [
 /// rate and its integer neighbour, so no measurement is ambiguous between them.
 const FRAMERATE_TOLERANCE: f64 = 0.0005;
 
-/// The catalog fields a producer measures from the frames written to it.
+/// The per-track catalog fields that describe its timing and rate: what a config declares, or what
+/// a producer measured from the frames written to it.
 ///
-/// An absent field is one to measure: whatever the config already carries when it reaches
-/// [`container::Producer::set`](crate::container::Producer::set) is authoritative and left alone,
-/// and the rest is detected and kept current.
+/// The catalog publishes only what the config declares; a measurement never republishes it.
 #[derive(Clone, Default, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Estimate {
@@ -78,11 +77,13 @@ impl Estimate {
 	}
 }
 
-/// Measures the catalog jitter, bitrate, delay, and framerate of one track from the frames written
-/// to it, without reading a clock.
+/// Measures the jitter, bitrate, delay, and framerate of one track from the frames written to it,
+/// without reading a clock.
 ///
-/// A [`container::Producer`](crate::container::Producer) created through the catalog owns one,
-/// feeds it as you write, and publishes the result automatically:
+/// A [`container::Producer`](crate::container::Producer) created through the catalog owns one and
+/// feeds it as you write. It probes the track's join interval and claims bandwidth from it, and
+/// [`estimate`](crate::container::Producer::estimate) reads it; the catalog keeps what the config
+/// declared:
 ///
 /// ```no_run
 /// # fn example<E: moq_mux::catalog::hang::CatalogExt>(

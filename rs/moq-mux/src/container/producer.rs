@@ -689,7 +689,7 @@ where
 
 	/// The jitter, bitrate, delay, and framerate measured from the frames written so far.
 	///
-	/// A catalog-owned producer publishes this automatically.
+	/// The catalog doesn't publish it: declare a value on the config to advertise it.
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.estimator.estimate()
 	}
@@ -1176,7 +1176,7 @@ where
 	///
 	/// The group ends whole at `whole`, else at a bound the caller knows, such as the next
 	/// keyframe, else at the estimated media end, so a reader can tell the group
-	/// starting there continues it. The catalog's estimate measures to `measured`, the source's
+	/// starting there continues it. The estimate measures to `measured`, the source's
 	/// end, which a moved keyframe can put below `bound`. Returns the group for the `next` one to
 	/// finish, as [`close_group`](Self::close_group) does.
 	fn close(
