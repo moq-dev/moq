@@ -317,7 +317,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "v4l2"))]
 	Candidate {
 		name: v4l2::NAME,
-		codecs: &[Codec::H264],
+		codecs: &[Codec::H264, Codec::H265],
 		open: v4l2::V4l2::open,
 		cuts: false,
 		drives: Drives::Video,
