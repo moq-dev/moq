@@ -236,10 +236,12 @@ describe("replay against the shared clock", () => {
 	// consumer waits for that group rather than skipping a hole the burst fills; with the stretch off,
 	// the ring would skip it anyway.
 	it("keeps a hole a late burst fills once the clock passed the group past it", async () => {
-		// Groups 250 to 259 are held and released together at 5230 ms, 250 a millisecond after the rest.
-		const held = (i: number) => (i >= 250 && i < 260 ? 5230 - i * 20 + (i === 250 ? 1 : 0) : 30);
-		const trace = paced(10, held).sort((a, b) => a.at - b.at);
-		const options = { rate: RATE, config: CONFIG, delay: Duration.millis(100), duration: observed(10) };
+		// A second of steady playback, then groups 50 to 59 held and released together at 1230 ms, 50 a
+		// millisecond after the rest. Two seconds play the burst out: each simulated second costs real CPU
+		// against the test timeout.
+		const held = (i: number) => (i >= 50 && i < 60 ? 1230 - i * 20 + (i === 50 ? 1 : 0) : 30);
+		const trace = paced(2, held).sort((a, b) => a.at - b.at);
+		const options = { rate: RATE, config: CONFIG, delay: Duration.millis(100), duration: observed(2) };
 
 		// The consumer warns on every group it skips.
 		await lag(trace, options, 0);
