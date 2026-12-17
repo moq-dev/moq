@@ -164,6 +164,35 @@ live tracks to a second server, swept over tracks, and waits for the first to dr
 Every session closes before the call returns, so `retained_bytes` reads what a
 closed session leaks. It runs weekly.
 
+A relay crashing under a fleet of reconnecting clients runs on the same simulator,
+the relay and every client on its own host:
+
+```bash
+nix develop --command just bench -- -p moq-relay --features test-support --bench relay_reconnect_burst
+```
+
+Each client publishes a broadcast over a 1 Mbit/s access link whose bottleneck queue
+is shallow (5 ms, so a handshake flight tail-drops) or deep (500 ms, so it queues
+whole). The fleet joins spread over one PING interval and serves past the healthy
+bar, then the relay crashes and a fresh one with the same identity takes its
+address a second later. `idle` crashes silently with the default per-process
+reset key, so clients wait out their idle timeout; `close` closes every connection
+on the way down, so the fleet learns at once and only redial jitter spreads the
+herd, while redials landing in the outage wait on QUIC's handshake retransmission.
+A shared `listen.reset.secret` is not swept, since a restarted relay reissues
+connection IDs at random ([#12353](https://github.com/moq-dev/moq/issues/12353)).
+A call ends once the new relay serves every client's broadcast at once, and
+reports, in simulated time, `detect_ms` (crash to the last client noticing),
+`recovery_ms` (the longest any client took from noticing to serving again),
+`total_ms`, `peak_handshakes_10ms`, `handshakes` (each timed as its MoQ setup
+request arrives, before admission), and `queue_drops`, which change with `Backoff`
+defaults or redial jitter. Its time covers only the crash to full recovery.
+Fleets of 100, 1,000 and 10,000 clients run by default, a 10,000-client call
+taking about half a minute and 4 GiB; `RECONNECT_BURST_CLIENTS=100` picks fleets.
+Weekly pairs the 100-client fleet in `rust-relay` and times the larger two alone
+in `rust-relay-burst`, since they would not fit the hour twice. A seed replays
+every simulated measure exactly; `KIO_SIM_SEED` picks another.
+
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. The shared integration test also completes every fragmented header and checks its payload
 and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It
@@ -1089,7 +1118,8 @@ the table requires no new renderer or history file. A source's `paired.json`, as
 ### Paired comparison
 
 Weekly's Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
-`rust-shared`, `rust-relay`, `rust-gateways`, `rust-extra`, `rust-standalone` and `rust-uring`)
+`rust-shared`, `rust-relay`, `rust-gateways`, `rust-extra`, `rust-standalone` and `rust-uring`;
+`rust-relay-burst` is timed alone, as its reconnect-burst section says)
 run `swole bench` paired with the last
 scheduled commit that ran that group, on the same runner, so week-to-week runner
 variance drops out. swole builds the base in its own worktree, then times each

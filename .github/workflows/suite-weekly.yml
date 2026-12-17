@@ -85,6 +85,13 @@ jobs:
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
             paired: true
+          # Not paired: its 1,000 and 10,000-client fleets would not fit the hour twice.
+          - name: Relay reconnect burst benchmarks
+            recipe: gh nightly rust-relay-burst
+            shell: .#rs
+            artifact: bench-rust-relay-burst
+            artifact-path: target/bench/nightly/rust-relay-burst
+            benchmark: true
           - name: Rust gateway benchmarks
             recipe: gh nightly rust-gateways
             shell: .#rs
