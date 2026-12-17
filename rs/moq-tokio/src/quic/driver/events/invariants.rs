@@ -12,7 +12,7 @@ enum Step {
 impl Scenario for Step {
 	fn replay(trace: &[Self], enabled: &mut Vec<Self>) -> bool {
 		use Step::*;
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 		let (stale, old) = Signal::new();
 		let (signal, current) = Signal::new();
 		let mut cx = Context::from_waker(&current);

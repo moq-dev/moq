@@ -623,8 +623,12 @@ fn collecting_before_the_deadline_does_not_postpone_it() {
 fn bounded_pools_sample_recency_without_expiration() {
 	let pool = Pool::unbounded();
 	let now = crate::clock::Instant::now();
-	assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
+	let (flag, waiter) = flag();
+	assert_eq!(pool.poll(now, &waiter), None);
+	pool.resize(None);
+	assert!(!flag.0.load(Ordering::SeqCst), "staying unbounded wakes nothing");
 	pool.resize(1024);
+	assert!(flag.0.load(Ordering::SeqCst), "bounding wakes the driver to sample");
 	assert_eq!(
 		pool.poll(now, &kio::Waiter::noop()),
 		Some(now.saturating_add(DEFAULT_EXPIRY / 2))
@@ -797,5 +801,52 @@ fn marks_count_every_byte_in_one_class() {
 			assert_eq!((pool.kept(), pool.pins(), pool.floating(), pool.held()), (0, 0, 0, 0));
 			assert_eq!(edges.used(), 0);
 		}
+	}
+}
+
+/// After a sampled read, the next read can leave the pin behind until the next
+/// sample. Shedding those frames must return their pins to the hold or floor now.
+#[test]
+fn unread_window_shrinks_with_retained_content() {
+	for mark in [Mark::Held, Mark::Floor] {
+		let pool = bounded(4 << 20);
+		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		track.refly_flag().store(true, Ordering::Relaxed);
+		let mut live = group::Producer::new(group::Info { start: 0 }, track::Info::timed(), track);
+		let handle = live.handle();
+		handle.cache_promote();
+		handle.cache_mark(mark, true);
+		for size in [group::WARM as usize, 32 * 1024, 1] {
+			live.write_frame(crate::frame::Frame::new(
+				live.key_time(),
+				bytes::Bytes::from(vec![0; size]),
+			))
+			.unwrap();
+		}
+		let mut reader = live.consume();
+		for _ in 0..2 {
+			assert!(matches!(
+				reader.poll_next_frame(&kio::Waiter::noop()),
+				Poll::Ready(Ok(Some(_)))
+			));
+		}
+		let check = || {
+			let kept = pool.inner.pinned.load(Ordering::Relaxed);
+			let held = pool.inner.fill_held.load(Ordering::Relaxed);
+			let floating = pool.inner.floating.load(Ordering::Relaxed);
+			assert!(
+				kept >= 0 && held >= 0 && floating >= 0,
+				"kept {kept}, held {held}, floating {floating}"
+			);
+			assert_eq!(kept + held + floating, pool.used() as i64);
+			assert!(pool.pinned() <= pool.used());
+		};
+		assert!(handle.shed_read(group::WARM, group::WARM) > 0);
+		check();
+		assert!(handle.drop_warm(2 * group::WARM) > 0);
+		check();
+		drop((reader, handle, live));
+		check();
+		assert_eq!(pool.used(), 0);
 	}
 }

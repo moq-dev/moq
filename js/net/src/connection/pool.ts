@@ -460,7 +460,6 @@ export class Connection {
 	 * prior announcements or discovery, or `undefined` while disconnected.
 	 * The broadcast ends with that session. Call again after reconnecting.
 	 */
-	// fallow-ignore-next-line unused-class-member
 	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined {
 		return this.#established.peek()?.consumeBroadcast(path);
 	}
@@ -477,7 +476,8 @@ export class Connection {
 	 * An app that re-signs its credential for each dial can end the connection on a refusal by
 	 * aborting its {@link auth} handle, which makes the loop give up with that error.
 	 *
-	 * Waits while no connection is held, such as before a URL is set.
+	 * A moq-transport request may succeed under the previous grant, so a replacement can wait
+	 * until the next dial. Also waits while no connection is held, such as before a URL is set.
 	 *
 	 * @throws The peer's refusal, an `Unsupported` error when the session cannot carry a token in
 	 * band, the connection's end such as an abort of its auth handle, or the failure that stopped

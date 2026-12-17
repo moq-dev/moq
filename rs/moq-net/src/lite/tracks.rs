@@ -13,6 +13,7 @@ const TRACKS_REMOVE: u64 = 0x1;
 const TRACKS_FINISH: u64 = 0x2;
 // The same event the announce stream marks its initial set with.
 const SYNCED: u64 = 0x4;
+const TRACKS_INCOMPLETE: u64 = 0x5;
 
 const KIND_TRACK: u64 = 0x0;
 const KIND_DATAGRAMS: u64 = 0x1;
@@ -108,6 +109,8 @@ pub enum TracksEvent<'a> {
 	/// sent; a relay's listing completes on its moq-lite upstream's SYNCED, while one over a
 	/// moq-transport upstream completes at once with the tracks this hop already knows.
 	Synced,
+	/// TRACKS_INCOMPLETE: keep the listed names until reconciliation.
+	Incomplete,
 }
 
 impl Encode<Version> for TracksEvent<'_> {
@@ -121,6 +124,7 @@ impl Encode<Version> for TracksEvent<'_> {
 			Self::Removed { .. } => TRACKS_REMOVE,
 			Self::Finished { .. } => TRACKS_FINISH,
 			Self::Synced => SYNCED,
+			Self::Incomplete => TRACKS_INCOMPLETE,
 		})?;
 		let prefix = w.prefix_varint();
 		match self {
@@ -136,7 +140,7 @@ impl Encode<Version> for TracksEvent<'_> {
 				encode_kind(w, *kind)?;
 				w.string(name)?;
 			}
-			Self::Synced => {}
+			Self::Synced | Self::Incomplete => {}
 		}
 		if w.since(&prefix) > MAX_MESSAGE_SIZE {
 			w.discard(prefix);
@@ -176,7 +180,7 @@ impl<'a> Decode<'a, Version> for TracksEvent<'a> {
 					name: Cow::Borrowed(body.str()?),
 				},
 				SYNCED => Self::Synced,
-				// A new stream with no earlier builds to tolerate.
+				TRACKS_INCOMPLETE => Self::Incomplete,
 				_ => return Err(DecodeError::InvalidValue),
 			})
 		})()

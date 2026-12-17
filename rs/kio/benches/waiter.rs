@@ -73,7 +73,10 @@ fn parked(n: usize) -> (WaiterList, Vec<Waiter>, Park) {
 #[bench(args = SIZES, setup = parked)]
 fn waiter_reregister((list, _waiters, park): &mut (WaiterList, Vec<Waiter>, Park)) {
 	let cx = Context::from_waker(Waker::noop());
-	park.hold(&cx).register(list);
+	let _ = park.poll(&cx, |waiter| {
+		waiter.register(list);
+		std::task::Poll::<()>::Pending
+	});
 }
 
 fn dead(n: usize) -> (WaiterList, Waiter) {
@@ -109,10 +112,12 @@ fn lists(n: usize) -> (Park, Vec<WaiterList>) {
 #[bench(args = [1, 2, 4, 8, 16, 32], setup = lists)]
 fn waiter_park_cycle((park, lists): &mut (Park, Vec<WaiterList>)) {
 	let cx = Context::from_waker(Waker::noop());
-	let waiter = park.hold(&cx);
-	for list in lists.iter_mut() {
-		waiter.register(list);
-	}
+	let _ = park.poll(&cx, |waiter| {
+		for list in lists.iter_mut() {
+			waiter.register(list);
+		}
+		std::task::Poll::<()>::Pending
+	});
 	lists[0].wake();
 }
 
@@ -144,15 +149,17 @@ fn parks(n: usize) -> (WaiterList, WaiterList, Vec<Park>) {
 }
 
 /// The fan-out cycle when every waiter is also parked on a second, never-woken list
-/// (a value list and a closed list under one lock, say). Each partial wake requires
-/// a new waiter, so this includes allocation and reclamation at high fan-out.
+/// (a value list and a closed list under one lock, say). Each partial wake reuses
+/// the waiter and its registration on the quiet list.
 #[bench(args = FANOUT, setup = parks, items = |n| n)]
 fn waiter_fanout_cycle_parked((list, parked, parks): &mut (WaiterList, WaiterList, Vec<Park>)) {
 	let cx = Context::from_waker(Waker::noop());
 	for park in parks.iter_mut() {
-		let waiter = park.hold(&cx);
-		waiter.register(list);
-		waiter.register(parked);
+		let _ = park.poll(&cx, |waiter| {
+			waiter.register(list);
+			waiter.register(parked);
+			std::task::Poll::<()>::Pending
+		});
 	}
 	list.take().wake();
 }

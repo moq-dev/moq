@@ -7,6 +7,7 @@ import { max, min, saturatingSub } from "../util/key.ts";
 import type { FetchState } from "../wire.ts";
 import type { FetchType, Location } from "./fetch.ts";
 import type { Filter } from "./filter.ts";
+import { timestampObjectId } from "./object.ts";
 import type { Refusal } from "./request_stream.ts";
 import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
@@ -134,7 +135,10 @@ export async function settleFetch(options: {
 					: BigInt(count - 1);
 		if ((count && last === undefined) || hooks.groupIndex(group) > (info.timescale ? 0 : Number(skip)))
 			return unknown;
-		const edge = last === undefined ? 0n : last + 1n;
+		// GROUP_FIN follows the last frame and participates in the range just like a data object.
+		const end = group.end;
+		const terminal = info.timescale && end !== undefined ? timestampObjectId(key, last, end).id : last;
+		const edge = terminal === undefined ? 0n : terminal + 1n;
 		const state = source && hooks.fetchState(source);
 		const finished = closed === null;
 		let until = requested;

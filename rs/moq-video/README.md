@@ -245,8 +245,10 @@ Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
 H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VAAPI decodes H.264 and H.265
-Main to DMA-BUF surfaces the renderer imports without a download. libvpx decodes VP8 and VP9
+for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
+Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
+libvpx decodes VP8 and VP9
 profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
 refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields
 `Error::UnsupportedCodec`.

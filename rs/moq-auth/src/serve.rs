@@ -373,7 +373,12 @@ impl Denial {
 		let root = root
 			.map(crate::path::normalize)
 			.filter(|root| crate::path::validate(root).is_ok());
-		crate::Refusal { reason, root, tier }
+		crate::Refusal {
+			reason,
+			root,
+			tier,
+			detail: None,
+		}
 	}
 }
 

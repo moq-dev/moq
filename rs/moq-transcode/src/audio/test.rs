@@ -65,6 +65,7 @@ async fn one_fetch_refuses_the_entire_expired_live_span() {
 	history.extend_end(4_000_000);
 	let (_trigger, retire) = Retire::channel();
 	let rung = rung::Rung {
+		linger: Duration::ZERO,
 		source: input.track.clone(),
 		feed: input.feed.clone(),
 		media: Target {

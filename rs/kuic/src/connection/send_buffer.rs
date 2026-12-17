@@ -6,6 +6,7 @@ use crate::{VarInt, range_set::RangeSet};
 
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 pub(super) struct SendBuffer {
 	/// Data queued by the application but not yet acknowledged. May or may not have been sent.
 	unacked_segments: VecDeque<Segment>,
@@ -55,6 +56,7 @@ fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 
 /// One application write, still retained
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 struct Segment {
 	/// The stream offset of the first byte of `data`
 	offset: u64,
@@ -282,6 +284,9 @@ impl SendBuffer {
 		(self.unacked_len + self.front_trimmed) as u64
 	}
 }
+
+#[cfg(test)]
+mod model;
 
 #[cfg(test)]
 mod test;

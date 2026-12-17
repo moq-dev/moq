@@ -305,7 +305,7 @@ impl Pace {
 		window.front = self
 			.read()
 			.max(self.front.load(Ordering::Acquire))
-			.max(size_of::<super::group::Entry>() as u64);
+			.max(kio::log::Writer::<super::group::Entry>::ENTRY_HEAP as u64);
 	}
 
 	/// Flush any partial batch at the end of a copy.
@@ -416,3 +416,8 @@ impl Pace {
 
 #[cfg(test)]
 mod tests;
+
+// Share the finite environment with kuic's lease model without a dependency cycle.
+#[cfg(all(test, feature = "async"))]
+#[path = "../../../kuic/src/connection/streams/lease/budget.rs"]
+pub(crate) mod budget;

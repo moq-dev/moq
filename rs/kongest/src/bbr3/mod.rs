@@ -636,26 +636,9 @@ impl Bbr3 {
         // The 1200-based default may not hold one datagram of a larger MTU, which would block
         // the first packet with nothing in flight to ever open the window.
         let initial_cwnd = config.initial_window.max(min_pipe_cwnd);
-        let startup_pacing_gain = config.startup_pacing_gain.unwrap_or(STARTUP_PACING_GAIN);
-        let default_pacing_gain = config.default_pacing_gain.unwrap_or(DEFAULT_PACING_GAIN);
-        let probe_bw_down_pacing_gain = config
-            .probe_bw_down_pacing_gain
-            .unwrap_or(PROBE_BW_DOWN_PACING_GAIN);
-        let probe_bw_up_pacing_gain = config
-            .probe_bw_up_pacing_gain
-            .unwrap_or(PROBE_BW_UP_PACING_GAIN);
-        let drain_pacing_gain = config.drain_pacing_gain.unwrap_or(DRAIN_PACING_GAIN);
-        let pacing_margin_percent = config
-            .pacing_margin_percent
-            .unwrap_or(PACING_MARGIN_PERCENT);
-        let default_cwnd_gain = config.default_cwnd_gain.unwrap_or(DEFAULT_CWND_GAIN);
-        let probe_bw_up_cwnd_gain = config
-            .probe_bw_up_cwnd_gain
-            .unwrap_or(PROBE_BW_UP_CWND_GAIN);
-        let probe_rtt_cwnd_gain = config.probe_rtt_cwnd_gain.unwrap_or(PROBE_RTT_CWND_GAIN);
         // the calculation for initial pacing rate described here <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.2>
         let nominal_bandwidth = initial_cwnd as f64 / 0.001;
-        let pacing_rate = startup_pacing_gain * nominal_bandwidth;
+        let pacing_rate = STARTUP_PACING_GAIN * nominal_bandwidth;
         Self {
             smss,
             initial_cwnd,
@@ -668,17 +651,17 @@ impl Bbr3 {
             pacer: Pacer::new(init.rtt, initial_cwnd, init.mtu, init.now),
             // Keep the first flight conservative until an ACK measures the path's RTT.
             send_quantum: smss,
-            pacing_gain: startup_pacing_gain,
-            startup_pacing_gain,
-            default_pacing_gain,
-            probe_bw_down_pacing_gain,
-            probe_bw_up_pacing_gain,
-            drain_pacing_gain,
-            pacing_margin_percent,
-            cwnd_gain: default_cwnd_gain,
-            default_cwnd_gain,
+            pacing_gain: STARTUP_PACING_GAIN,
+            startup_pacing_gain: STARTUP_PACING_GAIN,
+            default_pacing_gain: DEFAULT_PACING_GAIN,
+            probe_bw_down_pacing_gain: PROBE_BW_DOWN_PACING_GAIN,
+            probe_bw_up_pacing_gain: PROBE_BW_UP_PACING_GAIN,
+            drain_pacing_gain: DRAIN_PACING_GAIN,
+            pacing_margin_percent: PACING_MARGIN_PERCENT,
+            cwnd_gain: DEFAULT_CWND_GAIN,
+            default_cwnd_gain: DEFAULT_CWND_GAIN,
             probe_rng,
-            probe_bw_up_cwnd_gain,
+            probe_bw_up_cwnd_gain: PROBE_BW_UP_CWND_GAIN,
             state: BbrState::Startup,
             undo_state: None,
             round_count: 0,
@@ -718,7 +701,7 @@ impl Bbr3 {
             min_rtt_filter_len: MIN_RTT_FILTER_LEN,
             // Infinity, as for `min_rtt`: a min filter zero-initialized is never lowered.
             later_min_rtt: Duration::from_secs(u64::MAX),
-            probe_rtt_cwnd_gain,
+            probe_rtt_cwnd_gain: PROBE_RTT_CWND_GAIN,
             probe_rtt_duration: Duration::from_millis(PROBE_RTT_DURATION_MS),
             probe_rtt_cwnd: u64::MAX,
             probe_rtt_skip_app_limited: false,
@@ -965,7 +948,7 @@ impl Bbr3 {
             self.extra_acked_interval_start = Some(now);
             expected_delivered = 0;
         }
-        self.extra_acked_delivered += newly_acked;
+        self.extra_acked_delivered = self.extra_acked_delivered.saturating_add(newly_acked);
 
         let mut extra = self
             .extra_acked_delivered
@@ -1594,9 +1577,9 @@ impl Bbr3 {
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
-            self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
+            self.cwnd = Ord::min(self.cwnd.saturating_add(newly_acked), self.max_inflight);
         } else if self.growing_window() {
-            self.cwnd += newly_acked;
+            self.cwnd = self.cwnd.saturating_add(newly_acked);
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
@@ -1610,7 +1593,7 @@ impl Bbr3 {
     /// BBR.bw * BBR.min_rtt for `target_inflight`.
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        inflight_cap = inflight_cap.saturating_add(self.extra_acked);
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
 
@@ -1620,7 +1603,7 @@ impl Bbr3 {
         let mut inflight_cap = Ord::max(inflight_cap, self.offload_budget);
         inflight_cap = Ord::max(inflight_cap, self.min_pipe_cwnd);
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-            inflight_cap += 2 * self.smss;
+            inflight_cap = inflight_cap.saturating_add(2 * self.smss);
         }
         inflight_cap
     }
@@ -1712,7 +1695,9 @@ impl Bbr3 {
             self.init_pacing_rate_from_rtt();
         }
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        // CE on an ACK-only packet can end Startup before the first delivery sample.
+        // Keep the initial rate until bandwidth can set the pace.
+        if (self.full_bw_reached && self.bw > 0.0) || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -2530,26 +2515,11 @@ struct LossMarks {
     loss_round: bool,
 }
 
-/// Configuration for the BBRv3 congestion controller
-/// Different pacing_gains can be set to modify the multiplier used to
-/// increase the sending rates.
-/// Different cwnd_gains can be set to modify the multiplier used to increase
-/// the congestion windows.
-/// All of these parameters are specific to different states of the algorithm: see `BbrState`
-/// `pacing_margin_percent` is used to set a margin when calculating the `pacing_rate` in order
-/// to not send at 100% capacity when calculating pacing.
+/// Configuration for the BBRv3 congestion controller: plain BBRv3 by default, or KBR via
+/// [`Config::kbr`]
 #[derive(Debug, Clone)]
 pub struct Config {
     initial_window: u64,
-    startup_pacing_gain: Option<f64>,
-    default_pacing_gain: Option<f64>,
-    probe_bw_down_pacing_gain: Option<f64>,
-    probe_bw_up_pacing_gain: Option<f64>,
-    probe_bw_up_cwnd_gain: Option<f64>,
-    probe_rtt_cwnd_gain: Option<f64>,
-    drain_pacing_gain: Option<f64>,
-    pacing_margin_percent: Option<f64>,
-    default_cwnd_gain: Option<f64>,
     delay_bound: bool,
     rtt_step_down: bool,
     #[cfg(feature = "_ablation")]
@@ -2640,15 +2610,6 @@ impl Default for Config {
             // Bounded by the datagram size a path starts at, not [`MAX_DATAGRAM_SIZE`] (the
             // RFC 9000 ceiling), which would clamp 14720 up to 9x the intended window.
             initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
-            startup_pacing_gain: None,
-            default_pacing_gain: None,
-            probe_bw_down_pacing_gain: None,
-            probe_bw_up_pacing_gain: None,
-            probe_bw_up_cwnd_gain: None,
-            probe_rtt_cwnd_gain: None,
-            drain_pacing_gain: None,
-            pacing_margin_percent: None,
-            default_cwnd_gain: None,
             delay_bound: false,
             rtt_step_down: false,
             #[cfg(feature = "_ablation")]
@@ -9281,3 +9242,6 @@ mod test {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

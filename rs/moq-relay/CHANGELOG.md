@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `PeerLink::run` manages backoff, GOAWAY handover and relay shutdown for a peer dialed over an embedder’s transport.
 - WebSocket sessions now accept capped grants and enforce publish and subscribe rates on the upgraded stream, including changes at revalidation. HTTP `/fetch` and `/announced` still refuse capped grants.
 - `Cluster::scope` returns a `cluster::Admitted` for a session the embedder accepts on its own transport, under a lease from `Auth::admit` or `Lease::new`. `Admitted::serve(handshake, registration)` runs it as the relay runs its own accepted sessions: it refuses a dial of the relay itself, applies the session's origins, stats, and limits, clears any origin the `moq_net::Server` set for a direction the session was not admitted for, counts it in the drain, abandons a SETUP reply still pending at the drain deadline, and supervises it. `Admitted::limits` reports its limits.
 - `Cluster::peer_link(Link)` returns the origin handles, session limits, stats, and drain count of a cluster peer link the embedder dials on its own transport, and `PeerLink::drain` drains its session as the relay drains the links it dials. The relay's own dials take theirs from the same place.

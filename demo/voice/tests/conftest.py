@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -188,7 +190,8 @@ def _install_pipecat_and_runtime_stubs() -> None:
         pass
 
     class LLMTextFrame(Frame):
-        pass
+        def __init__(self, text: str):
+            super().__init__(text=text)
 
     class LLMContextFrame(Frame):
         pass
@@ -233,6 +236,16 @@ def _install_pipecat_and_runtime_stubs() -> None:
 
     class FrameProcessor:
         def __init__(self, *args, **kwargs):
+            pass
+
+        create_task = staticmethod(asyncio.create_task)
+
+        async def cancel_task(self, task: asyncio.Task) -> None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        async def cleanup(self) -> None:
             pass
 
         async def process_frame(self, frame: Frame, direction: str) -> None:

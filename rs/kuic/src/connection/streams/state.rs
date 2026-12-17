@@ -1381,14 +1381,53 @@ impl StreamsState {
 		// What it tried to write is unknown, but the new stream credit bounds it.
 		let demand = stream.max_data - stream.offset();
 		if self.waits.is_waiting(id, Wait::Write) {
-			self.admission.wait(id, &mut stream.blocked, rank, demand);
+			self.admission.wait(id, &mut stream.blocked, rank, demand, None);
 		}
 		self.distribute();
 	}
 
+	/// Packetizing queued bytes changes neither the local send window nor writer reservations.
+	/// Settle grants and sample fullness once for all paths before building packets.
+	#[inline]
+	pub(crate) fn prepare_transmit(&mut self, now: Instant, closed: bool) -> bool {
+		if self.admission.is_idle() {
+			return self.buffered_data >= self.send_window;
+		}
+		self.prepare_busy_transmit(now, closed)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn prepare_busy_transmit(&mut self, now: Instant, closed: bool) -> bool {
+		self.settle_busy_grants(now, closed);
+		self.send_window_full()
+	}
+
 	/// Whether the local send buffer prevents the application from writing more data.
-	pub(crate) fn send_window_full(&self) -> bool {
-		self.buffered_data >= self.send_window
+	#[inline]
+	pub(crate) fn send_window_full(&mut self) -> bool {
+		self.buffered_data >= self.send_window || self.headroom_blocked()
+	}
+
+	fn headroom_blocked(&mut self) -> bool {
+		let room = self.window_room().saturating_sub(self.admission.granted());
+		let base = self.headroom_base();
+		if base == 0 || room > admission::Rank::max_headroom(base) {
+			return false;
+		}
+		// The driver may transmit again after an ACK before the woken writer runs.
+		let capped = |pending: &mut Schedule<StreamId, frame::OutgoingDatagram>, rank: admission::Rank| {
+			let headroom = rank.headroom(base, |p, cap| pending.levels_above(p, cap));
+			headroom > 0 && room <= headroom
+		};
+		self.admission
+			.lowest_waiting(|id| self.waits.is_waiting(id, Wait::Write))
+			.is_some_and(|rank| capped(&mut self.pending, rank))
+			|| self.admission.grantees().any(|id| {
+				let stream = self.send[&id].as_ref().expect("a grant has a stream");
+				let rank = stream.rank(&self.pending);
+				capped(&mut self.pending, rank)
+			})
 	}
 
 	/// Returns the maximum amount of data this is allowed to be written on the connection
@@ -1401,7 +1440,13 @@ impl StreamsState {
 	/// Only transmit and timeout drives have a fresh clock. A datagram may have waited in the
 	/// endpoint queue longer than the entire scheduling allowance before it woke the writer.
 	pub(crate) fn settle_grants(&mut self, now: Instant, closed: bool) {
-		if !self.admission.is_idle() && !closed && self.admission.settle(now) {
+		if !self.admission.is_idle() {
+			self.settle_busy_grants(now, closed);
+		}
+	}
+
+	fn settle_busy_grants(&mut self, now: Instant, closed: bool) {
+		if !closed && self.admission.settle(now) {
 			self.distribute();
 			// Credit handed on by expiry gets a full turn of its own.
 			self.admission.settle(now);
@@ -1494,15 +1539,14 @@ impl StreamsState {
 			return admission::Admitted {
 				own: 0,
 				limit: free,
-				was_waiting: false,
+				prior_turn: None,
 			};
 		};
 		let need = demand.min(stream.max_data - stream.offset());
 		let rank = stream.rank(&self.pending);
 		let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).expect("checked above");
-		let was_waiting = stream.blocked == admission::Blocked::Waiting;
 		// The poll ends its wait first, so the grant it trims passes to the writers behind it
-		self.admission.end_wait(id, &mut stream.blocked);
+		let prior_turn = self.admission.end_wait(id, &mut stream.blocked);
 		if self.admission.trim(id, need) {
 			self.pass_credit();
 		}
@@ -1517,10 +1561,7 @@ impl StreamsState {
 			admission::Rank::max_headroom(base),
 			|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
 		);
-		admission::Admitted {
-			was_waiting,
-			..admitted
-		}
+		admission::Admitted { prior_turn, ..admitted }
 	}
 
 	/// Move the waiting writer of `id` to its rank after its priority or group changed, off the
@@ -1540,12 +1581,7 @@ impl StreamsState {
 			return;
 		}
 		self.pending.set_group_priority(group, priority);
-		// Writers of other groups at the old priority keep their rank
-		for id in self.admission.waiting_in_groups_at(old) {
-			if let Some(Some(stream)) = self.send.get(&id) {
-				self.admission.rerank(id, stream.rank(&self.pending));
-			}
-		}
+		self.admission.set_group_priority(group, priority);
 		self.pass_credit();
 	}
 
@@ -1659,6 +1695,11 @@ impl StreamsState {
 	pub(crate) fn set_stream_receive_window(&mut self, window: u64) {
 		self.stream_receive_window = window;
 		self.peak_stream_receive_window = self.peak_stream_receive_window.max(window);
+	}
+
+	#[cfg(test)]
+	pub(super) fn shrink_debt(&self) -> u64 {
+		self.receive_window_shrink_debt
 	}
 
 	/// Set the receive_window, returning whether a `MAX_DATA` is due.

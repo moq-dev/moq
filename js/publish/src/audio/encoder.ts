@@ -2,16 +2,16 @@ import * as Browser from "@moq/browser";
 import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { Estimator, type Order } from "../order.ts";
-import { Slot } from "../publication.ts";
+import { identity, Slot } from "../publication.ts";
 import type { AudioFrame, Capture, Format } from "./capture.ts";
 import { Gain } from "./gain.ts";
 import { Gate } from "./gate.ts";
-import { Resampler } from "./resampler.ts";
 import type { CodecMime, Kind } from "./types.ts";
 import { sourceKind } from "./types.ts";
 
@@ -189,9 +189,12 @@ export type EncoderOutput = {
 // One configured encode chain. Rebuilt whenever the resolved config changes; the capture read loop
 // pushes into whichever one is current, so a codec change never interrupts the source.
 type Pipeline = {
-	channelCount: number;
+	format: Format;
 	push(frame: AudioFrame): void;
 	drain(): void;
+	preroll(format: Format): AudioFrame | undefined;
+	readonly flushing: boolean;
+	flush(): Promise<void> | undefined;
 	// Encoding stopped: end the open group where the submitted audio ends, keeping the timeline.
 	stop(): void;
 };
@@ -237,9 +240,9 @@ export class Encoder {
 	// The exact encoder settings and probed decoder description, advertised before the first frame,
 	// whether the source is a voice, whose silence is not sent, and how much earlier than its input
 	// each chunk is stamped (see Probed).
-	#config = new Signal<(Resolved & { encoder: AudioEncoderConfig; voice: boolean; shift: Duration }) | undefined>(
-		undefined,
-	);
+	#config = new Signal<
+		(Resolved & { captured: Format; encoder: AudioEncoderConfig; voice: boolean; shift: Duration }) | undefined
+	>(undefined);
 
 	// The last probe: the encoder settings it ran with, serialized, and what it measured. Kept across
 	// a disable so re-enabling with the same capture format and settings republishes at once instead
@@ -258,7 +261,12 @@ export class Encoder {
 
 	// Capture keeps reading during the codec probe. Until the pipeline can resample and frame
 	// the PCM, retain it at the capture rate, scoped to this source and track.
-	#pending: Backlog | undefined;
+	#pending?: {
+		format: Format;
+		frames: Backlog;
+		preroll?: AudioFrame;
+		bridge?: (frame: AudioFrame) => void;
+	};
 	#pipeline: Pipeline | undefined;
 	#encoding = false;
 	// How far back retained audio is replayed (see replayBudget): the live joins' reach, and for
@@ -268,7 +276,9 @@ export class Encoder {
 
 	// The rendition's track and producer, kept across subscriber changes.
 	// `start` is the open group's first timestamp, undefined until a frame opens one.
-	#live: { track: Moq.Track.Producer; producer: Container.Legacy.Producer; start?: Duration } | undefined;
+	#live = new Signal<
+		{ track: Moq.Track.Producer; producer: Container.Legacy.Producer; start?: Duration } | undefined
+	>(undefined);
 
 	// Where the next frame submitted to the AudioEncoder starts, i.e. the exclusive end of the
 	// newest one, where an epoch's discontinuity marker goes. Cleared once the marker is written.
@@ -397,21 +407,54 @@ export class Encoder {
 				gain.set(this.volume.peek(), FADE);
 				const frame = gain.apply(next.value, format.sampleRate);
 
-				// The config rebuilds when the channel count moves, so skip anything that arrives
-				// mid-swap rather than framing it wrong.
+				if (frame.channels.length !== format.channelCount || !frame.channels[0]?.length) continue;
 				const pipeline = this.#pipeline;
-				if (!pipeline) {
-					if (!this.#pending || !this.in.enabled.peek() || this.muted.peek()) continue;
-					const samples = frame.channels[0]?.length;
-					if (!samples || frame.channels.length !== format.channelCount) continue;
-					const end = frame.timestamp.add(Duration.secs(samples / format.sampleRate));
-					this.#pending.push(frame, end, MediaClock.now());
-				} else if (pipeline.channelCount === frame.channels.length) {
-					try {
+				try {
+					if (
+						pipeline &&
+						!pipeline.flushing &&
+						pipeline.format.sampleRate === format.sampleRate &&
+						pipeline.format.channelCount === format.channelCount
+					) {
 						pipeline.push(frame);
-					} catch (error) {
-						this.#abort(error);
+						continue;
 					}
+
+					const pending = this.#pending;
+					if (!pending || !this.in.enabled.peek() || this.muted.peek()) continue;
+					const end = frame.timestamp.add(Duration.secs(frame.channels[0].length / format.sampleRate));
+					pending.frames.push(frame, end, MediaClock.now());
+					if (!pipeline || pipeline.flushing || !this.#encoding) continue;
+
+					// During the probe serve the new capture through the old codec too.
+					// Preserve the originals for the new one, including its first quantum.
+					if (!pending.bridge) {
+						pending.preroll = pipeline.preroll(format);
+						const convert =
+							format.sampleRate === pipeline.format.sampleRate
+								? undefined
+								: new Browser.Resampler({
+										from: format.sampleRate,
+										to: pipeline.format.sampleRate,
+										channels: format.channelCount,
+									});
+						pending.bridge = (frame) => {
+							const pcm = convert
+								? convert.push(frame)
+								: {
+										timestamp: frame.timestamp,
+										channels: frame.channels.map((plane) => plane.slice()),
+									};
+							if (pcm)
+								pipeline.push({
+									timestamp: pcm.timestamp,
+									channels: Browser.remix(pcm.channels, pipeline.format.channelCount),
+								});
+						};
+					}
+					pending.bridge(frame);
+				} catch (error) {
+					this.#abort(error);
 				}
 			}
 		});
@@ -480,13 +523,15 @@ export class Encoder {
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
 
+		// A rename keeps the same raw input. Only losing the publication discards its backlog.
 		effect.run((effect) => {
+			effect.get(this.#slot);
 			const capture = effect.get(this.in.capture);
-			if (!capture || !effect.get(capture.out.frames) || !effect.get(rendition.track)) return;
+			if (!capture || !effect.get(capture.out.frames)) return;
 			const format = effect.get(capture.out.format);
 			if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
 			const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
-			this.#pending = new Backlog(retention, format.sampleRate);
+			this.#pending = { format, frames: new Backlog(retention, format.sampleRate) };
 			effect.cleanup(() => {
 				this.#pending = undefined;
 			});
@@ -498,31 +543,35 @@ export class Encoder {
 		// would restart the framer mid-frame, so the output fell permanently behind its input.
 		// It outlives a disable too, so the audio retained before it stays reachable.
 		effect.run((effect) => {
-			const capture = effect.get(this.in.capture);
-			const format = capture ? effect.get(capture.out.format) : undefined;
-			const fatal = effect.get(this.#out.error);
 			const resolved = effect.get(this.#config);
-			// A new channel layout cannot feed the old codec while its replacement is probing.
-			if (!format || fatal || !resolved || format.channelCount !== resolved.catalog.numberOfChannels) return;
+			if (!resolved || effect.get(this.#out.error)) {
+				this.#slot.peek()?.discard();
+				return;
+			}
 
 			// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
 			const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
-			this.#encode(broadcast.order, format, maxAge, effect);
+			this.#encode(broadcast.order, maxAge, effect);
 		});
 
-		// A network track change ends the epoch; subscriber changes keep the same producer.
+		// Use the outgoing subscription's demand to prime a replacement. Committing
+		// that same track must not restart its open group or cut its timeline.
+		const target = effect.computed((inner) => {
+			const slot = inner.get(rendition.slot);
+			return (slot && inner.get(slot.prepared)?.track) ?? inner.get(rendition.track);
+		});
 		effect.run((effect) => {
-			const track = effect.get(rendition.track);
+			const track = effect.get(target);
 			if (!track) return;
 
 			const live = {
 				track,
 				producer: new Container.Legacy.Producer(track, new Container.Legacy.Format("audio")),
 			};
-			this.#live = live;
+			this.#live.set(live);
 			effect.cleanup(() => {
 				this.#cut();
-				if (this.#live === live) this.#live = undefined;
+				this.#live.set(undefined);
 			});
 		});
 
@@ -618,12 +667,29 @@ export class Encoder {
 		const kind = source ? sourceKind(source) : undefined;
 		const voice = kind === "voice";
 		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(codec));
-		const ready = (probed: Probed) =>
+		const ready = (probed: Probed) => {
+			const previous = this.#config.peek();
+			const next = withDescription(resolved, encoderConfig, probed.description);
+			// A new identity can overlap the old track. Re-encode enough real audio for a
+			// live join's warmup, including the partial frame the outgoing codec never saw.
+			const pending = this.#pending;
+			const slot = this.#slot.peek();
+			if (slot?.listed.peek() && previous && (slot.prepared.peek() || (this.#next && this.out.active.peek()))) {
+				slot.prepare?.(identity("audio", next.catalog));
+			}
+			if (pending && previous) {
+				const changed = !Json.deepEqual(identity("audio", previous.catalog), identity("audio", next.catalog));
+				if (!changed) pending.preroll = undefined;
+				else if (!pending.bridge) pending.preroll = this.#pipeline?.preroll(captured);
+				pending.bridge = undefined;
+			}
 			this.#config.set({
-				...withDescription(resolved, encoderConfig, probed.description),
+				...next,
+				captured,
 				voice,
 				shift: probed.shift,
 			});
+		};
 
 		const key = JSON.stringify(encoderConfig);
 		if (this.#probed?.key === key) {
@@ -638,6 +704,15 @@ export class Encoder {
 				if (superseded.aborted) return;
 				const probed = await probe(effect, encoderConfig, resolved);
 				if (!probed) return;
+				// A live codec can still owe submitted chunks. Deliver them into the
+				// outgoing group before the rename. Capture queues behind this barrier.
+				const prior = this.#config.peek();
+				const next = withDescription(resolved, encoderConfig, probed.description);
+				if (prior && !Json.deepEqual(identity("audio", prior.catalog), identity("audio", next.catalog))) {
+					const flush = this.#pipeline?.flush();
+					if (flush !== undefined) await effect.race([flush]);
+					if (superseded.aborted) return;
+				}
 				this.#probed = { key, ...probed };
 				ready(probed);
 			} catch (error) {
@@ -654,7 +729,7 @@ export class Encoder {
 		effect.cleanup(() => this.#failures.update((n) => n - 1));
 	}
 
-	// Publish the probed config before the first frame reaches the track. A disabled or muted rendition
+	// An idle track can only acquire demand once listed. A disabled or muted rendition
 	// keeps its last config, since either may also release the capture. It reads as enabled only while
 	// muted, which keeps subscribers attached for the next word; otherwise nothing is coming until the
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
@@ -676,6 +751,14 @@ export class Encoder {
 			return;
 		}
 		this.#held = false;
+
+		// A running replacement can open its first group on the outgoing demand.
+		// If demand goes away, publish immediately so a new subscriber can find it.
+		const prepared = effect.get(slot.prepared);
+		if (prepared && slot.last && effect.get(this.out.active) && !effect.get(prepared.ready)) {
+			effect.set(this.#out.catalog, slot.last);
+			return;
+		}
 
 		// The catalog bitrate is the most this track has been configured for, so lowering the knob
 		// retunes the encoder without lowering what the catalog advertises.
@@ -709,7 +792,7 @@ export class Encoder {
 		// The epoch ends here even when no track is left to mark, so whatever the codec still owes for
 		// it stays off the next track.
 		this.#floor = end;
-		const live = this.#live;
+		const live = this.#live.peek();
 		if (!live || live.track.closed.peek() !== undefined) return;
 		live.producer.discontinuity(end);
 		live.start = undefined;
@@ -718,7 +801,7 @@ export class Encoder {
 	// End the open group at `end` without a marker (see Container.Legacy.Producer.cut): the epoch
 	// continues, so the audio that follows opens the next group as its continuation.
 	#endGroup(end: Duration): void {
-		const live = this.#live;
+		const live = this.#live.peek();
 		if (!live || live.track.closed.peek() !== undefined) return;
 		live.producer.cut(end);
 		live.start = undefined;
@@ -726,17 +809,30 @@ export class Encoder {
 
 	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
 	// track's lifetime, so this never closes it; a fatal encoder error closes only the live track.
-	#encode(order: Order, format: Format, retention: Duration, effect: Effect): void {
+	#encode(order: Order, retention: Duration, effect: Effect): void {
 		// The parent owns the config subscription before the async codec scope is opened.
 		const resolved = this.#config.peek();
 		if (!resolved) return;
+		const format = resolved.captured;
 		const duration = frameDuration(resolved);
 		const shift = resolved.shift.asMicros();
 		// A stopped rendition stops holding the others' delay back.
 		effect.cleanup(() => order.leave(this.#estimator));
 		effect.spawn(async () => {
-			// We're using an async polyfill temporarily for Safari support.
-			await Browser.Libav.polyfill(hosted.url);
+			// A running switch primes a reserved name. An idle one publishes first
+			// to attract demand. Neither may drain new PCM into the outgoing track.
+			const media = identity("audio", resolved.catalog);
+			for (;;) {
+				const slot = this.#slot.peek();
+				const listed = slot?.listed.peek();
+				if (!slot || !listed) break;
+				const prepared = slot.prepared.peek();
+				const name = prepared ? prepared.track.name : listed.name;
+				if (Json.deepEqual((prepared ?? listed).identity, media) && name === this.#live.peek()?.track.name)
+					break;
+				await effect.race([Signal.race(this.#slot, slot.listed, slot.prepared, this.#live)]);
+				if (effect.abort.aborted) return;
+			}
 
 			effect.run((effect: Effect) => {
 				const aborted = effect.abort;
@@ -751,7 +847,7 @@ export class Encoder {
 				const createResampler = () =>
 					format.sampleRate === config.sampleRate
 						? undefined
-						: new Resampler({
+						: new Browser.Resampler({
 								from: format.sampleRate,
 								to: config.sampleRate,
 								channels: config.numberOfChannels,
@@ -770,6 +866,13 @@ export class Encoder {
 				// input in order, except for the padding an AAC flush can append.
 				const owed: ({ timestamp: Duration; history: boolean } | { cut: Duration } | { close: Duration })[] =
 					[];
+				// Allow a default group's worth of short packets and enough inputs for codec lookahead
+				// (AAC can prime over four packets) plus a burst of capture. Count from admission through
+				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
+				const limit = Math.max(8, Math.ceil(Container.JOIN.asMicros() / duration.asMicros()));
+				let outstanding = 0;
+				// The prefix of outstanding live inputs already in flight at the last drop.
+				let stale = 0;
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
@@ -779,25 +882,31 @@ export class Encoder {
 					}
 				};
 
+				let flushing = false;
 				// While AAC drains, keep later submissions out of the codec and its timestamp queue.
 				type Command =
 					| { data: AudioFrame; timestamp: Duration; history: boolean }
 					| { cut: Duration }
 					| { close: Duration };
-				let pending: Command[] | undefined;
+				let pending: { queue: Command[]; done: Promise<void> } | undefined;
 				const encoder = new AudioEncoder({
 					output: (frame) => {
 						if (frame.type !== "key") {
 							throw new Error("only key frames are supported");
 						}
 						// A flush can emit the lookahead and padding after the last owed chunk.
-						if (pending && !owed.length) return;
+						if ((pending || flushing) && !owed.length) return;
 						const input = owed.shift();
 						if (!input || !("timestamp" in input)) {
 							this.#abort(new Error("the audio encoder emitted a chunk for no input"));
 							return;
 						}
 						const timestamp = input.timestamp;
+						const measure = !input.history && stale === 0;
+						if (!input.history) {
+							outstanding--;
+							if (stale) stale--;
+						}
 
 						this.#out.stats.update((stats) => ({
 							...stats,
@@ -805,7 +914,7 @@ export class Encoder {
 							bytes: stats.bytes + frame.byteLength,
 						}));
 
-						const live = this.#live;
+						const live = this.#live.peek();
 						if (live && (this.#floor === undefined || timestamp.ge(this.#floor))) {
 							// Every audio frame decodes on its own, so any of them can open a group: the
 							// first after a cut, or one a gap put past the join. The frame that brings the
@@ -817,6 +926,8 @@ export class Encoder {
 								open !== undefined && timestamp.saturatingSub(open).lt(this.#join) ? open : timestamp;
 							const keyframe = start !== open;
 							live.producer.encode(frame, timestamp, keyframe);
+							const prepared = this.#slot.peek()?.prepared.peek();
+							if (prepared?.track === live.track) prepared.ready.set(true);
 							const end = timestamp.add(duration);
 							if (end.saturatingSub(start).ge(this.#join)) {
 								live.producer.cut(end);
@@ -824,8 +935,8 @@ export class Encoder {
 							} else {
 								live.start = start;
 							}
-							// Catch-up behind the live edge says nothing about steady-state encoding delay.
-							if (!input.history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
+							// Neither replay nor work held across a drop measures steady-state delay.
+							if (measure && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });
 							}
 						}
@@ -862,6 +973,8 @@ export class Encoder {
 				};
 
 				const backlog = new Backlog(retention, config.sampleRate);
+				const overlap = Duration.millis(Catalog.Opus.WARMUP).add(resolved.shift).add(duration).min(retention);
+				let recent = new Backlog(overlap, config.sampleRate);
 				const deadline = new Signal<Duration | undefined>(undefined);
 				const clock = MediaClock.now;
 				effect.run((timer) => {
@@ -896,17 +1009,18 @@ export class Encoder {
 				};
 				const send = (command: Command) => {
 					if ("close" in command) {
-						const last = (pending ?? owed).at(-1);
+						const last = (pending?.queue ?? owed).at(-1);
 						if (last && "close" in last) return;
 					}
 					if (pending) {
-						pending.push(command);
+						pending.queue.push(command);
 						return;
 					}
 					if (!process(command)) return;
 
 					const queue: Command[] = [];
-					pending = queue;
+					const done = Promise.withResolvers<void>();
+					pending = { queue, done: done.promise };
 					effect.spawn(async () => {
 						try {
 							let flush = true;
@@ -921,14 +1035,17 @@ export class Encoder {
 								if (!next) break;
 								flush = process(next);
 							}
-							pending = undefined;
 						} catch (error) {
 							if (!aborted.aborted) this.#abort(error);
+						} finally {
+							pending = undefined;
+							done.resolve();
 						}
 					});
 				};
 				const cut = () => {
 					if (contiguous === undefined) return;
+					recent = new Backlog(overlap, config.sampleRate);
 					send({ cut: contiguous });
 					contiguous = undefined;
 				};
@@ -942,9 +1059,19 @@ export class Encoder {
 				const stamp = (at: Duration) => Math.max(0, Math.round(at.asMicros() - shift));
 				const submit = (data: AudioFrame, end: Duration, history: boolean) => {
 					const timestamp = Duration.micros(stamp(data.timestamp));
+					if (!history) {
+						if (outstanding >= limit) {
+							stale = outstanding;
+							this.#estimator.restart();
+							cut();
+							return;
+						}
+						outstanding++;
+					}
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
 
 					send({ data, timestamp, history });
+					recent.push(data, end, end);
 					contiguous = Duration.micros(stamp(end));
 					this.#next = contiguous;
 				};
@@ -991,8 +1118,44 @@ export class Encoder {
 					backlog.push(data, end, clock(), pending);
 				};
 
+				// A silent replacement may produce no group until the next word. Let listeners
+				// subscribe before then, once the whole replay has passed through the gate.
+				const publishSilence = () => {
+					if (!gate?.silent || owed.length || pending || !backlog.empty) return;
+					const prepared = this.#slot.peek()?.prepared.peek();
+					if (prepared && prepared.track === this.#live.peek()?.track) prepared.ready.set(true);
+				};
+
 				const pipeline: Pipeline = {
-					channelCount: config.numberOfChannels,
+					format,
+					get flushing() {
+						return flushing;
+					},
+					flush: () => {
+						if (!pending && !owed.length) return;
+						flushing = true;
+						// A pipeline rebuild closes its codec and cancels this barrier,
+						// even when the format probe itself is still current.
+						// An AAC cut may still be feeding queued inputs into a restarted codec.
+						const drain = async () => {
+							while (pending && !aborted.aborted) await pending.done;
+							if (!aborted.aborted && owed.length) await encoder.flush();
+						};
+						return effect.race([drain()]).finally(() => {
+							flushing = false;
+						});
+					},
+					preroll: (next) => {
+						if (paused || contiguous === undefined || !this.#encoding) return;
+						// Bound by media duration, independent of how long the probe took. Never
+						// carry a previous epoch, or audio past the broadcast's retention.
+						const frames: AudioFrame[] = [];
+						for (let frame = recent.shift(); frame; frame = recent.shift()) frames.push(frame);
+						const partial = framer.partial;
+						if (partial) frames.push(partial);
+						if (!frames.length || frames[0].timestamp.add(retention).lt(clock())) return;
+						return splice(frames, config.sampleRate, next);
+					},
 					drain: () => {
 						backlog.expire(clock(), this.#budget);
 						// Expired history is a real gap, unlike a loss of demand: end the epoch where the
@@ -1027,7 +1190,7 @@ export class Encoder {
 						if (!input) return;
 						const frames = framer.push(input);
 						for (const [i, data] of frames.entries()) {
-							if (!this.#live) continue;
+							if (!this.#live.peek()) continue;
 							const end = frames[i + 1]?.timestamp ?? framer.next;
 							if (!gate) {
 								take(data, end);
@@ -1040,6 +1203,7 @@ export class Encoder {
 							// last frame sent, which may be this one.
 							if (open && !gate.open) pause();
 						}
+						if (this.#pipeline) publishSilence();
 						deadline.set(backlog.deadline);
 					},
 				};
@@ -1047,10 +1211,21 @@ export class Encoder {
 				// Replay before the next read, even if capture has already ended. The normal push path
 				// still gates speech and retains codec-sized frames when there's no demand.
 				const retained = this.#pending;
-				if (retained) {
-					retained.expire(clock(), this.#budget);
+				if (
+					retained?.format.sampleRate === format.sampleRate &&
+					retained.format.channelCount === format.channelCount
+				) {
+					retained.frames.expire(clock(), this.#budget);
 					try {
-						for (let frame = retained.shift(); frame; frame = retained.shift()) pipeline.push(frame);
+						const preroll = retained.preroll;
+						retained.preroll = undefined;
+						if (preroll) {
+							this.#floor = preroll.timestamp;
+							pipeline.push(preroll);
+						}
+						for (let frame = retained.frames.shift(); frame; frame = retained.frames.shift())
+							pipeline.push(frame);
+						publishSilence();
 					} catch (error) {
 						this.#abort(error);
 						return;
@@ -1090,7 +1265,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		this.#live?.track.close();
+		this.#live.peek()?.track.close();
 	}
 
 	/** Stop and release everything this holds. */
@@ -1383,6 +1558,22 @@ function withDescription(
 		catalog: { ...resolved.catalog, ...(description === undefined ? {} : { description }) },
 		encoder,
 	};
+}
+
+// Convert the outgoing tail as one clip so the filter spans codec frame boundaries.
+function splice(frames: AudioFrame[], rate: number, next: Format): AudioFrame {
+	const samples = frames.reduce((sum, frame) => sum + frame.channels[0].length, 0);
+	const clip = frames[0].channels.map((_, channel) => {
+		const plane = new Float32Array(samples);
+		let offset = 0;
+		for (const frame of frames) {
+			plane.set(frame.channels[channel], offset);
+			offset += frame.channels[channel].length;
+		}
+		return plane;
+	});
+	const planes = Browser.Resampler.clip(clip, rate, next.sampleRate);
+	return { timestamp: frames[0].timestamp, channels: Browser.remix(planes, next.channelCount) };
 }
 
 // Build the framer for a config, given the rate the PCM actually arrives at. That's the catalog rate

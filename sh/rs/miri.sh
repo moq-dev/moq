@@ -71,16 +71,19 @@ pass() {
     esac
 }
 
+# The storage trace also opens a group and evicts from its log.
+epoch='(package(kio) & test(/^log::/)) | (package(moq-net) & test(=model::frame::tests::storage_trace))'
+
 # Each moq-net test process recompiles moq-net under Miri first, so select the modules
 # holding the unsafe. `path::tests` exercises `Path`'s inline buffer.
 # kuic-sock and moq-uring: the receive control-message walks, which the fuzz seeds drive
 # through every message kind and malformed end.
-pass '(package(kio) & not test(/^log::/)) | (package(kixel-net) & test(/^path::tests::/)) | (package(moq-net) & test(/^model::frame::/))
+pass "(package(kio) | (package(kixel-net) & test(/^path::tests::/)) | (package(moq-net) & test(/^model::frame::/))
     | (package(kuic-sock) & (test(/^udp::cmsg::/) | test(/^udp::fuzz::/) | test(/^udp::linux::tests::decode_/)))
-    | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))'
+    | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))) & not ($epoch)"
 
 MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-tree-borrows -Zmiri-ignore-leaks" \
-    pass 'package(kio) & test(/^log::/)'
+    pass "$epoch"
 
 if ((! ran)); then
     echo "rs: no test matched in either Miri pass" >&2

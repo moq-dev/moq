@@ -244,7 +244,7 @@ pub struct MoqWebSocketConfig {
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 1s, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
+/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
 /// failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {
@@ -515,6 +515,16 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn binding_revision_ignores_address_reports() {
+		let mut observation =
+			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
+		let initial = MoqConnectionState::from(observation.clone());
+		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
+		observation.revision += 1;
+		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
+	}
+
+	#[test]
 	fn maps_native_auth_connect_errors() {
 		assert!(matches!(
 			map_closed_error(moq_tokio::ConnectError::Unauthorized.into()),
@@ -762,6 +772,9 @@ impl MoqTokens {
 	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly
 	/// presented: `Ok` once each is granted, in band or as a later dial's connection credential.
 	///
+	/// A moq-transport request can succeed under the previous grant, so a replacement may
+	/// wait until the next dial.
+	///
 	/// A token the set kept counts only once refused, and nothing is re-checked after the
 	/// answer. The peer's refusal is a [`MoqError::Protocol`] carrying its code,
 	/// [`MoqError::Unsupported`] when the session cannot carry an in-band token, and the
@@ -875,7 +888,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.revision,
+			revision: state.lifecycle_revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -1137,7 +1150,7 @@ impl MoqSession {
 			match &*inner {
 				Inner::Connection(connection) => Ok(connection
 					.monitor()
-					.state_changed(after)
+					.lifecycle_changed(after)
 					.await
 					.map_err(map_closed_error)?
 					.into()),

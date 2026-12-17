@@ -33,8 +33,8 @@ impl Path {
 	}
 }
 
-/// How long the handshake gets before a workload starts, past the 200 ms round trip's two
-/// round trips and the 333 ms initial RTT estimate
+/// Handshake allowance before a workload starts. At 200 ms per round trip it covers
+/// two trips and each stack's initial RTT estimate (kuic 100 ms, quinn and noq 333 ms).
 pub const HANDSHAKE: Duration = Duration::from_secs(2);
 
 /// Gives up on a run whose stacks stop advancing time, as a livelocked timer would

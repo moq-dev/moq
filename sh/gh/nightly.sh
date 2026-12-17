@@ -7,8 +7,8 @@ if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
 fi
-# The measured groups write a report for the benchmark site; bindings only run, since
-# rust2 measures them (see bench/README.md).
+# The measured groups write a report for the benchmark site; bindings run as an
+# unmeasured smoke check (see bench/README.md).
 case "$1" in
     bindings) report= ;;
     rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
@@ -222,10 +222,11 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims initial-listing watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench
+        javascript video-fanout just js video-fanout-bench
         javascript qmux-record just js qmux-record-bench
         javascript qmux-datagrams just js qmux-datagrams-bench
         javascript cmaf just js cmaf-bench
@@ -244,9 +245,8 @@ case "$1" in
         javascript auth just js auth-bench
         javascript stats just js stats-bench
         ;;
-    # The binding benchmark's runners at a token budget, so they keep working at this
-    # commit; rust2's `just bench-ffi` measures them at its pinned moq revision. Swift
-    # runs on macOS in a separate Weekly job.
+    # Unmeasured smoke check of the binding benchmark runners at a token budget so they
+    # keep working at this commit. Swift runs on macOS in a separate Weekly job.
     bindings)
         export MOQ_BENCH_SECONDS=0.05
         MOQ_BENCH_DIR=${BENCH_RESULTS:-$(git rev-parse --show-toplevel)/target/bench/nightly/bindings}

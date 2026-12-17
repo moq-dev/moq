@@ -39,6 +39,7 @@ watched at 100 ms by one viewer and 10 s by another.
 - [moq-lite](/concept/moq-lite): the pub/sub protocol, discovery, path patterns, subscriptions, and congestion behavior.
 - [Addressing by time](/concept/time-addressing) explains how to seek, read one group, and publish a timeline.
 - [Identity and recovery](/concept/identity): choosing stream identities, following restarts, and answering work on demand without mixing streams.
+- [Routing and federation](/concept/routing): how relays, CDN tiers, and local relays behind a firewall rank paths to a broadcast, with a federation walkthrough.
 - [hang](/concept/hang): the media catalog, containers, encryption, and how to extend both.
 - [Archives](/concept/archives): record listed tracks into object storage and serve them back from a host.
 - [Audio jitter](/concept/audio-jitter): how a receiver sizes its audio playout target from arrival timing.
@@ -54,7 +55,7 @@ watched at 100 ms by one viewer and 10 s by another.
 | Who may publish or subscribe? | [Relay authentication](/bin/relay/auth) |
 | How do I add chat, state, or custom tracks? | [JSON tracks](/lib/js/json), [rooms](/lib/js/room), or [raw pub/sub](/lib/rs/moq-net) |
 | How does media encryption fit in? | [hang](/concept/hang#encryption) and the [E2EE draft](/draft/moq-e2ee) |
-| How do multiple relays or redundant sources fit together? | [Clustering](/bin/relay/cluster) and [redundant ingest](/setup/redundancy) |
+| How do multiple relays or redundant sources fit together? | [Routing and federation](/concept/routing), [clustering](/bin/relay/cluster), and [redundant ingest](/setup/redundancy) |
 | How do I seek to a time or read one group? | [Addressing by time](/concept/time-addressing) |
 | How do restarts and failover keep content apart? | [Identity and recovery](/concept/identity) |
 | Which package implements this layer? | [Libraries](/lib/) to integrate it, [repository map](/setup/repository) to change it |

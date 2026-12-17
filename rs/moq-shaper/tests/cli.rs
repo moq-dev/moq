@@ -18,6 +18,7 @@ fn a_profile_run_reports_its_counters() {
 	let mut shaper =
 		Command::new(std::env::var_os("CARGO_BIN_EXE_moq-shaper").expect("cargo sets CARGO_BIN_EXE_moq-shaper"))
 			.env_remove("KIO_DENY_HOST_TIMERS")
+			.env_remove("KIO_DENY_HOST_WALL")
 			.args(["--listen", "127.0.0.1:0", "--target", &target_addr.to_string()])
 			.args(["--profile", "mild", "--seed", "7"])
 			.args(["--report-interval", "100ms", "--report", report.to_str().unwrap()])
@@ -75,6 +76,7 @@ fn a_zero_report_interval_is_refused_before_binding() {
 	let result =
 		Command::new(std::env::var_os("CARGO_BIN_EXE_moq-shaper").expect("cargo sets CARGO_BIN_EXE_moq-shaper"))
 			.env_remove("KIO_DENY_HOST_TIMERS")
+			.env_remove("KIO_DENY_HOST_WALL")
 			.args([
 				"--listen",
 				"127.0.0.1:0",

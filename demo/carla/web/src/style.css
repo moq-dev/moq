@@ -288,23 +288,77 @@ button:disabled {
 	height: 24px;
 	transform: translateX(-50%);
 }
-.estop-btn {
-	color: #ffd8d4;
-	background: #4b211f;
-	border: 1px solid #bd5a52;
+.clear-btn {
+	color: var(--text);
+	background: var(--panel);
+	border: 1px solid var(--muted);
 }
-.estop-btn[data-reset="true"] {
-	color: var(--ok);
-	border-color: var(--ok);
-	background: color-mix(in srgb, var(--ok) 15%, transparent);
+.truck[data-remote="true"] .pin {
+	background: #ffb54c;
+	box-shadow:
+		0 0 0 4px #ffb54c55,
+		0 3px 12px #0008;
 }
-.truck:not([data-focused="true"]) .video-wrap > .estop-btn {
+.truck[data-active="true"] .pin {
+	background: #50c8ff;
+	box-shadow: 0 0 0 4px #50c8ff55;
+}
+.driver-count,
+.driver-badge {
 	position: absolute;
-	top: 8px;
-	right: 8px;
-	z-index: 2;
-	padding: 5px 7px;
-	font-size: 10px;
+	background: #141414;
+	color: #ffb54c;
+	border: 1px solid currentColor;
+	border-radius: 12px;
+	font:
+		bold 11px / 18px system-ui,
+		sans-serif;
+	white-space: nowrap;
+}
+.driver-count {
+	right: -12px;
+	top: -12px;
+	min-width: 20px;
+}
+.driver-badge {
+	bottom: 10px;
+	left: 12px;
+	padding: 0 8px;
+	z-index: 1;
+}
+.remote-inputs {
+	display: flex;
+	overflow-x: auto;
+	gap: 16px;
+	margin-bottom: 12px;
+	padding-bottom: 12px;
+	border-bottom: 1px solid var(--line);
+}
+.remote-inputs:empty {
+	display: none;
+}
+.remote-inputs > span {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.remote-inputs > span::before {
+	content: "";
+	background: currentColor;
+	border-radius: 50%;
+	width: 8px;
+	height: 8px;
+	margin-right: 3px;
+}
+.remote-request {
+	position: absolute;
+	top: -4px;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	transform: translateX(-50%);
+	background: currentColor;
+	border: 1px solid #000;
 }
 #markers .truck[data-preview="true"] {
 	z-index: 4;
@@ -482,16 +536,20 @@ meter::-webkit-meter-optimum-value {
 	text-shadow: 0 1px 4px #000;
 }
 .actual-key::before,
+.others-key::before,
 .request-key::before {
 	content: "";
 	display: inline-block;
 	width: 18px;
-	border-top: 2px solid var(--text);
+	border-top: 2px solid #fff;
 	vertical-align: middle;
 	margin-right: 6px;
 }
 .request-key::before {
 	border-top: 2px dashed #50c8ff;
+}
+.others-key::before {
+	border-top: 2px dashed var(--remote-color);
 }
 .diagnostics {
 	margin-top: 10px;
@@ -519,7 +577,6 @@ summary {
 	line-height: 1.6;
 	margin-top: 14px;
 }
-.mode.estopped,
 .collision {
 	color: var(--danger);
 }
@@ -590,6 +647,14 @@ kbd {
 	border-radius: 3px;
 	padding: 1px 4px;
 	color: var(--text);
+}
+.remote-inputs kbd {
+	color: inherit;
+	border-color: currentColor;
+	font:
+		bold 11px / 18px ui-monospace,
+		monospace;
+	padding: 0 5px;
 }
 #preview-notice {
 	background: var(--panel);
@@ -774,7 +839,8 @@ kbd {
 		font-size: 20px;
 	}
 	.guide-key {
-		bottom: 5px;
+		bottom: 2px;
+		width: max-content;
 		font-size: 8px;
 		gap: 10px;
 	}

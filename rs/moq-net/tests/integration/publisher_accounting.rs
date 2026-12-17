@@ -65,6 +65,9 @@ enum Step {
 	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
+	/// Have the publisher's pool pay what pressure owes now, as a resize to its own capacity
+	/// does, rather than when a reader's first access settles a debt too small for writes to.
+	Reclaim,
 }
 
 struct Case<'a> {
@@ -185,6 +188,10 @@ impl Publisher {
 						}
 					}
 				}));
+			}
+			Step::Reclaim => {
+				let pool = &self.producer.as_ref().ok_or(moq_net::Error::Closed)?.broadcast().pool;
+				pool.resize(pool.capacity());
 			}
 			Step::Expire => {}
 		}
@@ -374,7 +381,7 @@ async fn check(case: Case<'_>) {
 		let read = case.join.as_ref().map_or(case.ordered, |join| join.arrived);
 		let mut groups: Vec<String> = read
 			.iter()
-			.filter(|item| item.starts_with("group") || **item == "end")
+			.filter(|item| item.starts_with("group") || **item == "end" || **item == "hang")
 			.map(|item| item.to_string())
 			.collect();
 		groups.sort();
@@ -627,6 +634,41 @@ async fn a_dropping_handler_reports_not_found() {
 	.await;
 }
 
+/// A fill handler drops the history below an open track's first drop: the reader learns the gap
+/// below it before any group or end.
+#[kio::test]
+async fn a_dropping_handler_fills_below_an_open_drop() {
+	check(Case {
+		name: "drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::DropGroups(1, 2), Step::Drop],
+		after: &[Step::Finish],
+		early: &["gap 0..2 not found"],
+		ordered: &["gap 0..2 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// The same drop made once the reader already waits, with no finish: the gap still reaches it.
+#[kio::test]
+async fn a_later_open_drop_fills_below_it() {
+	check(Case {
+		name: "later drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Drop],
+		after: &[Step::DropGroups(1, 2)],
+		early: &[],
+		ordered: &["gap 0..2 not found", "hang"],
+		join: None,
+	})
+	.await;
+}
+
 /// A fill handler refusing every key for now is a gap for the reader that asked, and never
 /// holds its read.
 #[kio::test]
@@ -717,6 +759,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 			Step::Append(2),
 			Step::Append(3),
 			Step::Append(4),
+			Step::Reclaim,
 		],
 		after: &[Step::Finish],
 		early: &["gap 0..4 not found", "group 4"],

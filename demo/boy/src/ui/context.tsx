@@ -1,8 +1,9 @@
 import { Signals } from "@moq/net";
 import type { JSX } from "solid-js";
-import { createContext, onCleanup } from "solid-js";
+import { createContext, createMemo, onCleanup } from "solid-js";
 import type MoqBoy from "../element";
 import type { Game } from "../game.ts";
+import { players } from "../players.ts";
 import type { GameStatus } from "../schemas.ts";
 import { createAccessor } from "./solid.ts";
 
@@ -50,6 +51,7 @@ export type GameUIContextValues = {
 	game: Game;
 	active: () => boolean;
 	status: () => GameStatus | undefined;
+	players: () => ReturnType<typeof players>;
 	viewerId: () => string | undefined;
 	expanded: () => boolean;
 };
@@ -65,6 +67,9 @@ export function GameUIContextProvider(props: GameUIContextProviderProps) {
 	const active = createAccessor(props.game.active);
 	const status = createAccessor(props.game.status);
 	const viewerId = createAccessor(props.game.viewerId);
+	// Leaving a hovered card withdraws the command route before the server reports the release.
+	const lastViewerId = createMemo<string | undefined>((previous) => viewerId() ?? previous);
+	const localButtons = createAccessor(props.game.localButtons);
 	const globalExpanded = createAccessor(props.game.expanded);
 
 	const expanded = () => globalExpanded() === props.game.sessionId;
@@ -74,6 +79,9 @@ export function GameUIContextProvider(props: GameUIContextProviderProps) {
 		active,
 		status,
 		viewerId,
+		players: createMemo<ReturnType<typeof players>>((previous) =>
+			players(status(), lastViewerId(), localButtons(), previous?.localIds),
+		),
 		expanded,
 	};
 

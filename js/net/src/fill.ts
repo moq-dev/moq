@@ -755,8 +755,10 @@ export class Requests {
 	 * produced stays owed while a handle lives, since that handle may still create it: an ordered
 	 * reader waits on it, locally or through a relay. Once the last handle closes, every such key is
 	 * skipped, except those a fill already handed out still answers. A key already skipped throws
-	 * {@link Skipped}, a timestamp that doesn't match the track {@link TimestampMismatch}, and the
-	 * reserved key 2^64-1 a `RangeError`.
+	 * {@link Skipped}, and the reserved key 2^64-1 a `RangeError`. Spans never overlap, so a
+	 * timestamp that doesn't match the track, at or below a lower group's latest frame or inside its
+	 * finished span, or at or past a higher group's start throws {@link TimestampMismatch}, before
+	 * any group exists.
 	 *
 	 * A key another group holds is replaced: the new group takes the slot, and readers already
 	 * draining the old one keep it. The same broadcast, track, and group key always name the same

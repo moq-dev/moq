@@ -354,3 +354,67 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 		);
 	}
 }
+
+/// A bounded read in a pause learns the preceding End even beside a later live join.
+#[kio::test]
+async fn a_pause_keeps_its_floor_through_a_live_relay() {
+	let publisher = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let broadcast = publisher
+		.route("room", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track(
+			"data",
+			Info::default().with_timescale(Timescale::MILLI).with_max_age(FOREVER),
+		)
+		.unwrap();
+	for (key, end) in [(0, 100), (1000, 1200), (1700, 2000), (2000, 2100)] {
+		track
+			.append_group(Frame::new(millis(key), &b"x"[..]))
+			.unwrap()
+			.finish_at(end)
+			.unwrap();
+	}
+	broadcast.announce().unwrap();
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let _up = peer(version, &publisher, &relay).await;
+	let _down = peer(version, &relay, &viewer).await;
+	let remote = viewer
+		.consume()
+		.follow("room", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let data = remote.track("data").unwrap();
+	let mut live = data.subscribe(Subscription::default()).await.unwrap();
+	assert_eq!(live.recv_group().await.unwrap().unwrap().start, 2000);
+	for (time, end, expected) in [
+		(1500, 1800, Some(1700)),
+		(1500, 1500, None),
+		(1200, 1200, None),
+		(1199, 1199, Some(1000)),
+	] {
+		let mut read = data
+			.subscribe(Subscription::default().with_ranges([range(Some(time), Some(end))]))
+			.await
+			.unwrap()
+			.ordered();
+		let group = kio::clock::timeout(TIMEOUT, read.next_group())
+			.await
+			.expect("bounded pause settles")
+			.unwrap();
+		assert_eq!(group.map(|g| g.start), expected);
+		assert_eq!(read.floor(), Some(if time < 1200 { 1000 } else { 1200 }), "time {time}");
+	}
+	track
+		.append_group(Frame::new(millis(3000), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
+	assert_eq!(live.recv_group().await.unwrap().unwrap().start, 3000);
+}

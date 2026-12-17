@@ -19,3 +19,9 @@ just rs test --release -p kongest --features lab -E 'test(benchmark_per_packet)'
 ```
 
 Connection characterization and simulated transport tests remain in kuic.
+
+## Arithmetic checks
+
+`just rs verify` in the Verus shell proves conservation of tokens and debt in [the pacer](src/pacer/bucket.rs). It checks the signed balance after each send and refill, including a datagram larger than a burst. The proof crate in `verify/` uses the production source as its crate root.
+
+`just rs kani` checks the shared pacer and delivery counters, plain BBR3 window bounds, and the response to loss and ECN marks of KBR (the default in kuic, moq-tokio, and moq-uring). Ordinary controller tests include regressions at the maximum window and counter values.

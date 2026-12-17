@@ -1821,6 +1821,31 @@ fn a_datagram_request_resolves_with_its_answer() {
 	));
 }
 
+#[test]
+fn forwarded_datagrams_count_activity_only_on_the_serving_scope() {
+	let registry = stats::Registry::new(stats::Config::new().with_track_activity(1));
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()));
+	let source = Info::new().produce();
+	let _audio = source.create_datagrams("audio", Default::default()).unwrap();
+	let serving = Info::new().produce();
+	serving.serve_datagrams_from(Some(
+		source
+			.consume()
+			.with_stats(session.egress(crate::Path::from_static("source"))),
+	));
+	let path = crate::Path::from_static("serving");
+	let broadcast = serving.consume().with_stats(session.egress(&path));
+	let _reader = broadcast.datagrams("audio").unwrap();
+
+	let mut report = stats::Report::default();
+	registry.report(&mut report, crate::clock::Instant::now());
+	assert_eq!(report.track_activity.len(), 1);
+	assert_eq!(report.track_activity[0].path, path);
+	assert_eq!(report.track_activity[0].active_subscriptions(), 1);
+}
+
 /// Creating a datagram track serves the readers already asking for it, before any
 /// handler takes their request.
 #[test]
@@ -1899,4 +1924,168 @@ fn dropping_the_datagram_handler_drops_its_queue() {
 		consumer.datagrams("audio"),
 		Err(Error::Stream(crate::StreamError::NotFound))
 	));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn reuse_reports_conflicts_without_rejecting_writes() {
+	let frame = |key, bytes: &'static str| Frame::new(crate::Timestamp::unscaled(key), bytes);
+	let broadcast = Info::new().produce();
+	let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+		let track = broadcast.create_track("audio", None).unwrap();
+		track.append_group(frame(7, "a")).unwrap().finish().unwrap();
+		drop(track);
+
+		let replay = broadcast.reserve_track("audio").unwrap().accept(None);
+		replay
+			.requests()
+			.create_group(frame(1, "old"))
+			.unwrap()
+			.finish()
+			.unwrap();
+		replay.append_group(frame(7, "a")).unwrap().finish().unwrap();
+		replay.append_group(frame(8, "b")).unwrap().finish().unwrap();
+		drop(replay.finish().unwrap());
+
+		let restart = broadcast.create_track("audio", None).unwrap();
+		restart.append_group(frame(7, "a")).unwrap().finish().unwrap();
+		restart.append_group(frame(8, "changed")).unwrap().finish().unwrap();
+		restart
+			.requests()
+			.create_group(frame(9, "past"))
+			.unwrap()
+			.finish()
+			.unwrap();
+		restart.append_group(frame(10, "later")).unwrap().finish().unwrap();
+		drop(restart);
+
+		let mut requests = broadcast.requests();
+		let _reader = broadcast.consume().track("audio").unwrap().subscribe(None);
+		let _changed = requests.assert_request().accept(track::Info::timed());
+	});
+	assert_eq!(events.len(), 4, "{events:?}");
+	assert!(events[0].contains("before the last group"));
+	assert!(events[1].contains("first frame changed"));
+	assert!(events[2].contains("declared end"));
+	assert!(events[3].contains("track info changed"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn reuse_is_local_and_evicts_the_least_recent_name() {
+	let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+		let broadcast = Info::new().produce();
+		for i in 0..256 {
+			drop(broadcast.create_track(i.to_string(), None).unwrap());
+		}
+		drop(broadcast.create_track("0", None).unwrap());
+		drop(broadcast.create_track("new", None).unwrap());
+		drop(broadcast.create_track("1", track::Info::timed()).unwrap());
+		drop(broadcast.create_track("0", track::Info::timed()).unwrap());
+
+		let source = SourceGuard::new(Info::new().produce(), true);
+		drop(source.create_track("remote", None).unwrap());
+		drop(source.create_track("remote", track::Info::timed()).unwrap());
+	});
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert!(events[0].contains("track=0 "));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn reuse_checks_only_committed_streamed_first_frames() {
+	let broadcast = Info::new().produce();
+	let publish = || broadcast.create_track("video", None).unwrap();
+	// Cross a storage segment so a whole replay hashes the same as a chain.
+	let prefix = vec![0; if cfg!(miri) { 1 } else { crate::frame::SEGMENT }];
+	let stream = |track: &track::Producer, key| {
+		track
+			.append_frame(crate::frame::Info {
+				timestamp: crate::Timestamp::unscaled(key),
+				size: prefix.len() as u64 + 1,
+			})
+			.unwrap()
+	};
+	let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+		let track = publish();
+		let mut first = stream(&track, 7);
+		first.write(&prefix).unwrap();
+		first.write("b").unwrap();
+		first.finish().unwrap().finish().unwrap();
+		stream(&track, 9).abort();
+		assert!(stream(&track, 10).finish().is_err());
+		drop(track);
+
+		let mut bytes = prefix.clone();
+		bytes.push(b'c');
+		publish()
+			.append_group(Frame::new(crate::Timestamp::unscaled(7), bytes))
+			.unwrap()
+			.finish()
+			.unwrap();
+	});
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert!(events[0].contains("first frame changed"));
+
+	let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+		let mut bytes = prefix.clone();
+		bytes.push(b'b');
+		publish()
+			.append_group(Frame::new(crate::Timestamp::unscaled(7), bytes))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let track = publish();
+		stream(&track, 5).abort();
+		let mut changed = stream(&track, 7);
+		changed.write(&prefix).unwrap();
+		changed.write("d").unwrap();
+		changed.finish().unwrap().finish().unwrap();
+	});
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert!(events[0].contains("first frame changed"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn reuse_reports_one_rewind_per_publication() {
+	let broadcast = Info::new().produce();
+	let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+		for keys in [&[7][..], &[1, 2, 3], &[4, 5]] {
+			let track = broadcast.create_track("audio", None).unwrap();
+			for &key in keys {
+				track
+					.append_group(Frame::new(crate::Timestamp::unscaled(key), "a"))
+					.unwrap()
+					.finish()
+					.unwrap();
+			}
+		}
+	});
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(events.iter().all(|event| event.contains("before the last group")));
+}
+
+#[kio::test]
+async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()))
+		.with_peer_acks(true);
+	let broadcast = Info::new().produce();
+	let video = broadcast.create_track("video", track::Info::timed()).unwrap();
+	let consumer = broadcast
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("live")));
+	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
+	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+	let _group = video
+		.append_group(Frame::new(crate::Timestamp::ZERO, vec![0; 10]))
+		.unwrap();
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	let traffic = report.traffic[0].publisher;
+	assert_eq!((traffic.active_broadcasts(), traffic.active_subscriptions()), (1, 2));
+	assert_eq!(traffic.lag.total(), 10);
 }

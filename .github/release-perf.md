@@ -90,7 +90,7 @@ generator never counted.
   publisher opened their streams. The relay used less CPU in those rounds (1.9
   to 2.8 cores) than in clean ones (4.1 to 4.2), so it stops draining its one
   socket rather than running out of CPU.
-  [Relay receive backlog](/quest/0.22.x/relay-receive-backlog.md) owns the cause.
+  See the [dedicated I/O comparison](#dedicated-quic-io-2026-12-16) below.
 
 Read in key order, the backlog mostly shows as late groups and a lower
 delivered rate rather than as `loss_pct`. QUIC retransmits what the kernel
@@ -124,6 +124,40 @@ QUIC shards (`tokio-workers`, one socket each) neither relay queued more than
 separate the socket from the host. Per-group timings came from a scratch probe
 logging each publisher stream open, relay header decode, viewer arrival, and
 received drop; it did not land.
+
+### Dedicated QUIC I/O (2026-12-16)
+
+After [the track lock change](https://github.com/moq-dev/moq/pull/11546),
+[dedicated I/O](https://github.com/moq-dev/moq/pull/11540) kept the shared
+socket draining. Release overflowed in all ten rounds. The candidate and
+noq had zero kernel drops. All 2,000 viewers joined every round, and the
+candidate lost no groups. Its worst delivery exceeded noq's worst. Its
+worst lifetime p99, CPU and peak RSS stayed below release.
+
+| Metric | [Release](https://github.com/moq-dev/moq/commit/2942b7c20060b27a5e0f656adf91bffb8229f75e) | Candidate vs release | [noq](https://github.com/moq-dev/moq/commit/e3064ac47aabac97360a8242e369e78372e8a3d3) | Candidate vs noq |
+|---|---:|---:|---:|---:|
+| Total kernel UDP drops | 202,422 | 0 | 0 | 0 |
+| Peak queue, kB | 16,777 (16,619–16,777) | 592 (276–700) | 8,346 (3,098–12,905) | 413 (136–1,357) |
+| Frames/s | 14,855 (12,720–16,500) | 19,893 (19,588–20,262) | 19,462 (18,611–20,395) | 19,941 (19,764–20,090) |
+| Lifetime p99, ms | 2,520 (2,209–2,574) | 1,788 (1,729–1,806) | excluded | 1,781 (1,732–1,809) |
+| CPU cores | 0.935 (0.931–0.939) | 0.913 (0.903–0.928) | 0.921 (0.837–0.926) | 0.911 (0.886–0.927) |
+| CPU µs/frame | 62.8 (56.7–73.7) | 45.9 (45.2–46.8) | 47.2 (42.7–49.5) | 45.7 (44.3–46.9) |
+| Peak RSS, MiB | 591.2 (582.1–603.8) | 534.4 (519.4–540.3) | 607.1 (580.7–637.3) | 530.5 (513.4–545.1) |
+
+Median (range) for ten alternating pairs per baseline on aarch64 Linux.
+Interleave the two comparisons each round. Pin each release-profile relay
+to CPU 10 with `TOKIO_WORKER_THREADS=64`. Run the same unpinned
+[generator](https://github.com/moq-dev/moq/commit/0d960c539d95a2492be5aecf953afaa092db6292)
+against both baselines and the
+[candidate](https://github.com/moq-dev/moq/commit/efa4bd4921fa1e16244395676b6dab1b16f9c18e).
+Use `bench/relay.sh`'s `chat` cell with
+`--connect https://127.0.0.1:$port --connect-websocket-enabled=false`,
+2,001 connections, 2 s ramp, 10 Hz, 300 B, 500 ms samples for 10 s.
+Use `public = "**"` on noq. Read cumulative socket drops, peak queue and
+peak RSS over the whole host log, including the ramp. CPU and throughput
+cover the final five seconds. The kernel granted 16 MiB. The generator
+dropped no datagrams. Noq negotiated lite-06 and predates drop forwarding,
+so exclude its loss and p99. Release and candidate negotiated lite-07.
 
 ## Relay memory (2026-11-16)
 

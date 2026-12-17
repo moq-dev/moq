@@ -6,11 +6,11 @@
 //! - [`import`] pulls a remote HLS master/media playlist and publishes its CMAF
 //!   segments into MoQ (an HTTP *client* that *publishes*).
 //! - [`server`] serves HLS playlists, DASH manifests, and CMAF segments over
-//!   HTTP for MoQ broadcasts (an HTTP *server*). It subscribes only to each
-//!   broadcast's catalog and numbers segments on its `sync.interval` grid; media
-//!   bytes are fetched from the relay in one bounded subscription, only when a segment
-//!   is actually requested. Until the catalog declares `sync.interval`, a
-//!   non-lazy server also holds its video and audio tracks subscribed, so an
+//!   HTTP for MoQ broadcasts (an HTTP *server*). It indexes timed audio and fixed-geometry
+//!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
+//!   [`export`] for containers that need payloads and when the index probes a group.
+//!   Until the catalog declares `sync.interval`, a non-lazy server also holds
+//!   metadata subscriptions on its video and audio tracks, so an
 //!   on-demand publisher produces the media its interval is measured from.
 //!   It serves every request; gate access by layering your own middleware onto
 //!   [`Server::router`](server::Server::router), or parse and authorize each request

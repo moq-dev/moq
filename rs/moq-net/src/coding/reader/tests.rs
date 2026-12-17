@@ -387,7 +387,7 @@ fn only_a_local_eviction_marks_the_reader() {
 		kind: crate::transport::CloseKind::Transport,
 		stream: Some(crate::StreamError::Evicted.to_code()),
 	};
-	let err = read_error(&version, &mut evicted, peer);
+	let err = read_error(&version, &mut evicted, &Default::default(), peer);
 	assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
 	assert!(!evicted, "a peer's reset is not this side's eviction");
 
@@ -395,7 +395,7 @@ fn only_a_local_eviction_marks_the_reader() {
 		kind: crate::transport::CloseKind::Evicted,
 		stream: None,
 	};
-	let err = read_error(&version, &mut evicted, local);
+	let err = read_error(&version, &mut evicted, &Default::default(), local);
 	assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
 	assert!(evicted);
 }

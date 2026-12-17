@@ -31,8 +31,20 @@ const FOLLOW = 2000;
 // Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
 const MAX_RISE = Duration.millis(500);
 
+/** Join the live edge or play from the oldest retained media. */
+export type Mode = "live" | "dvr";
+
+/**
+ * Where historical playback opens: the oldest retained media unless a seek chose `start`. Each
+ * seek and mode change renews `id`, so repeating a seek to the same time still starts over.
+ * @internal
+ */
+export type Origin = { start: Duration; id: number };
+
 /** Signals the sync reads. */
 export type SyncInput = {
+	/** DVR paces retained media from its opening, independent of the live edge. Defaults to live. */
+	mode?: Getter<Mode>;
 	/** How far playback trails the live edge. See {@link Delay}. */
 	delay: Getter<Delay>;
 
@@ -60,8 +72,8 @@ export type SyncInput = {
 	 * Within this, audio that falls behind the clock, as after a stall, speeds up until it is back on
 	 * it; past it, audio skips onto the clock, as video does. Audio that leads the clock by more than
 	 * this, as a rise in the delay leaves it, waits for it in silence. A buffered player already keeps its
-	 * whole lookahead, so audio skips only past the larger of the two. This sizes nothing else: the
-	 * audio subscription reaches 2 s past the delay whatever it is set to.
+	 * whole lookahead, so audio skips only past the larger of the two. In auto mode, a separate
+	 * subscription observes arrivals up to 2 s past the delay. A fixed delay needs only delivery.
 	 *
 	 * Zero turns the time stretch off: received audio plays unaltered, late audio is skipped, an
 	 * underrun is silence, and drift against the publisher's clock is corrected by a small skip or
@@ -157,7 +169,7 @@ const millis = (at: Instant): number => at.since(Instant.ZERO).asMillis();
 
 /** The state a {@link Sync} and its track handles share. @internal */
 export class Clock {
-	readonly in: Readonlys<SyncInput>;
+	readonly in: Required<Readonlys<SyncInput>>;
 	readonly out = {
 		instant: new Signal<boolean>(false),
 		reference: new Signal<number | undefined>(undefined),
@@ -169,8 +181,14 @@ export class Clock {
 
 	readonly parts = new Signal<Part[]>([]);
 	readonly phase = new Signal<Phase>("idle");
+	readonly origin = new Signal<Origin>({ start: Duration.ZERO, id: 0 });
+	// The wall time at which playback was paused.
+	readonly paused = new Signal<number | undefined>(undefined);
 	// Whether the media consumers are released.
-	readonly playing = new Derived([this.phase], (phase) => phase !== "starting");
+	readonly playing = new Derived(
+		[this.phase, this.paused],
+		(phase, paused) => phase !== "starting" && paused === undefined,
+	);
 
 	// Bumped by every `reset()`. A frame that waited across a bump belongs to the previous timeline,
 	// even when the next frame restores the same reference value.
@@ -187,6 +205,7 @@ export class Clock {
 
 	constructor(props?: SyncProps) {
 		this.in = {
+			mode: getter<Mode>(props?.mode ?? "live"),
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
 			stretch: getter(props?.stretch ?? STRETCH),
@@ -229,6 +248,11 @@ export class Clock {
 		this.out.timestamp.update((current) => (current === undefined || timestamp.gt(current) ? timestamp : current));
 		const ref = millis(arrival) - timestamp.asMillis();
 		const current = this.out.reference.peek();
+		// History arrives as fast as storage can serve it. Only startup sets its origin.
+		if (this.in.mode.peek() === "dvr") {
+			if (current === undefined) this.out.reference.set(ref);
+			return false;
+		}
 		part.anchor = this.fold(part.anchor, ref);
 		// Startup holds the opening still, so only a playing clock follows a step.
 		const followed = this.playing.peek() && this.follow(part, millis(arrival), ref);
@@ -260,10 +284,9 @@ export class Clock {
 		this.out.reference.set(reference);
 		this.owner = part;
 
-		// The playhead now sits at `timestamp - cap`, plus however long this frame waited between
-		// ingress and here. "instant" has no cap, so every newer frame would pass over whatever is
-		// still decoding; it presents frames as they exist instead.
-		if (this.in.delay.peek() !== "instant") {
+		// A small correction to the reference can make queued frames late without
+		// skipping them. Only discard media passed over by a jump beyond the delay.
+		if (this.in.delay.peek() !== "instant" && current - reference > delay) {
 			const floor = wall() - reference - delay;
 			if (this.floor === undefined || floor > this.floor) this.floor = floor;
 			if (part.floor === undefined || floor > part.floor) part.floor = floor;
@@ -297,6 +320,10 @@ export class Clock {
 		part.floor = undefined;
 		part.window = undefined;
 		if (this.owner !== part) return;
+		if (this.in.mode.peek() === "dvr") {
+			this.owner = undefined;
+			return;
+		}
 
 		// The earliest remaining track holds the reference, else the next frame anchors a new one.
 		const earliest = this.earliest();
@@ -311,10 +338,11 @@ export class Clock {
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
-		// passed over; moving forward is a skip.
+		// passed over; moving forward beyond the delay is a skip.
 		this.floor = earliest.floor;
-		if (current !== undefined && reference < current && this.in.delay.peek() !== "instant") {
-			this.floor = wall() - reference - this.out.delay.peek().asMillis();
+		const delay = this.out.delay.peek().asMillis();
+		if (current !== undefined && current - reference > delay && this.in.delay.peek() !== "instant") {
+			this.floor = wall() - reference - delay;
 		}
 	}
 
@@ -382,8 +410,8 @@ export class Clock {
 
 	now(): Duration | undefined {
 		const reference = this.out.reference.peek();
-		if (reference === undefined || !this.playing.peek()) return undefined;
-		const at = wall();
+		if (reference === undefined || this.phase.peek() === "starting") return undefined;
+		const at = this.paused.peek() ?? wall();
 		return Duration.millis(Math.max(0, at - reference - this.#presentation(at)));
 	}
 
@@ -395,9 +423,9 @@ export class Clock {
 		return wall() - reference - this.out.delay.peek().asMillis();
 	}
 
-	async wait(part: Part, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
+	async wait(part: Part | undefined, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
 		const epoch = this.epoch.peek();
-		const own = part.epoch.peek();
+		const own = part?.epoch.peek();
 
 		for (;;) {
 			// Closing or aborting wakes the sleep below, so frames parked here leave.
@@ -405,13 +433,19 @@ export class Clock {
 
 			// A reset clears the reference, so an unanchored frame predates the current timeline.
 			const reference = this.out.reference.peek();
-			if (reference === undefined || this.epoch.peek() !== epoch || this.skipped(timestamp)) return false;
-			if (part.epoch.peek() !== own) return false;
+			// A range can drain before the first frame has anchored playback.
+			if (!part && (reference === undefined || !this.playing.peek())) {
+				await this.sleep(part, undefined, signal);
+				continue;
+			}
+			if (reference === undefined || (part && this.epoch.peek() !== epoch) || this.skipped(timestamp))
+				return false;
+			if (part?.epoch.peek() !== own) return false;
 
 			// A zero delay still sleeps: the sleep comes from the reference, which holds an early frame
 			// until its timestamp comes up. "instant" is the only thing that skips the wait itself.
 			// Peek the input, not `out.instant`, which lags a same-turn change until effects flush.
-			if (this.in.delay.peek() === "instant") return true;
+			if (this.in.mode.peek() === "live" && this.in.delay.peek() === "instant") return true;
 
 			if (!this.playing.peek()) {
 				await this.sleep(part, undefined, signal);
@@ -428,8 +462,10 @@ export class Clock {
 				(remaining + this.#presentation(at)) / (1 - CAP),
 			);
 
-			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot.
-			if (sleep < 5) return true;
+			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot. A
+			// window wait only paces a read ahead, and a sub-millisecond sleep can round to a timer that
+			// fires without time passing.
+			if (sleep < (part ? 5 : 1)) return true;
 
 			await this.sleep(part, sleep, signal);
 		}
@@ -438,7 +474,7 @@ export class Clock {
 	// Sleeps for `ms`, or wakes early once anything the sleep was computed from changes or `signal`
 	// aborts. Releases every listener either way: frames sleep once each, so a listener left on a
 	// signal that never changes would pile up for the life of the player.
-	sleep(part: Part, ms: number | undefined, signal?: AbortSignal): Promise<void> {
+	sleep(part: Part | undefined, ms: number | undefined, signal?: AbortSignal): Promise<void> {
 		return new Promise((resolve) => {
 			const timer = new AbortController();
 			const wake = () => {
@@ -454,7 +490,8 @@ export class Clock {
 				this.epoch.changed(wake),
 				this.closed.changed(wake),
 				this.phase.changed(wake),
-				part.epoch.changed(wake),
+				this.paused.changed(wake),
+				...(part ? [part.epoch.changed(wake)] : []),
 			];
 			if (signal) {
 				signal.addEventListener("abort", wake, { once: true });
@@ -536,17 +573,45 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 
 	readonly #clock: Clock;
+	/** Resolved playback mode, including the default. @internal */
+	readonly mode: Getter<Mode>;
+	/** When the historical clock was paused, if frozen. @internal */
+	readonly paused: Getter<number | undefined>;
+	/** Where historical playback opens. @internal */
+	readonly origin: Getter<Origin>;
 	/** Whether buffered startup has released the media consumers. @internal */
 	readonly playing: Getter<boolean>;
+	/**
+	 * Whether startup anchored the clock on a playable span. A packet's arrival anchors history only
+	 * provisionally. @internal
+	 */
+	readonly anchored: Getter<boolean>;
 
 	#signals = new Effect();
 
 	constructor(props?: SyncProps) {
 		this.#clock = new Clock(props);
 		this.in = this.#clock.in;
+		this.mode = this.#clock.in.mode;
+		this.paused = this.#clock.paused;
+		this.origin = this.#clock.origin;
 		this.out = this.#clock.out;
 		this.playing = this.#clock.playing;
+		this.anchored = new Derived([this.#clock.phase], (phase) => phase === "playing");
 
+		let mode = this.mode.peek();
+		this.#signals.run((effect) => {
+			const next = effect.get(this.mode);
+			effect.cleanup(() => this.reset());
+			if (next === mode) return;
+			mode = next;
+			// Live playback has no origin, so switching to DVR opens at the oldest retained media,
+			// unless a seek in the same turn chose where.
+			this.#clock.origin.update(({ start, id }) => ({
+				start: next === "live" ? Duration.ZERO : start,
+				id: id + 1,
+			}));
+		});
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
 		this.#signals.run(this.#runMaxDelay.bind(this));
@@ -574,7 +639,9 @@ export class Sync {
 			return span === undefined ? [] : [{ part, span }];
 		});
 		if (!buffered || spans.length === 0) {
-			clock.phase.set(reference === undefined ? "idle" : "playing");
+			// History's arrivals anchor it only provisionally: with nothing to start, it has not started.
+			const provisional = buffered && this.mode.peek() === "dvr" && clock.phase.peek() !== "playing";
+			clock.phase.set(reference === undefined || provisional ? "idle" : "playing");
 			return;
 		}
 		if (clock.phase.peek() === "playing") return;
@@ -591,13 +658,15 @@ export class Sync {
 		// The track whose opening sounds earliest holds the reference it anchors.
 		const opens = (span: Span) => span.start.asMillis() - lead(span).asMillis();
 		const earliest = ready.reduce((a, b) => (opens(b.span) < opens(a.span) ? b : a));
-		const first = opens(earliest.span);
+		// History opens at its origin: what a track holds before a seek's target only primes it.
+		const origin = this.mode.peek() === "dvr" ? clock.origin.peek().start : Duration.ZERO;
+		const first = opens(earliest.span) + origin.saturatingSub(earliest.span.start).asMillis();
 		clock.owner = earliest.part;
 		// Anchor at the retained opening, not at its arrival: startup may have waited on another track.
 		// Every track's own anchor moves by the same offset, keeping the gaps between tracks that
 		// playing would have held, so a later handoff moves the playhead only by that gap. An opening
 		// whose output takes a while to sound comes due that much later.
-		const anchored = wall() - first - delay.asMillis();
+		const anchored = (clock.paused.peek() ?? wall()) - first - delay.asMillis();
 		for (const part of clock.parts.peek()) {
 			if (part.anchor !== undefined) part.anchor += anchored - reference;
 		}
@@ -606,7 +675,7 @@ export class Sync {
 	}
 
 	#runInstant(effect: Effect): void {
-		this.#clock.out.instant.set(effect.get(this.in.delay) === "instant");
+		this.#clock.out.instant.set(effect.get(this.mode) === "live" && effect.get(this.in.delay) === "instant");
 	}
 
 	// Derive `buffered` / `maxDelay` from the resolved delay and the configured lookahead.
@@ -616,14 +685,19 @@ export class Sync {
 		// "instant" holds nothing, so a configured lookahead doesn't apply.
 		const lookahead = effect.get(out.instant) ? Duration.ZERO : effect.get(this.in.lookahead);
 
-		out.buffered.set(!lookahead.isZero());
-		out.maxDelay.set(delay.add(lookahead));
+		const dvr = effect.get(this.mode) === "dvr";
+		out.buffered.set(dvr || !lookahead.isZero());
+		// Even with no configured live lookahead, history needs a finite read-ahead window.
+		out.maxDelay.set(delay.add(dvr && lookahead.isZero() ? Duration.secs(1) : lookahead));
 	}
 
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
 	// plays from one clock. See doc/concept/audio-jitter.md for how a target is measured.
 	#runDelay(effect: Effect): void {
 		const mode = effect.get(this.in.delay);
+		const dvr = effect.get(this.mode) === "dvr";
+		// Once anchored, a burst from storage must not change playback speed or position.
+		if (dvr && effect.get(this.#clock.phase) === "playing") return;
 
 		let delay = Duration.ZERO;
 		if (Duration.is(mode)) {
@@ -637,7 +711,38 @@ export class Sync {
 			delay = delay.min(DELAY_MAX);
 		}
 
-		this.#clock.setDelay(delay, mode === "auto");
+		this.#clock.setDelay(delay, !dvr && mode === "auto");
+	}
+
+	/** Wait for the playhead to need more history, even before startup. @internal */
+	waitForWindow(timestamp: Duration, signal: AbortSignal): Promise<boolean> {
+		return this.#clock.wait(undefined, timestamp, signal);
+	}
+
+	/**
+	 * Restart historical playback at `timestamp`, or at the next group when it falls between groups
+	 * or before the oldest retained one. Requires DVR mode.
+	 * @internal Called through `Player.seek`, whose catalog follows the origin.
+	 */
+	seek(timestamp: Duration): void {
+		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
+		const clock = this.#clock;
+		clock.origin.update(({ id }) => ({ start: timestamp, id: id + 1 }));
+		// The newest frame received belongs to the timeline being left.
+		clock.out.timestamp.set(undefined);
+		clock.reset();
+	}
+
+	/** Freeze the historical clock, including outstanding presentation waits. @internal */
+	pause(paused: boolean): void {
+		const clock = this.#clock;
+		const since = clock.paused.peek();
+		if (paused && since === undefined) clock.paused.set(wall());
+		if (!paused && since !== undefined) {
+			const elapsed = wall() - since;
+			clock.out.reference.update((ref) => (ref === undefined ? undefined : ref + elapsed));
+			clock.paused.set(undefined);
+		}
 	}
 
 	/**

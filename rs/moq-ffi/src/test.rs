@@ -1325,15 +1325,22 @@ fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProd
 #[tokio::test]
 async fn raw_track_datagram_roundtrip() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast
-		.create_datagrams(
-			"events".into(),
-			Some(MoqDatagramInfo {
-				priority: 0,
-				timescale: Some(1_000_000),
-			}),
-		)
-		.unwrap();
+	// A datagram track captures its clock at creation. Freeze just that clock so a
+	// scheduling pause between write and recv cannot expire the only datagram, while
+	// leaving the runtime and recv timeout on their own clocks.
+	let track = {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+		broadcast
+			.create_datagrams(
+				"events".into(),
+				Some(MoqDatagramInfo {
+					priority: 0,
+					timescale: Some(1_000_000),
+				}),
+			)
+			.unwrap()
+	};
 	let consumer = track.consume().unwrap();
 	let payload = b"hello datagram".to_vec();
 
@@ -1832,7 +1839,11 @@ async fn json_snapshot_refreshes_for_a_joiner() {
 	})
 	.await
 	.expect("timed out waiting for the refresh");
-	assert_eq!(refreshed.start(), 3000, "the restatement starts at the value's time");
+	assert_eq!(
+		refreshed.start(),
+		3001,
+		"the restatement starts one tick after the value"
+	);
 	let consumer = MoqJsonSnapshotConsumer::new(&broadcast.consume().unwrap(), "meta".into(), None).unwrap();
 	let value = kio::clock::timeout(TIMEOUT, consumer.next())
 		.await
@@ -2261,6 +2272,7 @@ async fn demand_refresh_asks_for_a_group() {
 /// before then withdraws the request.
 #[tokio::test]
 async fn subscriber_refresh_returns_once_sent() {
+	let _runtime = crate::ffi::enter();
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let info = MoqTrackInfo {
 		refresh: MoqTrackRefresh {
@@ -3632,15 +3644,15 @@ async fn media_group_decodes_arrival_order_groups() {
 	assert!(frame.keyframe);
 
 	// A newer group lands while the first is stalled mid-way.
-	let second = open_legacy(&track, 2, 1_040_000, b"c");
+	let second = open_legacy(&track, 3, 1_040_000, b"c");
 	let second_media = recv_media_group(&consumer).await;
-	assert_eq!(second_media.start(), 2);
+	assert_eq!(second_media.start(), 3);
 	let frame = next_media(&second_media).await.unwrap().expect("expected a frame");
 	assert_eq!(frame.payload, b"c");
 	assert_eq!(micros(frame.timestamp), 1_040_000);
 
 	// The stalled group resumes and is still delivered.
-	write_legacy(&mut first, 3, 1_020_000, b"b");
+	write_legacy(&mut first, 2, 1_020_000, b"b");
 	let frame = next_media(&first_media)
 		.await
 		.unwrap()
@@ -4104,6 +4116,8 @@ async fn video_rung_sits_below_its_lower_and_disables() {
 /// the next keyframe in the stream.
 #[tokio::test]
 async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
+	let _runtime = crate::ffi::enter();
+	let clock = crate::ffi::test_clock().unwrap();
 	let estimate = moq_net::bandwidth::Producer::new();
 	let bandwidth = crate::bandwidth::MoqAllocator::new(moq_net::bandwidth::Allocator::new(estimate.consume()));
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -4155,6 +4169,7 @@ async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
 	// The splitter emits an access unit once the next one starts, hence the trailing deltas.
 	let write = |bytes: &[&[u8]]| {
 		for bytes in bytes {
+			clock.advance(Duration::from_millis(33)).unwrap();
 			high.write(bytes.to_vec()).unwrap();
 		}
 	};
@@ -6842,6 +6857,7 @@ async fn server_client_run_end_draft22() {
 /// Finished media ends cleanly. Withdrawing the broadcast ends the unfinished track with
 /// a protocol-specific error. The follower finds the next run through its announcement.
 async fn server_client_run_end(version: &str) {
+	crate::ffi::start_host_clock();
 	// Server side: bind, set a publish origin, accept incoming sessions.
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
@@ -7092,6 +7108,7 @@ async fn datagram_connection(
 	path: &str,
 	versions: Vec<String>,
 ) -> (Announced, Arc<MoqBroadcastConsumer>, Arc<MoqSession>, impl Sized) {
+	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -7225,6 +7242,7 @@ async fn requested_datagrams_cross(versions: Vec<String>, negotiated: &str) {
 /// there the replacement is the same broadcast.
 #[tokio::test]
 async fn follow_follows_a_minted_replacement() {
+	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -7497,6 +7515,7 @@ async fn an_identity_pins_request_and_follow() {
 /// while its text names another, named identity that nothing serves.
 #[tokio::test]
 async fn a_minted_identity_pins_request_and_follow() {
+	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let versions = vec!["moq-lite-06".to_string()];
 	let server = MoqServer::new(MoqServerConfig {
@@ -7613,6 +7632,7 @@ async fn follow_waits_for_another_identity_after_a_dropped_takeover() {
 /// over moq-lite-07, which forwards only an origin's own broadcasts without it.
 #[tokio::test]
 async fn a_proxy_origin_relays_between_sessions() {
+	crate::ffi::start_host_clock();
 	const LITE_07: &str = "moq-lite-07";
 	let relay = MoqOriginProducer::new(MoqOriginConfig {
 		proxy: true,
@@ -7705,6 +7725,7 @@ async fn a_proxy_origin_relays_between_sessions() {
 
 #[tokio::test]
 async fn server_client_roundtrip_auto_origin() {
+	crate::ffi::start_host_clock();
 	// Same shape as `server_client_roundtrip` but the client config omits
 	// origins: the auto-created origin sides on
 	// `MoqClientSession` are what drive publishing and subscribing.
@@ -8038,6 +8059,7 @@ fn client_keylog_requires_sslkeylogfile() {
 /// `quic.keylog` writes the client's session secrets to the file `SSLKEYLOGFILE` names.
 #[tokio::test]
 async fn client_keylog_writes_session_keys() {
+	crate::ffi::start_host_clock();
 	let path = std::env::temp_dir().join(format!("moq-ffi-keylog-{}.log", std::process::id()));
 	if !test_env::Env::default().set("SSLKEYLOGFILE", &path).isolate() {
 		return;
@@ -8092,6 +8114,7 @@ async fn client_keylog_writes_session_keys() {
 /// Every connection knob set at once still dials, so none of them is refused or misapplied.
 #[tokio::test]
 async fn client_connects_with_every_knob_set() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8160,6 +8183,7 @@ async fn client_connects_with_every_knob_set() {
 
 #[tokio::test]
 async fn server_cert_fingerprints_available_after_listen() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8187,6 +8211,7 @@ async fn server_cert_fingerprints_available_after_listen() {
 
 #[tokio::test]
 async fn server_cert_fingerprints_rejected_after_cancel() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8214,6 +8239,7 @@ async fn server_cert_fingerprints_rejected_after_cancel() {
 /// thread, so cancel has to close the listener without the lock that accept holds.
 #[tokio::test]
 async fn server_cancel_releases_the_bound_port() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8256,6 +8282,7 @@ async fn server_cancel_releases_the_bound_port() {
 /// polled once and then left unpolled, as a foreign cancel leaves it until `rust_future_free`.
 #[tokio::test]
 async fn server_cancel_during_listen_releases_the_port() {
+	crate::ffi::start_host_clock();
 	let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some(addr.to_string()),
@@ -8281,6 +8308,7 @@ async fn server_cancel_during_listen_releases_the_port() {
 /// the next listen waits out the dropped one's socket and binds the same address.
 #[tokio::test]
 async fn server_listen_dropped_mid_start_rolls_back() {
+	crate::ffi::start_host_clock();
 	let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some(addr.to_string()),
@@ -8323,6 +8351,7 @@ async fn server_listen_dropped_mid_start_rolls_back() {
 /// A cancelled server lets go of its configured origins, though its handle lives on.
 #[tokio::test]
 async fn server_cancel_releases_its_origins() {
+	crate::ffi::start_host_clock();
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -8358,6 +8387,7 @@ async fn server_cancel_releases_its_origins() {
 /// address frees up.
 #[tokio::test]
 async fn server_listen_retries_after_a_failed_bind() {
+	crate::ffi::start_host_clock();
 	let config = |bind: String| MoqServerConfig {
 		bind: Some(bind),
 		tls: localhost_tls(),
@@ -8379,6 +8409,7 @@ async fn server_listen_retries_after_a_failed_bind() {
 /// Until then the cancelled accept must not take the session the next accept is waiting for.
 #[tokio::test]
 async fn server_accept_cancelled_before_free_leaves_the_session() {
+	crate::ffi::start_host_clock();
 	struct Woken(tokio::sync::Notify);
 	impl std::task::Wake for Woken {
 		fn wake(self: Arc<Self>) {
@@ -8441,6 +8472,7 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 /// resolves on `cancel`.
 #[tokio::test]
 async fn server_cancel_wakes_an_accept_queued_behind_an_unfreed_one() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8469,6 +8501,7 @@ async fn server_cancel_wakes_an_accept_queued_behind_an_unfreed_one() {
 
 #[tokio::test]
 async fn request_double_respond_returns_already_responded() {
+	crate::ffi::start_host_clock();
 	use crate::error::MoqError;
 
 	let server = MoqServer::new(MoqServerConfig {
@@ -8525,6 +8558,7 @@ async fn request_double_respond_returns_already_responded() {
 
 #[tokio::test]
 async fn request_per_session_publish_override() {
+	crate::ffi::start_host_clock();
 	// The server's publish origin is empty; a per-request override is used instead.
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -8638,6 +8672,7 @@ async fn connect_names_a_failing_first_dial() {
 /// Connects on one client dial side by side: one whose peer never answers holds up no other.
 #[tokio::test]
 async fn a_pending_connect_blocks_no_other_on_its_client() {
+	crate::ffi::start_host_clock();
 	let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -8696,6 +8731,7 @@ async fn a_pending_connect_blocks_no_other_on_its_client() {
 /// peer's close of a connected session as an outage it redials.
 #[tokio::test]
 async fn session_state_reports_an_accepted_session() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8778,6 +8814,7 @@ async fn session_state_reports_an_accepted_session() {
 /// With the old one-shot dial this stalled silently forever.
 #[tokio::test]
 async fn client_reconnects_and_resumes_announcements() {
+	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
@@ -8825,7 +8862,7 @@ async fn client_reconnects_and_resumes_announcements() {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
 		consume: Some(client_origin.clone()),
-		// Fast retries so the test doesn't wait out the default 1s backoff.
+		// Fast retries so the test doesn't wait out the default backoff.
 		backoff: fast_backoff(),
 		..Default::default()
 	})
@@ -8909,6 +8946,7 @@ async fn client_reconnects_and_resumes_announcements() {
 /// the session, surfacing through `closed()` instead of a redial.
 #[tokio::test]
 async fn one_shot_client_close_surfaces_through_closed() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8964,6 +9002,7 @@ async fn one_shot_client_close_surfaces_through_closed() {
 /// bindings.
 #[tokio::test]
 async fn rejected_session_fails_the_connect() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -9036,6 +9075,7 @@ async fn cancel_before_connect_fails_fast() {
 /// own cancelled-call tests.
 #[tokio::test]
 async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -9404,6 +9444,7 @@ fn protocol(err: MoqError) -> crate::error::MoqProtocolError {
 /// A peer's session code survives the FFI: known, application, and unknown.
 #[tokio::test]
 async fn session_protocol_codes_cross_the_ffi() {
+	crate::ffi::start_host_clock();
 	use crate::error::{MoqErrorScope, MoqProtocolKind};
 
 	for (code, kind) in [
@@ -9430,6 +9471,7 @@ async fn session_protocol_codes_cross_the_ffi() {
 /// Cancelling the client aborts a connect whose first dial is still running.
 #[tokio::test]
 async fn cancelling_the_client_aborts_its_first_dial() {
+	crate::ffi::start_host_clock();
 	let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	let addr = silent.local_addr().unwrap();
 	let client = MoqClient::new(MoqClientConfig {
@@ -9463,6 +9505,7 @@ async fn cancelling_the_client_aborts_its_first_dial() {
 
 #[tokio::test]
 async fn server_cert_fingerprints_during_accept_and_cancelled_after() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -9496,6 +9539,7 @@ async fn server_cert_fingerprints_during_accept_and_cancelled_after() {
 // caller releasing its handles before the handshake starts on the FFI runtime.
 #[tokio::test]
 async fn request_accept_inherits_overrides_and_captures_origins() {
+	crate::ffi::start_host_clock();
 	for (override_publish, override_consume) in [(false, false), (true, false), (false, true), (true, true)] {
 		let default_publish = MoqOriginProducer::new(MoqOriginConfig::default());
 		let default_consume = MoqOriginProducer::new(MoqOriginConfig::default());
@@ -9583,6 +9627,7 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 
 #[tokio::test]
 async fn request_accept_cancelled_after_cancel() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -9664,6 +9709,7 @@ fn shutdown_child(test: &str) -> bool {
 
 #[tokio::test]
 async fn shutdown_cancels_and_drops_cleanly() {
+	crate::ffi::start_host_clock();
 	if !shutdown_child("shutdown_cancels_and_drops_cleanly") {
 		return;
 	}
@@ -9766,6 +9812,7 @@ fn shutdown_waits_for_an_in_place_poll() {
 		return;
 	}
 
+	crate::ffi::start_host_clock();
 	let (entered, entered_rx) = std::sync::mpsc::channel();
 	let (release, release_rx) = std::sync::mpsc::channel::<()>();
 	let poller = std::thread::spawn(move || -> Result<(), MoqError> {
@@ -10092,6 +10139,7 @@ async fn shutdown_pair() -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 
 /// A server, a client session connected to it on `version`, and the session it accepted.
 async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -10413,6 +10461,7 @@ async fn auth_refuses_a_token_nothing_carries() {
 /// refusal carries the peer's code. Each grant consumer follows the changes on its own.
 #[tokio::test]
 async fn auth_tokens_join_and_leave_the_union() {
+	crate::ffi::start_host_clock();
 	let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let mut config = moq_tokio::listen::Config::default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -10526,6 +10575,7 @@ async fn token_server(
 
 /// Dial `addr` once over TCP on `version`.
 async fn token_client(addr: std::net::SocketAddr, version: &str) -> Arc<MoqSession> {
+	crate::ffi::start_host_clock();
 	let client = MoqClient::new(MoqClientConfig {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
@@ -11359,7 +11409,7 @@ async fn demand_cancelled_before_free_leaves_the_change() {
 }
 
 /// The decoder resolves native PCM from the codec configuration before the first read.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audio_resolved_format() {
 	use crate::audio::*;
 	for (bytes, channels) in [
@@ -11980,6 +12030,7 @@ async fn subscribe_meta_reads_headers() {
 /// A drain requested after `cancel` reports the cancel, however far the abort got first.
 #[tokio::test]
 async fn shutdown_after_cancel_reports_the_cancel() {
+	crate::ffi::start_host_clock();
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),

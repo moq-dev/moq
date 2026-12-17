@@ -226,7 +226,11 @@ impl crate::transport::poll::SendStream for Acking {
 	}
 
 	fn poll_closed(&self, _: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
-		Poll::Pending
+		if self.0.lock().unwrap().reset {
+			Poll::Ready(Err(Stopped(0)))
+		} else {
+			Poll::Pending
+		}
 	}
 }
 
@@ -280,7 +284,7 @@ fn session_billing(
 /// Buffer and flush a frame of `size`, writing only its first `written` bytes of payload.
 fn write_frame(writer: &mut Writer<Acking, crate::lite::Version>, size: u64, written: usize) {
 	writer.buffer_varint(size).unwrap();
-	writer.frame(size);
+	writer.frame(size, None);
 	writer.buffer_raw(&vec![b'x'; written]);
 	assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
 }
@@ -356,6 +360,38 @@ fn reset_bills_only_proven_delivery() {
 	report(20, 60);
 	drop(report);
 	assert_eq!(billed(&registry), (140, 1));
+}
+
+#[test]
+fn excluded_egress_counts_partial_delivery_across_reset() {
+	use crate::stats::{Config, Registry, SessionInfo, Tier};
+
+	let mut config = Config::new();
+	let total = config.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+	let registry = Registry::new(config);
+	let session = registry
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::empty()));
+	let stream = Acking::default();
+	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
+	writer.bill(
+		session
+			.egress(crate::Path::from_static(".stats/node"))
+			.meter()
+			.delegate(),
+	);
+	writer.buffer_varint(0).unwrap();
+	write_frame(&mut writer, 100, 100);
+	write_frame(&mut writer, 100, 100);
+	stream.send(1 + 102 + 2 + 80);
+	stream.ack(1 + 102 + 2 + 30);
+	writer.abort(&Error::Stream(StreamError::Cancel));
+	assert_eq!(total.bytes(), 130);
+	let mut report = stream.0.lock().unwrap().report.take().unwrap();
+	report(20, 60);
+	report(20, 60);
+	assert_eq!(total.bytes(), 140);
+	assert_eq!(billed(&registry), (0, 0));
 }
 
 /// The groups `registry` billed.
@@ -474,7 +510,7 @@ fn egress_mints_no_offset_for_a_header() {
 	stream.offsets();
 
 	writer.buffer_varint(100).unwrap();
-	writer.frame(100);
+	writer.frame(100, None);
 	assert!(writer.poll_flush(waiter).is_ready());
 	assert_eq!(stream.offsets(), 0, "the header alone");
 
@@ -647,5 +683,140 @@ fn flush_resumes_after_pending() {
 		*log.writes.lock().unwrap(),
 		vec![5, 7],
 		"the flush lost or reordered bytes"
+	);
+}
+
+/// Each new frame on the same open stream can advance lag. The peer may
+/// acknowledge several together, and can stop in the middle of any one.
+#[kio::test]
+async fn viewer_lag_follows_frame_offsets_across_reports() {
+	use crate::{Path, Timestamp, frame::Frame, stats, track};
+	use std::time::Duration;
+
+	for peer_acks in [true, false] {
+		let registry = stats::Registry::new(Default::default());
+		let session = registry
+			.tier(Default::default())
+			.session(stats::SessionInfo::new(Path::empty()))
+			.with_peer_acks(peer_acks);
+		let track = track::Producer::new(Default::default(), "video", track::Info::timed());
+		let mut sub = track
+			.consume()
+			.with_stats(session.egress(Path::from_static("live")))
+			.subscribe(None)
+			.await
+			.unwrap();
+		let report = || {
+			let mut report = stats::Report::default();
+			registry.report(&mut report, kio::clock::now());
+			report.traffic[0].publisher
+		};
+		let frame = |ms| Frame::new(Timestamp::from_millis(ms).unwrap(), vec![0; 10]);
+		let mut group = track.append_group(frame(0)).unwrap();
+		let mut read = sub.recv_group().await.unwrap().unwrap();
+		let stream = if peer_acks {
+			Acking::default()
+		} else {
+			Acking::unsupported()
+		};
+		let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite07);
+		writer.bill(read.delegate());
+		let mut send = |writer: &mut Writer<Acking, _>, written: usize| {
+			let Poll::Ready(Ok(Some(frame))) = read.poll_read_frame(&kio::Waiter::noop()) else {
+				panic!("frame ready")
+			};
+			writer.buffer_varint(10).unwrap();
+			writer.frame(10, Some(frame.timestamp));
+			writer.buffer_raw(&[0; 10][..written]);
+			assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+			writer.poll_settle(&kio::Waiter::noop());
+		};
+		send(&mut writer, 10);
+		stream.ack(writer.written());
+		writer.poll_settle(&kio::Waiter::noop());
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let first = report();
+		assert_eq!(first.lag.buckets()[0], if peer_acks { 10 } else { 0 });
+		for ms in [100, 200, 300] {
+			group.write_frame(frame(ms)).unwrap();
+			send(&mut writer, 10);
+		}
+		let stalled = report();
+		assert_eq!(stalled.lag.buckets()[3], if peer_acks { 30 } else { 0 });
+		stream.ack(writer.written());
+		writer.poll_settle(&kio::Waiter::noop());
+		group.write_frame(frame(350)).unwrap();
+		send(&mut writer, 10);
+		group.write_frame(frame(360)).unwrap();
+		send(&mut writer, 4);
+		// A header the transport never took contributes no content.
+		writer.buffer_varint(10).unwrap();
+		writer.frame(10, Some(Timestamp::from_millis(370).unwrap()));
+		drop(writer);
+		let last = report();
+		let json = serde_json::to_value(last).unwrap();
+		if peer_acks {
+			assert_eq!(last.lag.buckets(), &[10, 20, 0, 30, 0, 0, 0, 0]);
+			assert_eq!(
+				json["dropped"],
+				serde_json::json!({"groups":1, "frames":2, "bytes":14,"datagrams":0})
+			);
+			assert_eq!((last.frames, last.bytes), (4, 40));
+		} else {
+			assert!(json.get("lag").is_none() && json.get("dropped").is_none());
+			assert_eq!((last.frames, last.bytes), (5, 54));
+		}
+		assert_eq!(serde_json::from_value::<stats::Traffic>(json).unwrap(), last);
+	}
+}
+
+#[test]
+fn viewer_lag_stop_after_fin_settles_partial_payload() {
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	writer.frame(10, Some(crate::Timestamp::ZERO));
+	writer.buffer_raw(&[0; 10]);
+	assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	writer.finish().unwrap();
+	stream.send(11);
+	stream.ack(5);
+	stream.preempt(11);
+	assert!(matches!(writer.poll_close(&kio::Waiter::noop()), Poll::Ready(Err(_))));
+	assert_eq!(billed(&registry), (4, 0));
+}
+
+#[test]
+fn viewer_lag_reset_preserves_late_acknowledgments() {
+	use crate::{Path, Timestamp, stats};
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()))
+		.with_peer_acks(true);
+	let scope = session.egress(Path::from_static("live"));
+	let sub = scope.subscribe();
+	let stream = Acking::default();
+	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite07);
+	writer.bill(scope.meter().for_group(Some(&sub), 0).delegate());
+	for ms in 0..3 {
+		writer.buffer_varint(10).unwrap();
+		writer.frame(10, Some(Timestamp::from_millis(ms).unwrap()));
+		writer.buffer_raw(&[0; 10]);
+		assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	}
+	stream.ack(11);
+	stream.send(30);
+	drop(writer);
+	let mut observer = stream.0.lock().unwrap().report.take().unwrap();
+	// One additional full frame and four bytes of the third arrived.
+	observer(3, 6);
+	drop(observer);
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	let traffic = report.traffic[0].publisher;
+	assert_eq!((traffic.frames, traffic.bytes), (2, 24));
+	assert_eq!(
+		(traffic.dropped.frames, traffic.dropped.bytes, traffic.dropped.groups),
+		(1, 6, 1)
 	);
 }

@@ -6,6 +6,7 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { Distributor } from "@moq/video";
 import { Broadcast } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
 import { Estimator, Order } from "../order.ts";
@@ -393,9 +394,8 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		using _videoEncoder = installFakeVideoEncoder();
 		FakeVideoEncoder.quantizer = quantizer;
 
-		const { Fanout } = await import("../fanout.ts");
 		let controller!: ReadableStreamDefaultController<VideoFrame>;
-		const fanout = new Fanout(
+		const fanout = new Distributor(
 			new ReadableStream<VideoFrame>({
 				start: (c) => {
 					controller = c;
@@ -1074,9 +1074,8 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const fanout = new Fanout(
+	const fanout = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (c) => {
 				controller = c;
@@ -1424,9 +1423,8 @@ async function installRecording() {
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
 
-	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const fanout = new Fanout(
+	const fanout = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (c) => {
 				controller = c;
@@ -2064,9 +2062,8 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const fanout = new Fanout(
+	const fanout = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (c) => {
 				controller = c;

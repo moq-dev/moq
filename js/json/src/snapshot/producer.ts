@@ -1,7 +1,7 @@
 import type { Time } from "@moq/net";
 import * as Moq from "@moq/net";
 import { MAX_FRAME_BYTES } from "../limits.ts";
-import { frameTime, startsPast } from "../time.ts";
+import { frameTime, noteEdit, refreshTime } from "../time.ts";
 
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -14,9 +14,9 @@ import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts"
  *
  * A group of deltas runs until a reader asks for a fresh one, judged by the track's `refresh` (a
  * join once the deltas outweigh its ratio times the snapshot, or a subscriber's `refresh()`, each
- * waiting out its interval), and the producer restates the value there at the newest timestamp
- * written. On a scale-less track that timestamp names the group, so while it is the newest group's
- * own key the refresh waits for a later update, since two groups never share a key. Set `refresh`
+ * waiting out its interval), and the producer restates the value one tick past the latest timed edit,
+ * or at its scale-less key. A refresh waits for an edit past the newest group's start.
+ * Set `refresh`
  * when creating the track, or readers never ask.
  *
  * Set `compression` on that track's info too: JSON is small and repetitive, and moq-net compresses each
@@ -35,13 +35,11 @@ export class Producer<T> {
 
 	// The sequence of the newest group written; nothing is restated before one.
 	#largest?: bigint;
-	// The newest timestamp written, which a refresh restates the value at. An update may carry its
-	// group's start, never an earlier one, and a new group must start past it. Undefined before the
-	// first write.
+	// Latest edit timestamp, before any restatement.
 	#at?: Time.Timestamp;
 	// Stops watching the track's demand.
 	#unwatch?: () => void;
-	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
+	// A refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
 	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
 	#closed = false;
@@ -62,10 +60,10 @@ export class Producer<T> {
 	#refresh(asked: boolean): void {
 		this.#deferred = false;
 		if (!asked || this.#largest === undefined) return;
-		// Two groups never share a key, so a scale-less refresh at the newest group's own key waits for
+		// Two groups never share a key, so a refresh at the newest group's own key waits for
 		// a later write. Checked before encoding, since a snapshot dropped unwritten resets the encoder.
-		const at = this.#at;
-		if (at === undefined || !startsPast(this.#track, at)) {
+		const at = refreshTime(this.#track, this.#at);
+		if (at === undefined) {
 			this.#deferred = true;
 			return;
 		}
@@ -130,7 +128,10 @@ export class Producer<T> {
 		// stays the last one written, so a refresh restates that rather than the rejection.
 		this.#write(frame, at);
 		frame.commit();
-		if (this.#at === undefined || this.#at.isBefore(at)) this.#at = at;
+		if (this.#at === undefined || this.#at.isBefore(at)) {
+			this.#at = at;
+			noteEdit(this.#track, at);
+		}
 		// A deferred refresh waits for a key past the open group's, which this may be.
 		if (this.#deferred) this.#refresh(this.#track.demand().refresh.peek());
 	}
@@ -149,7 +150,8 @@ export class Producer<T> {
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
-			this.#group?.finish();
+			if (at.scale === undefined) this.#group?.finish();
+			else this.#group?.finishAt(group.start);
 			this.#group = undefined;
 
 			if (this.#deltas) {

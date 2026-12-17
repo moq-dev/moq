@@ -61,7 +61,7 @@ impl Send {
 
 	/// The order its writer is admitted in among the connection's writers.
 	pub(super) fn rank(&self, schedule: &Schedule<StreamId, frame::OutgoingDatagram>) -> Rank {
-		Rank::new(schedule.slot_priority(&self.slot), self.priority)
+		Rank::new(schedule.slot_group(&self.slot), self.priority)
 	}
 
 	/// Whether the stream has been reset
@@ -519,16 +519,12 @@ impl<'a> Stream<'a> {
 				Admitted {
 					own: 0,
 					limit: room,
-					was_waiting: false,
+					prior_turn: None,
 				}
 			}
 			_ => self.state.admit(self.id, room, data.remaining() as u64),
 		};
-		let Admitted {
-			own,
-			limit,
-			was_waiting,
-		} = admitted;
+		let Admitted { own, limit, prior_turn } = admitted;
 		let max_data = self.state.max_send_data(self.id);
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			// A grant it held passes on
@@ -554,14 +550,16 @@ impl<'a> Stream<'a> {
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
 					"write blocked by connection-level flow control or send window"
 				);
-				if waiter.is_noop() && !was_waiting {
+				if waiter.is_noop() && prior_turn.is_none() {
 					self.state.admission.polled(&mut stream.blocked);
 				} else {
 					let rank = stream.rank(&self.state.pending);
 					let demand = data.remaining() as u64;
-					self.state.admission.wait(self.id, &mut stream.blocked, rank, demand);
+					self.state
+						.admission
+						.wait(self.id, &mut stream.blocked, rank, demand, prior_turn);
 					// A late waiter can be the first to need an otherwise idle grant's timer.
-					if !was_waiting && self.state.admission.granted() > 0 {
+					if prior_turn.is_none() && self.state.admission.granted() > 0 {
 						self.state.waits.wake_timer();
 					}
 				}

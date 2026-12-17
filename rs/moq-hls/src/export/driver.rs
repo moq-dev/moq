@@ -3,14 +3,12 @@
 use std::sync::Arc;
 use std::task::Poll;
 
-/// Runs a [`Broadcaster`](super::Broadcaster)'s background work: its catalog watcher, each
-/// rendition's media watcher, and the init builds.
+/// Drives a server's path followers and exports, or a standalone [`Broadcaster`](super::Broadcaster).
 ///
-/// Poll it, or [`run`](Self::run) it, for as long as the broadcaster serves. It finishes once
-/// the broadcaster and every rendition it created have dropped and their tasks ended, so a
-/// recording cursor that outlives the broadcaster keeps its rendition's media flowing.
-/// Dropping it early stops all of that work.
-#[must_use = "the broadcaster does nothing until its driver runs"]
+/// Poll it, or [`run`](Self::run) it, until the server, its broadcasters and their renditions
+/// have dropped and their tasks ended. A recording cursor that outlives its broadcaster keeps
+/// its rendition's media flowing. Dropping the driver early stops all of that work.
+#[must_use = "the export does nothing until its driver runs"]
 pub struct Driver {
 	/// The catalog watchers, the broadcast's and each include's, polled before the other
 	/// tasks in every pass: a reconfigure must retire its rendition before that rendition's
@@ -38,14 +36,6 @@ impl Driver {
 			Poll::Ready(()) if self.closed && leads.is_ready() => Poll::Ready(()),
 			_ => Poll::Pending,
 		}
-	}
-
-	/// Run `task` ahead of every other task (see [`leads`](Self::leads)), until it finishes or
-	/// the returned [`Owner`] drops.
-	pub(crate) fn lead(&mut self, task: impl kio::Task<Output = ()> + Send + 'static) -> Owner {
-		let (job, owner) = Job::new(task);
-		self.leads.push(job);
-		owner
 	}
 
 	/// [`poll`](Self::poll) until it is ready.
@@ -181,7 +171,7 @@ mod tests {
 		let (spawner, mut driver) = Spawner::new();
 		let waiter = kio::Waiter::noop();
 		let forever = spawner.spawn(|_: &kio::Waiter| Poll::Pending);
-		let lead = driver.lead(|_: &kio::Waiter| Poll::Pending);
+		let lead = spawner.lead(|_: &kio::Waiter| Poll::Pending);
 		drop(spawner);
 		assert!(driver.poll(&waiter).is_pending(), "the owned tasks still run");
 		drop(lead);

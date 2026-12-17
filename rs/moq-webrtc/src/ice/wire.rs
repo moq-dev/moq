@@ -1,8 +1,10 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use moq_net::{stats, transport};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::canonical;
 
@@ -30,16 +32,79 @@ impl Packet {
 /// and a stalled session must not grow memory without limit.
 pub const INBOX: usize = 256;
 
+/// One agent writes these totals. Reports and the final read on drop need only
+/// the counters, so the registry never holds a socket or a mux route open.
+#[derive(Default)]
+struct Totals {
+	sent: AtomicU64,
+	received: AtomicU64,
+}
+
+struct Source(Arc<Totals>);
+
+impl transport::WireSource for Source {
+	fn refresh(&self, wire: &transport::Wire) {
+		wire.set_sent_bytes(self.0.sent.load(Relaxed));
+		wire.set_received_bytes(self.0.received.load(Relaxed));
+	}
+}
+
+struct Meter {
+	totals: Arc<Totals>,
+	_guard: stats::Wire,
+}
+
 /// The UDP socket an [`super::Agent`] runs on: where it sends, what it receives,
 /// and the host candidates it is reachable at.
 pub struct Socket {
-	/// Sends datagrams, possibly shared by several agents (a demuxed server socket).
-	pub(crate) udp: Arc<UdpSocket>,
+	/// Remote addresses the agent may exchange datagrams with.
+	pub(crate) policy: moq_net::DialPolicy,
+	pub(super) sender: Sender,
 	/// The host candidates advertised to the peer, not the socket's bind address.
 	/// Must not be empty.
-	pub(crate) locals: Vec<SocketAddr>,
-	/// The datagrams routed to this agent.
-	pub(crate) inbound: Inbound,
+	pub(super) locals: Vec<SocketAddr>,
+	pub(super) packets: mpsc::Receiver<Packet>,
+	/// Why the queue ended, when a socket the agent owns failed to receive.
+	pub(super) failure: Option<oneshot::Receiver<std::io::Error>>,
+}
+
+/// The pacer can send while the agent waits for incoming datagrams.
+pub(crate) struct Sender {
+	pub(crate) udp: Arc<UdpSocket>,
+	pub(super) route: Option<crate::server::Route>,
+	meter: Option<Meter>,
+}
+
+impl Sender {
+	pub(crate) fn new(udp: Arc<UdpSocket>, route: Option<crate::server::Route>) -> Self {
+		Self {
+			udp,
+			route,
+			meter: None,
+		}
+	}
+
+	/// Count the whole datagram once UDP accepts it, including paced media and repairs.
+	pub(crate) fn try_send(&self, data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> std::io::Result<()> {
+		if let Some(route) = &self.route {
+			let transmit = kuic_sock::udp::Transmit {
+				destination: dst,
+				src_ip,
+				contents: data,
+				ecn: None,
+				segment_size: None,
+			};
+			self.udp.try_io(tokio::io::Interest::WRITABLE, || {
+				route.state.try_send(self.udp.as_ref().into(), &transmit)
+			})?;
+		} else {
+			self.udp.try_send_to(data, dst)?;
+		}
+		if let Some(meter) = &self.meter {
+			meter.totals.sent.fetch_add(data.len() as u64, Relaxed);
+		}
+		Ok(())
+	}
 }
 
 impl Socket {
@@ -54,7 +119,30 @@ impl Socket {
 		// ICE on a real socket races the network on the host clock: pacing, checks, and
 		// retransmits fire whenever the scheduler lets them.
 		kio::clock::host_time();
-		Ok(Self { udp, locals, inbound })
+		Ok(Self {
+			policy: Default::default(),
+			sender: Sender::new(udp, inbound.route),
+			locals,
+			packets: inbound.packets,
+			failure: inbound.failure,
+		})
+	}
+
+	/// Register before ICE can send its first check.
+	pub fn with_stats(mut self, stats: &stats::Session) -> Self {
+		let totals = Arc::new(Totals::default());
+		let wire = transport::Wire::from_source(Source(totals.clone()));
+		self.sender.meter = Some(Meter {
+			totals,
+			_guard: stats.wire(wire),
+		});
+		self
+	}
+
+	pub(super) fn received(&self, len: usize) {
+		if let Some(meter) = &self.sender.meter {
+			meter.totals.received.fetch_add(len as u64, Relaxed);
+		}
 	}
 
 	/// The advertised host candidates, which are never empty.
@@ -70,12 +158,17 @@ pub struct Inbound {
 	/// Where a shared socket routes them, which the agent confirms the path its ICE
 	/// connected on with. `None` for a socket the agent owns.
 	pub(crate) route: Option<crate::server::Route>,
+	/// Receives the error that ended `packets` early. `None` for a shared socket,
+	/// whose routes end only when the session or the server does.
+	pub(crate) failure: Option<oneshot::Receiver<std::io::Error>>,
 }
 
 /// Pump every datagram from a socket the caller owns 1:1 into a queue for
-/// an agent, until the queue's receiver is dropped.
+/// an agent, until the queue's receiver is dropped or the socket fails to receive,
+/// which ends the queue with that error.
 pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 	let (tx, rx) = mpsc::channel(INBOX);
+	let (failed, failure) = oneshot::channel();
 	tokio::spawn(async move {
 		let mut buf = vec![0u8; 65_535];
 		loop {
@@ -88,7 +181,8 @@ pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 						}
 					}
 					Err(err) => {
-						tracing::warn!(%err, "webrtc socket recv failed");
+						// Sent before `tx` drops, so the agent finds it once the queue ends.
+						let _ = failed.send(err);
 						break;
 					}
 				},
@@ -99,6 +193,7 @@ pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 	Inbound {
 		packets: rx,
 		route: None,
+		failure: Some(failure),
 	}
 }
 
@@ -110,7 +205,11 @@ mod tests {
 	async fn construction_refuses_a_socket_without_advertised_candidates() {
 		let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let (_, packets) = mpsc::channel(INBOX);
-		let inbound = Inbound { packets, route: None };
+		let inbound = Inbound {
+			packets,
+			route: None,
+			failure: None,
+		};
 		let Err(err) = Socket::new(udp, Vec::new(), inbound) else {
 			panic!("an unusable socket escaped construction");
 		};

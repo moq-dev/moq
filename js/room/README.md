@@ -62,7 +62,7 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 
 // room.out.remotes is a ReadonlyMap<identity, Remote>. Each Remote has out.camera and
 // out.screen Members; call member.canvas.set(canvas) to display video and
-// member.muted.set(false) to play audio. member.player is the Watch.Player, reporting
+// member.muted.set(true) to silence them. member.player is the Watch.Player, reporting
 // the playing timestamps and receive stats.
 ```
 
@@ -118,4 +118,4 @@ const event = await consumer.next(); // { value: push, pop, or skip, at: when it
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).
 
-Room members start muted; call `member.muted.set(false)` to play audio. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.
+Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.

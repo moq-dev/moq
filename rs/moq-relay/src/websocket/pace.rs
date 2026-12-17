@@ -77,10 +77,9 @@ impl Direction {
 		if len == 0 {
 			return Poll::Ready(0);
 		}
-		let waiter = self.park.hold(cx);
 		let current = self.bucket.as_ref().map(|bucket| bucket.cap);
 		let mut cap = current;
-		while let Poll::Ready(next) = self.limit.poll_changed(waiter) {
+		while let Poll::Ready(next) = self.park.poll(cx, |waiter| self.limit.poll_changed(waiter)) {
 			cap = next;
 		}
 		if cap != current {

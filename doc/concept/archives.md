@@ -113,6 +113,11 @@ supported by your installed version.
 
 ## Serve from a host
 
+Older Hang recordings made before `GROUP_FIN` are unsupported if a video group ends
+with an empty duration frame at the next group’s start. Replay or a historical
+read can fail at that overlap. The archive preserves empty frames as recorded
+and provides no conversion.
+
 Create an output broadcast, call `archive::Consumer::open` with the stored
 prefix and that broadcast's producer, then announce its publication and run the
 consumer. Opening creates the stored tracks before the host announces them.

@@ -229,6 +229,8 @@ export function analyze(input: Input): Summary {
 	const playerSkips = rise((s) => s.playerSkips);
 	const trimmed = rise((s) => s.trimmed);
 	const accelerated = rise((s) => s.accelerated);
+	const clicks = rise((s) => s.clicks);
+	const buzz = rise((s) => s.buzz);
 
 	// ── the playhead ────────────────────────────────────────────────────────
 	// The media clock's rate against the viewer's, a property of the source rather than the player.
@@ -320,6 +322,9 @@ export function analyze(input: Input): Summary {
 		trimmed_ms_per_min: trimmed === null ? null : perMin(trimmed),
 		accelerated_ms_total: round(accelerated),
 		accelerated_ms_per_min: accelerated === null ? null : perMin(accelerated),
+		clicks_total: clicks,
+		clicks_per_min: clicks === null ? null : perMin(clicks),
+		buzz_ms_total: round(buzz),
 		stalled_share: round(stalledShare, 3),
 		silence_share: round(silence, 3),
 		av_lag_ms_p50: round(percentile(behind, 50)),

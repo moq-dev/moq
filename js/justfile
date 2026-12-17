@@ -75,7 +75,7 @@ test-changed list:
 coverage package="":
     python3 ../sh/js/coverage.py '{{ package }}'
 
-# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, watches, or timed-joins.
+# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, initial-listing, watches, or timed-joins.
 bench name:
     uv run --no-project python ../sh/js/install.py frozen
     bun net/bench/{{ name }}.ts
@@ -90,6 +90,11 @@ serve-bench:
 catalog-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun publish/bench/catalog.ts
+
+# Sweep paced video frame distribution over decoders x readers.
+video-fanout-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun video/bench/fanout.ts
 
 # Sweep QMux record decoding over record size x frames per record.
 qmux-record-bench:

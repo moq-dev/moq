@@ -516,7 +516,7 @@ test("a subscriber's refresh restates the value once the interval passes", async
 	}
 });
 
-test("a refresh reuses the newest timestamp", async () => {
+test("a refresh starts one tick after the newest edit", async () => {
 	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 1 },
@@ -537,8 +537,8 @@ test("a refresh reuses the newest timestamp", async () => {
 		timestamps.push(frame?.timestamp?.asMillis());
 		while ((await group.readFrame()) !== undefined) {}
 	}
-	// The restated group opens at the newest timestamp written, not a new one.
-	expect(timestamps).toEqual([0, 30]);
+	// The restated group opens one tick past the last edit.
+	expect(timestamps).toEqual([0, 31]);
 });
 
 // Nobody awaits a refresh, so its failure stops publishing: later updates and the finish report it,

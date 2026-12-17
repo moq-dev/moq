@@ -109,11 +109,10 @@ impl Archive {
 	}
 }
 
-/// Frame `index` of `sequence`, its payload naming both. A timed one is `index` ticks past its
-/// group's start, which is its key.
+/// Adjacent groups have one tick each. The payload still identifies each frame.
 fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 	Frame {
-		timestamp: timed.then_some(sequence + index),
+		timestamp: timed.then_some(sequence),
 		payload: Bytes::from(format!("{sequence}/{index}")),
 	}
 }
@@ -1214,7 +1213,12 @@ fn at(millis: u64) -> Option<u64> {
 /// Group `sequence`'s frames `frames` on a timed track, keyed by its first frame's time:
 /// `sequence` seconds.
 fn timed(sequence: u64, frames: std::ops::Range<u64>) -> Entry {
-	self::frames(true, sequence * 1000, frames)
+	let start = sequence * 1000;
+	let mut entry = self::frames(true, start, frames.clone());
+	for (frame, index) in entry.frames.iter_mut().zip(frames) {
+		frame.timestamp = Some(start + index);
+	}
+	entry
 }
 
 /// Groups `sequences` of a timed track, two to an object, each group starting at its
@@ -1325,6 +1329,100 @@ async fn a_completed_archive_reads_a_time_range() {
 		read_range(&broadcast, "video", range).await,
 		[2_000, 3_000, 4_000, 5_000]
 	);
+}
+
+// Raw Opus packets and pictures for the Player's test codecs, one second per object.
+async fn media(archive: &Archive, name: &str, start: u64) {
+	let step = if name == "audio" { 20 } else { 40 };
+	let frames = (start..start + 1000)
+		.step_by(step)
+		.map(|time| Frame {
+			timestamp: Some(time),
+			payload: if name == "audio" {
+				Bytes::from_static(&[0xf8])
+			} else {
+				Bytes::from(vec![108, 1, u8::from(time == start)])
+			},
+		})
+		.collect();
+	let group = Entry {
+		sequence: start,
+		end: Some(start + 1000),
+		frames,
+	};
+	archive.object(name, 0, vec![group]).await;
+}
+
+/// Play a pruned archive across multiple windows on one lite-07 session, with both
+/// a stored end and a Finisher triggered by the player's first picture.
+#[tokio::test]
+#[ignore = "requires Bun; run by just test js-peers"]
+async fn dvr_interop() {
+	use std::process::Stdio;
+	use tokio::io::{AsyncBufReadExt, BufReader};
+
+	for sealed in [true, false] {
+		let archive = Archive::new();
+		let tracks = ["audio", "video"];
+		for name in tracks {
+			archive.track(name, 0, true).await;
+			for start in (0..6000).step_by(1000) {
+				media(&archive, name, start).await;
+			}
+			for start in [0, 1000, 2000] {
+				archive.prune(name, start).await;
+			}
+			if sealed {
+				media(&archive, name, 6000).await;
+				archive.end(name, End::Finish(At { group: 6001, frame: 0 })).await;
+			}
+		}
+		if sealed {
+			archive.complete().await;
+		}
+		let origin = moq_tokio::origin::spawn();
+		let route = origin
+			.route("recording", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let consumer = Consumer::open(archive.store.clone(), route.broadcast().clone(), Config::default())
+			.await
+			.unwrap();
+		let finish = consumer.finisher();
+		let _run = tokio::spawn(consumer.run());
+		route.announce().unwrap();
+
+		let ws = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap();
+		let url = format!("ws://{}", ws.local_addr().unwrap());
+		let mut config = moq_tokio::server::Config::default();
+		config.listen.version = vec!["moq-lite-07".parse().unwrap()];
+		config.websocket = Some(ws);
+		let mut server = config.init_streams().unwrap().listen().await.unwrap();
+		let player = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+			.join("../../test/interop/watch.ts");
+		let mut child = tokio::process::Command::new("bun")
+			.arg(player)
+			.arg(url)
+			.stdout(Stdio::piped())
+			.kill_on_drop(true)
+			.spawn()
+			.unwrap();
+		let request = tokio::select! {
+			request = server.accept() => request.unwrap(),
+			status = child.wait() => panic!("player exited before connecting: {status:?}"),
+		};
+		let _session = request.with_publisher(&origin).ok().await.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("playing"));
+		if !sealed {
+			for name in tracks {
+				media(&archive, name, 6000).await;
+			}
+			finish.finish();
+		}
+		assert!(child.wait().await.unwrap().success());
+	}
 }
 
 /// A time older than every stored object reaches back to the oldest stored group.
@@ -2381,18 +2479,20 @@ async fn cancelled_relist_still_expires_skip_records() {
 
 #[tokio::test(start_paused = true)]
 async fn cold_replay_reselects_the_newest_survivor() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let archive = Archive::new();
 	archive.track("t", 0, false).await;
 	for i in [3, 8] {
 		archive.object_v3("t", groups(&[i]), vec![]).await;
 	}
 	archive.complete().await;
+	clock.advance(2 * HOUR).unwrap();
 	let gate = archive.store.inner().stall_gets("0000000000000000008-");
 	let broadcast = broadcast::Info::new().produce();
 	let mut open = Box::pin(Consumer::open(
 		archive.store.clone(),
 		broadcast.clone(),
-		Config::default(),
+		Config::default().with_retention(HOUR),
 	));
 	assert!(futures::poll!(&mut open).is_pending());
 	archive.prune("t", 8).await;
@@ -2472,4 +2572,253 @@ async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
 		.unwrap();
 	consumer.apply(last).unwrap();
 	assert!(group.read_frame().await.is_err());
+}
+
+#[test]
+fn retention_preserves_unwind_safety() {
+	fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<Config>();
+	check::<broadcast::Producer>();
+	check::<track::Requests>();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_on_finished_history() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("catalog", 0, false).await;
+	archive.object("catalog", 0, groups(&[1])).await;
+	archive.track("video", 0, true).await;
+	for hour in 0..36 {
+		clock.advance(HOUR).unwrap();
+		archive.object("video", 0, vec![timed(hour, 0..2)]).await;
+	}
+	archive
+		.end(
+			"video",
+			End::Finish(At {
+				group: 36_000,
+				frame: 0,
+			}),
+		)
+		.await;
+	archive.complete().await;
+	archive.store.inner().unordered();
+
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_retention(24 * HOUR);
+	let (_indexes, _run) = open(&archive.store, &broadcast, config).await;
+	let mut viewer = subscribe(&broadcast, "video").await;
+	let mut playing = group(&mut viewer).await.unwrap();
+	assert_eq!(playing.start, 12_000);
+	let mut warm = subscribe(&broadcast, "video").await;
+	for hour in 12..=16 {
+		assert_eq!(sequence(&mut warm).await, Some(hour * 1000));
+	}
+	drop(warm);
+	clock.step_wall(clock.wall() + 4 * HOUR);
+	not_found(fetch(&broadcast, "video", 12_000).await);
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "12000/0");
+	not_found(fetch(&broadcast, "video", 13_000).await);
+	assert_eq!(sequence(&mut viewer).await, Some(16_000));
+	let mut rewind = subscribe(&broadcast, "video").await;
+	assert_eq!(sequence(&mut rewind).await, Some(16_000));
+	assert_eq!(
+		read_range(&broadcast, "video", from(12_000).with_end(15_999)).await,
+		Vec::<u64>::new()
+	);
+	clock.advance(24 * HOUR).unwrap();
+	assert_eq!(fetch(&broadcast, "catalog", 1).await.unwrap(), ["1/0"]);
+	assert_eq!(sequence(&mut rewind).await, Some(35_000));
+	assert_eq!(sequence(&mut rewind).await, None);
+	assert_eq!(rewind.finished().await.unwrap(), Position::group(36_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_follows_new_media_on_the_same_track() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	clock.advance(36 * HOUR).unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(24 * HOUR),
+	)
+	.await
+	.unwrap();
+	let mut run = Box::pin(consumer.run());
+	assert!(futures::poll!(&mut run).is_pending());
+	let _run = tokio::spawn(run);
+	let mut viewer = subscribe(&broadcast, "t").await;
+	let mut playing = group(&mut viewer).await.unwrap();
+	assert_eq!(playing.start, 0);
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "0/0");
+	archive
+		.store_object("t", 1, vec![frames(false, 0, 1..2)], Some(vec![]))
+		.await;
+	archive.object_v3("t", groups(&[2]), vec![]).await;
+	clock.advance(REFRESH).unwrap();
+	assert_eq!(sequence(&mut viewer).await, Some(2));
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "0/1");
+	assert!(playing.read_frame().await.unwrap().is_none());
+	not_found(fetch(&broadcast, "t", 0).await);
+	fetch_verdicts(&broadcast, "t", &[(1, Verdict::Skipped)]).await;
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	clock.advance(REFRESH).unwrap();
+	assert_eq!(sequence(&mut viewer).await, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_only_keeps_the_split_newest_group_from_an_old_object() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[0, 1])).await;
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_retention(HOUR)).await;
+	assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), ["0/0"]);
+	clock.advance(HOUR).unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0", "1/1"]);
+	assert_eq!(read_range(&broadcast, "t", from(0)).await, [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_expires_a_pending_get() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for i in [0, 1] {
+		archive.object("t", 0, groups(&[i])).await;
+	}
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mock = archive.store.inner();
+	let gate = mock.stall_gets("rec/t/");
+	let mut run = std::pin::pin!(consumer.run());
+	let mut read = std::pin::pin!(fetch(&broadcast, "t", 0));
+	assert!(futures::poll!(&mut read).is_pending());
+	assert!(futures::poll!(&mut run).is_pending());
+	assert!(mock.gets().last().unwrap().contains("0000000000000000000-"));
+	clock.step_wall(clock.wall() + HOUR);
+	gate.add_permits(1);
+	assert!(futures::poll!(&mut run).is_pending());
+	not_found(read.await);
+	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_uses_a_recorders_refreshed_timestamp() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[0])).await;
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	clock.advance(2 * HOUR).unwrap();
+	archive.object("t", 0, groups(&[0])).await;
+	archive.object("t", 0, groups(&[1])).await;
+	archive.complete().await;
+	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), true)
+		.await
+		.unwrap();
+	consumer.apply(update).unwrap();
+	let _run = tokio::spawn(consumer.run());
+	assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), ["0/0"]);
+	clock.advance(HOUR).unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_expires_the_head_during_a_time_seek() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, true).await;
+	archive.object("t", 0, vec![timed(1, 0..1)]).await;
+	clock.advance(HOUR / 2).unwrap();
+	for i in [1, 2] {
+		archive.object("t", i, vec![timed(1, i..i + 1)]).await;
+	}
+	archive.object("t", 0, vec![timed(2, 0..1)]).await;
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mock = archive.store.inner();
+	let key = layout::Start { group: 1000, frame: 1 }.name().unwrap();
+	let gate = mock.stall_gets(&key);
+	let mut run = Box::pin(consumer.run());
+	let mut read = std::pin::pin!(read_range(&broadcast, "t", from(1500)));
+	assert!(futures::poll!(&mut read).is_pending());
+	assert!(futures::poll!(&mut run).is_pending());
+	assert!(mock.gets().last().unwrap().ends_with(&key));
+	clock.step_wall(clock.wall() + HOUR / 2);
+	gate.add_permits(1);
+	let _run = tokio::spawn(run);
+	assert_eq!(read.await, [2000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_replays_continuations_already_indexed_by_a_fill() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for sequence in [0, 1] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mut playing = broadcast
+		.consume()
+		.track("t")
+		.unwrap()
+		.fetch_group(1, None)
+		.await
+		.unwrap();
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "1/0");
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	for sequence in [2, 3] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	archive.prune("t", 0).await;
+	let index = &consumer.tracks["t"].index;
+	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		.await
+		.unwrap();
+	consumer.apply(update).unwrap();
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "1/1");
+	assert!(playing.read_frame().await.unwrap().is_none());
 }

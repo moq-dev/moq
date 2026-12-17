@@ -1,7 +1,7 @@
 //! `kio::clock::sim::Replay` keeps schedules that follow std hash order and tokio's
 //! `select!` order, and catches the same code when its randomness comes from an unseeded
 //! thread instead.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(all(feature = "unsafe", target_os = "linux", target_env = "gnu"))]
 
 use std::{
 	cell::RefCell,
@@ -185,6 +185,30 @@ fn a_failing_case_replays_from_its_printed_command() {
 		log.lines().any(|line| line.contains(order.trim())),
 		"the replay panicked with the same order:\n{log}"
 	);
+}
+
+/// A replica failing for a reason of its own, such as a full disk, diverges at the first
+/// trace difference, and the report carries its status and the end of its log, which
+/// alone name the cause.
+#[test]
+fn a_divergence_reports_the_failed_replica() {
+	let replay = Replay::new(|()| async {
+		sim::spawn(async {}).await.unwrap();
+		let replica = std::env::var_os("KIO_SIM_REPLICA").expect("a replica directory");
+		if PathBuf::from(replica).ends_with("a") {
+			panic!("replica a's own failure");
+		}
+		sim::spawn(async {}).await.unwrap();
+	});
+	let (failure, kept) = failure(|| replay.run(0, &()));
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(failure.contains("diverged at trace line"), "{failure}");
+	let report = failure
+		.split_once("\nreplica a failed (exit status: 101); its log ends:\n")
+		.map(|(_, report)| report)
+		.unwrap_or_else(|| panic!("the report names replica a's status: {failure}"));
+	assert!(report.contains("panicked: replica a's own failure"), "{failure}");
+	assert!(!failure.contains("replica b failed"), "{failure}");
 }
 
 /// rand's thread generator seeds itself through the `getrandom` crate.

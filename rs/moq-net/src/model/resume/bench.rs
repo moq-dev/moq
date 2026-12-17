@@ -5,7 +5,7 @@ use futures::FutureExt;
 /// A logical track switching between two copies with disjoint skip histories.
 pub struct SkipSwitch {
 	routes: Producer,
-	_logical: track::Producer,
+	_logical: track::RouteProducer,
 	_outgoing: track::Producer,
 	incoming: track::Producer,
 	readers: Vec<track::Subscriber>,
@@ -17,9 +17,7 @@ impl SkipSwitch {
 	pub fn new(readers: usize, runs: u64) -> Self {
 		let routes = Producer::new();
 		let info = Arc::new(broadcast::Info::default());
-		let logical = track::Request::new(info.clone(), "video")
-			.routes(routes.consume())
-			.accept(track::Info::timed());
+		let logical = track::RouteRequest::new(info.clone(), "video", routes.consume()).accept(track::Info::timed());
 		let boundary = 4 * runs;
 		let copy = |start| {
 			let track = track::Producer::new(info.clone(), "video", track::Info::timed());

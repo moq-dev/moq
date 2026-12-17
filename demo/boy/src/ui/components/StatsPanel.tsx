@@ -18,7 +18,7 @@ export default function StatsPanel() {
 	const location = () => ctx.status()?.location;
 	const stats = () => ctx.status()?.stats;
 
-	const playerCount = () => Object.keys(ctx.status()?.latency ?? {}).length;
+	const playerCount = () => ctx.players().total;
 
 	const latencyEntries = () => {
 		const id = ctx.viewerId();
@@ -85,7 +85,7 @@ export default function StatsPanel() {
 
 			<Show when={playerCount() > 0}>
 				<div class="boy__latency-list">
-					<div class="boy__latency-header">Latency ({playerCount()} players)</div>
+					<div class="boy__latency-header">Your latency</div>
 					<For each={latencyEntries()}>
 						{(entry) => (
 							<div class="boy__latency-entry">

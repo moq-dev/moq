@@ -104,8 +104,8 @@ impl Drain {
 			}
 		}
 
-		let snapshot = nodes.snapshot();
-		let [node] = snapshot.nodes.as_slice() else {
+		let snapshot = cluster.peers().snapshot();
+		let [node] = snapshot.peers.as_slice() else {
 			panic!("dial history lost")
 		};
 		let ids: Vec<_> = node.connections.iter().map(|connection| connection.id).collect();
@@ -120,15 +120,15 @@ impl Drain {
 			.collect();
 		visible.sort();
 		assert_eq!(visible, expected.iter().map(u64::to_string).collect::<Vec<_>>());
-		assert!(node.last_connected_seconds_ago.is_some());
+		assert!(node.last_connected.is_some());
 		let listed = registry.list(&session::Filter::default());
 		assert_eq!(listed.len(), usize::from(client.is_some()));
 		if let Some(entry) = listed.first() {
 			assert_eq!(entry.closed.is_some(), self.saw(Close));
 		}
 		let accepted = !self.saw(Close);
-		assert_eq!(observer.accepted_left().now_or_never().is_some(), !accepted);
-		assert_eq!(observer.accepted_open().now_or_never().is_some(), accepted);
+		assert_eq!(observer.wait_accepted(false).now_or_never().is_some(), !accepted);
+		assert_eq!(observer.wait_accepted(true).now_or_never().is_some(), accepted);
 		assert_eq!(observer.tally().open, ids.len() + usize::from(accepted));
 		assert_eq!(
 			observer.tally().ending,

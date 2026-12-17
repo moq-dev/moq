@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
+import { normalize } from "./drivers.ts";
 import { applyKeys, REST } from "./input.ts";
 import { driverPath } from "./paths.ts";
 import type { TruckStatus } from "./schemas.ts";
@@ -107,44 +108,6 @@ describe("Truck status", () => {
 		}
 	});
 
-	test("a status from before the truck saw an e-stop does not unlatch it", async () => {
-		const connection = new Moq.Connection({ enabled: false });
-		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
-		const focused = new Moq.Signals.Signal<string | undefined>(undefined);
-		const truck = new Truck({
-			broadcastId: Moq.Path.from("carla/truck1/front.hang"),
-			connection,
-			driving,
-			focused,
-		});
-		const { broadcast, producer } = statusBroadcast();
-		const next = async (update: TruckStatus) => {
-			const changed = truck.status.changed();
-			producer.update(update, key());
-			await changed;
-		};
-
-		try {
-			(truck.broadcast.out.active as Moq.Signals.Signal<Moq.Broadcast.Consumer | undefined>).set(
-				broadcast.consume(),
-			);
-			await next(status(0.5));
-			truck.emergencyStop();
-			await next(status(0.4));
-			expect(truck.estopped.peek()).toBe(true);
-
-			// Once echoed, the truck's status is authoritative again.
-			await next({ ...status(0), estopped: true });
-			await next(status(0));
-			expect(truck.estopped.peek()).toBe(false);
-		} finally {
-			producer.finish();
-			broadcast.close();
-			truck.close();
-			connection.close();
-		}
-	});
-
 	test("marks status unavailable when an active broadcast disappears", async () => {
 		const connection = new Moq.Connection({ enabled: false });
 		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
@@ -233,20 +196,16 @@ describe("Truck.setDrive", () => {
 		return { t, connection };
 	}
 
-	// Guards setDrive's contract: local state advances however small the step,
-	// while the epsilon throttles only the wire. The frame loop's own test lives
-	// in input.test.ts's stepDrive suite; this one calls setDrive directly and so
-	// cannot catch a gate added at the call site.
 	test("accumulates sub-epsilon frames instead of discarding them", () => {
 		const { t, connection } = truck();
 		try {
-			const dt = 1 / 120;
+			const dt = 1 / 480;
 			for (let i = 0; i < 120; i++) {
 				const cur = t.drive.peek();
 				t.setDrive(applyKeys(cur, new Set(["d"]), dt));
 			}
-			// One second at 120 Hz arrives below the publish epsilon every frame.
-			expect(t.drive.peek().steering).toBeCloseTo(0.45, 2);
+			// Every frame at 480 Hz is below the publish epsilon.
+			expect(t.drive.peek().steering).toBeCloseTo(0.6, 2);
 		} finally {
 			t.close();
 			connection.close();
@@ -256,7 +215,7 @@ describe("Truck.setDrive", () => {
 	test("a single sub-epsilon frame still moves the local state", () => {
 		const { t, connection } = truck();
 		try {
-			t.setDrive(applyKeys(t.drive.peek(), new Set(["d"]), 1 / 60));
+			t.setDrive(applyKeys(t.drive.peek(), new Set(["d"]), 1 / 480));
 			expect(t.drive.peek().steering).toBeGreaterThan(0);
 		} finally {
 			t.close();
@@ -264,7 +223,7 @@ describe("Truck.setDrive", () => {
 		}
 	});
 
-	test("claims with measured steering and gear but zero throttle and full brake", async () => {
+	test("claims with measured steering and gear and coasts", async () => {
 		const connection = new Moq.Connection({ enabled: false });
 		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
 		const focused = new Moq.Signals.Signal<string | undefined>("truck1/front");
@@ -276,18 +235,20 @@ describe("Truck.setDrive", () => {
 		});
 		try {
 			const measured = { steering: -0.35, throttle: 0.6, brake: 0.1, gear: "forward" } as const;
-			t.status.set({
-				accepted: { ...REST },
-				autonomy: "autonomous",
-				estopped: false,
-				media_pipeline: {},
-				measured,
-			});
+			t.status.set(
+				normalize({
+					accepted: { ...REST },
+					autonomy: "autonomous",
+					estopped: false,
+					media_pipeline: {},
+					measured,
+				}),
+			);
 			expect(t.beginTakeover()).toBe(true);
 			driving.set(t.id);
 			await Promise.resolve();
 			expect(t.active.peek()).toBe(true);
-			expect(t.drive.peek()).toEqual({ ...measured, throttle: 0, brake: 1 });
+			expect(t.drive.peek()).toEqual({ ...measured, throttle: 0, brake: 0 });
 		} finally {
 			t.close();
 			connection.close();
@@ -301,93 +262,6 @@ describe("Truck.setDrive", () => {
 			expect(t.drive.peek()).toEqual(REST);
 		} finally {
 			t.close();
-			connection.close();
-		}
-	});
-});
-
-describe("Truck safety controls", () => {
-	test("a viewer e-stop does not claim the driving session", () => {
-		const connection = new Moq.Connection({ enabled: false });
-		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
-		const focused = new Moq.Signals.Signal<string | undefined>(undefined);
-		const truck = new Truck({
-			broadcastId: Moq.Path.from("carla/truck1/front.hang"),
-			connection,
-			driving,
-			focused,
-		});
-
-		try {
-			truck.emergencyStop();
-			expect(driving.peek()).toBeUndefined();
-			expect(truck.active.peek()).toBe(false);
-			expect(truck.estopped.peek()).toBe(true);
-		} finally {
-			truck.close();
-			connection.close();
-		}
-	});
-
-	test("a focused viewer resets only after the truck confirms the latch", () => {
-		const connection = new Moq.Connection({ enabled: false });
-		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
-		const focused = new Moq.Signals.Signal<string | undefined>(undefined);
-		const truck = new Truck({
-			broadcastId: Moq.Path.from("carla/truck1/front.hang"),
-			connection,
-			driving,
-			focused,
-		});
-
-		try {
-			truck.estopped.set(true);
-			truck.resetEstop();
-			expect(truck.estopped.peek()).toBe(true);
-
-			truck.status.set({
-				accepted: { ...REST },
-				autonomy: "unknown",
-				estopped: true,
-				media_pipeline: {},
-				estop_by: "bystander",
-			});
-			truck.resetEstop();
-			expect(driving.peek()).toBeUndefined();
-			expect(truck.estopped.peek()).toBe(false);
-		} finally {
-			truck.close();
-			connection.close();
-		}
-	});
-
-	test("the tile safety action exits a confirmed e-stop without claiming control", () => {
-		const connection = new Moq.Connection({ enabled: false });
-		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
-		const focused = new Moq.Signals.Signal<string | undefined>(undefined);
-		const truck = new Truck({
-			broadcastId: Moq.Path.from("carla/truck1/front.hang"),
-			connection,
-			driving,
-			focused,
-		});
-
-		try {
-			truck.toggleEmergencyStop();
-			expect(truck.estopped.peek()).toBe(true);
-			truck.status.set({
-				accepted: { ...REST },
-				autonomy: "manual",
-				estopped: true,
-				media_pipeline: {},
-			});
-
-			truck.toggleEmergencyStop();
-
-			expect(truck.estopped.peek()).toBe(false);
-			expect(driving.peek()).toBeUndefined();
-		} finally {
-			truck.close();
 			connection.close();
 		}
 	});
@@ -429,7 +303,7 @@ describe("Truck control", () => {
 				...value,
 			};
 			producer.update(status, key());
-			while (!Bun.deepEquals(truck.status.peek(), status)) await truck.status.changed();
+			while (!Bun.deepEquals(truck.status.peek(), normalize(status))) await truck.status.changed();
 		};
 		const close = () => {
 			truck.close();
@@ -485,19 +359,59 @@ describe("Truck control", () => {
 		}
 	});
 
-	test("a reset right before a drive reaches a heartbeat-late reader whole", async () => {
+	test("each driver gets its own echo, can reset and releases on revocation", async () => {
 		const { truck, driving, origin, echo, close } = setup();
 		try {
 			const id = await drive(truck, driving);
 			const { read } = await control(origin, driverPath("truck1", id));
-			expect((await read()).type).toBe("drive");
-			await echo({ driver: id, estopped: true });
+			const { sequence } = await read();
+			const first = { ...REST, sequence };
+			await echo({ driver: "first", sequence, drivers: { first } });
+			expect(truck.roundTripMs.peek()).toBeUndefined();
+			expect(truck.respawn()).toBe(false);
+			await echo({ driver: "first", sequence: sequence + 1, drivers: { first, [id]: { ...REST, sequence } } });
+			expect(truck.roundTripMs.peek()).toBeGreaterThanOrEqual(0);
+			await echo({ driver: "first", drivers: { first, [id]: { ...REST, steering: 0.5 } } });
+			expect(driving.peek()).toBe(truck.id);
+			expect(truck.respawn()).toBe(true);
+			expect((await read()).type).toBe("respawn");
+			const released = driving.changed();
+			await echo({ driver: id, drivers: { first } });
+			expect(await released).toBeUndefined();
+		} finally {
+			close();
+		}
+	});
 
-			// The clock is still, so no heartbeat lands between the two.
-			truck.resetEstop();
-			truck.setDrive({ throttle: 0.5 });
-			expect((await read()).type).toBe("reset_estop");
-			expect((await read()).type).toBe("drive");
+	test("a legacy shift waits for the new gear, even when reversing a pending shift", async () => {
+		const { truck, driving, origin, echo, close } = setup();
+		try {
+			const forward = { ...REST, gear: "forward", brake: 0 } as const;
+			await echo({ accepted: forward, measured: forward });
+			expect(truck.beginTakeover()).toBe(true);
+			const id = await drive(truck, driving);
+			const { read } = await control(origin, driverPath("truck1", id));
+			const claim = await read();
+			// Request reverse before the first claim echo, then change direction as it arrives.
+			const press = (key: string) => truck.setDrive(applyKeys(truck.drive.peek(), new Set([key]), 0.1));
+			press("s");
+			const reverse = await read();
+			expect(reverse).toMatchObject({ gear: "reverse", brake: 1, throttle: 0 });
+			press("s");
+			expect(truck.drive.peek().throttle).toBe(0);
+			await echo({ driver: id, accepted: forward, sequence: claim.sequence });
+			press("w");
+			const back = await read();
+			expect(back).toMatchObject({ gear: "forward", brake: 1, throttle: 0 });
+			await echo({ driver: id, accepted: { ...REST, gear: "reverse" }, sequence: reverse.sequence });
+			press("w");
+			expect(truck.drive.peek().throttle).toBe(0);
+			await echo({ driver: id, accepted: forward, sequence: back.sequence });
+			press("w");
+			expect(await read()).toMatchObject({ gear: "forward", brake: 0, throttle: 0.25 });
+			await echo({ drivers: { [id]: forward }, accepted: forward });
+			press("s");
+			expect(await read()).toMatchObject({ gear: "reverse", brake: 0, throttle: 0.25 });
 		} finally {
 			close();
 		}
@@ -534,40 +448,24 @@ describe("Truck control", () => {
 		}
 	});
 
-	test("a bystander's e-stop publishes a broadcast of its own until the status echoes it", async () => {
+	test("a viewer can clear a legacy stop without claiming control", async () => {
 		const { truck, driving, origin, echo, close } = setup();
 		const announced = origin.announced(Moq.Path.from("viewer/carla/truck1"));
 		try {
-			truck.emergencyStop();
+			await echo({ estopped: true });
+			expect(truck.beginTakeover()).toBe(false);
+			truck.resetEstop();
 			const entry = await announced.next();
-			if (!entry) throw new Error("no safety broadcast");
-			expect(entry.prefix).toMatch(/^viewer\/carla\/truck1\/safety-[0-9a-f]{12}$/);
+			if (!entry) throw new Error("no reset broadcast");
 			const { request, read } = await control(origin, entry.prefix);
-			expect((await read()).type).toBe("estop");
+			expect((await read()).type).toBe("reset_estop");
 			expect(driving.peek()).toBeUndefined();
-			expect(truck.driverId.peek()).toBeUndefined();
-
-			// The truck's status echoing the latch is what lets the broadcast go.
-			await echo({ estopped: true, estop_by: entry.prefix.split("/").at(-1) });
-			// The request settles once nothing serves the path any more.
+			expect(truck.beginTakeover()).toBe(false);
+			await echo({});
 			await request.closed;
-			expect(truck.estopped.peek()).toBe(true);
+			expect(truck.beginTakeover()).toBe(true);
 		} finally {
 			announced.close();
-			close();
-		}
-	});
-
-	test("an e-stop the status never echoes stops showing as latched", async () => {
-		const { truck, clock, close } = setup();
-		try {
-			truck.emergencyStop();
-			expect(truck.estopped.peek()).toBe(true);
-			await clock.advance(Duration.millis(1_999));
-			expect(truck.estopped.peek()).toBe(true);
-			await clock.advance(Duration.millis(1));
-			expect(truck.estopped.peek()).toBe(false);
-		} finally {
 			close();
 		}
 	});
@@ -598,12 +496,11 @@ describe("Truck respawn", () => {
 				media_pipeline: {},
 				driver: "someone-else",
 			} satisfies TruckStatus;
-			truck.status.set(status);
+			truck.status.set(normalize(status));
 			expect(truck.respawn()).toBe(false);
-			truck.status.set({ ...status, driver: "mine" });
-			truck.estopped.set(true);
+			truck.status.set(normalize({ ...status, driver: "mine", estopped: true }));
 			expect(truck.respawn()).toBe(false);
-			truck.estopped.set(false);
+			truck.status.set(normalize({ ...status, driver: "mine" }));
 			truck.setDrive({ steering: 0.5, throttle: 0.8, brake: 0, gear: "forward" });
 
 			expect(truck.respawn()).toBe(true);
@@ -613,7 +510,7 @@ describe("Truck respawn", () => {
 			expect(truck.drive.peek()).toEqual(REST);
 
 			const released = driving.changed();
-			truck.status.set({ ...status, driver: undefined });
+			truck.status.set(normalize({ ...status, driver: undefined }));
 			expect(await released).toBeUndefined();
 			expect(truck.respawning.peek()).toBe(false);
 		} finally {

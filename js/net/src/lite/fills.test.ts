@@ -7,14 +7,37 @@ import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "../error.ts";
 import { hooks, type Run } from "../internal.ts";
-import { GRACE } from "../ledger.ts";
+import { GRACE, MAX_RUNS } from "../ledger.ts";
 import { manual } from "../mock.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timestamp } from "../time.ts";
 import type { FillGroups, Producer } from "../track.ts";
-import { dropped, passing, RangeFills, type RecoveryHandle, type Refused, Stall, scoped, stale } from "./fills.ts";
+import {
+	dropped,
+	passing,
+	RangeFills,
+	type RecoveryHandle,
+	type Refused,
+	recoveryGaps,
+	Stall,
+	scoped,
+	stale,
+} from "./fills.ts";
 import { Version } from "./version.ts";
+
+test("recovery FIN preserves an OLD the proven tail forgot", () => {
+	const tail = new Tail({ proven: true });
+	const refused = [{ start: 0n, end: 1n, refusal: passing(new StreamError(StreamCode.Old)) }];
+	tail.account(0n, 1n);
+	// A descending fill still owes group 0 while waiting on group 1.
+	for (let i = 1; i <= MAX_RUNS; i++) {
+		const key = BigInt(i * 2);
+		tail.account(key, key + 1n);
+	}
+	expect(tail.accounted(0n, 3n)).toEqual([{ start: 2n, end: 3n }]);
+	expect(recoveryGaps(tail, refused, 0n, 3n)).toEqual([{ start: 1n, end: 2n }]);
+});
 
 const enc = new TextEncoder();
 

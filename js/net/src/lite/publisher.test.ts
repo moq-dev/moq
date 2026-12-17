@@ -4,7 +4,8 @@ import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
-import { askedFirst } from "../claim.test-util.ts";
+import { DEFAULT_EXPIRY } from "../cache.ts";
+import { askedFirst, countReads } from "../claim.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -1089,6 +1090,169 @@ test("lite-07 SUBSCRIBE_START reports an added range's start, which later update
 	}
 });
 
+test("lite-07 an initial range inside a whole span gets no start", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		ranges: [{ start: { absolute: 1100n }, end: { absolute: 1200n } }, { start: { absolute: 3000n } }],
+	});
+	try {
+		const group = hooks.createEmpty(sub.track, 1000n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+		group.finishAt(2000n);
+		sub.serve(3000n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 0n, start: undefined },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
+async function nextStart(sub: Awaited<ReturnType<typeof servedSubscription>>) {
+	for (;;) {
+		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_07);
+		if ("start" in response) return [response.start.id, response.start.start];
+	}
+}
+
+for (const fills of [false, true]) {
+	test(`lite-07 drops alone start an added time range at its requested time (fills=${fills})`, async () => {
+		const version = Version.DRAFT_07;
+		const sub = await servedSubscription({ version, ranges: [{ start: { absolute: 0n } }] });
+		try {
+			hooks.dropTrackGroups(sub.track, 0n, 2501n, { reason: "drop" });
+			expect(await nextStart(sub)).toEqual([0n, 0n]);
+			using _requests = fills ? sub.track.requests() : undefined;
+			await replayUpdate({ priority: 0, ranges: [{ start: { time: 2500n } }] }).encode(
+				sub.client.writer,
+				version,
+			);
+			expect(await nextStart(sub)).toEqual([1n, 2500n]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
+// Begin delivery at 3000, then read each added range's START past the intervening dispositions.
+async function historySubscription(routed = false) {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, routed, ranges: [{ start: { absolute: 3000n } }] });
+	return {
+		sub,
+		span(start: bigint) {
+			const group = hooks.createEmpty(sub.track, start);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(start))));
+			group.finishAt(start + 1000n);
+		},
+		async begin() {
+			expect(await nextStart(sub)).toEqual([0n, 3000n]);
+			expect(await sub.servedSequence()).toBe(3000n);
+		},
+		async add(start: bigint, end: bigint) {
+			const ranges = [{ start: { absolute: start }, end: { absolute: end } }];
+			await replayUpdate({ priority: 0, ranges }).encode(sub.client.writer, version);
+			return nextStart(sub);
+		},
+	};
+}
+
+for (const routed of [false, true]) {
+	test(`lite-07 an added range starts where the source holds it (routed=${routed})`, async () => {
+		const { sub, span, begin, add } = await historySubscription(routed);
+		try {
+			for (const key of [0n, 1000n, 2000n, 3000n]) span(key);
+			await begin();
+			expect(await add(1100n, 1200n)).toEqual([1n, undefined]);
+			expect(await add(0n, 3000n)).toEqual([2n, 0n]);
+			const served = await Promise.all([sub.servedSequence(), sub.servedSequence(), sub.servedSequence()]);
+			expect(served.sort()).toEqual([0n, 1000n, 2000n]);
+			// Even after delivery lowered to zero, no group starts inside [1000, 2000).
+			expect(await add(1100n, 1200n)).toEqual([3n, undefined]);
+			expect(await add(1100n, 3000n)).toEqual([4n, 2000n]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
+test("lite-07 an added range below delivery asks the source fill handler", async () => {
+	using clock = manual();
+	const { sub, begin, add } = await historySubscription();
+	try {
+		using requests = sub.track.requests();
+		sub.serve(1000n);
+		await clock.advance(DEFAULT_EXPIRY.add(DEFAULT_EXPIRY));
+		sub.serve(2000n);
+		sub.serve(3000n);
+		expect(hooks.producerHoldsGroup(sub.track, 1000n)).toBe(false);
+		await begin();
+		const started = add(1000n, 3000n);
+		await clock.advance(Duration.ZERO);
+		expect(await started).toEqual([1n, 1000n]);
+		for (;;) {
+			using fill = defined(await requests.requestedFill());
+			if (fill.start > 1000n || fill.end <= 1000n) continue;
+			const group = defined(fill.accept(1000n));
+			group.writeFrame(textFrame("hello", Timestamp.fromMillis(1000)));
+			group.finish();
+			break;
+		}
+		await clock.advance(Duration.ZERO);
+		expect([await sub.servedSequence(), await sub.servedSequence()].sort()).toEqual([1000n, 2000n]);
+	} finally {
+		await sub.close();
+	}
+});
+
+test("lite-07 an added range inside a span skips it on a fill handler source", async () => {
+	const { sub, span, begin, add } = await historySubscription();
+	try {
+		using requests = sub.track.requests();
+		for (const key of [1000n, 2000n, 3000n]) span(key);
+		await begin();
+		expect(await add(1100n, 3000n)).toEqual([1n, 2000n]);
+		expect(await add(0n, 500n)).toEqual([2n, 0n]);
+		defined(await requests.requestedFill()).close();
+		expect(await add(1100n, 3000n)).toEqual([3n, 2000n]);
+	} finally {
+		await sub.close();
+	}
+});
+
+test("lite-07 an added range starts at the first held group after a skip", async () => {
+	const { sub, begin, add } = await historySubscription();
+	try {
+		for (const key of [1000, 3000]) sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(key))).finish();
+		await begin();
+		expect(await add(0n, 3000n)).toEqual([1n, 1000n]);
+		expect(await sub.servedSequence()).toBe(1000n);
+	} finally {
+		await sub.close();
+	}
+});
+
+for (const cached of [false, true]) {
+	test(`lite-07 an added range on a relay without upstream placement clamps to delivery (cached=${cached})`, async () => {
+		const { sub, begin, add } = await historySubscription();
+		try {
+			hooks.receiveTrack(sub.track);
+			if (!cached) hooks.dropAnchors(sub.track);
+			hooks.startTrack(sub.track, { start: 3000n });
+			hooks.answerEdge(sub.track);
+			sub.serve(1000n);
+			sub.serve(3000n);
+			await begin();
+			if (cached) hooks.cacheTrack(sub.track);
+			expect(await add(1000n, 3000n)).toEqual([1n, undefined]);
+			expect(await add(1000n, 4000n)).toEqual([2n, 3000n]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
 // An edit naming a Range ID the subscription never assigned violates the protocol.
 test("lite-07 refuses an update retiring an unknown Range ID", async () => {
 	const version = Version.DRAFT_07;
@@ -1328,26 +1492,17 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 				if (declared) hooks.skipTrackGroups(sub.track, 2n, 6n);
 				sub.track.finish();
 				sub.track.close();
-				const codes: string[] = [];
-				const skips: bigint[][] = [];
+				const holes: [string, bigint, bigint][] = [];
 				for (;;) {
 					const resp = await decodeSubscribeResponseMaybe(sub.client.reader, version);
 					if (!resp) break;
 					const hole = given(resp);
-					if (hole?.[0] === "skip") skips.push([hole[1], hole[2]]);
-					else if (hole) codes.push(hole[0]);
+					if (hole) holes.push(hole);
 					// Lite-07 keeps the stream open past SUBSCRIBE_END, after the sweep's drops.
 					if ("end" in resp && keepsSubscribeOpen(version)) break;
 				}
-				if (version !== Version.DRAFT_07) {
-					expect([codes, skips]).toEqual([["drop"], []]);
-				} else if (declared) {
-					// Lite-07's time 2 lies before every held group, so the range reaches back to
-					// group 0: groups 0 and 1, never declared, go out as a drop.
-					expect([codes, skips]).toEqual([["drop"], [[2n, 5n]]]);
-				} else {
-					expect([codes, skips]).toEqual([["drop"], []]);
-				}
+				// The added time range names misses from time 2, even before every held group.
+				expect(holes).toEqual([[declared && hasSkip(version) ? "skip" : "drop", 2n, 5n]]);
 			} finally {
 				await sub.close();
 			}
@@ -5446,6 +5601,33 @@ function routedAnswer(origin: OriginProducer, grant?: Signal<Grant | undefined>,
 	};
 }
 
+test("scoped announce forwarding leaves unrelated claims untouched across a burst and withdrawal", async () => {
+	const origin = new OriginProducer();
+	const room = origin.scope(Path.from("room"), Path.Prefixes.all());
+	const held = Path.from("room/held");
+	origin.route(held);
+	const table = wireOf(origin.consume()).advertised;
+	const row = defined(table.peek()?.get(held));
+	const { next, ok, close } = routedAnswer(room);
+	try {
+		await ok();
+		expect(await next()).toMatchObject({ status: "start", suffix: "held" });
+		expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		const reads = countReads(row[0]);
+		const added = room.claim(Path.from("new"));
+		added.setCost(3n);
+		room.claim(Path.from("transient")).close();
+		expect(await next()).toMatchObject({ status: "start", suffix: "new", claim: { cost: 3n } });
+		added.close();
+		expect(await next()).toEqual({ status: "endedId", id: 1n, lost: false });
+		expect(table.peek()?.get(held)).toBe(row);
+		expect(reads()).toBe(0);
+	} finally {
+		close();
+		origin.close();
+	}
+});
+
 test("a lite-07 answer carries this origin's claims", async () => {
 	const origin = new OriginProducer();
 	const cam = publish(origin, Path.from("cam"));
@@ -6150,6 +6332,14 @@ test("a lite-07 rooted answer shows the most specific claim filed on either side
 		const request = origin.consume().request(Path.from("a/b/c/d/x"));
 		expect(await askedFirst(Path.from("a/b/c/d/x"), [narrow, broad])).toBe(narrow);
 		request.close();
+
+		// Both filings land at "d". Withdrawing the winner uncovers the unchanged ancestor.
+		narrow.withdraw();
+		expect(await next()).toMatchObject({ status: "start", suffix: "d", identity: broad.identity });
+		expect(await next()).toEqual({ status: "endedId", id: 0n, lost: false });
+		narrow.announce();
+		expect(await next()).toMatchObject({ status: "start", suffix: "d", identity: narrow.identity });
+		expect(await next()).toEqual({ status: "endedId", id: 1n, lost: true });
 	} finally {
 		narrow.close();
 		broad.close();
@@ -6931,5 +7121,81 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		publisher.close();
 		route.broadcast.close();
 		origin.close();
+	}
+});
+
+for (const update of [false, true]) {
+	test(`lite-07: a bounded pause keeps its floor beside a live range on ${update ? "update" : "subscribe"}`, async () => {
+		const pause = { start: { time: 1500n }, end: { time: 1500n } };
+		const live = { start: { time: 2000n } };
+		const version = Version.DRAFT_07;
+		const sub = await servedSubscription({
+			version,
+			maxAge: Duration.millis(3_600_000),
+			ranges: update ? [live] : [live, pause],
+		});
+		try {
+			for (const [key, end] of [
+				[1000, 1200],
+				[1700, 2000],
+				[2000, 2100],
+			] as const) {
+				const group = hooks.appendEmpty(sub.track, Timestamp.fromMillis(key));
+				group.writeFrame(textFrame("x", Timestamp.fromMillis(key)));
+				group.finishAt(BigInt(end));
+			}
+			expect(await sub.servedSequence()).toBe(2000n);
+			const local = sub.track.subscribe({ ranges: [{ start: 1500n, end: 1500n }] }).ordered();
+			try {
+				expect(await local.nextGroup()).toBeUndefined();
+				expect(local.floor()).toBe(1200n);
+			} finally {
+				local.close();
+			}
+			if (update) await replayUpdate({ priority: 0, ranges: [pause] }).encode(sub.client.writer, version);
+			for (;;) {
+				const response = await decodeSubscribeResponse(sub.client.reader, version);
+				if ("start" in response && response.start.id === 1n) {
+					expect(response.start.start).toBe(1200n);
+					break;
+				}
+			}
+			expect(await holesToFinish(sub.client.reader, 1)).toEqual([["skip", 1200n, 1501n]]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
+test("lite-07: a bounded update before the oldest group settles its gaps below live delivery", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		prefill: [1000n, 2000n],
+		maxAge: Duration.millis(3_600_000),
+		ranges: [{ start: { time: 2000n } }],
+	});
+	try {
+		expect(await sub.servedSequence()).toBe(2000n);
+		await replayUpdate({ priority: 0, ranges: [{ start: { time: 500n }, end: { time: 1500n } }] }).encode(
+			sub.client.writer,
+			version,
+		);
+		for (;;) {
+			const response = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in response && response.start.id === 1n) {
+				expect(response.start.start).toBe(500n);
+				break;
+			}
+		}
+		expect(await sub.servedSequence()).toBe(1000n);
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToFinish(sub.client.reader)).toEqual([
+			["drop", 500n, 1000n],
+			["drop", 1001n, 1501n],
+		]);
+	} finally {
+		await sub.close();
 	}
 });

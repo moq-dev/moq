@@ -4,7 +4,16 @@
 import { $ZodTypeInternals } from "zod/v4/core";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
+import { Broadcast } from "@moq/net";
+import { Connection } from "@moq/net";
+import { Duration } from "@moq/clock";
+import { Group } from "@moq/net";
+import { Identity } from "@moq/net";
+import { Instant } from "@moq/clock";
+import { Path } from "@moq/net";
+import { Track } from "@moq/net";
 import { U53 } from "@moq/hang/catalog";
+import { Wall } from "@moq/clock";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniNullable } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
@@ -23,27 +32,27 @@ export * as Container from "@moq/hang/container";
 export namespace Echo {
 	export type Arrival = infer<typeof Echo.ArrivalSchema>;
 	export const ArrivalSchema: ZodMiniObject<{
-		timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>;
-		wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Net.Clock.Wall, number>>;
+		timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>;
+		wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Wall, number>>;
 	}, $strip>;
 	export type Rendition = infer<typeof Echo.RenditionSchema>;
 	export const RenditionSchema: ZodMiniObject<{
 		arrival: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
-			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>;
-			wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Net.Clock.Wall, number>>;
+			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>;
+			wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Wall, number>>;
 		}, $strip>>, ZodMiniTransform<undefined | {
-			timestamp: Net.Clock.Duration;
-			wall: Net.Clock.Wall;
+			timestamp: Duration;
+			wall: Wall;
 		}, null | {
-			timestamp: Net.Clock.Duration;
-			wall: Net.Clock.Wall;
+			timestamp: Duration;
+			wall: Wall;
 		}>>>;
 		bytes: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		decoded: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		errors: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		frames: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		late: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-		stalled: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>;
+		stalled: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>;
 		stalls: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		underruns: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 	}, $strip>;
@@ -53,30 +62,30 @@ export namespace Echo {
 	export const SnapshotSchema: ZodMiniObject<{
 		renditions: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
 			arrival?: undefined | {
-				timestamp: Net.Clock.Duration;
-				wall: Net.Clock.Wall;
+				timestamp: Duration;
+				wall: Wall;
 			};
 			bytes?: U53 | undefined;
 			decoded?: U53 | undefined;
 			errors?: U53 | undefined;
 			frames?: U53 | undefined;
 			late?: U53 | undefined;
-			stalled?: Net.Clock.Duration | undefined;
+			stalled?: Duration | undefined;
 			stalls?: U53 | undefined;
 			underruns?: U53 | undefined;
 		}>, Record<string, unknown>>>>;
 		transport: ZodMiniOptional<ZodMiniObject<{
-			age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 			lostBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			lostPackets: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			rate: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-			rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 			sentBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 		}, $strip>>;
 	}, $loose>;
 	export const TRACK: "feedback.json";
-	export function isEcho(path: Net.Path.Valid): boolean;
+	export function isEcho(path: Path.Valid): boolean;
 	export function toJSON(snapshot: Echo.Snapshot): unknown;
 }
 
@@ -94,7 +103,7 @@ export namespace Health {
 		verdict: Health.Verdict;
 	}
 	export interface Health {
-		interval?: Net.Clock.Duration;
+		interval?: Duration;
 		observer: Health.Observer;
 		renditions: Record<string, Health.Rendition>;
 		reset?: Health.Reset;
@@ -109,8 +118,8 @@ export namespace Health {
 		unhealthy: T;
 	}
 	export interface Observer {
-		identity?: Net.Identity.Valid;
-		path: Net.Path.Valid;
+		identity?: Identity.Valid;
+		path: Path.Valid;
 	}
 	export interface PublisherThresholds {
 		skipped: Health.Limits;
@@ -129,21 +138,21 @@ export namespace Health {
 	export type Reset = "decrease" | "replaced";
 	export type Role = "publisher" | "viewer";
 	export interface Sample<S> {
-		age: Net.Clock.Duration;
+		age: Duration;
 		current: Health.Report<S>;
-		interval: Net.Clock.Duration;
+		interval: Duration;
 		previous?: Health.Report<S>;
 	}
 	export interface Thresholds {
 		publisher: Health.PublisherThresholds;
-		stale: Net.Clock.Duration;
+		stale: Duration;
 		transport: Health.TransportThresholds;
 		viewer: Health.ViewerThresholds;
 	}
 	export interface TransportThresholds {
 		headroom: Health.Limits;
 		loss: Health.Limits;
-		rtt: Health.Limits<Net.Clock.Duration>;
+		rtt: Health.Limits<Duration>;
 	}
 	export type Verdict = "degraded" | "healthy" | "unhealthy" | "unknown";
 	export interface ViewerThresholds {
@@ -164,14 +173,14 @@ export * as Net from "@moq/net";
 
 export namespace Report {
 	export type Direction = "receive" | "send";
-	export const INTERVAL: Net.Clock.Duration;
+	export const INTERVAL: Duration;
 	export class Writer<T, I = T> {
-		constructor(broadcast: Net.Broadcast.Producer, name: string, schema: ZodMiniType<T, I>);
+		constructor(broadcast: Broadcast.Producer, name: string, schema: ZodMiniType<T, I>);
 		finish(): void;
-		readonly track: Net.Track.Producer;
+		readonly track: Track.Producer;
 		update(value: I): void;
 	}
-	export function transport(direction: Report.Direction, started: Net.Clock.Instant, probe?: Net.Connection.Probe, sample?: Net.Connection.Sample): Stats.SnapshotInput["transport"];
+	export function transport(direction: Report.Direction, started: Instant, probe?: Connection.Probe, sample?: Connection.Sample): Stats.SnapshotInput["transport"];
 }
 
 export * as Signals from "@moq/signals";
@@ -197,26 +206,34 @@ export namespace Stats {
 			skipped?: U53 | undefined;
 		}>, Record<string, unknown>>>>;
 		transport: ZodMiniOptional<ZodMiniObject<{
-			age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 			lostBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			lostPackets: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			rate: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-			rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 			sentBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 		}, $strip>>;
 	}, $loose>;
 	export const TRACK: "stats.json";
 	export type Transport = infer<typeof Stats.TransportSchema>;
 	export const TransportSchema: ZodMiniObject<{
-		age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+		age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 		lostBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 		lostPackets: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 		rate: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-		rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+		rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 		sentBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
-		uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
+		uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 	}, $strip>;
 	export function toJSON(snapshot: Stats.Snapshot): unknown;
+}
+
+export namespace Thumbnail {
+	export class Consumer {
+		constructor(track: Track.Consumer);
+		close(): void;
+		latest(): Promise<Group.Frame | undefined>;
+	}
 }
 ```

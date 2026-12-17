@@ -625,38 +625,44 @@ test("buffered frames are still readable after the group closes", async () => {
 	expect(await consumer.readFrame()).toBeUndefined();
 });
 
-test("a frame written whole has no size cap, compressed or not", async () => {
-	// One byte over the receive limit is sufficient to distinguish local writes.
-	const size = 32 * 1024 * 1024 + 1;
-	const payload = new Uint8Array(size);
+// One byte over the receive limit is sufficient to distinguish local writes. Each path is its own test
+// and group, so the full-size deflate passes never share one test's timeout.
+const LARGE = 32 * 1024 * 1024 + 1;
+
+test("a plain frame written whole has no size cap", () => {
 	const producer = new Producer(0n);
-	producer.writeFrame({
-		payload,
-		timestamp: Timestamp.unscaled(producer.start),
-	});
+	producer.writeFrame({ payload: new Uint8Array(LARGE), timestamp: Timestamp.unscaled(producer.start) });
 	expect(hooks.groupFrameCount(producer)).toBe(1);
 	producer.finish();
+});
 
+test("a compressed frame written whole has no size cap", async () => {
 	// A compressed frame is the writer's own buffer too, encoded whole however large.
-	const compressed = new Producer(1n);
-	hooks.bindGroupCompression(compressed, true);
-	const reader = compressed.consume();
-	// Each read before the next write, which sheds the frame before it from the full tail.
-	compressed.writeFrame({ payload, timestamp: Timestamp.unscaled(compressed.start) });
-	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
-	const streamed = compressed.createFrame({ size, timestamp: Timestamp.unscaled(compressed.start) });
-	streamed.write(payload);
-	streamed.finish();
-	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
-	expect(hooks.groupFrameCount(compressed)).toBe(2);
-	compressed.finish();
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, true);
+	producer.writeFrame({ payload: new Uint8Array(LARGE), timestamp: Timestamp.unscaled(producer.start) });
+	expect(hooks.groupFrameCount(producer)).toBe(1);
+	expect((await producer.consume().readFrame())?.payload.byteLength).toBe(LARGE);
+	producer.finish();
+});
 
-	// So is a frame written before the track chose compression.
-	const early = new Producer(2n);
-	early.writeFrame({ payload, timestamp: Timestamp.unscaled(early.start) });
-	hooks.bindGroupCompression(early, true);
-	expect(hooks.groupFrameCount(early)).toBe(1);
-	early.finish();
+test("a compressed frame streamed in has no size cap", async () => {
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, true);
+	const streamed = producer.createFrame({ size: LARGE, timestamp: Timestamp.unscaled(producer.start) });
+	streamed.write(new Uint8Array(LARGE));
+	streamed.finish();
+	expect(hooks.groupFrameCount(producer)).toBe(1);
+	expect((await producer.consume().readFrame())?.payload.byteLength).toBe(LARGE);
+	producer.finish();
+});
+
+test("a frame written before the track chose compression has no size cap", () => {
+	const producer = new Producer(0n);
+	producer.writeFrame({ payload: new Uint8Array(LARGE), timestamp: Timestamp.unscaled(producer.start) });
+	hooks.bindGroupCompression(producer, true);
+	expect(hooks.groupFrameCount(producer)).toBe(1);
+	producer.finish();
 });
 
 test("a received slice is capped by the plain size it declares", () => {

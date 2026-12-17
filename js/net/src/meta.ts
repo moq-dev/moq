@@ -136,6 +136,22 @@ export class Ordered {
 		makeOrdered = (inner) => new Ordered(inner);
 	}
 
+	/** The next group in key order, passing over gaps as `Track.Ordered.nextGroup` does. */
+	async nextGroup(): Promise<Group | undefined> {
+		const group = await this.#inner.nextGroup();
+		return group && makeGroup(group);
+	}
+
+	/** Whether the publisher declared the entire range [start, end) skipped. */
+	isSkipped(start: bigint, end: bigint): boolean {
+		return this.#inner.isSkipped(start, end);
+	}
+
+	/** The next declared skip, independent of group and gap reads. */
+	nextSkip(): Promise<track.Skip | undefined> {
+		return this.#inner.nextSkip();
+	}
+
 	/** The next group in key order, or a gap this reader gave up on, as `Track.Ordered.nextItem` does. */
 	async nextItem(): Promise<Item | undefined> {
 		const item = await this.#inner.nextItem();
@@ -180,6 +196,12 @@ export class Group {
 	/** The group's declared end in its track's timescale, or undefined until it finishes with one. */
 	get end(): bigint | undefined {
 		return this.#inner.end;
+	}
+
+	/** This reader's next frame index once the group ends, without consuming any headers. */
+	async finished(): Promise<number> {
+		await hooks.finishGroupRead(this.#inner);
+		return this.#index;
 	}
 
 	/**

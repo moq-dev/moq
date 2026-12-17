@@ -3,13 +3,14 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { AuthSession } from "../auth_session.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { AuthSession, Handle } from "../auth_session.ts";
+import { Held } from "../connection/tokens.ts";
+import { ProtocolViolation, SessionCode, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { encodeVarint, Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -921,6 +922,33 @@ test.each(VERSIONS)(
 		track.close();
 	},
 );
+
+test.each(VERSIONS)("%p: GROUP_FIN alone before END_OF_TRACK ends after the empty group", async (version) => {
+	const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+	const props = [...encodeVarint(0x40b74, version), 0];
+	const objects = Uint8Array.of(40, props.length, ...props, 0, 0, 0, 0, 0, 4);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	expect(hooks.subscriberEnd(track)).toEqual({ group: 8n, frame: 0 });
+	track.close();
+});
+
+test.each(VERSIONS)("%p: an opaque relay preserves GROUP_FIN beside an ordinary empty object", async (version) => {
+	const { subscriber, track } = await subscribeTrack({
+		version,
+		properties: { timescale: Timescale.MICRO },
+		subscription: withMax({ delay: { max: null }, ranges: [{ start: 7n }] }),
+	});
+	// A stock server forwards the properties verbatim. No SETUP option, media codec or end status.
+	const props = [...encodeVarint(0x40b72, version), 1, 2, 0];
+	const objects = Uint8Array.of(...encodeStamped([]), 0, 0, 0, 0, 0, props.length, ...props, 0, 0);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	const group = await track.ordered().nextGroup();
+	expect((await group?.readFrame())?.payload).toEqual(Uint8Array.of(42));
+	expect((await group?.readFrame())?.payload).toEqual(new Uint8Array(0));
+	expect(await group?.readFrame()).toBeUndefined();
+	expect(group?.end).toBe(8n);
+	track.close();
+});
 
 test.each(VERSIONS)(
 	"%p: a timed group whose first object misses its Group ID is refused, not the track",
@@ -2154,4 +2182,59 @@ test("a subscriber budget is not sent on moq-transport", async () => {
 	tolerant.close();
 	track.close();
 	peer.close();
+});
+
+function rotatedSubscriber() {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const handle = new Handle();
+	const auth = new AuthSession({
+		handle,
+		requests: true,
+		peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+	});
+	const held = new Held(handle, { url: new URL("https://example.com"), connection: "old" });
+	held.update(["new"], true);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true), auth });
+	return { pair, held, subscriber, auth };
+}
+
+test("a forwarded SUBSCRIBE refusal never answers a rotated credential", async () => {
+	for (const errorCode of [0x1, 0x4, 0x5]) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+		const peer = await nextStream(pair.client);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, VERSION);
+		expect(held.status("new")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await track.closed;
+		expect(held.status("new")?.verdict).toBeUndefined();
+		track.close();
+		auth.close();
+	}
+});
+
+test("a namespace renewal refusal answers only the credential sent on the update", async () => {
+	for (const [errorCode, code] of [
+		[0x4, SessionCode.MalformedAuthToken],
+		[0x5, SessionCode.Expired],
+	] as const) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const announced = subscriber.routes();
+		const peer = await acceptSubscribeNamespace(pair.client);
+		held.update(["replacement"], true);
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, VERSION);
+		expect(carried(update.parameters)).toBe("replacement");
+		expect(held.status("replacement")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await peer.reader.done();
+		expect(held.status("replacement")?.verdict).toMatchObject({ code });
+		announced.close();
+		auth.close();
+	}
 });

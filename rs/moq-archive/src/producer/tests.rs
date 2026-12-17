@@ -162,6 +162,34 @@ async fn end(store: &Store<Mock>, track: &str) -> Option<End> {
 	get(store, &key).await.map(|bytes| End::decode(&bytes).unwrap())
 }
 
+/// `Info::object_next` of each stored object of `track` in key order, checking against the real
+/// recording that none resumes past the next object's key or the track's clean end.
+async fn object_nexts(store: &Store<Mock>, track: &str) -> Vec<Position> {
+	let dir = format!("{}/", crate::path::encode_track(track).unwrap());
+	let info = Info::decode(&get(store, &format!("{dir}.info")).await.unwrap()).unwrap();
+	let mut nexts = Vec::new();
+	for key in keys(store).await {
+		let Some(name) = key.strip_prefix(&dir) else {
+			continue;
+		};
+		let layout::Name::Object(start) = layout::Name::parse(name).unwrap() else {
+			continue;
+		};
+		if let Some(&prev) = nexts.last() {
+			assert!(
+				prev <= Position::new(start.group, start.frame),
+				"{key} starts before {prev:?}"
+			);
+		}
+		nexts.push(info.object_next(&get(store, &key).await.unwrap()).unwrap());
+	}
+	let Some(End::Finish(at)) = end(store, track).await else {
+		panic!("{track} has no clean end");
+	};
+	assert!(nexts.iter().all(|next| *next <= Position::new(at.group, at.frame)));
+	nexts
+}
+
 async fn complete(store: &Store<Mock>) -> bool {
 	get(store, layout::BROADCAST_END).await.is_some()
 }
@@ -199,6 +227,10 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 	assert_eq!(
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 4001, frame: 0 }))
+	);
+	assert_eq!(
+		object_nexts(&store, "video").await,
+		[Position::new(1000, 2), Position::new(3000, 2), Position::new(4000, 2)]
 	);
 	assert!(complete(&store).await);
 }
@@ -381,6 +413,11 @@ async fn an_open_untimed_group_is_cut_at_each_flush() {
 	assert_eq!(end(&store, "data").await, Some(End::Finish(At { group: 1, frame: 0 })));
 	let info = Info::decode(&get(&store, "data/.info").await.unwrap()).unwrap();
 	assert_eq!(info.timescale, None);
+	// The head and its mid-group continuation; the group's end lands only in the end marker.
+	assert_eq!(
+		object_nexts(&store, "data").await,
+		[Position::new(0, 1), Position::new(0, 2)]
+	);
 }
 
 /// Without a flush due, an untimed group splits once its own run in an object lasts the duration

@@ -13,5 +13,5 @@ trap 'rm -rf "$out"' EXIT
     cat moq-rs/tests/doc_prelude.py
     bash ../doc/lib/samples.sh python ../doc/lib/py/index.md moq-rs/README.md moq-rs/docs/index.md
 } >"$out/samples.py"
-echo '{"pythonVersion": "3.10"}' >"$out/pyrightconfig.json"
+echo '{"pythonVersion": "3.11"}' >"$out/pyrightconfig.json"
 uv run --no-sync pyright --project "$out" "$out/samples.py"

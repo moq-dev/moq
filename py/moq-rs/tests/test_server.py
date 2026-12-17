@@ -131,7 +131,7 @@ async def test_client_reconnects_and_resumes_announcements():
                 f"https://{server.local_addr}",
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
-                # Fast retries so the test doesn't wait out the default 1s backoff.
+                # Fast retries so the test doesn't wait out the default backoff.
                 backoff=moq.Backoff(
                     initial=timedelta(milliseconds=50),
                     multiplier=2,

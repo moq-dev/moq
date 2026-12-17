@@ -5,16 +5,54 @@ description: See what is live on a relay, watch it change, read a group, and rea
 
 # Inspect a relay
 
-Every question here has two answers: a [`moq`](/bin/cli) verb that speaks MoQ
-with the session's own auth, and a `curl` against the relay's
-[HTTP endpoints](/bin/relay/http). The examples use the local dev relay from
-`just dev`; in production, swap in your relay's URL and add a `?jwt=` token.
+Use [`moq`](/bin/cli) with the session's own auth or query the relay's
+[HTTP endpoints](/bin/relay/http). For production, replace the local
+`just dev` URL and add a `?jwt=` token.
 
 | Question | MoQ | HTTP |
 | --- | --- | --- |
 | What is live? | `moq --connect <url>/<path> announced [prefix]` | `GET /announced/<path>` |
 | What changes? | `moq ... announced [prefix] \| cat` | (none) |
 | What is in a group? | `moq ... --broadcast <name> fetch <track>` | `GET /fetch/<path>/<name>/<track>` |
+| Is the media playable? | `moq ... --broadcast <name> export preflight` | (none) |
+
+## Check a broadcast
+
+```bash
+moq --connect http://localhost:4443/anon --broadcast demo/bbb.hang export preflight --window 10s
+```
+
+Save the single JSON report to share a diagnosis. An empty `failures` list
+means the checks passed. Otherwise the command exits nonzero and each failure
+names the layer, the rendition when applicable, and the evidence.
+
+The check follows the catalog throughout the window, including audio or
+video added after startup. The report covers the latest enabled renditions.
+If the final catalog lists audio or video but disables every rendition,
+the catalog check fails. When a publisher removes all its finished tracks
+during shutdown, the report keeps their measurements.
+
+`platform` names the host OS and each rendition lists the compiled `decoders`
+that accept its configuration. An empty list fails the codec check. This
+uses the native player's selection rules before probing a device. No decoder
+runs. A sync point is the first media frame of a group, so intra-refresh
+video needs no IDR.
+
+Each rendition reports time to first sync, longest sync interval, frame and
+byte counts, bitrate, cadence and timestamp steps. Time to first sync
+includes discovery and catalog subscription. Fields ending in `_us`
+use microseconds. Rates need two distinct timestamps and exclude the final
+frame, whose duration may still be unknown. Skew compares the furthest audio
+and video timestamps at the end of the run. A pause or delivery gap excludes
+that rendition from skew until media resumes. Gaps report the count and
+upper bound on missing time and restart timestamp continuity. [CLI limits](/bin/cli#reports-and-feedback)
+control which differences fail.
+
+`publisher.samples` holds the last two publisher reports used to grade
+[health](/concept/stats#health). Without a stats track, `publisher.verdict` is `unknown`
+and the media checks still run. A clean withdrawal of this publisher gives
+`unannounce: "clean"`. A publisher still live at the deadline gives
+`"not_observed"`, which passes.
 
 ## What is live
 

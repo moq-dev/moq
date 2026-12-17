@@ -40,12 +40,13 @@ pub(crate) fn build(tls: &rustls::ClientConfig, roots: &[std::path::PathBuf]) ->
 		.build())
 }
 
-/// Verify an HTTP server with its own roots, sharing only the dialer's client identity.
+/// Verify an HTTP server with its own roots, using the provider and client identity from the supplied TLS config.
 pub(crate) fn server_tls(
 	tls: &rustls::ClientConfig,
 	roots: &[std::path::PathBuf],
 ) -> anyhow::Result<rustls::ClientConfig> {
 	let mut config = moq_tokio::tls::Connect::default();
+	config.provider = Some(tls.crypto_provider().clone());
 	config.root = roots.to_vec();
 	let mut client = config.build().context("failed to build HTTP server trust")?;
 	// The mesh verifier, hostname override and pins do not apply to HTTP servers.
@@ -281,6 +282,7 @@ mod tests {
 			path
 		};
 		let mut config = moq_tokio::tls::Connect::default();
+		config.provider = Some(Arc::new(rind_rustls::default_provider()));
 		config.root = vec![write("mesh.pem", mesh.cert.pem())];
 		config.cert = Some(write("client.pem", identity.pem()));
 		config.key = Some(write(
@@ -304,6 +306,7 @@ mod tests {
 
 		// This is the regression: the mesh CA cannot authenticate the API server.
 		let tls = server_tls(&mesh_tls, std::slice::from_ref(&api_root)).unwrap();
+		assert!(Arc::ptr_eq(tls.crypto_provider(), mesh_tls.crypto_provider()));
 		let (ok, peer) = request(tls.clone(), server.clone(), "api.test").await;
 		assert!(ok, "API CA must be independent from mesh roots");
 		assert_eq!(peer.unwrap(), vec![identity.der().clone()]);

@@ -15,10 +15,6 @@ Steps:
 
 Public API: breaking in `kio` (lands in `phase = "breaking"`). Wire: none.
 
-## Required
-
-- [Add Park::poll and deprecate Park::hold in kio 0.7.x](/quest/0.22.x/kio-park-poll.md) - introduces `Park::poll` and migrates workspace callers
-
 ## Related
 
 - [#10810](https://github.com/moq-dev/moq/issues/10810)

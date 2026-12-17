@@ -81,7 +81,7 @@ struct Workload {
 /// A sender's congestion controller
 #[derive(Debug, Clone, Copy)]
 enum Congestion {
-	/// The default, BBR3
+	/// The default, KBR
 	Bbr,
 	/// No congestion window limit
 	Unlimited,

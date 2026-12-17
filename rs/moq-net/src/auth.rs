@@ -164,6 +164,8 @@ struct Attached {
 	issued: BTreeMap<u64, Grant>,
 	/// The limit and every issued grant.
 	scoped: tally::Tally,
+	#[cfg(feature = "_relay")]
+	changes: Option<crate::stats::Changes>,
 	/// The newest request-carried token granted, by its place in the order the peer
 	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
 	newest_request: u64,
@@ -297,6 +299,8 @@ impl Attached {
 			replied: false,
 			issued: BTreeMap::new(),
 			scoped: tally::Tally::default(),
+			#[cfg(feature = "_relay")]
+			changes: None,
 			newest_request: 0,
 			limited: false,
 			epoch: 0,
@@ -405,6 +409,10 @@ impl Attached {
 		if self.limited != limited || (limited && changed) {
 			self.limited = limited;
 			self.epoch += 1;
+			#[cfg(feature = "_relay")]
+			if let Some(changes) = &self.changes {
+				changes.notify();
+			}
 		}
 	}
 
@@ -814,6 +822,7 @@ pub(crate) struct Link {
 
 /// Removes a session from its handle once nothing holds its [`Link`].
 struct Detach {
+	bindings: crate::origin::Bindings,
 	state: kio::Shared<State>,
 	id: u64,
 	/// Route tokens, indexed only while at least one naming request holds them. Kept out of
@@ -975,12 +984,17 @@ impl Link {
 		Ok(Self {
 			handle: handle.clone(),
 			attached: std::sync::Arc::new(Detach {
+				bindings: Default::default(),
 				state: handle.state.clone(),
 				id,
 				request_tokens: Default::default(),
 				session_tokens: Default::default(),
 			}),
 		})
+	}
+
+	pub(crate) fn bindings(&self) -> &crate::origin::Bindings {
+		&self.attached.bindings
 	}
 
 	/// The handle this session is built on.
@@ -994,6 +1008,16 @@ impl Link {
 
 	pub(crate) fn id(&self) -> u64 {
 		self.attached.id
+	}
+
+	#[cfg(feature = "_relay")]
+	pub(crate) fn observe(&self, changes: crate::stats::Changes) {
+		self.with(|link| link.changes = Some(changes));
+	}
+
+	#[cfg(feature = "_relay")]
+	pub(crate) fn scope(&self) -> Option<Grant> {
+		self.read(|link, _| link.limited.then(|| link.scoped.union()))
 	}
 
 	/// Run `f` on this session's side of the handle.
@@ -1353,12 +1377,11 @@ impl Link {
 					_ => Poll::Ready(()),
 				}
 			}));
-			let Some(link) = guard.links.get_mut(&id) else {
-				return Poll::Ready(None);
-			};
-			if link.closed.is_some() {
+			// A mutable borrow publishes a change. A closed link stays closed on every poll.
+			if guard.links.get(&id).is_none_or(|link| link.closed.is_some()) {
 				return Poll::Ready(None);
 			}
+			let link = guard.links.get_mut(&id).expect("checked under the same lock");
 			let token = link.opening.pop_front().expect("checked non-empty");
 			// Withdrawn or ended before its stream opened: nothing to present.
 			if let Some(slot) = link.slots.get_mut(&token)
@@ -2956,14 +2979,65 @@ impl Drop for Waiting {
 }
 
 /// Which part of a [`Permit`] a [`Gate`] watches.
+#[derive(Clone)]
 enum Part {
+	// A direct subscriber cannot infer the source from the alias. The peer
+	// enforces its own grant. Our limit on what it can publish still applies.
+	Direct,
+	// The peer granted us publication at the requested path. Its own read
+	// permission must cover the source selected for this particular request.
+	Unlisted {
+		source: crate::Path,
+		_binding: std::sync::Arc<crate::origin::Binding>,
+	},
 	/// The peer's grant and the scope both.
 	Both,
 	/// The peer's grant, and the scope once the announce that stood in for it closes.
 	Announced(kio::Consumer<()>),
 }
 
+/// The authority of a subscription a joining FETCH must retain, even if
+/// the alias has since been replaced.
+#[derive(Clone)]
+pub(crate) struct Publication(crate::Path, Part);
+
+impl Publication {
+	pub(crate) fn gate(self, handle: Link) -> Gate {
+		let mut gate = Gate::new(handle, self.0, Direction::Publish);
+		gate.part = self.1;
+		gate.within_limit = gate.handle.within_limit(gate.direction, gate.limit_path());
+		gate
+	}
+}
+
 impl Gate {
+	pub(crate) fn publication(&self) -> Publication {
+		Publication(self.path.clone(), self.part.clone())
+	}
+
+	pub(crate) fn direct(handle: Link, path: crate::Path) -> Self {
+		Self {
+			part: Part::Direct,
+			..Self::new(handle, path, Direction::Subscribe)
+		}
+	}
+
+	pub(crate) fn select(&mut self, source: crate::Path, binding: std::sync::Arc<crate::origin::Binding>) {
+		self.within_limit = self.handle.within_limit(self.direction, source.as_str());
+		self.part = Part::Unlisted {
+			source,
+			_binding: binding,
+		};
+		self.epoch = 0;
+	}
+
+	fn limit_path(&self) -> &str {
+		match &self.part {
+			Part::Unlisted { source, .. } => source.as_str(),
+			_ => self.path.as_str(),
+		}
+	}
+
 	pub(crate) fn new(handle: Link, path: crate::Path, direction: Direction) -> Self {
 		let within_limit = handle.within_limit(direction, path.as_str());
 		Self {
@@ -2984,7 +3058,12 @@ impl Gate {
 	/// the [background](Link::verify_background): `None`. So does one where tokens decide
 	/// nothing, or whose token nothing can verify, to be judged as a tokenless one. Otherwise
 	/// the request waits on the returned verdict, holding `hold`, then [`admit`](Self::admit)s it.
-	pub(crate) fn present(&self, token: crate::setup::Token, hold: Option<Hold>) -> Option<RequestVerdict> {
+	pub(crate) fn present(
+		&self,
+		token: crate::setup::Token,
+		hold: Option<Hold>,
+		resolving: bool,
+	) -> Option<RequestVerdict> {
 		debug_assert!(
 			matches!(self.direction, Direction::Publish),
 			"only a request for what we publish carries a session token"
@@ -2992,7 +3071,7 @@ impl Gate {
 		if !self.token_decides() {
 			return None;
 		}
-		if self.allows() {
+		if !resolving && self.allows() {
 			self.handle.verify_background(token);
 			return None;
 		}
@@ -3004,7 +3083,7 @@ impl Gate {
 	/// [`present`](Self::present): admitted once the scope covers it, a grant having joined it,
 	/// and otherwise refused with the token's refusal, or as a tokenless request would be.
 	pub(crate) fn admit(&mut self, answer: std::result::Result<Grant, Refusal>) -> std::result::Result<(), Refusal> {
-		self.within_limit = self.handle.within_limit(self.direction, self.path.as_str());
+		self.within_limit = self.handle.within_limit(self.direction, self.limit_path());
 		if self.allows() {
 			return Ok(());
 		}
@@ -3023,10 +3102,8 @@ impl Gate {
 	/// Start another request under this session gate, without inheriting a request token.
 	pub(crate) fn unnamed(&self) -> Self {
 		let mut gate = Self::new(self.handle.clone(), self.path.clone(), self.direction);
-		gate.part = match &self.part {
-			Part::Both => Part::Both,
-			Part::Announced(live) => Part::Announced(live.clone()),
-		};
+		gate.part = self.part.clone();
+		gate.within_limit = gate.handle.within_limit(gate.direction, gate.limit_path());
 		gate
 	}
 
@@ -3050,13 +3127,13 @@ impl Gate {
 	/// Whether the session allows the path right now.
 	pub(crate) fn allows(&self) -> bool {
 		let path = self.path.as_str();
-		self.handle.within_grant(self.direction, path)
+		(matches!(self.part, Part::Direct) || self.handle.within_grant(self.direction, path))
 			&& match &self.part {
-				Part::Both => match &self.token {
+				Part::Both | Part::Direct | Part::Unlisted { .. } => match &self.token {
 					Some(token) => {
 						let token = token.held();
 						match self.direction {
-							Direction::Publish => token.grant.subscribe.matches(path),
+							Direction::Publish => token.grant.subscribe.matches(self.limit_path()),
 							Direction::Subscribe => token.grant.publish.matches(path),
 						}
 					}
@@ -3178,7 +3255,7 @@ impl Gate {
 		if let Some(token) = &self.token {
 			let token = token.held();
 			self.within_limit = match self.direction {
-				Direction::Publish => token.grant.subscribe.matches(path),
+				Direction::Publish => token.grant.subscribe.matches(self.limit_path()),
 				Direction::Subscribe => token.grant.publish.matches(path),
 			};
 			if !self.within_limit {
@@ -3190,10 +3267,10 @@ impl Gate {
 			self.epoch = link.epoch;
 			let (grant, limit) = link.parts(self.direction);
 			if self.token.is_none() {
-				self.within_limit = limit.is_none_or(|c| c.members.matches(path));
+				self.within_limit = limit.is_none_or(|c| c.members.matches(self.limit_path()));
 			}
-			if grant.is_some_and(|c| !c.members.matches(path))
-				|| (matches!(self.part, Part::Both) && !self.within_limit)
+			if (!matches!(self.part, Part::Direct) && grant.is_some_and(|c| !c.members.matches(path)))
+				|| (!matches!(self.part, Part::Announced(_)) && !self.within_limit)
 			{
 				return Poll::Ready(());
 			}

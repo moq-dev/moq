@@ -19,6 +19,7 @@ import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import type { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
@@ -643,6 +644,18 @@ export type Recv =
 	 */
 	| { kind: "error"; error: Error; refused?: true };
 
+/**
+ * A track's spans as one group it holds sees them, in raw counts of the track's timescale (a key on
+ * a scale-less track). Each check throws `TimestampMismatch`, or returns the commit to run once
+ * every track the group joined accepted the write. Mirrors the Rust `track::Neighbors`.
+ */
+export interface GroupSpans {
+	/** Check frame 0 at `start`: past the span below and before the start above. */
+	admit: (start: bigint) => () => void;
+	/** Check that the group reaches `next`, past a frame or at its end, without passing the start above. */
+	reach: (next: bigint) => () => void;
+}
+
 /** A package-internal frame read as the group stores it. */
 export interface ReadGroupFrame {
 	/** The frame's index within the group. */
@@ -816,6 +829,15 @@ export interface Land {
 	delivered?: Delivered;
 }
 
+/** Where the track's own publisher starts a range. Mirrors Rust `SourceStart`. */
+export type SourceStart =
+	// No group starts inside a whole group's span.
+	| { kind: "empty" }
+	// A key the reader is told of even below the first group held.
+	| { kind: "named"; at: bigint }
+	// No earlier than the end of an overlapping span. A fill handler can restore from there.
+	| { kind: "at"; floor: bigint; first?: bigint };
+
 /**
  * The reads a resumed {@link Subscriber} delegates: it reads its routes' copies rather than a
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
@@ -897,6 +919,12 @@ export interface ResumeSource {
 	latest(): bigint | undefined;
 	/** The serving copy's declared start, raised to its cursor floor, or `"pending"` until resolved. */
 	start(): bigint | "pending" | undefined;
+	/** Whether the serving copy belongs to the track's own publisher. */
+	readsSource(): boolean;
+	/** Where that publisher starts a range on the serving copy. */
+	sourceRangeStart(range: Resolved, reach: bigint): SourceStart;
+	/** Revisit drops on the serving copy after delivery widens. */
+	rescanDrops(): void;
 	/** Whether the serving copy places ranges as its publisher would; see `hooks.placesAsUpstream`. */
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
@@ -1100,6 +1128,8 @@ interface Hooks {
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
+	/** Notify subscribers of a clean feed end while keeping the copy available for recovery. */
+	finishReaders: (producer: Producer) => void;
 	/**
 	 * End a wire subscription's copy cleanly without declaring an end, for a session closed
 	 * locally: a dead route, not finished content, so a resumed reader's replacement route
@@ -1158,6 +1188,8 @@ interface Hooks {
 	 * Returns the runs recorded. Mirrors the Rust `give_up`; assigned by `track.ts`.
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
+	/** Record a legacy gap after its subscription ended its own writers. */
+	legacyGap: (producer: Producer, start: bigint, end: bigint) => void;
 	/**
 	 * A skip received from upstream, as `Requests.skipGroups` but superseding each cached copy
 	 * that has not finished the original group, returning the keys of those that did, which the
@@ -1339,8 +1371,8 @@ interface Hooks {
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.
 	 */
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
-	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
-	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/** The largest wire object a producer's cache holds, read without subscribing; assigned by `track.ts`. */
+	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
 	/** Snapshot the publisher’s edge and read its cache without making a live request. */
 	fetchState: (producer: Producer) => FetchState;
 	/**
@@ -1400,6 +1432,12 @@ interface Hooks {
 	 * the upstream START that resolves it has yet to arrive; assigned by `track.ts`.
 	 */
 	sourceStart: (subscriber: Subscriber) => bigint | "pending" | undefined;
+	/** Whether this reader reads the track's own publisher, whose cache can answer for the source. */
+	readsSource: (subscriber: Subscriber) => boolean;
+	/** Where the source starts a range for a reader told of its misses from `reach`. */
+	sourceRangeStart: (subscriber: Subscriber, range: Resolved, reach: bigint) => SourceStart;
+	/** Revisit held drops that delivery now owes below its previous start. */
+	rescanDrops: (subscriber: Subscriber) => void;
 	/**
 	 * Whether the copy the subscriber reads places a range only where its publisher would, from
 	 * that publisher's answer for it or groups proving it, so `servingResolvedKeys` needs no other
@@ -1673,8 +1711,8 @@ interface Hooks {
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
-	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
-	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * The last Object ID through frame `index` of the group cached at `key`, including GROUP_FIN
+	 * after the final frame. Read directly from {@link cachedGroup}'s copy without mirroring it:
 	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
 	 * prove it.
 	 */
@@ -1840,9 +1878,9 @@ interface Hooks {
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
-	 * The moq-timestamp Object ID of a group's last frame at `timescale`: a copy without frame 0
+	 * The group's last Object ID including GROUP_FIN at `timescale`: a copy without frame 0
 	 * answers its last timestamp's offset from the start, which the ID is never below. Undefined
-	 * before any frame. Assigned by `group.ts`.
+	 * before any object. Assigned by `group.ts`.
 	 */
 	groupLastTimedId: (group: GroupProducer, timescale: Timescale) => bigint | undefined;
 	/**
@@ -1851,19 +1889,15 @@ interface Hooks {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
-	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	/** As {@link cachedTimedId}, read from the group itself. Assigned by `group.ts`. */
 	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
 	 */
 	limitGroup: (group: GroupProducer, frames: number) => void;
-	/**
-	 * Check a group's first frame against a track it joined before the frame lands. `admit`
-	 * throws `TimestampMismatch` on a rewind, or returns the commit to run once every track
-	 * the group joined accepted it.
-	 */
-	admitGroupStart: (group: GroupProducer, admit: (start: Timestamp) => () => void) => void;
+	/** Check a group's frames and end against the spans of a track it joined; assigned by `group.ts`. */
+	spanGroup: (group: GroupProducer, spans: GroupSpans) => void;
 	/** Call `fn` as a group aborts, before its readers can look; assigned by `group.ts`. */
 	onGroupAbort: (group: GroupProducer, fn: (error: Error) => void) => void;
 	/**
@@ -1891,6 +1925,8 @@ interface Hooks {
 	groupClosed: (group: GroupConsumer) => GetPromise<Error | null>;
 	/** Settles once the group's producer closes it, read or not: when its {@link GroupConsumer.end} is known. Assigned by `group.ts`. */
 	groupFinished: (group: GroupConsumer) => GetPromise<Error | null>;
+	/** Wait for the logical group through route changes, leaving unread headers in place. */
+	finishGroupRead: (group: GroupConsumer) => Promise<void>;
 	/** Settles once the reader releases the group (`close` or an abort), however far it read. */
 	groupReleased: (group: GroupConsumer) => Promise<void>;
 	/** Whether a group reader still reads the copy it was mirrored from, not one its recovery moved it to. */

@@ -2,6 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use moq_net::path::Relative;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -55,8 +56,7 @@ pub struct Config {
 	/// `"."` when the output is published at `<source>/transcode.hang`. When
 	/// set, the derivative catalog references the source renditions (all video
 	/// and audio) through this path so players fetch them from the source
-	/// directly. Only rungs with demand subscribe to the source media. `None` omits
-	/// them from the derivative catalog.
+	/// directly. `None` omits them from the derivative catalog.
 	pub source: Option<Relative>,
 
 	/// The source decoder.
@@ -77,6 +77,14 @@ pub struct Config {
 	/// device shared with other work reaches sooner, so past the budget an encoder waits for
 	/// one to close instead. The default sets no budget.
 	pub sessions: Sessions,
+
+	/// How long each audio or video rung keeps encoding after live demand ends.
+	/// Returning demand reuses the session. After expiry the rung finishes its
+	/// open group, aborting it after eight seconds without a decoded frame.
+	/// Either way it releases the encoder and its share of the source decode.
+	/// [`crate::active::Rendition::frames`] includes video encoded while idle.
+	/// Defaults to zero and is ignored when [`Self::sessions`] sets a budget.
+	pub linger: Duration,
 }
 
 /// Which implementation decodes the source, and on what hardware.
@@ -116,6 +124,14 @@ pub struct Encoder {
 }
 
 impl Config {
+	pub(crate) fn effective_linger(&self) -> Duration {
+		if self.sessions.is_set() {
+			Duration::ZERO
+		} else {
+			self.linger
+		}
+	}
+
 	/// The source decoder: the configured implementation and device,
 	/// delivering frames where the resize expects them, at native size.
 	pub(crate) fn decoder(&self) -> moq_video::decode::Config {
@@ -168,7 +184,7 @@ impl Sessions {
 	}
 
 	/// Whether a budget is set.
-	pub(crate) fn is_set(&self) -> bool {
+	fn is_set(&self) -> bool {
 		self.0.is_some()
 	}
 

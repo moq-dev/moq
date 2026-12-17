@@ -228,12 +228,14 @@ An open Track Stream registers demand on the Track until the subscriber closes i
 
 ### Tracks {#tracks-stream}
 Subscriber sends `TRACKS` to discover a Broadcast's publisher-produced Tracks (not on-demand tracks; listing never creates tracks).
-Publisher replies with `TRACKS_ADD`, `TRACKS_REMOVE` (unlisted without finishing), `TRACKS_FINISH` (publisher declared track end), and exactly one `SYNCED`, then FINs when the Broadcast ends (a FIN before `SYNCED` means the Broadcast already ended).
+Publisher replies with `TRACKS_ADD`, `TRACKS_REMOVE` (unlisted without finishing), `TRACKS_FINISH` (publisher declared track end), and an initial `SYNCED`, then FINs when the Broadcast ends (a FIN before `SYNCED` means the Broadcast already ended).
 
 - `SYNCED` means the subscriber holds the complete list: every Track listed once the publisher's listing is complete, and still listed, precedes it; later changes MAY precede it but MUST NOT postpone it indefinitely. A publisher with no upstream listing is complete at once; a relay listing its upstream's Tracks is complete only on that upstream's `SYNCED`, and forwards `REMOVE` vs `FINISH` as received. An upstream that never signals completion (such as a `moq-transport` peer) offers no complete list: a relay listing one's Tracks is complete at once with those it already knows, and later ones arrive as live changes.
+- Track Resync is negotiated only if both endpoints send the empty Track Resync Setup Parameter. A nonempty value MUST close the session with `PROTOCOL_VIOLATION`.
+- With Track Resync, a publisher losing completeness after `SYNCED` MUST send `TRACKS_INCOMPLETE` before reconciliation changes, including when waiting for a replacement or receiving an upstream `TRACKS_INCOMPLETE`. The listing and subscriptions stay open. Retain listed names, apply changes as usual, and send another `SYNCED` only once the replacement inventory has been reconciled, including withdrawals. Without Track Resync, send only the initial `SYNCED` and ordinary changes.
 - Publishers MUST reset with `NOT_FOUND` if the matching claim is a shorter prefix (claims assert capability, not inventory).
 - Publishers MAY coalesce changes before sending and MAY reset older duplicate Tracks Streams for the same Broadcast with `CANCELLED`; subscribers SHOULD hold at most one per Broadcast and MAY skip the Track Stream for tracks learned from `TRACKS_ADD`.
-- Duplicate `TRACKS_ADD`, removing an unlisted `(Kind, Track Name)`, a second `SYNCED`, or unknown type/kind MUST close the session with `PROTOCOL_VIOLATION`.
+- Duplicate `TRACKS_ADD`, removing an unlisted `(Kind, Track Name)`, `TRACKS_INCOMPLETE` without negotiation or while incomplete, `SYNCED` while complete, or unknown type/kind MUST close the session with `PROTOCOL_VIOLATION`.
 
 ### Datagrams Stream {#datagrams-stream}
 Subscriber opens stream `0x9` and sends `DATAGRAMS` (with a `Subscribe ID` from the same session-wide space as `SUBSCRIBE`), plus optional `DATAGRAMS_UPDATE` priority updates.
@@ -488,6 +490,7 @@ Setup Parameter {
 | `0x5` | [Node ID](#node-id-parameter) | `Node ID (..)` | Routing node |
 | `0x6` | [Implementation](#implementation-parameter) | `Tokens (s)` | Either |
 | `0x7` | [Token](#token-parameter) | `Token (b)` | Client |
+| `0x8` | [Track Resync](#tracks-stream) | Empty | Either |
 
 #### Probe Parameter {#probe-parameter}
 `0` = None (default), `1` = Report, `2` = Increase ({{probe}}); values `> 2` are treated as `Increase`.
@@ -755,6 +758,14 @@ TRACKS_FINISH Message {
   Message Length (i),
   Kind (i),
   Track Name (s),
+}
+~~~
+
+#### TRACKS_INCOMPLETE {#tracks-incomplete}
+~~~
+TRACKS_INCOMPLETE Message {
+  Type (i) = 0x5,
+  Message Length (i) = 0,
 }
 ~~~
 
@@ -1048,8 +1059,9 @@ FRAME Message {
 Frame 0, the first `FRAME` of a stream from `Frame Start` 0, carries none: its timestamp is the Group Start.
 The first `FRAME` of a stream from a later `Frame Start` carries an unsigned delta from the Group Start, and every other `FRAME` an unsigned delta from the prior `FRAME`'s timestamp on this stream: a Group's timestamps never decrease, so a publisher MUST NOT write a frame below its predecessor.
 A receiver treats a delta that leaves the timestamp range as malformed.
-When compressed, receivers MUST check `Inflated Size` against resource limits before inflating and treat any mismatching inflated length as malformed.
-A receiver MAY inflate a payload incrementally, and MUST treat it as malformed as soon as its output passes `Inflated Size`, without inflating the rest.
+When compressed, receivers MUST check `Inflated Size` against resource limits before inflating.
+If the inflated length differs, the receiver MUST abandon the Group and reset its Group Stream with `WRONG_SIZE` (`0x37`) if still open.
+A receiver MAY inflate a payload incrementally, and MUST stop as soon as its output passes `Inflated Size`, without inflating the rest.
 On a [metadata subscription](#metadata)'s Group Stream, a `FRAME` carries no `Inflated Size` and no `Payload`, and its `Payload Length` is the inflated size + 1, so an empty frame still reads `1` and `GROUP_END` keeps `0`.
 
 ### GROUP_END {#group-end}
@@ -1108,6 +1120,7 @@ This document has no IANA actions.
 
 - Added session codes `TOO_MANY_REQUESTS` (`0x7`), `MALFORMED_AUTH_TOKEN` (`0x16`), `EXPIRED_AUTH_TOKEN` (`0x18`), and `NOT_SUPPORTED` (`0x30`); removed `KEY_VALUE_FORMATTING_ERROR` (`0x6`).
 - Removed `NO_CAPACITY` and re-resolution; every refusal is terminal.
+- An inflated length mismatch resets the Group Stream with `WRONG_SIZE` (`0x37`).
 - Relays reset streams with `UNROUTABLE` when an upstream serving session ends.
 
 ### Authorization {#changelog-07-auth}
@@ -1129,6 +1142,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
+- Added the Track Resync Setup Parameter (`0x8`) to negotiate `TRACKS_INCOMPLETE` and subsequent `SYNCED` on Tracks Streams.
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, optional `Publisher Max Age`, scale-less `Timescale = 0`, `SUBSCRIBE_UPDATE.Wanted Start`, and the `NOT_SUPPORTED` stream error.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61` on timed Tracks; `2^64 - 1` reserved on all Tracks) and added `GROUP_END` (`Payload Length = 0` + `End Delta`) with non-overlapping `[start, End)` spans; every Group holds at least frame 0.
 - Replaced `SUBSCRIBE` bounds and the Fetch Stream (`0x3`) with composable multi-Range Anchors (`None`, `Time`, `Position`, `Live`, `Joined`), per-Range `Subscriber Priority`/`Group Order` (retuned via `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), and `SUBSCRIBE.Meta` for payload-free metadata subscriptions; Subscribe Streams stay open until subscriber FIN (an immediate FIN after `SUBSCRIBE` serves bounded Ranges in one round trip).

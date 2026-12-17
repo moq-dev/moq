@@ -3,7 +3,7 @@
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, and `cross` lints for both from any host.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by. A
@@ -11,7 +11,7 @@
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -101,8 +101,8 @@ select_packages() {
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
         [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
-        # The gate's Send-depth proof of moq-net's session driver is this script.
-        sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # Both checks run when moq-net is selected.
+        sed -nE 's#^sh/rs/(send-depth|net-tree)\.sh$#moq-net#p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
@@ -373,7 +373,7 @@ case "$action" in
     fix)
         just rs fix "${flags[@]}"
         ;;
-    test)
+    test | sweep)
         # One build for every selection: the whole workspace with the full
         # build's features, narrowed only in which tests run. Cargo names features
         # of selected crates alone, so a selection's dependencies otherwise
@@ -385,7 +385,7 @@ case "$action" in
         build=("${workspace[@]}")
         # moq-gst links GStreamer via pkg-config, which a host outside the dev
         # shell may lack; it adds no feature to any other crate.
-        wants moq-gst || build+=(--exclude moq-gst)
+        if [[ "$action" == sweep ]] || ! wants moq-gst; then build+=(--exclude moq-gst); fi
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
@@ -407,6 +407,16 @@ case "$action" in
             [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
         done
         build+=(--features "${features[*]}")
+        if [[ "$action" == sweep ]]; then
+            sim=$(python3 sh/rs/sweep.py)
+            # Keep both schedules and every reproducer in the log even on failure.
+            status=0
+            for schedule in random pct; do
+                echo "rs: KIO_SIM_SCHEDULE=$schedule KIO_SIM_PROBE=1"
+                KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test "${build[@]}" --no-fail-fast -E "$sim" || status=1
+            done
+            exit "$status"
+        fi
         run=()
         if [[ "$packages" != ALL ]]; then
             filter=

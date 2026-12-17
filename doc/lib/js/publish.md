@@ -234,6 +234,10 @@ const audioCapture = new Publish.Audio.Capture({ source: audioSource });
 new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: true });
 ```
 
+For a [custom preview](/lib/js/watch#custom-rendering),
+`Publish.latestFrame(effect, capture.out.frames)` follows capture changes
+and closes each borrowed picture when replaced or when the effect ends.
+
 Standalone components start enabled unless you pass `enabled: false` (or a
 signal). An enabled camera or microphone prompts for permission on
 construction, and a screen source must be built inside the user gesture that

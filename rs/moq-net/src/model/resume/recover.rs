@@ -7,7 +7,7 @@ use super::*;
 pub(in super::super) struct Recover {
 	pub(super) key: u64,
 	/// The reader it was handed out to, followed onto each new route; `None` for a fetch.
-	pub(super) reader: Option<Weak<Mutex<Reader>>>,
+	pub(super) reader: Option<Weak<ReaderLock>>,
 	/// The route, watched for [`Self::wants`]: every read of the group that parks asks it
 	/// whether the route moved past [`Self::generation`]. Moving that generation any other
 	/// way resets the watch, or a read would skip the move.
@@ -26,7 +26,7 @@ pub(in super::super) struct Recover {
 	/// A fetch's logical track, held while the group is read. A fetch is no subscription,
 	/// so without it the last subscriber leaving parks the track, dropping the copy that
 	/// still feeds an open group, and the rest of the group never comes.
-	pub(super) logical: Option<kio::Consumer<track::TrackState>>,
+	pub(super) logical: Option<kio::Consumer<track::RoutedState>>,
 	/// A fetch of the rest of the group from the serving route, by its generation.
 	pub(super) fetch: Option<(u64, Fetch)>,
 	/// For a fetched group, the route's [`news`](Route::news) when it last asked that route:
@@ -243,7 +243,7 @@ impl Recover {
 		if let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) {
 			let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 			reader.sync(waiter);
-			self.priority = track::Policy::of(reader.mirrored.ranges.values()).priority;
+			self.priority = reader.mirrored.policy().priority;
 		}
 		loop {
 			let (generation, serving, end, moves, staged, news) = {

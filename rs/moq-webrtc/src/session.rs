@@ -17,9 +17,8 @@ use kio::clock::Instant;
 
 use str0m::{Candidate, Event, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 
-use crate::egress::{EgressClock, EgressSource, Format, WriteRequest};
+use crate::egress::{EgressClock, EgressSource, Format, Group, WriteRequest, Writes};
 use crate::rate::{self, Meter};
 use crate::{Error, Result, codec};
 
@@ -102,7 +101,7 @@ pub struct Session {
 	/// Egress write requests. `Some` only for [`MediaRole::Egress`]
 	/// sessions; pumps send frames here, the main loop forwards them into
 	/// str0m's [`Writer`](str0m::media::Writer).
-	writes_rx: Option<mpsc::Receiver<WriteRequest>>,
+	writes_rx: Option<Writes>,
 	/// Where an egress source's catalog stands.
 	catalog: Catalog,
 	/// Rebases each ingested track's raw RTP timestamps onto one session
@@ -121,9 +120,9 @@ pub struct Session {
 impl Session {
 	/// Convenience for the ingest case (WHIP server, WHEP client). The socket's
 	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>) -> Result<Self> {
+	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>, raw_packets: bool) -> Result<Self> {
 		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
 			role: MediaRole::Ingest(sink),
 			opened_media: HashSet::new(),
 			writes_rx: None,
@@ -137,11 +136,11 @@ impl Session {
 
 	/// Convenience for the egress case (WHEP server, WHIP client). The socket's
 	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource) -> Result<Self> {
+	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource, raw_packets: bool) -> Result<Self> {
 		let writes_rx = source.take_writes();
 		let catalog_end = source.take_catalog_end();
 		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
 			role: MediaRole::Egress(Box::new(source)),
 			opened_media: HashSet::new(),
 			writes_rx: Some(writes_rx),
@@ -153,6 +152,11 @@ impl Session {
 		})
 	}
 
+	/// Pace a viewer, including str0m's autonomous repairs.
+	pub(crate) fn pace(&mut self, limit: moq_net::bandwidth::Limit) {
+		self.agent.egress = Some(Box::new(rate::Egress::new(limit, Instant::now())));
+	}
+
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
 	/// publisher under it with REMB on every video line that negotiated it.
 	pub(crate) fn with_rate(mut self, mut limit: moq_net::bandwidth::Limit) -> Self {
@@ -160,6 +164,7 @@ impl Session {
 		let cap = limit.get();
 		self.rate = Some(IngestRate {
 			meter: Meter::new(cap, Instant::now()),
+			history: rate::History::default(),
 			limit,
 			remb: Vec::new(),
 			next_remb: Instant::now(),
@@ -185,8 +190,15 @@ impl Session {
 	pub async fn run(&mut self) -> Result<()> {
 		loop {
 			let remb_at = self.rate.as_ref().and_then(IngestRate::remb_at);
+			if let Some(egress) = &mut self.agent.egress
+				&& let Some(req) = egress.take_ready_audio(Instant::now())
+			{
+				self.write(req)?;
+			}
+			let audio = self.agent.egress.as_ref().is_none_or(|e| e.audio_idle());
+			let video = self.agent.egress.as_ref().is_none_or(|e| !e.pending());
 			tokio::select! {
-				// Egress writes get drained promptly; `Agent::next` is cancel safe.
+				// Egress writes get drained promptly; `Agent::drive` is cancel safe.
 				biased;
 
 				// A failed catalog, as every subscription fails once the source's route dies,
@@ -208,13 +220,25 @@ impl Session {
 
 				req = async {
 					match self.writes_rx.as_mut() {
-						Some(rx) => rx.recv().await,
+						Some(rx) => rx.recv(video).await,
 						None => std::future::pending::<Option<WriteRequest>>().await,
 					}
-				} => match req {
+				}, if audio => match req {
 					Some(req) => {
-						let wallclock = self.egress_clock.wallclock(req.time, Instant::now());
-						crate::egress::dispatch(&mut self.agent.rtc_mut(), req, wallclock);
+						if let Some(egress) = &mut self.agent.egress {
+							match req.group {
+								Group::Audio { .. } => {
+									egress.offer_audio(req, Instant::now());
+									continue;
+								}
+								Group::Video { start } => {
+									if !egress.admit(req.mid, start, req.payload.len(), Instant::now()) {
+										continue;
+									}
+								}
+							}
+						}
+						self.write(req)?;
 					}
 					// The catalog ended and every pump has written its last frame: close once
 					// str0m has sent them, so the peer learns at once that the broadcast is over.
@@ -245,9 +269,10 @@ impl Session {
 					}
 				} => self.send_remb(),
 
-				event = self.agent.next() => match event {
-					Ok(Event::Closed) => return Ok(()),
-					Ok(event) => {
+				event = self.agent.drive() => match event {
+					Ok(None) => continue,
+					Ok(Some(Event::Closed)) => return Ok(()),
+					Ok(Some(event)) => {
 						self.handle_event(event)?;
 						self.settle()?;
 					}
@@ -261,9 +286,30 @@ impl Session {
 					}
 					Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
 					Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
+					Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 				},
 			}
 		}
+	}
+
+	fn write(&mut self, req: WriteRequest) -> Result<()> {
+		let wallclock = self.egress_clock.wallclock(req.time, Instant::now());
+		let accepted = crate::egress::dispatch(&mut self.agent.rtc_mut(), &req, wallclock);
+		if self.agent.egress.is_some() {
+			// The guard drains all primary packets synchronously, before another
+			// frame of this kind can enter str0m or the socket can send any of them.
+			self.agent
+				.rtc_mut()
+				.handle_input(str0m::Input::Timeout(Instant::now().into_std()))
+				.map_err(Error::rtc)?;
+			if let Some(egress) = &mut self.agent.egress {
+				egress.packetized(req.group, accepted.then_some(req.charge));
+			}
+		} else if accepted {
+			let (bill, bytes) = req.charge;
+			bill.deliver(bytes);
+		}
+		Ok(())
 	}
 
 	/// Once the catalog ended and the peer connected, open the negotiated lines and stop the
@@ -290,18 +336,24 @@ impl Session {
 				tracing::debug!(?state, "ice state");
 			}
 			Event::MediaAdded(added) => self.handle_media(added.mid)?,
+			Event::RawPacket(packet) => {
+				// str0m reports authenticated payload after removing padding, before
+				// depacketization. Incomplete frames count and empty BWE probes do not.
+				if let Some(rate) = &mut self.rate
+					&& let str0m::rtp::RawPacket::RtpRx(header, data) = *packet
+					&& let Err(cap) = self
+						.agent
+						.charge_ingress(&mut rate.history, &mut rate.meter, &header, &data)
+				{
+					return Err(Error::RateLimited { cap: cap.rate });
+				}
+			}
 			Event::MediaData(data) => {
 				// `ingest_clock` and `role` are disjoint fields, so the borrow checker lets
 				// us rebase the (random, per-track) RTP base and feed the sink in one
 				// block; egress sessions never get here so the clock stays untouched.
 				if let MediaRole::Ingest(sink) = &mut self.role {
 					let arrival = Instant::from_std(data.network_time);
-					if let Some(rate) = &mut self.rate
-						&& let Err(cap) = rate.meter.charge(data.data.len(), arrival, Instant::now())
-					{
-						tracing::warn!(cap = cap.rate.as_bps(), "ingest exceeded its cap plus burst; closing");
-						return Err(Error::RateLimited { cap: cap.rate });
-					}
 					// Ordered on the line's own RTP time: the session timeline keeps each line
 					// strictly increasing, which would hide a late frame.
 					let media_us = media_time_to_micros(&data.time);
@@ -438,12 +490,15 @@ impl Session {
 			return;
 		};
 		rate.next_remb = Instant::now().saturating_add(REMB_INTERVAL);
-		// A REMB ceiling holds until the next one replaces it, so a lifted cap keeps sending
-		// the largest REMB can carry rather than going quiet and leaving the old ceiling.
-		let bitrate = match rate.meter.cap() {
-			Some(cap) => str0m::bwe::Bitrate::bps(rate::steer(cap).as_bps()),
-			None => str0m::bwe::Bitrate::MAX,
-		};
+		// Chrome rejects a REMB above signed 64-bit range (libwebrtc Remb::Parse).
+		// Use the largest 18-bit mantissa and exponent that fit, including when
+		// lifting a cap. Going silent would leave the previous ceiling in place.
+		const MAX_REMB_BPS: u64 = ((1 << 18) - 1) << (63 - 18);
+		let bps = rate
+			.meter
+			.cap()
+			.map_or(MAX_REMB_BPS, |cap| rate::steer(cap).as_bps().min(MAX_REMB_BPS));
+		let bitrate = str0m::bwe::Bitrate::bps(bps);
 		let mut rtc = self.agent.rtc_mut();
 		for &mid in &rate.remb {
 			// One REMB per receive stream, simulcast layers included; a stream that has yet to
@@ -476,6 +531,7 @@ enum Catalog {
 /// steers the publisher under it.
 struct IngestRate {
 	meter: Meter,
+	history: rate::History,
 	/// Live cap updates.
 	limit: moq_net::bandwidth::Limit,
 	/// Video lines that negotiated REMB.
@@ -900,10 +956,50 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
-pub async fn bind_udp() -> Result<crate::ice::Socket> {
-	let udp = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
+pub async fn bind_udp(policy: moq_net::DialPolicy) -> Result<crate::ice::Socket> {
+	let udp = UdpSocket::bind(("0.0.0.0", 0)).await?;
+	#[cfg(windows)]
+	ignore_icmp_unreachable(&udp)?;
+	let udp = Arc::new(udp);
 	let locals = advertised_candidates(&[], udp.local_addr()?)?;
-	Ok(crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?)
+	let mut socket = crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?;
+	socket.policy = policy;
+	Ok(socket)
+}
+
+/// Windows reports an ICMP port unreachable (`WSAECONNRESET`) or TTL expired
+/// (`WSAENETRESET`) on an unconnected UDP socket at its next receive, which would end
+/// the session over one ICE check to a dead or looping candidate. Other platforms
+/// report them only when asked (`IP_RECVERR` on Linux), so there a receive error is
+/// the socket failing.
+#[cfg(windows)]
+fn ignore_icmp_unreachable(udp: &UdpSocket) -> std::io::Result<()> {
+	use std::os::windows::io::AsRawSocket;
+	use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKET_ERROR, WSAIoctl};
+
+	for control in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+		let enabled: u32 = 0;
+		let mut returned = 0u32;
+		// SAFETY: the socket is open for the call, the input buffer is a live BOOL of the
+		// size given, and no output buffer, overlapped, or completion routine is passed.
+		let result = unsafe {
+			WSAIoctl(
+				udp.as_raw_socket() as _,
+				control,
+				(&raw const enabled).cast(),
+				size_of_val(&enabled) as u32,
+				std::ptr::null_mut(),
+				0,
+				&mut returned,
+				std::ptr::null_mut(),
+				None,
+			)
+		};
+		if result == SOCKET_ERROR {
+			return Err(std::io::Error::last_os_error());
+		}
+	}
+	Ok(())
 }
 
 /// The ICE host candidates to advertise for a socket bound at `local`, validated.
@@ -1337,5 +1433,59 @@ mod tests {
 			sender_packet_count: 0,
 			sender_octet_count: 0,
 		}
+	}
+
+	/// A sink for a session that never negotiates media.
+	#[cfg(target_os = "linux")]
+	struct Unused;
+
+	#[cfg(target_os = "linux")]
+	impl MediaSink for Unused {
+		fn on_track(
+			&mut self,
+			_: Mid,
+			_: str0m::media::MediaKind,
+			_: str0m::format::Codec,
+			_: Option<(u32, u32)>,
+		) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn on_discontinuity(&mut self, _: Mid) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn on_frame(&mut self, _: Mid, _: codec::Frame) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
+			unreachable!("no media was negotiated")
+		}
+	}
+
+	/// A client session whose socket fails to receive ends with that socket's error,
+	/// not as a lost or closed peer connection.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_failed_socket_ends_the_session_with_its_error() {
+		// Connected to a closed loopback port, its next receive reports the ICMP
+		// port unreachable for its one send as `ECONNREFUSED`.
+		let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		udp.connect(closed).await.unwrap();
+		udp.send(&[0]).await.unwrap();
+		let udp = Arc::new(udp);
+		let local = udp.local_addr().unwrap();
+		let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+		let rtc = rtc_config().build(Instant::now().into_std());
+		let mut session = Session::ingest(rtc, socket, Box::new(Unused), false).unwrap();
+
+		let err = session.run().await.unwrap_err();
+		let Error::Io(io) = &err else {
+			panic!("expected the socket's error, got {err:?}");
+		};
+		assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused, "{io}");
+		assert!(io.raw_os_error().is_some(), "{io}");
 	}
 }

@@ -115,6 +115,15 @@ pub struct Request<'a> {
 	pub broadcast: moq_net::Path,
 	/// The raw SDP offer.
 	pub offer: &'a str,
+	/// Live limit on this viewer's RTP media payload, including NACK repairs.
+	/// Leave headroom for RTP, SRTP and UDP overhead. Each viewer gets its own burst,
+	/// even when sharing a limit. Admitted video groups are paced to completion.
+	/// Video groups without initial credit are skipped. Audio waits up to 100 ms from
+	/// enqueue for credit and is skipped while paused.
+	/// Repairs without spare credit are dropped, so loss can stall decoding until
+	/// the next keyframe. A packet larger than the burst earns the excess before
+	/// it is sent whole. Defaults to uncapped.
+	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
 impl<'a> Request<'a> {
@@ -124,6 +133,7 @@ impl<'a> Request<'a> {
 			subscriber,
 			broadcast: broadcast.into(),
 			offer,
+			rate: None,
 		}
 	}
 }
@@ -158,6 +168,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		subscriber,
 		broadcast,
 		offer,
+		rate,
 	} = request;
 	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
 
@@ -173,7 +184,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
+	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
+		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -183,8 +196,12 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let answer = rtc.sdp_api().accept_offer(offer).map_err(Error::rtc)?;
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let session = session::Session::egress(rtc, socket, source)?;
+	let socket =
+		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(subscriber.stats());
+	let mut session = session::Session::egress(rtc, socket, source, raw_packets)?;
+	if let Some(limit) = rate {
+		session.pace(limit);
+	}
 
 	// Register before returning so a DELETE that races startup still finds the
 	// session; Response::run unregisters itself when it ends.

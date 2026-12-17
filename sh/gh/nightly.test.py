@@ -9,10 +9,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
-
-import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -51,6 +50,9 @@ class FeaturesTest(unittest.TestCase):
                             sys.exit(subprocess.call([os.environ['FEATURE_REAL_JUST'], *args]))
                         sys.exit(0)
                     if args[0] == 'tree':
+                        if '--format' in args and '--no-default-features' not in args:
+                            print(args[args.index('-p') + 1] + ' v1 [default,unsafe]')
+                            print('crossbeam-epoch v1 []')
                         for crate in json.loads(os.environ['FEATURE_LEAKS']):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
@@ -61,6 +63,9 @@ class FeaturesTest(unittest.TestCase):
                             if feature in features:
                                 for crate in crates:
                                     print(crate + ' v1.0.0')
+                    elif args[0] == 'nextest' and 'STORAGE_TRACE_DIR' in os.environ:
+                        for name in ('model', 'log'):
+                            (Path(os.environ['STORAGE_TRACE_DIR']) / name).write_text(name)
                     elif args[0] == 'rustc':
                         for arg in args:
                             if arg.startswith('mir='):

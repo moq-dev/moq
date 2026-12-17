@@ -24,6 +24,15 @@ use crate::{
 pub struct Config {
 	/// Origin the stats broadcast is created on.
 	pub origin: origin::Producer,
+	/// Collection settings. The publisher always adds its own prefix exclusions.
+	///
+	/// Before calling [`Producer::new`], keep the handle returned by
+	/// [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
+	/// on this field to measure delivered frame bytes for a prefix and tier.
+	/// A registration for [`Self::prefix`] covers direct reads of the node and
+	/// root broadcasts. Reads through a root mount are counted under the
+	/// requested absolute path, so register `<root>/<prefix>` separately.
+	pub registry: moq_net::stats::Config,
 	/// Top-level path stats are published under (default `.stats`), never empty. The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
@@ -82,6 +91,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Config")
+			.field("registry", &self.registry)
 			.field("prefix", &self.prefix)
 			.field("node", &self.node)
 			.field("interval", &self.interval)
@@ -98,6 +108,7 @@ impl Config {
 	pub fn new(origin: origin::Producer) -> Self {
 		Self {
 			origin,
+			registry: Default::default(),
 			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
@@ -105,6 +116,12 @@ impl Config {
 			linger: DEFAULT_LINGER,
 			roots: false,
 		}
+	}
+
+	/// Set the collection settings used to build the registry. See [`Self::registry`].
+	pub fn with_registry(mut self, registry: moq_net::stats::Config) -> Self {
+		self.registry = registry;
+		self
 	}
 
 	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
@@ -188,6 +205,7 @@ impl Producer {
 		}
 		let Config {
 			origin,
+			registry,
 			prefix,
 			node,
 			interval,
@@ -201,7 +219,7 @@ impl Producer {
 		let node = node.filter(|p| !p.is_empty());
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
-		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
+		let mut registry = registry.with_exclude(prefix.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
 			registry = registry.with_exclude_rooted(prefix);
@@ -1226,7 +1244,7 @@ impl BucketTrack {
 			tier.paths.entries.push((
 				entry.path.clone(),
 				PathUsage {
-					publisher: publisher.then_some(entry.publisher),
+					publisher: publisher.then_some(path_row(entry.publisher)),
 					subscriber: subscriber.then_some(path_row(entry.subscriber)),
 					announced: crate::Announced {
 						publisher: entry.announced.publisher.map(unix_millis),
@@ -1304,9 +1322,11 @@ impl BucketTrack {
 	}
 }
 
-/// `traffic` as a bucket track's per-path row carries it: without the ingress timeliness
+/// `traffic` as a bucket track's per-path row carries it: without the viewer and ingress timeliness
 /// counters, which the totals and prefix tracks report, so a row per path stays small.
 fn path_row(mut traffic: Traffic) -> Traffic {
+	traffic.lag = Default::default();
+	traffic.dropped = Default::default();
 	traffic.drift = Default::default();
 	traffic.timestamp_regressions = 0;
 	traffic.stalls = 0;
@@ -1919,13 +1939,23 @@ mod tests {
 		downstream: &origin::Producer,
 		version: moq_net::Version,
 	) -> [moq_net::Session; 2] {
+		metered_link(upstream, downstream, version, Default::default()).await
+	}
+
+	async fn metered_link(
+		upstream: &origin::Producer,
+		downstream: &origin::Producer,
+		version: moq_net::Version,
+		session: moq_net::stats::Session,
+	) -> [moq_net::Session; 2] {
 		let mut config = moq_net::transport::memory::Config::default();
-		config.protocol = Some(version.to_string());
+		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(downstream.clone().with_link(origin::Link::Peer));
 		let server = moq_net::Server::new()
+			.with_stats(session)
 			.with_versions(version.into())
 			.with_publisher(upstream.consume().with_hidden(true));
 		let client = async {
@@ -1934,7 +1964,10 @@ mod tests {
 			session
 		};
 		let server = async {
-			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
+			let (session, driver) = server
+				.accept(kio::clock::now(), std::sync::Arc::new(server_transport))
+				.await
+				.unwrap();
 			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
@@ -2724,19 +2757,27 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn short_lived_sub_is_surfaced() {
+	async fn short_lived_sub_is_surfaced_alongside_activity_windows() {
 		// A subscription that opens AND closes within a single drain window
 		// must still surface as a complete broadcasts start/end cycle. The
 		// cumulative counters retain broadcasts_started=1/broadcasts_ended=1, and the
 		// entry surfaces because it moved, even though it's net-idle by drain time.
-		let (producer, origin) = test_producer(Some("sjc"));
+		let origin = produce_origin();
+		let registry = moq_net::stats::Config::new().with_activity_windows([Tier::default()], 1);
+		let producer = spawned(Producer::new(Config::new(origin.clone()).with_registry(registry)));
+		let activity = producer.registry().activity_windows().unwrap();
 		{
 			// Subscribe, read one 123-byte frame, then drop everything within the
 			// first interval so the open and close both land before the drain.
 			let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 123).await;
+			assert_eq!(activity.snapshot().unwrap().windows[0].end, None);
 		}
 
+		// A read between close and the publisher tick must leave the final traffic row intact.
+		let closed = activity.snapshot().unwrap();
+		assert_eq!(closed.windows[0].end, Some(Instant::now()));
 		drive_tick().await;
+		assert_eq!(activity.snapshot().unwrap().windows[0].end, closed.windows[0].end);
 
 		let (_, broadcast) = announced(&origin).await;
 		let frame = read_egress(&broadcast).await;
@@ -4111,6 +4152,58 @@ mod tests {
 		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["acme", "acme/more"]);
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn viewer_lag_reaches_totals_and_prefixes_but_not_path_rows() {
+		for &version in moq_net::Version::ALL {
+			let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+			let (_, stats) = announced(&origin).await;
+			let session = producer
+				.registry()
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::empty()));
+			let source = produce_origin();
+			let route = source.route("demo/live", Default::default()).unwrap();
+			let video = route.broadcast().create_track("video", timed()).unwrap();
+			let (edge, _cache) = relay();
+			let _link = metered_link(&source, &edge, version, session).await;
+			let consumer = edge.consume();
+			let mut routes = consumer.routes();
+			let (_, active) = next_update(&mut routes).await.unwrap();
+			assert!(active);
+			let broadcast = consumer.request("demo/live", None).await.unwrap();
+			let mut viewer = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut open = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0; 10]))
+				.unwrap();
+			let mut group = viewer.recv_group().await.unwrap().unwrap();
+			for total in [10, 20] {
+				if total > 10 {
+					open.write_frame(moq_net::frame::Frame::new(
+						Timestamp::from_millis(100).unwrap(),
+						vec![0; 10],
+					))
+					.unwrap();
+				}
+				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 10);
+				drive_tick().await;
+				let traffic = default_totals(&stats).await.publisher;
+				assert_eq!(traffic.lag.total(), total, "{version}");
+				assert_eq!(traffic.lag.buckets()[0], total, "{version}");
+				assert_eq!(traffic.dropped.frames, 0);
+			}
+			let mut track = hold_prefix(&stats, "demo").await;
+			let frame = last_prefix(&mut track).unwrap();
+			assert_eq!(frame[""].publisher.lag.total(), 20);
+			assert_eq!(frame[""].children["live"].publisher.lag.total(), 20);
+			let bucket = read_bucket(&stats, "demo").await;
+			let tier = &bucket.tiers[""];
+			assert_eq!(tier.publisher.lag.total(), 20);
+			let row = &tier.paths["demo/live"].publisher;
+			assert_eq!(row.bytes, 20);
+			assert!(row.lag.is_empty());
+		}
+	}
+
 	/// The ingress timeliness counters reach the totals, the prefix tracks, and a bucket's
 	/// totals, while the bucket's per-path rows leave them out.
 	#[tokio::test(start_paused = true)]
@@ -4145,6 +4238,42 @@ mod tests {
 		let row = &tier.paths["acme/live"];
 		assert_eq!(row.subscriber.bytes, 10);
 		assert!(row.subscriber.drift.is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn bucket_counts_a_publisher_watching_two_broadcasts_once() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let (_, stats) = announced(&origin).await;
+		let tier = producer.registry().tier(Tier::default());
+		let session = || tier.session(moq_net::stats::SessionInfo::new(Path::from_static("room")));
+		let a = session();
+		let b = session();
+		let data = produce_origin().with_stats(a.clone());
+		let mut sources = Vec::new();
+		let mut readers = Vec::new();
+		for path in ["room/one", "room/two"] {
+			let source = data.route(path, Default::default()).unwrap();
+			let track = source.broadcast().create_track("audio", timed()).unwrap();
+			let broadcast = data.consume().with_stats(a.clone()).request(path, None).await.unwrap();
+			readers.push(broadcast.track("audio").unwrap().subscribe(None).await.unwrap());
+			sources.push((source, track));
+		}
+		let check = async |want| {
+			drive_tick().await;
+			let frame = read_bucket(&stats, "room").await;
+			let row = &frame.tiers[""];
+			assert_eq!(row.labels["room"].active(), 2);
+			assert_eq!(row.labels["room"].subscribers, Some(want));
+			assert_eq!(row.sessions.subscribers, Some(want));
+		};
+		check(1).await;
+		let broadcast = data.consume().with_stats(b).request("room/two", None).await.unwrap();
+		let second = broadcast.track("audio").unwrap().subscribe(None).await.unwrap();
+		check(2).await;
+		drop(readers);
+		check(1).await;
+		drop(second);
+		check(0).await;
 	}
 
 	/// A bucket's track carries only its own paths and labels, and there are no

@@ -30,10 +30,16 @@ if "$copy/systemd/install-user-service.sh" >/dev/null 2>&1; then
     echo "installer accepted a repository path that breaks unit syntax" >&2
     exit 1
 fi
+if env "${prefix}_CONFIG_DIR=$tmp/%h" "$demo/systemd/install-user-service.sh" >/dev/null 2>&1; then
+    echo "installer accepted a config path containing a systemd specifier" >&2
+    exit 1
+fi
 test ! -e "$tmp/units"
 test ! -e "$LOG"
 
-"$demo/systemd/install-user-service.sh" >/dev/null
+env_file="$tmp/config/$name.env"
+"$demo/systemd/install-user-service.sh" >"$tmp/instructions"
+grep -Fxq "Before starting, write these settings to $env_file" "$tmp/instructions"
 test "$(cat "$LOG")" = '--user daemon-reload'
 test "$(stat -c %a "$tmp/units")" = 700
 test "$(stat -c %a "$tmp/config")" = 700
@@ -53,7 +59,7 @@ if [[ "$name" == carla ]]; then
     sim="$tmp/units/carla-sim.service"
     worker="$tmp/units/carla-worker.service"
     grep -Fxq "ExecStart=$command server" "$sim"
-    grep -Fxq 'EnvironmentFile=-%E/moq/carla.env' "$sim"
+    grep -Fxq "EnvironmentFile=-$env_file" "$sim"
     # Parking is best-effort, but the worker must wait for the RPC port.
     wait_port="$command wait-port 127.0.0.1 2000 600"
     grep -Fxq "ExecStartPre=$wait_port" "$worker"
@@ -66,8 +72,14 @@ else
     worker="$tmp/units/voice-demo.service"
 fi
 grep -Fxq "ExecStart=$command worker" "$worker"
-grep -Fxq "EnvironmentFile=%E/moq/$name.env" "$worker"
+grep -Fxq "EnvironmentFile=$env_file" "$worker"
 
 if command -v systemd-analyze >/dev/null; then
     systemd-analyze verify "$tmp/units/"*.service
 fi
+
+unset "${prefix}_CONFIG_DIR"
+env_file="$XDG_CONFIG_HOME/moq/$name.env"
+"$demo/systemd/install-user-service.sh" >"$tmp/instructions"
+grep -Fxq "Before starting, write these settings to $env_file" "$tmp/instructions"
+grep -Fxq "EnvironmentFile=$env_file" "$worker"

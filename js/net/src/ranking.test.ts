@@ -10,6 +10,83 @@ const path = Path.from("a/b/c");
 const prefixes = [...coveringPrefixes(path)];
 const identities = [undefined, ...["x", "y"].map((name) => Identity.parse(name)), Identity.random()];
 
+function claim(identity: Identity.Valid | undefined, arrival: number, cost = 0n): Filing {
+	return { prefix: path, depth: 3, arrival, route: { ...WireRoute.default, claimed: true, identity, cost } };
+}
+
+test("one source can reprice, change identity and leave without a competing route", () => {
+	const ranking = new Ranking<number>(path);
+	const id = Identity.parse("a");
+	expect(ranking.size).toBe(0);
+	expect(ranking.best()).toBeUndefined();
+	for (const filing of [claim(id, 1), claim(id, 1), claim(id, 1, 2n), claim(undefined, 2)]) {
+		ranking.set(NaN, filing);
+		ranking.delete(0);
+		expect(ranking.size).toBe(1);
+		expect(ranking.get(0)).toBeUndefined();
+		expect(ranking.get(NaN)?.route).toBe(filing.route);
+		expect(ranking.best()?.route).toBe(filing.route);
+		expect([...ranking.of(filing.route.identity, path)].map((row) => row.route)).toEqual([filing.route]);
+		expect([...ranking.copies(id)].map((row) => row.route)).toEqual(filing.route.identity ? [filing.route] : []);
+	}
+	ranking.delete(NaN);
+	expect(ranking.size).toBe(0);
+	expect(ranking.get(NaN)).toBeUndefined();
+	expect(ranking.best()).toBeUndefined();
+	expect([...ranking.of(undefined, path)]).toEqual([]);
+});
+
+test("a second claim competes with the latest price and withdrawal restores the survivor", () => {
+	const a = Identity.parse("a");
+	const b = Identity.parse("b");
+	for (const cost of [0n, 1n, 2n]) {
+		const ranking = new Ranking<bigint>(path);
+		ranking.set(1n, claim(a, 1));
+		ranking.set(1n, claim(a, 1, 1n));
+		ranking.set(2n, claim(b, 2, cost));
+		// A full tie at the filing goes to the newest.
+		expect(ranking.best()?.key).toBe(cost <= 1n ? 2n : 1n);
+		expect([...ranking.identities()]).toEqual([a, b]);
+		ranking.delete(2n);
+		expect(ranking.best()?.key).toBe(1n);
+		ranking.set(2n, claim(a, 3));
+		expect([...ranking.copies(a)].map((row) => row.key)).toEqual([2n, 1n]);
+		ranking.delete(1n);
+		expect(ranking.best()?.key).toBe(2n);
+		ranking.delete(2n);
+		expect([...ranking.values()]).toEqual([]);
+		expect([...ranking.identities()]).toEqual([]);
+	}
+});
+
+test("a second copy wins by epoch while the cheaper copy stays available", () => {
+	const ranking = new Ranking<object>(path);
+	const id = Identity.parse("a");
+	const first = {};
+	const next = {};
+	const restarted = claim(id, 2, 1n);
+	ranking.set(first, claim(id, 1));
+	ranking.set(next, { ...restarted, route: { ...restarted.route, epoch: 1n } });
+	expect(ranking.best()?.key).toBe(next);
+	expect([...ranking.copies(id)].map((row) => row.arrival)).toEqual([2, 1]);
+	ranking.delete(next);
+	expect(ranking.best()?.key).toBe(first);
+});
+
+test("live filing and identity iterators see additions across withdrawals", () => {
+	const ranking = new Ranking<number>(path);
+	const id = Identity.parse("a");
+	ranking.set(0, claim(undefined, 1));
+	const values = ranking.values()[Symbol.iterator]();
+	const names = ranking.identities()[Symbol.iterator]();
+	expect(values.next().value.key).toBe(0);
+	expect(names.next()).toEqual({ done: false, value: undefined });
+	ranking.delete(-0);
+	ranking.set(1, claim(id, 2));
+	expect(values.next().value.key).toBe(1);
+	expect(names.next().value).toBe(id);
+});
+
 // Mostly the common case, so full ties, and the tie-breaks behind them, come up often.
 const rarely = (value: unknown) => fc.constantFrom(undefined, undefined, undefined, value);
 const route = fc.record({
@@ -67,6 +144,9 @@ function oracle(held: Map<number, Filing>): number | undefined {
 test("picks what a full bestOfTier pick does, and keeps identities in filing order, through arrivals, re-prices, restarts, drains, and ends", () => {
 	fc.assert(
 		fc.property(fc.array(op, { minLength: 20, maxLength: 80 }), (ops) => {
+			// Replay enumerates the live indexes after every edit. Leave the other ranking
+			// unenumerated so its first competing key can arrive after any number of edits.
+			const replay = new Ranking<number>(path);
 			const ranking = new Ranking<number>(path);
 			const filed = new Map(prefixes.map((at) => [at, new Ranking<number>(at)]));
 			const front = new Front(path, filed);
@@ -79,6 +159,7 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 			const file = (key: number, filing: Filing) => {
 				held.set(key, filing);
 				ranking.set(key, filing);
+				replay.set(key, filing);
 				filed.get(filing.prefix)?.set(key, filing);
 				front.update(filing.route.identity);
 			};
@@ -142,6 +223,7 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 						if (key !== undefined) {
 							held.delete(key);
 							ranking.delete(key);
+							replay.delete(key);
 							const identity = was?.route.identity;
 							if (was) filed.get(was.prefix)?.delete(key);
 							front.update(identity);
@@ -154,8 +236,11 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 				expect(ranking.best()?.key).toBe(winner);
 				expect(front.best()?.key).toBe(winner);
 				expect(ranking.size).toBe(held.size);
-				expect([...ranking.identities()]).toEqual(order);
 				expect(unlimited()).toBe(true);
+				expect([...replay.identities()]).toEqual(order);
+				expect([...replay.values()].map((row) => row.key)).toEqual([...held.keys()]);
+				expect(ranking.best()).toEqual(replay.best());
+				if (key !== undefined) expect(ranking.get(key)).toEqual(replay.get(key));
 			}
 		}),
 		{ seed: 0x6d6f71, numRuns: 500 },

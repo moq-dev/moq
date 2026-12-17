@@ -21,6 +21,17 @@ pub(super) struct Symphonia {
 }
 
 impl Symphonia {
+	pub(super) fn configuration(catalog: &hang::catalog::AudioConfig) -> Result<aac::Description, Error> {
+		let hang::catalog::AudioCodec::AAC(codec) = &catalog.codec else {
+			return Err(Error::Unsupported(format!("symphonia cannot decode {}", catalog.codec)));
+		};
+		let description = aac::description(catalog, codec.profile)?;
+		// Symphonia reads a sync extension only when the leading object type is already SBR or
+		// PS, so backward-compatible HE-AAC accepted here would be quietly half-decoded.
+		aac::require_lc_stereo(&description.config)?;
+		Ok(description)
+	}
+
 	/// AAC-LC in mono or stereo only, which is what every gateway that feeds
 	/// this crate publishes.
 	///
@@ -34,14 +45,7 @@ impl Symphonia {
 		use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
 		use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 
-		let hang::catalog::AudioCodec::AAC(codec) = &catalog.codec else {
-			return Err(Error::Unsupported(format!("symphonia cannot decode {}", catalog.codec)));
-		};
-		let description = aac::description(catalog, codec.profile)?;
-		// Symphonia reads a sync extension only when the leading object type is already SBR or
-		// PS, so backward-compatible HE-AAC accepted here would be quietly half-decoded.
-		aac::require_lc_stereo(&description.config)?;
-
+		let description = Self::configuration(catalog)?;
 		let mut params = AudioCodecParameters::new();
 		params
 			.for_codec(CODEC_ID_AAC)

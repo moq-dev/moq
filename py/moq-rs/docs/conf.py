@@ -5,9 +5,8 @@ so `just py docs` can render it locally without a Rust build.
 """
 
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 # Autodoc reads the wrapper directly so documentation builds never install its
 # mocked native dependency.

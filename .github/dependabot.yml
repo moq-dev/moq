@@ -3,9 +3,8 @@
 # Please see the documentation for all configuration options:
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
-# cooldown.default-days holds back any newly published version until it is at
-# least N days old, except the moq-dev/kodecs crates the cargo entry names. This buys time for a compromised release (supply-chain
-# attack) to be noticed and yanked before we pull it in. Security updates
+# Wait one day before taking new versions so compromised releases can be
+# noticed and yanked. The Cargo entry exempts kodecs crates. Security updates
 # bypass the cooldown. It only gates Dependabot-driven updates, not a manual
 # `cargo update` / `bun update` / `uv lock`.
 
@@ -16,7 +15,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       nix:
         patterns:
@@ -38,7 +37,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       smoke-nix:
         patterns:
@@ -51,7 +50,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       github-actions:
         patterns:
@@ -66,7 +65,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
 
   # Dependabot edits rs/workspace-hack/Cargo.toml's pins by hand and leaves
   # rs/Cargo.nix stale, so its PRs (security fixes included) fail the merge
@@ -78,7 +77,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
       # moq-dev/kodecs publishes these on each landing, so the cooldown's
       # supply-chain wait buys nothing for them.
       exclude:
@@ -134,7 +133,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       bun:
         patterns:
@@ -156,7 +155,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       uv:
         patterns:
@@ -167,7 +166,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       gradle:
         patterns:

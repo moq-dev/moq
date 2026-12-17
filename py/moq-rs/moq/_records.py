@@ -345,7 +345,7 @@ class Backoff:
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
     attempt, and caps at ``max``; ``max_unlimited=True`` lifts the cap instead. After
     ``timeout`` of consecutive failures the connection gives up. ``None`` keeps each
-    default: 1s, x2, 5s, and no give-up. Zero means zero: ``timedelta(0)`` retries
+    default: 200ms, x2, 5s, and no give-up. Zero means zero: ``timedelta(0)`` retries
     at once as ``initial`` or ``max``, and gives up at the first failure as ``timeout``.
     """
 

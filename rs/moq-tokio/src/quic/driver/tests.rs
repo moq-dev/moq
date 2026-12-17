@@ -581,25 +581,22 @@ async fn wait_idle(endpoint: &Endpoint) {
 	handshake_watchdog(endpoint.wait_idle()).await;
 }
 
-/// A parked `wait_idle` must not hang when the endpoint driver is dropped.
-///
-/// `EndpointDriver::drop` clears the connection senders, which is what makes
-/// the endpoint idle, but it wakes only `incoming`. A caller already parked on
-/// `idle` is therefore never woken, and with the driver gone nothing else can
-/// wake it. `EndpointInner::accept` already guards this same hazard for accepts
-/// that complete after driver loss.
+/// A parked `wait_idle` must wake when dropping the driver clears the connection senders.
 #[test]
 fn wait_idle_returns_when_the_driver_is_dropped() {
 	let _guard = subscribe();
 	let factory = EndpointFactory::new();
 
-	// The endpoint under test owns its runtime, so shutting that runtime down
-	// drops its driver.
+	// A custom socket keeps the endpoint driver on the runtime we shut down.
 	let endpoint_runtime = rt_threaded();
 	let endpoint_handle = endpoint_runtime.handle().clone();
 	let endpoint = {
 		let _guard = endpoint_runtime.enter();
-		factory.endpoint()
+		Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport::Config::default())),
+			localhost_socket(),
+		)
+		.unwrap()
 	};
 	let endpoint_addr = endpoint.local_addr();
 
@@ -648,7 +645,8 @@ fn wait_idle_returns_when_the_driver_is_dropped() {
 	);
 
 	// Dropping the runtime drops the endpoint driver.
-	endpoint_runtime.shutdown_background();
+	drop(endpoint_runtime);
+	assert!(endpoint.inner.slot.is_released());
 
 	let woke = woken.recv_timeout(Duration::from_secs(10)).is_ok();
 	drop(connection);
@@ -1530,10 +1528,11 @@ async fn forwarded_packets_reach_their_owner() {
 				config.max_udp_payload_size,
 			)
 			.unwrap();
-			Endpoint::forwarding(
+			Endpoint::start(
 				config.with_server(factory.server_config(transport::Config::default())),
-				UdpSocket::bind(localhost).unwrap(),
-				forward,
+				UdpSocket::bind(localhost).unwrap().into(),
+				Some(forward),
+				std::convert::identity,
 			)
 			.unwrap()
 		})
@@ -1622,10 +1621,11 @@ async fn close_releases_the_forward_socket() {
 		config.max_udp_payload_size,
 	)
 	.unwrap();
-	let endpoint = Endpoint::forwarding(
+	let endpoint = Endpoint::start(
 		config.with_server(factory.server_config(transport::Config::default())),
-		UdpSocket::bind(localhost).unwrap(),
-		forward,
+		UdpSocket::bind(localhost).unwrap().into(),
+		Some(forward),
+		std::convert::identity,
 	)
 	.unwrap();
 
@@ -1915,8 +1915,8 @@ async fn probe_follows_set_congestion() {
 	let _guard = subscribe();
 	let endpoint = endpoint();
 	let (conn, server) = connect_self(&endpoint).await;
-	// kuic's default, BBR3, probes for bandwidth.
-	let probe = conn.probe().expect("BBR3 probes");
+	// The default, KBR, probes for bandwidth.
+	let probe = conn.probe().expect("KBR probes");
 	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
 	probe.set_target(target);
 
@@ -2263,7 +2263,10 @@ fn close_after_its_runtime_stopped_returns() {
 		(server, conns)
 	});
 	drop(runtime);
+	// Dropping the worker pool must also join its reactor, even with live handles.
+	assert!(server.inner.slot.is_released());
 	futures::executor::block_on(server.close(0u32.into(), "done"));
+	assert!(server.inner.slot.is_released());
 }
 
 /// A client that gives up a dial before its first flight leaves the server an Initial that
@@ -3445,4 +3448,80 @@ fn close_capsule_and_fin_share_a_stream_frame() {
 		assert!(matches!(client.closed().await, web::Error::Closed(2, reason) if reason == "unauthorized"));
 		assert_eq!(link.peer.stats().frame_tx.stream - before, 1);
 	});
+}
+
+// Zero-length IDs route short headers by address, giving us opaque kuic events without
+// running a handshake or relying on a randomly chosen connection ID.
+fn packets() -> impl FnMut() -> kuic::ConnectionEvent {
+	use kuic::endpoint::{Config, DatagramEvent, Dial, Endpoint, Received};
+	let mut config = Config::default();
+	config.cid_generator = Some(Arc::new(|| Box::new(kuic::RandomConnectionIdGenerator::new(0))));
+	let mut endpoint = Endpoint::new(config, true).unwrap();
+	let remote = "127.0.0.1:443".parse().unwrap();
+	let client = kuic::client::Config::with_root_certificates(EndpointFactory::new().roots()).unwrap();
+	let now = kio::clock::Instant::now();
+	endpoint
+		.connect(
+			now,
+			Dial {
+				config: &client,
+				remote,
+				server_name: "localhost",
+			},
+		)
+		.unwrap();
+	move || {
+		let packet = Received {
+			remote,
+			local_ip: None,
+			ecn: None,
+			data: bytes::BytesMut::from(&[0x40; 32][..]),
+			arrival: None,
+		};
+		let Some(DatagramEvent::ConnectionEvent(_, event)) = endpoint.handle(now, packet, &mut Vec::new()) else {
+			panic!("expected a routed packet")
+		};
+		event
+	}
+}
+
+#[test]
+fn a_full_connection_drops_only_new_datagrams() {
+	use super::{ConnectionEvent, IO_LOOP_BOUND, events::channel};
+	let mut packet = packets();
+	let (tx, mut rx) = channel(64);
+	let mut cx = Context::from_waker(Waker::noop());
+	// A last GRO batch can arrive one packet before the endpoint would yield.
+	let capacity = IO_LOOP_BOUND - 1 + kuic_sock::udp::BATCH_SIZE * 64;
+	for _ in 0..=capacity {
+		tx.send(ConnectionEvent::Datagram(packet())).unwrap();
+	}
+	tx.send(ConnectionEvent::Rebind).unwrap();
+	tx.send(ConnectionEvent::NewIdentifiers(packet())).unwrap();
+	tx.send(ConnectionEvent::Close {
+		error_code: VarInt::from_u32(0),
+		reason: String::new(),
+	})
+	.unwrap();
+	assert_eq!(rx.close(), Some((VarInt::from_u32(0), String::new())));
+	drop(tx);
+	for _ in 0..capacity {
+		assert!(matches!(
+			rx.poll_recv(&mut cx),
+			Poll::Ready(Some(ConnectionEvent::Datagram(_)))
+		));
+	}
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::Rebind))
+	));
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::NewIdentifiers(_)))
+	));
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::Close { .. }))
+	));
+	assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(None)));
 }

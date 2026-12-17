@@ -1,6 +1,6 @@
 import { type Getter, Signal } from "@moq/signals";
 import { type Grant, type Handle, Unsupported } from "../auth.ts";
-import { AuthSession, ending, type Pending } from "../auth_session.ts";
+import { AuthSession, ending, type Pending, renewCarried } from "../auth_session.ts";
 import { error } from "../error.ts";
 import { wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
@@ -127,7 +127,7 @@ interface Entry {
 	/** Withdrawn by us, so its rejected answer is no refusal. */
 	withdrawn: boolean;
 	/** The peer's first verdict: `null` once granted, its refusal, or undefined while unanswered. */
-	answer?: Error | null;
+	answer?: Error | null | "requests";
 	/** Why the peer ended the token for good: its refusal or revocation, or the handle's end. */
 	end?: Error;
 }
@@ -146,6 +146,8 @@ export class Held {
 	#handle: Handle | AuthSession;
 	#credential: Presentation;
 	#entries = new Map<string, Entry>();
+	#carried?: Entry;
+	#unsupported = new Unsupported();
 	#retiring: [string, Entry][] = [];
 	#changed = new Signal(0);
 
@@ -171,10 +173,16 @@ export class Held {
 
 	/**
 	 * The peer's first verdict on held `token`: `null` once granted in band, its refusal, or
-	 * undefined while it has none. A token only a request carries is unsupported, not granted.
+	 * undefined while it has none. A request can succeed under the old grant until redial.
 	 */
 	verdict(token: string): Error | null | undefined {
-		return this.#entries.get(token)?.answer;
+		const entry = this.#entries.get(token);
+		return entry && this.#answer(entry);
+	}
+
+	#answer(entry: Entry): Error | null | undefined {
+		if (entry.answer === "requests") return entry === this.#carried ? undefined : this.#unsupported;
+		return entry.answer;
 	}
 
 	/** Where the peer stands on `token` while it rides its own AUTH stream, or while it retires there with `retiring`. */
@@ -185,7 +193,7 @@ export class Held {
 		if (!entry) return undefined;
 		const grant = entry.auth?.grant.peek();
 		// Granted in band by some session, whatever an earlier one first answered.
-		return { verdict: entry.end ?? (grant || entry.auth?.inband ? null : entry.answer), grant };
+		return { verdict: entry.end ?? (grant || entry.auth?.inband ? null : this.#answer(entry)), grant };
 	}
 
 	/** Why the peer ended the first of `tokens` that is held, for good. */
@@ -197,14 +205,20 @@ export class Held {
 		return undefined;
 	}
 
+	/** A disconnected session cannot renew, but its pending primary can become an extra. */
+	retainPrimary(primary: string | undefined): void {
+		if (primary === undefined || this.#entries.get(primary) !== this.#carried) this.#carried = undefined;
+	}
+
 	/** A new dial on the handle, whose credential decides which tokens ride AUTH. */
 	dialed(credential: Presentation, tokens: readonly string[]) {
 		this.#credential = credential;
+		this.#carried = undefined;
 		this.update(tokens);
 	}
 
 	/** Hold exactly `tokens`, other than the connection credential. */
-	update(tokens: readonly string[]) {
+	update(tokens: readonly string[], renew = false) {
 		const next = new Map<string, Entry>();
 		for (const token of extra(this.#credential, tokens)) {
 			next.set(token, this.#entries.get(token) ?? this.#present(token));
@@ -218,6 +232,14 @@ export class Held {
 			else this.#withdraw(entry);
 		}
 		this.#entries = next;
+		// A signed set's own session is never renewed: its tokens belong to its dial.
+		if (renew && !(this.#handle instanceof AuthSession)) {
+			const first = tokens[0];
+			const entry = first === undefined ? undefined : next.get(first);
+			// A draining session takes no renewals. Changing extras cannot answer its pending primary.
+			if (renewCarried(this.#handle, first, entry?.auth)) this.#carried = entry;
+			else if (entry !== this.#carried) this.#carried = undefined;
+		}
 		this.#changed.update((n) => n + 1);
 		this.#settle();
 	}
@@ -244,7 +266,7 @@ export class Held {
 		auth.answered
 			.then(
 				() => {
-					entry.answer = auth.inband ? null : new Unsupported();
+					entry.answer = auth.inband ? null : "requests";
 				},
 				(err: unknown) => {
 					entry.answer = error(err);
@@ -450,14 +472,11 @@ export class Verdict {
 	 * reads as unanswered with no grant.
 	 */
 	status(token: string): TokenStatus {
-		const held = this.#held?.status(token);
-		if (held) return held;
-		// The bound session's SETUP verdict on the token it carried outranks a predecessor's AUTH
-		// stream still retiring it.
+		// A refused dial never refreshes Held, so its credential can still be pending there.
 		if (this.#dialed !== undefined && token === this.#dialed) {
 			return { verdict: this.#credential(), grant: this.#connected?.grant.peek() };
 		}
-		return this.#held?.status(token, true) ?? { verdict: undefined, grant: undefined };
+		return this.#held?.status(token) ?? this.#held?.status(token, true) ?? { verdict: undefined, grant: undefined };
 	}
 
 	/** The tokens the source holds may have changed, such as a set the effect has yet to see. */
@@ -485,6 +504,7 @@ export class Verdict {
 		const fresh = [...new Set(tokens)].filter(
 			(token) => !kept.has(token) || (this.#fresh.includes(token) && this.#verdict(token) === undefined),
 		);
+		this.#held?.retainPrimary(tokens[0]);
 		this.#fresh = fresh;
 		this.#tokens = tokens;
 		this.#latched = undefined;

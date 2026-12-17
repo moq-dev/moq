@@ -3,52 +3,91 @@
 #[cfg(feature = "watch")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 
-/// Holds a file watch open; dropping it stops the callbacks without waiting for one in progress.
+/// A group of TLS reloads driven explicitly, without filesystem watches or a runtime.
 ///
-/// The OS watch itself closes once that call returns, since the worker thread owns it.
-#[cfg(feature = "watch")]
-#[derive(Debug)]
-pub(super) struct Handle(#[expect(dead_code, reason = "held for its drop, which stops the watch")] Worker);
-/// Without the `watch` feature files are read once, so there is no watch to hold.
-#[cfg(not(feature = "watch"))]
-#[derive(Debug)]
-pub(super) struct Handle;
+/// Create an independent group with `ReloadTrigger::default()`. Clones trigger the same
+/// group. Register callbacks with [`Watcher::manual`] and TLS files with
+/// [`super::Listen::load_manual`] or [`super::Connect::build_manual`].
+#[derive(Clone, Default, Debug)]
+pub struct ReloadTrigger {
+	callbacks: Arc<Mutex<Vec<Weak<Registration>>>>,
+}
 
-/// Call `changed` after one of `paths` changes, for as long as the returned [`Handle`] lives.
-///
-/// Without the `watch` feature this registers nothing and never calls `changed`.
-pub(super) fn watch(paths: &[PathBuf], changed: impl FnMut() + Send + 'static) -> super::Result<Handle> {
-	#[cfg(feature = "watch")]
-	return callback(paths, changed).map_err(|err| super::Error::Watch(super::message(err)));
-	#[cfg(not(feature = "watch"))]
-	{
-		let _ = (paths, changed);
-		Ok(Handle)
+struct Registration {
+	changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ReloadTrigger {
+	/// Run each live callback on this thread, returning after all attempts finish.
+	///
+	/// TLS reloads log invalid replacements and retain the last good material.
+	/// Registrations added during this call wait for the next one. Concurrent calls
+	/// may overlap, so standalone callbacks must be thread-safe.
+	pub fn reload(&self) {
+		// No registry lock across user code or file reads. Keep only the callback
+		// alive during a call, so a dropped watcher can't be called again meanwhile.
+		let callbacks = self.callbacks.lock().unwrap().clone();
+		for callback in callbacks {
+			if let Some(changed) = callback.upgrade().map(|entry| entry.changed.clone()) {
+				changed();
+			}
+		}
 	}
 }
 
-/// Calls back whenever a watched file is written or replaced, until dropped.
-///
-/// Reacting to the filesystem (rather than a SIGHUP/SIGUSR1) is what lets
-/// cert-manager, Kubernetes secret mounts, and `mv`-into-place rotate files with
-/// no extra signalling: they rewrite the file and the watcher fires.
-///
-/// Watches each file's *parent directory*, not the file itself. Editors,
-/// cert-manager, and K8s secret mounts replace files by atomic rename or symlink
-/// swap, which changes the inode (and, for the K8s `..data` symlink, fires on the
-/// directory without ever naming the file), so a watch set directly on the path
-/// would be missed. A file that is a symlink also has the directory it resolves
-/// to watched, moving as the link is repointed, so a target rewritten in place
-/// elsewhere still reloads. Events for anything else in those directories are ignored.
-#[cfg(feature = "watch")]
-#[derive(Debug)]
-pub struct Watcher(#[expect(dead_code, reason = "held for its drop, which stops the watch")] Handle);
+/// Keeps a callback registered until dropped, without waiting for a call in progress.
+#[must_use = "dropping the watcher stops callbacks"]
+pub struct Watcher {
+	_handle: Handle,
+}
 
-#[cfg(feature = "watch")]
+// This guard can only unregister the callback. It never calls it or exposes
+// callback state, even after a manual reload unwinds.
+impl std::panic::UnwindSafe for Watcher {}
+impl std::panic::RefUnwindSafe for Watcher {}
+
+enum Handle {
+	Manual {
+		_registration: Arc<Registration>,
+	},
+	#[cfg(feature = "watch")]
+	Files {
+		_worker: Worker,
+	},
+}
+
+impl std::fmt::Debug for Watcher {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Watcher").finish_non_exhaustive()
+	}
+}
+
 impl Watcher {
+	/// Call `changed` on each [`ReloadTrigger::reload`], without watching the filesystem.
+	pub fn manual(trigger: &ReloadTrigger, changed: impl Fn() + Send + Sync + 'static) -> Self {
+		let entry = Arc::new(Registration {
+			changed: Arc::new(changed),
+		});
+		let mut callbacks = trigger.callbacks.lock().unwrap();
+		callbacks.retain(|callback| callback.strong_count() != 0);
+		callbacks.push(Arc::downgrade(&entry));
+		Self {
+			_handle: Handle::Manual { _registration: entry },
+		}
+	}
+
 	/// Watch `paths`, calling `changed` on a thread of its own after each write or
 	/// atomic replacement.
+	///
+	/// Watches each file's *parent directory*, not the file itself. Editors,
+	/// cert-manager, and K8s secret mounts replace files by atomic rename or symlink
+	/// swap, which changes the inode (and, for the K8s `..data` symlink, fires on the
+	/// directory without ever naming the file), so a watch set directly on the path
+	/// would be missed. A file that is a symlink also has the directory it resolves
+	/// to watched, moving as the link is repointed, so a target rewritten in place
+	/// elsewhere still reloads. Events for anything else in those directories are ignored.
 	///
 	/// `changed` may block, as on a stalled file read: changes reported meanwhile
 	/// coalesce into one more call once it returns, and dropping the watcher never
@@ -57,14 +96,52 @@ impl Watcher {
 	/// Errors if the OS watcher or that thread can't be created, or a directory can't
 	/// be watched (e.g. the inotify watch limit is hit). A spurious call costs the
 	/// caller only a redundant reload.
+	#[cfg(feature = "watch")]
 	pub fn new(paths: &[PathBuf], changed: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
-		callback(paths, changed).map(Self).map_err(std::io::Error::other)
+		callback(paths, changed).map_err(std::io::Error::other)
+	}
+}
+
+/// How a TLS builder subscribes all of its file-backed material.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+	Default,
+	Manual(&'a ReloadTrigger),
+}
+
+impl Source<'_> {
+	pub(super) fn enabled(self) -> bool {
+		cfg!(feature = "watch") || matches!(self, Self::Manual(_))
+	}
+
+	/// Only filesystem watches need to close the gap between loading and subscribing.
+	pub(super) fn resync(self) -> bool {
+		cfg!(feature = "watch") && matches!(self, Self::Default)
+	}
+
+	pub(super) fn watch(
+		self,
+		paths: &[PathBuf],
+		changed: impl Fn() + Send + Sync + 'static,
+	) -> super::Result<Option<Watcher>> {
+		match self {
+			Self::Manual(trigger) => Ok(Some(Watcher::manual(trigger, changed))),
+			#[cfg(feature = "watch")]
+			Self::Default => callback(paths, changed)
+				.map(Some)
+				.map_err(|err| super::Error::Watch(super::message(err))),
+			#[cfg(not(feature = "watch"))]
+			Self::Default => {
+				let _ = paths;
+				Ok(None)
+			}
+		}
 	}
 }
 
 /// Watch `paths` and invoke `changed` on a [`Worker`] after a write or atomic replacement.
 #[cfg(feature = "watch")]
-fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> notify::Result<Handle> {
+fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> notify::Result<Watcher> {
 	let signal = std::sync::Arc::new(Signal::default());
 	let raise = signal.clone();
 	let mut filter = Filter::new(paths);
@@ -90,7 +167,9 @@ fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> no
 		changed();
 	})
 	.map_err(notify::Error::io)?;
-	Ok(Handle(worker))
+	Ok(Watcher {
+		_handle: Handle::Files { _worker: worker },
+	})
 }
 
 /// The OS watches covering a set of files: each file's own directory, and the

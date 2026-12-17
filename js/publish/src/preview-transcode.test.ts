@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Signal } from "@moq/signals";
-import { Fanout } from "./fanout.ts";
+import { Distributor } from "@moq/video";
 import { Transcode } from "./preview-transcode.ts";
 
 const encoders: Encoder[] = [];
@@ -91,7 +91,7 @@ test("bitrate reconfiguration keeps the codecs and last decoded frame", async ()
 
 test("a constant-bitrate preview retunes on its next keyframe after a late rate change", async () => {
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const source = new Fanout(
+	const source = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (c) => {
 				controller = c;
@@ -203,7 +203,7 @@ test("a size change replaces the codec scope and discards late output from it", 
 
 test("a synchronous encode failure waits for new config and resumes the frame reader", async () => {
 	let push!: (frame: VideoFrame) => void;
-	const source = new Fanout(
+	const source = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (controller) => {
 				push = (frame) => controller.enqueue(frame);

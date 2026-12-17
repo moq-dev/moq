@@ -130,8 +130,12 @@ async fn a_listing_of_our_own_peer_fails_alone() {
 		assert_eq!(opened(&pair, SUBSCRIBE_TRACKS), 0, "{version}: listed unasked");
 
 		let mut tracks = remote.tracks().unwrap();
-		assert_eq!(next(&mut tracks).await, "synced", "{version}");
-		let failed = next(&mut tracks).await;
+		// This hop syncs the listing at once rather than wait on its upstream, but the
+		// refusal ends it, and may do so before the reader sees the sync.
+		let mut failed = next(&mut tracks).await;
+		if failed == "synced" {
+			failed = next(&mut tracks).await;
+		}
 		assert!(failed.starts_with("error:"), "{version}: {failed}");
 		assert_eq!(opened(&pair, SUBSCRIBE_TRACKS), 1, "{version}");
 

@@ -554,9 +554,9 @@ async fn publish_done_at_the_track_end_counts_and_follows_every_stream() {
 	wire.assert_streams_closed_before_publish_done();
 }
 
-/// A finished group's stream whose FIN is never acknowledged holds PUBLISH_DONE only until
-/// the group goes stale: its successor's arrival plus the budget, even under a budget past
-/// the cache window, which evicts both groups first.
+/// A finished group's stream whose bytes and FIN are never acknowledged holds PUBLISH_DONE
+/// only until the group goes stale: its successor's arrival plus the budget, even under a
+/// budget past the cache window, which evicts both groups first.
 #[kio::test]
 async fn publish_done_waits_on_an_unacknowledged_fin_until_the_group_is_stale() {
 	let version = Version::Draft22;
@@ -564,6 +564,8 @@ async fn publish_done_waits_on_an_unacknowledged_fin_until_the_group_is_stale() 
 	// Well past the cache window, which only dates idleness once a sweep passes.
 	let budget = crate::cache::DEFAULT_EXPIRY * 4;
 	let h = serve_session(version, crate::track::Info::timed().with_max_age(Some(budget)), session);
+	// Its bytes too, or the stale stream would keep waiting for the bare FIN.
+	h.log.ack(0);
 	let msg = subscribe(Filter::NextObject, None);
 
 	// `create_broadcast` registers the broadcast from a spawned task.
@@ -5220,13 +5222,24 @@ async fn a_fill_through_the_terminal_object_is_served_whole() {
 }
 
 /// A fill sent whole whose FIN the subscriber never acknowledges resets once its group goes
-/// stale, rather than hold the connection for stale bytes until the subscription ends.
+/// stale, rather than hold the connection for stale bytes until the subscription ends. With
+/// every byte acknowledged and only the FIN outstanding, it keeps waiting so the reader still
+/// sees clean EOF.
 #[kio::test]
-async fn a_fill_resets_once_its_unacknowledged_group_goes_stale() {
+async fn a_stale_fill_resets_only_with_bytes_unacknowledged() {
+	for acked in [false, true] {
+		stale_fill(acked).await;
+	}
+}
+
+async fn stale_fill(acked: bool) {
 	let version = Version::Draft22;
 	let budget = Duration::from_secs(2);
 	let session = ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_uni_fins(1);
 	let h = serve_session(version, track::Info::timed().with_max_age(Some(budget)), session);
+	if !acked {
+		h.log.ack(0);
+	}
 	// Frozen timestamps, so only the wall clock since group 5 arrived convicts group 4.
 	let mut group = h.track.create_empty(group::Info { start: 4 }).unwrap();
 	group
@@ -5271,6 +5284,11 @@ async fn a_fill_resets_once_its_unacknowledged_group_goes_stale() {
 	assert!(h.log.resets().is_empty());
 
 	kio::clock::sim::advance(Duration::from_millis(1)).await;
+	if acked {
+		assert!(futures::poll!(run.as_mut()).is_pending(), "only the FIN is outstanding");
+		assert!(h.log.resets().is_empty(), "{:?}", h.log.resets());
+		return;
+	}
 	kio::clock::timeout(budget, run).await.expect("the stale fill resets");
 	assert_eq!(h.log.resets().len(), 1, "the fill's stream reset");
 }
@@ -7470,6 +7488,7 @@ async fn a_track_refusal_that_may_pass_invites_a_retry() {
 		] {
 			for (err, expected) in [
 				(Error::GoingAway, (0x6, retry)),
+				(Error::Session(crate::SessionError::Expired), (0x0, retry)),
 				(Error::Stream(StreamError::NotFound), (0x10, 0)),
 				(Error::Stream(StreamError::Unauthorized), (0x1, 0)),
 			] {
@@ -7490,13 +7509,13 @@ async fn a_track_refusal_that_may_pass_invites_a_retry() {
 #[kio::test]
 async fn a_relay_forwards_an_upstream_refusal_s_retry_interval() {
 	for version in ALL_VERSIONS {
-		for refusal in [(0x10, 5000), (0x6, 0)] {
+		for (refusal, expected) in [((0x10, 5000), 0x10), ((0x6, 0), 0x6), ((0x5, 0), 0x0), ((0x4, 0), 0x0)] {
 			let relayed = refused_track(
 				version,
 				request::Kind::Subscribe,
 				Refuser::Upstream(refusal.0, refusal.1),
 			);
-			assert_eq!(relayed.await, refusal, "{version}");
+			assert_eq!(relayed.await, (expected, refusal.1), "{version}");
 		}
 	}
 }

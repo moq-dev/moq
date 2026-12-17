@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
+import { yieldNow } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -6,46 +7,6 @@ import type { Decoder } from "./decoder.ts";
 import { Renderer } from "./renderer.ts";
 
 describe("Renderer", () => {
-	let callbacks: Map<number, FrameRequestCallback>;
-	let nextCallback: number;
-	let originalRequest: PropertyDescriptor | undefined;
-	let originalCancel: PropertyDescriptor | undefined;
-
-	beforeEach(() => {
-		callbacks = new Map();
-		nextCallback = 0;
-		originalRequest = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
-		originalCancel = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
-
-		Object.defineProperty(globalThis, "requestAnimationFrame", {
-			configurable: true,
-			value: (callback: FrameRequestCallback) => {
-				const id = ++nextCallback;
-				callbacks.set(id, callback);
-				return id;
-			},
-		});
-		Object.defineProperty(globalThis, "cancelAnimationFrame", {
-			configurable: true,
-			value: (id: number) => callbacks.delete(id),
-		});
-	});
-
-	afterEach(() => {
-		if (originalRequest) Object.defineProperty(globalThis, "requestAnimationFrame", originalRequest);
-		else Reflect.deleteProperty(globalThis, "requestAnimationFrame");
-
-		if (originalCancel) Object.defineProperty(globalThis, "cancelAnimationFrame", originalCancel);
-		else Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
-	});
-
-	function paint(): number {
-		const pending = [...callbacks.values()];
-		callbacks.clear();
-		for (const callback of pending) callback(0);
-		return pending.length;
-	}
-
 	it("repaints the current frame when presentation metadata changes", async () => {
 		const transforms: number[][] = [];
 		const draws: unknown[][] = [];
@@ -88,20 +49,11 @@ describe("Renderer", () => {
 		const renderer = new Renderer({ decoder, canvas, visible: "never", backend: "2d" });
 
 		try {
-			await waitFor(
-				() => callbacks.size,
-				(value) => value > 0,
-			);
-			expect(paint()).toBe(1);
+			await yieldNow();
 			expect(draws).toHaveLength(1);
 
 			catalog.set({ renditions: {}, rotation: 90 });
-			await waitFor(
-				() => callbacks.size,
-				(value) => value > 0,
-			);
-
-			expect(paint()).toBe(1);
+			await yieldNow();
 			expect(draws).toHaveLength(2);
 			expect(transforms.at(-1)).toEqual([0, 1, -1, 0, 640, 0]);
 			expect(draws.at(-1)?.slice(1)).toEqual([0, 0, 360, 640]);
@@ -109,12 +61,7 @@ describe("Renderer", () => {
 			// The rendition's interlacing rides the same presentation: the line above and below blend
 			// in, offset by one source line along the rotated picture's height.
 			(decoder.out.interlaced as Signal<boolean>).set(true);
-			await waitFor(
-				() => callbacks.size,
-				(value) => value > 0,
-			);
-
-			expect(paint()).toBe(1);
+			await yieldNow();
 			expect(draws.slice(2).map((draw) => draw.slice(1))).toEqual([
 				[0, 0, 360, 640],
 				[0, 640 / 360, 360, 640],

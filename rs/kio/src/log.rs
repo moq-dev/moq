@@ -1910,6 +1910,10 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	/// Bytes the largest segment occupies: the most one eviction frees at once.
 	pub const SEGMENT_HEAP: usize = Segment::<T>::heap(MAX_SEGMENT);
 
+	/// Conservative amortized heap per entry in a full segment, including the
+	/// segment header and room for doubling the writer's segment index.
+	pub const ENTRY_HEAP: usize = (Self::SEGMENT_HEAP + 2 * size_of::<NonNull<Segment<T>>>()).div_ceil(MAX_SEGMENT);
+
 	/// Bytes this log occupies: its shared state and the segments it holds, which grow in
 	/// steps as entries arrive.
 	pub fn heap(&self) -> usize {
@@ -2000,6 +2004,9 @@ impl Drop for ReadGuard {
 		fence(Ordering::Release);
 	}
 }
+
+#[cfg(test)]
+mod trace;
 
 #[cfg(test)]
 mod test {
@@ -2357,44 +2364,5 @@ mod test {
 		assert_eq!(StdArc::strong_count(&entry), 1);
 		assert_eq!(get(&mut reader, 10), Err(Evicted));
 		assert_eq!(get(&mut reader, 20), Ok(None));
-	}
-
-	/// Readers on other threads see every entry the writer published, in order, while
-	/// it evicts behind them.
-	#[test]
-	fn concurrent_readers_see_every_entry() {
-		// Miri takes minutes over the full run; a tenth still evicts under the readers.
-		const ENTRIES: u64 = if cfg!(miri) { 1_000 } else { 10_000 };
-		let mut writer = Writer::new(0);
-		let readers: Vec<_> = (0..4)
-			.map(|_| {
-				let mut reader = writer.reader();
-				std::thread::spawn(move || {
-					let mut index = 0;
-					let mut evicted = 0;
-					while index < ENTRIES {
-						match reader.read().get(index) {
-							Ok(Some(value)) => assert_eq!(*value, index),
-							Ok(None) => {
-								std::thread::yield_now();
-								continue;
-							}
-							Err(Evicted) => evicted += 1,
-						}
-						index += 1;
-					}
-					evicted
-				})
-			})
-			.collect();
-		for i in 0..ENTRIES {
-			writer.push(i);
-			if i % 100 == 0 {
-				writer.evict(i.saturating_sub(500));
-			}
-		}
-		for reader in readers {
-			reader.join().unwrap();
-		}
 	}
 }

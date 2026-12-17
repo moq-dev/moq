@@ -11,6 +11,8 @@ use crate::quic::Limits;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
+	/// Which directions to advertise for address discovery.
+	pub address_discovery: kuic::transport::AddressDiscovery,
 	/// Close the connection after this long without activity, or `None` for no
 	/// idle timeout. Must be at least 1ms and fit a QUIC varint in milliseconds.
 	pub idle_timeout: Option<std::time::Duration>,
@@ -38,8 +40,8 @@ pub struct Config {
 	/// default.
 	pub congestion: std::sync::Arc<dyn kongest::Factory + Send + Sync>,
 	/// Probe for a path MTU above the 1200-byte floor every QUIC path carries,
-	/// off by default. A probe the path drops costs only itself, and a path
-	/// that later shrinks falls back to the floor.
+	/// on by default, as the socket never fragments. A probe the path drops
+	/// costs only itself, and a path that later shrinks falls back to the floor.
 	pub mtu_discovery: bool,
 	/// Where to write qlog traces, or `None` (the default) to write none.
 	///
@@ -52,11 +54,12 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
+			address_discovery: Default::default(),
 			idle_timeout: Some(std::time::Duration::from_secs(10)),
 			handshake_timeout: kuic::transport::Config::default().handshake_timeout,
 			limits: Limits::default(),
 			congestion: std::sync::Arc::new(kongest::bbr3::Config::kbr()),
-			mtu_discovery: false,
+			mtu_discovery: true,
 			qlog: None,
 		}
 	}
@@ -67,6 +70,7 @@ impl std::fmt::Debug for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		let mut debug = f.debug_struct("Config");
 		debug
+			.field("address_discovery", &self.address_discovery)
 			.field("idle_timeout", &self.idle_timeout)
 			.field("handshake_timeout", &self.handshake_timeout)
 			.field("limits", &self.limits)

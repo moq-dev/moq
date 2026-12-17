@@ -506,6 +506,13 @@ mod tests {
 			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
 		provider.install_default().unwrap();
 
+		// A per-client override restores QUIC even during preflight.
+		let mut config = crate::client::Config::default();
+		config.connect.tls.provider = Some(moq_crypto::provider::rind());
+		let url = "moqt://localhost:1/".parse().unwrap();
+		config.dialable(&url).unwrap();
+		config.init().unwrap().dialable(&url).unwrap();
+
 		let client = crate::connect::Config::default().init(Default::default()).unwrap();
 		assert!(matches!(
 			client.dialable(&"moqt://localhost:1/".parse().unwrap()),

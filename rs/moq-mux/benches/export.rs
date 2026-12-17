@@ -287,7 +287,7 @@ mod container_export_idle {
 	fn poll(idle: &mut Idle) {
 		let _runtime = idle.runtime.enter();
 		let cx = Context::from_waker(Waker::noop());
-		assert!(idle.opened.poll_next(idle.park.hold(&cx)).is_pending());
+		assert!(idle.park.poll(&cx, |waiter| idle.opened.poll_next(waiter)).is_pending());
 	}
 
 	const TRACKS: [usize; 3] = [1, 4, 16];
@@ -438,7 +438,7 @@ fn reordered(case: Reorder) -> Reordered {
 	}
 }
 
-/// Exporting video whose PTS run as the pattern says; MKV refuses any but the pyramid.
+/// Exporting video whose PTS run as the pattern says; MKV refuses backward PTS and advances ties by one tick.
 mod video_reorder {
 	use std::time::Duration;
 
@@ -471,7 +471,7 @@ mod video_reorder {
 				}
 			}
 		});
-		assert_eq!(refused, pattern != "pyramid");
+		assert_eq!(refused, pattern == "backward");
 		fixture
 	}
 

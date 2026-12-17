@@ -60,7 +60,7 @@ pub(crate) fn decode_state(state: u64, frame_start: u64) -> Result<Option<group:
 		return Ok(None);
 	}
 	if state & RELAYED == 0 || state & !(RELAYED | FIRST_OBJECT | EXTENSIONS | END_OF_GROUP) != 0 {
-		return Err(Error::ProtocolViolation);
+		return Err(Error::MalformedTrack);
 	}
 	Ok(Some(group::Wire {
 		sparse: false,
@@ -96,7 +96,7 @@ pub(crate) fn decode_object(prior: Option<u64>, code: u64) -> Result<(u64, bool)
 		None => Some(delta),
 		Some(prior) => prior.checked_add(1).and_then(|next| next.checked_add(delta)),
 	};
-	Ok((id.ok_or(Error::ProtocolViolation)?, code & 1 != 0))
+	Ok((id.ok_or(Error::MalformedTrack)?, code & 1 != 0))
 }
 
 /// Track Properties delta-encoded as the publisher's draft encodes them, as moq-transport
@@ -168,6 +168,7 @@ fn encode_properties(properties: &Properties) -> &[u8] {
 
 /// An object's decoded properties and the Prior Object ID Gap they mark, if any.
 pub(crate) struct Decoded {
+	pub fin_tie: Option<u64>,
 	pub properties: Properties,
 	pub gap: Option<u64>,
 }
@@ -179,6 +180,7 @@ pub(crate) struct Decoded {
 pub(crate) fn decode_properties(body: &[u8], framing: super::Framing) -> Result<Decoded, DecodeError> {
 	if body.is_empty() {
 		return Ok(Decoded {
+			fin_tie: None,
 			properties: Properties::default(),
 			gap: None,
 		});
@@ -196,6 +198,7 @@ pub(crate) fn decode_properties(body: &[u8], framing: super::Framing) -> Result<
 			}),
 		},
 		gap: checked.gap,
+		fin_tie: checked.fin_tie,
 	})
 }
 
@@ -213,33 +216,23 @@ pub(crate) fn decode_end(body: &[u8], framing: super::Framing) -> Result<Decoded
 /// A group stream's object records on egress, sent before each frame of a track with a
 /// Version on a session that negotiated the extension.
 #[cfg(feature = "async")]
+#[derive(Default)]
 pub(crate) struct Records {
 	/// Whether the Group State is written, which waits for the group's relay state.
 	stated: bool,
 	/// The previous record's Object ID, `None` before the first.
 	prior: Option<u64>,
-	/// The stream stops at a frame cap, so its Group State promised no END_OF_GROUP.
-	capped: bool,
 }
 
 #[cfg(feature = "async")]
 impl Records {
-	/// The records a group stream of a track that carries them needs. `capped` when the
-	/// stream stops before the group may end.
-	pub fn new(capped: bool) -> Self {
-		Self {
-			stated: false,
-			prior: None,
-			capped,
-		}
-	}
-
 	/// Buffer the Group State for a stream serving `group` from its current index, once the
 	/// ingest has settled its relay state. Call before any record.
 	pub fn poll_state<W: crate::transport::poll::SendStream>(
 		&mut self,
 		writer: &mut crate::coding::Writer<W, Version>,
 		group: &mut group::Consumer,
+		capped: bool,
 		waiter: &kio::Waiter,
 	) -> std::task::Poll<Result<(), Error>> {
 		if self.stated {
@@ -247,7 +240,7 @@ impl Records {
 		}
 		let wire = std::task::ready!(group.poll_wire(waiter))?;
 		let whole = group.index() <= group.first_frame();
-		writer.buffer_varint(encode_state(wire.as_ref(), whole, self.capped))?;
+		writer.buffer_varint(encode_state(wire.as_ref(), whole, capped))?;
 		self.stated = true;
 		std::task::Poll::Ready(Ok(()))
 	}
@@ -267,11 +260,29 @@ impl Records {
 		&mut self,
 		writer: &mut crate::coding::Writer<W, Version>,
 		group: &group::Consumer,
+		clock: &mut super::Clock,
+		meta: bool,
 	) -> Result<(), Error> {
-		// A capped stream stops at its cap even when that is the last frame, and one capped
-		// short of the last frame stops before the end.
-		if self.capped || group.index() < group.frame_count() as u64 {
+		// Position End stops a partial stream before EOF. A cap beyond EOF still
+		// delivers the whole tail, including its declared end.
+		if group.index() < group.frame_count() as u64 {
 			return Ok(());
+		}
+		// Pass GROUP_FIN across the existing object-record format as the empty normal
+		// object an opaque relay sees. The record carries its ID even at implicit frame 0.
+		if let Some(fin) = group.group_fin()
+			&& let Some(end) = group.end()
+		{
+			self.record(writer, fin.id, Some(&fin), false)?;
+			writer.buffer_varint(1)?;
+			if !clock.implicit()
+				&& let Some(delta) = clock.encode_delta(end)?
+			{
+				writer.buffer_varint(delta)?;
+			}
+			if !meta && group.stored_compressed() {
+				writer.buffer_varint(0)?;
+			}
 		}
 		match group.end_object() {
 			Some(end) => self.record(writer, end.id, Some(&end), true),

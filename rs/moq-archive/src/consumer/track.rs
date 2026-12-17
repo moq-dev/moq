@@ -138,7 +138,22 @@ impl Live {
 	/// them by the skips the objects and the track's skip-only records, which `index` holds.
 	pub fn push(&mut self, objects: &[Update], from: u64, index: &mut Index) -> Result<()> {
 		self.check_continuation(index)?;
+		// A newly listed successor lifts the exemption on the former newest object.
+		if index.retention.is_some()
+			&& let Some(previous) = &self.newest
+		{
+			let start = previous.start()?;
+			let gone = !index.contains((start.group, start.frame));
+			for entry in &previous.entries {
+				if gone {
+					self.requests.expire_at(entry.sequence, kio::clock::wall());
+				} else if let Some(at) = index.deadline(entry.sequence) {
+					self.requests.expire_at(entry.sequence, at);
+				}
+			}
+		}
 		let mut next = self.reach.read().next();
+		let mut last = None;
 		for update in objects {
 			let object = match update {
 				Update::Media(object) => object,
@@ -149,6 +164,21 @@ impl Live {
 			};
 			for (position, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
+					continue;
+				}
+				// An arbitrarily long run of continuations shares one deadline. Finish
+				// writing a group already handed out even if new lookups can no longer see it.
+				let deadline = match last {
+					Some((sequence, at)) if sequence == entry.sequence => at,
+					_ => {
+						let at = index.deadline(entry.sequence);
+						last = Some((entry.sequence, at));
+						at
+					}
+				};
+				if deadline.is_some_and(|at| kio::clock::wall() >= at)
+					&& self.open.as_ref().is_none_or(|open| open.sequence != entry.sequence)
+				{
 					continue;
 				}
 				// Readers ask fills for everything older, which the held `requests` keeps owed.
@@ -164,6 +194,9 @@ impl Live {
 					_ => 0,
 				};
 				self.entry(entry, first)?;
+				if let Some(at) = deadline {
+					self.requests.expire_at(entry.sequence, at);
+				}
 				next = Some(entry.sequence + 1);
 			}
 			self.check_continuation(index)?;
@@ -445,6 +478,7 @@ pub(super) async fn serve<S: ObjectStore>(
 ) {
 	let mut fill = Fill { groups, requests };
 	while let Some(sequence) = fill.groups.wanted_changed().await {
+		shared.expire(&mut index.lock().unwrap());
 		let fill = &fill;
 		if sequence == fill.start().group && fill.is_time_start() {
 			look_up(&shared, &index, &reach, fill, sequence).await;
@@ -531,13 +565,14 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 			Err(Read::Missing) => return Search::Pruned,
 			Err(Read::Failed) => return Search::Failed,
 		};
+		let index = index.lock().unwrap();
 		let found = object
 			.entries
 			.iter()
 			.enumerate()
 			.rev()
 			.filter(|(position, _)| *position > 0 || object.frame_start == 0)
-			.find(|(_, entry)| !entry.frames.is_empty() && entry.sequence <= pts)
+			.find(|(_, entry)| !entry.frames.is_empty() && entry.sequence <= pts && !index.expired(entry.sequence))
 			.map(|(_, entry)| entry.sequence);
 		if let Some(sequence) = found {
 			return Search::Found(sequence);
@@ -794,7 +829,7 @@ async fn serve_stored<S: ObjectStore>(
 			// to reach.
 			Err(Read::Missing) if ahead => return false,
 			Err(Read::Missing) => {
-				fill.drop_groups(sequence..sequence + 1);
+				fill.drop_groups(key..key + 1);
 				return true;
 			}
 			// The store still lists it, so a later reader asks again.
@@ -849,6 +884,22 @@ async fn serve_stored<S: ObjectStore>(
 		fill.hole(hole);
 		return true;
 	}
+	// Earlier objects can age out while the last continuation is being read.
+	let deadline = if shared.retention.is_some() {
+		let index = index.lock().unwrap();
+		let deadline = index.deadline(sequence);
+		if holding.iter().any(|(start, _)| !index.contains(*start))
+			|| deadline.is_some_and(|at| kio::clock::wall() >= at)
+		{
+			drop(index);
+			// A time lookup owes the requested timestamp, even if the group started earlier.
+			fill.drop_groups(key..key + 1);
+			return true;
+		}
+		deadline
+	} else {
+		None
+	};
 	let start = match position {
 		0 => first.frame_start,
 		_ => 0,
@@ -931,6 +982,9 @@ async fn serve_stored<S: ObjectStore>(
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
 		return true;
 	};
+	if let Some(at) = deadline {
+		fill.requests.expire_at(sequence, at);
+	}
 	for (index, stored) in stored {
 		if index < frame {
 			continue;
@@ -1071,6 +1125,7 @@ mod tests {
 			.append_group(moq_net::frame::Frame::new(Timestamp::unscaled(0), "frame"))
 			.unwrap();
 		let shared = Shared {
+			retention: None,
 			store: crate::Store::new(Mock::memory(), "rec"),
 			cache: quick_cache::sync::Cache::with_weighter(1, 0, super::super::Weight),
 		};

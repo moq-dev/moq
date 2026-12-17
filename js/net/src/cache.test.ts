@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
+import { defined } from "./defined.test-util.ts";
 import { StreamCode } from "./error.ts";
-import { hooks } from "./internal.ts";
+import { dropHole, hooks, staleHole } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
@@ -87,8 +88,8 @@ test("the sweep expires idle groups across tracks without a write", async () => 
 });
 
 // Every run a fresh reader of `producer` is told was given up: what the track still holds.
-function dropsHeld(producer: TrackProducer): bigint[] {
-	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+function dropsHeld(producer: TrackProducer, max: Duration | null = null): bigint[] {
+	const reader = producer.subscribe(withMax({ delay: { max } }));
 	const held: bigint[] = [];
 	for (let run = hooks.tryDrop(reader); run; run = hooks.tryDrop(reader)) held.push(run.start);
 	reader.close();
@@ -350,6 +351,67 @@ test("a forgotten skip under a start moved below it settles on the fill answer",
 		requests.close();
 	});
 });
+
+test("only a whole fill clears an unscoped drop", async () => {
+	await withClock(async () => {
+		for (const hole of [dropHole(), { reason: "old" } as const]) {
+			const producer = new TrackProducer("test", { maxAge: null });
+			hooks.dropTrackGroups(producer, 0n, 1n, hole);
+			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: true }).finish();
+			expect(dropsHeld(producer)).toEqual([0n]);
+			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true }).finish();
+			expect(dropsHeld(producer)).toEqual([]);
+			expect(await cached(producer)).toEqual([0n]);
+			producer.close();
+		}
+	});
+});
+
+// A fill answers the wide reader. The live feed already accounted for the key with OLD,
+// first in its drop record and then, once the pool forgets that record, in its arrivals.
+for (const [when, elapsed] of [
+	["before", 1_100],
+	["after", 1_500],
+] as const) {
+	test(`an evicted fill is asked again ${when} the feed's stale drop expires`, async () => {
+		await withClock(async (clock) => {
+			const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+			const producer = pooled(pool);
+			hooks.receiveTrack(producer);
+			hooks.proveTrack(producer);
+			hooks.startTrack(producer, { start: 0n, resolved: true });
+			const requests = producer.requests();
+			const narrow = producer.subscribe(withMax({ delay: { max: Duration.ZERO } }));
+			hooks.dropTrackGroups(producer, 0n, 1n, staleHole(0));
+			hooks.createEmpty(producer, 1n).finish();
+			expect(hooks.tryDrop(narrow)).toMatchObject({ start: 0n, end: 1n, reason: "old" });
+			expect(narrow.tryRecvGroup()?.start).toBe(1n);
+
+			const read = async () => {
+				const wide = producer.subscribe({ ranges: [{ start: 0n }] });
+				expect(wide.tryRecvGroup()?.start).toBe(1n);
+				expect(wide.tryRecvGroup()).toBeUndefined();
+				expect(hooks.fillsOwe(producer, 0n, 1n)).toEqual([{ start: 0n, end: 1n }]);
+				const fill = defined(await requests.requestedFill());
+				defined(fill.accept(0n)).finish();
+				fill.close();
+				expect(wide.tryRecvGroup()?.start).toBe(0n);
+				expect(hooks.tryRecvGroup(narrow, true)).toEqual({ kind: "idle" });
+				wide.close();
+			};
+			await read();
+			// A group expires after one idle window. Drops round up to the next quarter window.
+			await clock.advance(elapsed);
+			pool.sweep();
+			expect(hooks.producerHoldsGroup(producer, 0n)).toBe(false);
+			expect(dropsHeld(producer, Duration.ZERO)).toEqual(when === "before" ? [0n] : []);
+			await read();
+			narrow.close();
+			requests.close();
+			producer.close();
+		});
+	});
+}
 
 // A failed fill answer's drop accounts nothing the feed owes, even once the pool forgets it: the gap
 // stays owed until the feed delivers it or the tail's grace passes, as Rust records no drop for it.

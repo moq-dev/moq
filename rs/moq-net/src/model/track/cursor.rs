@@ -277,9 +277,8 @@ impl PartialEq for Several {
 /// replaced leaves its entry stale, dropped when a search meets it or once stale entries
 /// could outnumber the live groups.
 ///
-/// One index per track searched: a group's expiry that moved to a replacement copy (see
-/// [`GroupExpiry::for_track`]) searches its reader's servable on that copy's track, whose
-/// arrival order and stamps are its own.
+/// Each track has its own arrival order and stamps. When [`group::Expiry::for_replacement`]
+/// moves a group to a new copy, it searches the reader's window on that copy's track.
 ///
 /// Each index is for the cover it last searched: a search under an edited cover moves only
 /// the runs the edit moved, so a SUBSCRIBE_UPDATE costs its own ranges, never the cache.
@@ -322,10 +321,10 @@ impl Indexed {
 				self.groups.insert(entry.key, entry.stamp);
 			}
 		}
-		self.taken = state.cache_state().next_arrival;
+		self.taken = state.data.next_arrival;
 		// A live entry is a visible slot, so past twice their count most entries are stale,
 		// and a prune costs each entry it drops one lookup.
-		if self.groups.len() > 2 * state.cache_state().visible.len().max(LIVE_BATCH) {
+		if self.groups.len() > 2 * state.data.visible.len().max(LIVE_BATCH) {
 			self.groups.retain(|key, stamp| current(state, *key, *stamp).is_some());
 		}
 	}
@@ -359,7 +358,7 @@ impl Indexed {
 /// The live slot at `key`, if it is still the incarnation stamped `stamp`.
 pub(super) fn current(state: &TrackState, key: u64, stamp: u32) -> Option<&Slot> {
 	state
-		.cache_state()
+		.data
 		.lookup
 		.get(&key)
 		.filter(|slot| slot.stamp == stamp && slot.visible)
@@ -648,7 +647,7 @@ impl<'a> Judge<'a> {
 		if key < state.cache_floor(budget) {
 			return Some(Stale::Budget);
 		}
-		if !state.cache_state().lookup.contains_key(&key) {
+		if !state.data.lookup.contains_key(&key) {
 			return None;
 		}
 		if state.aged_past(key, self.edge, &mut self.whole) {
@@ -1169,7 +1168,7 @@ impl DropScan {
 		if let Some(settling) = settling {
 			let within = settling.start.max(span.start)..settling.end.min(span.end);
 			if !within.is_empty() {
-				for (run, _) in state.cache_state().drops.map.overlapping(&within) {
+				for (run, _) in state.data.drops.map.overlapping(&within) {
 					grown.push(run.start.max(span.start)..run.end.min(span.end));
 				}
 			}
@@ -1191,7 +1190,7 @@ impl DropScan {
 		// now; otherwise fold in only the runs that changed and what the window gained, so a
 		// drop costs each cursor the runs it touches, even one that starts a range.
 		let rescan = std::mem::take(&mut record.rescan);
-		let revision = state.cache_state().drops.changes.revision();
+		let revision = state.data.drops.changes.revision();
 		let same_scan = !rescan && self.matches(within);
 		if same_scan && self.seen == revision && record.pending.is_empty() {
 			return None;
@@ -1214,7 +1213,7 @@ impl DropScan {
 					record.pending.remove(run);
 				}
 			}
-			for (dropped, hole) in state.cache_state().drops.map.overlapping(&changed) {
+			for (dropped, hole) in state.data.drops.map.overlapping(&changed) {
 				let run = dropped.start.max(changed.start)..dropped.end.min(changed.end);
 				// A received stale run, or the part below where it settles this reader, is unknown
 				// to it.
@@ -1234,7 +1233,7 @@ impl DropScan {
 			}
 		};
 		if same_scan {
-			for changed in state.cache_state().drops.changes.since(prev_seen) {
+			for changed in state.data.drops.changes.since(prev_seen) {
 				fold_changed(record, &self.drift, changed);
 			}
 		} else {
@@ -1251,7 +1250,7 @@ impl DropScan {
 			self.groups = window.groups().cloned();
 			match grown {
 				Some(grown) => {
-					for changed in state.cache_state().drops.changes.since(prev_seen).chain(grown) {
+					for changed in state.data.drops.changes.since(prev_seen).chain(grown) {
 						fold_changed(record, &self.drift, changed);
 					}
 				}
@@ -1283,7 +1282,7 @@ impl DropScan {
 			let range = match pending.received {
 				true => {
 					let Some((held, _)) = state
-						.cache_state()
+						.data
 						.drops
 						.map
 						.overlapping(&range)
@@ -1375,7 +1374,7 @@ pub(super) struct Filter {
 	/// budget. Scanned in the cache in the subscription's order, so each cached group in
 	/// them is visited once.
 	pub(super) owed: RangeInclusiveSet<u64>,
-	/// What a ranked read found stale of what it holds unread, forgotten as it is owed anew.
+	/// What a ranked read ruled out per policy, forgotten as it is owed anew.
 	pub(super) proven: Proven,
 	/// The keys the arrival walk just took in, until [`Cursor::owe_arrivals`] owes them.
 	/// Empty between reads, and kept at up to [`ARRIVED_KEPT`] keys of capacity so a wake
@@ -1539,7 +1538,7 @@ impl Cursor {
 	pub(super) fn late(&mut self, below: u64) -> Vec<u64> {
 		let state = self.state.read();
 		let from = self.late;
-		self.late = state.cache_state().next_arrival;
+		self.late = state.data.next_arrival;
 		state
 			.arrivals_from(from)
 			.map(|entry| entry.key)
@@ -1628,7 +1627,7 @@ impl Cursor {
 		}
 		let state = self.state.read();
 		// A failed read waits on no time start until its ranges change.
-		let times = match state.cache_state().upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
+		let times = match state.data.upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
 			true => times.collect(),
 			false => Vec::new(),
 		};
@@ -1741,7 +1740,7 @@ impl Cursor {
 	/// reads resolve against the new ranges.
 	pub(super) fn window_moved(&mut self) {
 		self.record.delivered.reopen(self.filter.window.held());
-		// What a retired range proved would otherwise outlive it under a budget another shares.
+		// Range edits can change both coverage and the widest budget at each key.
 		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
@@ -1822,7 +1821,7 @@ impl Cursor {
 			// A received stale run that does not settle this reader is unknown to it, so it
 			// still wants those groups.
 			for (run, _) in state
-				.cache_state()
+				.data
 				.drops
 				.map
 				.overlapping(&gap)
@@ -1992,18 +1991,17 @@ impl Cursor {
 		// The arrival walk reads the window from the floor.
 		let admitted = Admitted::new(&self.filter.window, self.floor(), self.end_key);
 		let moved = self.filter.admitted_at.and_then(|_| {
-			let cached = {
+			let gained = {
 				let state = self.state.read();
-				state
-					.cache_state()
-					.lookup
-					.first_key_value()
-					.map(|(first, _)| *first)
-					.zip(state.cache_state().lookup.last_key_value().map(|(last, _)| *last))
-			};
-			let gained = match cached {
-				Some((first, last)) => admitted.gained(&self.filter.admitted, first, last)?,
-				None => admitted.gained(&self.filter.admitted, 1, 0)?,
+				let cache = &state.data.lookup;
+				let mut gained = match (cache.first_key_value(), cache.last_key_value()) {
+					(Some((&first, _)), Some((&last, _))) => admitted.gained(&self.filter.admitted, first, last)?,
+					_ => admitted.gained(&self.filter.admitted, 1, 0)?,
+				};
+				// Empty gains would cost a cache probe on every ranked pick. Later
+				// arrivals are owed independently by owe_arrivals.
+				gained.retain(|run| cache.range(run.clone()).next().is_some());
+				gained
 			};
 			let owed = self
 				.filter
@@ -2089,7 +2087,7 @@ impl Cursor {
 				false => filter.owed.last(),
 			}
 			.cloned()?;
-			let mut slots = state.cache_state().lookup.range(run.clone()).map(|(_, slot)| slot);
+			let mut slots = state.data.lookup.range(run.clone()).map(|(_, slot)| slot);
 			let found = match ascending {
 				true => slots.find(|slot| slot.is_walked()),
 				false => slots.rev().find(|slot| slot.is_walked()),
@@ -2100,7 +2098,7 @@ impl Cursor {
 			let mut pass = |span: ops::RangeInclusive<u64>| {
 				if let Some(misses) = &mut misses {
 					for (&key, _) in state
-						.cache_state()
+						.data
 						.lookup
 						.range(span.clone())
 						.filter(|(_, slot)| slot.is_abandoned())
@@ -2127,11 +2125,11 @@ impl Cursor {
 
 	/// The group this arrival read holds unread, owed and cached, answered by a fill, or a head
 	/// answered, that ranks highest by the policy it would go out at now, with where it came
-	/// from and its rank. Within one range's run its groups rank in that range's order, so the
-	/// first one there the range still wants ranks highest among them; the best of those, one
-	/// per range, is the best of all. `None` when no range wants any it holds.
+	/// from and its rank. Ranges sharing a policy agree on order. A group fresh under
+	/// any of them is fresh under the widest budget covering it, so the first policy
+	/// with a fresh group wins. `None` when no range wants any group held.
 	///
-	/// Each range passes over what an earlier read proved stale under its budget (see
+	/// Each policy passes over groups it already rejected, including gaps in its coverage (see
 	/// [`Proven`]), so a backlog one range finds stale and another still wants costs each group
 	/// one look as it drains, not one per read.
 	#[cfg(feature = "async")]
@@ -2147,26 +2145,53 @@ impl Cursor {
 			&state,
 			Basis {
 				changed: changes.count,
+				bound: drift.bound,
 				servable: drift.edge.servable.clone(),
-				floor: state.cache_state().upstream.live_floor,
+				floor: state.data.upstream.live_floor,
 				owed,
 				edge: drift.edge.presentation(&state),
 				whole: *drift.edge.whole.0.get_or_init(|| state.live_edge(&Servable::ALL)),
 			},
 			changes,
 		);
-		let best = self.rank_unread(&state, drift, |budget, run, ascending, wants| {
-			self.first_fresh(&state, owed, run, ascending, proven.under(budget), wants)
+		let mut judge = Judge::new(&state, &drift.edge);
+		let best = self.filter.window.ranked().find_map(|(&policy, layer)| {
+			let ascending = policy.order == Order::Ascending;
+			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
+				layer
+					.at(key)
+					.is_some_and(|budget| !judge.is_stale(key, clamp_max_delay(budget, drift.bound)))
+			})?;
+			Some((
+				key,
+				taken,
+				(policy.priority, crate::priority::in_group(key, 0, policy.order)),
+			))
 		});
-		proven.settle();
 		// Every verdict passed over must still stand: judged afresh, the pick is the same. Only on
 		// the unit tests' frozen or simulated clock: on a live one a group can age, or a writer
 		// abort or start one, between the two scans.
 		#[cfg(test)]
 		{
-			let afresh = self.rank_unread(&state, drift, |_, run, ascending, wants| {
-				self.first_unread(&state, owed, run, ascending, wants)
-			});
+			let mut judge = Judge::new(&state, &drift.edge);
+			let afresh = self
+				.filter
+				.window
+				.reads()
+				.filter_map(|(range, run)| {
+					let policy = range.policy();
+					let budget = clamp_max_delay(range.budget(), drift.bound);
+					let (key, taken) =
+						self.first_unread(&state, owed, run, policy.order == Order::Ascending, |key| {
+							!judge.is_stale(key, budget)
+						})?;
+					Some((
+						key,
+						taken,
+						(policy.priority, crate::priority::in_group(key, 0, policy.order)),
+					))
+				})
+				.max_by_key(|(_, _, rank)| *rank);
 			debug_assert_eq!(
 				afresh.map(|(key, _, rank)| (key, rank)),
 				best.map(|(key, _, rank)| (key, rank)),
@@ -2176,52 +2201,24 @@ impl Cursor {
 		self.filter.proven = proven;
 		let (key, taken, rank) = best?;
 		let consumer = match taken {
-			Taken::Owed | Taken::Filled => state.cache_state().lookup.get(&key)?.serving().consume(),
+			Taken::Owed | Taken::Filled => state.data.lookup.get(&key)?.serving().consume(),
 			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
 		};
 		Some((consumer, taken, rank))
 	}
 
-	/// The best of what `first` finds unread in each range's run, ascending or not, that the
-	/// range wants under its budget, with where it came from and its rank.
-	#[cfg(feature = "async")]
-	fn rank_unread(
-		&self,
-		state: &TrackState,
-		drift: &Drift,
-		mut first: impl FnMut(Duration, ops::RangeInclusive<u64>, bool, &mut dyn FnMut(u64) -> bool) -> Option<(u64, Taken)>,
-	) -> Option<(u64, Taken, Rank)> {
-		let mut best: Option<(u64, Taken, Rank)> = None;
-		let mut judge = Judge::new(state, &drift.edge);
-		for (range, run) in self.filter.window.reads() {
-			let policy = range.policy();
-			let budget = clamp_max_delay(range.budget(), drift.bound);
-			let mut wants = |key: u64| !judge.is_stale(key, budget);
-			let ascending = policy.order == Order::Ascending;
-			let Some((key, taken)) = first(budget, run, ascending, &mut wants) else {
-				continue;
-			};
-			let rank = (policy.priority, crate::priority::in_group(key, 0, policy.order));
-			if best.is_none_or(|(_, _, best)| rank > best) {
-				best = Some((key, taken, rank));
-			}
-		}
-		best
-	}
-
-	/// [`Self::first_unread`], passing over the runs of `stale` and adding to them what it
-	/// passes, up to the furthest key it or they found stale: a group landing past that later
-	/// falls outside them rather than splitting one, and a scan finding nothing stale adds nothing.
+	/// Remember rejected groups per policy until the window moves or the
+	/// cursor owes them anew. This includes groups in other policies' gaps.
 	#[cfg(feature = "async")]
 	fn first_fresh(
 		&self,
 		state: &TrackState,
 		owed: bool,
-		run: ops::RangeInclusive<u64>,
 		ascending: bool,
 		stale: &mut RangeInclusiveSet<u64>,
 		mut wants: impl FnMut(u64) -> bool,
 	) -> Option<(u64, Taken)> {
+		let run = 0..=u64::MAX;
 		let mut refused = None;
 		let mut wants = |key: u64| {
 			#[cfg(test)]
@@ -2279,16 +2276,16 @@ impl Cursor {
 			(false, _) => Box::new(std::iter::empty()),
 			(true, true) => Box::new(
 				(self.filter.owed.overlapping(&run))
-					.flat_map(move |owed| state.cache_state().lookup.range(clip(owed)).filter_map(walked)),
+					.flat_map(move |owed| state.data.lookup.range(clip(owed)).filter_map(walked)),
 			),
 			(true, false) => Box::new(
 				(self.filter.owed.overlapping(&run).rev())
-					.flat_map(move |owed| state.cache_state().lookup.range(clip(owed)).rev().filter_map(walked)),
+					.flat_map(move |owed| state.data.lookup.range(clip(owed)).rev().filter_map(walked)),
 			),
 		};
 		// An answered group evicted or aborted since is passed over.
 		let serves = |key: u64| {
-			let slot = state.cache_state().lookup.get(&key);
+			let slot = state.data.lookup.get(&key);
 			slot.is_some_and(|slot| slot.serves_end())
 				.then_some((key, Taken::Filled))
 		};
@@ -2332,14 +2329,14 @@ impl Cursor {
 	/// [`Self::lowest_unread`] in `state`, already read.
 	fn lowest_unread_in(&self, state: &TrackState, from: u64) -> Option<group::Consumer> {
 		let owed = (self.filter.owed.overlapping(&(from..=u64::MAX))).find_map(|run| {
-			let mut slots = state.cache_state().lookup.range((*run.start()).max(from)..=*run.end());
+			let mut slots = state.data.lookup.range((*run.start()).max(from)..=*run.end());
 			slots.find(|(_, slot)| slot.is_walked()).map(|(_, slot)| slot.serving())
 		});
 		// An answered group evicted or aborted since is passed over, as `next_filled` prunes it.
 		let filled = (self.misses.as_ref()).and_then(|misses| {
 			misses.filled_from(from).find_map(|key| {
 				state
-					.cache_state()
+					.data
 					.lookup
 					.get(&key)
 					.filter(|slot| slot.serves_end())
@@ -2374,14 +2371,13 @@ impl Cursor {
 		let state = self.state.read();
 		// A fill's answer counts too: a widening hands it back to the fills (see `reowe`).
 		let refills = self.misses.is_some();
-		self.record.skipped.prune(
-			state.cache_state().lookup.len() + state.cache_state().eviction.lost.len(),
-			|run| {
-				!(state.cache_state().lookup.range(run.clone()))
+		self.record
+			.skipped
+			.prune(state.data.lookup.len() + state.data.eviction.lost.len(), |run| {
+				!(state.data.lookup.range(run.clone()))
 					.any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
-					&& !state.cache_state().eviction.lost.holds(run.clone())
-			},
-		);
+					&& !state.data.eviction.lost.holds(run.clone())
+			});
 	}
 
 	/// Owe again the groups this cursor skipped as stale under a budget narrower than
@@ -2415,7 +2411,7 @@ impl Cursor {
 			// A fill's answer is no live-feed slot, which is all the owed set reads: it goes
 			// back to the fills answered.
 			if let Some(misses) = &mut self.misses {
-				for (key, slot) in state.cache_state().lookup.range(owed.clone()) {
+				for (key, slot) in state.data.lookup.range(owed.clone()) {
 					if !slot.visible && slot.serves_end() {
 						misses.refill(*key);
 					}
@@ -2558,7 +2554,7 @@ impl Cursor {
 	/// has no clock to give it up.
 	pub(super) fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
 		let window = &self.filter.window;
-		match state.cache_state().upstream.anchors.received() {
+		match state.data.upstream.anchors.received() {
 			true => state.owed(groups, window),
 			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
 		}
@@ -2570,7 +2566,7 @@ impl Cursor {
 	/// it won't.
 	///
 	/// Ready with `true` once the walk would hand out a group in `groups` cached after
-	/// `seen`, the [`TrackState::cached`] count it began at: groups land on other threads,
+	/// `seen`, the [`CacheState::cached`] count it began at: groups land on other threads,
 	/// and one landing after the walk passed its key would read as accounted for here, yet
 	/// never be handed out. Each `true` takes a new landing, so walking again cannot spin.
 	pub(super) fn poll_owed(
@@ -2586,7 +2582,7 @@ impl Cursor {
 		let window = &self.filter.window;
 		self.poll(waiter, |state| {
 			// Nothing cached since the walk began leaves nothing to find: no rescan per candidate.
-			if state.cache_state().cached > seen
+			if state.data.cached > seen
 				&& state
 					.walk(groups.start, self.end_key, window)
 					.take_while(|slot| slot.group.start < groups.end)
@@ -2595,9 +2591,7 @@ impl Cursor {
 				return Poll::Ready(Ok(true));
 			}
 			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups
-				.start
-				.max(drift.budget.floor(state.cache_state().upstream.live_floor));
+			let floor = groups.start.max(drift.budget.floor(state.data.upstream.live_floor));
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
@@ -2611,12 +2605,7 @@ impl Cursor {
 					continue;
 				}
 				// The ledger may stop owing it before the budget gives up on it.
-				if let Some(folds) = state
-					.cache_state()
-					.production
-					.arrivals
-					.folds_at(owed, state.arrival_grace())
-				{
+				if let Some(folds) = state.data.production.arrivals.folds_at(owed, state.arrival_grace()) {
 					state.cache.watch_wall(folds, waiter);
 				}
 				// Parked on the track too: the group landing, its drop, or a group landing
@@ -2649,14 +2638,12 @@ impl Cursor {
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
 				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times
-					.start
-					.max(drift.budget.floor(state.cache_state().upstream.live_floor));
+				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
 					// With every key from the floor through the time accounted for, a group still
 					// to come containing it lies below the floor, which the read never hands out.
-					let unaccounted = match state.cache_state().upstream.anchors.received() {
+					let unaccounted = match state.data.upstream.anchors.received() {
 						true => state.unaccounted(floor..time.saturating_add(1), drift, grace, self.misses.as_deref()),
 						false => Some(None),
 					};
@@ -2740,7 +2727,7 @@ impl Cursor {
 		if key < self.floor() || !self.admits(key) {
 			return;
 		}
-		let arrived = (self.state.read().cache_state().lookup.get(&key)).is_none_or(Slot::is_walked);
+		let arrived = (self.state.read().data.lookup.get(&key)).is_none_or(Slot::is_walked);
 		match &mut self.misses {
 			Some(misses) if !arrived => misses.refill(key),
 			misses => {
@@ -2947,9 +2934,7 @@ impl Cursor {
 	pub(super) fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
-			state: self.state.passive(),
-			cache: self.cache.clone(),
-			reading: Reading::new(self.state.clone()),
+			reading: Reading::new(self.state.clone(), self.cache.clone()),
 			subscription: self.subscription.consume(),
 			successors: Successors::Cursor(self.published.consume()),
 			key,
@@ -2991,7 +2976,7 @@ impl Cursor {
 			return false;
 		}
 		let asking = &asking(&self.subscription, self.key_order);
-		let fills = self.state.read().cache_state().fills.clone();
+		let fills = self.state.read().data.fills.clone();
 		let asked: BTreeSet<(u64, u64)> = self
 			.filter
 			.lookups
@@ -3004,7 +2989,7 @@ impl Cursor {
 			}
 			let join = fills.lock().time_start(&fills, time, floor, *asking);
 			// The group the floor is past: the one just below it, or a whole one ending there.
-			let below = (self.state.read().cache_state().lookup.range(..floor).next_back())
+			let below = (self.state.read().data.lookup.range(..floor).next_back())
 				.filter(|(key, slot)| key.checked_add(1) == Some(floor) || slot.end() == Some(floor))
 				.map(|(&key, slot)| (key, slot.serving().clone()));
 			self.filter.lookups.push(Lookup {
@@ -3059,7 +3044,7 @@ impl Cursor {
 								self.filter.window.found(time, Found::Dropped { floor: 0 }, &**state);
 								return Poll::Ready(());
 							}
-							let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+							let Some((&key, slot)) = state.data.lookup.range(..=time).next_back() else {
 								return Poll::Pending;
 							};
 							let start = slot.reached(key, time);
@@ -3277,7 +3262,7 @@ impl Cursor {
 		let asking = asking(&self.subscription, self.key_order);
 		misses.update(&asking);
 		if misses.can_promote() {
-			let fills = self.state.read().cache_state().fills.clone();
+			let fills = self.state.read().data.fills.clone();
 			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
@@ -3563,7 +3548,7 @@ impl Cursor {
 			return;
 		}
 		let state = self.state.read();
-		if self.filter.owed.len() <= state.cache_state().lookup.len().saturating_mul(2)
+		if self.filter.owed.len() <= state.data.lookup.len().saturating_mul(2)
 			|| !state.serves_bounded(&self.filter.window)
 		{
 			return;
@@ -3571,7 +3556,7 @@ impl Cursor {
 		let gone: Vec<_> = (self.filter.owed.iter())
 			.filter(|run| {
 				!state
-					.cache_state()
+					.data
 					.lookup
 					.range((*run).clone())
 					.any(|(_, slot)| slot.is_walked())
@@ -3725,7 +3710,7 @@ impl Cursor {
 				})
 				.map(|(key, stale)| {
 					// An evicted headless copy counts as a group of unknown size.
-					let content = match state.cache_state().lookup.get(&key) {
+					let content = match state.data.lookup.get(&key) {
 						Some(slot) => slot.group.consume().content(),
 						None => stats::Content {
 							groups: 1,
@@ -3859,7 +3844,7 @@ impl Cursor {
 		// Snapshot arrivals for poll_owed anew each batch. Appends between polls
 		// are still ahead of us, so counting them as late could restart forever.
 		let snapshot = |state: &TrackState| {
-			let cache = state.cache_state();
+			let cache = &state.data;
 			(
 				cache.cached,
 				cache.newest_produced,
@@ -3871,7 +3856,7 @@ impl Cursor {
 		let mut seen = None;
 		if let Some(seek) = &self.filter.seek {
 			let state = self.state.read();
-			let cache = state.cache_state();
+			let cache = &state.data;
 			changed = self.cache.changes().count;
 			// A live arrival at or below the old newest bumps changed. Only a
 			// fetch can take the scan past it, where even an append could land

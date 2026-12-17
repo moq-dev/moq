@@ -207,7 +207,9 @@ export class AudioRingBuffer {
 	#resume(): void {
 		if (!this.#stalled || this.length <= 0) return;
 		const cushion = Math.min(this.#latencySamples, this.#stretch.window + this.#period);
-		const need = this.#started ? cushion : this.#latencySamples;
+		// A replacement arriving at a declared tail continues the running timeline.
+		// Its first packet can play immediately, even if the last read reached silence.
+		const need = this.#started ? (this.#silent ? 0 : cushion) : this.#latencySamples;
 		const complete = this.#end !== undefined && this.#writeIndex >= this.#end;
 		if (this.length < need && !complete) return;
 		this.#stalled = false;
@@ -311,6 +313,13 @@ export class AudioRingBuffer {
 	 */
 	truncate(timestamp: number): void {
 		const target = Math.round((timestamp / 1_000_000) * this.rate);
+		// Retire the old end before trimming. A replacement overlapping the
+		// playing tail continues it, even at the exact sample it runs dry.
+		// Only a real gap after that end starts a separate utterance.
+		if (this.#end !== undefined) {
+			if (target > this.#writeIndex && !this.#contiguous(target)) this.next();
+			else this.#end = undefined;
+		}
 		if (target < this.#writeIndex) {
 			// What the stretch holds runs the read index ahead of the playhead. Return it so the successor
 			// replaces whatever of it is still unplayed, resuming the ring at the sample now playing.

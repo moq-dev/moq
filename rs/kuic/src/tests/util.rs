@@ -1091,7 +1091,7 @@ pub(super) fn client_config_with_deterministic_pns() -> client::Config {
 	cfg
 }
 
-/// Cubic instead of the production BBR3, for a test that scripts Cubic's packet schedule
+/// Cubic instead of the default KBR, for a test that scripts Cubic's packet schedule
 ///
 /// At zero RTT the window-derived pacer stops pacing, so a lockstep script sees whole windows
 /// leave at once, while BBR3 paces from its own rate and releases a burst nanoseconds later.

@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -2393,7 +2393,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab6e923c8e978e57cf63e2e200ca967d1d20f0ea2662b28f6d4e11c44aa6ab16"
 dependencies = [
  "anymap3",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -3587,6 +3587,7 @@ dependencies = [
  "kio",
  "kio-macros",
  "libc",
+ "nix 0.32.0",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -3618,6 +3619,7 @@ dependencies = [
  "arrayvec",
  "bytes",
  "kio",
+ "kla",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -3676,9 +3678,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be8be07e79073652ac377546b2b94ded2d3f8928195f187713e7a0289a3016dd"
+checksum = "872ab362a1eb2e218d244789c0e5dbd1d82674bdb98b0d3e7ebc0e9a3a5dbd85"
 dependencies = [
  "byteorder",
  "bytes",
@@ -3789,6 +3791,7 @@ dependencies = [
  "fastbloom",
  "hex-literal",
  "kio",
+ "kla",
  "kongest",
  "kuic",
  "lru-slab",
@@ -4020,6 +4023,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4178,7 +4190,7 @@ dependencies = [
  "equivalent",
  "event-listener",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -4197,6 +4209,7 @@ dependencies = [
  "kla",
  "moq-crypto",
  "moq-net",
+ "moq-tokio",
  "object_store",
  "percent-encoding",
  "quick_cache",
@@ -4428,6 +4441,7 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "tracing-test",
  "usage-rs",
  "webpki-roots",
  "workspace-hack",
@@ -4863,6 +4877,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kla",
  "kongest",
  "kuic",
  "kuic-sock",
@@ -5044,6 +5059,8 @@ dependencies = [
  "bytes",
  "hang",
  "kio",
+ "kla",
+ "kongest",
  "kuic-sock",
  "moq-crypto",
  "moq-mux",
@@ -5060,6 +5077,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
+ "windows-sys 0.101.0",
  "workspace-hack",
 ]
 
@@ -6020,7 +6038,7 @@ dependencies = [
  "itertools 0.15.0",
  "md-5 0.11.0",
  "nix 0.31.4",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml 0.41.0",
  "rand 0.10.4",
@@ -6132,9 +6150,9 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
@@ -6151,8 +6169,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -6169,10 +6197,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "paste"
-version = "1.0.15"
+name = "parking_lot_core"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.4",
+ "smallvec",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "pastey"
@@ -6514,7 +6548,7 @@ checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
 dependencies = [
  "dtoa",
  "itoa",
- "parking_lot",
+ "parking_lot 0.12.5",
  "prometheus-client-derive-encode",
 ]
 
@@ -6640,14 +6674,14 @@ dependencies = [
 
 [[package]]
 name = "quick_cache"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "403c1a912fec895cafb223201e368234842acb9220aaf08ab042ae89ba5f135c"
+checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
 dependencies = [
  "equivalent",
  "foldhash",
  "hashbrown 0.17.2",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -7683,9 +7717,9 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -7693,18 +7727,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7713,9 +7747,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap 2.14.2",
@@ -8121,7 +8155,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -8536,20 +8570,19 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-ctl"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+checksum = "f5b50d3cfa5fa92c25ad5eb648d3a05163042e2289c7119b866e729aa3926bc4"
 dependencies = [
  "libc",
- "paste",
  "tikv-jemalloc-sys",
 ]
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+checksum = "0252802f9e9ec5523cf1d5c0c961757c30782f53f96f5828c874690ec93f1a05"
 dependencies = [
  "cc",
  "libc",
@@ -8557,9 +8590,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+checksum = "380809168633d1a59f03cb1f0a11bffc0223cfb5ae827cb8f0e8379a62238bb0"
 dependencies = [
  "libc",
  "tikv-jemalloc-sys",
@@ -8647,7 +8680,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -9124,23 +9157,23 @@ dependencies = [
 [[package]]
 name = "uniffi"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "camino",
  "cargo_metadata",
  "clap",
- "uniffi_bindgen 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_core 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_bindgen 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_core 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
 name = "uniffi-bindgen"
 version = "0.1.0"
 dependencies = [
- "uniffi 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
  "workspace-hack",
 ]
 
@@ -9173,7 +9206,7 @@ dependencies = [
 [[package]]
 name = "uniffi_bindgen"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "askama",
@@ -9189,10 +9222,10 @@ dependencies = [
  "tempfile",
  "textwrap",
  "toml 1.2.3+spec-1.1.0",
- "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_udl 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_udl 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
@@ -9210,7 +9243,7 @@ dependencies = [
 [[package]]
 name = "uniffi_core"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9234,7 +9267,7 @@ dependencies = [
 [[package]]
 name = "uniffi_internal_macros"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -9263,7 +9296,7 @@ dependencies = [
 [[package]]
 name = "uniffi_macros"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "camino",
  "fs-err",
@@ -9273,7 +9306,7 @@ dependencies = [
  "serde",
  "syn 2.0.119",
  "toml 1.2.3+spec-1.1.0",
- "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
@@ -9291,12 +9324,12 @@ dependencies = [
 [[package]]
 name = "uniffi_meta"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "siphasher",
- "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "uniffi_pipeline 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
@@ -9315,13 +9348,13 @@ dependencies = [
 [[package]]
 name = "uniffi_pipeline"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "heck",
  "indexmap 2.14.2",
  "tempfile",
- "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_internal_macros 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
@@ -9339,12 +9372,12 @@ dependencies = [
 [[package]]
 name = "uniffi_udl"
 version = "0.32.2"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "anyhow",
  "textwrap",
- "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
- "weedle2 5.0.0 (git+https://github.com/kixelated/uniffi-rs?rev=35209f3)",
+ "uniffi_meta 0.32.2 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
+ "weedle2 5.0.0 (git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b)",
 ]
 
 [[package]]
@@ -9813,7 +9846,7 @@ dependencies = [
 [[package]]
 name = "weedle2"
 version = "5.0.0"
-source = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#35209f3f87051b940f68138fe685ed3ecfb02038"
+source = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#a9921d39bdd132f41f7e8764cc8ebb67dff1dd00"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -9834,7 +9867,7 @@ dependencies = [
  "js-sys",
  "log",
  "naga 30.0.2",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -9867,7 +9900,7 @@ dependencies = [
  "naga 30.0.2",
  "naga-types 30.0.2",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -9944,7 +9977,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "once_cell",
  "ordered-float",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "portable-atomic-util",
  "profiling",
@@ -10531,6 +10564,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "mio",
+ "nix 0.32.0",
  "nom 7.1.3",
  "nom 8.0.0",
  "num-bigint",

@@ -627,12 +627,12 @@ impl<T: Task> Tasks<T> {
 						advanced = true;
 					}
 					let cx = Context::from_waker(&self.wakers[index]);
-					let child_waiter = occupant.park.hold(&cx);
+
 					// Each child is its own task, so a large sweep of finite children is not
 					// one spinning poll.
 					#[cfg(feature = "sim")]
 					let _scope = crate::coop::child();
-					if let Poll::Ready(output) = occupant.task.poll(child_waiter) {
+					if let Poll::Ready(output) = occupant.park.poll(&cx, |waiter| occupant.task.poll(waiter)) {
 						let occupant = self.children[index].take().expect("polled slot is occupied");
 						self.free.push(index);
 						self.len -= 1;
@@ -654,10 +654,10 @@ impl<T: Task> Tasks<T> {
 			};
 			let events = crate::clock::sim::events();
 			let cx = Context::from_waker(&self.wakers[index]);
-			let child_waiter = occupant.park.hold(&cx);
+
 			let poll = {
 				let _scope = crate::coop::child();
-				occupant.task.poll(child_waiter)
+				occupant.park.poll(&cx, |waiter| occupant.task.poll(waiter))
 			};
 			if poll.is_ready() || crate::clock::sim::events() != events {
 				crate::clock::sim::blame(self.sim[index].location, index);

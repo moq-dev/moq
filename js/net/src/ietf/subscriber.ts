@@ -47,7 +47,7 @@ import { wireOf } from "../wire.ts";
 import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
 import * as Cluster from "./cluster.ts";
 import { ObjectDatagram } from "./datagram.ts";
-import { requestReason, SubscribeRefused } from "./error.ts";
+import { requestReason, SubscribeRefused, tokenRefusal } from "./error.ts";
 import { Fetch, FetchHeader, FetchOk } from "./fetch.ts";
 import { isDraft20 } from "./filter.ts";
 import { Join } from "./join.ts";
@@ -610,7 +610,7 @@ export class Subscriber {
 					// A well-formed refusal already ended the request, so end ours cleanly before
 					// failing it. Anything else leaves the stream for the reset.
 					if (framed.type === RequestError.id) {
-						await RequestError.decode(framed.reader, version);
+						this.#refused(token, await RequestError.decode(framed.reader, version));
 						request.close();
 					}
 					throw new Error(`SubscribeNamespace rejected: typeId=0x${framed.type.toString(16)}`);
@@ -688,7 +688,7 @@ export class Subscriber {
 							// The answer to a renewal. A refused one leaves the request to the peer,
 							// which ends it once the credential it holds lapses.
 							if (msgType === RequestOk.id) await RequestOk.decode(framed.reader, version);
-							else await RequestError.decode(framed.reader, version);
+							else this.#refused(renewals.token(), await RequestError.decode(framed.reader, version));
 							renewals.answered();
 						} else {
 							throw new Error(
@@ -728,6 +728,13 @@ export class Subscriber {
 		} finally {
 			release();
 		}
+	}
+
+	// Namespace admission and live renewals are local. Older relays can forward an
+	// upstream token error on SUBSCRIBE, FETCH or TRACK_STATUS.
+	#refused(token: Uint8Array | undefined, err: RequestError) {
+		const code = tokenRefusal(err.errorCode);
+		if (token && code !== undefined) this.#auth?.refusedCarried(token, SessionCode[code]);
 	}
 
 	/** The session credential a new request carries, if any. */
@@ -776,6 +783,7 @@ export class Subscriber {
 		void send();
 		return {
 			owed: () => owed,
+			token: () => held,
 			answered: () => {
 				owed -= 1;
 				void send();
@@ -1049,7 +1057,7 @@ export class Subscriber {
 			// Terminal conditions settle at most once (PublishDone, track close = local
 			// unsubscribe, a revoked grant); race them once so the demand loop doesn't
 			// re-subscribe each pass.
-			const unanswered = new Signal(0);
+			const unanswered = new Signal<{ token?: Uint8Array } | undefined>(undefined);
 			const done = race([
 				this.#runPublishDone(stream, subscription, broadcast, unanswered).then(() => publisherEnded),
 				hooks.trackReleased(producer).then(() => localEnded),
@@ -1453,7 +1461,7 @@ export class Subscriber {
 		stream: RequestStream,
 		subscription: Subscription,
 		broadcast: Path.Valid,
-		unanswered: Signal<number>,
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 	): Promise<void> {
 		const version = this.#session.version;
 		// A refused update is followed by PUBLISH_DONE, which ends the subscription, so no
@@ -1465,13 +1473,15 @@ export class Subscriber {
 			if (framed === undefined) throw new ProtocolViolation("subscribe stream ended without PUBLISH_DONE");
 			const { type } = framed;
 			if (type === PublishDone.id) break;
-			const answer = (type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() > 0;
+			const answer =
+				(type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() !== undefined;
 			if (!answer) throw new ProtocolViolation(`unexpected message on a subscription: 0x${type.toString(16)}`);
 			if (type === RequestOk.id) {
 				await RequestOk.decode(framed.reader, version);
-				unanswered.update((count) => count - 1);
+				unanswered.set(undefined);
 			} else {
 				const err = await RequestError.decode(framed.reader, version);
+				this.#refused(unanswered.peek()?.token, err);
 				console.debug(`subscription update refused: ${err.reasonPhrase}`);
 				refused = true;
 			}
@@ -1530,7 +1540,7 @@ export class Subscriber {
 		requestId: bigint,
 		producer: track.Producer,
 		{ priority: sent, token: held }: { priority: number; token: Uint8Array | undefined },
-		unanswered: Signal<number>,
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 		done: Promise<unknown>,
 	): Promise<void> {
 		const version = this.#session.version;
@@ -1550,7 +1560,7 @@ export class Subscriber {
 			const credential = this.#credential();
 			const renew =
 				held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
-			if ((!reprice && !renew) || unanswered.peek() > 0) {
+			if ((!reprice && !renew) || unanswered.peek() !== undefined) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
 					disposes.push(
@@ -1588,7 +1598,7 @@ export class Subscriber {
 				return;
 			}
 			// Counted before writing: the answer can be read before the write's promise resolves.
-			unanswered.update((count) => count + 1);
+			unanswered.set({ token: renew });
 			try {
 				await stream.writer.write(message);
 			} catch {
@@ -2090,6 +2100,9 @@ export class Subscriber {
 			let flags = group.flags;
 			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
 			let priorObject: bigint | undefined;
+			let endTime: bigint | undefined;
+			const finish = (group: netGroup.Producer) =>
+				endTime === undefined ? group.finish() : group.finishAt(endTime);
 			// A Prior Group ID Gap is applied once per group.
 			let gapped = false;
 			for (;;) {
@@ -2163,23 +2176,20 @@ export class Subscriber {
 					if (producer && !sparse && frame.idDelta !== 0) throw new ObjectIdGap(frame.idDelta);
 					await last();
 					const wireObject =
-						priorObject === undefined ? frame.idDelta : Number(priorObject + 1n) + frame.idDelta;
-					// A moq-timestamp Object ID names where the track ends in time, which the frames
-					// already held place: before the first frame at or past it. A group this copy
-					// can't place it in ends before the next group.
+						priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
+					// A timed Object ID is not a frame count. A marker-only group exists,
+					// so frame 0 (before that group) cannot represent its exclusive end.
 					const placed =
-						timescale !== undefined && wireObject > 0 && !producer
-							? hooks.finishedTimedFrame(track, group.groupId, BigInt(wireObject), timescale)
+						timescale !== undefined && wireObject > 0n
+							? producer
+								? hooks.groupFrameCount(producer)
+								: hooks.finishedTimedFrame(track, group.groupId, wireObject, timescale)
 							: undefined;
 					const end =
-						sparse && wireObject > 0
-							? producer
-								? { group: group.groupId, frame: hooks.groupFrameCount(producer) }
-								: placed !== undefined
-									? { group: group.groupId, frame: placed }
-									: { group: group.groupId + 1n, frame: 0 }
-							: { group: group.groupId, frame: wireObject };
-					producer?.finish();
+						sparse && wireObject > 0n && !placed
+							? { group: group.groupId + 1n, frame: 0 }
+							: { group: group.groupId, frame: placed ?? Number(wireObject) };
+					if (producer) finish(producer);
 					try {
 						hooks.endTrack(track, end);
 					} catch (err: unknown) {
@@ -2214,6 +2224,13 @@ export class Subscriber {
 					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
 				priorObject = objectId;
 				const timestamp = objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n);
+				if (endTime !== undefined || (frame.groupFin && !sparse))
+					throw new StreamError(StreamCode.MalformedTrack, { message: "invalid GROUP_FIN" });
+				if (frame.groupFin) {
+					open();
+					endTime = BigInt(timestamp.value);
+					continue;
+				}
 				// A timed group starts at its first object's time: one this stream carries, by
 				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
 				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
@@ -2224,7 +2241,7 @@ export class Subscriber {
 			}
 
 			// A group with no objects still exists.
-			open().finish();
+			finish(open());
 		} catch (err: unknown) {
 			if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
 			const e = await sessionCause(this.#quic, err);
@@ -2313,6 +2330,7 @@ export class Subscriber {
 		// A whole group took the key first, or the join gave up: read the rest away.
 		let discarding = false;
 		let next = 0;
+		let endTime: bigint | undefined;
 		// The prior entry was an End of Group, so the head's group takes no more objects.
 		let ended = false;
 		try {
@@ -2386,7 +2404,8 @@ export class Subscriber {
 
 				const timestamp = objectTime(timescale, join.key, oid, object.tie ?? 0n);
 				// The head starts the group, so on a timed track its first object sits at the Group ID.
-				if (first && timescale !== undefined && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
+				if (first && !object.groupFin && timescale !== undefined && oid !== (object.tie ?? 0n))
+					throw new TimestampMismatch();
 				if (first) {
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
@@ -2395,13 +2414,16 @@ export class Subscriber {
 						continue;
 					}
 				}
-				if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
+				if (endTime !== undefined || (object.groupFin && timescale === undefined))
+					throw new StreamError(StreamCode.MalformedTrack, { message: "invalid GROUP_FIN" });
+				if (object.groupFin) endTime = BigInt(timestamp.value);
+				else if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
 				else if (producer && !(await receiveFrame(stream, producer, { size: object.size, timestamp }))) break;
 				next = Number(oid) + 1;
 				join.wrote(next);
 			}
 			console.debug(`join head: group=${join.key} objects=${next}`);
-			join.finish(producer);
+			join.finish(producer, endTime);
 		} catch (err: unknown) {
 			const e = await sessionCause(this.#quic, err);
 			if (e instanceof JoinUnsupported) console.warn(`${e.message}, joining at the next whole group`);
@@ -2506,6 +2528,7 @@ export class Subscriber {
 				const decoded = await new Reader(undefined, datagram.properties, this.#session.version).decode(
 					decodeObjectProperties,
 				);
+				if (decoded.groupFin) return;
 				tie = decoded.tie ?? 0n;
 			} catch (err) {
 				console.debug(`dropping a datagram with unreadable object properties: ${reason(err)}`);

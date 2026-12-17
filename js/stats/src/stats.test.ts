@@ -140,7 +140,10 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
-	// A node that predates the transmitted counter leaves it absent, apart from a counted zero.
+	// A node that predates a reading leaves it absent, distinct from a measured zero.
+	expect(PresenceSchema.parse({}).subscribers).toBeUndefined();
+	expect(PresenceSchema.parse({ subscribers: 0 }).subscribers).toBe(0);
+	expect(PresenceSchema.parse({ subscribers: 2 }).subscribers).toBe(2);
 	expect(PresenceSchema.parse({}).transmitted_bytes).toBeUndefined();
 	expect(PresenceSchema.parse({ transmitted_bytes: 0 }).transmitted_bytes).toBe(0);
 	// The pre-rename spellings are neither read nor kept.
@@ -276,4 +279,15 @@ test("a slow bucket reader drains the active run before switching or reporting l
 	await expect(bucket.next()).rejects.toBe(failure);
 	expect(await bucket.next()).toBeUndefined();
 	origin.close();
+});
+
+test("keeps viewer lag and drops only when the sender reports them", () => {
+	const dropped = { bytes: 7, frames: 1, groups: 1, datagrams: 0 };
+	const reported = TrafficSchema.parse({ lag: { "100ms": 9, inf: 3 }, dropped });
+	expect(reported).toMatchObject({ lag: { "50ms": 0, "100ms": 9, inf: 3 }, dropped });
+	const unsupported = TrafficSchema.parse({});
+	expect(unsupported).not.toHaveProperty("lag");
+	expect(unsupported).not.toHaveProperty("dropped");
+	expect(unsupported.stale).toEqual({ bytes: 0, frames: 0, groups: 0 });
+	expect(TrafficSchema.safeParse({ lag: { inf: -1 } }).success).toBe(false);
 });

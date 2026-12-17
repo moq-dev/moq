@@ -1,10 +1,11 @@
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
-import { decoderConfigKey } from "./config.ts";
+import type { Origin } from "../sync.ts";
+import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
 import { choose, enabledRenditions, MARGIN, steers } from "./selection.ts";
-import { supported } from "./supported.ts";
+import { accepted } from "./supported.ts";
 
 /** What the viewer wants from the video rendition; the source picks the best one within it. */
 export type Target = {
@@ -74,11 +75,11 @@ export class Source {
 	readonly in: Readonlys<SourceInput>;
 
 	// Renditions the WebCodecs decoder cannot play are filtered out.
-	#probe = new SupportProbe<Catalog.VideoConfig>("video", { supported, key: decoderConfigKey });
+	#probe = new SupportProbe<Catalog.VideoConfig>("video", { accepted, key: decoderConfigKey });
 
 	readonly #out = {
 		catalog: new Signal<Catalog.Video | undefined>(undefined),
-		available: new Signal<Record<string, Catalog.VideoConfig>>({}),
+		available: this.#probe.available,
 		error: this.#probe.error,
 		track: new Signal<string | undefined>(undefined),
 		config: new Signal<Catalog.VideoConfig | undefined>(undefined),
@@ -86,8 +87,17 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
-	/** Whether rendition support is still being resolved. @internal */
+	readonly #playback = new Signal<PlaybackIdentity | undefined>(undefined);
+	/** The selected decoder inputs with the codec spelling accepted by WebCodecs. @internal */
+	readonly playback: Getter<PlaybackIdentity | undefined> = this.#playback;
+	/** Whether startup still needs a playable rendition. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
@@ -120,20 +130,32 @@ export class Source {
 	#runSupported(effect: Effect): void {
 		// Read the catalog from the broadcast itself, so the probe result is tagged with the right one.
 		const broadcast = effect.get(this.in.broadcast);
-		const renditions = (broadcast && effect.get(broadcast.out.catalog)?.video?.renditions) ?? {};
-		this.#probe.run(effect, renditions, (available) => this.#out.available.set(available));
+		const section = broadcast && effect.get(broadcast.out.catalog)?.video;
+		const renditions = section?.renditions ?? {};
+		// Snapshot the initial ranking. Rate and target changes steer selection without restarting probes.
+		const target = this.in.target.peek();
+		const rate = this.in.rate.peek() ?? this.#rate;
+		const order = Catalog.Video.ranked(renditions).map(([name]) => name);
+		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		this.#probe.run(effect, renditions, (candidates) => choose(section, candidates, target, rate), order, tag);
 	}
 
 	#runSelected(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
+		const { origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
 		// Read the rate only when it steers selection, so a pinned choice doesn't rerun with it.
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
 		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate);
+		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 		if (!selected) return;
 
 		effect.set(this.#out.track, selected);
-		effect.set(this.#out.config, available[selected]);
+		const config = available[selected];
+		effect.set(this.#out.config, config);
+		effect.set(this.#playback, playbackIdentity({ ...config, codec: this.#probe.codec(selected) }));
 	}
 
 	#runCeiling(effect: Effect): void {

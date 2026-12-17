@@ -4,28 +4,47 @@
 // /nix/store, while the `result` out-link keeps the build from being garbage collected.
 // Without Nix (Windows), it is the published npm tarball of this exact version instead,
 // which lags package.nix until the next release.
-import { chmodSync, cpSync, readdirSync, rmSync } from "node:fs";
+//
+// Concurrent builds in one checkout take turns under a lock, and each stages under the root .tmp/
+// before swapping into dist/, so readers never see a partial or read-only dist/.
+import { cpSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { install, lock } from "./stage.ts";
 
 const dir = import.meta.dir;
-const dist = join(dir, "dist");
+const tmp = join(dir, "..", "..", ".tmp");
+mkdirSync(tmp, { recursive: true });
 
-rmSync(dist, { recursive: true, force: true });
+const release = await lock(join(tmp, "libav-build.lock"));
+try {
+	process.exitCode = await build();
+} finally {
+	await release();
+}
 
-if (Bun.which("nix")) {
-	const nix = Bun.spawnSync(["nix", "build", "../..#moq-libav", "--out-link", "result"], {
-		cwd: dir,
-		stdio: ["inherit", "inherit", "inherit"],
-	});
-	if (nix.exitCode !== 0) process.exit(nix.exitCode || 1);
+// Returns the process exit code, nonzero when `nix build` failed.
+async function build(): Promise<number> {
+	const dist = join(dir, "dist");
+	const entry = "libav-opus-aac-af.mjs";
 
-	cpSync(join(dir, "result"), dist, { recursive: true, dereference: true });
-	// The store is read-only, and so is the copy, which the next build couldn't remove.
-	chmodSync(dist, 0o755);
-	for (const entry of readdirSync(dist, { recursive: true, withFileTypes: true })) {
-		chmodSync(join(entry.parentPath, entry.name), entry.isDirectory() ? 0o755 : 0o644);
+	if (Bun.which("nix")) {
+		const nix = Bun.spawnSync(["nix", "build", "../..#moq-libav", "--out-link", "result"], {
+			cwd: dir,
+			stdio: ["inherit", "inherit", "inherit"],
+		});
+		if (nix.exitCode !== 0) return nix.exitCode || 1;
+
+		const result = realpathSync(join(dir, "result"));
+		await install({
+			dist,
+			tmp,
+			key: result,
+			entry,
+			populate: async (stage) => cpSync(result, stage, { recursive: true, dereference: true }),
+		});
+		return 0;
 	}
-} else {
+
 	const { name, version } = (await Bun.file(join(dir, "package.json")).json()) as { name: string; version: string };
 	const url = `https://registry.npmjs.org/${name}/${version}`;
 
@@ -38,22 +57,33 @@ if (Bun.which("nix")) {
 	if (!meta.ok) throw new Error(`failed to fetch ${url}: ${meta.status} ${meta.statusText}`);
 	const { tarball, integrity } = ((await meta.json()) as { dist: { tarball: string; integrity: string } }).dist;
 
-	const response = await fetch(tarball);
-	if (!response.ok) throw new Error(`failed to fetch ${tarball}: ${response.status} ${response.statusText}`);
-	const bytes = new Uint8Array(await response.arrayBuffer());
+	const changed = await install({
+		dist,
+		tmp,
+		key: integrity,
+		entry,
+		populate: async (stage) => {
+			const response = await fetch(tarball);
+			if (!response.ok) throw new Error(`failed to fetch ${tarball}: ${response.status} ${response.statusText}`);
+			const bytes = new Uint8Array(await response.arrayBuffer());
 
-	const [algorithm, expected] = integrity.split("-", 2);
-	if (algorithm !== "sha512") throw new Error(`unsupported integrity for ${tarball}: ${integrity}`);
-	const actual = new Bun.CryptoHasher("sha512").update(bytes).digest("base64");
-	if (actual !== expected) throw new Error(`integrity mismatch for ${tarball}: expected ${expected}, got ${actual}`);
+			const [algorithm, expected] = integrity.split("-", 2);
+			if (algorithm !== "sha512") throw new Error(`unsupported integrity for ${tarball}: ${integrity}`);
+			const actual = new Bun.CryptoHasher("sha512").update(bytes).digest("base64");
+			if (actual !== expected) {
+				throw new Error(`integrity mismatch for ${tarball}: expected ${expected}, got ${actual}`);
+			}
 
-	// npm tarballs nest everything under package/.
-	for (const [path, file] of await new Bun.Archive(bytes).files()) {
-		const out = resolve(dist, path.replace(/^package\//, ""));
-		if (!path.startsWith("package/") || !out.startsWith(dist + sep)) {
-			throw new Error(`unexpected path in ${tarball}: ${path}`);
-		}
-		await Bun.write(out, file);
-	}
-	console.log(`unpacked ${name}@${version} from npm into dist/; Nix is not on PATH`);
+			// npm tarballs nest everything under package/.
+			for (const [path, file] of await new Bun.Archive(bytes).files()) {
+				const out = resolve(stage, path.replace(/^package\//, ""));
+				if (!path.startsWith("package/") || !out.startsWith(stage + sep)) {
+					throw new Error(`unexpected path in ${tarball}: ${path}`);
+				}
+				await Bun.write(out, file);
+			}
+		},
+	});
+	if (changed) console.log(`unpacked ${name}@${version} from npm into dist/; Nix is not on PATH`);
+	return 0;
 }

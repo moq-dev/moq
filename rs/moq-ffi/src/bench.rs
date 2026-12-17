@@ -338,6 +338,7 @@ async fn rust_net() {
 #[tokio::test]
 #[ignore = "benchmark: see bench/README.md"]
 async fn benchmark_ffi() {
+	crate::ffi::start_host_clock();
 	rust_ffi().await;
 	rust_net().await;
 }
@@ -347,6 +348,7 @@ async fn benchmark_ffi() {
 #[tokio::test]
 #[ignore = "benchmark: nightly ignored tests"]
 async fn benchmark_background() {
+	crate::ffi::start_host_clock();
 	let mut report = Report::default();
 	for held in [1, 64, 1024, 8192] {
 		for active in [1, 8, 64] {

@@ -6,7 +6,7 @@ import { Connection } from "./connection.ts";
 import { Goaway } from "./goaway.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
 import { DataType, StreamId } from "./stream.ts";
-import { ALPN_04, ALPN_05, ALPN_06, ALPN_07, Version } from "./version.ts";
+import { ALPN, ALPN_04, ALPN_05, ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const versions = [
 	[ALPN_05, Version.DRAFT_05],
@@ -132,13 +132,13 @@ for (const [alpn, version] of versions) {
 
 for (const [alpn, version] of [[ALPN_04, Version.DRAFT_04], ...versions] as const) {
 	// An unassigned type, and the Tracks and Auth Streams on versions that predate them.
-	for (const typ of version === Version.DRAFT_07 ? [10] : [9, StreamId.Tracks, StreamId.Auth]) {
+	for (const typ of version === Version.DRAFT_07 ? [0, 10, 1n << 60n] : [0, 9, StreamId.Tracks, StreamId.Auth]) {
 		test(`${alpn}: unknown stream type ${typ} resets only its stream`, async () => {
 			const f = fixture(alpn, version);
 			try {
 				const stream = await Stream.open(f.pair.server, { version });
-				await stream.writer.u53(typ);
-				await expect(stream.reader.closed).rejects.toThrow();
+				await stream.writer.u62(BigInt(typ));
+				await expect(stream.reader.closed).rejects.toHaveProperty("code", StreamCode.NotSupported);
 				await settle();
 				expect(f.close).not.toHaveBeenCalled();
 			} finally {
@@ -185,4 +185,90 @@ for (const [alpn, version] of [[ALPN_04, Version.DRAFT_04], ...versions] as cons
 			}
 		});
 	}
+}
+
+for (const [alpn, version, typ] of [
+	[ALPN_04, Version.DRAFT_04, DataType.Setup],
+	[ALPN_06, Version.DRAFT_06, DataType.Announce],
+	[ALPN_07, Version.DRAFT_07, 10],
+	[ALPN_07, Version.DRAFT_07, 1n << 60n],
+] as const) {
+	test(`${alpn}: unsupported uni type ${typ} stops only its stream`, async () => {
+		const f = fixture(alpn, version);
+		try {
+			const writer = await Writer.open(f.pair.server, { version });
+			await writer.u62(BigInt(typ));
+			await expect(writer.closed).rejects.toHaveProperty("code", StreamCode.NotSupported);
+			expect(f.close).not.toHaveBeenCalled();
+		} finally {
+			await f.dispose();
+		}
+	});
+}
+
+test("PROBE honors the None advertised even if a metric becomes available", async () => {
+	const version = Version.DRAFT_07;
+	const f = fixture(ALPN_07, version);
+	try {
+		await settle();
+		f.pair.client.stats = { smoothedRtt: 5 };
+		const stream = await Stream.open(f.pair.server, { version });
+		await stream.writer.u53(StreamId.Probe);
+		await settle();
+		await expect(stream.reader.u53()).rejects.toHaveProperty("code", StreamCode.NotSupported);
+		expect(f.close).not.toHaveBeenCalled();
+	} finally {
+		await f.dispose();
+	}
+});
+
+for (const trailing of ["bytes", "FIN", "reset"]) {
+	test(`SETUP is visible before ${trailing} and only trailing bytes violate the session`, async () => {
+		const version = Version.DRAFT_07;
+		const f = fixture(ALPN_07, version);
+		try {
+			const writer = await Writer.open(f.pair.server, { version });
+			await writer.u53(DataType.Setup);
+			await new Setup({ implementation: "test/1" }).encode(writer, version);
+			expect(await f.connection.peerImplementation).toBe("test/1");
+			if (trailing === "bytes") await writer.u53(0);
+			else if (trailing === "FIN") writer.close();
+			else writer.reset(new StreamError(StreamCode.Cancel));
+			await settle();
+			expect(f.violated()).toBe(trailing === "bytes");
+		} finally {
+			await f.dispose();
+		}
+	});
+	test(`GOAWAY is visible before ${trailing} and only a second message violates the session`, async () => {
+		const version = Version.DRAFT_07;
+		const f = fixture(ALPN_07, version);
+		try {
+			const stream = await Stream.open(f.pair.server, { version });
+			await stream.writer.u53(StreamId.Goaway);
+			await new Goaway("").encode(stream.writer, version);
+			expect((await f.connection.draining).uri).toBe("");
+			if (trailing === "bytes") await new Goaway("").encode(stream.writer, version);
+			else if (trailing === "FIN") stream.writer.close();
+			else stream.abort(new StreamError(StreamCode.Cancel));
+			await settle();
+			expect(f.violated()).toBe(trailing === "bytes");
+		} finally {
+			await f.dispose();
+		}
+	});
+}
+
+for (const version of [Version.DRAFT_01, Version.DRAFT_02]) {
+	test(`duplicate Session stream closes legacy session ${version}`, async () => {
+		const f = fixture(ALPN, version);
+		try {
+			const stream = await Stream.open(f.pair.server, { version });
+			await stream.writer.u53(StreamId.Session);
+			await settle();
+			expect(f.violated()).toBe(true);
+		} finally {
+			await f.dispose();
+		}
+	});
 }

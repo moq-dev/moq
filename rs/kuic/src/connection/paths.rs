@@ -46,9 +46,23 @@ impl Challenge {
 	}
 }
 
+/// One report per validated tuple. Packet numbers are unique in this path's data space,
+/// so a loss can only re-arm the latest report. An acknowledged number never fires again.
+#[derive(Default, Clone, Copy)]
+pub(super) enum Report {
+	#[default]
+	None,
+	Pending(crate::VarInt),
+	Sent {
+		sequence: crate::VarInt,
+		packet: u64,
+	},
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
 	pub(super) remote: SocketAddr,
+	pub(super) report: Report,
 	pub(super) rtt: RttEstimator,
 	/// Whether we're enabling ECN on outgoing packets
 	pub(super) sending_ecn: bool,
@@ -129,6 +143,7 @@ impl PathData {
 		}
 		Self {
 			remote,
+			report: Report::None,
 			rtt: RttEstimator::new(config.initial_rtt),
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
@@ -151,6 +166,7 @@ impl PathData {
 	pub(super) fn from_previous(remote: SocketAddr, prev: &Self, generation: u64) -> Self {
 		Self {
 			remote,
+			report: Report::None,
 			rtt: prev.rtt,
 			sending_ecn: true,
 			congestion: prev.congestion.clone_box(),
@@ -208,17 +224,6 @@ impl PathData {
 	pub(super) fn window_full(&self) -> bool {
 		let room = self.congestion.window().saturating_sub(self.in_flight.bytes);
 		room < u64::from(self.current_mtu())
-	}
-
-	/// Account for transmission of `packet` with number `pn` in `space`
-	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
-		self.in_flight.insert(&packet);
-		if self.first_packet.is_none() {
-			self.first_packet = Some(pn);
-		}
-		if let Some(forgotten) = space.sent_packets.insert(pn, packet) {
-			self.remove_in_flight(&forgotten);
-		}
 	}
 
 	/// Remove `packet` with number `pn` from this path's congestion control counters, or return
@@ -329,6 +334,8 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn on_sent(&mut self, now: Instant);
 	/// The peer acknowledged a 1-RTT packet on the path it had not before
 	fn on_acked(&mut self);
+	/// 1-RTT packet `pn` carries a PATH_RESPONSE on the path
+	fn on_response_sent(&mut self, pn: u64);
 	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on
 	/// the path left, if the route counts a probe timeout that decides whether it went silent from it
 	fn unacked_since(&self) -> Option<Instant>;
@@ -373,6 +380,9 @@ impl PathState for () {
 
 	#[inline(always)]
 	fn on_acked(&mut self) {}
+
+	#[inline(always)]
+	fn on_response_sent(&mut self, _: u64) {}
 
 	#[inline(always)]
 	fn unacked_since(&self) -> Option<Instant> {
@@ -454,14 +464,21 @@ impl<R: Route> Path<R> {
 			|| numbers.ping_pending
 			|| numbers.immediate_ack_pending
 			|| numbers.pending_acks.can_send()
-			|| !self.responses.is_empty()
+			|| self.probes_due()
+			// Only path 0 holds the handshake's spaces, until it is confirmed
+			|| self.spaces.has(SpaceId::Initial)
+	}
+
+	/// Path-local probing frames that can trigger a packet of their own.
+	#[inline]
+	pub(super) fn probes_due(&self) -> bool {
+		!self.responses.is_empty()
+			|| matches!(self.data.report, Report::Pending(_))
 			|| self.data.challenge.is_some_and(|challenge| challenge.pending)
 			|| self
 				.prev
 				.as_deref()
 				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
-			// Only path 0 holds the handshake's spaces, until it is confirmed
-			|| self.spaces.has(SpaceId::Initial)
 	}
 
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
@@ -470,6 +487,17 @@ impl<R: Route> Path<R> {
 		match self.prev.as_deref_mut() {
 			Some((_, prev)) if prev.generation() == generation => prev,
 			_ => &mut self.data,
+		}
+	}
+
+	/// Account for a transmission, including the padded ACK it may displace.
+	/// The packet space survives a migration, so the displaced packet may still
+	/// count against the previous address.
+	pub(super) fn sent(&mut self, space: SpaceId, pn: u64, packet: SentPacket) {
+		self.data.in_flight.insert(&packet);
+		self.data.first_packet.get_or_insert(pn);
+		if let Some(forgotten) = self.spaces[space].sent_packets.insert(pn, packet) {
+			self.remove_in_flight(&forgotten);
 		}
 	}
 
@@ -902,6 +930,20 @@ impl RttEstimator {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 	}
 
+	/// The [`Self::pto_base`] a path validation waits three of (RFC 9000 section 8.2.4)
+	///
+	/// With no RTT sample, it is floored at what RFC 9002's 333 ms `kInitialRtt` gives: the lower
+	/// configured initial RTT is there to hasten a lost first Initial's probe, not to give up on a
+	/// slow new path sooner. A sampled path, such as one a NAT rebinding kept, is trusted.
+	pub(super) fn validation_pto_base(&self) -> Duration {
+		/// The probe timeout RFC 9002's 333 ms initial RTT gives: 333 ms plus four times its half
+		const RFC_INITIAL_PTO: Duration = Duration::from_millis(999);
+		match self.smoothed {
+			Some(_) => self.pto_base(),
+			None => self.pto_base().max(RFC_INITIAL_PTO),
+		}
+	}
+
 	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
 	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
@@ -1207,3 +1249,9 @@ mod tests {
 		assert_eq!(answered, 16);
 	}
 }
+
+#[cfg(test)]
+mod model;
+
+#[cfg(kani)]
+mod proofs;

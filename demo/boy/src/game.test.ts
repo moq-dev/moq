@@ -141,6 +141,7 @@ test("input publishes a command broadcast until the idle timer or deactivation c
 		await settle();
 
 		const first = game.viewerId.peek();
+		expect(game.localButtons.peek()).toEqual(["a"]);
 		expect(first).toHaveLength(6);
 		const reader = await commands(origin, first as string);
 		expect((await reader.next())?.value).toEqual({ type: "buttons", buttons: ["a"], timestamps: [], seq: 1 });
@@ -148,6 +149,7 @@ test("input publishes a command broadcast until the idle timer or deactivation c
 		// A later command is a delta on the same track.
 		game.heldButtons.delete("a");
 		game.sendButtons();
+		expect(game.localButtons.peek()).toEqual([]);
 		expect((await reader.next())?.value).toEqual({ type: "buttons", buttons: [], timestamps: [], seq: 2 });
 
 		// A minute without input withdraws the broadcast, so the emulator counts this viewer gone.

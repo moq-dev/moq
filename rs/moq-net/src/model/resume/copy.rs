@@ -168,8 +168,8 @@ impl Copy {
 		let mut pending = track.subscribe(wire);
 		pending.seat(audience);
 		// Keyed by position as subscribed: the reader's own keys from then on.
-		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
-			let _ = pending.preferences().rekey(reader.ranges.keys().copied());
+		if !reader.ranges().keys().copied().eq(0..reader.ranges().len() as u64) {
+			let _ = pending.preferences().rekey(reader.ranges().keys().copied());
 		}
 		// Each live join as the reader added it, so an answer the copy recorded since places
 		// it, even one recorded before this subscription.
@@ -201,7 +201,7 @@ impl Copy {
 				let added: Vec<u64> = edited
 					.iter()
 					.copied()
-					.filter(|key| reader.ranges.contains_key(key))
+					.filter(|key| reader.ranges().contains_key(key))
 					.collect();
 				for key in edited {
 					self.resolved.remove(key);
@@ -223,8 +223,8 @@ impl Copy {
 				// do, and the copy resolves them all again too.
 				self.resolved = match &mut self.sub {
 					Sub::Ready(sub) => keyed_resolution(
-						reader.ranges.keys().copied(),
-						sub.resolve_ranges(&reader.subscription(reader.ranges.keys().copied())),
+						reader.ranges().keys().copied(),
+						sub.resolve_ranges(&reader.subscription(reader.ranges().keys().copied())),
 					),
 					Sub::Pending(_) => BTreeMap::new(),
 				};
@@ -241,7 +241,7 @@ impl Copy {
 		// Each live join as the reader added it, keyed by position as replaced, noted before the
 		// copy's window places it: rekeying below carries it to the reader's own keys.
 		let since = (0..)
-			.zip(reader.ranges.keys())
+			.zip(reader.ranges().keys())
 			.filter_map(|(position, key)| match reader.joining.get(key)? {
 				Joining::Since(since) => Some((position, *since)),
 				Joining::At(_) => None,
@@ -260,9 +260,9 @@ impl Copy {
 			.read()
 			.ranges()
 			.map(|(key, _)| key)
-			.eq(reader.ranges.keys().copied());
+			.eq(reader.ranges().keys().copied());
 		if !keyed {
-			let _ = self.preferences().rekey(reader.ranges.keys().copied());
+			let _ = self.preferences().rekey(reader.ranges().keys().copied());
 		}
 	}
 
@@ -285,11 +285,11 @@ impl Copy {
 		self.until = Some(Some(until));
 		// Its own resolution, which capping its end must not move.
 		if let Sub::Ready(sub) = &mut self.sub {
-			let keys = reader.ranges.keys().copied();
-			self.resolved = keyed_resolution(reader.ranges.keys().copied(), sub.resolved_keys(keys));
+			let keys = reader.ranges().keys().copied();
+			self.resolved = keyed_resolution(reader.ranges().keys().copied(), sub.resolved_keys(keys));
 		}
 		match stop == self.cap {
-			true => self.send(reader, reader.ranges.keys().copied()),
+			true => self.send(reader, reader.ranges().keys().copied()),
 			// An edit carries no cap, so a new one is asked whole.
 			false => {
 				self.cap = stop;
@@ -631,7 +631,7 @@ impl Copy {
 	/// resolution its own.
 	pub(super) fn wire_all(&mut self, reader: &Mirrored) -> Subscription {
 		if let Sub::Ready(sub) = &mut self.sub {
-			let keys = reader.ranges.keys().copied();
+			let keys = reader.ranges().keys().copied();
 			self.resolved = keyed_resolution(keys.clone(), sub.resolved_keys(keys));
 		}
 		reader.wire(self.floor, self.end(), &self.resolved)

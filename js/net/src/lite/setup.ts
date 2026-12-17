@@ -5,12 +5,14 @@
  * @module
  */
 
+import { Signal } from "@moq/signals";
 import { ProtocolViolation } from "../error.ts";
 import { type Hop, toHop, wireHop } from "../hop.ts";
 import { encodeVarint, Reader, type Writer } from "../stream.ts";
+import { raceAborted } from "../util/abort.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
 import * as Message from "./message.ts";
-import { hasAuth, hasImplementation, hasRoutes, hasSetupStream, type Version } from "./version.ts";
+import { hasAuth, hasImplementation, hasRoutes, hasSetupStream, hasTracks, type Version } from "./version.ts";
 
 const clientParameters = new WeakSet<Setup>();
 
@@ -33,6 +35,14 @@ const PARAM_HOP = 0x5n;
 const PARAM_IMPLEMENTATION = 0x6n;
 /** Setup Parameter id for the client's connection credential (client-only, lite-07+). */
 const PARAM_TOKEN = 0x7n;
+const PARAM_TRACK_RESYNC = 0x8n;
+
+/** Every connection with Tracks Streams offers track resync. Wait for the peer's offer too. */
+export async function trackResync(peer: Signal<Setup | undefined> | undefined, signal: AbortSignal): Promise<boolean> {
+	if (!peer) return false;
+	if (!peer.peek()) await raceAborted([Signal.race(peer)], signal);
+	return peer.peek()?.trackResync ?? false;
+}
 
 /** Check a lite-07 Node ID parameter: a non-zero id, a Marked of 0, since a session's node is
  * never a marked identity, and nothing after. */
@@ -179,6 +189,7 @@ class Parameters {
 
 /** The capabilities a {@link Setup} advertises. Each defaults to the wire default, which is the absence of the parameter. */
 export interface SetupProps {
+	trackResync?: boolean;
 	/** See {@link Setup.probe}. Defaults to {@link ProbeLevel.None}. */
 	probe?: ProbeLevel;
 	/** See {@link Setup.path}. Omitted by default. */
@@ -203,6 +214,9 @@ export interface SetupProps {
  * depends on a negotiated capability (e.g. PROBE) must wait for it.
  */
 export class Setup {
+	/** Offer loss and recovery notifications on Tracks Streams. */
+	trackResync: boolean;
+
 	/** The probe capability this endpoint supports. {@link ProbeLevel.None} when absent. */
 	probe: ProbeLevel;
 
@@ -252,7 +266,8 @@ export class Setup {
 	 */
 	implementation?: string;
 
-	constructor({ probe, path, role, cost, hop, token, implementation }: SetupProps = {}) {
+	constructor({ probe, path, role, cost, hop, token, implementation, trackResync }: SetupProps = {}) {
+		this.trackResync = trackResync ?? false;
 		this.probe = probe ?? ProbeLevel.None;
 		this.path = path;
 		this.role = role ?? Role.Both;
@@ -297,6 +312,10 @@ export class Setup {
 			if (this.token.byteLength === 0) throw new Error("setup token cannot be empty");
 			params.setBytes(PARAM_TOKEN, this.token);
 		}
+		if (this.trackResync) {
+			if (!hasTracks(version)) throw new Error("track resync requires Tracks Streams");
+			params.setBytes(PARAM_TRACK_RESYNC, new Uint8Array());
+		}
 		await params.encode(w);
 	}
 
@@ -337,7 +356,9 @@ export class Setup {
 		const implementationBytes = hasImplementation(version) ? params.getBytes(PARAM_IMPLEMENTATION) : undefined;
 		const implementation = implementationBytes === undefined ? undefined : decodeUtf8(implementationBytes);
 
-		const setup = new Setup({ probe, path, role, cost, hop, token, implementation });
+		const offer = hasTracks(version) ? params.getBytes(PARAM_TRACK_RESYNC) : undefined;
+		if (offer?.byteLength) throw new ProtocolViolation("nonempty track resync offer");
+		const setup = new Setup({ probe, path, role, cost, hop, token, implementation, trackResync: !!offer });
 		if (pathBytes !== undefined || roleCode !== undefined || token !== undefined) clientParameters.add(setup);
 		return setup;
 	}

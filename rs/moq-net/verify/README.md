@@ -6,9 +6,8 @@ Each `.tla` header states its model and scope, each rule and `.cfg` comment says
 
 ## Stream credit
 
-The TLC command in `verify-credit` now covers receive credit only. For every reference to
-`SendCredit.tla` or its configs, run the [send-credit checks](../src/transport/open/model.rs)
-with the async session driver enabled.
+Both credit models run in Rust. For receive credit, see [kuic's invariant checks](../../kuic/README.md#invariant-checks).
+Run the [send-credit checks](../src/transport/open/model.rs) with the async session driver enabled.
 
 ```sh
 quest gate nix develop --command just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
@@ -32,6 +31,10 @@ A counterexample is a path through the model, not yet a bug. Replay it on the co
 ## Coverage
 
 After a change to a covered function, mirror it in the model, rerun every config, and move the sync commit forward only once the model describes the code at the new commit. `just check` fails when a function or type the table names no longer exists in its file (`sh/coverage-tables.py`), so each Code cell starts with a repo-relative path, then the symbols in it.
+
+## Reconnect handover
+
+Run `just rs test -p moq-tokio --lib -E 'test(connection::handover::)'` to check the Rust reconnect policy and the lifecycle a handle observes. The [environment](../src/reconnect/model.rs) explores one configured address, two permitted destinations, one refused host, independent deadline expiries and two reusable session slots. The [joint checks](../../moq-tokio/src/connection/handover.rs) exercise redial, restart handoff, per-dial credentials and direct peers. The direct case retries from startup, never probes or changes destination, and waits for a young session to close even when GOAWAY names a URI. They check safety after every publication and eventual retirement under weak fairness for polling, cap expiry and a restarting peer closing its session. A failure prints the input sequence and any repeating cycle.
 
 ## The route proof
 

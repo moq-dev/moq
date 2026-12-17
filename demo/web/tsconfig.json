@@ -3,7 +3,8 @@
 	"compilerOptions": {
 		"module": "esnext",
 		"moduleResolution": "bundler",
-		"outDir": "dist"
+		"outDir": "dist",
+		"types": ["bun"]
 	},
 	"include": ["src", "../../js/common/worklet.d.ts"]
 }

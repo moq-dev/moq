@@ -227,7 +227,8 @@ class SelectionTest(unittest.TestCase):
         )
 
     def calls(self, paths, action="check", github_actions=False, failing=(), units=None):
-        calls = []
+        # Kept on the test too, for a run that raises.
+        calls = self.ran = []
         self.configurations = []
 
         run = subprocess.run
@@ -242,6 +243,17 @@ class SelectionTest(unittest.TestCase):
             return type("Result", (), {"returncode": 1 if args[0] == "grep" else 0})()
 
         def script(args, **kwargs):
+            if args[:2] == ["bun", "js/common/api.ts"]:
+                calls.append(args)
+                process = MagicMock(returncode=0)
+                process.__enter__.return_value = process
+                process.stdin.write.side_effect = lambda line: calls.append(["report", json.loads(line)])
+                process.stdin.closed = False
+                if ("report", "api") in failing:
+                    process.stdin.write.side_effect = BrokenPipeError()
+                    process.returncode = 1
+                process.wait.return_value = process.returncode
+                return process
             if args[:2] != ["bun", "run"]:
                 # The real subprocess.run, as for git, starts its process through here.
                 return popen(args, **kwargs)
@@ -331,6 +343,25 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue(dep_builds)
         self.assertFalse(any("js/libav" in c for c in dep_builds), dep_builds)
 
+    def test_report_stream_includes_install_builds_and_completes_before_return(self):
+        for directory in ("js/core", "js/view"):
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.packages["js/libav"] = {"name": "@moq/libav", "scripts": {"release": "fixture", "build": "fixture"}}
+        self.write()
+        calls = self.calls(None)
+        self.assertEqual(calls.count(["bun", "js/common/api.ts", "check", "-"]), 1)
+        self.assertCountEqual([c[1] for c in calls if c[0] == "report"], ["js/core", "js/view", "js/libav"])
+        for directory in ("js/core", "js/view"):
+            self.assertLess(calls.index(["bun", "run", "build", directory]), calls.index(["report", directory]))
+
+    def test_early_reporter_failure_preserves_build_errors(self):
+        self.packages["js/core"]["scripts"]["release"] = "fixture"
+        self.write()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.calls(None, failing={("report", "api")})
+        with self.assertRaisesRegex(RuntimeError, "build failed in docs"):
+            self.calls(None, failing={("report", "api"), ("build", "doc")})
+
     def test_a_failed_script_fails_the_run_after_the_others_finish(self):
         # Both failures are named, so neither stopped the other.
         with self.assertRaisesRegex(RuntimeError, "^js: test failed in browser docs$"):
@@ -355,10 +386,10 @@ class SelectionTest(unittest.TestCase):
 
     def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
         self.site_workspace()
-        build = ["bun", "run", "build", "doc"]
 
-        def builds(paths, **kwargs):
-            return build in self.calls(paths, **kwargs)
+        def builds(paths, github_actions=False):
+            build = ["bun", "run", "build", *(() if github_actions else selector.local_site(self.root)), "doc"]
+            return build in self.calls(paths, github_actions=github_actions)
 
         self.assertTrue(builds(["js/core/src/index.ts"]))
         # An edit that keeps the declarations reuses the last pass.
@@ -384,6 +415,35 @@ class SelectionTest(unittest.TestCase):
                 selector.run("check", self.plan(["doc/index.md"]))
         self.assertTrue(builds(["doc/index.md"]))
 
+    def test_local_site_build_starts_from_empty_output(self):
+        self.site_workspace()
+        stale = self.root / selector.LOCAL_SITE_OUTPUT / "stale.html"
+
+        def plant():
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_text("stale")
+
+        plant()
+        self.calls(["js/core/src/index.ts"])
+        self.assertFalse(stale.exists())
+        # A skipped build leaves its last output alone.
+        plant()
+        self.calls(["js/core/src/index.ts"])
+        self.assertTrue(stale.exists())
+        # Output it cannot empty fails the check before it builds or records a pass.
+        (self.root / "doc/index.md").write_text("# Changed\n")
+        stamp = self.root / "node_modules/.cache/moq-doc-site"
+        before = stamp.read_text()
+        # A file where the output directory goes cannot be emptied as one, even by root.
+        output = self.root / selector.LOCAL_SITE_OUTPUT
+        shutil.rmtree(output)
+        output.write_text("not a directory")
+        with self.assertRaises(OSError):
+            self.calls(["js/core/src/index.ts"])
+        self.assertTrue(output.is_file())
+        self.assertNotIn(["bun", "run", "build", *selector.local_site(self.root), "doc"], self.ran)
+        self.assertFalse(stamp.exists() and stamp.read_text() != before)
+
     def test_split_site_check_only_trusts_builds_from_this_dispatch(self):
         self.site_workspace()
         source = self.root / "js/core/src/index.ts"
@@ -394,7 +454,8 @@ class SelectionTest(unittest.TestCase):
                 (Path(scratch) / "moq-js-built").touch()
                 for unit in units:
                     self.calls(None, units=[unit])
-                return ["bun", "run", "build", "doc"] in self.calls(None, units=[selector.SITE])
+                build = ["bun", "run", "build", *selector.local_site(self.root), "doc"]
+                return build in self.calls(None, units=[selector.SITE])
 
         self.assertTrue(builds("@example/core", "@example/view"))
         source.write_text("export const a = 1; // internal")

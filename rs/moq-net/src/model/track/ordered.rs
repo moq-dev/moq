@@ -213,6 +213,11 @@ pub enum Item {
 }
 
 impl Ordered {
+	/// The lowest resolved start of the ranges as of the last read. See [`Subscriber::floor`].
+	pub fn floor(&self) -> Option<u64> {
+		self.inner.floor()
+	}
+
 	/// The track's [`Info`], resolved when the subscription was established.
 	pub fn info(&self) -> &Info {
 		self.inner.info()
@@ -266,20 +271,19 @@ impl Ordered {
 			return Poll::Ready(Ok(None));
 		}
 		let mut idle = idle::Idle::start(&mut self.idle, waiter);
-		// Taken once for the whole read: taking it again may retire it for a fresh one,
-		// dropping what the read registered on so far.
-		let parked = idle.waiter();
-		let polled = self.poll_item(parked);
-		let rest = match &polled {
-			Poll::Pending => Some(Rest::Pending),
-			Poll::Ready(Ok(None)) => {
-				// The ranges are what can move past an end, as a widening update does through
-				// a [`Control`], whose write wakes this registration.
-				let _ = self.inner.preferences().poll_ref(parked, |_| Poll::<()>::Pending);
-				Some(Rest::End)
-			}
-			Poll::Ready(_) => None,
-		};
+		let (polled, rest) = idle.with_waiter(|parked| {
+			let polled = self.poll_item(parked);
+			let rest = match &polled {
+				Poll::Pending => Some(Rest::Pending),
+				Poll::Ready(Ok(None)) => {
+					// A widening update can reopen an end. Stay parked on the ranges until then.
+					let _ = self.inner.preferences().poll_ref(parked, |_| Poll::<()>::Pending);
+					Some(Rest::End)
+				}
+				Poll::Ready(_) => None,
+			};
+			(polled, rest)
+		});
 		idle.finish(&mut self.idle, rest.unwrap_or(Rest::Pending), rest.is_some());
 		polled
 	}

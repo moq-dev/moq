@@ -143,8 +143,8 @@ jobs:
       - name: Swift
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just swift check
-      # At a token budget, so the runner keeps working at this commit; rust2's
-      # `just bench-ffi` measures it at its pinned moq revision.
+      # Unmeasured smoke check at a token budget, so the runner keeps working at
+      # this commit.
       - name: Swift binding benchmark runner
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && (inputs.benchmarks) }}
         env:

@@ -308,6 +308,7 @@ fn path_validation_failure_reverts() {
 	}
 	pair.server.outbound.clear();
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old);
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.observed_address, 1);
 
 	// The connection still works on the old path
 	let s = pair

@@ -54,7 +54,7 @@ impl Fold {
 
 	/// What `reader` changed since it was last folded in: its id, the held keys of the ranges
 	/// it retired or replaced, and the ranges it added, under new held keys.
-	pub(super) fn refold(&mut self, reader: &Arc<Mutex<Reader>>) -> (u64, Vec<u64>, Vec<(u64, AskedRange)>) {
+	pub(super) fn refold(&mut self, reader: &Arc<ReaderLock>) -> (u64, Vec<u64>, Vec<(u64, AskedRange)>) {
 		let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
 		let id = locked.id;
 		let Some(folded) = self.readers.get_mut(&id) else {
@@ -88,7 +88,12 @@ pub(super) struct Mirrored {
 	pub(super) feed: bool,
 	/// See [`Subscription::history`]: each copy judges the reader's read against what it holds.
 	pub(super) history: bool,
-	pub(super) ranges: BTreeMap<u64, track::Range>,
+	ranges: BTreeMap<u64, track::Range>,
+	/// Each range's policy, counted, so [`Self::policy`] reads the top without a walk.
+	policies: BTreeMap<track::Policy, usize>,
+	/// Each non-empty range's staleness budget, counted, so [`Self::widest`] reads it without
+	/// a walk.
+	budgets: BTreeMap<Duration, usize>,
 	/// How each live join range is placed in the reader's own preferences: at the group it was
 	/// already placed at, which each copy is asked to place it at too, or from the join tick it
 	/// was added at, which each copy asked for it places it from: an answer the copy recorded
@@ -97,17 +102,51 @@ pub(super) struct Mirrored {
 }
 
 impl Mirrored {
+	/// The ranges, by the key the reader's own preferences give each.
+	pub(super) fn ranges(&self) -> &BTreeMap<u64, track::Range> {
+		&self.ranges
+	}
+
 	pub(super) fn insert(&mut self, key: u64, range: track::Range, joining: Joining) {
-		self.ranges.insert(key, range);
+		self.retune(key, range);
 		match (range.join(), joining) {
 			(Some(_), _) | (_, Joining::At(_)) => _ = self.joining.insert(key, joining),
 			(None, Joining::Since(_)) => _ = self.joining.remove(&key),
 		}
 	}
 
+	/// Replace the range keyed `key` with `range`, which keeps how it joins.
+	pub(super) fn retune(&mut self, key: u64, range: track::Range) {
+		if let Some(old) = self.ranges.insert(key, range) {
+			self.uncount(&old);
+		}
+		count(&mut self.policies, range.policy());
+		if !range.is_empty() {
+			count(&mut self.budgets, range.budget());
+		}
+	}
+
 	pub(super) fn remove(&mut self, key: u64) {
-		self.ranges.remove(&key);
+		if let Some(old) = self.ranges.remove(&key) {
+			self.uncount(&old);
+		}
 		self.joining.remove(&key);
+	}
+
+	/// Drop every range.
+	pub(super) fn clear(&mut self) {
+		self.ranges.clear();
+		self.policies.clear();
+		self.budgets.clear();
+		// Only bounds memory: every read of an entry goes by a key of `ranges`.
+		self.joining.clear();
+	}
+
+	fn uncount(&mut self, range: &track::Range) {
+		uncount(&mut self.policies, range.policy());
+		if !range.is_empty() {
+			uncount(&mut self.budgets, range.budget());
+		}
 	}
 
 	/// The join tick each live join not yet placed was added at, by key: see
@@ -142,7 +181,17 @@ impl Mirrored {
 	/// The widest budget any group gets: none while a history range is asked for, else the
 	/// widest live join's `max`.
 	pub(super) fn widest(&self) -> Duration {
-		super::super::subscription::widest(self.ranges.values())
+		self.budgets
+			.last_key_value()
+			.map_or(Duration::ZERO, |(budget, _)| *budget)
+	}
+
+	/// The priority and order the ranges ask as a whole: see [`track::Policy::of`].
+	pub(super) fn policy(&self) -> track::Policy {
+		self.policies
+			.last_key_value()
+			.map(|(policy, _)| *policy)
+			.unwrap_or_default()
 	}
 
 	/// These preferences with `ranges` instead.
@@ -262,4 +311,18 @@ pub(super) fn mirrored_window(reader: &Mirrored) -> Window {
 	let ranges = reader.ranges.iter().map(|(key, range)| (*key, *range));
 	let joining = |key| reader.joining.get(&key).copied().unwrap_or_default();
 	Window::keyed_since(ranges, joining, None, &Unheld)
+}
+
+fn count<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) {
+	*counts.entry(value).or_default() += 1;
+}
+
+fn uncount<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) {
+	let std::collections::btree_map::Entry::Occupied(mut count) = counts.entry(value) else {
+		unreachable!("a counted value");
+	};
+	*count.get_mut() -= 1;
+	if *count.get() == 0 {
+		count.remove();
+	}
 }

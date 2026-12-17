@@ -1,5 +1,5 @@
 import { Signals } from "@moq/net";
-import { createEffect, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import type { Game } from "../../game.ts";
 import { KEY_MAP } from "../../game.ts";
 import { GameUIContextProvider } from "../context";
@@ -77,13 +77,6 @@ function GameCardInner() {
 
 	onCleanup(() => signals.close());
 
-	// Label: session name + player count.
-	const label = () => {
-		const status = ctx.status();
-		const n = status ? Object.keys(status.latency).length : 0;
-		return n > 0 ? `${game.sessionId} (${n})` : game.sessionId;
-	};
-
 	return (
 		// biome-ignore lint/a11y/noStaticElementInteractions: mouse events for hover tracking, not interaction
 		<div
@@ -92,20 +85,22 @@ function GameCardInner() {
 			onMouseEnter={() => game.hovered.set(true)}
 			onMouseLeave={() => game.hovered.set(false)}
 		>
-			<canvas
-				ref={canvasRef}
-				class="boy__video"
-				tabIndex={0}
-				onClick={() => game.expanded.set(game.sessionId)}
-				onKeyDown={(e) => {
-					if (e.key === " ") {
-						e.preventDefault();
-						e.stopPropagation();
-						game.expanded.set(game.sessionId);
-					}
-				}}
-			/>
-			<div class="boy__label">{label()}</div>
+			<div class="boy__screen">
+				<canvas
+					ref={canvasRef}
+					class="boy__video"
+					tabIndex={0}
+					onClick={() => game.expanded.set(game.sessionId)}
+					onKeyDown={(e) => {
+						if (e.key === " ") {
+							e.preventDefault();
+							e.stopPropagation();
+							game.expanded.set(game.sessionId);
+						}
+					}}
+				/>
+				<PlayerBar />
+			</div>
 			<Show when={ctx.expanded()}>
 				<div class="boy__panel boy__panel--left">
 					<Controls />
@@ -114,6 +109,51 @@ function GameCardInner() {
 					<StatsPanel />
 				</div>
 			</Show>
+		</div>
+	);
+}
+
+const arrows = new Map([
+	["up", "↑"],
+	["down", "↓"],
+	["left", "←"],
+	["right", "→"],
+]);
+
+/** The same live inputs preview a game on the grid and identify players while playing. */
+function PlayerBar() {
+	const ctx = useGameUI();
+	const others = () => ctx.players().others;
+	const shared = () => {
+		if (!ctx.status()) return "Shared controls";
+		if (others() === 0) return "Shared controls · Solo";
+		return `Shared controls · +${others()} other player${others() === 1 ? "" : "s"}`;
+	};
+
+	return (
+		<div class="boy__players">
+			<div class="boy__heading">
+				<span class="boy__name">{ctx.game.sessionId}</span>
+				<Show when={ctx.expanded() || others() > 0}>
+					<span class="boy__mode">{ctx.expanded() ? shared() : `${ctx.players().total} playing`}</span>
+				</Show>
+			</div>
+			<div class="boy__inputs">
+				<For each={ctx.players().remote}>
+					{(player) => (
+						<span
+							class="boy__player"
+							style={{ "--player": player.color }}
+							title={`Command route ${player.id}`}
+						>
+							<Show when={ctx.expanded()}>
+								<span class="boy__id">{player.id}</span>
+							</Show>
+							{player.buttons.map((button) => arrows.get(button) ?? button.toUpperCase()).join(" ")}
+						</span>
+					)}
+				</For>
+			</div>
 		</div>
 	);
 }

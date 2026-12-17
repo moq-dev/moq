@@ -3,9 +3,10 @@ import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
+import type { Origin } from "../sync.ts";
 import { decoderConfigKey } from "./config.ts";
 import { choose } from "./selection.ts";
-import { supported } from "./supported.ts";
+import { accepted } from "./supported.ts";
 
 /** What the viewer wants from the audio rendition. */
 export type Target = {
@@ -56,11 +57,11 @@ export class Source {
 	readonly in: Readonlys<SourceInput>;
 
 	// Renditions the WebCodecs decoder, or its polyfill, cannot play are filtered out.
-	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { supported, key: decoderConfigKey });
+	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { accepted, key: decoderConfigKey });
 
 	readonly #out = {
 		catalog: new Signal<Catalog.Audio | undefined>(undefined),
-		available: new Signal<Record<string, Catalog.AudioConfig>>({}),
+		available: this.#probe.available,
 		error: this.#probe.error,
 		track: new Signal<string | undefined>(undefined),
 		config: new Signal<Catalog.AudioConfig | undefined>(undefined),
@@ -68,8 +69,14 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
-	/** Whether rendition support is still being resolved. @internal */
+	/** Whether startup still needs a playable rendition. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	#signals = new Effect();
 
@@ -98,14 +105,27 @@ export class Source {
 		// Read the catalog from the broadcast itself, so the probe result is tagged with the right one.
 		const broadcast = effect.get(this.in.broadcast);
 		const renditions = (broadcast && effect.get(broadcast.out.catalog)?.audio?.renditions) ?? {};
-		this.#probe.run(effect, renditions, (available) => this.#out.available.set(available));
+		const target = this.in.target.peek();
+		const languages = globalThis.navigator?.languages ?? [];
+		const lang = target?.lang?.toLowerCase();
+		const order = Object.keys(renditions);
+		if (lang !== undefined) {
+			const matches = (name: string) => Number(renditions[name].lang?.toLowerCase() === lang);
+			order.sort((a, b) => matches(b) - matches(a));
+		}
+		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		this.#probe.run(effect, renditions, (candidates) => choose(candidates, target, languages), order, tag);
 	}
 
 	#runSelected(effect: Effect): void {
 		const target = effect.get(this.in.target);
 
 		const available = effect.get(this.#out.available);
+		const { origin, snapshot } = effect.get(this.#probe.tag);
 		const track = choose(available, target, globalThis.navigator?.languages ?? []);
+		// Even an empty selection belongs to its catalog, so a seek to it moves on.
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 		if (track === undefined) return;
 
 		const config = available[track];

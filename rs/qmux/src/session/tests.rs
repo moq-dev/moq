@@ -190,6 +190,8 @@ async fn a_writer_out_of_credit_counts_one_stall() {
 		let (client, server) = pair(config(version), small).await;
 		let (sent, received) = (client.wire().unwrap(), server.wire().unwrap());
 
+		assert!(!sent.counts_bytes() && !received.counts_bytes());
+
 		// One byte past the credit.
 		let data = payload(window as usize + 1, 7);
 		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
@@ -1034,6 +1036,7 @@ async fn the_wire_counters_follow_the_socket() {
 		(100, 200),
 		"the handshake read"
 	);
+	assert!(wire.counts_bytes());
 	let reads = socket.reads();
 
 	// A burst of records inside one interval reads nothing, and shows the earlier count.
@@ -1190,6 +1193,7 @@ async fn a_finished_driver_releases_the_socket_stats() {
 		let (client, server) = tokio::join!(client, server);
 		let (client, driver) = client.expect("client handshake");
 		let _server = spawn(server.expect("server handshake"));
+		assert!(!client.wire().unwrap().counts_bytes());
 		let clone = client.clone();
 
 		match finish {

@@ -107,7 +107,7 @@ async fn handshake_client(
 
 /// The next action that is neither a wait nor [`Action::Established`], sleeping on the
 /// simulated clock meanwhile.
-async fn next<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
+async fn next<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
 	machine: &mut Reconnect<A, E>,
 ) -> Action<A, E> {
 	loop {
@@ -119,7 +119,7 @@ async fn next<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failu
 }
 
 /// The next action that is not a wait, sleeping on the simulated clock meanwhile.
-async fn next_any<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
+async fn next_any<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>>(
 	machine: &mut Reconnect<A, E>,
 ) -> Action<A, E> {
 	let mut sleep: Option<kio::clock::Sleep> = None;
@@ -238,19 +238,19 @@ fn config(initial: Duration, timeout: Option<Duration>) -> Config {
 
 /// `machine` as it stands once a session has been established, so a failed walk retries.
 fn established<A, E>(mut machine: Reconnect<A, E>) -> Reconnect<A, E> {
-	machine.established = true;
+	machine.core.established = true;
 	machine
 }
 
 /// Check each gap between consecutive sessions against the jittered delay it should
-/// have waited: between half of `delay` and all of it, starting at `initial` and
+/// have waited: between a quarter of `delay` and all of it, starting at `initial` and
 /// doubling up to `max`.
 fn assert_paced(accepts: &[(Url, Instant)], initial: Duration, max: Duration) {
 	let mut delay = initial;
 	for (index, pair) in accepts.windows(2).enumerate() {
 		let gap = pair[1].1 - pair[0].1;
 		assert!(
-			gap >= delay / 2 && gap <= delay,
+			gap >= delay / 4 && gap <= delay,
 			"retry {index} waited {gap:?}, outside the jittered {delay:?}"
 		);
 		delay = (delay * 2).min(max);
@@ -282,6 +282,22 @@ async fn an_immediate_close_loop_escalates_until_the_timeout() {
 	);
 	assert!(run.accepts.len() >= 6, "only {} sessions", run.accepts.len());
 	assert_paced(&run.accepts, INITIAL, MAX);
+}
+
+/// The default backoff is plain exponential: 200 ms, doubling after every failed attempt
+/// (400 ms, 800 ms, 1.6 s, 3.2 s) up to the 5 s cap.
+#[kio::test]
+async fn the_default_backoff_doubles_from_200ms_to_the_cap() {
+	let peer = url("tcp://peer:1/");
+	let mut machine = established(Reconnect::new(Config::default(), vec![peer.clone()], kio::clock::now()).unwrap());
+	let mut run = Run::default();
+
+	let ended = drive(&mut machine, &[(peer, Peer::Close)], &mut run, |run| {
+		run.accepts.len() == 8
+	})
+	.await;
+	assert!(ended.is_none(), "the default backoff gave up");
+	assert_paced(&run.accepts, Duration::from_millis(200), Duration::from_secs(5));
 }
 
 /// A peer restarting with an empty-URI GOAWAY on every session paces the redials like
@@ -450,6 +466,50 @@ async fn an_accepted_session_establishes_the_policy() {
 	assert_eq!(run.events, ["established", "offline", "retrying"]);
 }
 
+/// A healthy session's drop redials within 50-200 ms by default, rather than the 0.5-1 s a
+/// 1 s first delay waited, and a caller that raised `initial` to spare its peer gets that pace.
+#[kio::test]
+async fn a_healthy_drop_redials_after_a_jittered_initial_delay() {
+	let ms = Duration::from_millis;
+	for (initial, range) in [(None, ms(50)..=ms(200)), (Some(ms(2_000)), ms(500)..=ms(2_000))] {
+		let peer = url("tcp://peer:1/");
+		let mut config = Config::default();
+		if let Some(initial) = initial {
+			config.backoff.initial = initial;
+		}
+		let mut machine = Reconnect::new(config, vec![peer.clone()], kio::clock::now()).unwrap();
+		let mut run = Run::default();
+		let mut drops = Vec::new();
+		for round in 1..=8 {
+			drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
+				run.accepts.len() == round
+			})
+			.await;
+			kio::clock::sleep(config.backoff.healthy).await;
+			drops.push(kio::clock::now());
+			run.servers
+				.remove(0)
+				.abort(Error::Stream(crate::StreamError::Unauthorized));
+		}
+		drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
+			run.accepts.len() == 9
+		})
+		.await;
+
+		let waits: Vec<_> = drops
+			.iter()
+			.zip(&run.accepts[1..])
+			.map(|(drop, (_, accept))| *accept - *drop)
+			.collect();
+		for wait in &waits {
+			assert!(
+				range.contains(wait),
+				"redialed {wait:?} after a healthy drop, outside {range:?}: {waits:?}"
+			);
+		}
+	}
+}
+
 /// A version that never answers the connection credential (moq-lite-04) keeps the uptime
 /// bar: a session closed before it is a refusal, and one that outlives it establishes.
 #[kio::test]
@@ -485,8 +545,8 @@ async fn a_silent_version_is_established_by_uptime() {
 	}
 }
 
-/// A GOAWAY before any answer (moq-lite-04 never sends one) establishes the session, and the
-/// action carries it, since the same pass already moved it out of the live slot.
+/// A GOAWAY before any answer (moq-lite-04 never sends one) establishes the session.
+/// A delayed next poll still measures handover from the GOAWAY.
 #[kio::test]
 async fn an_early_goaway_establishes_the_session_it_drains() {
 	let lite04: crate::Version = "moq-lite-04".parse().unwrap();
@@ -501,7 +561,11 @@ async fn an_early_goaway_establishes_the_session_it_drains() {
 		panic!("the drained session was never established");
 	};
 	assert!(*established == client, "established another session");
+	assert_eq!(machine.session(), Some(&client));
+	let deadline = kio::clock::now().saturating_add(machine.core.config.goaway.handover);
+	kio::clock::sleep(Duration::from_millis(1)).await;
 	assert!(matches!(next_any(&mut machine).await, Action::Migrating));
+	assert_eq!(machine.predecessor().unwrap().1, deadline);
 	assert!(machine.session().is_none(), "the drained session left the live slot");
 	drop(server);
 }
@@ -1746,10 +1810,10 @@ fn each_pacing_knob_turns_off() {
 
 	// A cap below the first delay caps it too.
 	let pacing = Pacing::new(&Backoff {
-		max: Some(Duration::from_millis(300)),
+		max: Some(defaults.initial / 2),
 		..defaults
 	});
-	assert_eq!(pacing.initial, Duration::from_millis(300));
+	assert_eq!(pacing.initial, defaults.initial / 2);
 }
 
 /// A sane config is left alone: the delay doubles up to the cap and stays there.
@@ -1880,7 +1944,7 @@ async fn established_dials_retry_until_one_fails() {
 	);
 	assert_eq!(run.events, ["retrying", "retrying", "retrying"]);
 	assert!(
-		kio::clock::now() - started >= INITIAL / 2 + INITIAL,
+		kio::clock::now() - started >= INITIAL / 4 + INITIAL / 2,
 		"retried without backing off"
 	);
 }
@@ -2035,7 +2099,7 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			}
 			false => machine.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()])),
 		};
-		let tokens = machine.tokens.clone().expect("tokens");
+		let tokens = machine.core.io.tokens.clone().expect("tokens");
 		let Action::Dial(attempt) = next(&mut machine).await else {
 			panic!("signed={signed}: no dial");
 		};
@@ -2074,6 +2138,73 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
 		}
 	}
+}
+
+#[kio::test]
+async fn direct_url_ignores_tokens_and_leaves_dials_unclaimed() {
+	let dials = Dials::<TestError>::new();
+	let mut policy = Reconnect::direct(Config::default(), vec![url("tcp://peer:1/")], kio::clock::now())
+		.unwrap()
+		.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()]))
+		.with_dials(dials.clone());
+
+	assert!(dials.claim());
+	assert!(matches!(next(&mut policy).await, Action::Dial(a) if a.auth.is_none()));
+}
+
+#[kio::test]
+async fn direct_walk_fails_fast_by_default() {
+	let mut policy = Reconnect::<_, TestError>::direct(Config::default(), vec![1, 2], kio::clock::now()).unwrap();
+	for target in [1, 2] {
+		assert!(matches!(next(&mut policy).await, Action::Dial(a) if *a.target() == target));
+		policy.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	}
+	assert!(matches!(next(&mut policy).await, Action::Done(Err(_))));
+}
+
+#[kio::test]
+async fn direct_restart_ignores_redirect_and_fallback() {
+	let mut policy = Reconnect::<_, TestError>::direct(Config::default(), vec![1], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	let (client, server) = handshake().await;
+	policy.connected(kio::clock::now(), client);
+	policy.fallback(kio::clock::now());
+	assert!(matches!(next_any(&mut policy).await, Action::Established(_)));
+	assert!(matches!(
+		policy.poll(kio::clock::now(), &kio::Waiter::noop()),
+		Action::Wait(None)
+	));
+	server
+		.goaway(goaway::Goaway::redirect("https://other.example/"))
+		.unwrap();
+	assert!(matches!(next(&mut policy).await, Action::Migrating));
+	assert!(matches!(next(&mut policy).await, Action::Dial(a) if *a.target() == 1));
+}
+
+#[kio::test]
+async fn url_targets_can_retry_from_startup() {
+	let mut policy = Reconnect::<_, TestError>::new(Config::default(), vec![url("https://peer/")], kio::clock::now())
+		.unwrap()
+		.with_retry_from_startup(true);
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	policy.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	assert!(matches!(next(&mut policy).await, Action::Retrying(_)));
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+}
+
+#[kio::test]
+async fn an_unanswered_session_cannot_renew_the_startup_retry_window() {
+	let window = Backoff::default().healthy;
+	let mut policy = Reconnect::<_, TestError>::direct(config(INITIAL, Some(window)), vec![()], kio::clock::now())
+		.unwrap()
+		.with_retry_from_startup(true);
+	assert!(matches!(next(&mut policy).await, Action::Dial(_)));
+	let (client, server, _requests) = handshake_with(version(), true).await;
+	policy.connected(kio::clock::now(), client);
+	kio::clock::sleep(window * 2).await;
+	server.abort(Error::Closed);
+	assert!(matches!(next_any(&mut policy).await, Action::Offline(Some(_))));
+	assert!(matches!(next_any(&mut policy).await, Action::Done(Err(_))));
 }
 
 #[kio::test]

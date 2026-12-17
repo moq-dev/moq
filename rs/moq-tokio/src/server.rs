@@ -268,6 +268,8 @@ pub struct Server {
 	/// Each is boxed before `isolate` wraps it, so a debug build never holds a
 	/// handshake's large state twice on the accept loop's stack.
 	accept: FuturesUnordered<BoxFuture<'static, Option<crate::Result<Request>>>>,
+	/// QUIC TLS and SETUP can run on separate workers. Dropping the listener cancels them.
+	handshakes: tokio::task::JoinSet<Option<crate::Result<Request>>>,
 	streams: StreamListeners,
 	/// The `tls://` config another listener can serve, when a listen identity is loaded.
 	tls_stream: Option<TcpTls>,
@@ -433,6 +435,7 @@ impl Server {
 		Ok(Server {
 			admission,
 			accept: Default::default(),
+			handshakes: Default::default(),
 			moq,
 			versions,
 			streams,
@@ -568,7 +571,9 @@ impl Server {
 			let ws_ref = self.websocket.as_ref();
 			let ws_accept = async {
 				match ws_ref {
-					Some(ws) => Some(ws.accept_pending().await),
+					// The upgrade future would size every select arm's output, even
+					// while polling an inline QUIC handshake on a small debug stack.
+					Some(ws) => Some(Box::pin(ws.accept_pending().await)),
 					None => None,
 				}
 			};
@@ -585,21 +590,8 @@ impl Server {
 			// nobody configured is still notionally pending".
 			let stream_accept = self.streams.recv();
 
-			tokio::select! {
-				Some(request) = stream_accept => {
-					match request {
-						Ok(request) => return Ok(request),
-						// The process would keep its other listeners and silently drop
-						// this one, so stop accepting at all and let the owner fail loudly.
-						Err(err) => {
-							tracing::error!(%err, "a stream accept loop died");
-							self.shutdown().await;
-							if err.is_panic() { std::panic::resume_unwind(err.into_panic()); }
-							// Only an abort cancels a loop, and `shutdown` is the one that aborts.
-							return Err(Error::Stopped);
-						}
-					}
-				}
+			let result = tokio::select! {
+				Some(request) = stream_accept => request.map(|request| Some(Ok(request))),
 				Some(conn) = quic_accept => {
 					// The process would keep its other listeners and silently drop
 					// QUIC, so stop accepting at all and let the owner fail loudly.
@@ -615,7 +607,7 @@ impl Server {
 						conn.refuse();
 						continue;
 					};
-					self.accept.push(crate::panic::isolate(async move {
+					let handshake = crate::panic::isolate(async move {
 						// Accept the transport (capturing url + mTLS identity) and exchange the
 						// MoQ SETUP up front, so path/role are known before the caller authorizes
 						// (like the stream bindings).
@@ -626,7 +618,14 @@ impl Server {
 						let transport = match url { Some(_) => Transport::WebTransport, None => Transport::Quic };
 						let incoming = Incoming { transport, url, link, authority, identity, deadline, active };
 						Request::accept(&setup.server, session, under, incoming).await
-					}.boxed()).boxed());
+					}.boxed()).boxed();
+					if crate::runtime::Spawner::current().multi_thread() {
+						self.handshakes.spawn(handshake);
+					} else {
+						// Simulated and single-thread listeners drive the handshake inline.
+						self.accept.push(handshake);
+					}
+					continue;
 				}
 				Some(pending) = ws_accept => {
 					// Upgrade and read the SETUP before handing the session over, so a slow
@@ -645,20 +644,30 @@ impl Server {
 						options.link = Link { remote: Some(accepted.remote), local, alpn: Some(accepted.protocol), ..Default::default() };
 						accept_websocket(session, options, deadline).await
 					}.boxed()).boxed());
+					continue;
 				}
-				Some(res) = self.accept.next() => {
-					match res {
-						Some(Ok(session)) => return Ok(session),
-						Some(Err(err)) => tracing::debug!(%err, "failed to accept session"),
-						// `isolate` logged and counted the panic; only this handshake is lost.
-						None => {}
-					}
-				}
+				Some(res) = self.accept.next() => Ok(res),
+				Some(joined) = self.handshakes.join_next() => joined,
 				// Nothing is configured that could accept: a dead listener returned above.
 				// Process signals are the owner's; an accept loop that consumes a global
 				// ctrl-C leaves no way to sequence shutdown around it (moq-relay drains
 				// sessions first).
 				else => return Err(Error::NoBackend("no listener to accept from")),
+			};
+			match result {
+				Ok(Some(Ok(session))) => return Ok(session),
+				Ok(Some(Err(err))) => tracing::debug!(%err, "failed to accept session"),
+				// `isolate` logged and counted the panic. Only this handshake is lost.
+				Ok(None) => {}
+				// A lost accept task must not silently leave only the other listeners serving.
+				Err(err) => {
+					tracing::error!(%err, "an accept task died");
+					self.shutdown().await;
+					if err.is_panic() {
+						std::panic::resume_unwind(err.into_panic());
+					}
+					return Err(Error::Stopped);
+				}
 			}
 		}
 	}
@@ -692,6 +701,8 @@ impl Server {
 
 	/// The body of [`Listener::close`].
 	async fn shutdown(&mut self) {
+		self.accept.clear();
+		self.handshakes.shutdown().await;
 		self.streams.shutdown().await;
 
 		if let Some(quic) = self.quic.take() {
@@ -1103,13 +1114,22 @@ impl StreamListeners {
 	async fn shutdown(&mut self) {
 		// Drop sockets that were bound but never accepted, so the address frees
 		// even when `run` never started the loops.
-		let tasks = match std::mem::replace(&mut self.phase, StreamPhase::Stopped(Vec::new())) {
-			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => tasks,
+		let tasks = match &mut self.phase {
+			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => std::mem::take(tasks),
 			StreamPhase::Unbound(_) | StreamPhase::Bound(_) => Vec::new(),
 		};
-		for task in tasks {
+		// A final close can cancel close_streams mid-join. Keep every outstanding
+		// handle on the listener so that close can finish joining them.
+		self.phase = StreamPhase::Stopped(tasks);
+		let StreamPhase::Stopped(tasks) = &mut self.phase else {
+			unreachable!()
+		};
+		for task in tasks.iter() {
 			task.abort();
+		}
+		while let Some(task) = tasks.last_mut() {
 			let _ = task.await;
+			tasks.pop();
 		}
 	}
 }

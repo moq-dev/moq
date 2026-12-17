@@ -6,6 +6,7 @@
 //! `model::resume`'s staged copies. On lite-07 the fetch is a bounded SUBSCRIBE, which reaches
 //! the publisher as subscription demand until its info is answered, then as a fill.
 
+use crate::WithMax as _;
 use crate::support;
 use moq_net::frame::Frame;
 use support::AppendNext;
@@ -180,6 +181,46 @@ async fn a_refused_info_fails_the_fetch_sent_with_it() {
 			assert!(res.is_err(), "{version}, {relays} relays: fetched past a refused info");
 			drop(ask);
 		}
+	}
+}
+
+/// At the origin, with no session: a bounded subscription joining after the origin already
+/// asked the publisher for the track's info reaches the publisher before that info is
+/// answered, as one joining first does. This is the handoff a lite-07 publisher session
+/// relies on when a SUBSCRIBE lands behind its TRACK; the cases above cover the wire.
+#[kio::test]
+async fn a_subscription_behind_the_info_request_reaches_the_publisher() {
+	let publisher = produce_origin(1);
+	let broadcast = publisher
+		.route("bcast", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let mut dynamic = broadcast.broadcast().requests();
+	broadcast.announce().unwrap();
+	let local = kio::clock::timeout(TIMEOUT, publisher.consume().follow("bcast", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.unwrap();
+
+	// The info request alone, as TRACK asks it.
+	let _info = local.track("video").unwrap().info();
+	let mut request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
+		.await
+		.expect("the info request arrives")
+		.unwrap();
+	assert!(request.subscription().is_none(), "nothing subscribed yet");
+
+	// Then the bounded SUBSCRIBE sent with it, while the info is still unanswered.
+	let _subscribing = local.track("video").unwrap().subscribe(
+		moq_net::track::Subscription::default()
+			.with_ranges([support::keys(0..1)])
+			.with_max(None),
+	);
+	while request.subscription().is_none() {
+		kio::clock::timeout(TIMEOUT, request.subscription_changed())
+			.await
+			.expect("the subscription waited for the info")
+			.unwrap();
 	}
 }
 

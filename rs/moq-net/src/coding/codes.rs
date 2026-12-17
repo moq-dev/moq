@@ -30,6 +30,11 @@ pub trait StreamCodes {
 	///
 	/// Session closes use the same negotiated protocol as stream resets.
 	fn transport_error<E: crate::transport::Error>(&self, err: E) -> Error {
+		self.transport_error_with(err, |_| {})
+	}
+
+	/// Classify before conversion, while the transport still distinguishes codes from faults.
+	fn transport_error_with<E: crate::transport::Error>(&self, err: E, fault: impl FnOnce(&E)) -> Error {
 		if let Some((code, _reason)) = err.session_error() {
 			return self.decode_session_code(code).into();
 		}
@@ -38,6 +43,9 @@ pub trait StreamCodes {
 			return self.decode_stream_code(code).into();
 		}
 
+		if err.close_kind() == crate::transport::CloseKind::Transport {
+			fault(&err);
+		}
 		Error::from_transport(err)
 	}
 }

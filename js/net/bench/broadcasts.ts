@@ -8,12 +8,15 @@ import { BroadcastCache } from "../src/consume.ts";
 import { defined } from "../src/defined.test-util.ts";
 import { toHop, WireRoute } from "../src/hop.ts";
 import * as Identity from "../src/identity.ts";
+import { decodeAnnounceBroadcast } from "../src/lite/announce.ts";
 import { Publisher } from "../src/lite/publisher.ts";
+import { DataType } from "../src/lite/stream.ts";
 import { Subscriber } from "../src/lite/subscriber.ts";
 import { ALPN_07, Version } from "../src/lite/version.ts";
 import { createMockTransportPair } from "../src/mock.ts";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
+import { Readers } from "../src/stream.ts";
 import { wireOf } from "../src/wire.ts";
 
 // Keep protocol diagnostics out of the measured CSV on stdout.
@@ -468,4 +471,53 @@ for (const scope of ["unscoped", "producer-scopes", "wide-scopes"] as const) {
 			origin.close();
 		}
 	}
+}
+
+// Time a round trip through each publisher's scoped view, including decoding at the peer.
+console.log("forward,routes,sessions,announce_and_withdraw_us");
+for (const routeCount of [1_000, 10_000]) {
+	const origin = new Producer();
+	for (let i = 0; i < routeCount; i++) origin.route(Path.from(`room/${i}`));
+	for (const count of [1, 4]) {
+		const sessions = await Promise.all(
+			Array.from({ length: count }, async () => {
+				const pair = createMockTransportPair(ALPN_07);
+				const version = Version.DRAFT_07;
+				const view = origin.scope(Path.from("room"), Path.Prefixes.all());
+				const publisher = new Publisher(pair.server, version, toHop(1n), view.consume());
+				publisher.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+				const reader = defined(await new Readers(pair.client, version).next());
+				if ((await reader.u53()) !== DataType.Announce) throw new Error("missing announce stream");
+				const next = () => decodeAnnounceBroadcast(reader, version);
+				if ((await next()).status !== "ok") throw new Error("missing OK");
+				for (let i = 0; i < routeCount; i++) {
+					if ((await next()).status !== "start") throw new Error("missing initial claim");
+				}
+				if ((await next()).status !== "synced") throw new Error("missing SYNCED");
+				return { pair, publisher, view, next };
+			}),
+		);
+		const start = performance.now();
+		for (let index = 0; index < updates; index++) {
+			const route = origin.route(Path.from(`room/new/${index}`));
+			for (const session of sessions) {
+				const msg = await session.next();
+				if (msg.status !== "start" || msg.suffix !== `new/${index}`) throw new Error("wrong announce");
+			}
+			route.close();
+			for (const session of sessions) {
+				const msg = await session.next();
+				if (msg.status !== "endedId" || msg.id !== BigInt(routeCount + index) || msg.lost)
+					throw new Error("wrong withdrawal");
+			}
+		}
+		console.log(`forward,${routeCount},${count},${(((performance.now() - start) * 1000) / updates).toFixed(1)}`);
+		for (const { pair, publisher, view } of sessions) {
+			publisher.close();
+			view.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	}
+	origin.close();
 }

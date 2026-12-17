@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import { Fanout } from "./fanout.ts";
+import { Distributor } from "@moq/video";
 import { Renderer } from "./preview.ts";
 import type * as Encoder from "./video/index.ts";
 
@@ -64,7 +64,7 @@ describe("Preview.Renderer", () => {
 		} as unknown as VideoFrame;
 
 		let push!: (frame: VideoFrame) => void;
-		const fanout = new Fanout(
+		const fanout = new Distributor(
 			new ReadableStream<VideoFrame>({
 				start: (controller) => {
 					push = (value) => controller.enqueue(value);
@@ -121,7 +121,7 @@ describe("Preview.Renderer", () => {
 		});
 
 		let push!: (frame: VideoFrame) => void;
-		const fanout = new Fanout(
+		const fanout = new Distributor(
 			new ReadableStream<VideoFrame>({
 				start: (controller) => {
 					push = (value) => controller.enqueue(value);
@@ -201,7 +201,7 @@ describe("Preview.Renderer", () => {
 		};
 
 		let push!: (frame: VideoFrame) => void;
-		const fanout = new Fanout(
+		const fanout = new Distributor(
 			new ReadableStream<VideoFrame>({
 				start: (controller) => {
 					push = (value) => controller.enqueue(value);

@@ -626,6 +626,17 @@ fn ownership(
 	}
 }
 
+#[cfg(all(test, feature = "vaapi"))]
+pub(in crate::render) fn render_node(adapter: &wgpu::Adapter) -> Option<u64> {
+	// SAFETY: the guard keeps the instance and its physical device alive for the query.
+	unsafe {
+		let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+		identity(hal.shared_instance().raw_instance(), hal.raw_physical_device())
+			.expect("query Vulkan device identity")
+			.render_node
+	}
+}
+
 /// The UUIDs, and the render node where the driver names one, that tell an
 /// importer which GPU and driver own the memory.
 ///

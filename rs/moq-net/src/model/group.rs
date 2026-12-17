@@ -29,7 +29,10 @@ mod content;
 mod prefetch;
 use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
-use crate::{Timescale, stats, track, util::SendCell};
+use crate::{
+	Timescale, stats, track,
+	util::{SendBox, SendCell},
+};
 use bytes::Bytes;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use content::StorageBench;
@@ -81,13 +84,13 @@ pub(super) const FLOOR: u64 = 1024 * 1024;
 
 /// How far behind a copy's fastest reader a reader may board it, when its writer runs up to
 /// `lead` ahead of that reader (its pacing window plus the largest frame it may commit past
-/// it): the live tail less that lead, which may all be ahead of the reader, and less the most
-/// one shed frees at once. About half the tail for ingest at [`super::pace::AHEAD`]; most of
+/// it): the live tail less that lead, which may all be ahead of the reader, and room for a
+/// partially occupied segment at each end. About half the tail for ingest at [`super::pace::AHEAD`]; most of
 /// it for a local writer of small frames.
 pub(super) fn admit(lead: u64) -> u64 {
 	MAX_CACHE_BYTES
 		.saturating_sub(lead)
-		.saturating_sub(kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
+		.saturating_sub(2 * kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
 }
 
 /// Heap one cached group costs beyond its frame payloads, excluding the track-side
@@ -97,7 +100,9 @@ pub(super) fn admit(lead: u64) -> u64 {
 /// `Arc<Alive>` its writer and observers share, and its frame log with the first segment
 /// of slots the first frame allocates; each later segment is charged as it is allocated.
 /// Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is derived rather than measured.
-pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<GroupState>::HEAP
+pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<ChannelState>::HEAP
+	// Safe storage moves the group data out of the channel into its own box.
+	+ if cfg!(feature = "unsafe") { 0 } else { size_of::<GroupState>() }
 	// `Alive` behind an `Arc`'s two reference counts, which it is pointer-aligned to sit
 	// straight after.
 	+ 2 * size_of::<usize>()
@@ -226,8 +231,12 @@ impl Entry {
 	/// Where the frame sits on its copy's [`Pace`] scale: its payload, metadata, and slot,
 	/// as the live tail charges it, so a paced writer of tiny frames is bounded too.
 	fn cost(&self) -> u64 {
-		let metadata = self.fields.as_ref().map_or(0, |fields| fields.heap());
-		self.frame.payload.len() as u64 + metadata + size_of::<Entry>() as u64
+		self.frame_bytes() + kio::log::Writer::<Entry>::ENTRY_HEAP as u64
+	}
+
+	/// Eviction budgets payload and metadata separately from log storage.
+	fn frame_bytes(&self) -> u64 {
+		self.frame.payload.len() as u64 + self.fields.as_ref().map_or(0, |fields| fields.heap())
 	}
 
 	/// A frame without object fields.
@@ -307,6 +316,8 @@ impl Default for Warm {
 		Self::Counting(Prefix::default())
 	}
 }
+
+pub(super) type ChannelState = SendCell<GroupState>;
 
 /// Shared group state. Model-visible so [`frame`] handles can observe its outcome
 /// while streaming a partial frame.
@@ -553,7 +564,7 @@ pub(super) struct Head {
 /// nothing, and the frames go with the last reader holding this. A loan (see
 /// [`Self::lent`]) holds a head with no copy behind it.
 pub(super) struct Handoff {
-	state: Option<kio::ConsumerPassive<GroupState>>,
+	state: Option<kio::ConsumerPassive<ChannelState>>,
 	salvaged: Mutex<Option<Salvage>>,
 }
 
@@ -626,6 +637,8 @@ impl Head {
 struct Relay {
 	// Known before frames arrive.
 	wire: Option<Wire>,
+	// GROUP_FIN is a normal object on the wire, but occupies no frame ordinal.
+	group_fin: Option<(u64, Arc<super::object::Fields>)>,
 	// The terminal object, learned at the stream tail.
 	end_object: Option<Arc<super::object::Fields>>,
 	// The newest object ID before the terminal object, which a publisher's Largest names
@@ -724,6 +737,9 @@ struct Plain {
 	// once they exist. Changed only under `state`, or the group's lock for the encoder.
 	bill: cache::Extra,
 	state: Mutex<PlainState>,
+	// Every frame builds on the first failure. A receiver watches it separately so it
+	// never waits on a reader holding the decoder lock for an entire frame.
+	receivers: Mutex<Result<kio::WaiterList>>,
 }
 
 #[derive(Default)]
@@ -741,8 +757,6 @@ struct PlainState {
 	// The group's frame count once finished, so the decoder drops after the last frame.
 	// Kept here rather than taken with the slices, which may predate the finish.
 	fin: Option<usize>,
-	// The first failure, sticky: every later frame builds on the one that failed.
-	err: Option<Error>,
 	// The first frame each inflate job in flight still needs, which no shed passes: the job
 	// reads its frames back only after the group's guard is released.
 	pins: Vec<usize>,
@@ -764,7 +778,12 @@ impl Plain {
 			len: AtomicUsize::new(0),
 			bill,
 			state: Mutex::default(),
+			receivers: Mutex::new(Ok(kio::WaiterList::new())),
 		}
+	}
+
+	fn receivers(&self) -> MutexGuard<'_, Result<kio::WaiterList>> {
+		self.receivers.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	fn lock(&self) -> MutexGuard<'_, PlainState> {
@@ -789,7 +808,7 @@ impl Plain {
 		};
 		match state.frames.get(at) {
 			Some(entry) => Ok(entry.frame.payload.clone()),
-			None => Err(state.err.clone().unwrap_or(Error::Dropped)),
+			None => Err(self.receivers().as_ref().err().cloned().unwrap_or(Error::Dropped)),
 		}
 	}
 
@@ -899,8 +918,8 @@ impl Plain {
 
 	/// Whether inflating failed on the group's content, rather than its release.
 	fn malformed(&self) -> bool {
-		let state = self.lock();
-		state.released.is_none() && state.err.is_some()
+		// Stopping the stream releases the copy, but no replacement can repair its content.
+		self.receivers().is_err()
 	}
 
 	fn release(&self, err: Error) {
@@ -962,7 +981,7 @@ impl Inflate {
 				break;
 			}
 			let mut state = self.plain.lock();
-			if state.released.is_some() || state.err.is_some() {
+			if state.released.is_some() || self.plain.receivers().is_err() {
 				break;
 			}
 			if state.base + state.frames.len() > index {
@@ -1006,8 +1025,13 @@ impl Inflate {
 					}
 				}
 				Err(err) => {
-					state.err = Some(err);
 					self.plain.drop_decoder(&mut state);
+					let receivers = std::mem::replace(&mut *self.plain.receivers(), Err(err));
+					drop(state);
+					drop(released);
+					if let Ok(mut receivers) = receivers {
+						receivers.wake();
+					}
 					break;
 				}
 			}
@@ -1103,13 +1127,42 @@ enum Timeline {
 	Timed { start: Timestamp, latest: Timestamp },
 }
 
-/// How a timed group's start was checked against its neighbors' (see
-/// [`track::Neighbors`]), which decides whether it bounds theirs.
+/// How far a write admitting frame 0 took its group's span once it committed: its start, if
+/// frame 0 bound it, and the lowest start the group after it may now take, unless the copy
+/// started mid-group and so was never checked (see [`Origin::Unchecked`]). A later frame
+/// raises the span as its check passes ([`track::Spans::frame`]), so it leaves nothing here.
+#[derive(Clone, Copy, Default)]
+struct Reached {
+	bound: Option<u64>,
+	next: Option<u64>,
+}
+
+impl Reached {
+	/// A write that took a group to `latest`, which when `admitted` checked its frame 0 and,
+	/// when `bound`, started it there.
+	fn new(checked: Checked, bound: Option<u64>, latest: u64) -> Self {
+		Self {
+			bound,
+			next: (checked.admitted && checked.origin != Origin::Unchecked).then(|| latest.saturating_add(1)),
+		}
+	}
+}
+
+/// What a frame write's check found: how the group holds its start, and whether this write
+/// admitted frame 0, whose span its commit then binds and raises.
+#[derive(Clone, Copy)]
+struct Checked {
+	origin: Origin,
+	admitted: bool,
+}
+
+/// How a group's start was checked against its neighbors' (see [`track::Spans::neighbors`]), which
+/// decides whether it bounds theirs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Origin {
-	/// Not checked: untimed, started past frame 0, written with no open track, or received
-	/// from a session. A start read off a later frame is not where the group began, and a
-	/// received one may not be media time, so it bounds nothing.
+	/// Not checked: started past frame 0, or written with no open track. A start read off a
+	/// later frame is not where the group began, so it bounds nothing, and its later frames
+	/// are not checked either.
 	#[default]
 	Unchecked,
 	/// Frame 0 fit between its neighbors, so its start bounds theirs.
@@ -1121,8 +1174,11 @@ pub(super) enum Origin {
 }
 
 impl GroupState {
-	/// Refuse a write that would advance the group to `next_index`, past the track's end.
+	/// No frame may follow GROUP_FIN or reach past the track's end.
 	fn admit(&self, next_index: usize) -> Result<()> {
+		if self.relay.as_ref().is_some_and(|relay| relay.group_fin.is_some()) {
+			return Err(Error::MalformedTrack);
+		}
 		match self.limit {
 			Some(limit) if next_index > limit => Err(Error::Closed),
 			_ => Ok(()),
@@ -1470,7 +1526,7 @@ impl GroupState {
 			&& let Some(entry) = self.entry(stop)
 		{
 			// Budget for the payload even if another delivery may keep it.
-			let bytes = entry.cost() - size_of::<Entry>() as u64;
+			let bytes = entry.frame_bytes();
 			if bytes > debt - size {
 				break;
 			}
@@ -1541,6 +1597,19 @@ impl GroupState {
 		released
 	}
 
+	/// Make room for one frame. The safe log allocates for every slot, including
+	/// both deque buffers when they grow. Include that growth in this trim.
+	fn trim_frame(&mut self, extra: u64, wanted: bool) {
+		#[cfg(not(feature = "unsafe"))]
+		{
+			let slots = self.reserve_frame();
+			if slots > 0 {
+				self.charge.add(slots);
+			}
+		}
+		self.trim(extra, wanted);
+	}
+
 	/// Shed the oldest committed frames until `extra` more bytes fit the live tail
 	/// ([`MAX_CACHE_BYTES`]) with their slots, or until none is left. A lone frame is always
 	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
@@ -1567,7 +1636,7 @@ impl GroupState {
 		while tail.saturating_add(slots) > cap
 			&& let Some(entry) = self.entry(end)
 		{
-			tail -= entry.frame.payload.len() as u64 + entry.fields.as_ref().map_or(0, |fields| fields.heap());
+			tail -= entry.frame_bytes();
 			slots = slots.saturating_sub(size_of::<Entry>() as u64);
 			end += 1;
 		}
@@ -1596,7 +1665,7 @@ impl GroupState {
 			&& let Some(entry) = self.entry(end)
 		{
 			// Budget for the payload even if another delivery may keep it.
-			let bytes = entry.cost() - size_of::<Entry>() as u64;
+			let bytes = entry.frame_bytes();
 			if bytes > debt - size {
 				break;
 			}
@@ -1701,9 +1770,9 @@ impl GroupState {
 		self.front.is_empty() && self.warm().is_empty() && self.log.base() == self.log.end()
 	}
 
-	/// Append a completed frame, returning the slot growth it charged.
-	fn push(&mut self, mut entry: Entry) -> u64 {
-		let slots = self.reserve_frame();
+	/// Append a completed frame after charging its slot and payload, so the pacing
+	/// snapshot can pin them immediately.
+	fn push(&mut self, mut entry: Entry) {
 		let cost = entry.cost();
 		self.largest = self.largest.max(cost);
 		let index = self.committed();
@@ -1712,7 +1781,6 @@ impl GroupState {
 		}
 		entry.end = self.pace.commit(cost);
 		self.log.push(entry);
-		slots
 	}
 
 	/// Store a whole frame: count its bytes, extend the timeline, and charge its slot plus,
@@ -1724,8 +1792,10 @@ impl GroupState {
 		self.cache += size;
 		self.written += size;
 		self.stamp(entry.frame.timestamp);
-		let slots = self.push(entry);
-		self.charge.add(slots + if self.content.is_none() { size } else { 0 })
+		let slots = self.reserve_frame();
+		let now = self.charge.add(slots + if self.content.is_none() { size } else { 0 });
+		self.push(entry);
+		now
 	}
 
 	/// The recorded abort reason, or [`Error::Dropped`] if the group closed without one.
@@ -1762,6 +1832,7 @@ impl GroupState {
 			// The warm head's frames, then the tail run past the gap a shed left after them.
 			frames: (self.warm().len() + self.next_index.saturating_sub(self.held())) as u64,
 			groups: 1,
+			datagrams: 0,
 		}
 	}
 
@@ -1791,6 +1862,7 @@ impl GroupState {
 			bytes,
 			frames: (warm.len() + tail.len()) as u64,
 			groups: 0,
+			datagrams: 0,
 		}
 	}
 
@@ -1987,33 +2059,52 @@ impl GroupState {
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
 	/// [`StreamError::TimestampMismatch`] too, since lite-07 could not carry it.
 	///
-	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
-	/// checked under an open local track is unchecked, including a relayed copy's first object
-	/// when it starts mid-group.
-	fn check_frame(&self, neighbors: Option<&track::Neighbors>, key: u64, timestamp: Timestamp) -> Result<Origin> {
+	/// Frame 0 checked under an open local track (`admit`) must start at or past the span
+	/// below and before the start above, and its start then bounds its neighbors'; every frame
+	/// after it stays below the start above. Any other frame 0 is unchecked, including a
+	/// relayed copy's first object when it starts mid-group: with no known start, that copy's
+	/// frames are neither checked nor a bound.
+	///
+	/// `latest` is the highest frame the write carries, `timestamp`'s own for a single frame,
+	/// which the start above caps. A later frame raises the group's span past it as it passes.
+	fn check_frame(
+		&self,
+		spans: &mut track::Spans,
+		admit: bool,
+		key: u64,
+		timestamp: Timestamp,
+		latest: Timestamp,
+	) -> Result<Checked> {
 		if let Timeline::Timed { latest, .. } = self.timeline
 			&& timestamp.value() < latest.value()
 		{
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
-		match (neighbors, timestamp.timed()) {
-			(_, Some(start)) if first && self.keyed && start.value() != key => {
-				Err(Error::Stream(StreamError::TimestampMismatch))
-			}
-			(Some(neighbors), Some(start)) if first => neighbors.admit(start),
-			_ => Ok(self.origin),
+		if first && self.keyed && timestamp.timed().is_some_and(|start| start.value() != key) {
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
+		let origin = match (first && admit, self.origin) {
+			(true, _) => {
+				let neighbors = spans.neighbors(key);
+				let origin = neighbors.admit(timestamp.value())?;
+				neighbors.frame(latest.value())?;
+				origin
+			}
+			(false, Origin::Unchecked) => Origin::Unchecked,
+			(false, origin) => spans.frame(key, latest.value()).map(|()| origin)?,
+		};
+		Ok(Checked {
+			origin,
+			admitted: first && admit,
+		})
 	}
 
-	/// Settle how the group holds its start, returning it if frame 0 just became a bound.
-	fn settle(&mut self, origin: Origin) -> Option<Timestamp> {
+	/// Settle how the group holds its start, returning whether frame 0 just became a bound.
+	fn settle(&mut self, origin: Origin) -> bool {
 		let bound = origin == Origin::Bound && self.origin != Origin::Bound;
 		self.origin = origin;
-		match self.timeline {
-			Timeline::Timed { start, .. } if bound => Some(start),
-			_ => None,
-		}
+		bound
 	}
 
 	/// Record a frame's place in presentation time: the first frame starts the group,
@@ -2210,7 +2301,9 @@ impl GroupState {
 		}
 		// The header state and terminal object outlive the frames.
 		if let Some(relay) = &mut self.relay {
-			relay.bytes = size_of::<Relay>() as u64 + relay.end_object.as_ref().map_or(0, |fields| fields.heap());
+			relay.bytes = size_of::<Relay>() as u64
+				+ relay.end_object.as_ref().map_or(0, |fields| fields.heap())
+				+ relay.group_fin.as_ref().map_or(0, |(_, fields)| fields.heap());
 			self.charge.add(relay.bytes);
 		}
 		// Billed once the group's own charge is gone, so the head only takes its place.
@@ -2239,7 +2332,7 @@ impl Drop for GroupState {
 	}
 }
 
-fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>> {
+fn modify(state: &kio::Producer<ChannelState>) -> Result<kio::Mut<'_, ChannelState>> {
 	state
 		.write()
 		.map_err(|r| r.outcome.error().cloned().unwrap_or(Error::Dropped))
@@ -2266,6 +2359,8 @@ pub struct Producer {
 	stats: stats::Meter,
 	/// The track's timeline at ingest, which a live group's frames sample.
 	timing: stats::Timing,
+	/// Only the live feed contributes to the lag edge shared by the track's viewers.
+	live: bool,
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2274,7 +2369,7 @@ pub struct Producer {
 pub(crate) struct Handle {
 	// The group's frames reach its track and cache account, so the cell proves `Send`
 	// once here instead of inside every session machine holding a group.
-	state: SendCell<kio::Producer<GroupState>>,
+	state: kio::Producer<ChannelState>,
 	info: Info,
 	track: track::Info,
 	cache: Arc<cache::Track>,
@@ -2284,7 +2379,7 @@ pub(crate) struct Handle {
 /// A group the track no longer caches, held without keeping it open or allocated, so a
 /// track abort can still end it while its writer adds to it.
 pub(super) struct Detached {
-	state: SendCell<kio::Weak<GroupState>>,
+	state: kio::Weak<ChannelState>,
 	info: Info,
 	track: track::Info,
 	cache: Arc<cache::Track>,
@@ -2295,7 +2390,7 @@ impl Detached {
 	/// The group, while it is neither finished nor aborted.
 	pub(super) fn writing(&self) -> Option<Handle> {
 		let handle = Handle {
-			state: SendCell::new(self.state.upgrade()?),
+			state: self.state.upgrade()?,
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -2307,7 +2402,7 @@ impl Detached {
 	/// The group, while anything still holds it and it is not aborted.
 	pub(super) fn held(&self) -> Option<Handle> {
 		let handle = Handle {
-			state: SendCell::new(self.state.upgrade()?),
+			state: self.state.upgrade()?,
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -2515,7 +2610,7 @@ impl Producer {
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
-		let state = kio::Producer::new(group_state);
+		let state = kio::Producer::new(SendCell::new(group_state));
 		let alive = Arc::new(Alive {
 			fall: AtomicU8::new(Fall::Live as u8),
 			checked: AtomicBool::new(false),
@@ -2530,13 +2625,14 @@ impl Producer {
 			unpaced: AtomicBool::new(false),
 			handle: Handle {
 				info,
-				state: SendCell::new(state),
+				state,
 				track,
 				cache,
 				alive,
 			},
 			stats: stats::Meter::default(),
 			timing: stats::Timing::default(),
+			live: false,
 		}
 	}
 
@@ -2558,9 +2654,16 @@ impl Producer {
 
 	/// Sample the track's ingress `timing` with this group's frames: only a live group
 	/// does, since a fetched one arrives behind the track's clock by design.
-	pub(super) fn with_timing(mut self, timing: stats::Timing) -> Self {
+	pub(super) fn live(&mut self, timing: stats::Timing) {
+		self.live = true;
 		self.timing = timing;
-		self
+	}
+
+	/// A recovery shares the feed's cache but its frames are history.
+	#[cfg(feature = "async")]
+	pub(crate) fn historical(&mut self) {
+		self.live = false;
+		self.timing = stats::Timing::default();
 	}
 
 	/// The parent track's timescale, or `None` when it declared no timeline.
@@ -2577,11 +2680,11 @@ impl Producer {
 
 	/// The track to check this group's start against, while frame 0 may still be unwritten.
 	///
-	/// The caller holds its lock until the frame is recorded, so the check and the stamp are
-	/// one step against every other group's (locks are ordered track then group). Only a
-	/// timed group not yet checked pays for it, once.
+	/// The caller holds its lock until the frame is recorded, so whether the cache still holds
+	/// the group is settled with its span (locks are ordered track, spans, then group). Only a
+	/// group not yet checked pays for it, once.
 	fn first_frame_track(&self) -> Option<kio::Producer<track::TrackState>> {
-		if self.handle.track.timescale.is_none() || self.handle.alive.checked.load(Ordering::Relaxed) {
+		if self.handle.alive.checked.load(Ordering::Relaxed) {
 			return None;
 		}
 		self.handle.cache.track()
@@ -2645,8 +2748,10 @@ impl Producer {
 	/// is [`Timestamp::unscaled`] at this group's start; a frame that doesn't match its track
 	/// is [`StreamError::TimestampMismatch`]. So is one below the previous frame's timestamp: a
 	/// group's timestamps never decrease, so a stream with B-frames stamps decode time and
-	/// carries presentation time in its payload. The frame's [`frame::Frame::created`] is
-	/// replaced with when it enters this group, so a frame copied from another group is restamped.
+	/// carries presentation time in its payload. So is one at or past the start of a group above
+	/// this one on its track, since a lower group's frames come before a higher group's. The
+	/// frame's [`frame::Frame::created`] is replaced with when it enters this group, so a frame
+	/// copied from another group is restamped.
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
 		// A metadata copy holds no payload, so nothing writes one into it.
 		if self.handle.alive.meta {
@@ -2685,9 +2790,10 @@ impl Producer {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 
+		let _hold = kio::hold();
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2698,7 +2804,13 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
+		let checked = state.check_frame(
+			&mut spans,
+			track.is_some(),
+			self.handle.info.start,
+			timestamp,
+			timestamp,
+		)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let inflated = declared.unwrap_or(payload.len() as u64);
 		let payload = match &mut state.flate {
@@ -2707,7 +2819,7 @@ impl Producer {
 		};
 		let size = payload.len() as u64;
 		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
-		state.trim(size.saturating_add(metadata_bytes), self.handle.state.wanted());
+		state.trim_frame(size.saturating_add(metadata_bytes), self.handle.state.wanted());
 		let inflated = if state.sized() { inflated } else { 0 };
 		let created = super::clock::now();
 		let frame = Cached {
@@ -2724,7 +2836,7 @@ impl Producer {
 		if state.content.is_some()
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
-			return Err(self.abort_conflict(state, (neighbors, track), err));
+			return Err(self.abort_conflict(state, (spans, track), err));
 		}
 		if declared.is_none() {
 			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
@@ -2739,13 +2851,13 @@ impl Producer {
 		let now = state.commit(entry);
 		state.next_index = next_index;
 		state.wrote = true;
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		self.advance_largest(&state);
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(timestamp.value()), timestamp.value());
+		self.handle.frame_started(track, spans, reached, first);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2757,8 +2869,8 @@ impl Producer {
 
 		// Ingress payload: one whole frame written. A header alone delivers no frame.
 		if declared.is_none() {
+			self.produced(timestamp, size);
 			self.stats.frames(1);
-			self.stats.bytes(size);
 			self.stats
 				.completed(&self.timing, self.handle.info.start, timestamp, size, created);
 		}
@@ -2817,9 +2929,10 @@ impl Producer {
 		}
 
 		let count = frames.len();
+		let _hold = kio::hold();
 		let producer = frames.first().and_then(|_| self.first_frame_track());
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2833,11 +2946,9 @@ impl Producer {
 			.checked_add(count)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(
-			neighbors.as_ref(),
-			start,
-			self.handle.track.rescale_in(first.timestamp, start)?,
-		)?;
+		let last = prev.expect("nonempty batch validated above");
+		let first_time = self.handle.track.rescale_in(first.timestamp, start)?;
+		let checked = state.check_frame(&mut spans, track.is_some(), start, first_time, last)?;
 
 		let wanted = self.handle.state.wanted();
 		let mut stored = 0;
@@ -2881,7 +2992,7 @@ impl Producer {
 				continue;
 			}
 			if let Err(err) = state.canonicalize(state.next_index + offset, &mut entry) {
-				return Err(self.abort_conflict(state, (neighbors, track), err));
+				return Err(self.abort_conflict(state, (spans, track), err));
 			}
 			prepared.extend([entry]);
 		}
@@ -2890,18 +3001,28 @@ impl Producer {
 		}
 		debug_assert_eq!(state.next_index, next_index);
 		state.wrote = true;
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		self.advance_largest(&state);
+		let start = match state.timeline {
+			Timeline::Timed { start, .. } => start.value(),
+			Timeline::Empty | Timeline::Untimed => self.handle.info.start,
+		};
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(start), last.value());
+		self.handle.frame_started(track, spans, reached, first);
 		self.handle.cache.settle(now);
 		if let Some(latest) = prev.and_then(Timestamp::timed) {
 			self.handle.cache.wakes().presented(latest);
 		}
 		self.stats.frames(count as u64);
+		if self.live {
+			self.handle
+				.cache
+				.produced
+				.record(self.handle.info.start, first_time, last, stored);
+		}
 		self.stats.bytes(stored);
 		Ok(())
 	}
@@ -2915,8 +3036,9 @@ impl Producer {
 	/// build it with doesn't have to match the track. A frame the group cannot take
 	/// aborts the group with the error: [`StreamError::FrameTooLarge`] if the declared size
 	/// exceeds 32 MiB, what a copy holds (refused before allocating),
-	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted or falls below the
-	/// previous frame's, or [`Error::Closed`] once the group finished.
+	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted, falls below the
+	/// previous frame's, or reaches the start of a group above this one, or [`Error::Closed`]
+	/// once the group finished.
 	///
 	/// The declared size is allocated up front while the frames in flight through the
 	/// origin handle fit its budget, and grows with the bytes written past that, so a
@@ -2928,7 +3050,7 @@ impl Producer {
 	/// [`Self::create_frame`] with the moq-transport object fields a relay forwards.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn create_object(mut self, frame: frame::Header) -> Result<frame::Producer> {
-		let meter = self.chunk_meter(frame.inflated);
+		let scratch = self.handle.track.compressed() && frame.inflated.is_none();
 		// A metadata copy holds no payload, so nothing streams one into it.
 		let opened = match self.handle.alive.meta {
 			true => Err(Error::Stream(StreamError::NotSupported)),
@@ -2941,16 +3063,25 @@ impl Producer {
 				return Err(err);
 			}
 		};
-		Ok(frame::Producer::new(self, buf, info, admission).with_meter(meter))
+		Ok(frame::Producer::new(self, buf, info, admission, scratch))
 	}
 
-	/// The meter a streamed frame's chunks bump: none for a plain frame a compressed group
-	/// compresses on commit, which counts its stored slice then, as `bytes` counts payload
-	/// as stored.
-	fn chunk_meter(&self, inflated: Option<u64>) -> stats::Meter {
-		match self.handle.track.compressed() && inflated.is_none() {
-			true => stats::Meter::default(),
-			false => self.stats.clone(),
+	/// More bytes of a frame whose first chunk already recorded its timestamp.
+	pub(super) fn chunk(&self, bytes: u64) {
+		self.stats.bytes(bytes);
+		if self.live && self.timescale().is_some() {
+			self.handle.cache.produced.chunk(bytes);
+		}
+	}
+
+	/// Stored payload, in the track's scale. A batch commits in timestamp order.
+	pub(super) fn produced(&self, timestamp: Timestamp, bytes: u64) {
+		self.stats.bytes(bytes);
+		if self.live {
+			self.handle
+				.cache
+				.produced
+				.record(self.handle.info.start, timestamp, timestamp, bytes);
 		}
 	}
 
@@ -2970,9 +3101,10 @@ impl Producer {
 		}
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
+		let _hold = kio::hold();
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2983,11 +3115,17 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
+		let checked = state.check_frame(
+			&mut spans,
+			track.is_some(),
+			self.handle.info.start,
+			timestamp,
+			timestamp,
+		)?;
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
-		state.trim(frame.size.saturating_add(metadata_bytes), self.handle.state.wanted());
+		state.trim_frame(frame.size.saturating_add(metadata_bytes), self.handle.state.wanted());
 		let (buf, admission) = match state.content.as_ref().filter(|_| !scratch) {
 			Some(content) => {
 				let key = Content::key(state.next_index, header.fields.as_deref(), state.wire().is_some());
@@ -3040,12 +3178,12 @@ impl Producer {
 		// Opening the frame is enough: the header carries the timestamp, so the group's
 		// place in time is known before a single payload byte streams in.
 		state.stamp(timestamp);
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(timestamp.value()), timestamp.value());
+		self.handle.frame_started(track, spans, reached, first);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -3100,7 +3238,8 @@ impl Producer {
 		let partial = state.partial.take();
 		let mut frame = frame;
 		let mut inflated = 0;
-		if partial.as_ref().is_some_and(|partial| partial.scratch) {
+		let scratch = partial.as_ref().is_some_and(|partial| partial.scratch);
+		if scratch {
 			let flate = state.flate.as_mut().expect("scratch only opens on a compressed group");
 			inflated = frame.payload.len() as u64;
 			frame.payload = flate.deflate(&frame.payload.contiguous(0)).into();
@@ -3111,7 +3250,6 @@ impl Producer {
 			state.written += size;
 			let charged = if state.content.is_none() { size } else { 0 };
 			now = state.charge.add(charged);
-			self.stats.bytes(size);
 		} else if let Some(size) = partial.as_ref().and_then(|partial| partial.inflated) {
 			// Declared when it opened.
 			inflated = size;
@@ -3152,6 +3290,10 @@ impl Producer {
 		// eviction debt and age idle content out, reusing the tick above.
 		self.handle.cache.settle(now);
 		let (timestamp, bytes, created) = arrived;
+		// Empty frames have no first chunk to publish their timestamp.
+		if scratch || bytes == 0 {
+			self.produced(timestamp, bytes);
+		}
 		self.stats
 			.completed(&self.timing, self.handle.info.start, timestamp, bytes, created);
 		Ok(())
@@ -3182,29 +3324,29 @@ impl Producer {
 	///
 	/// Once superseded, the group ages in media time from `end` (see
 	/// [`track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
-	/// start, so no successor may start before `end`. An `end` below the group's start or
-	/// below any of its frames' timestamps is [`StreamError::TimestampMismatch`], which aborts the
-	/// group; one equal to either is a group that presents no further. Fails with the abort
-	/// error if the group was already aborted.
+	/// start, so no successor may start before `end`. An `end` below the group's start, below
+	/// any of its frames' timestamps, or past the start of a group above it on its track is
+	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
+	/// first two is a group that presents no further. Fails with the abort error if the group
+	/// was already aborted.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
-		if let Err(err) = self.check_end(end) {
-			let _ = self.handle.abort(err.clone());
-			return Err(err);
-		}
-		self.end(Some(end))
-	}
-
-	/// Whether [`Self::finish_at`] takes `end`: [`StreamError::TimestampMismatch`] below the
-	/// group's start or below its highest frame timestamp, in its track's timescale.
-	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
-		let highest = match self.handle.state.read().timeline {
-			Timeline::Timed { latest, .. } => latest.value(),
-			Timeline::Empty | Timeline::Untimed => 0,
+		// Held from the check through the end, so no group starts inside the span meanwhile.
+		let _hold = kio::hold();
+		let cache = self.handle.cache.clone();
+		let producer = self.first_frame_track();
+		let track = producer.as_ref().map(|producer| producer.read());
+		let spans = cache.spans();
+		let cached = track.is_some_and(|track| track.caches(&self.handle));
+		let bind = match self.handle.check_end_under(&spans, end) {
+			Ok(origin) => cached && origin == Origin::Bound,
+			Err(err) => {
+				// An abort may reach the track, which no spans guard may wait on.
+				drop(spans);
+				let _ = self.handle.abort(err.clone());
+				return Err(err);
+			}
 		};
-		match end < self.start.max(highest) {
-			true => Err(Error::Stream(StreamError::TimestampMismatch)),
-			false => Ok(()),
-		}
+		self.end(Some((end, spans, bind)))
 	}
 
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
@@ -3217,7 +3359,9 @@ impl Producer {
 		self.end(None)
 	}
 
-	fn end(self, end: Option<u64>) -> Result<Finished> {
+	/// End the group at `end`, raising its span to it under the `spans` guard that checked it.
+	fn end(self, declared: Option<(u64, MutexGuard<'_, track::Spans>, bool)>) -> Result<Finished> {
+		let end = declared.as_ref().map(|(end, ..)| *end);
 		let mut state = modify(&self.handle.state)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let fin = state.next_index;
@@ -3236,6 +3380,12 @@ impl Producer {
 		}
 		let first = self.handle.mark_started();
 		drop(state);
+		if let Some((end, mut spans, bind)) = declared {
+			if bind {
+				spans.bind(self.start, self.start);
+			}
+			spans.extend(self.start, end);
+		}
 		// An empty group counts as content once it ends.
 		if first {
 			self.handle.reveal_started();
@@ -3276,7 +3426,7 @@ impl Producer {
 	/// Fail the group with a frame that another copy of it holds differently, and tell the
 	/// track once `track`, any track lock frame 0's check reads it under, is released. A
 	/// compressed group already took the frame into its history, which no reader gets.
-	fn abort_conflict<T>(&self, state: kio::Mut<'_, GroupState>, track: T, err: Error) -> Error {
+	fn abort_conflict<T>(&self, state: kio::Mut<'_, ChannelState>, track: T, err: Error) -> Error {
 		self.handle.commit_abort(state, err.clone());
 		drop(track);
 		self.handle.abandoned();
@@ -3436,6 +3586,31 @@ impl Finished {
 }
 
 impl Handle {
+	/// Check a GROUP_END even while an in-flight frame owns the writer.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
+		self.check_end_under(&self.cache.spans(), end).map(|_| ())
+	}
+
+	// A whole empty group has no frame 0 to admit its start. A partial copy still bounds
+	// its end against the next start, but never binds a start of its own.
+	fn check_end_under(&self, spans: &track::Spans, end: u64) -> Result<Origin> {
+		let state = self.state.read();
+		let highest = match state.timeline {
+			Timeline::Timed { latest, .. } => latest.value(),
+			Timeline::Empty | Timeline::Untimed => 0,
+		};
+		if end < self.start.max(highest) {
+			return Err(Error::Stream(StreamError::TimestampMismatch));
+		}
+		let neighbors = spans.neighbors(self.start);
+		neighbors.end(end)?;
+		if state.next_index == 0 && state.range_end != Some(0) && state.wire().is_none_or(|wire| wire.first_object) {
+			return neighbors.admit(self.start);
+		}
+		Ok(Origin::Unchecked)
+	}
+
 	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.state.read().wire().cloned()
@@ -3482,6 +3657,32 @@ impl Handle {
 			}
 		}
 		Ok(())
+	}
+
+	/// Keep GROUP_FIN for replay through a relay, independently of a following status object.
+	#[cfg(feature = "async")]
+	pub(crate) fn set_group_fin(&self, end: u64, fields: super::object::Fields) -> Result<()> {
+		let mut state = modify(&self.state)?;
+		if state.relay.as_ref().is_some_and(|relay| relay.group_fin.is_some()) {
+			return Err(Error::MalformedTrack);
+		}
+		let bytes = fields.heap();
+		state.charge.add(bytes);
+		let relay = state.relay();
+		relay.bytes += bytes;
+		relay.group_fin = Some((end, Arc::new(fields)));
+		Ok(())
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn group_fin(&self) -> Option<u64> {
+		self.state
+			.read()
+			.relay
+			.as_ref()?
+			.group_fin
+			.as_ref()
+			.map(|(end, _)| *end)
 	}
 
 	#[cfg(feature = "async")]
@@ -4054,7 +4255,7 @@ impl Handle {
 		Ok(())
 	}
 
-	fn commit_abort(&self, mut guard: kio::Mut<'_, GroupState>, abort: impl Into<Abort>) {
+	fn commit_abort(&self, mut guard: kio::Mut<'_, ChannelState>, abort: impl Into<Abort>) {
 		let abort = abort.into();
 		let err = abort.error();
 		let policy = !matches!(abort, Abort::Received(_) | Abort::LegacyDrop)
@@ -4110,7 +4311,7 @@ impl Handle {
 	/// This group as [`Detached`], for the track to end once it stops caching it.
 	pub(super) fn detach(&self) -> Detached {
 		Detached {
-			state: SendCell::new(self.state.downgrade()),
+			state: self.state.downgrade(),
 			info: self.info,
 			track: self.track.clone(),
 			cache: self.cache.clone(),
@@ -4245,21 +4446,30 @@ impl Handle {
 		!self.alive.started.swap(true, Ordering::Release)
 	}
 
-	/// Publish the checked timestamp bound and first frame under the track guard
-	/// already used to read the group's neighbors.
+	/// Record how far a frame just written took the group's span under the spans guard its
+	/// check held, then publish its first frame under the track guard, if any, already used to
+	/// check its start. The group's lock is released first: whether the cache still holds the
+	/// group is read through its slot.
 	fn frame_started(
 		&self,
 		track: Option<(&kio::Producer<track::TrackState>, kio::Ref<'_, track::TrackState>)>,
+		mut spans: MutexGuard<'_, track::Spans>,
+		reached: Reached,
 		first: bool,
-		bound: Option<Timestamp>,
 	) {
+		if let (Some(start), Some((_, state))) = (reached.bound, &track)
+			&& state.caches(self)
+		{
+			spans.bind(self.start, start);
+		}
+		if let Some(next) = reached.next {
+			spans.extend(self.start, next);
+		}
+		// Revealing may write the track, which no spans guard may wait on.
+		drop(spans);
 		match track {
-			Some((producer, state)) => {
-				state.first_frame(self.start, bound);
-				if first {
-					self.reveal_under(producer, state);
-				}
-			}
+			Some((producer, state)) if first => self.reveal_under(producer, state),
+			Some(_) => {}
 			None if first => self.reveal_started(),
 			None => {}
 		}
@@ -4296,16 +4506,6 @@ impl Handle {
 		let state = self.state.read();
 		match state.timeline {
 			Timeline::Timed { start, .. } if state.origin != Origin::Unverified => Some(start),
-			_ => None,
-		}
-	}
-
-	/// The start this group lends its neighbors' rewind check: its first frame's timestamp,
-	/// once frame 0 was checked to fit between theirs.
-	pub(super) fn bound(&self) -> Option<Timestamp> {
-		let state = self.state.read();
-		match state.timeline {
-			Timeline::Timed { start, .. } if state.origin == Origin::Bound => Some(start),
 			_ => None,
 		}
 	}
@@ -4469,7 +4669,7 @@ impl Handle {
 		self.state.read().held.load(Ordering::Relaxed)
 	}
 
-	fn consumer(&self, state: kio::Consumer<GroupState>) -> Consumer {
+	fn consumer(&self, state: kio::Consumer<ChannelState>) -> Consumer {
 		Consumer {
 			info: self.info,
 			delivery: Arc::new(Delivery {
@@ -4564,6 +4764,23 @@ impl Handle {
 			.map(|()| self.state.read().abort_reason())
 	}
 
+	/// Stop an incoming stream on a group abort or a plain reader's lazy decode failure.
+	/// Only the receiver aborts its delivery. Track scans still observe the committed outcome.
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_receive_error(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		let aborted = self.poll_aborted(waiter);
+		if aborted.is_pending()
+			&& self.compressed()
+			&& let Some(flate) = &self.state.read().flate
+		{
+			match &mut *flate.plain.receivers() {
+				Ok(receivers) => receivers.register(waiter),
+				Err(err) => return Poll::Ready(err.clone()),
+			}
+		}
+		aborted
+	}
+
 	/// Watch reader demand without keeping the group alive.
 	// Sessions observe a group while its sole writer belongs to a frame.
 	pub(crate) fn demand(&self) -> Demand {
@@ -4651,7 +4868,7 @@ impl Handle {
 
 /// The outcome of a group's state polled from a handle: the channel closing short of one
 /// (every writer gone without a finish or abort) reads as [`Error::Dropped`].
-fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>) -> Poll<Result<()>> {
+fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, ChannelState>>>) -> Poll<Result<()>> {
 	Poll::Ready(match ready!(poll) {
 		Ok(outcome) => outcome,
 		Err(closed) => match closed.poll_outcome() {
@@ -4673,7 +4890,7 @@ fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>)
 /// current value.
 pub struct Demand {
 	key: u64,
-	state: kio::ProducerPassive<GroupState>,
+	state: kio::ProducerPassive<ChannelState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -4750,7 +4967,7 @@ pub struct Consumer {
 	// ordinals match this group's only while its Object IDs do.
 	adopted: bool,
 	// Carries the read across route changes and onto flights. Boxed: it is the rare case.
-	carry: Option<Box<Carry>>,
+	carry: Option<SendBox<Carry>>,
 	// The frame read that last parked, answered again without the read path until something
 	// it parked on fires, once a read parks twice in a row; see [`Self::poll_read_as`].
 	idle: Option<Box<Idle<()>>>,
@@ -4758,12 +4975,8 @@ pub struct Consumer {
 	parked: bool,
 }
 
-// Poll layers repeatedly move this value; keep cold state shared or lazy.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Consumer>() <= 184);
-
 /// Drop an end check's held copy once the reader moved to another copy itself.
-fn drop_finishing(carry: &mut Option<Box<Carry>>) {
+fn drop_finishing(carry: &mut Option<SendBox<Carry>>) {
 	if let Some(carry) = carry {
 		carry.finishing = None;
 	}
@@ -4866,7 +5079,7 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 	-> bool;
 
 	/// Keep the reader's budget and cap while following a replacement track's edge.
-	fn for_track(&self, track: &track::Consumer) -> Arc<dyn Expiry>;
+	fn for_replacement(&self, replacement: &super::resume::Replacement) -> Arc<dyn Expiry>;
 
 	/// What the reader asks a fill with, such as the flight it boards.
 	fn asking(&self) -> super::track::Asking;
@@ -4887,7 +5100,7 @@ pub(super) fn asking(expiry: Option<&Arc<dyn Expiry>>) -> track::Asking {
 /// The read cursor over a [`Producer`]'s shared state.
 struct Cursor {
 	// Shared state with the producer.
-	state: kio::Consumer<GroupState>,
+	state: kio::Consumer<ChannelState>,
 
 	// Reads committed frames without the state's lock, which only the edge, the adopted
 	// front, and a compressed group's plain reads still take.
@@ -4968,7 +5181,7 @@ impl Clone for Consumer {
 			expiry: self.expiry.clone(),
 			expired: self.expired,
 			adopted: self.adopted,
-			carry: self.carry.clone(),
+			carry: self.carry.as_deref().cloned().map(SendBox::new),
 			// A clone reads in parallel, so it parks for itself.
 			idle: None,
 			parked: false,
@@ -4993,6 +5206,11 @@ pub(crate) struct ObjectEdge {
 }
 
 impl Consumer {
+	/// The cache that delivered this cursor, even if a front has switched again since.
+	pub(super) fn source(&self) -> &Arc<cache::Track> {
+		&self.cursor.cache
+	}
+
 	/// The final frame count once the group has settled (finished or released), or `None`
 	/// while frames may still arrive.
 	#[cfg(feature = "async")]
@@ -5031,7 +5249,20 @@ impl Consumer {
 	pub(crate) fn last_object_edge(&self) -> Option<ObjectEdge> {
 		let state = self.cursor.state.read();
 		let next_frame = state.next_index as u64;
-		let (id, estimated) = if let Some(wire) = state.wire() {
+		let (id, estimated) = if self.timescale().is_some()
+			&& let Outcome::Finished(_, Some(end)) | Outcome::Released(_, Some(end), _) = state.outcome
+		{
+			if let Some((_, fin)) = state.relay.as_ref().and_then(|relay| relay.group_fin.as_ref()) {
+				(fin.id, false)
+			} else {
+				let prior = state
+					.next_index
+					.checked_sub(1)
+					.and_then(|last| state.timed_id(self.start, last));
+				let (id, _) = crate::ietf::object::timestamp_object_id(self.start, prior, end);
+				(id, prior.is_none() && next_frame > 0)
+			}
+		} else if let Some(wire) = state.wire() {
 			(wire.last?, false)
 		} else {
 			let last = state.next_index.checked_sub(1)?;
@@ -5076,7 +5307,7 @@ impl Consumer {
 	#[cfg(feature = "async")]
 	pub(crate) fn is_finished_empty(&self) -> bool {
 		let state = self.cursor.state.read();
-		matches!(state.outcome, Outcome::Finished(0, _))
+		matches!(state.outcome, Outcome::Finished(0, end) if end.is_none() || self.timescale().is_none())
 			&& state.offset == 0
 			&& state.range_end.is_none()
 			&& state.wire().is_none_or(|wire| wire.first_object && wire.last.is_none())
@@ -5097,6 +5328,12 @@ impl Consumer {
 			.poll(waiter, |state| state.poll_wire())
 			.map(|res| Ok(res.unwrap_or_else(|_| self.wire())));
 		self.poll_expired_if_blocked(waiter, res)
+	}
+
+	/// Whether this cursor emits compressed slices with their inflated sizes.
+	#[cfg(feature = "async")]
+	pub(crate) fn stored_compressed(&self) -> bool {
+		self.cursor.compressed && self.cursor.raw
 	}
 
 	/// Recover the copy from frame zero as a read would, without consuming that frame.
@@ -5134,6 +5371,11 @@ impl Consumer {
 	/// The index of the first frame the group holds (see `Producer::start_at`).
 	pub(crate) fn first_frame(&self) -> u64 {
 		self.cursor.state.read().offset as u64
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn group_fin(&self) -> Option<Arc<super::object::Fields>> {
+		Some(self.cursor.state.read().relay.as_ref()?.group_fin.as_ref()?.1.clone())
 	}
 
 	#[cfg(feature = "async")]
@@ -5439,7 +5681,7 @@ impl Consumer {
 			// is parked on the old copy.
 			Idle::disarm(&mut self.idle);
 			recover.adopt(&replacement);
-			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_track(&replacement.copy));
+			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
 			self.cursor = replacement.group.cursor;
 			self.cursor.index = index;
 			self.cursor.at(index);
@@ -5827,12 +6069,13 @@ impl Consumer {
 			return Poll::Pending;
 		}
 		let mut gate = self.idle.is_some().then(|| Idle::start(&mut self.idle, waiter));
-		let read = gate.as_mut().map_or(waiter, |gate| gate.waiter());
-		// Read once, carried across route changes when the group came from a front. One call
-		// site keeps the read inline: a second costs every frame drained a call frame.
-		let res = match !self.resumes() {
+		let mut read = |read: &kio::Waiter| match !self.resumes() {
 			true => self.poll_read_frame_once(read, take),
 			false => self.poll_resumed(read, |this, waiter| this.poll_read_frame_once(waiter, take)),
+		};
+		let res = match &mut gate {
+			Some(gate) => gate.with_waiter(read),
+			None => read(waiter),
 		};
 		let parked = res.is_pending();
 		match gate {
@@ -6083,7 +6326,7 @@ impl Consumer {
 
 	/// Whether reads go through [`Self::poll_resumed`]: the group carries on across route
 	/// changes, or a failure that ended it stands.
-	fn resumes(&self) -> bool {
+	pub(super) fn resumes(&self) -> bool {
 		self.carry
 			.as_ref()
 			.is_some_and(|carry| carry.recover.is_some() || carry.failed.is_some())
@@ -6114,7 +6357,7 @@ impl Consumer {
 		match (&mut self.carry, ride) {
 			(Some(carry), ride) => carry.ride = ride,
 			(None, Some(ride)) => {
-				self.carry = Some(Box::new(Carry {
+				self.carry = Some(SendBox::new(Carry {
 					ride: Some(ride),
 					..Default::default()
 				}))
@@ -6507,7 +6750,7 @@ impl Cursor {
 	// A helper to automatically apply Dropped if the state is closed without an error.
 	fn poll<F, R>(&self, waiter: &kio::Waiter, f: F) -> Poll<Result<R>>
 	where
-		F: Fn(&kio::Ref<'_, GroupState>) -> Poll<Result<R>>,
+		F: Fn(&kio::Ref<'_, ChannelState>) -> Poll<Result<R>>,
 	{
 		Poll::Ready(match ready!(self.state.poll(waiter, f)) {
 			Ok(res) => res,

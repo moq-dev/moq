@@ -76,6 +76,8 @@ const COLUMNS: [string, string][] = [
 	["gap ms/min", "underrun_ms_per_min"],
 	["trimmed ms/min", "trimmed_ms_per_min"],
 	["accelerated ms/min", "accelerated_ms_per_min"],
+	["clicks/min", "clicks_per_min"],
+	["buzz ms", "buzz_ms_total"],
 	["stalled", "stalled_share"],
 	["silence", "silence_share"],
 	["A/V lag p50", "av_lag_ms_p50"],

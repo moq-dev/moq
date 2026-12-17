@@ -162,6 +162,10 @@ impl Relay {
 		let (auth, admissions) = match config.auth.is_empty() {
 			true => {
 				let (auth, admissions) = auth::Auth::embedded(node);
+				let auth = match config.auth.codes.clone() {
+					Some(codes) => auth.with_codes(codes),
+					None => auth,
+				};
 				(auth, Some(admissions))
 			}
 			false => {
@@ -172,8 +176,13 @@ impl Relay {
 			}
 		};
 
-		// Every listener shares admission ownership before its workers can accept.
-		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
+		// Bind each transport to the same drain that will supervise its sessions.
+		let (mut shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
+		shutdown_trigger.cluster = config
+			.cluster_shutdown
+			.clone()
+			.map(|peers| peers.with_external(&shutdown));
+		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown);
 		let handshake_timeout = config.listen.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
@@ -260,7 +269,7 @@ impl Relay {
 				let mut peers = moq_tokio::server::Config::default();
 				peers.listen = listen;
 				peers.quic = config.quic.clone();
-				peers.admission = shutdown.admission.clone();
+				peers.admission = peer_shutdown.admission.clone();
 				Some(peers.init().context("failed to start the cluster listener")?)
 			}
 			None => None,
@@ -307,7 +316,7 @@ impl Relay {
 			.with_stats(config.stats);
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
-		cluster_options.shutdown = Some(shutdown.clone());
+		cluster_options.shutdown = Some(peer_shutdown.clone());
 		// The node's stats broadcast has one identity at a time: the relay this one
 		// replaces keeps it until it exits, and its last counters are read first.
 		let alone = sockets.replacing().then(|| {
@@ -379,7 +388,7 @@ impl Relay {
 			.with_timeout(handshake_timeout)
 			.with_cluster(&cluster)
 			.with_sessions(sessions.clone())
-			.with_shutdown(shutdown.clone())
+			.with_shutdown(peer_shutdown.clone())
 			.with_listeners(web.accept_health())
 			.with_listeners(server.accept_health())
 			.with_tokio(tokio_metrics)
@@ -510,15 +519,15 @@ impl Relay {
 		&self.cluster.shared.stats_producer
 	}
 
-	/// Graceful-shutdown signal shared by every accepted session and web handler.
+	/// Graceful shutdown for public listeners and, by default, cluster peers.
 	pub fn shutdown(&self) -> &shutdown::Observer {
 		&self.shutdown
 	}
 
-	/// Starts graceful shutdown: every session, including any accepted
-	/// afterwards, drains with a GOAWAY and [`Self::run`] returns once every
-	/// session has left or the drain window elapses. Clone it before `run`
-	/// consumes the relay.
+	/// Starts graceful shutdown. By default even sessions accepted during the
+	/// drain receive a GOAWAY. With [`Config::cluster_shutdown`], new external
+	/// connections are refused immediately and peers drain separately.
+	/// Clone the trigger before [`Self::run`] consumes the relay.
 	pub fn shutdown_trigger(&self) -> &shutdown::Trigger {
 		&self.shutdown_trigger
 	}
@@ -539,6 +548,12 @@ impl Relay {
 	/// they register too, and onto any extra ops routes that list or nudge them.
 	pub fn sessions(&self) -> &crate::session::Registry {
 		&self.sessions
+	}
+
+	/// Observe established connections and routes without subscribing or sampling.
+	/// Take this before [`Self::run`]. Each clone has its own change cursor.
+	pub fn activity(&self) -> crate::activity::Handle {
+		crate::activity::Handle::new(&self.sessions, &self.cluster.shared.inspection)
 	}
 
 	/// Report embedder-owned listeners at the relay's `/metrics` endpoint.
@@ -593,7 +608,8 @@ impl Relay {
 	/// everything is up. Returns once a drain started by a signal (see
 	/// [`Self::with_signals`]) or [`shutdown::Trigger::start`] ends, as soon as
 	/// every session has left or at the drain deadline, with every listener
-	/// released and every worker joined.
+	/// released and every worker joined. With [`Config::cluster_shutdown`], waits
+	/// for both drains, keeping the cluster running between them.
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
 	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.
@@ -688,6 +704,12 @@ impl Relay {
 					.context("failed to start the io_uring QUIC workers")
 			})
 			.transpose()?;
+
+		if let Some(peers) = &shutdown_trigger.cluster
+			&& peers.deadline().is_some()
+		{
+			shutdown_trigger.start();
+		}
 
 		// Take every new QUIC handshake from the relay this one replaces: the workers
 		// are bound, so what arrives queues until they serve just below. Not once this
@@ -816,49 +838,48 @@ impl Relay {
 		// that relay accepts on the same sockets, and the drain starts.
 		let (handed_tx, handed) = tokio::sync::watch::channel(false);
 
-		let serve_shared = {
-			let idle = quic_on_workers && server.accept_health().is_empty();
-			let server = &mut server;
-			let cluster = cluster.clone();
-			let auth = auth.clone();
-			let shutdown = shutdown.clone();
-			let sessions = sessions.clone();
-			let mut handed = handed.clone();
-			// Boxed like the serving futures in the `select!` below.
-			Box::pin(async move {
-				if idle {
-					return std::future::pending().await;
+		// A handoff also passes the ops listener on. An external drain only
+		// retires the public stream and web listeners.
+		let stop_external = || {
+			let handed = handed.clone();
+			let mut external = shutdown.clone();
+			let separate = shutdown_trigger.cluster.is_some();
+			async move {
+				tokio::select! {
+					() = handed_set(handed) => {},
+					() = external.started(), if separate => {},
 				}
-				// Keep the large accept loop out of the select! poll frame on the Windows main
-				// stack. One allocation covers the listener's lifetime.
-				let served = tokio::select! {
-					res = Box::pin(serve_listening(server, cluster, auth, shutdown, sessions)) => Some(res),
-					true = handed_set(&mut handed) => None,
-				};
-				match served {
-					Some(res) => res,
-					None => {
-						server.close_streams().await;
-						std::future::pending().await
-					}
-				}
-			})
+			}
 		};
 
+		let stop_streams = stop_external();
+		let serve_shared = Box::pin(async {
+			if quic_on_workers && server.accept_health().is_empty() {
+				return std::future::pending().await;
+			}
+			// Keep the large accept loop off the Windows main stack.
+			tokio::select! {
+				biased;
+				() = stop_streams => {}
+				res = Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)) => return res,
+			}
+			server.close_streams().await;
+			// Keep refusing QUIC handshakes on the shared socket. It can
+			// also carry cluster dials and demultiplexed traffic.
+			if server.local_addr().is_some() {
+				return Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)).await;
+			}
+			std::future::pending().await
+		});
+
 		// Pends without a cluster listener. Handoff refuses one, so nothing hands it on.
-		let serve_peers = {
-			let peers = peers.as_mut();
-			let cluster = cluster.clone();
-			let auth = auth.clone();
-			let shutdown = shutdown.clone();
-			let sessions = sessions.clone();
-			Box::pin(async move {
-				match peers {
-					Some(peers) => serve_listening(peers, cluster, auth, shutdown, sessions).await,
-					None => std::future::pending().await,
-				}
-			})
-		};
+		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown).clone();
+		let serve_peers = Box::pin(async {
+			match peers.as_mut() {
+				Some(peers) => serve_listening(peers, &cluster, &auth, &peer_shutdown, &sessions).await,
+				None => std::future::pending().await,
+			}
+		});
 
 		let handoff = {
 			let drain = shutdown_trigger.clone();
@@ -886,8 +907,8 @@ impl Relay {
 		let mut running = Box::pin(started.run());
 		let result = tokio::select! {
 			Err(err) = &mut running => Err(err).context("cluster failed"),
-			Err(err) = Box::pin(until_handed(handed.clone(), web.serve(web_routes))) => Err(err).context("web server failed"),
-			Err(err) = Box::pin(until_handed(handed.clone(), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
+			Err(err) = Box::pin(until_stopped(stop_external(), web.serve(web_routes))) => Err(err).context("web server failed"),
+			Err(err) = Box::pin(until_stopped(handed_set(handed.clone()), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
 			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
 			Err(err) = Box::pin(handoff) => Err(err).context("handoff failed"),
@@ -940,40 +961,36 @@ async fn step<T>(name: &'static str, step: impl Future<Output = T>) -> T {
 	step.await
 }
 
-/// Serve until this relay hands its listeners to the relay replacing it, then stop
-/// accepting and pend: that relay accepts on the same sockets from here on, and the
-/// connections already accepted run on as tasks of their own. Serves on for good
-/// once `handed` can no longer change.
-async fn until_handed<T>(
-	mut handed: tokio::sync::watch::Receiver<bool>,
+/// Drop the listener at handoff or the external drain. Already accepted
+/// connections run as tasks of their own.
+async fn until_stopped<T>(
+	stop: impl Future<Output = ()>,
 	serve: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-	let served = tokio::select! {
-		res = serve => Some(res),
-		true = handed_set(&mut handed) => None,
-	};
-	match served {
-		Some(res) => res,
-		None => std::future::pending().await,
+	tokio::select! {
+		biased;
+		() = stop => {}
+		res = serve => return res,
+	}
+	std::future::pending().await
+}
+
+/// A relay without handoff drops its sender without ever handing over.
+async fn handed_set(mut handed: tokio::sync::watch::Receiver<bool>) {
+	if handed.wait_for(|handed| *handed).await.is_err() {
+		std::future::pending().await
 	}
 }
 
-/// Whether `handed` was set, rather than its sender dropped unset.
-async fn handed_set(handed: &mut tokio::sync::watch::Receiver<bool>) -> bool {
-	handed.wait_for(|handed| *handed).await.is_ok()
-}
-
-/// Two-stage shutdown: the first signal, or an embedder firing
-/// [`shutdown::Trigger::start`], starts the drain broadcast (every session sends
-/// GOAWAY and waits for its peer to leave). Returns from [`Relay::run`] once
-/// [`shutdown::Observer::drained`] does, or on a second signal.
-/// Without `signals` only the trigger and the sessions count.
+/// A signal or either trigger starts the external drain. A second signal
+/// cuts both waits short, even between the external and cluster drains.
 async fn drain(
 	trigger: shutdown::Trigger,
 	mut shutdown: shutdown::Observer,
 	mut signals: Option<&mut shutdown::Signals>,
 ) {
 	let window = shutdown.drain_timeout;
+	let mut cluster = trigger.cluster.clone().unwrap_or_else(|| shutdown.clone());
 	let mut signal = async || match signals.as_mut() {
 		Some(signals) => signals.recv().await,
 		None => std::future::pending().await,
@@ -983,6 +1000,7 @@ async fn drain(
 		// second request, not another first one.
 		biased;
 		() = shutdown.started() => tracing::info!(?window, "shutdown requested; draining sessions"),
+		() = cluster.started(), if trigger.cluster.is_some() => trigger.start(),
 		() = signal() => {
 			tracing::info!(
 				?window,
@@ -997,7 +1015,12 @@ async fn drain(
 			let tally = shutdown.tally();
 			tracing::warn!(open = tally.open, ending = tally.ending, "second shutdown signal; exiting immediately");
 		}
-		_ = shutdown.drained() => {}
+		() = async {
+			shutdown.drained().await;
+			if let Some(cluster) = &trigger.cluster {
+				cluster.drained().await;
+			}
+		} => {}
 	}
 }
 
@@ -1016,19 +1039,19 @@ async fn serve(
 	// Each QUIC worker binds here; Relay::run binds the shared listener before
 	// readiness and passes it to the same accept loop.
 	let mut listener = server.listen().await.context("failed to bind listeners")?;
-	serve_listening(&mut listener, cluster, auth, shutdown, sessions).await
+	serve_listening(&mut listener, &cluster, &auth, &shutdown, &sessions).await
 }
 
 async fn serve_listening(
 	listener: &mut moq_tokio::Listener,
-	cluster: cluster::Cluster,
-	auth: auth::Auth,
-	shutdown: shutdown::Observer,
-	sessions: crate::session::Registry,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+	shutdown: &shutdown::Observer,
+	sessions: &crate::session::Registry,
 ) -> anyhow::Result<()> {
 	loop {
 		let request = listener.accept().await?;
-		spawn_connection(request, &cluster, &auth, &shutdown, &sessions);
+		spawn_connection(request, cluster, auth, shutdown, sessions);
 	}
 }
 

@@ -16,7 +16,6 @@ import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
 import { Source } from "./source.ts";
-import { supported } from "./supported.ts";
 
 function config(fields: Record<string, unknown>): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -39,6 +38,8 @@ function watchBroadcast(catalog: Signal<Catalog.Root>): Broadcast {
 		in: { name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active: new Signal(undefined) },
 		relativeBroadcast: () => media,
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast;
 }
 
@@ -253,12 +254,14 @@ async function guardedPlayback(
 	lookahead = 0,
 	{
 		fields = {},
+		backup,
 		initial,
 		feeds,
 		priority,
 		prefill,
 	}: {
 		fields?: Partial<Catalog.VideoConfig>;
+		backup?: Promise<boolean>;
 		initial?: Delay;
 		feeds?: Feeds;
 		priority?: Signal<number>;
@@ -294,9 +297,12 @@ async function guardedPlayback(
 		return read;
 	});
 	if (live) next.mockRestore();
+	const probes: string[] = [];
 	class Codec {
 		// Like Safari, which rejects `avc3.*` but decodes the same stream as `avc1.*`.
 		static async isConfigSupported(config: VideoDecoderConfig) {
+			probes.push(config.codec);
+			if (backup !== undefined && config.codec === "vp8") return { supported: await backup, config };
 			return { supported: !config.codec.startsWith("avc3."), config };
 		}
 		state = "unconfigured";
@@ -384,11 +390,15 @@ async function guardedPlayback(
 	let mediaProducer = producer;
 	const active = new Signal<Moq.Broadcast.Consumer>(producer.consume());
 	const media = new Signal<Moq.Broadcast.Consumer>(producer.consume());
-	const catalog = new Signal<Catalog.Root>({ video: { renditions: { video } } });
+	const renditions: Record<string, Catalog.VideoConfig> =
+		backup !== undefined ? { backup: config({ codec: "vp8", preference: -1 }), video } : { video };
+	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
 	const broadcast = new Signal<Broadcast | undefined>({
 		in: { name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const closeAll = () => {
 		active.peek().close();
@@ -443,6 +453,7 @@ async function guardedPlayback(
 		switchRendition(track = "replacement", fields: Partial<Catalog.VideoConfig> = {}) {
 			catalog.set({ video: { renditions: { [track]: { ...video, ...fields } } } });
 		},
+		probes,
 		configures,
 		enabled,
 		catalog,
@@ -453,6 +464,7 @@ async function guardedPlayback(
 		track,
 		submitted,
 		decoded,
+		owed,
 		outputs,
 		pictures,
 		sync,
@@ -511,6 +523,74 @@ async function guardedPlayback(
 		},
 	};
 }
+
+it("clones paced frames only for attached readers, independently of the renderer", async () => {
+	const playback = await guardedPlayback("legacy", [sample(0n, 0)]);
+	const effect = new Effect();
+	try {
+		const { decoder, pictures } = playback;
+		const before = pictures.length;
+		playback.emit(1);
+		await waitFor(decoder.out.timestamp, (timestamp) => timestamp?.asMicros() === 1);
+		// Codec output, rendition and renderer. No extra copy for the idle stream.
+		expect(pictures.length - before).toBe(3);
+
+		const a = decoder.frames.subscribe(effect).getReader();
+		const b = decoder.frames.subscribe(effect).getReader();
+		playback.emit(2);
+		playback.emit(3);
+		for (const timestamp of [2, 3]) {
+			const first = defined((await a.read()).value);
+			const second = defined((await b.read()).value);
+			expect(first.timestamp).toBe(timestamp);
+			expect(second.timestamp).toBe(timestamp);
+			first.close();
+			expect((second as unknown as Picture).closed).toBe(false);
+			second.close();
+		}
+		expect((decoder.out.frame.peek() as unknown as Picture).closed).toBe(false);
+		await a.cancel();
+		await b.cancel();
+		const after = pictures.length;
+		playback.emit(4);
+		await waitFor(decoder.out.timestamp, (timestamp) => timestamp?.asMicros() === 4);
+		expect(pictures.length - after).toBe(3);
+	} finally {
+		effect.close();
+		playback.close();
+	}
+	expect(playback.pictures.every((picture) => picture.closed)).toBe(true);
+});
+
+it("keeps readers across promotion and drains queued frames when the decoder closes", async () => {
+	const playback = await guardedPlayback("legacy", [sample(0n, 0)]);
+	const effect = new Effect();
+	try {
+		const { decoder } = playback;
+		const reader = decoder.frames.subscribe(effect).getReader();
+		decoder.frames.subscribe(effect);
+		playback.emit(200_000);
+		const first = defined((await reader.read()).value);
+		expect(first.timestamp).toBe(200_000);
+		first.close();
+		playback.switchRendition();
+		await waitFor(playback.codecs, (count) => count === 2);
+		playback.emit(0);
+		await yieldNow();
+		playback.emit(210_000);
+		const replacement = defined((await reader.read()).value);
+		expect(replacement.timestamp).toBe(210_000);
+		const pending = reader.read();
+		decoder.close();
+		expect((await pending).done).toBe(true);
+		expect((replacement as unknown as Picture).closed).toBe(false);
+		replacement.close();
+		expect(playback.pictures.every((picture) => picture.closed)).toBe(true);
+	} finally {
+		effect.close();
+		playback.close();
+	}
+});
 
 for (const kind of ["legacy", "cmaf"] as const) {
 	for (const teardown of ["replacement", "disable", "failure", "close"] as const) {
@@ -595,13 +675,36 @@ it("promoting from no active track holds its picture and timestamp until a frame
 	}
 });
 
+it("plays buffered video while a fallback probe hangs and keeps the decoder when it resolves", async () => {
+	const clock = manualAt(0);
+	const backup = Promise.withResolvers<boolean>();
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 1000, { backup: backup.promise, feeds });
+	try {
+		feeds.push(0, sample(0n, 0), sample(0n, 100_000, false));
+		await clock.advance(100);
+		expect(playback.sync.playing.peek()).toBe(true);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(100_000);
+		expect(playback.probes).toEqual(["avc1.640028", "vp8"]);
+		backup.resolve(true);
+		await clock.advance(0);
+		expect(Object.keys(playback.decoder.source.out.available.peek())).toEqual(["backup", "video"]);
+		expect(playback.codecs.peek()).toBe(1);
+		expect(playback.closed.size).toBe(0);
+	} finally {
+		playback.close();
+		clock.installed.close();
+	}
+});
+
 it("configures an avc3 rendition with the avc1 string WebCodecs accepted, leaving the catalog untouched", async () => {
 	const playback = await guardedPlayback("legacy", [sample(10n, 1000)], [], false, 0, {
 		fields: { codec: "avc3.640028" },
 	});
 	try {
 		const rendition = playback.catalog.peek().video?.renditions?.video;
-		expect(rendition && (await supported(rendition))).toBe(true);
+		expect(playback.probes).toEqual(["avc3.640028", "avc1.640028"]);
+		expect(playback.decoder.source.out.config.peek()?.codec).toBe("avc3.640028");
 		expect(rendition?.codec).toBe("avc3.640028");
 		expect(playback.configures.at(-1)?.codec).toBe("avc1.640028");
 	} finally {
@@ -1325,6 +1428,100 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 	}
 });
 
+it.each(["keyframe", "group"])("holds the picture when the cached %s arrives before the first paint", async (first) => {
+	using clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true, 0, {
+		fields: { codec: "av01.0.04M.08", description: undefined },
+		initial: "auto",
+	});
+	const frame = playback.decoder.out.frame;
+	const presented: number[] = [];
+	const remove = frame.subscribe((picture) => {
+		if (picture) presented.push(picture.timestamp);
+	});
+	try {
+		const group = hooks.createEmpty(defined(playback.track), 0n);
+		for (let i = 0; i <= 36; i++) {
+			await clock.advance(33);
+			const timestamp = Duration.millis(i * 33);
+			playback.audio.received(timestamp, now());
+			group.writeFrame(legacyFrame(timestamp));
+			await clock.advance(0);
+		}
+		const retained = defined(frame.peek());
+		expect(retained.timestamp).toBe(1_056_000);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		expect(frame.peek()).toBe(retained);
+
+		// Hold the deltas inside the resumed codec to force a paint opportunity after the keyframe.
+		if (first === "keyframe") {
+			for (const timestamp of playback.decoded[0].slice(1)) playback.owed.add(timestamp);
+		}
+		presented.length = 0;
+		playback.enabled.set(true);
+		await clock.advance(0);
+		expect(playback.decoded[1]).toEqual(playback.decoded[0]);
+		if (first === "keyframe") {
+			expect(frame.peek()).toBe(retained);
+			playback.release();
+			await clock.advance(0);
+		}
+		expect(frame.peek()?.timestamp).toBe(1_122_000);
+		expect(Math.min(...presented)).toBeGreaterThanOrEqual(retained.timestamp);
+	} finally {
+		remove();
+		playback.close();
+	}
+});
+
+it.each(["reselection", "cached end"])("keeps the retained picture through a %s during resume", async (change) => {
+	using clock = manualAt(0);
+	const feeds = new Feeds();
+	feeds.push(0, sample(1n, 500_000), sample(1n, 1_000_000, false));
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+	try {
+		await clock.advance(0);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		playback.enabled.set(true);
+		await clock.advance(0);
+		// A fresh selection can arrive before the resumed rendition has shown anything.
+		if (change === "reselection") playback.switchRendition();
+		else feeds.push(1, marker(0n, 100_000));
+		const index = change === "reselection" ? 2 : 1;
+		feeds.push(index, sample(1n, 500_000));
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_000_000);
+		feeds.push(index, sample(1n, 1_000_000, false), sample(1n, 1_100_000, false));
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_100_000);
+	} finally {
+		playback.close();
+	}
+});
+
+it.each(["republish", "restart"])("presents video from zero on resume after a %s", async (change) => {
+	using clock = manualAt(0);
+	const feeds = new Feeds();
+	feeds.push(0, sample(0n, 1_000_000));
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+	try {
+		await clock.advance(0);
+		playback.enabled.set(false);
+		await clock.advance(10);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(1_000_000);
+		if (change === "republish") playback.republishMedia();
+		else feeds.push(1, marker(0n, 1_000_000));
+		feeds.push(1, sample(1n, 0));
+		playback.enabled.set(true);
+		await clock.advance(0);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
+	} finally {
+		playback.close();
+	}
+});
+
 // A pause releases the rendition and a resume subscribes again on the same path. Restarting its
 // arrival estimate from the cold-start prior gave the first outage after the resume a tenth of the
 // histogram, so one late keyframe group held the shared delay near a second and froze the picture.
@@ -1607,6 +1804,8 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	const playback = await guardedPlayback("legacy", [], [], true, 1000);
 	if (!playback.track) throw new Error("missing video track");
 	const group = hooks.createEmpty(playback.track, 0n);
+	const effect = new Effect();
+	const reader = playback.decoder.frames.subscribe(effect).getReader();
 	try {
 		group.writeFrame(legacyFrame(Duration.micros(0)));
 		await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
@@ -1618,7 +1817,14 @@ it("buffered video holds its poster until its own span reaches the floor", async
 		group.writeFrame(legacyFrame(Duration.micros(100_000)));
 		await clock.advance(40);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(40_000);
+		// Only the two paced pictures, with no extra copy of the startup poster.
+		for (const timestamp of [0, 40_000]) {
+			const frame = defined((await reader.read()).value);
+			expect(frame.timestamp).toBe(timestamp);
+			frame.close();
+		}
 	} finally {
+		effect.close();
 		group.finish();
 		playback.close();
 		clock.installed.close();

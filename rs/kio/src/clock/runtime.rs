@@ -57,55 +57,37 @@ pub(crate) fn wall() -> Wall {
 	Wall::UNIX_EPOCH + since
 }
 
-/// How long the host has spent suspended: how far a clock that counts sleep has run ahead of the
-/// monotonic clock std's `Instant` reads, which stops while the host sleeps.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The difference between a clock that counts sleep and the one std's `Instant` reads.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn suspended() -> std::time::Duration {
-	platform::gap(libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC)
+	use nix::{libc, time::ClockId};
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	let (sleeping, awake) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+	// mach_continuous_time and mach_absolute_time, respectively.
+	#[cfg(target_vendor = "apple")]
+	let (sleeping, awake) = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
+
+	let read = |id| std::time::Duration::from(ClockId::from_raw(id).now().expect("unsupported host clock"));
+	// A preemption between reads would count as sleep, and callers keep the largest gap.
+	// Bracket the sleeping clock and err short by at most the tightest bracket.
+	let sample = |_| {
+		let before = read(awake);
+		let ahead = read(sleeping);
+		let after = read(awake);
+		(after.saturating_sub(before), ahead.saturating_sub(after))
+	};
+	let (_, gap) = (0..3)
+		.map(sample)
+		.min_by_key(|&(bracket, _)| bracket)
+		.expect("three samples");
+	gap
 }
 
-/// How long the host has spent suspended: `mach_continuous_time` ahead of `mach_absolute_time`,
-/// which std's `Instant` reads.
-#[cfg(target_vendor = "apple")]
-pub(crate) fn suspended() -> std::time::Duration {
-	platform::gap(libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW)
-}
-
-/// Zero: std's `Instant` already counts sleep on Windows (`QueryPerformanceCounter`), and other
-/// hosts offer no clock that tells.
+/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(crate) fn suspended() -> std::time::Duration {
 	std::time::Duration::ZERO
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-mod platform {
-	/// How far `sleeping` reads ahead of `awake`.
-	///
-	/// A preemption between two reads would count as sleep, and callers keep the largest gap they
-	/// see, so it would stick. `sleeping` is read between two `awake` reads instead, and the gap
-	/// taken against the later one, so it errs short by at most that bracket, the tightest of a few.
-	pub(super) fn gap(sleeping: libc::clockid_t, awake: libc::clockid_t) -> std::time::Duration {
-		let sample = |_| {
-			let before = read(awake);
-			let ahead = read(sleeping);
-			let after = read(awake);
-			(after.saturating_sub(before), ahead.saturating_sub(after))
-		};
-		let (_, gap) = (0..3)
-			.map(sample)
-			.min_by_key(|&(bracket, _)| bracket)
-			.expect("three samples");
-		gap
-	}
-
-	fn read(clock: libc::clockid_t) -> std::time::Duration {
-		let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-		// SAFETY: `at` is a valid timespec for the call to write.
-		let status = unsafe { libc::clock_gettime(clock, &mut at) };
-		assert_eq!(status, 0, "clock {clock} is unsupported");
-		std::time::Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
-	}
 }
 
 /// The wall time on the current runtime's clock: the host's, moved by however far a paused

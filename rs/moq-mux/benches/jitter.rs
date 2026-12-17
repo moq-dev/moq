@@ -66,6 +66,7 @@ async fn steer(tracks: u16, floors: u64) -> u64 {
 				sync: true,
 				leading: false,
 				bytes: 0,
+				delivered: Default::default(),
 				item: (),
 			};
 			buffer.push(track, arrival).unwrap();
@@ -102,6 +103,7 @@ fn jitter_acquisition(case: Case) {
 							sync: frame % 15 == 0,
 							leading: false,
 							bytes: 0,
+							delivered: Default::default(),
 							item: (),
 						},
 					)
@@ -143,6 +145,7 @@ fn jitter_handoff(case: Case) {
 								sync: frame % 15 == 0,
 								leading: false,
 								bytes: 0,
+								delivered: Default::default(),
 								item: (),
 							},
 						)
@@ -177,6 +180,7 @@ fn jitter_admission(case: Case) -> usize {
 			sync: true,
 			leading: false,
 			bytes: 0,
+			delivered: Default::default(),
 			item: (),
 		};
 		for track in 1..=tracks {

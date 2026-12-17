@@ -141,6 +141,10 @@ pub struct Link {
 	/// Releases in-order arrivals only at the end of each interval this long, as a cellular
 	/// uplink's scheduler grants them, bunching what arrived within it
 	pub grant: Option<Duration>,
+	/// The largest datagram the link carries; see [`Self::set_mtu`]
+	mtu: Option<usize>,
+	/// How many datagrams [`Self::mtu`] dropped
+	oversized: u64,
 	/// The latest in-order arrival, which jitter never moves another before
 	last_arrival: Option<Instant>,
 	/// When the first grant interval began
@@ -148,6 +152,18 @@ pub struct Link {
 }
 
 impl Link {
+	/// Drop datagrams larger than `mtu` without a word, as a tunnel behind a firewall that eats
+	/// ICMP does; `None` carries any size. A setter rather than a public field keeps `Link`
+	/// semver-compatible with releases whose fields were all public.
+	pub fn set_mtu(&mut self, mtu: Option<usize>) {
+		self.mtu = mtu;
+	}
+
+	/// How many datagrams the [MTU](Self::set_mtu) dropped
+	pub fn oversized(&self) -> u64 {
+		self.oversized
+	}
+
 	/// Sends `bytes` at `now`, returning whether the bottleneck marked them CE and when each copy
 	/// that survives arrives
 	pub fn transmit(
@@ -157,6 +173,10 @@ impl Link {
 		latency: Duration,
 		bytes: usize,
 	) -> (bool, Vec<Instant>) {
+		if self.mtu.is_some_and(|mtu| bytes > mtu) {
+			self.oversized += 1;
+			return (false, Vec::new());
+		}
 		let (sent, marked) = match &mut self.bottleneck {
 			Some(bottleneck) => match bottleneck.enqueue(now, bytes) {
 				Some(dequeued) => dequeued,
@@ -219,5 +239,26 @@ impl QueueStats {
 	/// The mean queueing delay delivered packets met
 	pub fn mean_delay(&self) -> Duration {
 		self.total_delay / self.queued.max(1)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rand::SeedableRng;
+
+	#[test]
+	fn the_mtu_drops_only_larger_datagrams_until_cleared() {
+		let mut rng = StdRng::seed_from_u64(0);
+		let now = Instant::now();
+		let mut link = Link::default();
+		link.set_mtu(Some(1200));
+		let mut arrivals = |link: &mut Link, bytes| link.transmit(&mut rng, now, Duration::ZERO, bytes).1.len();
+		assert_eq!(arrivals(&mut link, 1200), 1);
+		assert_eq!(arrivals(&mut link, 1201), 0);
+		assert_eq!(link.oversized(), 1);
+		link.set_mtu(None);
+		assert_eq!(arrivals(&mut link, 1201), 1);
+		assert_eq!(link.oversized(), 1);
 	}
 }

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+
 use super::*;
 
 #[test]
@@ -13,23 +16,24 @@ fn pick_local_matches_address_family() {
 
 /// An agent on a fresh socket, which tokio reports unwritable until the runtime
 /// polls it, so every send waits in the outbox until the test yields.
-fn unpolled() -> Agent {
+fn unpolled(policy: moq_net::DialPolicy) -> Agent {
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	socket.set_nonblocking(true).unwrap();
 	let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
 	let local = socket.local_addr().unwrap();
-	let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
+	let mut socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
+	socket.policy = policy;
 	Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap()
 }
 
 #[tokio::test]
 async fn outbox_is_bounded() {
-	let mut agent = unpolled();
-	let dst = agent.locals[0];
+	let mut agent = unpolled(Default::default());
+	let dst = agent.socket.locals()[0];
 	for _ in 0..crate::ice::INBOX + 10 {
 		agent.send(&[1; 100], dst, None);
 	}
-	assert_eq!(agent.outbox.len(), crate::ice::INBOX);
+	assert_eq!(agent.driver.outbox.len(), crate::ice::INBOX);
 }
 
 /// A peer that answers but never sends: DTLS gives up on its handshake before ICE
@@ -60,10 +64,10 @@ async fn a_handshake_giving_up_before_ice_connects_is_a_timeout() {
 	// Hold the deadline past the handshake's retransmissions, so DTLS
 	// deterministically gives up first.
 	let held = Instant::now().saturating_add(Duration::from_secs(3600));
-	agent.phase = Phase::Establishing {
+	agent.driver.phase = Phase::Establishing {
 		started: held,
-		checks: VecDeque::new(),
-		answered: Vec::new(),
+		closing: false,
+		answered: None,
 	};
 
 	let err = loop {
@@ -229,4 +233,204 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
 	assert_eq!(canonical(mapped), v4);
 	assert_eq!(to_family(v4, false), v4);
+}
+
+/// The mux fans out answers during a re-offer, even for the connected holder's
+/// consent checks. Only the agent that sent the check counts the reply.
+#[tokio::test]
+async fn a_shared_answer_counts_once() {
+	use moq_net::stats;
+
+	let server = crate::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+		.await
+		.unwrap();
+	let mux = server.mux();
+	let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let addr = peer.local_addr().unwrap();
+	let registry = stats::Registry::new(stats::Config::new());
+	let register = |label: &'static str| {
+		let (creds, inbound, registration) = mux.register();
+		let stats = registry
+			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
+			.session(stats::SessionInfo::new(moq_net::Path::empty()));
+		let socket = Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)
+			.unwrap()
+			.with_stats(&stats);
+		let rtc = crate::session::rtc_config()
+			.set_local_ice_credentials(creds.clone())
+			.build(Instant::now().into_std());
+		(Agent::new(rtc, socket).unwrap(), creds, registration)
+	};
+	let (mut holder, first, _a) = register("a");
+	let (mut claimant, second, _b) = register("b");
+	let encode = |message: StunMessage<'_>, password: &str| {
+		let mut buf = vec![0; 1024];
+		let hmac = rind_str0m::default_provider().sha1_hmac_provider;
+		let len = message
+			.to_bytes(Some(password.as_bytes()), &mut buf, |key, parts| {
+				hmac.sha1_hmac(key, parts)
+			})
+			.unwrap();
+		buf.truncate(len);
+		buf
+	};
+	for (agent, creds) in [(&mut holder, &first), (&mut claimant, &second)] {
+		let name = format!("{}:peer", creds.ufrag);
+		let request = StunMessage::binding_request(&name, TransId::new(), true, 0, 1, false);
+		peer.send_to(&encode(request, &creds.pass), mux.local_addr())
+			.await
+			.unwrap();
+		agent.socket.packets.recv().await.unwrap();
+	}
+
+	// A probe with a stale ufrag falls through to the holder of this address.
+	let stray = StunMessage::binding_request("stale:peer", TransId::new(), true, 0, 1, false);
+	peer.send_to(&encode(stray, "pass"), mux.local_addr()).await.unwrap();
+	let packet = holder.socket.packets.recv().await.unwrap();
+	holder.receive(packet);
+
+	holder.driver.ice(IceConnectionState::Connected);
+	// A Binding Indication keeps the mapping alive without answering a check.
+	let indication = str0m::ice::StunMessageBuilder::new()
+		.binding()
+		.indication()
+		.build(TransId::new());
+	let keepalive = encode(indication, "pass");
+	peer.send_to(&keepalive, mux.local_addr()).await.unwrap();
+	let packet = holder.socket.packets.recv().await.unwrap();
+	holder.receive(packet);
+	assert_eq!(registry.snapshot().sessions()[0].1.wire_rx, keepalive.len() as u64);
+
+	let id = TransId::new();
+	let check = encode(
+		StunMessage::binding_request("peer:local", id, true, 0, 1, false),
+		"pass",
+	);
+	holder.socket.sender.udp.writable().await.unwrap();
+	holder.send(&check, addr, None);
+	let mut buf = [0; 1024];
+	let len = peer.recv(&mut buf).await.unwrap();
+	assert_eq!(len, check.len());
+	let answer = encode(StunMessage::binding_reply(id, mux.local_addr()), "pass");
+	peer.send_to(&answer, mux.local_addr()).await.unwrap();
+	for agent in [&mut holder, &mut claimant] {
+		let packet = agent.socket.packets.recv().await.unwrap();
+		assert_eq!(packet.data, answer);
+		agent.receive(packet);
+	}
+	drop((holder, claimant));
+	let rows = registry.snapshot().sessions();
+	assert_eq!(
+		(rows[0].1.wire_tx, rows[0].1.wire_rx),
+		(len as u64, (keepalive.len() + answer.len()) as u64)
+	);
+	assert_eq!((rows[1].1.wire_tx, rows[1].1.wire_rx), (0, 0));
+}
+
+impl Agent {
+	/// Once the sender stops, a marker from its socket fences every datagram
+	/// still in flight on loopback, including any control traffic after media.
+	pub(crate) async fn drain_loopback(&mut self, sender: &UdpSocket) {
+		sender.send_to(&[], self.socket.locals()[0]).await.unwrap();
+		loop {
+			let packet = self.socket.packets.recv().await.unwrap();
+			if packet.data.is_empty() {
+				return;
+			}
+			self.receive(packet);
+		}
+	}
+}
+
+#[tokio::test]
+async fn dial_policy_guards_immediate_and_queued_sends() {
+	let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	peer.set_nonblocking(true).unwrap();
+	let dst = peer.local_addr().unwrap();
+	let mut agent = unpolled(moq_net::DialPolicy::public());
+	agent.send(&[1], dst, None);
+	assert!(agent.driver.outbox.is_empty());
+	agent.socket.sender.udp.writable().await.unwrap();
+	agent.send(&[2], dst, None);
+	assert_eq!(
+		peer.recv_from(&mut [0]).unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
+}
+
+/// A socket whose next receive fails: connected to a closed loopback port, it hears
+/// the ICMP port unreachable for its one send as `ECONNREFUSED` (Linux reports it only
+/// on a connected socket, and doesn't rate limit it on loopback).
+#[cfg(target_os = "linux")]
+async fn refused() -> Arc<UdpSocket> {
+	let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	socket.connect(closed).await.unwrap();
+	socket.send(&[0]).await.unwrap();
+	Arc::new(socket)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_socket_ends_the_agent_with_its_error() {
+	let udp = refused().await;
+	let local = udp.local_addr().unwrap();
+	let socket = Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+	let mut agent = Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap();
+
+	let err = loop {
+		match agent.next().await {
+			Ok(_) => continue,
+			Err(err) => break err,
+		}
+	};
+	let Error::Socket(SocketError(io)) = &err else {
+		panic!("expected the socket's error, got {err:?}");
+	};
+	assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused, "{io}");
+	assert!(io.raw_os_error().is_some(), "{io}");
+	// The reason sticks.
+	let again = agent.next().await;
+	assert!(matches!(again, Err(Error::Socket(_))), "{again:?}");
+}
+
+/// A socket error queued behind a full inbox is the cause even once the establishment
+/// deadline has passed: the agent reads what arrived before judging the deadline.
+#[tokio::test]
+async fn a_queued_socket_error_wins_over_the_establishment_deadline() {
+	let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+	let local = udp.local_addr().unwrap();
+	let (tx, packets) = tokio::sync::mpsc::channel(crate::ice::INBOX);
+	let (failed, failure) = tokio::sync::oneshot::channel();
+	let inbound = crate::ice::Inbound {
+		packets,
+		route: None,
+		failure: Some(failure),
+	};
+	let socket = Socket::new(udp, vec![local], inbound).unwrap();
+	let mut agent = Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap();
+	agent.driver.phase = Phase::Establishing {
+		started: Instant::now().checked_sub(ESTABLISH_TIMEOUT).unwrap(),
+		closing: false,
+		answered: None,
+	};
+
+	// A full queue of noise, so the error sits behind every slot.
+	for _ in 0..crate::ice::INBOX {
+		tx.try_send(Packet::new(vec![0xff; 4], "127.0.0.1:9".parse().unwrap()))
+			.unwrap();
+	}
+	failed.send(std::io::Error::from_raw_os_error(111)).unwrap();
+	drop(tx);
+
+	let err = loop {
+		match agent.next().await {
+			Ok(_) => continue,
+			Err(err) => break err,
+		}
+	};
+	let Error::Socket(SocketError(io)) = &err else {
+		panic!("expected the socket's error, got {err:?}");
+	};
+	assert_eq!(io.raw_os_error(), Some(111));
 }

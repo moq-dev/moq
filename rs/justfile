@@ -155,10 +155,17 @@ macos-test:
 capture *args:
     bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@" -- -D warnings
 
-# kixel-net and moq-net without their `async` feature: the libs, tests, and (under CI_STRICT, as for `lint`) docs.
+# Isolate the poll-only model with both storage backends, including dev edges.
 no-async:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kixel-net -p moq-net --no-default-features --lib --tests
-    [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net -p moq-net --no-default-features --no-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash sh/local.sh bash sh/rs/net-tree.sh
+    for storage in --no-default-features --features=unsafe; do
+        CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kio -p kixel-net -p moq-net "$storage" --lib --tests
+        if [[ -n "${CI_STRICT:-}" ]]; then
+            RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio -p kixel-net -p moq-net "$storage" --no-deps
+        fi
+    done
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
@@ -320,7 +327,7 @@ features *shards:
     done
     finish
 
-# Compile and test the explicit-time model without async helpers or sessions.
+# Test both storage backends, comparing native traces, and run safe sessions.
 [positional-arguments]
 net-features *args:
     bash sh/rs/net-features.sh "$@"
@@ -330,11 +337,13 @@ coroutines:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
-    run bash sh/rs/coroutines.sh kio -- --no-default-features --features macros,runtime,manual,serde
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --no-default-features --features macros,runtime,manual,serde
-    run bash sh/rs/coroutines.sh kixel-net -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-net -- --no-default-features
+    for storage in --no-default-features --features=unsafe; do
+        run bash sh/rs/coroutines.sh kio -- "$storage" --features macros,runtime,manual,serde
+        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps "$storage" --features macros,runtime,manual,serde
+        run bash sh/rs/coroutines.sh kixel-net -- "$storage"
+        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps "$storage"
+        run bash sh/rs/coroutines.sh moq-net -- "$storage"
+    done
     run bash sh/rs/coroutines.sh moq-json -- --no-default-features
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features
     run bash sh/rs/coroutines.sh hang -- --no-default-features
@@ -435,14 +444,14 @@ media-features *args:
 # `--tests`, which Cargo would otherwise build alongside them.
 [positional-arguments]
 test *args:
-    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked {{ if args =~ '(^| )--(lib|tests?|bins?|examples?|benches|bench|all-targets)( |=|$)' { '' } else { '--tests' } }} "$@"
+    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1 KIO_DENY_HOST_WALL=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked {{ if args =~ '(^| )--(lib|tests?|bins?|examples?|benches|bench|all-targets)( |=|$)' { '' } else { '--tests' } }} "$@"
 
 # kuic's tests again with both ends negotiating multipath at a limit of four paths, so each
 # single-path test also runs the many-path route; a test that cannot keeps one path and says why.
 # sh/rs/select.sh reruns its own test build's binary this way instead, compiling nothing.
 [positional-arguments]
 kuic-many *args:
-    KIO_DENY_HOST_TIMERS=1 KUIC_TEST_MAX_PATHS=4 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
+    KIO_DENY_HOST_TIMERS=1 KIO_DENY_HOST_WALL=1 KUIC_TEST_MAX_PATHS=4 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
 
 # Lint explicit bench and example targets in check mode without codegen, linking, or re-checking lib unit tests.
 [positional-arguments]
@@ -498,28 +507,32 @@ miri *args:
 miri-seeds seeds="8":
     bash sh/rs/miri-seeds.sh "$1"
 
-# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
-tsan:
-    bash sh/rs/tsan.sh
+# Run ThreadSanitizer on Linux x86_64 (nightly with rust-src). Select core, relay, media or all.
+[positional-arguments]
+tsan suite="all":
+    bash sh/rs/tsan.sh "$1"
 
-# Prove moq-auth path splitting and moq-net's Kani harnesses (`#[cfg(kani)] mod proofs`): the varint codecs, the
+# Prove transport, congestion control, moq-auth path splitting and moq-net's Kani harnesses: the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Needs `cargo install --locked
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
 # finishing in minutes is narrowed, never given a longer timeout.
 kani:
+    cargo kani -p kongest --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+    cargo kani -p kuic --target-dir "${CARGO_TARGET_DIR:-target}/kani"
     kani rs/moq-auth/verify/path.rs
     cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
-# Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
+# Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:
-    for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
+    bash sh/rs/select.sh sweep --all
 
-# Prove kio log, moq-net timestamp, and relay cache budget arithmetic. Needs
+# Prove kio log, kongest pacer, moq-net timestamp, and relay cache budget arithmetic. Needs
 # Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
 # sources with `vstd`, which the crate itself never depends on.
 verify:
     cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+    cargo verus verify --locked --manifest-path rs/kongest/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
     cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
     cargo verus verify --locked --manifest-path rs/moq-relay/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
@@ -535,6 +548,8 @@ quic-sim:
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
     # The multipath schedules, a quarter as many, as each is a whole connection over several paths: 4,096 take one test about 27 s, near nextest's slow mark. Replay a failure with the settings echoed above, or the test's own printed ones on the test alone.
     MOQ_QUIC_CASES=$(((MOQ_QUIC_CASES + 3) / 4)) bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::path_schedules::/)'
+    # Exhaust the larger receive-credit graphs with the same assertions as the fast guard checks.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^connection::streams::lease::model::/)'
     # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.

@@ -28,6 +28,7 @@ bytes = { workspace = true }
 hang = { workspace = true }
 # Drives each WebRTC connection over its UDP socket.
 kio = { workspace = true, features = ["runtime"] }
+kongest = { workspace = true }
 kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
 moq-crypto = { workspace = true, features = ["provider"] }
@@ -47,7 +48,12 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+# Turns off SIO_UDP_CONNRESET on a client's media socket.
+windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
+
 [dev-dependencies]
+kla = { workspace = true }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -446,9 +446,11 @@ impl Drop for Lease<'_> {
 impl tokio::io::AsyncRead for Stream {
 	fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx);
 		let mut unfilled = buf.initialize_unfilled();
-		let read = ready!(this.reader.poll_read_buf(waiter, &mut unfilled))?;
+		let read = ready!(
+			this.park
+				.poll(cx, |waiter| this.reader.poll_read_buf(waiter, &mut unfilled))
+		)?;
 		buf.advance(read.unwrap_or(0));
 		Poll::Ready(Ok(()))
 	}

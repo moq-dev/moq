@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 /// Sorted, disjoint, non-adjacent runs. A second run promotes the set until it drains.
 #[derive(Debug, Default, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq, Hash))]
 pub(crate) enum RangeSet {
 	#[default]
 	Empty,

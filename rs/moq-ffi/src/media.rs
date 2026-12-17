@@ -754,6 +754,67 @@ pub(crate) fn convert_catalog(
 mod test {
 	use super::*;
 
+	/// A catalog reader whose waker resumes inline and calls back into the broadcast.
+	struct Reentrant {
+		broadcast: Arc<MoqBroadcastProducer>,
+		woken: std::sync::Mutex<Vec<bool>>,
+	}
+
+	impl std::task::Wake for Reentrant {
+		fn wake(self: Arc<Self>) {
+			self.wake_by_ref();
+		}
+
+		fn wake_by_ref(self: &Arc<Self>) {
+			// `try_lock`, so a regression fails the test rather than deadlocking it.
+			let free = self.broadcast.state.try_lock().is_ok();
+			if free {
+				let _ = self.broadcast.with_state(|state| Ok(state.catalog.snapshot()));
+			}
+			self.woken.lock().unwrap_or_else(|p| p.into_inner()).push(free);
+		}
+	}
+
+	fn park_reentrant(broadcast: &Arc<MoqBroadcastProducer>) -> (Arc<Reentrant>, impl Sized) {
+		use moq_mux::catalog::Stream as _;
+		let wake = Arc::new(Reentrant {
+			broadcast: broadcast.clone(),
+			woken: Default::default(),
+		});
+		let waiter = kio::Waiter::new(std::task::Waker::from(wake.clone()));
+		let mut reader = broadcast.with_state(|state| Ok(state.catalog.consume()?)).unwrap();
+		// Read past anything already published, parking on the next change.
+		while reader.poll_next(&waiter).is_ready() {}
+		(wake, (reader, waiter))
+	}
+
+	fn assert_woken_unlocked(wake: &Reentrant) {
+		let woken = wake.woken.lock().unwrap();
+		assert!(!woken.is_empty(), "the reader was never woken");
+		assert!(woken.iter().all(|&free| free), "woken under the broadcast lock");
+	}
+
+	/// A catalog edit wakes its readers only after the broadcast unlocks.
+	#[test]
+	fn catalog_commit_wakes_readers_after_unlocking() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+		let (wake, _reader) = park_reentrant(&broadcast);
+		catalog.set_section("note".into(), "1".into()).unwrap();
+		assert_woken_unlocked(&wake);
+	}
+
+	/// Finishing the catalog wakes its readers only after the broadcast unlocks.
+	#[test]
+	fn catalog_finish_wakes_readers_after_unlocking() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+		catalog.set_section("note".into(), "1".into()).unwrap();
+		let (wake, _reader) = park_reentrant(&broadcast);
+		catalog.finish().unwrap();
+		assert_woken_unlocked(&wake);
+	}
+
 	/// Each format is equal and hashes equal only to itself, and its name parses back to it, so a
 	/// binding can log, compare, and key a map by format.
 	#[test]

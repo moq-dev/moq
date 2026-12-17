@@ -113,11 +113,13 @@ fn a_partial_wake_reuses_the_parked_waiter() {
 	let mut quiet = [WaiterList::new(), WaiterList::new()];
 
 	let mut poll = || {
-		let waiter = park.hold(&cx);
-		woken.register(waiter);
-		for list in &mut quiet {
-			list.register(waiter);
-		}
+		let _ = park.poll(&cx, |waiter| {
+			woken.register(waiter);
+			for list in &mut quiet {
+				list.register(waiter);
+			}
+			std::task::Poll::<()>::Pending
+		});
 		woken.wake();
 	};
 

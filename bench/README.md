@@ -317,8 +317,8 @@ nix develop --command just bench-shard
 nix develop --command just bench-shard "0 1 8 24" "64 512"
 ```
 
-Zero shards is the shared runtime with one Tokio thread per usable CPU; any
-other count is that many unpinned Tokio workers. The table reports CPU per
+Zero shards uses one Tokio worker per usable CPU plus one QUIC I/O thread.
+Other counts select that many unpinned Tokio workers. The table reports CPU per
 connection, so a steering, dispatch, or per-shard cost that grows with either
 axis reads as a slope. Linux only, since nothing else steers a reuseport
 group. Run the sweep locally when changing relay sharding; its measurements
@@ -582,7 +582,7 @@ the NMI watchdog holds one). It also refuses when repetitions of one binary
 spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
 (placement alone moved them up to 9% in cycles and 12% in refills). Those mean
 the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
-The hardware pass needs the quiet measurement host (`quest/m3/kuic-perf/README.md`)
+The hardware pass needs the quiet measurement host (`quest/0.22.0/kuic-perf/README.md`)
 and takes about 15 minutes, plus the relay rounds.
 
 ### Fan-out
@@ -727,13 +727,13 @@ process CPU (user + system, every thread) per MB into
 `$MOQ_BENCH_DIR/<runner>.json`. `MOQ_BENCH_SECONDS` sets each case's time
 budget (default 1); every received frame is checked byte for byte.
 
-The binding benchmark itself lives in
-[rust2](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md), with
-the UniFFI fork whose changes it measures: its `just bench-ffi` runs these
-runners nightly at a pinned moq revision, against the fork, and reports each
-wrapper's ratio to Rust. So that they keep working here, moq's Weekly workflow runs every
-runner at a token budget without measuring it: `just gh nightly bindings` on
-Linux, and `just swift bench` in a separate macOS job.
+MoQ's Weekly workflow runs these binding runners at a token budget as unmeasured
+smoke checks so they keep working here: `just gh nightly bindings` on Linux, and
+`just swift bench` in a separate macOS job. Binding overhead is no longer
+measured against these runners in rust2 (its UniFFI fork and `just bench-ffi`
+harness were retired); [rust2](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
+now measures `rust2-ffi` bindings with `just ffi bench` against its own exporter
+stand-in.
 
 ## Headless JS packages
 
@@ -1042,7 +1042,7 @@ Malformed, empty, nonfinite, or duplicate measurements fail validation. The
 weekly artifacts retain the reports, raw JS output, nextest JUnit reports, and
 each swole run's `--report` JSON, with every measure it took (CPU time, page
 faults, context switches, and the perf counters the runner allows), for 45 days. Relay load, audio
-quality, and the binding runners (measured in rust2, above) do not enter the
+quality, and the binding runners (unmeasured smoke checks, above) do not enter the
 table.
 
 Render the table from the published history:

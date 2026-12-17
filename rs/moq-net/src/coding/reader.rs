@@ -35,6 +35,7 @@ pub struct Reader<S: RecvStream, V> {
 	/// not fit, up to a frame short of its window, so the stream's credit stops that short
 	/// too, judging the next frame by this one.
 	frame: u64,
+	pub(super) log: crate::transport::boxed::ControlLog,
 	stats: crate::stats::Session,
 	/// Whether the transport evicted the stream here: the error it read is this side's
 	/// decision, not a code the peer reset it with.
@@ -92,9 +93,14 @@ impl<S: RecvStream> Drop for Stopping<S> {
 }
 
 /// Read a transport failure as an [`Error`], noting when it was this side's eviction.
-fn read_error<V: StreamCodes, E: crate::transport::Error>(version: &V, evicted: &mut bool, err: E) -> Error {
+fn read_error<V: StreamCodes, E: crate::transport::Error>(
+	version: &V,
+	evicted: &mut bool,
+	log: &crate::transport::boxed::ControlLog,
+	err: E,
+) -> Error {
 	*evicted |= err.close_kind() == crate::transport::CloseKind::Evicted;
-	version.transport_error(err)
+	version.transport_error_with(err, |err| log.report(err))
 }
 
 /// How much payload may pile up behind a parked consumer before
@@ -235,6 +241,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			scratch: Vec::new(),
 			unreleased: 0,
 			frame: 0,
+			log: Default::default(),
 			stats: Default::default(),
 			evicted: false,
 		}
@@ -261,7 +268,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_lease(waiter, want)
-			.map_err(|err| read_error(version, evicted, err))
+			.map_err(|err| read_error(version, evicted, &self.log, err))
 	}
 
 	/// Poll `decode` against the leased bytes, leasing more until it stops coming up
@@ -315,7 +322,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 				} else {
 					ResetKind::Transport
 				};
-				Fault::Reset(read_error(version, evicted, err), kind)
+				Fault::Reset(read_error(version, evicted, &self.log, err), kind)
 			})?;
 			if optional && !lease.has_remaining() {
 				lease.release();
@@ -523,7 +530,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_read_chunk(waiter, max)
-			.map_err(|err| read_error(version, evicted, err))
+			.map_err(|err| read_error(version, evicted, &self.log, err))
 	}
 
 	/// Poll until the stream finishes, discarding everything on it. Reading rather than
@@ -596,7 +603,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 					let (version, evicted) = (&self.version, &mut self.evicted);
 					self.stream
 						.poll_lease(waiter, frame.remaining().min(1))
-						.map_err(|err| read_error(version, evicted, err))
+						.map_err(|err| read_error(version, evicted, &self.log, err))
 				}
 				Poll::Ready(Err(err)) => break Err(err),
 				Poll::Pending => Poll::Pending,
@@ -729,7 +736,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			}
 			Poll::Pending if self.stream.pause(group.was_unpaced()) => {
 				let err = ready!(self.stream.poll_reset(waiter));
-				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, err)))
+				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, &self.log, err)))
 			}
 			Poll::Pending => Poll::Ready(Ok(())),
 		}
@@ -788,7 +795,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	/// still ends it. See [`RecvStream::poll_reset`].
 	pub(crate) fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let err = ready!(self.stream.poll_reset(waiter));
-		Poll::Ready(read_error(&self.version, &mut self.evicted, err))
+		Poll::Ready(read_error(&self.version, &mut self.evicted, &self.log, err))
 	}
 
 	/// Rank the stream for eviction under receive pressure. See [`RecvStream::set_priority`].
@@ -819,6 +826,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			scratch: self.scratch,
 			unreleased: self.unreleased,
 			frame: self.frame,
+			log: self.log,
 			stats: self.stats,
 			evicted: self.evicted,
 		}

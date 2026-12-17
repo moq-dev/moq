@@ -189,18 +189,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
-	/// Build a decoder for the catalog's video config.
-	///
-	/// On Windows, the Media Foundation backend requires this thread to enter
-	/// the COM multithreaded apartment. From a single-threaded apartment, use
-	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
-	///
-	/// A codec or description this build cannot decode is
-	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
-	/// refused because its device cannot decode it. When any of them failed to open
-	/// for another reason, such as a missing driver, the result is
-	/// [`Error::NoDecoder`], a fault rather than a property of the track.
-	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
+	/// Compiled playback candidates for this catalog entry, before probing any device.
+	pub fn candidates(catalog: &VideoConfig) -> Vec<&'static str> {
+		Self::conversion(catalog).map_or_else(
+			|_| Vec::new(),
+			|(codec, conversion)| backend::available_names(&stream(catalog, codec, &conversion)),
+		)
+	}
+
+	fn conversion(catalog: &VideoConfig) -> Result<(Codec, Conversion), Error> {
 		// The description decides the framing, never the codec prefix: with a
 		// configuration record the NAL units are length-prefixed by its length size,
 		// without one they are Annex-B. CMAF samples are always length-prefixed, so
@@ -249,7 +246,22 @@ impl Decoder {
 			VideoCodec::VP9(vp9) if is_supported_vp9(vp9) => (Codec::Vp9, Conversion::Passthrough),
 			other => return Err(Error::UnsupportedCodec(other.to_string())),
 		};
+		Ok((codec, conversion))
+	}
 
+	/// Build a decoder for the catalog's video config.
+	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
+	/// A codec or description this build cannot decode is
+	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
+	/// refused because its device cannot decode it. When any of them failed to open
+	/// for another reason, such as a missing driver, the result is
+	/// [`Error::NoDecoder`], a fault rather than a property of the track.
+	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
+		let (codec, conversion) = Self::conversion(catalog)?;
 		// Refused here for every backend, so a hint no backend reads is still
 		// checked rather than silently carried. NV12 output is what every
 		// scaler produces, and its chroma is 2x2 subsampled.
@@ -609,6 +621,7 @@ mod tests {
 	/// first packet is a keyframe with inline parameter sets).
 	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn backend::Backend>, expect_name: &str) {
 		assert_eq!(decoder.name(), expect_name);
+		let size = encoder.size();
 
 		let mut decoded = Vec::new();
 		let mut decode = |encoded: crate::encode::Encoded| {
@@ -623,7 +636,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+			for encoded in encoder.encode_all(&flat_frame(i, 0x80, size)).unwrap() {
 				decode(encoded);
 			}
 		}
@@ -635,7 +648,7 @@ mod tests {
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
-			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+			assert_gray(&out.surface.to_i420().unwrap(), size.width, size.height);
 		}
 
 		// The timestamp rides through the codec and comes back on each picture,
@@ -1276,6 +1289,24 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(any(feature = "openh264", all(target_os = "linux", feature = "vaapi")))]
+	fn candidates_check_the_declared_stream_before_device_probing() {
+		let mut catalog = probe_catalog();
+		let progressive = super::Decoder::candidates(&catalog);
+		catalog.interlaced = true;
+		let interlaced = super::Decoder::candidates(&catalog);
+		for name in ["openh264", "vaapi"] {
+			if progressive.contains(&name) {
+				assert!(!interlaced.contains(&name));
+			}
+		}
+		assert!(progressive.contains(&"openh264") || progressive.contains(&"vaapi"));
+		catalog.interlaced = false;
+		catalog.codec = "avc3.f4001e".parse().unwrap();
+		assert!(!super::Decoder::candidates(&catalog).contains(&"vaapi"));
+	}
+
+	#[test]
 	fn av1_is_supported_by_hardware_only() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
 		let config = decode_config(super::Backend::Software);
@@ -1292,6 +1323,7 @@ mod tests {
 			..hang::catalog::AV1::default()
 		};
 		let catalog = hang::catalog::VideoConfig::new(av1);
+		assert!(super::Decoder::candidates(&catalog).is_empty());
 		let config = decode_config(super::Backend::Auto);
 		let Err(err) = super::Decoder::new(&catalog, &config) else {
 			panic!("10-bit AV1 decode unexpectedly opened");
@@ -1500,31 +1532,8 @@ mod tests {
 		}
 	}
 
-	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
-	/// the render node the two share. Skips without a VA-API H.265 encoder, which
-	/// includes radeonsi at this size (its H.265 minimum width is 384).
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
-	#[test]
-	fn vaapi_hevc_round_trip() {
-		let encoder = match Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Named("vaapi".into()),
-			codec: crate::encode::Codec::H265,
-			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		}) {
-			Ok(encoder) => encoder,
-			// No H.265 encoder, or none this small: AMD's VCN 5 starts at 384 wide.
-			Err(err) => {
-				eprintln!("skipping: no VA-API H.265 encoder at 320x240: {err}");
-				return;
-			}
-		};
-		let decoder = backend::open(
-			&Codec::H265.into(),
-			&decode_config(super::Backend::Named("vaapi".into())),
-		)
-		.expect("a VA-API H.265 decoder beside the encoder");
-		round_trip(encoder, decoder, "vaapi");
-	}
+	mod vaapi_gpu;
 
 	#[cfg(all(target_os = "windows", feature = "openh264"))]
 	#[test]

@@ -1,5 +1,6 @@
-import { Duration, type Instant, now, sleep } from "@moq/clock";
+import { Duration, type Instant, now, sleep, sleepUntil } from "@moq/clock";
 import { type Dispose, type Getter, Once, race, Signal } from "@moq/signals";
+import { affected, RouteCursor } from "../advertisements.ts";
 import type { Credential, Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
@@ -168,9 +169,9 @@ function sameHops(a: Hop[], b: Hop[]): boolean {
 const ADVERTISE_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 const ADVERTISE_TIMEOUT = Duration.millis(ADVERTISE_TIMEOUT_MS);
 
-/** Sleep `delay`, jittered, so a relay's namespaces don't all retry on the same tick. */
-function retryAfter(delay: number): Promise<void> {
-	return sleep(Duration.millis(delay * (0.5 + Math.random() / 2)));
+/** `delay` from now, jittered, so a relay's namespaces don't all retry on the same tick. */
+function retryAt(delay: number): Instant {
+	return now().saturatingAdd(Duration.millis(delay * (0.5 + Math.random() / 2)));
 }
 
 /**
@@ -210,21 +211,23 @@ type NamespaceRequest = {
 type Requests = Map<Path.Valid, NamespaceRequest>;
 
 /** What one announce loop knows about the peer, keyed the way that loop names namespaces. */
-interface Namespaces {
+class Namespaces {
 	/** What the peer holds, by ref plus route. */
-	active: Map<Path.Valid, Advertised>;
+	readonly active = new Map<Path.Valid, Advertised>();
+	/** Missing offers still eligible for retry, including requests dropped without a refusal. */
+	readonly pending = new Set<Path.Valid>();
 
 	/** What the peer refused, and whether coming back is worth anything. */
-	refused: Map<Path.Valid, Refused>;
+	readonly refused = new Map<Path.Valid, Refused>();
 
 	/** The advertisement each refusal was about, so a republish or new epoch at the same path clears it. */
-	offered: Map<Path.Valid, Advertised>;
+	readonly offered = new Map<Path.Valid, Advertised>();
 
 	/**
 	 * How long, in milliseconds, to stay away the next time the peer refuses each namespace
 	 * with a retry interval of 0. Cleared with the refusal it belongs to.
 	 */
-	reoffer: Map<Path.Valid, number>;
+	readonly reoffer = new Map<Path.Valid, number>();
 }
 
 /** The bytes a request carries for a token this session issued. */
@@ -336,13 +339,14 @@ interface RunFill {
 // The condition a request that failed for `err` is refused with, mirroring Rust's `to_code`: a
 // verdict stays one, so the peer is never invited to retry it.
 function refusedAs(err: Error): RequestCondition {
-	if (err instanceof SubscribeRefused) return err.condition;
+	// Upstream credential failures say nothing about our reader's token.
+	if (err instanceof SubscribeRefused) return err.condition === "expired" ? "internal" : err.condition;
 	if (err instanceof SessionError) {
 		switch (err.code) {
 			case SessionCode.Unauthorized:
 				return "unauthorized";
 			case SessionCode.Expired:
-				return "expired";
+				return "internal";
 			case SessionCode.Timeout:
 				return "timeout";
 			case SessionCode.Version:
@@ -414,9 +418,9 @@ export class Publisher {
 	// told on request. On draft-16 and later {@link runSubscribeNamespace} also carries
 	// every match: a NAMESPACE is discovery, not a second route.
 	#advertised: Getter<Advertisements | undefined>;
-	// Bumped when an idle draft-18+ advertisement ends without an update, so the announce
+	// Paths where an idle draft-18+ advertisement ended without an update, so the announce
 	// loop re-offers it instead of holding a request the peer dropped.
-	#lapsed = new Signal(0);
+	#lapsed = new Signal(new Set<Path.Valid>());
 	#publish?: OriginConsumer;
 
 	// What every advertisement carries on a session that negotiated the MoQ Cluster
@@ -1088,7 +1092,7 @@ export class Publisher {
 										? live
 										: undefined;
 								const resume = streaming ? streaming.slice.until : slice.skip;
-								if (resume !== undefined) slice.skip = Math.max(slice.skip, resume);
+								if (resume !== undefined && resume > slice.skip) slice.skip = resume;
 								const group =
 									resume !== undefined &&
 									(!range.end || range.end.group >= next.group) &&
@@ -1210,14 +1214,14 @@ export class Publisher {
 			const reached =
 				wireEnd !== undefined &&
 				(range.end === undefined ||
-					(wireEnd.object === 0
+					(wireEnd.object === 0n
 						? range.end.group >= wireEnd.group ||
 							(range.end.group + 1n === wireEnd.group &&
 								(range.end.object === undefined ||
 									this.#objectCapReachesEnd(track, range.end.group, range.end.object, timescale)))
 						: range.end.group > wireEnd.group ||
 							(range.end.group === wireEnd.group &&
-								(range.end.object === undefined || range.end.object + 1n >= BigInt(wireEnd.object)))));
+								(range.end.object === undefined || range.end.object + 1n >= wireEnd.object))));
 			if (!datagramTrack && ended && !publishError && wireEnd !== undefined && reached && !streams.terminalSent) {
 				await this.#runEndOfTrack({
 					requestId: msg.requestId,
@@ -1416,7 +1420,7 @@ export class Publisher {
 			// Opens wait for stream credit in send order, and the place ranks this one against
 			// the subscription's other groups while it waits.
 			// Watch the group while the open waits, and release that watch once it settles.
-			const place = ranking.reserve(group.start, slice.skip);
+			const place = ranking.reserve(group.start, frameBound(slice.skip));
 			const opened = Promise.withResolvers<void>();
 			let failure: Error | undefined;
 			const abandoned = givenUp
@@ -1442,11 +1446,11 @@ export class Publisher {
 			}
 			streams.opened += 1;
 			// A REQUEST_UPDATE re-ranks the subscription, so a group already on the wire follows it.
-			ranking.add(stream, group.start, slice.skip);
+			ranking.add(stream, group.start, frameBound(slice.skip));
 
 			// Object 0 names the keys just below this group the track declared skipped, a
 			// best-effort drop signal; a stream starting past object 0 carries no object 0.
-			const groupGap = slice.skip === 0 ? hooks.skippedBelow(track, group.start) : 0n;
+			const groupGap = slice.skip === 0n ? hooks.skippedBelow(track, group.start) : 0n;
 			const header = new GroupMessage({
 				trackAlias: requestId,
 				groupId: group.start,
@@ -1464,7 +1468,7 @@ export class Publisher {
 					// Only honest when the stream really starts at the group's first object;
 					// a trimmed head starts partway through. A timed slice past Object 0 may still
 					// start at frame 0, which its first read below settles.
-					firstObject: slice.skip === 0,
+					firstObject: slice.skip === 0n,
 				},
 			});
 
@@ -1482,10 +1486,6 @@ export class Publisher {
 			const closed = stream.closed.then(() => false as const);
 			// A reset with no read left to race it is handled where the stream is.
 			closed.catch(() => {});
-			const write = async (op: () => Promise<unknown>) => {
-				const stop = await givenUp.write(op);
-				if (stop) throw stop;
-			};
 			// Writing the group stops for the pause too; the drain below answers it without a reset.
 			// One race covers the budget and both, rather than racing the budget's race again.
 			const send = async (op: () => Promise<unknown>) => {
@@ -1501,22 +1501,25 @@ export class Publisher {
 				// requested range, so skipping them is not a gap. A moq-timestamp ID follows the
 				// one before it, so a timed read walks from frame 0.
 				const readNext = () =>
-					race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), closed, stopped]);
+					race([hooks.readGroupFrame(group, false, ids ? 0 : frameBound(slice.skip)), closed, stopped]);
 				// A timed slice past Object 0 starts at frame 0 only when frame 0's ID reaches it, so its
 				// header waits on the first read, which the loop below then sends, as the Rust
 				// `describe` waits for a write. A slice that selects nothing needs no frame.
 				let held: { read: Awaited<ReturnType<typeof readNext>> } | undefined;
 				if (
 					timescale !== undefined &&
-					slice.skip > 0 &&
+					slice.skip > 0n &&
 					(slice.until === undefined || slice.until > slice.skip)
 				) {
 					const read = await readNext();
 					// Frame 0's ID counts from the group's start alone.
 					if (read && read.index === 0) {
 						const dts = BigInt(floorAt(read.frame.timestamp, timescale));
+						header.flags.firstObject = timestampObjectId(group.start, undefined, dts).id >= slice.skip;
+					} else if (read === undefined && group.frameCount === 0 && group.end !== undefined) {
+						// A whole empty group starts with GROUP_FIN.
 						header.flags.firstObject =
-							timestampObjectId(group.start, undefined, dts).id >= BigInt(slice.skip);
+							timestampObjectId(group.start, undefined, group.end).id >= slice.skip;
 					}
 					held = { read };
 				}
@@ -1539,9 +1542,9 @@ export class Publisher {
 					if (!read) break;
 
 					const { id, tie } = ids ? ids.next(read) : { id: BigInt(read.index), tie: undefined };
-					next = Number(id) + 1;
-					if (slice.until !== undefined && Number(id) >= slice.until) break;
-					if (Number(id) < slice.skip) continue;
+					next = id + 1n;
+					if (slice.until !== undefined && id >= slice.until) break;
+					if (id < slice.skip) continue;
 
 					// A frame written in pieces streams its payload after the header.
 					const chunks = read.chunks;
@@ -1556,9 +1559,24 @@ export class Publisher {
 					if (chunks) await send(() => sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed));
 				}
 
+				if (ended && ids && group.end !== undefined) {
+					const { id, tie } = ids.finish(group.end);
+					if (id >= slice.skip && (slice.until === undefined || id < slice.until)) {
+						const delta = priorObject === undefined ? id : id - priorObject - 1n;
+						const fin = new Frame({
+							payload: new Uint8Array(0),
+							groupFin: true,
+							tie,
+							groupGap: group.frameCount === 0 ? groupGap : undefined,
+						});
+						await send(() => fin.encode(stream, header.flags, this.#session.version, delta));
+						priorObject = id;
+					}
+				}
+
 				// The track ends right after this group's last object, so the marker rides this
 				// stream rather than a separate one.
-				const last = ids ? ids.nextMin() : group.frameCount;
+				const last = ids ? ids.nextMin() : BigInt(group.frameCount);
 				const end = hooks.subscriberEnd(track);
 				const inRange = last >= slice.skip && (slice.until === undefined || last < slice.until);
 				const marked = ended && inRange && end?.group === group.start && end.frame === group.frameCount;
@@ -1566,10 +1584,10 @@ export class Publisher {
 				// END_OF_TRACK below marks that place or the range misses it: a filter starting
 				// past the group's end, or one stopping short of it.
 				if (ended && !marked && inRange) {
-					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					const endDelta = priorObject === undefined ? last : last - priorObject - 1n;
 					await send(() => new Frame().encode(stream, header.flags, this.#session.version, endDelta));
 				} else if (marked) {
-					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					const endDelta = priorObject === undefined ? last : last - priorObject - 1n;
 					await send(() =>
 						new Frame({ endOfTrack: true }).encode(stream, header.flags, this.#session.version, endDelta),
 					);
@@ -1581,11 +1599,20 @@ export class Publisher {
 				// can no longer give it up: release the read, leaving the budget.
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
-				// meanwhile is reset like one still serving, as the Rust `GroupServe` does. Awaited
-				// even without a marker: PUBLISH_DONE waits on this group, so the track, whose
-				// timeline judges the budget, stays open until the stream settles.
+				// meanwhile is reset like one still serving, as the Rust `GroupServe` does, unless
+				// only the FIN remains: a reset then could turn clean EOF into loss. Browser
+				// WebTransport cannot prove delivery. Awaited even without a marker: PUBLISH_DONE
+				// waits on this group, so the track, whose timeline judges the budget, stays open
+				// until the stream settles.
+				const settled = async () => {
+					const stop = await givenUp.write(() => stream.closed);
+					if (stop) {
+						if (!(await stream.acknowledged())) throw stop;
+						await stream.closed;
+					}
+				};
 				const delivered = await race([
-					write(() => stream.closed).then(() => true),
+					settled().then(() => true),
 					unsubscribed.then(() => false),
 					excluded.promise.then(() => false),
 				]);
@@ -1614,21 +1641,20 @@ export class Publisher {
 	 * before `final` when `timescale` is set, else `final` itself. Undefined when this copy cannot
 	 * prove that ID, which is no end to declare. Mirrors the Rust `wire_end`.
 	 */
-	#wireEnd(
-		track: TrackSubscriber,
-		final: TrackPosition,
-		timescale: Timescale | undefined,
-	): { group: bigint; object: number } | undefined {
-		if (!timescale || final.frame <= 0) return { group: final.group, object: final.frame };
+	#wireEnd(track: TrackSubscriber, final: TrackPosition, timescale: Timescale | undefined): Location | undefined {
+		if (!timescale || final.frame <= 0) return { group: final.group, object: BigInt(final.frame) };
 		const cached = hooks.cachedGroup(track, final.group);
 		if (!cached) return undefined;
 		try {
 			const settled = hooks.groupSettledFrames(cached);
 			// An empty finished group was delivered, moving the subscriber's live edge past it.
-			if (settled === 0) return { group: final.group + 1n, object: 0 };
+			if (settled === 0) return { group: final.group + 1n, object: 0n };
 			const frame = settled === undefined ? final.frame : Math.min(final.frame, settled);
 			const id = hooks.groupTimedId(cached, frame - 1, timescale);
-			return id === undefined ? undefined : { group: final.group, object: Number(id) + 1 };
+			if (id === undefined) return undefined;
+			const last =
+				frame === settled && cached.end !== undefined ? timestampObjectId(cached.start, id, cached.end).id : id;
+			return { group: final.group, object: last + 1n };
 		} finally {
 			cached.close();
 		}
@@ -1648,9 +1674,13 @@ export class Publisher {
 		if (cached) {
 			try {
 				const count = hooks.groupSettledFrames(cached) ?? cached.frameCount;
-				if (count === 0) return true;
+				if (count === 0) return !timescale || cached.end === undefined || cap >= cached.end - group;
 				const last = timescale ? hooks.groupTimedId(cached, count - 1, timescale) : BigInt(count - 1);
-				return last !== undefined && cap >= last;
+				if (last === undefined) return false;
+				return (
+					cap >=
+					(timescale && cached.end !== undefined ? timestampObjectId(group, last, cached.end).id : last)
+				);
 			} finally {
 				cached.close();
 			}
@@ -1666,7 +1696,7 @@ export class Publisher {
 	async #runEndOfTrack(options: {
 		requestId: bigint;
 		group: bigint;
-		wireObject: number;
+		wireObject: bigint;
 		publisherPriority: number;
 		unsubscribed: Promise<void>;
 		streams: StreamCount;
@@ -1689,7 +1719,7 @@ export class Publisher {
 					hasSubgroupObject: false,
 					hasEnd: false,
 					hasPriority: true,
-					firstObject: wireObject === 0,
+					firstObject: wireObject === 0n,
 				},
 			});
 			await header.encode(stream, version);
@@ -1759,9 +1789,11 @@ export class Publisher {
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
 				// meanwhile, or the subscriber leaving, resets it, as the Rust `RunFill` does.
-				await untilAborted(
+				await untilFin(
+					stream,
 					stream.closed.catch(() => undefined),
 					given.signal,
+					cancelled,
 				);
 			} finally {
 				given.release();
@@ -1899,15 +1931,15 @@ export class Publisher {
 					timescale: info.timescale ?? undefined,
 					cancelled: signal,
 					slice: {
-						skip: frameBound(skip),
-						until: result.until === undefined ? undefined : frameBound(result.until),
+						skip,
+						until: result.until,
 					},
 					tail: result.complete ? result.endOfTrack : undefined,
 				});
 				stream.close();
 				// Release the read at the cap, but keep judging Max Age until FIN is acknowledged.
 				group.close();
-				await untilAborted(stream.closed, signal);
+				await untilFin(stream, stream.closed, signal, stop.signal);
 			} finally {
 				given.release();
 				group.close();
@@ -1986,10 +2018,10 @@ export class Publisher {
 		let next = slice.skip;
 		const from =
 			timescale && slice.skip
-				? (hooks.readerTimedFrame(group, BigInt(slice.skip), timescale) ?? 0)
+				? (hooks.readerTimedFrame(group, slice.skip, timescale) ?? 0)
 				: timescale
 					? 0
-					: slice.skip;
+					: frameBound(slice.skip);
 		const prior = timescale && from > 0 ? hooks.groupTimedId(group, from - 1, timescale) : undefined;
 		const ids = timescale && new TimedIds(group.start, timescale, from, prior);
 
@@ -2007,11 +2039,18 @@ export class Publisher {
 				race([hooks.readGroupFrame(group, false, from), out.stream.closed]),
 				cancelled,
 			);
-			if (!frame) break;
+			if (!frame) {
+				if (ids && group.end !== undefined) {
+					const { id, tie } = ids.finish(group.end);
+					if (id >= slice.skip && (slice.until === undefined || id < slice.until))
+						await out.object(group.start, undefined, cancelled, id, tie);
+				}
+				break;
+			}
 			const timed = ids?.next(frame);
-			const oid = timed ? Number(timed.id) : frame.index;
+			const oid = timed?.id ?? BigInt(frame.index);
 			const tie = timed?.tie;
-			next = oid + 1;
+			next = oid + 1n;
 			if (slice.until !== undefined && oid >= slice.until) break;
 			if (oid < slice.skip) continue;
 			await out.object(group.start, frame, cancelled, oid, tie);
@@ -2059,6 +2098,9 @@ export class Publisher {
 				return { update: framed && (await namespaceUpdate(framed, version)) };
 			})().catch((err: unknown) => ({ error: error(err) }));
 		let updating: ReturnType<typeof readUpdate> | undefined = readUpdate();
+		const cursor = new RouteCursor();
+		const reset = changes(this.#grant)?.subscribe(() => cursor.reset());
+		let dispose: Dispose | undefined;
 		try {
 			const answer = async (activeCount?: number) => {
 				const parameters = new Parameters();
@@ -2097,8 +2139,7 @@ export class Publisher {
 			};
 
 			// Keyed by suffix, as the entries name them.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
-			let retry = 0;
+			const ns = new Namespaces();
 
 			for (;;) {
 				// Subscribe BEFORE reconciling, for the same reason as
@@ -2106,14 +2147,16 @@ export class Publisher {
 				// waits for its reply only notifies listeners already registered.
 				// A grant change re-diffs the same way, withdrawing what it no longer covers.
 				// The loop top re-reads the table, so an ended origin still stops it there.
-				// A token that ended leaves the request carrying it to be made again without.
-				const { changed, dispose } = nextChange(this.#advertised, changes(this.#grant), this.#auth?.ended);
-
+				const change = nextChange(this.#advertised, changes(this.#grant));
+				dispose = change.dispose;
+				const { changed } = change;
 				const advertised = this.#advertised.peek();
 				const origin = this.#publish && wireOf(this.#publish);
 				const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
+				const paths = cursor.read(advertised);
+				const delta = advertised && paths && affected(advertised, prefix, paths);
 				const updated = advertised
-					? presented(prefix, advertised, carries, { root: origin?.root, shows })
+					? presented(prefix, delta?.rows ?? advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
@@ -2125,20 +2168,14 @@ export class Publisher {
 					break;
 				}
 
-				const outstanding = await this.#reconcile(ns, updated, target);
-
-				retry = outstanding ? Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX) : 0;
-
-				// Wait for the next change, or for the peer to unsubscribe.
-				const next = await (retry
-					? race([
-							changed,
-							this.#withdrawal.closing,
-							ending,
-							...(updating !== undefined ? [updating] : []),
-							retryAfter(retry).then(() => advertised),
-						])
-					: race([changed, this.#withdrawal.closing, ending, ...(updating !== undefined ? [updating] : [])]));
+				// Inline entries are always accepted, so there is nothing to retry.
+				await this.#reconcile(ns, updated, target, delta?.suffixes);
+				const next = await race([
+					changed,
+					this.#withdrawal.closing,
+					ending,
+					...(updating !== undefined ? [updating] : []),
+				]);
 				dispose();
 				if (!next || next === true) break;
 				if (typeof next === "object" && "error" in next) throw next.error;
@@ -2160,8 +2197,7 @@ export class Publisher {
 						ns.refused.clear();
 						ns.reoffer.clear();
 						prefix = update.prefix;
-						// A new cursor starts its backoff fresh, as in Rust.
-						retry = 0;
+						cursor.reset();
 					}
 					await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
 					updating = readUpdate();
@@ -2176,6 +2212,8 @@ export class Publisher {
 			request.abort(e);
 			if (e instanceof ProtocolViolation || this.#withdrawal.closing.peek()) throw e;
 		} finally {
+			reset?.();
+			dispose?.();
 			// Closing stopped the read, which settles it.
 			await updating;
 		}
@@ -2225,10 +2263,20 @@ export class Publisher {
 			() => undefined,
 		);
 
+		const cursor = new RouteCursor();
+		const resetGrant = changes(this.#grant)?.subscribe(() => cursor.reset());
+		const resetAuth = this.#auth?.ended.subscribe(() => cursor.reset());
 		let dispose: Dispose | undefined;
+		// The jittered backoff, armed on the edge so unrelated turns don't push it out.
+		let backoff: Instant | undefined;
+		let timer: { at: Instant; wake: Promise<"retry">; cancel: AbortController } | undefined;
+		const disarm = () => {
+			timer?.cancel.abort();
+			timer = undefined;
+		};
 		try {
 			// Keyed by path.
-			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map(), reoffer: new Map() };
+			const ns = new Namespaces();
 			// How long to stay away the next time the peer ends each advertisement while idle,
 			// and the identity that wait is about.
 			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
@@ -2248,14 +2296,18 @@ export class Publisher {
 				// The peer no longer holds a namespace whose request ended while idle. The wait
 				// before offering it again doubles each time, so a peer that ends every one it
 				// accepts sees them on a backoff rather than in a loop.
-				for (const [key, snap] of [...ns.active]) {
-					if (requests.has(key)) continue;
+				const lapsed = this.#lapsed.peek();
+				for (const key of lapsed) {
+					const snap = ns.active.get(key);
+					if (!snap || requests.has(key)) continue;
 					ns.active.delete(key);
 					const wait = lapses.get(key)?.wait ?? RETRY_BASE;
 					lapses.set(key, { snap, wait: Math.min(wait * 2, RETRY_MAX) });
 					ns.refused.set(key, now().saturatingAdd(Duration.millis(wait)));
 					ns.offered.set(key, snap);
+					ns.pending.add(key);
 				}
+				lapsed.clear();
 
 				const advertised = this.#advertised.peek();
 				if (!advertised) {
@@ -2264,8 +2316,14 @@ export class Publisher {
 				}
 
 				const origin = this.#publish && wireOf(this.#publish);
+				const paths = cursor.read(advertised);
+				// Only revisit outstanding refusals when their retry wakes. Unrelated writes
+				// must neither scan them nor keep postponing their timer.
+				if (paths && timer === undefined) for (const key of ns.pending) paths.add(key);
 				const updated = new Map<Path.Valid, Advertised>();
-				for (const [covered, candidates] of advertised) {
+				for (const covered of paths ?? advertised.keys()) {
+					const candidates = advertised.get(covered);
+					if (!candidates) continue;
 					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
 					// nothing our grant does not cover reaches the peer at all.
 					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
@@ -2275,18 +2333,47 @@ export class Publisher {
 					if (best) updated.set(covered, best);
 				}
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.
-				for (const [key, lapse] of lapses) {
+				for (const key of paths ?? lapses.keys()) {
+					const lapse = lapses.get(key);
+					if (!lapse) continue;
 					const snap = updated.get(key);
 					if (snap === undefined || !sameIdentity(lapse.snap, snap)) lapses.delete(key);
 				}
 
-				const outstanding = await this.#reconcile(ns, updated, target);
-				retry = outstanding ? Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX) : 0;
+				await this.#reconcile(ns, updated, target, paths);
+				const ready = this.#ready(ns);
+				if (ready === undefined) {
+					retry = 0;
+					backoff = undefined;
+					disarm();
+				} else {
+					if (backoff === undefined) {
+						retry = Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX);
+						backoff = retryAt(retry);
+					}
+					// Nothing goes out before the earliest wait a refusal named, so the retry
+					// waits for that rather than waking for nothing and overshooting it.
+					const at = backoff.max(ready);
+					if (!timer?.at.eq(at)) {
+						disarm();
+						const cancel = new AbortController();
+						const wake = sleepUntil(at, { signal: cancel.signal }).then(() => "retry" as const);
+						// Rejects only once disarmed, when nothing awaits it.
+						wake.catch(() => {});
+						timer = { at, wake, cancel };
+					}
+				}
 
-				// Wait for the next change, which has already fired if one landed above.
-				const next = await (retry
-					? race([change.changed, this.#withdrawal.closing, closed, retryAfter(retry).then(() => advertised)])
-					: race([change.changed, this.#withdrawal.closing, closed]));
+				const next = await race([
+					change.changed,
+					this.#withdrawal.closing,
+					closed,
+					...(timer !== undefined ? [timer.wake] : []),
+				]);
+				if (next === "retry") {
+					timer = undefined;
+					backoff = undefined;
+				}
 				dispose?.();
 				if (!next || next === true) break;
 			}
@@ -2296,7 +2383,10 @@ export class Publisher {
 			console.warn(`publish_namespace loop failed: ${reason(error(err))}`);
 			if (this.#withdrawal.closing.peek()) throw err;
 		} finally {
+			disarm();
 			dispose?.();
+			resetGrant?.();
+			resetAuth?.();
 			// Close out every open PUBLISH_NAMESPACE request.
 			for (const path of [...requests.keys()]) {
 				await this.#withdraw(path, requests);
@@ -2305,8 +2395,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Bring the peer's view in line with `updated`, one namespace at a time, and report
-	 * whether anything it should hold is still missing and worth coming back for.
+	 * Bring the peer's view in line with `updated` for the touched paths (all paths on reset).
 	 *
 	 * Nothing the peer cannot see is sent, a reprice updates the namespace in place, and
 	 * a changed identity is withdrawn before it is advertised again.
@@ -2314,13 +2403,22 @@ export class Publisher {
 	 * advertisement or update stays out of it, so the next turn offers it fresh instead
 	 * of believing it is already up.
 	 */
-	async #reconcile(ns: Namespaces, updated: Map<Path.Valid, Advertised>, target: Target): Promise<boolean> {
+	async #reconcile(
+		ns: Namespaces,
+		updated: Map<Path.Valid, Advertised>,
+		target: Target,
+		paths?: Set<Path.Valid>,
+	): Promise<void> {
+		if (paths) {
+			for (const key of paths) ns.pending.delete(key);
+		} else ns.pending.clear();
 		// A namespace that is gone, or that a republish replaced, takes its refusal with
 		// it: the peer refused a broadcast, not a path forever, so a different one at the
 		// same path is offered again. The origin swaps the front in one mutation, so the
 		// path never leaves `updated` and only the front says they differ. Rust gets this
 		// by rebuilding the watched entry.
-		for (const key of [...ns.refused.keys()]) {
+		for (const key of paths ?? ns.refused.keys()) {
+			if (!ns.refused.has(key)) continue;
 			const snap = updated.get(key);
 			const offered = ns.offered.get(key);
 			// Another publisher identity is another broadcast too.
@@ -2331,8 +2429,10 @@ export class Publisher {
 			}
 		}
 
-		const held = new Map(ns.active);
-		for (const [key, snap] of ns.active) {
+		const held = ns.active;
+		for (const key of paths ?? held.keys()) {
+			const snap = held.get(key);
+			if (!snap) continue;
 			const next = updated.get(key);
 			if (this.#change(key, snap, next, target) !== "restart") continue;
 			await target.withdraw(key);
@@ -2349,7 +2449,10 @@ export class Publisher {
 				answer = await target.update(key, snap, diff);
 			} else {
 				// A fresh offer waits for what a refusal asked for, whatever brought us back.
-				if (!this.#offerable(key, ns.refused)) continue;
+				if (!this.#offerable(key, ns.refused)) {
+					if (this.#pending(key, ns.refused)) ns.pending.add(key);
+					continue;
+				}
 				answer = await target.advertise(key, snap);
 			}
 			// `offered` pairs with `refused`, so a held or withdrawn path leaves nothing behind.
@@ -2372,17 +2475,9 @@ export class Publisher {
 					ns.refused.set(key, answer);
 					ns.offered.set(key, snap);
 				}
+				if (this.#pending(key, ns.refused)) ns.pending.add(key);
 			}
 		}
-
-		ns.active = held;
-
-		// Keep the backoff only for a peer refusal that permits another offer. Local
-		// credit failures and unanswered requests are terminal for this broadcast identity.
-		return [...updated].some(
-			([key, snap]) =>
-				this.#change(key, held.get(key), snap, target) !== "same" && this.#pending(key, ns.refused),
-		);
 	}
 
 	/**
@@ -2436,6 +2531,18 @@ export class Publisher {
 	 */
 	#pending(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		return refused.get(key) !== "never";
+	}
+
+	/** The earliest instant a pending namespace may be offered again, or `undefined` if none is pending. */
+	#ready(ns: Namespaces): Instant | undefined {
+		let ready: Instant | undefined;
+		for (const key of ns.pending) {
+			const refused = ns.refused.get(key);
+			if (refused === "never") continue;
+			const at = refused ?? now();
+			ready = ready === undefined ? at : ready.min(at);
+		}
+		return ready;
 	}
 
 	/**
@@ -2550,7 +2657,7 @@ export class Publisher {
 		if (request.updating || requests.get(request.path) !== request) return;
 		requests.delete(request.path);
 		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "advertisement ended" }));
-		this.#lapsed.update((n) => n + 1);
+		this.#lapsed.mutate((paths) => paths.add(request.path));
 	}
 
 	/**
@@ -2702,7 +2809,7 @@ export class Publisher {
 				const timescale = info.timescale ?? undefined;
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
-					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
+					largest,
 					properties: trackProperties(info, msg.propertiesWanted),
 				});
 			} catch (err: unknown) {
@@ -2829,9 +2936,8 @@ interface ServeRange {
 	end?: EndLocation;
 }
 
-// A filter keeps its peer-chosen Object IDs as bigint. Its derived frame selection
-// bound can stop at the model's count ceiling: no object exists at or above it,
-// so clamping either a skip or an exclusive end selects exactly the same frames.
+// Only frame ordinals and stream ranks are numbers. Timed Object IDs and
+// their exclusive filter bounds can exceed the safe integer range.
 function frameBound(object: bigint): number {
 	return object > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(object);
 }
@@ -2842,7 +2948,7 @@ class FetchWriter {
 	readonly #version: IetfVersion;
 	/** The track's Publisher Priority on the wire, which the first object states for all. */
 	readonly #priority: number;
-	#previousObject?: number;
+	#previousObject?: bigint;
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
 		this.stream = stream;
@@ -2853,14 +2959,15 @@ class FetchWriter {
 	/** Write `read` of group `key`, following the prior object of that group, if any. */
 	async object(
 		key: bigint,
-		read: ReadGroupFrame,
+		read: ReadGroupFrame | undefined,
 		stop: AbortSignal,
-		object = read.index,
+		object: bigint,
 		tie?: bigint,
 	): Promise<void> {
-		const chunks = read.chunks;
+		const chunks = read?.chunks;
 		const obj = new FetchFrame({
-			payload: chunks ? undefined : read.frame.payload,
+			groupFin: !read,
+			payload: chunks ? undefined : read?.frame.payload,
 			streamed: chunks?.size || undefined,
 			priority: this.#priority,
 			tie,
@@ -2884,6 +2991,21 @@ class FetchWriter {
 	async end(track: boolean, signal: AbortSignal) {
 		if (this.#previousObject !== undefined && isDraft23(this.#version))
 			await untilAborted(encodeFetchEnd(this.stream, track), signal);
+	}
+}
+
+/**
+ * Wait for `closed`, the finished `stream` settling, until `given` aborts. A stale group gives
+ * up only a stream still holding unacknowledged bytes: a bare FIN holds none, and resetting it
+ * can turn clean EOF into loss, so it keeps waiting unless `cancelled` aborts. Browser
+ * WebTransport cannot prove delivery. Mirrors the Rust `RunFill`.
+ */
+async function untilFin(stream: Writer, closed: Promise<unknown>, given: AbortSignal, cancelled: AbortSignal) {
+	try {
+		await untilAborted(closed, given);
+	} catch (err: unknown) {
+		if (!given.aborted || cancelled.aborted || !(await stream.acknowledged())) throw err;
+		await untilAborted(closed, cancelled);
 	}
 }
 
@@ -3000,10 +3122,10 @@ function rangeGroups(range: ServeRange): Groups {
 /** The slice of one group a subscription's {@link ServeRange} selects. */
 interface GroupSlice {
 	/** Objects dropped from the front; also the first written object's absolute id. */
-	skip: number;
+	skip: bigint;
 
 	/** One past the last object to write, when the filter ends inside this group. */
-	until?: number;
+	until?: bigint;
 }
 
 /** The stream serving a subscription's highest group, as it was opened. */
@@ -3046,8 +3168,8 @@ class TimedIds {
 	}
 
 	/** The lowest ID the next frame can take. */
-	nextMin(): number {
-		return this.#prior === undefined ? 0 : Number(this.#prior) + 1;
+	nextMin(): bigint {
+		return this.#prior === undefined ? 0n : this.#prior + 1n;
 	}
 
 	/**
@@ -3061,6 +3183,15 @@ class TimedIds {
 			});
 		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
 		this.#index++;
+		return this.#assign(dts);
+	}
+
+	/** GROUP_FIN takes the next timestamp ID without advancing the frame ordinal. */
+	finish(end: bigint): { id: bigint; tie?: bigint } {
+		return this.#assign(end);
+	}
+
+	#assign(dts: bigint): { id: bigint; tie?: bigint } {
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
 		return { id, tie: tie > 0n ? tie : undefined };
@@ -3071,6 +3202,14 @@ class TimedIds {
 function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
 	const latest = hooks.latestKey(track);
 	const largest = hooks.objectLargest(track);
+	// A finished group with no frames has just one wire object, GROUP_FIN.
+	if (timescale && latest !== undefined && (!largest || largest.group < latest)) {
+		const end = hooks.wholeEnd(track, latest);
+		if (end !== undefined) {
+			const object = end - latest;
+			return { latest, largest: { group: latest, object }, next: { group: latest, object: object + 1n } };
+		}
+	}
 	if (!largest) return latest === undefined ? {} : { latest, next: { group: latest, object: 0n } };
 
 	const group = largest.group;
@@ -3135,9 +3274,8 @@ function filterRange(filter: Filter.Filter, edge: LiveEdge): ServeRange {
  */
 function groupSlice(range: ServeRange, key: bigint): GroupSlice {
 	return {
-		skip: range.start?.group === key ? frameBound(range.start.object) : 0,
-		until:
-			range.end?.group === key && range.end.object !== undefined ? frameBound(range.end.object + 1n) : undefined,
+		skip: range.start?.group === key ? range.start.object : 0n,
+		until: range.end?.group === key && range.end.object !== undefined ? range.end.object + 1n : undefined,
 	};
 }
 

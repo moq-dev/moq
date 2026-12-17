@@ -587,6 +587,7 @@ fn lite_tracks_interop() {
 			lite::TracksEvent::Removed { kind, name } => format!("-{}", named(kind, &name)),
 			lite::TracksEvent::Finished { kind, name } => format!("~{}", named(kind, &name)),
 			lite::TracksEvent::Synced => "synced".to_string(),
+			lite::TracksEvent::Incomplete => "incomplete".to_string(),
 		});
 	}
 	// The broadcast's end is the JS publisher's FIN, after the last event.
@@ -623,6 +624,8 @@ fn lite_tracks_interop() {
 			kind: crate::broadcast::Kind::Datagrams,
 			name: "video".into(),
 		},
+		lite::TracksEvent::Synced,
+		lite::TracksEvent::Incomplete,
 		lite::TracksEvent::Synced,
 	] {
 		event.encode(&mut w, version).unwrap();

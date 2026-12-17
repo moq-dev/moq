@@ -1,15 +1,14 @@
 //! The rustls cryptography provider native MoQ applications run on.
 //!
-//! [`provider`] returns rustls' process default, installing rind's when none is, so an
-//! application picks its backend (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt, ...) by
-//! installing it with [`rustls::crypto::CryptoProvider::install_default`] before building any
-//! config: once MoQ has read the default, rustls refuses another install. kuic, qmux, and
-//! moq-uring read the same handle, and a QUIC dial must run on its endpoint's: build TLS configs on
-//! [`provider`] or on the endpoint's own handle.
+//! Set [`crate::tls::Listen::provider`] or [`crate::tls::Connect::provider`] to choose a
+//! backend per listener or dialer. Each QUIC endpoint uses the same handle as its TLS config.
+//! The selected backend handles TLS, QUIC packet protection, reset and address-validation
+//! tokens, certificate fingerprints and pinning, and forwarding proofs.
 //!
-//! Everything the transports protect runs on that provider: the TLS handshake, QUIC packet and
-//! header protection, address-validation and stateless reset tokens, certificate fingerprints and
-//! pinning, and the forwarding and mDNS proofs. A few operations stay on rind:
+//! A client sharing a listener's endpoint inherits its provider. Other unset providers
+//! and mDNS proofs use [`provider`], the process default. MoQ installs rind
+//! if none is set. To choose another default, call [`rustls::crypto::CryptoProvider::install_default`]
+//! before the first use. A few operations stay on rind:
 //!
 //! - the QUIC Retry integrity tag, an AES-128-GCM tag under RFC 9001's published key, which
 //!   rustls offers no way to compute on another provider;

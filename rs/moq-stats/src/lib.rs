@@ -54,7 +54,7 @@ pub mod produce;
 mod epoch;
 
 pub use consume::Consumer;
-pub use moq_net::stats::Outcome;
+pub use moq_net::stats::{Histogram, Outcome};
 
 /// Live session outcomes for one label on the node broadcast.
 pub fn outcomes_track(label: impl Into<Path>) -> String {

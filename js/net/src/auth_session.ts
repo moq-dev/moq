@@ -1,22 +1,33 @@
 import { Duration, type Instant, now, sleep, wall, yieldNow } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
 import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
+import { decodeUtf8 } from "./util/utf8.ts";
 
 /** Write a grant's prefixes as a count and each one's text, the encoding both wires' AUTH_OK share. @internal */
 export async function encodePrefixes(w: Writer, prefixes: Path.Prefixes) {
 	await w.u53(prefixes.size);
-	for (const prefix of prefixes) await w.string(prefix.text);
+	for (const prefix of prefixes) {
+		const bytes = new TextEncoder().encode(prefix.text);
+		if (bytes.length > Path.MAX_BYTES) throw new Unsupported("AUTH_OK prefix too long");
+		await w.u53(bytes.length);
+		await w.write(bytes);
+	}
 }
 
 /** Read a grant's prefixes, refusing any that is a wildcard or not a valid path. @internal */
 export async function decodePrefixes(r: Reader): Promise<Path.Prefixes> {
 	const count = await r.u53();
 	const prefixes: Path.Prefix[] = [];
-	for (let i = 0; i < count; i++) prefixes.push(Path.Prefix.parse(await r.string()));
+	for (let i = 0; i < count; i++) {
+		const length = await r.u53();
+		if (length > Path.MAX_BYTES) throw new ProtocolViolation("AUTH_OK prefix too long");
+		prefixes.push(Path.Prefix.parse(decodeUtf8(await r.read(length))));
+	}
 	// Sort and sweep once, so a peer's count costs n log n whatever its shape.
 	return new Path.Prefixes(prefixes);
 }
@@ -382,14 +393,17 @@ export function ending(handle: Handle): Getter<Error | undefined> {
 }
 
 /**
- * A token change: each active moq-transport session built on `handle` carries `token` as its
+ * A token change: the active moq-transport session built on `handle` carries `token` as its
  * session credential from here, unless its dial's URL brought its own.
  *
  * @internal
  */
-export function renewCarried(handle: Handle, token: string | undefined) {
+export function renewCarried(handle: Handle, token: string | undefined, owner?: Pending): boolean {
 	const bytes = token === undefined ? undefined : new TextEncoder().encode(token);
-	for (const session of stateOf(handle).sessions) session.renew(bytes);
+	for (const session of stateOf(handle).sessions) {
+		if (session.renew(bytes, owner)) return true;
+	}
+	return false;
 }
 
 /**
@@ -730,6 +744,7 @@ export class AuthSession {
 	// The session credential this side's moq-transport requests carry, and whether the dial's
 	// URL brought it, which a token change leaves.
 	#carried = new Signal<Uint8Array | undefined>(undefined);
+	#replacement?: Token;
 	#pinned = false;
 
 	// Whoever answers the peer's tokens is decided once, after the task that established
@@ -775,10 +790,18 @@ export class AuthSession {
 	}
 
 	/** A token change: an active session carries `token` from here, unless its URL pinned its own. */
-	renew(token: Uint8Array | undefined): void {
-		if (!this.#requests || this.#pinned || !this.active) return;
-		if (sameBytes(this.#carried.peek(), token)) return;
-		this.#carried.set(token?.length ? token : undefined);
+	renew(token: Uint8Array | undefined, owner?: Pending): boolean {
+		if (!this.#requests || this.#pinned || !this.active) return false;
+		this.#replacement = owner instanceof Token ? owner : undefined;
+		if (!sameBytes(this.#carried.peek(), token)) this.#carried.set(token?.length ? token : undefined);
+		return !!token?.length;
+	}
+
+	/** A token-specific refusal applies only to the exact rotation this request carried. */
+	refusedCarried(token: Uint8Array, code: SessionCode): void {
+		if (this.active && this.#replacement && token === this.#carried.peek()) {
+			this.#state.verdict(this.#replacement, new SessionError(code));
+		}
 	}
 
 	/** Whether the session closed, which ended its tokens without any verdict. */
@@ -1343,6 +1366,7 @@ export async function enforceGrant({
 
 	// Every broadcast admitted so far that is still published.
 	const live = new Set<Path.Valid>();
+	const cursor = new RouteCursor();
 	for (;;) {
 		// After the first answer only new advertisements need judging. A pending
 		// authorization has its own grant waiter.
@@ -1363,13 +1387,18 @@ export async function enforceGrant({
 			return;
 		}
 		if (current) {
-			for (const path of live) {
-				if (!table.has(path)) live.delete(path);
+			const paths = cursor.read(table);
+			if (!paths) {
+				for (const path of live) if (!table.has(path)) live.delete(path);
 			}
 			// The tally mutates in place while ready waits. Admit every covered sibling
 			// against the same grant before yielding to a possible revocation.
 			const pending: Path.Valid[] = [];
-			for (const path of table.keys()) {
+			for (const path of paths ?? table.keys()) {
+				if (!table.has(path)) {
+					live.delete(path);
+					continue;
+				}
 				if (live.has(path)) continue;
 				if (current.matches(path)) live.add(path);
 				else pending.push(path);

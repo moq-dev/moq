@@ -11,6 +11,11 @@ use std::path::PathBuf;
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
+	/// Override the process-default rustls provider for this cluster listener.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub provider: Option<moq_tokio::crypto::Provider>,
+
 	/// Listen for cluster peers over QUIC (UDP) on this address, apart from
 	/// `--listen`. A client presenting no certificate that chains to
 	/// `--cluster-listen-root` is refused at the TLS handshake. Peers reach it
@@ -67,11 +72,19 @@ pub struct Config {
 	pub root: Vec<PathBuf>,
 }
 
+// Like web::Https, these settings only forward the provider to the TLS builder.
+impl std::panic::UnwindSafe for Config {}
+impl std::panic::RefUnwindSafe for Config {}
+
 impl Config {
 	/// Refuse a listener that would serve no identity or admit a client
 	/// without a certificate, and identity settings with no listener to use them.
 	pub(crate) fn check(&self) -> anyhow::Result<()> {
 		if self.bind.is_none() {
+			anyhow::ensure!(
+				self.provider.is_none(),
+				"cluster.listen.provider needs --cluster-listen"
+			);
 			anyhow::ensure!(
 				self.cert.is_empty() && self.key.is_empty() && self.root.is_empty(),
 				"--cluster-listen-cert, --cluster-listen-key, and --cluster-listen-root need --cluster-listen"
@@ -105,6 +118,7 @@ impl Config {
 		listen.preferred_v6 = None;
 		listen.lb = Default::default();
 		let mut tls = moq_tokio::tls::Listen::default();
+		tls.provider = self.provider.clone();
 		tls.cert = self.cert.clone();
 		tls.key = self.key.clone();
 		tls.root = self.root.clone();
@@ -124,6 +138,7 @@ mod tests {
 			cert: vec!["cluster.crt".into()],
 			key: vec!["cluster.key".into()],
 			root: vec!["ca.pem".into()],
+			..Default::default()
 		}
 	}
 
@@ -132,6 +147,14 @@ mod tests {
 	fn check_refuses_a_partial_listener() {
 		listen().check().unwrap();
 		Config::default().check().unwrap();
+		assert!(
+			Config {
+				provider: Some(moq_tokio::crypto::provider()),
+				..Default::default()
+			}
+			.check()
+			.is_err()
+		);
 
 		let refuse = |config: Config, expected: &str| {
 			let error = config.check().expect_err(expected).to_string();
@@ -163,7 +186,11 @@ mod tests {
 		public.version = vec!["moq-lite-06".parse().unwrap()];
 
 		assert!(Config::default().server(&public).is_none());
-		let server = listen().server(&public).unwrap();
+		let mut cluster = listen();
+		let provider = moq_tokio::crypto::provider();
+		cluster.provider = Some(provider.clone());
+		let server = cluster.server(&public).unwrap();
+		assert!(std::sync::Arc::ptr_eq(server.tls.provider.as_ref().unwrap(), &provider));
 		assert_eq!(server.bind, listen().bind);
 		assert_eq!(server.tcp.bind, None);
 		assert_eq!(server.preferred_v4, None);

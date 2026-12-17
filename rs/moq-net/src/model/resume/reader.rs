@@ -35,13 +35,14 @@ pub(super) fn keyed_resolution(
 
 /// A [`Subscriber`]'s state.
 pub(super) struct Reader {
+	pub(super) frontier: Weak<stats::Frontier>,
 	/// The first exclusive end any copy declared, refined by a matching mid-group end. A copy
 	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
 	/// nothing checks that copies agree.
 	pub(super) declared: Option<Position>,
 	/// What keys it in the [`Fold`]s it is folded into, unique within the process.
 	pub(super) id: u64,
-	pub(super) this: Weak<Mutex<Reader>>,
+	pub(super) this: Weak<ReaderLock>,
 	pub(super) route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
 	pub(super) subscription: track::Preferences,
@@ -119,6 +120,22 @@ impl Drop for Reader {
 }
 
 impl Reader {
+	/// Only the serving subscription feeds lag. Backfills and copies still
+	/// draining under a cap no longer describe the live edge.
+	pub(super) fn follow(&mut self, frontier: Option<&Arc<stats::Frontier>>) {
+		let Some(copy) = self.copies.last_mut() else { return };
+		match &mut copy.sub {
+			Sub::Ready(sub) => sub.follow(frontier),
+			Sub::Pending(pending) => {
+				if pending.follow(frontier) {
+					// Register the inner reader now, even when the viewer is blocked
+					// on stream credit. A pending answer attaches it on resolution.
+					let _ = copy.poll_ready(self.groups, &kio::Waiter::noop());
+				}
+			}
+		}
+	}
+
 	pub(super) fn next_id() -> u64 {
 		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 		NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -184,7 +201,7 @@ impl Reader {
 	/// where its copies resolved them.
 	pub(super) fn budget(&mut self) -> Budget {
 		self.window();
-		self.window.budget_of(&self.mirrored.ranges)
+		self.window.budget_of(self.mirrored.ranges())
 	}
 
 	/// The reader's ranges resolved, a live join as the first ready copy to answer for them
@@ -232,7 +249,7 @@ impl Reader {
 				.copied()
 				.zip(sub.resolved_keys(keys.iter().copied()))
 				.filter_map(|(key, resolved)| {
-					let range = mirrored.ranges.get(&key)?;
+					let range = mirrored.ranges().get(&key)?;
 					// A copy asked from above a range's time start says nothing of where it starts:
 					// a backfill asked from below places it; see `backfill_gaps`.
 					if raised(range, floor).is_some() {
@@ -261,7 +278,7 @@ impl Reader {
 		self.window
 			.unsettled()
 			.into_iter()
-			.filter_map(|key| Some((key, raised(self.mirrored.ranges.get(&key)?, floor)?)))
+			.filter_map(|key| Some((key, raised(self.mirrored.ranges().get(&key)?, floor)?)))
 			.collect()
 	}
 
@@ -270,7 +287,7 @@ impl Reader {
 	pub(super) fn resolve(&mut self, resolved: &BTreeMap<u64, Resolved>) {
 		let (mut placed, mut reached) = (Vec::new(), Vec::new());
 		for (&key, &resolved) in resolved {
-			let Some(range) = self.mirrored.ranges.get(&key).copied() else {
+			let Some(range) = self.mirrored.ranges().get(&key).copied() else {
 				continue;
 			};
 			let end = match (range.end, resolved.end) {
@@ -323,7 +340,7 @@ impl Reader {
 				// once they were replaced whole.
 				let keys = match sub.changes(revision) {
 					track::Changes::Keys(keys) => Some(keys),
-					track::Changes::Overflowed => Some(sub.differ(&mirrored.ranges, &mirrored.joining)),
+					track::Changes::Overflowed => Some(sub.differ(mirrored.ranges(), &mirrored.joining)),
 					track::Changes::Restated => None,
 				};
 				let ranges = match keys {
@@ -356,11 +373,11 @@ impl Reader {
 						let Some((range, _)) = range else {
 							return true;
 						};
-						let old = self.mirrored.ranges.get(key);
+						let old = self.mirrored.ranges().get(key);
 						if old.is_none_or(|old| old == range || old.with_policy(range.policy()) != *range) {
 							return true;
 						}
-						self.mirrored.ranges.insert(*key, *range);
+						self.mirrored.retune(*key, *range);
 						retuned.insert(*key);
 						false
 					});
@@ -399,7 +416,7 @@ impl Reader {
 								keys.extend(added);
 								keys
 							}
-							Some(Resumed::Route) => self.mirrored.ranges.keys().copied().collect(),
+							Some(Resumed::Route) => self.mirrored.ranges().keys().copied().collect(),
 							None => added.collect(),
 						}));
 					}
@@ -410,16 +427,14 @@ impl Reader {
 				}
 				Some(Err(ranges)) => {
 					let mirrored = &mut self.mirrored;
-					mirrored.ranges.clear();
-					// Only bounds memory: every read of an entry goes by a key of `ranges`.
-					mirrored.joining.clear();
+					mirrored.clear();
 					for (key, (range, since)) in ranges {
 						mirrored.insert(key, range, since);
 					}
 					self.window.replace(mirrored_window(&self.mirrored));
 					// The serving copy's resume point may cut off groups the new ranges cover,
 					// judged by the reader's window.
-					self.resumed = Some(Resumed::Ranges(self.mirrored.ranges.keys().copied().collect()));
+					self.resumed = Some(Resumed::Ranges(self.mirrored.ranges().keys().copied().collect()));
 					Change::All
 				}
 			};
@@ -474,10 +489,20 @@ impl Reader {
 		self.drops = RangeMap::new();
 		self.received = RangeSet::new();
 		self.received_checked = None;
-		let Some(track) = serving else { return };
-		if self.copies.last().is_some_and(|copy| copy.generation == generation) {
+		if serving.is_some() && self.copies.last().is_some_and(|copy| copy.generation == generation) {
 			return;
 		}
+		let frontier = self.frontier.upgrade();
+		if frontier.is_some() {
+			// Stop listening to switches on a copy that may keep draining.
+			self.follow(None);
+		}
+		let Some(track) = serving else {
+			if let Some(frontier) = frontier {
+				frontier.follow(None);
+			}
+			return;
+		};
 		// Where the reader placed its ranges, which the new copy's floor raises. Never the serving
 		// copy's own resolution: its floor or cap clamped what it was asked, so a range wholly
 		// below its floor resolves empty there, which would empty the new copy's range too, and a
@@ -545,7 +570,7 @@ impl Reader {
 			}
 			copy.resolved = resolved;
 			match resume == copy.resume && !capped {
-				true => copy.send(&self.mirrored, self.mirrored.ranges.keys().copied()),
+				true => copy.send(&self.mirrored, self.mirrored.ranges().keys().copied()),
 				// An edit carries no resume nor cap, so a new one is asked whole.
 				false => {
 					copy.resume = resume;
@@ -553,6 +578,9 @@ impl Reader {
 				}
 			}
 			self.copies.push(copy);
+			if let Some(frontier) = frontier {
+				self.follow(Some(&frontier));
+			}
 			return;
 		}
 		let floor = boundary;
@@ -584,6 +612,9 @@ impl Reader {
 		};
 		copy.reading(self.front(), self.groups);
 		self.copies.push(copy);
+		if let Some(frontier) = frontier {
+			self.follow(Some(&frontier));
+		}
 		self.learn_end(None);
 	}
 
@@ -1229,7 +1260,7 @@ impl Reader {
 			news: None,
 			recovering: false,
 			judged: false,
-			priority: track::Policy::of(self.mirrored.ranges.values()).priority,
+			priority: self.mirrored.policy().priority,
 			attempts: None,
 			excusing: false,
 			live: Arc::default(),
@@ -1336,7 +1367,7 @@ impl Reader {
 		let groups = self.groups;
 		let widest = self.mirrored.widest();
 		let floor = if ordered { delivered.floor() } else { 0 };
-		let ascending = ordered || track::Policy::of(self.mirrored.ranges.values()).order == track::Order::Ascending;
+		let ascending = ordered || self.mirrored.policy().order == track::Order::Ascending;
 		let mut first: Option<Candidate> = None;
 		let mut held = false;
 		// The fills whose read waits on their route this pass: see [`Self::fill_owes_below`].
@@ -2268,7 +2299,7 @@ impl Reader {
 			copy.resolved = resolved;
 			// Widened past the group it stopped partway through, which it now fills whole.
 			match copy.cap.take() {
-				None => copy.send(&self.mirrored, self.mirrored.ranges.keys().copied()),
+				None => copy.send(&self.mirrored, self.mirrored.ranges().keys().copied()),
 				Some(_) => copy.ask_whole(&self.mirrored),
 			}
 			return;
@@ -2394,7 +2425,7 @@ impl Reader {
 		if owed.len() < raised.len() {
 			let mut placed = BTreeMap::new();
 			for (key, start) in raised.iter().filter(|(key, _)| !owed.contains_key(key)) {
-				let end = self.mirrored.ranges[key].end.and_then(|end| end.checked_add(1));
+				let end = self.mirrored.ranges()[key].end.and_then(|end| end.checked_add(1));
 				let at = Resolved {
 					start: *start,
 					end,
@@ -2425,7 +2456,7 @@ impl Reader {
 			Resumed::Route => floor,
 			// Retired since, so nothing new is covered: only an owed raised start is asked.
 			Resumed::Ranges(keys) => (keys.iter())
-				.filter_map(|key| self.mirrored.ranges.get(key))
+				.filter_map(|key| self.mirrored.ranges().get(key))
 				.filter_map(|range| range.time().or(floor))
 				.min(),
 		}
@@ -2467,7 +2498,7 @@ impl Reader {
 		// places it, and the group holding it is read once the floor lets it.
 		if let Some(start) = lowest.into_iter().chain(owed.into_values()).min() {
 			// The group holding a time start at or past where it is asked from may lie under it.
-			let raised = (self.mirrored.ranges.values())
+			let raised = (self.mirrored.ranges().values())
 				.any(|range| range.time().is_some_and(|time| start <= time && time < resumed));
 			self.backfill(start..resumed, raised, delivered);
 		}

@@ -205,7 +205,13 @@ impl Session {
 	pub(crate) fn new<T: Transport>(mut transport: T, side: Side, config: Config) -> Result<(Self, Driver<T>), Error> {
 		let conn = mux::Connection::new(config.to_mux()?, side, kio::clock::now());
 		transport.bind(&config);
-		let socket = match transport.socket_stats() {
+		let stats = transport.socket_stats();
+		// Credit is always tracked. Probe once because even a socket with RTT may lack byte totals.
+		let wire = match stats.as_ref().and_then(|stats| stats.bytes()) {
+			Some(_) => net::Wire::new(),
+			None => net::Wire::without_bytes(),
+		};
+		let socket = match stats {
 			Some(stats) => Socket::Live(stats),
 			None => Socket::Released { rtt: None, rate: None },
 		};
@@ -218,7 +224,7 @@ impl Session {
 				closed: None,
 				closed_waiters: kio::WaiterList::new(),
 			}),
-			wire: net::Wire::new(),
+			wire,
 			address: transport.address(),
 		});
 		let session = Self {

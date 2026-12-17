@@ -688,6 +688,8 @@ function holdNextAnswer(transport: MockTransport): { arm(): void; release(): voi
 // Datagrams held for a track still awaiting its answer, more than are held at once, don't hold
 // up an answered track's last datagram, which its end, arriving with it, would otherwise drop.
 test("lite-07: an unanswered track's datagrams don't delay another track's last", async () => {
+	// Held still, so a slow host never ages the burst past MAX_AGE before the publisher sends it.
+	using _clock = manual();
 	const source = new Origin();
 	const publication = source.route(path, { hidden: true });
 	const b = defined(publication.broadcast.createDatagrams("b"));

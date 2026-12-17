@@ -1,7 +1,7 @@
 use super::*;
 
 /// Cache eviction order, per-track byte debt, departure markers, reader eviction inboxes,
-/// evicted-group tracking, and unresolved cut spans.
+/// and unresolved cut spans.
 #[derive(Default)]
 pub(super) struct Eviction {
 	/// Eviction order under memory pressure as (key, stamp): every cached
@@ -17,11 +17,6 @@ pub(super) struct Eviction {
 	/// track's own oldest groups. Per track, so eviction lands proportionally to
 	/// what each track writes and never touches another track's cache.
 	pub(super) debt: u64,
-	/// The key and start of the highest-key group that left the cache holding a
-	/// checked start (see [`group::Origin::Bound`]). Eviction is not a key prefix, so a
-	/// group above it is checked against it as well as its cached neighbors; one at or below
-	/// it may have lost its lower bound. One entry, so nothing grows with the cache.
-	pub(super) evicted: Option<(u64, Timestamp)>,
 	/// The keys from the lowest through the highest whose live copy was given up unfinished
 	/// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
 	/// outcome to the track's own abort or drop, as the slot would have had it stayed. A key

@@ -3,13 +3,11 @@
 //! Nothing is encoded until someone asks, via the two demand paths moq-net
 //! exposes on the output track:
 //!
-//! - Any demand (`used`), including a fetch, starts a live loop that subscribes
-//!   to the source track (mirroring the aggregate subscription) and transcodes
-//!   group for group until the track goes `unused` again. The group open at
-//!   that point is finished first, so a later reader of that sequence gets the
-//!   whole group rather than an aborted one. For audio and budgeted video only a
-//!   subscriber reaching the live edge counts, so a fetch never holds a session
-//!   its own encode then waits behind.
+//! - A subscription reaching the live edge starts the shared source decode
+//!   and a live encoder for this rung. Once the last such subscriber leaves,
+//!   the encoder rides out any linger and finishes the open group for later
+//!   readers unless it stalls. Retirement and shutdown cancel linger.
+//!   Queries, fetches and past-only subscriptions never keep this loop live.
 //! - A fetch of a specific group (`requested_fill`) fetches that same group
 //!   from the source and transcodes just that group with a fresh encoder. A
 //!   reader's time start fetches the source group containing that time, which
@@ -28,6 +26,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use hang::catalog::VideoConfig;
@@ -47,12 +46,16 @@ use crate::feed::{Feed, Item};
 /// nodes is the fleet's concern; this is the local backstop.
 const MAX_CONCURRENT_FETCHES: usize = 4;
 
+/// Give an unwatched group a full encoder keyframe interval without a decoded
+/// frame before giving up its tail. A long group making progress can finish.
+const GROUP_STALL: Duration = Duration::from_secs(8);
+
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
 ///
-/// Retiring drops the track at the next group boundary rather than dropping the
-/// task mid-group, so a subscriber reads out the group it is in. It drops rather
-/// than finishes because only a source finish ends a rung for good (see [`serve`]).
+/// Active subscribers read out the open group on retirement. A rung lingering
+/// without live demand stops immediately, even if its source is paused mid-group.
+/// Only a source finish ends a rung for good (see [`serve`]).
 /// A reader still wanting the track asks for it again, and the ladder refuses the
 /// retired name with [`moq_net::StreamError::NotFound`], so a reader (an HLS
 /// segment, say) answers it as missing rather than as a failure. One that already spent
@@ -92,6 +95,8 @@ impl Retire {
 #[derive(Clone)]
 pub(crate) struct Rung<M: Media = Video> {
 	pub media: M,
+	/// How long to keep this session running after demand disappears.
+	pub linger: Duration,
 	/// The source media track's name, looked up per group fetch rather than held:
 	/// a held track handle is interest in the source all the way to its publisher,
 	/// and an idle rung has none.
@@ -277,14 +282,14 @@ pub(crate) fn serve<M: Media>(
 	let claims = dynamic.clone();
 	// In the source's timescale, so each output group has its source group's key.
 	let info = hang::container::track_info(M::PRIORITY).with_timescale(rung.scale);
-	let mut producer = request.accept(info);
+	let producer = request.accept(info);
 	async move {
 		let (finished, mut finishing) = tokio::sync::watch::channel(false);
 
 		let live = async {
 			// Released as the live path ends, so it holds admission open no longer than that.
 			let claims = claims;
-			let result = live(&rung, &mut producer, &claims).await;
+			let result = live(&rung, &producer, &claims).await;
 			let _ = finished.send(true);
 			result
 		};
@@ -312,7 +317,7 @@ pub(crate) fn serve<M: Media>(
 	}
 }
 
-/// Wait until some subscriber wants the track, or none does, returning at once if
+/// Wait until the track has demand, or none, returning at once if
 /// that already holds. A fresh clone reports the current value first, so a
 /// change seen through [`moq_net::track::Demand::wanted`] instead is never missed.
 pub(crate) async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) -> moq_net::Result<()> {
@@ -321,58 +326,22 @@ pub(crate) async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) 
 	Ok(())
 }
 
-/// Who keeps the live path running: any demand on the track, or under a session budget
-/// only a subscriber that reaches the live edge. A fetch is demand too, and so is a
-/// subscription over past groups only, which a lite-07 relay sends for a run of fills: a
-/// live encode either started would hold the serving session its fills then wait behind.
-struct Want {
-	demand: moq_net::track::Demand,
-	/// The track, watched for subscribers that reach the live edge, when a budget is set.
-	subscribers: Option<moq_net::track::Producer>,
-}
-
-impl Want {
-	fn new<M: Media>(rung: &Rung<M>, producer: &moq_net::track::Producer) -> Self {
-		Self {
-			demand: producer.demand(),
-			subscribers: rung
-				.media
-				.sessions()
-				.is_none_or(crate::Sessions::is_set)
-				.then(|| producer.clone()),
-		}
+/// Wait for a subscription reaching the live edge to appear or disappear.
+/// The edge only advances, so it cannot turn history into live demand. The
+/// live loop rechecks demand on each new group for ranges the edge passes.
+async fn until_live(track: &moq_net::track::Producer, wanted: bool, edge: Option<u64>) -> moq_net::Result<()> {
+	// Read through the change cursor alone so no change after a read is missed.
+	// The accepted track's cursor is untouched, so its clone starts at no subscriber.
+	let mut cursor = track.clone();
+	let mut subscription = None;
+	let noop = kio::Waiter::noop();
+	while let std::task::Poll::Ready(changed) = cursor.poll_subscription_changed(&noop) {
+		subscription = changed?;
 	}
-
-	/// Whether the live path is wanted now, with `edge` the newest source group it has seen.
-	fn now(&self, edge: Option<u64>) -> bool {
-		match &self.subscribers {
-			Some(track) => track.subscription().is_some_and(|sub| reaches_live(&sub, edge)),
-			None => self.demand.wanted(),
-		}
+	while subscription.as_ref().is_some_and(|sub| reaches_live(sub, edge)) != wanted {
+		subscription = cursor.subscription_changed().await?;
 	}
-
-	/// Wait until the live path is wanted, or not, returning at once if that already holds.
-	///
-	/// Under a budget it wakes on subscription changes, not on the edge moving. The edge only
-	/// grows, which never makes a subscription reach it, and the live loop checks [`Self::now`]
-	/// on every item for one the edge has passed.
-	async fn until(&self, wanted: bool, edge: Option<u64>) -> moq_net::Result<()> {
-		let Some(track) = &self.subscribers else {
-			return until_wanted(&self.demand, wanted).await;
-		};
-		// Read through the change cursor alone, so a change after any read is reported. A clone
-		// copies it, and nothing polls the accepted track's, so it starts at no subscriber.
-		let mut cursor = track.clone();
-		let mut subscription = None;
-		let noop = kio::Waiter::noop();
-		while let std::task::Poll::Ready(changed) = cursor.poll_subscription_changed(&noop) {
-			subscription = changed?;
-		}
-		while subscription.as_ref().is_some_and(|sub| reaches_live(sub, edge)) != wanted {
-			subscription = cursor.subscription_changed().await?;
-		}
-		Ok(())
-	}
+	Ok(())
 }
 
 /// Whether `subscription` reaches the live edge, the newest source group `edge`: some range is
@@ -392,11 +361,60 @@ fn reaches_live(subscription: &moq_net::track::Subscription, edge: Option<u64>) 
 	})
 }
 
+/// A session can resume even after expiry, until it finishes the open group.
+/// Retirement alone makes that boundary final.
+enum Phase {
+	Active,
+	Lingering(Box<kio::clock::Sleep>),
+	Leaving(Box<kio::clock::Sleep>),
+	Retiring(Box<kio::clock::Sleep>),
+}
+
+impl Phase {
+	fn update(&mut self, wanted: bool, linger: Duration) {
+		match (&*self, wanted) {
+			(Self::Retiring(_), _) => {}
+			(_, true) => *self = Self::Active,
+			(Self::Active, false) if linger.is_zero() => {
+				*self = Self::Leaving(Box::new(kio::clock::sleep(GROUP_STALL)))
+			}
+			(Self::Active, false) => *self = Self::Lingering(Box::new(kio::clock::sleep(linger))),
+			// Neither another frame nor a new group extends linger.
+			_ => {}
+		}
+	}
+
+	async fn expired(&mut self, current: Option<&Writing>, producer: &moq_net::track::Producer, edge: Option<u64>) {
+		match self {
+			Self::Active => return std::future::pending().await,
+			Self::Lingering(timer) => return timer.await,
+			Self::Leaving(timer) | Self::Retiring(timer) => timer.await,
+		}
+		// A retired rung no longer resumes, but its live viewers still get the tail.
+		if matches!(self, Self::Retiring(_)) {
+			let _ = until_live(producer, false, edge).await;
+		}
+		// A reader can keep the open group after dropping its subscription.
+		if let Some(group) = current.and_then(|writing| writing.0.as_ref()) {
+			let mut demand = group.demand();
+			while demand.wanted_changed().await.unwrap_or(false) {}
+		}
+	}
+
+	fn stopping(&self) -> bool {
+		matches!(self, Self::Leaving(_) | Self::Retiring(_))
+	}
+
+	/// An idle session can wait for demand again. A retired rung cannot.
+	fn at_boundary(&self) -> Option<Ended> {
+		matches!(self, Self::Retiring(_)).then_some(Ended::Retired)
+	}
+}
+
 /// The live path: wait for demand, attach to the shared decode [`Feed`], and
-/// encode its frames group for group until demand goes away. The heavy lifting
-/// (subscription, decode) is shared with every other active rung of this
-/// source; only the per-rung resize and encode are this rung's, and both run on
-/// its encoder's thread.
+/// encode its frames group for group until demand and any idle linger end.
+/// All active rungs share the source subscription and decode. Each video
+/// rung resizes and encodes on its own encoder thread.
 ///
 /// Reports how it ended rather than ending the track: [`serve`] owns that, once
 /// the fetches in flight can no longer add a group.
@@ -405,37 +423,24 @@ fn reaches_live(subscription: &moq_net::track::Subscription, edge: Option<u64>) 
 /// produced a group above the one this path reaches.
 async fn live<M: Media>(
 	rung: &Rung<M>,
-	producer: &mut moq_net::track::Producer,
+	producer: &moq_net::track::Producer,
 	claims: &moq_net::track::Requests,
 ) -> Result<Ended, Error> {
-	let want = Want::new(rung, producer);
+	let live_wanted = |edge| producer.subscription().is_some_and(|sub| reaches_live(&sub, edge));
 	// The newest source group this rung has seen start, which a subscription has to reach.
 	let mut edge = None;
 	let mut retire = rung.retire.clone();
 	let mut ending = rung.ending.clone();
-	// Set once the ladder retires this rung. The track ends at the next group
-	// boundary rather than mid-group, so the last thing a subscriber gets is a
-	// complete group.
-	let mut retiring = false;
 
 	loop {
-		if retiring {
-			return Ok(Ended::Retired);
-		}
-
 		tokio::select! {
-			wanted = want.until(true, edge) => if wanted.is_err() {
+			wanted = until_live(producer, true, edge) => if wanted.is_err() {
 				// The output track closed; nothing more to serve.
 				return Ok(Ended::Unfinished);
 			},
 			// A broadcast end carries no error; stop the idle rung.
 			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
-			() = retire.fired() => {
-				// Retired while idle, which is the common case: the ladder is
-				// resized long before anyone asks for the rung it dropped.
-				retiring = true;
-				continue;
-			}
+			() = retire.fired() => return Ok(Ended::Retired),
 			() = ending.fired() => return Ok(Ended::Unfinished),
 		}
 
@@ -444,17 +449,14 @@ async fn live<M: Media>(
 		// a closing broadcast gives up the wait.
 		let session = tokio::select! {
 			session = async { match rung.media.sessions() { Some(budget) => budget.serve().await, None => None } } => session,
-			unused = want.until(false, edge) => {
+			unused = until_live(producer, false, edge) => {
 				if unused.is_err() {
 					return Ok(Ended::Unfinished);
 				}
 				continue;
 			}
 			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
-			() = retire.fired() => {
-				retiring = true;
-				continue;
-			}
+			() = retire.fired() => return Ok(Ended::Retired),
 			// Before attaching a new feed: a source ending may never end the wait for a session.
 			() = ending.fired() => return Ok(Ended::Unfinished),
 		};
@@ -471,58 +473,47 @@ async fn live<M: Media>(
 			session: rung.media.start(session)?,
 			current: None,
 		};
-		// Set while demand is gone but a group is still open. A group name always
-		// means the same content, so the group is finished for whoever reads that
-		// sequence later instead of aborted, and the session ends at its boundary.
-		let mut leaving = false;
-
-		'session: loop {
+		let mut phase = Phase::Active;
+		let ended = 'session: loop {
+			if phase.stopping() && live.current.is_none() {
+				break 'session phase.at_boundary();
+			}
+			let active = matches!(phase, Phase::Active);
+			let lingering = matches!(phase, Phase::Lingering(_));
+			let retiring = matches!(phase, Phase::Retiring(_));
 			let item = tokio::select! {
-				item = listener.recv() => item,
-				unused = want.until(false, edge), if !leaving => {
-					if unused.is_ok() && live.current.is_some() {
-						leaving = true;
-						continue;
+				// A queued group must not get ahead of a ready expiry. Give a
+				// returning viewer first chance to keep the existing session.
+				biased;
+				changed = until_live(producer, !active, edge), if !retiring => {
+					if changed.is_err() {
+						break 'session Some(Ended::Unfinished);
 					}
-					// Between groups, or the track closed: nothing to finish.
-					if let Some(output) = live.current.take() {
-						output.abort();
-					}
-					break 'session;
-				}
-				used = want.until(true, edge), if leaving => {
-					if used.is_ok() {
-						// Back before the group ended: carry on as if never gone.
-						leaving = false;
-						continue;
-					}
-					// The track closed under the group.
-					if let Some(output) = live.current.take() {
-						output.abort();
-					}
-					break 'session;
-				}
-				() = retire.fired(), if !retiring => {
-					retiring = true;
-					// Mid-group: ride it out and end the track when it closes.
-					// Nothing new is opened, so this costs at most one group.
-					if live.current.is_none() {
-						break 'session;
-					}
+					phase.update(!active, rung.linger);
 					continue;
 				}
+				_ = producer.closed(), if !active => break 'session Some(Ended::Unfinished),
+				() = retire.fired(), if !retiring => {
+					phase = match phase {
+						Phase::Lingering(_) => break 'session Some(Ended::Retired),
+						Phase::Leaving(timer) => Phase::Retiring(timer),
+						_ => Phase::Retiring(Box::new(kio::clock::sleep(GROUP_STALL))),
+					};
+					continue;
+				}
+				// Active viewers still drain a finishing source through Item::Finished.
+				() = ending.fired(), if lingering => break 'session Some(Ended::Unfinished),
+				() = rung.broadcast.closed(), if lingering => break 'session Some(Ended::Unfinished),
+				() = phase.expired(live.current.as_ref(), producer, edge) => {
+					let Phase::Lingering(mut timer) = phase else {
+						break 'session phase.at_boundary();
+					};
+					timer.reset(timer.deadline().saturating_add(GROUP_STALL));
+					phase = Phase::Leaving(timer);
+					continue;
+				}
+				item = listener.recv() => item,
 			};
-
-			// A subscription over past groups only reaches no group from here on, so it
-			// leaves before opening this one rather than holding the session through it.
-			if let Some(Item::Group(sequence)) = &item {
-				edge = edge.max(Some(*sequence));
-			}
-			// Demand can change without the `unused` or `used` branch seeing it,
-			// when the select picked this item instead. A returning viewer keeps
-			// the session rather than missing the next group while a new one
-			// attaches, and a departed one never opens another group.
-			leaving = !want.now(edge);
 
 			let Some(item) = item else {
 				// A failed feed abandons only the group in progress. Audio may
@@ -530,28 +521,44 @@ async fn live<M: Media>(
 				M::item(&mut live, Item::Lost).await?;
 				return Ok(Ended::Unfinished);
 			};
+			// Advancing the edge can leave a bounded subscription behind even
+			// though no subscription changed.
+			if let Item::Group(sequence) = &item {
+				edge = edge.max(Some(*sequence));
+				phase.update(live_wanted(edge), rung.linger);
+				if phase.stopping() {
+					break 'session phase.at_boundary();
+				}
+			}
 			if let Item::Skip(groups) = &item {
 				claims.skip_groups(groups.clone());
 			}
+			let frame = matches!(item, Item::Frame { .. });
 			let opening = matches!(item, Item::Group(_));
-			if opening && (retiring || leaving) {
-				if let Some(output) = live.current.take() {
-					output.abort();
-				}
-				break 'session;
-			}
 			let finished = matches!(item, Item::Finished);
 			M::item(&mut live, item).await?;
+			if frame && let Phase::Leaving(timer) | Phase::Retiring(timer) = &mut phase {
+				timer.reset(kio::clock::now().saturating_add(GROUP_STALL));
+			}
 			if finished {
 				return Ok(Ended::Finished);
 			}
 			// A video cut may have awaited its encoder while the last viewer
 			// left. Before the first frame there is still nothing to finish.
-			if (opening || live.current.is_none()) && (retiring || !want.now(edge)) {
-				break 'session;
+			if opening || live.current.is_none() {
+				phase.update(live_wanted(edge), rung.linger);
+				if phase.stopping() {
+					break 'session phase.at_boundary();
+				}
 			}
+		};
+		if let Some(output) = live.current.take() {
+			output.abort();
 		}
 		M::item(&mut live, Item::Finished).await?;
+		if let Some(ended) = ended {
+			return Ok(ended);
+		}
 		// listener and encoder drop here, releasing the shared decode session
 		// (when this was the last rung) and the encoder.
 	}
@@ -820,8 +827,8 @@ async fn locate(
 			Err(err) => Err(err),
 		};
 	}
-	// The newest group from the floor answers the time even when it ended whole before it: the
-	// reader then starts at its End. Only none there says nothing starts from the floor through it.
+	// FillGroups places a pause by accepting the preceding group and finishing it at
+	// its End. A bounded lookup of End - 1 supplies that group without a new fill API.
 	let found = newest(track, fill.floor(), sequence, fill.priority()).await?;
 	Ok(found.map(|(group, placing)| (group.start, group, Some(placing))))
 }
@@ -829,11 +836,7 @@ async fn locate(
 /// The newest source group starting from `from` through `time`, with the read holding it: the
 /// group containing `time` when one does.
 ///
-/// Otherwise, as when that group ended whole before `time`, a read of the span newest first
-/// names a candidate, all but always the group wanted, and a read in key order from it through
-/// `time` proves nothing newer starts before `time`. Arrival order is not key order, so the
-/// candidate alone could name an older group, but reading from it costs only what lies past it,
-/// rather than the span's whole history.
+/// In a pause the floor names the preceding group's exclusive End.
 async fn newest(
 	track: &moq_net::track::Consumer,
 	from: u64,
@@ -842,11 +845,28 @@ async fn newest(
 ) -> moq_net::Result<Option<(moq_net::group::Consumer, moq_net::track::Ordered)>> {
 	use moq_net::track::{Order, Range, Start, Subscription};
 
-	if let Some((group, read)) = containing(track, time, priority).await?
-		&& group.start <= time
-	{
-		return Ok((group.start >= from).then_some((group, read)));
+	let (group, read) = containing(track, time, priority).await?;
+	if let Some(group) = group {
+		return Ok((from..=time).contains(&group.start).then_some((group, read)));
 	}
+	if let Some(end) = read.floor() {
+		if end <= from {
+			return Ok(None);
+		}
+		// A key-only source or an unplaced time can also name the time itself. Never
+		// recurse: the second read may land in the same pause, or the group may be gone.
+		if end <= time {
+			let (group, placing) = containing(track, end - 1, priority).await?;
+			if let Some(group) = group {
+				return Ok((from..end).contains(&group.start).then_some((group, placing)));
+			}
+		}
+	}
+	drop(read);
+
+	// No usable placement (older wire or a lost predecessor). In particular a descending
+	// fill must not drop the whole span on a miss at one key. Verify the newest available
+	// candidate in key order, since arrival order alone cannot establish it.
 	let span = |from: u64, order: Order| {
 		Subscription::default().with_ranges([Range::from(Start::Time(from))
 			.with_end(time)
@@ -879,12 +899,12 @@ async fn newest(
 
 /// The source group containing `time`, placed as any reader of the source places it: the newest
 /// starting at or before it, unless that group ended whole before it. Returned with the read
-/// holding it, or `None` when no group contains the time.
+/// holding it, whose floor also places a pause when no group contains the time.
 async fn containing(
 	track: &moq_net::track::Consumer,
 	time: u64,
 	priority: i8,
-) -> moq_net::Result<Option<(moq_net::group::Consumer, moq_net::track::Ordered)>> {
+) -> moq_net::Result<(Option<moq_net::group::Consumer>, moq_net::track::Ordered)> {
 	use moq_net::track::{Order, Range, Start, Subscription};
 
 	let subscription = Subscription::default().with_ranges([Range::from(Start::Time(time))
@@ -892,7 +912,7 @@ async fn containing(
 		.with_priority(priority)
 		.with_order(Order::Ascending)]);
 	let mut read = track.subscribe(subscription).await?.ordered();
-	Ok(read.next_group().await?.map(|group| (group, read)))
+	Ok((read.next_group().await?, read))
 }
 
 /// Drop the run of output groups around `sequence`, which the source doesn't have, up to the
@@ -903,8 +923,8 @@ async fn containing(
 /// finds the groups around the miss instead, and the span between them is dropped at once.
 /// Ascending, the read starts at the group containing the miss, already answered, and goes on to
 /// the next one. Descending, it looks up only the newest source group below the miss, which
-/// reads up from the fill's first group only when no group contains the key below the miss, as
-/// when that group ended whole before it.
+/// a pause places by the preceding End. Only a missing placement or predecessor needs
+/// the older span read.
 ///
 /// The miss itself is dropped first. A source holding no group at all resolves no time until it
 /// holds one, as it would for any reader of it, so the lookup for the rest then waits for the

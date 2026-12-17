@@ -239,7 +239,7 @@ impl<P: Copy> PacketBuilder<P> {
 			ecn: p.data.sending_ecn && !sent.off_path,
 		};
 
-		p.data.sent(exact_number, packet, &mut p.spaces[space_id]);
+		p.sent(space_id, exact_number, packet);
 		p.stats.sent_packets += 1;
 		if size != 0 {
 			if ack_eliciting {

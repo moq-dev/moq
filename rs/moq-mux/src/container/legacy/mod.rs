@@ -50,25 +50,6 @@ impl Container for Wire {
 		self.0
 	}
 
-	fn finish_group(
-		&self,
-		group: &mut crate::container::Writer<'_>,
-		end: Option<moq_net::Timestamp>,
-	) -> Result<(), Self::Error> {
-		if self.0 == Kind::Video
-			&& let Some(timestamp) = end
-		{
-			Self::write_frame(
-				group,
-				hang::container::Frame {
-					timestamp,
-					payload: bytes::Bytes::new(),
-				},
-			)?;
-		}
-		Ok(())
-	}
-
 	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		for frame in frames {
 			let hang_frame = hang::container::Frame {

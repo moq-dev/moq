@@ -1,6 +1,6 @@
 //! A data plane over the multicast prototype ([`MultiSim`]), to measure how a relay
 //! learns that a neighbour already has demand for a broadcast
-//! (`quest/m3/cache-routing/select.md`). Nothing here ships; `warmth.rs` holds the
+//! (`quest/0.23/cache-routing/select.md`). Nothing here ships; `warmth.rs` holds the
 //! shapes, the pins, and the tables.
 //!
 //! A relay has demand for a broadcast while it has a reader or a neighbour's payload

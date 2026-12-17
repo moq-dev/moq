@@ -316,6 +316,11 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
+		Self::prepare(catalog, options)?.subscribe(binding, name).await
+	}
+
+	/// Open the decoder before requesting the rendition's broadcast.
+	pub fn prepare(catalog: &hang::catalog::AudioConfig, options: Options) -> Result<Prepared<'_>, Error> {
 		// Only a codec, layout, or description the decoder refuses is a capability refusal.
 		// Codec faults and conditions learned from the subscription, such as retention,
 		// keep their original errors.
@@ -335,6 +340,38 @@ impl Consumer {
 			return Err(Error::Unsupported("output sample rate must be > 0".into()));
 		}
 
+		Ok(Prepared {
+			catalog,
+			options,
+			decoder,
+			sample_rate,
+			layout,
+			remix,
+		})
+	}
+}
+
+/// An open decoder ready to subscribe to its catalog rendition.
+pub struct Prepared<'a> {
+	catalog: &'a hang::catalog::AudioConfig,
+	options: Options,
+	decoder: Decoder,
+	sample_rate: u32,
+	layout: Layout,
+	remix: Option<Remix>,
+}
+
+impl Prepared<'_> {
+	/// Subscribe through the resolved binding, reusing the open decoder.
+	pub async fn subscribe(self, binding: &moq_mux::Binding, name: impl Into<String>) -> Result<Consumer, Error> {
+		let Self {
+			catalog,
+			options,
+			decoder,
+			sample_rate,
+			layout,
+			remix,
+		} = self;
 		let name = name.into();
 		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
 		let delay = options.delay.min.unwrap_or_default();
@@ -392,7 +429,7 @@ impl Consumer {
 		// the max delay alone.
 		let track = playout.consumer(track, container);
 
-		Ok(Self {
+		Ok(Consumer {
 			target,
 			stated,
 			decoder,
@@ -433,7 +470,9 @@ impl Consumer {
 			rejecting: false,
 		})
 	}
+}
 
+impl Consumer {
 	/// The decoder backend name in use, e.g. `"libopus"`, `"symphonia"`, or `"mediafoundation"`.
 	pub fn name(&self) -> &str {
 		self.decoder.name()

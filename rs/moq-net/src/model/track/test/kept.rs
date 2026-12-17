@@ -495,3 +495,64 @@ fn a_pinned_growing_live_edge_keeps_its_frames() {
 	}
 	drop((pin, group, next));
 }
+
+/// The first slot is already pinned. Its payload must count on commit, before any
+/// further write or reader movement gives the window another chance to sample it.
+#[test]
+fn unread_window_first_frame() {
+	for payload in [b"".as_slice(), b"payload"] {
+		for mode in 0..3 {
+			let (producer, pool) = pooled_producer(1 << 20);
+			let _requests = producer.requests().partial_groups();
+			let mut live = producer.append_next().unwrap();
+			let _reader = live.consume();
+			let fixed = pool.pinned();
+			let timestamp = live.key_time();
+			match mode {
+				0 => live.write_frame(Frame::new(timestamp, payload)).unwrap(),
+				1 => live.write_batch(&[Frame::new(timestamp, payload)]).unwrap(),
+				_ => {
+					let mut frame = live
+						.create_frame(frame::Info {
+							timestamp,
+							size: payload.len() as u64,
+						})
+						.unwrap();
+					frame.write_deferred(payload).unwrap();
+					live = frame.finish().unwrap();
+				}
+			}
+			assert_eq!(pool.pinned(), fixed + payload.len() as u64, "mode {mode}");
+			drop(live);
+		}
+	}
+}
+
+/// A conservative slot cost must not crowd out a fill beside a live edge of tiny frames.
+#[test]
+fn unread_window_leaves_room_for_a_fitting_fill() {
+	let (mut producer, pool) = pooled_producer(4 << 20);
+	let requests = producer.requests().partial_groups();
+	let mut subscriber = producer.subscribe(replay().ordered(Order::Descending));
+	producer.start_at(10).unwrap();
+	let mut live = producer.create_empty(group::Info { start: 10 }).unwrap();
+	for _ in 0..4_096 {
+		live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
+	}
+	// Joining samples even the last partial batch.
+	let _reader = live.consume();
+	assert!(pool.pinned() <= pool.used());
+	drain_groups(&mut subscriber);
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("below the start is a miss");
+	};
+	assert!(fill.next_run().is_some_and(|run| run.contains(&9)));
+	write_group(&producer, 9);
+	assert!(producer.state.read().data.fill_holds.holds(9));
+	let size = pool.held();
+	assert!(size > 0);
+	pool.resize(pool.used());
+	producer.modify().unwrap().evict_for_debt(9);
+	assert!(pool.hold_room(size));
+	assert!(fill.unfit().is_empty());
+}

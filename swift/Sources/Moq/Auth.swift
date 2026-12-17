@@ -91,6 +91,9 @@ public final class Tokens: Sendable {
     /// Suspend until the peer's first verdict on the tokens the last `set` newly presented:
     /// return once each is granted, in band or as a later dial's connection credential.
     ///
+    /// On moq-transport a request can use the old grant, so a replacement primary may
+    /// wait until the next dial.
+    ///
     /// A token the set kept counts only once refused, and nothing is re-checked after the
     /// answer. Throws the peer's refusal as `MoqError.Protocol` carrying its code,
     /// `MoqError.Unsupported` when the session cannot carry an in-band token, or the

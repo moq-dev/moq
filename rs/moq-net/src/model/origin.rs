@@ -5,6 +5,7 @@ use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	fmt,
 	num::{NonZeroU64, NonZeroUsize},
+	panic::RefUnwindSafe,
 	sync::Arc,
 	sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 	task::{Context, Poll, Wake, Waker, ready},
@@ -1738,6 +1739,9 @@ struct RouteEntry {
 	via: Hop,
 	/// The id this end assigned the announcing session; see [`RouteInfo::peer_node`].
 	peer_node: Option<crate::NodeId>,
+	/// Unique per inbound connection, even when several links share a pinned peer node.
+	#[cfg(feature = "_relay")]
+	registration: Option<Arc<stats::Observation>>,
 	/// Whether this is a broadcast published on this origin, which wins a cost tie and
 	/// keeps its own cache.
 	local: bool,
@@ -3010,7 +3014,7 @@ pub struct Producer {
 
 	// The origin's shared state: the route table, announce cursors, and the
 	// remotely-served fronts. Shared with every derived consumer.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 
 	// The cache pool inherited by broadcasts created under this origin (sessions
 	// mint their remote broadcasts with it). Unbounded by default.
@@ -3081,7 +3085,7 @@ impl Producer {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
 		let timers = Deadlines::new(Instant::ZERO);
-		let shared = SendCell::new(kio::Shared::new(OriginState::new(config.update_hold, config.standby)));
+		let shared = kio::Shared::new(SendCell::new(OriginState::new(config.update_hold, config.standby)));
 		let pool = config.pool.clone();
 		let producer = Self {
 			node: config.node.unwrap_or_else(|| crate::NodeId::random().into()),
@@ -3122,9 +3126,8 @@ impl Producer {
 		self
 	}
 
-	/// The ingress stats context this handle was tagged with.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stats(&self) -> &stats::Session {
+	/// The ingress context set by [`Self::with_stats`], for registering a gateway's wire counters.
+	pub fn stats(&self) -> &stats::Session {
 		&self.stats
 	}
 
@@ -3260,7 +3263,7 @@ impl Producer {
 			scope: OriginScope::empty(),
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
-			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
+			shared: kio::Shared::new(SendCell::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
 			// Direct session reads still cache groups, even with discovery disabled.
 			pool: Config::default().pool,
 			cache_duration: None,
@@ -3321,7 +3324,7 @@ impl Producer {
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
+	fn exact(&self, full: Path, options: RouteOptions, request: Option<ListedClaim>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
@@ -3613,7 +3616,7 @@ impl Producer {
 				keepalive: std::sync::Mutex::new(Some(self.tasks.keepalive())),
 			}),
 			server: serve,
-			publisher,
+			publisher: publisher.map(Arc::new),
 		})
 	}
 
@@ -3849,7 +3852,7 @@ impl Producer {
 /// and the advertise-only test helper.
 struct Announcing {
 	hop: Hop,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The absolute advertised prefix, which also keys the ingress announce counters.
 	requested: Path,
 	/// Where the route is filed in the table (see [`filed`]), each with how many segments
@@ -3946,6 +3949,8 @@ impl Announcing {
 				priority: self.priority,
 				via,
 				peer_node: route.peer_node,
+				#[cfg(feature = "_relay")]
+				registration: self.stats.observation.clone(),
 				local: self.local,
 				link: self.link,
 				marked: route.marked,
@@ -4041,7 +4046,7 @@ pub struct Claim {
 	server: kio::Shared<ServeState>,
 	/// Present for an application's claim, whose requests may create their own exact
 	/// routes. A session-forwarded request can only serve its peer's broadcast.
-	publisher: Option<Producer>,
+	publisher: Option<Arc<Producer>>,
 }
 
 /// What a [`Route`] and a [`Claim`] share: the advertisement and how it is changed.
@@ -4064,11 +4069,11 @@ struct RouteControl {
 	/// The identity and epoch the route advertises.
 	identity: (Identity, u64),
 	/// The request a job's route releases when it first announces.
-	request: Option<Request>,
+	request: Option<ListedClaim>,
 }
 
 impl RouteControl {
-	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<Request>) -> Self {
+	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<ListedClaim>) -> Self {
 		let identity = announcement.identity().expect("a route just inserted has its entries");
 		Self {
 			options,
@@ -4345,13 +4350,14 @@ impl Claim {
 			// discoverable via the weak cache across the same window.
 			let producer = state.requests.get(&path).expect("popped key must be pending").clone();
 			drop(state);
-			let request = Request {
+			let request = ListedClaim {
 				path,
 				producer,
 				home: self.server.clone(),
 				publisher: self.publisher.clone(),
 			};
-			if self.publisher.is_some() && self.publishes(&request.path) {
+			let request = Request(request);
+			if self.publisher.is_some() && self.publishes(request.path()) {
 				// Only a request pinned to this claim's identity reaches it while a broadcast
 				// this origin publishes wins the path, such as the job answering it: that
 				// stream is not the claim's, so the claim refuses rather than start another.
@@ -4462,7 +4468,7 @@ enum Retract {
 /// observe and sessions withdraw from their peers.
 #[must_use = "dropping an announcement retracts the route"]
 pub(crate) struct AnnounceProducer {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The table entries this advertisement created, by prefix and id. A prefix
 	/// remains unchanged; scopes only filter its visibility and requests.
 	entries: Vec<(Path, u64)>,
@@ -5075,12 +5081,121 @@ struct DriverState {
 	set: TaskSet,
 	/// The route table, announce cursors, and the remotely-served fronts, for
 	/// ending everything on drop.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// Cached completion so a poll after `Ready` doesn't re-poll the drained set.
 	done: bool,
 }
 
+/// Read-only access to the relay's route table. Holds no producer or discovery interest.
+#[cfg(feature = "_relay")]
+#[derive(Clone)]
+pub struct Inspection(kio::Shared<SendCell<OriginState>>);
+
+/// One live advertisement and its local attribution, never its credential.
+#[cfg(feature = "_relay")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Provenance {
+	/// Entry key in this origin.
+	pub id: u64,
+	/// Absolute advertised prefix.
+	pub prefix: Path,
+	/// Advertised stream.
+	pub identity: Identity,
+	/// Stream and epoch.
+	pub incarnation: Incarnation,
+	/// How this route entered the origin.
+	pub link: Link,
+	/// The local node id assigned to the announcing session, including a client.
+	pub session: Option<crate::NodeId>,
+	/// The registration of the announcing session, if observed by a relay.
+	pub registration: Option<u64>,
+	/// Whether the advertiser reports a reachable source.
+	pub available: bool,
+}
+
+#[cfg(feature = "_relay")]
+impl Inspection {
+	// A fresh handle per accepted connection, shared by its two origin directions and
+	// the session. Announcements can precede the embedder registering supervision.
+	#[cfg(feature = "async")]
+	pub(crate) fn connection(
+		publish: Option<&Consumer>,
+		subscribe: Option<&Producer>,
+	) -> Option<Arc<stats::Observation>> {
+		let changes = publish
+			.and_then(|origin| origin.shared.read().changes.clone())
+			.or_else(|| subscribe.and_then(|origin| origin.shared.read().changes.clone()))?;
+		Some(Arc::new(stats::Observation::new(changes)))
+	}
+
+	/// Enable invalidations for every route change, including standby changes.
+	pub fn changes(&self) -> stats::Changes {
+		let mut shared = self.0.lock();
+		let changes = shared.changes.get_or_insert_with(stats::Changes::new).clone();
+		if shared.closed {
+			changes.close();
+		}
+		changes
+	}
+
+	/// Copy the inventory in one traversal. Ranking needs a concrete request path.
+	pub fn inventory(&self) -> Vec<Provenance> {
+		let shared = self.0.read();
+		let mut out = Vec::new();
+		if !shared.closed {
+			shared.routes.root.walk(&mut |node| {
+				out.extend(node.entries.iter().filter(|entry| entry.live()).map(Provenance::from));
+			});
+		}
+		out
+	}
+
+	/// Selected entry id and all live advertisements serving this absolute path.
+	pub fn routes(&self, path: &Path) -> (Option<u64>, Vec<Provenance>) {
+		let shared = self.0.read();
+		if shared.closed {
+			return (None, Vec::new());
+		}
+		let routes = &shared.routes;
+		let selected = routes
+			.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+			.map(|best| best.id);
+		let entries = routes
+			.covering(path)
+			.filter(|entry| entry.live() && entry.authorizes(path) && entry.serves(path))
+			.map(Provenance::from)
+			.collect();
+		(selected, entries)
+	}
+}
+
+#[cfg(feature = "_relay")]
+impl From<&RouteEntry> for Provenance {
+	fn from(entry: &RouteEntry) -> Self {
+		Self {
+			id: entry.id,
+			prefix: entry.prefix.clone(),
+			identity: entry.identity.clone(),
+			incarnation: Incarnation(entry.identity.clone(), entry.epoch),
+			link: entry.link,
+			session: entry.peer_node,
+			registration: entry
+				.registration
+				.as_ref()
+				.and_then(|observation| observation.id.get().copied()),
+			available: entry.available,
+		}
+	}
+}
+
 impl Driver {
+	/// Inspect this origin without holding it open.
+	#[cfg(feature = "_relay")]
+	pub fn inspection(&self) -> Inspection {
+		Inspection(self.state.shared.clone())
+	}
+
 	/// Process ready origin work using caller-supplied monotonic time.
 	///
 	/// See [`crate::clock::Driver`] for the contract. Finishes with
@@ -5159,6 +5274,10 @@ impl DriverState {
 		let (servers, cursors, fronts, route_node) = {
 			let mut shared = self.shared.lock();
 			shared.closed = true;
+			#[cfg(feature = "_relay")]
+			if let Some(changes) = &shared.changes {
+				changes.close();
+			}
 			// Fronts and parked requesters observe `closed` on their next pass.
 			shared.routes.poke_all();
 			let servers: Vec<_> = shared
@@ -5230,7 +5349,7 @@ impl Drop for DriverState {
 /// Everything [`FrontServeRun`] owns, queued by [`Consumer::request`].
 struct FrontTask {
 	/// The route table the front selects from.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	/// The broadcast the front serves.
 	broadcast: broadcast::Producer,
 	/// Absolute path of the front.
@@ -5332,10 +5451,10 @@ impl Watching {
 /// The logical track the front answers its readers with.
 enum Logical {
 	/// Until the first copy says what it is.
-	Requested(track::Request),
+	Requested(track::RouteRequest),
 	/// Accepted with that copy's info. Nothing writes it: its readers read the serving
 	/// route's copy through `routes`.
-	Accepted(track::Producer),
+	Accepted(track::RouteProducer),
 	/// Finished, aborted, or refused.
 	Ended,
 }
@@ -5346,15 +5465,7 @@ impl Logical {
 		if let Self::Requested(_) = self
 			&& let Self::Requested(request) = std::mem::replace(self, Self::Ended)
 		{
-			*self = Self::Accepted(request.stage(info).commit());
-		}
-	}
-
-	/// The accepted track, whose readers' demand the copy follows.
-	fn accepted(&mut self) -> Option<&mut track::Producer> {
-		match self {
-			Self::Accepted(accepted) => Some(accepted),
-			_ => None,
+			*self = Self::Accepted(request.accept(info));
 		}
 	}
 }
@@ -5395,14 +5506,11 @@ impl TrackIo {
 			Logical::Requested(request) => {
 				self.routes.end(result.clone());
 				let err = result.err().unwrap_or(Error::Stream(crate::StreamError::NotFound));
-				match retry {
-					Some(retry) => request.refuse(err, retry),
-					None => request.reject(err),
-				}
+				request.refuse(err, retry);
 			}
 			Logical::Accepted(accepted) => {
-				let _ = match &result {
-					Ok(()) => accepted.finish().map(drop),
+				match &result {
+					Ok(()) => accepted.finish(),
 					// A failed track refuses newcomers too, so they ask afresh.
 					Err(err) => accepted.abort(err.clone()),
 				};
@@ -5419,13 +5527,73 @@ impl TrackIo {
 struct FrontListing {
 	/// The source being read.
 	source: Option<u64>,
-	reader: Option<broadcast::Tracks>,
-	/// Every track the front lists, by kind and name.
+	reader: ListingReader,
+	/// The last complete inventory, including subsequent live changes.
 	listed: HashSet<(broadcast::Kind, Arc<str>)>,
-	/// Tracks an earlier source listed that the current one has yet to list. A source of the
-	/// same identity lists the same tracks, so its readers see no churn: what it still lacks
-	/// at its SYNCED is gone.
-	stale: HashSet<(broadcast::Kind, Arc<str>)>,
+}
+
+#[derive(Default)]
+enum ListingReader {
+	Reading {
+		tracks: broadcast::Tracks,
+		/// Even route news that beats a failure is reason to try the same source again.
+		asked: u64,
+		/// Until sync, additions are visible but belong only to this attempt.
+		partial: Option<Box<PartialListing>>,
+	},
+	/// Wait for a route change before asking again, even if the same source wins.
+	Failed { asked: u64 },
+	/// A clean end waits for a different source or the front's own end.
+	#[default]
+	Ended,
+}
+
+struct PartialListing {
+	names: HashSet<(broadcast::Kind, Arc<str>)>,
+	retried: bool,
+}
+
+impl FrontListing {
+	fn open(&mut self, source: Option<&broadcast::Consumer>, asked: u64, retried: bool) {
+		// A closing source lists nothing more; the front moves off it soon.
+		self.reader = match source.and_then(|source| source.tracks().ok()) {
+			Some(tracks) => ListingReader::Reading {
+				tracks,
+				asked,
+				partial: Some(Box::new(PartialListing {
+					names: HashSet::new(),
+					retried,
+				})),
+			},
+			None => ListingReader::Ended,
+		};
+	}
+
+	fn unlist(&mut self, kind: broadcast::Kind, name: Arc<str>) {
+		let key = (kind, name);
+		self.listed.remove(&key);
+		if let ListingReader::Reading {
+			partial: Some(answer), ..
+		} = &mut self.reader
+		{
+			answer.names.remove(&key);
+		}
+	}
+
+	/// An incomplete answer released its upstream slots. Keep only confirmed names
+	/// so repeated failures cannot accumulate one inventory per attempt.
+	fn abandon(&mut self, lister: &broadcast::Lister) {
+		lister.unsync();
+		if let ListingReader::Reading {
+			partial: Some(partial), ..
+		} = &self.reader
+		{
+			for (kind, name) in partial.names.difference(&self.listed) {
+				let _ = lister.remove(*kind, name.clone());
+			}
+		}
+		self.reader = ListingReader::Ended;
+	}
 }
 
 /// A track the ended front left in flight, held until its last reader leaves. It
@@ -5451,7 +5619,6 @@ struct InFlight {
 fn follow_demand(
 	held: &mut Option<super::resume::Held>,
 	copy: Option<&track::Consumer>,
-	accepted: Option<&mut track::Producer>,
 	weak: &track::TrackWeak,
 	routes: &super::resume::Producer,
 	waiter: &kio::Waiter,
@@ -5459,10 +5626,9 @@ fn follow_demand(
 	if held.is_none() && copy.is_none() {
 		return;
 	}
-	// Woken by the demand changing, which `follow` reads from each reader's own edits.
-	if let Some(accepted) = accepted {
-		accepted.watch_subscription(waiter);
-	}
+	// Woken by the demand changing, which `follow` reads from each reader's own edits, whether
+	// or not the logical track was accepted yet.
+	weak.watch_subscription(waiter);
 	match held {
 		Some(hold) => {
 			if !routes.follow(hold, weak) {
@@ -5485,7 +5651,7 @@ impl InFlight {
 		match self.logical {
 			Logical::Requested(request) => request.reject(Error::Stream(crate::StreamError::Cancel)),
 			Logical::Accepted(accepted) => {
-				let _ = accepted.abort(Error::Stream(crate::StreamError::Cancel));
+				accepted.abort(Error::Stream(crate::StreamError::Cancel));
 			}
 			Logical::Ended => {}
 		}
@@ -5528,7 +5694,7 @@ impl Drop for FrontServeRun {
 	fn drop(&mut self) {
 		let close = |logical: &mut Logical| {
 			if let Logical::Accepted(accepted) = std::mem::replace(logical, Logical::Ended) {
-				let _ = accepted.abort(Error::Closed);
+				accepted.abort(Error::Closed);
 			}
 		};
 		match &mut self.state {
@@ -5592,7 +5758,7 @@ impl kio::Task for FrontServeRun {
 					Poll::Pending => {}
 				}
 			}
-			follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
+			follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
 			match io.weak.poll_unwanted(waiter) {
 				Poll::Pending => in_flight.push(io),
 				Poll::Ready(_) => io.release(),
@@ -5636,7 +5802,7 @@ fn pick<'a>(
 /// What [`FrontServe::poll_step`] returns: one thing that happened.
 enum FrontStep {
 	/// Boxed, as it dwarfs every other step.
-	Assigned(Box<track::Request>),
+	Assigned(Box<(track::RouteRequest, super::resume::Producer)>),
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
@@ -5741,7 +5907,7 @@ struct FrontServe {
 	horizon: Horizon,
 	path: Path,
 	broadcast: broadcast::Producer,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 }
 
 /// The copy of `key` a front's source serves: its metadata copy where it keeps one apart,
@@ -6032,7 +6198,7 @@ impl FrontServe {
 
 	/// Wait for the next thing to happen, the one place the front parks.
 	fn poll_step(&mut self, waiter: &kio::Waiter) -> Poll<FrontStep> {
-		if let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(waiter) {
+		if let Poll::Ready(Ok(request)) = self.dynamic.poll_routed(waiter) {
 			return Poll::Ready(FrontStep::Assigned(Box::new(request)));
 		}
 		if let Some(upstream) = &self.upstream
@@ -6079,11 +6245,13 @@ impl FrontServe {
 				if self.lister.poll_unwanted(waiter).is_ready() {
 					return Poll::Ready(FrontStep::Unlisted);
 				}
-				if state.source != self.front.serving() {
+				if state.source != self.front.serving()
+					|| matches!(state.reader, ListingReader::Failed { asked } if asked != self.front.news())
+				{
 					return Poll::Ready(FrontStep::Listing);
 				}
-				if let Some(reader) = &mut state.reader
-					&& let Poll::Ready(result) = reader.poll_next(waiter)
+				if let ListingReader::Reading { tracks, .. } = &mut state.reader
+					&& let Poll::Ready(result) = tracks.poll_next_update(waiter)
 				{
 					return Poll::Ready(FrontStep::Listed(result));
 				}
@@ -6099,29 +6267,24 @@ impl FrontServe {
 			let Some(io) = self.tracks.get_mut(&name) else { continue };
 			io.ready.popped();
 			let waker = Waker::from(io.ready.clone());
-			let waiter = io.park.hold(&Context::from_waker(&waker));
-			let step = (|| {
+			let step = io.park.poll(&Context::from_waker(&waker), |waiter| {
 				if let Some(asked) = &mut io.query {
 					if asked.info.is_none()
 						&& let Poll::Ready(result) = asked.query.poll(waiter)
 					{
 						match result {
 							Ok(info) => asked.info = Some(info),
-							Err(err) => return Some(FrontStep::Info(name.clone(), asked.source, Err(err))),
+							Err(err) => return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Err(err))),
 						}
 					}
 					// An awaited copy follows the readers, or it may never send the group
-					// they now want. The readers of an ended track stay on the copy it ended
-					// on, so one rerouted for its group reads subscribes nothing.
-					if asked.info.is_some() && !matches!(io.logical, Logical::Ended) {
-						follow_demand(
-							&mut asked.sub,
-							Some(&asked.copy),
-							io.logical.accepted(),
-							&io.weak,
-							&io.routes,
-							waiter,
-						);
+					// they now want. That holds before its info too: a subscription joining
+					// after the query went out (a bounded one sent with its info request)
+					// reaches the copy now, not only once the info it waits on arrives. The
+					// readers of an ended track stay on the copy it ended on, so one rerouted
+					// for its group reads subscribes nothing.
+					if !matches!(io.logical, Logical::Ended) {
+						follow_demand(&mut asked.sub, Some(&asked.copy), &io.weak, &io.routes, waiter);
 					}
 					// While another copy may still deliver, a matching replacement answers only
 					// once it delivers or ends: one failing first refuses, and that copy keeps
@@ -6138,10 +6301,10 @@ impl FrontServe {
 							|| asked.copy.poll_grouped(waiter).is_ready()
 							|| asked.copy.poll_complete(waiter).is_ready())
 					{
-						return Some(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
+						return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
 					}
 				}
-				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
+				follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
 				// Settled once the copy closes: a group still open below a declared end is
 				// owed until then, and a session closing first means it never came.
 				if let Some((source, copy, _)) = &io.copy
@@ -6156,7 +6319,7 @@ impl FrontServe {
 						}
 					};
 					let delivered = copy.latest_key().is_some();
-					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
+					return Poll::Ready(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				if let Some(watch) = &mut io.watch {
 					// Judged against the readers' budget as it stands, which their edits move. Only
@@ -6175,7 +6338,7 @@ impl FrontServe {
 							if let Poll::Ready(verdict) =
 								standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
 							{
-								return Some(FrontStep::Standby(name.clone(), verdict));
+								return Poll::Ready(FrontStep::Standby(name.clone(), verdict));
 							}
 						}
 					}
@@ -6190,11 +6353,11 @@ impl FrontServe {
 					(false, false) => matches!(io.weak.poll_wanted(waiter), Poll::Ready(Ok(()))),
 				};
 				if edge {
-					return Some(FrontStep::Demand(name.clone()));
+					return Poll::Ready(FrontStep::Demand(name.clone()));
 				}
-				None
-			})();
-			if let Some(step) = step {
+				Poll::Pending
+			});
+			if let Poll::Ready(step) = step {
 				// A ready answer did not park on its next edge. Revisit this track
 				// once the machine has consumed the event and applied its actions.
 				io.ready.wake_by_ref();
@@ -6617,31 +6780,24 @@ impl kio::Task for FrontServe {
 			}
 
 			let mut park = std::mem::take(&mut self.park);
-			let Poll::Ready(step) = self.poll_step(park.hold(&waiter.context())) else {
+			let Poll::Ready(step) = park.poll(&waiter.context(), |waiter| self.poll_step(waiter)) else {
 				self.park = park;
 				return Poll::Pending;
 			};
-			// Before the step runs, so nothing it touches wakes the front for a wait that
-			// is over.
-			drop(park);
 
 			let event = match step {
 				FrontStep::Assigned(request) => {
-					let request = *request;
-					let name = track::Key {
-						name: request.name().into(),
-						meta: request.meta(),
-					};
+					let (request, routes) = *request;
+					let name = request.key().clone();
 					let track_ready = crate::util::QueueWake::new(name.clone(), self.ready.clone());
 					track_ready.wake_by_ref();
-					let routes = super::resume::Producer::new();
 					self.tracks.insert(
 						name.clone(),
 						TrackIo {
 							ready: track_ready,
 							park: Default::default(),
 							weak: request.weak(),
-							logical: Logical::Requested(request.routes(routes.consume())),
+							logical: Logical::Requested(request),
 							routes,
 							query: None,
 							staged: None,
@@ -6847,13 +7003,13 @@ impl kio::Task for FrontServe {
 						continue;
 					}
 					let state = self.listing.get_or_insert_default();
+					state.abandon(&self.lister);
 					state.source = self.front.serving();
-					state.stale = state.listed.clone();
-					// A closing source lists nothing more; the front moves off it soon.
-					state.reader = state
-						.source
-						.and_then(|id| self.sources.get(&id))
-						.and_then(|source| source.tracks().ok());
+					state.open(
+						state.source.and_then(|id| self.sources.get(&id)),
+						self.front.news(),
+						false,
+					);
 					continue;
 				}
 				FrontStep::Unlisted => {
@@ -6863,44 +7019,59 @@ impl kio::Task for FrontServe {
 				}
 				FrontStep::Listed(result) => {
 					let Some(state) = &mut self.listing else { continue };
+					let ListingReader::Reading { asked, partial, .. } = &mut state.reader else {
+						continue;
+					};
 					// The lister refuses only once the broadcast ended, which ends the front too.
 					match result {
 						Ok(Some(broadcast::TracksEvent::Added { name, info })) => {
 							let key = (info.kind(), name);
-							if !state.stale.remove(&key) && state.listed.insert(key.clone()) {
+							let added = match partial {
+								Some(answer) => answer.names.insert(key.clone()) && !state.listed.contains(&key),
+								None => state.listed.insert(key.clone()),
+							};
+							if added {
 								let _ = self.lister.add(key.1, info);
 							}
 						}
-						// Forwarded as the source reported it, finished or not.
 						Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => {
-							let key = (kind, name);
-							state.stale.remove(&key);
-							if state.listed.remove(&key) {
-								let _ = self.lister.remove(kind, key.1);
-							}
+							state.unlist(kind, name.clone());
+							let _ = self.lister.remove(kind, name);
 						}
 						Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => {
-							let key = (kind, name);
-							state.stale.remove(&key);
-							if state.listed.remove(&key) {
-								let _ = self.lister.finish(kind, key.1);
-							}
+							state.unlist(kind, name.clone());
+							let _ = self.lister.finish(kind, name);
 						}
+						// This stream keeps its names and sends deltas through recovery.
+						Ok(Some(broadcast::TracksEvent::Incomplete)) => self.lister.unsync(),
 						Ok(Some(broadcast::TracksEvent::Synced)) => {
-							for (kind, name) in state.stale.drain() {
-								state.listed.remove(&(kind, name.clone()));
-								let _ = self.lister.remove(kind, name);
+							if let Some(answer) = partial.take() {
+								for (kind, name) in state.listed.difference(&answer.names) {
+									let _ = self.lister.remove(*kind, name.clone());
+								}
+								state.listed = answer.names;
 							}
 							self.lister.synced();
 						}
-						// The source's listing ended, as a source's does once its broadcast ended,
-						// even while its retraction is still on the way. The front moves to another
-						// source, which lists again, or ends with it, which ends its readers. Ending
-						// them here instead would show a failover onto a same-identity standby,
-						// which this hop hides from everyone else.
-						Ok(None) => state.reader = None,
+						Ok(None) => state.abandon(&self.lister),
+						// A route failure can beat its withdrawal. Let a replacement
+						// reconcile the last complete inventory or the front end it.
+						Err(err) if err.unroutable() || err.closing() => {
+							let asked = *asked;
+							state.abandon(&self.lister);
+							state.reader = ListingReader::Failed { asked };
+						}
+						// A stream reset need not move the route. Retry once per
+						// setup, including the first, then surface a repeated failure.
+						Err(err) if err.transient() && !partial.as_ref().is_some_and(|answer| answer.retried) => {
+							state.abandon(&self.lister);
+							state.open(
+								state.source.and_then(|id| self.sources.get(&id)),
+								self.front.news(),
+								true,
+							);
+						}
 						Err(err) => {
-							// Its readers fail, and a later reader asks again.
 							self.listing = None;
 							self.lister.abort(err);
 						}
@@ -7621,7 +7792,7 @@ impl Selected {
 /// The lifetime of path requests while this peer still selects the held identity.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Selection {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	id: u64,
 	signal: kio::Consumer<Selected>,
@@ -7662,7 +7833,7 @@ impl Drop for Selection {
 /// Dropping it unregisters, which takes the table lock: never drop one while
 /// holding it.
 struct Watch {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	id: u64,
 	signal: kio::Consumer<Watched>,
@@ -7709,7 +7880,7 @@ struct SnapshotEntry {
 /// (see [`Routes::poll_synced`]) until this drops: once the session
 /// has inserted the announcements its peer counted, or it gave up on them.
 pub(crate) struct Snapshot {
-	shared: Option<SendCell<kio::Shared<OriginState>>>,
+	shared: Option<kio::Shared<SendCell<OriginState>>>,
 	prefix: Path,
 	id: u64,
 }
@@ -7738,13 +7909,13 @@ impl Drop for Snapshot {
 /// session fed into the origin asks its peer about the broadest such prefixes.
 /// Dropping it takes the table lock: never drop one while holding it.
 struct Interest {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	prefix: Path,
 }
 
 impl Interest {
 	/// Count `prefix` under the held table lock.
-	fn new(state: &mut OriginState, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path) -> Self {
+	fn new(state: &mut OriginState, shared: &kio::Shared<SendCell<OriginState>>, prefix: Path) -> Self {
 		state.add_interest(shared, &prefix);
 		Self {
 			shared: shared.clone(),
@@ -7802,7 +7973,7 @@ impl Listener {
 /// What a session asks its peer about, as it changes: the broadest prefixes
 /// readers of the origin want discovered, mapped onto the session's scope.
 pub(crate) struct Interests {
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	id: u64,
 	queue: kio::Queue<InterestChange>,
 }
@@ -8492,6 +8663,8 @@ struct OriginState {
 	// The announced routes, keyed by prefix. The table holds one entry per live
 	// advertisement, not one per broadcast consumer.
 	routes: RouteTable,
+	#[cfg(feature = "_relay")]
+	changes: Option<stats::Changes>,
 	// RouteInfo ids.
 	next_route: u64,
 	next_watch: u64,
@@ -8536,6 +8709,8 @@ impl OriginState {
 			standby,
 			update_hold,
 			routes: RouteTable::default(),
+			#[cfg(feature = "_relay")]
+			changes: None,
 			next_route: 0,
 			next_watch: 0,
 			next_snapshot: 0,
@@ -8649,6 +8824,10 @@ impl OriginState {
 	/// it cannot see neither wins nor supersedes, so it is skipped. A peer stacking claims
 	/// at a path its own session's cursors never show then costs those cursors nothing.
 	fn sync_changed(&mut self, prefix: &Path, gone: Gone, changed: Changed<'_>) {
+		#[cfg(feature = "_relay")]
+		if let Some(changes) = &self.changes {
+			changes.notify();
+		}
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
 		let (changed_entry, added, left) = match changed {
@@ -8686,7 +8865,7 @@ impl OriginState {
 	}
 
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
-	fn snapshot(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path, link: Link) -> Snapshot {
+	fn snapshot(&mut self, shared: &kio::Shared<SendCell<OriginState>>, prefix: Path, link: Link) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
 		if crate::path::wire_depth(&prefix) > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
@@ -8710,7 +8889,7 @@ impl OriginState {
 
 	/// Count the absolute `head` as a prefix readers want discovered, telling the
 	/// listeners when that changes the covering set.
-	fn add_interest(&mut self, shared: &SendCell<kio::Shared<OriginState>>, head: &Path) {
+	fn add_interest(&mut self, shared: &kio::Shared<SendCell<OriginState>>, head: &Path) {
 		let node = self.routes.root.reach(head.parts(), Below::INTEREST);
 		node.interests += 1;
 		if node.interests > 1 || self.listeners.is_empty() {
@@ -8729,7 +8908,7 @@ impl OriginState {
 	}
 
 	/// Undo one [`Self::add_interest`] of `head`.
-	fn remove_interest(&mut self, shared: &SendCell<kio::Shared<OriginState>>, head: &Path) {
+	fn remove_interest(&mut self, shared: &kio::Shared<SendCell<OriginState>>, head: &Path) {
 		let listening = !self.listeners.is_empty();
 		let narrower = self.routes.root.edit(head.parts(), Below::INTEREST, |node| {
 			node.interests -= 1;
@@ -8753,7 +8932,7 @@ impl OriginState {
 
 	/// Tell every listener the covering set of interests gained or lost the
 	/// absolute `prefix`.
-	fn emit(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: &Path, wanted: bool) {
+	fn emit(&mut self, shared: &kio::Shared<SendCell<OriginState>>, prefix: &Path, wanted: bool) {
 		let mut changes = Vec::new();
 		for listener in &self.listeners {
 			for relative in listener.asks(prefix) {
@@ -8777,7 +8956,7 @@ impl OriginState {
 	}
 
 	/// Register a [`Watch`] on the routes covering `path`.
-	fn watch(&mut self, shared: &SendCell<kio::Shared<OriginState>>, path: &Path) -> Watch {
+	fn watch(&mut self, shared: &kio::Shared<SendCell<OriginState>>, path: &Path) -> Watch {
 		let id = self.next_watch;
 		self.next_watch += 1;
 		let signal = self.routes.add_watch(path, id);
@@ -8837,7 +9016,7 @@ impl OriginState {
 	/// Register a cursor and replay the current best route per presented prefix.
 	fn register_cursor(
 		&mut self,
-		shared: &SendCell<kio::Shared<OriginState>>,
+		shared: &kio::Shared<SendCell<OriginState>>,
 		id: ConsumerId,
 		mut cursor: TableCursor,
 	) {
@@ -9165,9 +9344,77 @@ impl ServeState {
 	}
 }
 
+/// The viewer of an individual request. A shared, announced claim instead
+/// aggregates readers and has no single requester.
+pub struct Requester {
+	identity: Option<Identity>,
+	root: Path,
+	scope: OriginScope,
+	auth: crate::auth::Link,
+}
+
+impl Requester {
+	/// The identity the viewer pinned, if any.
+	pub fn identity(&self) -> Option<&Identity> {
+		self.identity.as_ref()
+	}
+
+	/// Whether this viewer can currently read an absolute, pre-mount path.
+	/// The session checks this independently for the lifetime of the answer.
+	pub fn permits(&self, source: &Path) -> bool {
+		self.scope.permits(source)
+			&& source.strip_prefix(&self.root).is_some_and(|relative| {
+				self.auth
+					.within_limit(crate::auth::Direction::Publish, relative.as_str())
+			})
+	}
+}
+
+/// A local selection. Clone the same selection for repeated requests and create
+/// a fresh one when replacing its contents. Existing reads retain their selection.
+/// Overlapping requests for the same path on a session share one selection
+/// until the last request ends or the broadcast closes.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session answers are async-only"))]
+pub struct Unlisted {
+	identity: Identity,
+	source: Path,
+	broadcast: broadcast::Consumer,
+}
+
+impl Unlisted {
+	/// Bind a fresh identity to a held broadcast and the absolute path authorizing it.
+	pub fn new(source: Path, broadcast: impl Consume<broadcast::Consumer>) -> Self {
+		Self {
+			identity: Identity::random(),
+			source,
+			broadcast: broadcast.consume(),
+		}
+	}
+
+	/// The identity a pinned request must name to read this selection.
+	pub fn identity(&self) -> &Identity {
+		&self.identity
+	}
+}
+
+type Handler = dyn Fn(Request<UnlistedClaim>) + Send + Sync + RefUnwindSafe;
+type Reply = Option<Result<Unlisted, Error>>;
+
+/// An individual viewer's claim on a table miss. Only an authorized
+/// selection can answer it. Dropping the request refuses it.
+pub struct UnlistedClaim {
+	path: Path,
+	requester: Arc<Requester>,
+	producer: kio::Producer<Reply>,
+}
+
 /// A pending request for a broadcast to be served on demand.
 ///
-/// Yielded by [`Claim::poll_requested`]. The requester is awaiting inside
+/// For an [unlisted claim](Consumer::with_unlisted), inspect the requester
+/// and answer with `serve_unlisted` or `reject` on `Request<UnlistedClaim>`.
+///
+/// For a listed claim, yielded by [`Claim::poll_requested`]. The requester is awaiting inside
 /// [`Consumer::request`]. Answer it one of three ways: [`serve`](Self::serve) a
 /// broadcast already held, under the prefix route's identity; create the path's own
 /// exact route with [`route`](Self::route), a stream of its own; or
@@ -9180,7 +9427,10 @@ impl ServeState {
 ///     request.serve(broadcast);
 /// }
 /// ```
-pub struct Request {
+pub struct Request<C = ListedClaim>(C);
+
+/// A listed claim shared by all readers waiting on the same path.
+pub struct ListedClaim {
 	// Absolute path that was requested.
 	path: Path,
 
@@ -9194,13 +9444,51 @@ pub struct Request {
 
 	// Applications can create routes in this origin; a session-forwarded request
 	// can only serve its peer's already-routed broadcast.
-	publisher: Option<Producer>,
+	publisher: Option<Arc<Producer>>,
+}
+
+impl Request<UnlistedClaim> {
+	/// The absolute path that was requested.
+	pub fn path(&self) -> &Path {
+		&self.0.path
+	}
+
+	/// The viewer whose grant will govern this selection.
+	pub fn requester(&self) -> &Requester {
+		&self.0.requester
+	}
+
+	/// Serve an unlisted selection under its source grant.
+	pub fn serve_unlisted(self, selection: Unlisted) {
+		if self.requester().identity().is_some_and(|id| id != selection.identity()) {
+			self.reject(Error::Stream(crate::StreamError::Unroutable));
+		} else {
+			self.answer(Ok(selection));
+		}
+	}
+
+	/// Refuse this viewer's request.
+	pub fn reject(self, err: Error) {
+		self.answer(Err(err));
+	}
+
+	fn answer(self, answer: Result<Unlisted, Error>) {
+		if let Ok(mut pending) = self.0.producer.write() {
+			*pending = Some(answer);
+		}
+	}
+
+	/// Ready once the viewer no longer waits for the answer.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.0.producer.poll_wanted_changed(waiter, true).map(|_| ())
+	}
 }
 
 impl Request {
 	/// The absolute path that was requested.
 	pub fn path(&self) -> &Path {
-		&self.path
+		&self.0.path
 	}
 
 	/// Answer with the path's own exact route, owning a new broadcast.
@@ -9227,12 +9515,13 @@ impl Request {
 	/// nothing, once the request was released or its prefix route retracted. Otherwise it
 	/// fails as [`Producer::route`] does.
 	pub fn route(self, options: RouteOptions) -> Result<Route, Error> {
-		let publisher = self
+		let claim = self.0;
+		let publisher = claim
 			.publisher
 			.clone()
 			.ok_or(Error::Stream(crate::StreamError::Unroutable))?;
-		let path = self.path.clone();
-		publisher.exact(path, options, Some(self))
+		let path = claim.path.clone();
+		publisher.exact(path, options, Some(claim))
 	}
 
 	/// Serve a held broadcast under this prefix route without announcing an exact route.
@@ -9242,14 +9531,14 @@ impl Request {
 	/// route to serve different content there. For a job that may restart independently,
 	/// use [`Self::route`], whose route carries its own identity.
 	pub fn serve(self, broadcast: impl Consume<broadcast::Consumer>) {
-		let broadcast = broadcast.consume();
-		let _ = ServeState::resolve(&self.home, &self.path, &self.producer, Ok(broadcast));
-		// `self.producer` drops here, closing the channel; the value is still observable.
+		let claim = self.0;
+		let _ = ServeState::resolve(&claim.home, &claim.path, &claim.producer, Ok(broadcast.consume()));
 	}
 
 	/// Reject the request, resolving every awaiting requester with `err`.
 	pub fn reject(self, err: Error) {
-		let _ = ServeState::resolve(&self.home, &self.path, &self.producer, Err(err));
+		let claim = self.0;
+		let _ = ServeState::resolve(&claim.home, &claim.path, &claim.producer, Err(err));
 	}
 
 	/// Ready once no requester waits on the answer any more: each left, or the relay
@@ -9258,11 +9547,11 @@ impl Request {
 	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		// A front adds a requester only through `kio::Producer::join`, which never takes
 		// the count from zero, so once unwanted it stays so.
-		self.producer.poll_wanted_changed(waiter, true).map(|_| ())
+		self.0.producer.poll_wanted_changed(waiter, true).map(|_| ())
 	}
 }
 
-impl Drop for Request {
+impl Drop for ListedClaim {
 	fn drop(&mut self) {
 		// Handed off but neither accepted nor rejected: drop the still-pending entry so its
 		// producer clone (plus this one) closes the channel, resolving coalesced requesters to
@@ -9405,6 +9694,11 @@ pub struct Requesting {
 }
 
 impl Requesting {
+	/// A lookup is awaiting an answer, as opposed to watching for a route to appear.
+	pub(super) fn awaiting_answer(&self) -> bool {
+		self.request.is_some()
+	}
+
 	/// Poll for the requested identity, retrying only after its covering routes change.
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<broadcast::Consumer, Error>> {
 		loop {
@@ -9632,6 +9926,7 @@ impl Consume<track::Consumer> for track::Consumer {
 /// resolve a path into a broadcast, call [`Self::request`].
 #[derive(Clone)]
 pub struct Consumer {
+	unlisted: Option<Arc<Handler>>,
 	// Identity of the origin this consumer was derived from.
 	node: NonZeroU64,
 	max_hops: NonZeroUsize,
@@ -9642,7 +9937,7 @@ pub struct Consumer {
 
 	// The origin's shared state: the route table, announce cursors, and the
 	// remotely-served fronts.
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 
 	// Egress stats context. Broadcasts handed out through this consumer (and any
 	// handle derived from them) are attributed to it (reads counted on the
@@ -9688,9 +9983,236 @@ pub struct Consumer {
 	timers: Deadlines,
 }
 
+/// Each session indexes its own in-flight and active selections. Only the
+/// requests hold them alive, including a FETCH that outlasts its SUBSCRIBE.
+#[derive(Default)]
+pub(crate) struct Bindings(std::sync::Mutex<HashMap<Path, std::sync::Weak<Binding>>>);
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session answers are async-only"))]
+pub(crate) struct Binding {
+	session: crate::auth::Link,
+	path: Path,
+	identity: Option<Identity>,
+	answer: kio::Consumer<Reply>,
+}
+
+#[cfg(feature = "async")]
+impl Binding {
+	fn acquire(requester: &Requester, path: &Path) -> (Arc<Self>, Option<kio::Producer<Reply>>) {
+		let session = &requester.auth;
+		let mut bindings = session.bindings().0.lock().unwrap();
+		let previous = bindings.get(path).and_then(std::sync::Weak::upgrade);
+		if let Some(binding) = &previous {
+			let answer = binding.answer.read();
+			let live = match &*answer {
+				None => !answer.is_closed(),
+				Some(Ok(selection)) => !selection.broadcast.is_closed(),
+				Some(Err(_)) => false,
+			};
+			if live {
+				return (binding.clone(), None);
+			}
+		}
+		let ask = kio::Producer::default();
+		let binding = Arc::new(Self {
+			session: session.clone(),
+			path: path.clone(),
+			answer: ask.consume(),
+			identity: requester.identity.clone(),
+		});
+		bindings.insert(path.clone(), Arc::downgrade(&binding));
+		// Retiring a closed selection can run its destructor, which takes this lock.
+		drop(bindings);
+		(binding, Some(ask))
+	}
+}
+
+impl Drop for Binding {
+	fn drop(&mut self) {
+		let mut bindings = self
+			.session
+			.bindings()
+			.0
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if bindings
+			.get(&self.path)
+			.is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+		{
+			bindings.remove(&self.path);
+		}
+	}
+}
+
+#[cfg(feature = "async")]
+struct Miss {
+	path: Path,
+	binding: Option<Arc<Binding>>,
+	handler: Arc<Handler>,
+	name: Path,
+	requester: Arc<Requester>,
+	stats: stats::Scope,
+}
+
+#[cfg(feature = "async")]
+enum Source {
+	Table,
+	Miss(Box<Miss>),
+	Selected(Box<broadcast::Consumer>),
+}
+
+/// A session request retains its own authority, never shared with other
+/// requests for the same path. A joining FETCH inherits the source gate and binding.
+#[cfg(feature = "async")]
+pub(crate) struct Admission {
+	pub auth: crate::auth::Gate,
+	source: Source,
+}
+
+#[cfg(feature = "async")]
+impl Admission {
+	pub fn table(gate: crate::auth::Gate) -> Self {
+		Self {
+			auth: gate,
+			source: Source::Table,
+		}
+	}
+
+	pub fn pending(&self) -> bool {
+		matches!(self.source, Source::Miss(_))
+	}
+
+	pub fn selected(&self) -> Option<&broadcast::Consumer> {
+		match &self.source {
+			Source::Selected(broadcast) => Some(broadcast),
+			_ => None,
+		}
+	}
+
+	/// Run the handler only after request credentials have joined the session.
+	pub fn poll_select(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		let Source::Miss(miss) = &mut self.source else {
+			return Poll::Ready(Ok(()));
+		};
+		let (binding, answer) = loop {
+			let binding = miss.binding.get_or_insert_with(|| {
+				let (binding, ask) = Binding::acquire(&miss.requester, &miss.path);
+				if let Some(producer) = ask {
+					(miss.handler)(Request(UnlistedClaim {
+						path: miss.name.clone(),
+						requester: miss.requester.clone(),
+						producer,
+					}));
+				}
+				binding
+			});
+			let reply = ready!(binding.answer.poll(waiter, |state| match &**state {
+				Some(answer) => Poll::Ready(answer.clone()),
+				None => Poll::Pending,
+			}))
+			.unwrap_or_else(|_| Err(Error::Stream(crate::StreamError::Unroutable)));
+			match reply {
+				Ok(answer) => break (binding, answer),
+				// A refusal can be specific to the identity that prompted the lookup.
+				// Let a different pin (or an unpinned reader) make its own claim.
+				Err(_) if binding.identity != miss.requester.identity => miss.binding = None,
+				Err(err) => return Poll::Ready(Err(err)),
+			}
+		};
+		if miss.requester.identity().is_some_and(|id| id != answer.identity()) {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
+		}
+		let Some(source) = answer
+			.source
+			.strip_prefix(&miss.requester.root)
+			.filter(|_| miss.requester.scope.permits(&answer.source))
+		else {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
+		};
+		self.auth.select(source, binding.clone());
+		self.source = Source::Selected(Box::new(
+			answer
+				.broadcast
+				.with_incarnation(Incarnation(answer.identity, 0))
+				.with_path(miss.path.clone())
+				.with_stats(miss.stats.clone()),
+		));
+		Poll::Ready(Ok(()))
+	}
+}
+
 impl Consumer {
+	/// Handle session requests on a table miss without creating any advertisement.
+	/// The consumer's static scope must cover both names. The live session
+	/// subscribe limit must cover the selected source. The peer must allow
+	/// publication at the requested name.
+	///
+	/// The first requester supplies the lookup identity. A refusal applies to
+	/// waiters with that same identity. Concurrent and later requests reuse the selection
+	/// while any read is active and the broadcast is open. Each request still
+	/// checks its own identity and live grant. Explicit routes take precedence.
+	///
+	/// The handler receives an owned [`Request<UnlistedClaim>`](Request) outside the table lock. It can
+	/// hand the request to another task for asynchronous resolution. Do not
+	/// block the driver. Dropping the request refuses it.
+	pub fn with_unlisted(
+		mut self,
+		handler: impl Fn(Request<UnlistedClaim>) + Send + Sync + RefUnwindSafe + 'static,
+	) -> Self {
+		self.unlisted = Some(Arc::new(handler));
+		self
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn request_gate(&self, auth: &crate::auth::Link, path: &Path, identity: Option<&Identity>) -> Admission {
+		let gate = crate::auth::Gate::new(auth.clone(), path.clone(), crate::auth::Direction::Publish);
+		let mut admission = Admission::table(gate);
+		let Some(handler) = &self.unlisted else {
+			return admission;
+		};
+		let Ok(named) = self.root.join(path) else {
+			return admission;
+		};
+		if self.link != Link::Local
+			|| !self.scope.permits(&named)
+			|| !auth.within_grant(crate::auth::Direction::Publish, path.as_str())
+		{
+			return admission;
+		}
+		let Some(absolute) = self.scope.resolve(&named) else {
+			return admission;
+		};
+		{
+			let state = self.shared.lock();
+			let horizon = self.horizon.effective(&state.routes, &absolute);
+			if state.closed
+				|| state
+					.best_route(&absolute, horizon, &HashSet::new(), |_| true)
+					.is_some()
+			{
+				return admission;
+			}
+		}
+		let requester = Arc::new(Requester {
+			root: self.root.clone(),
+			scope: self.scope.clone(),
+			identity: identity.cloned(),
+			auth: auth.clone(),
+		});
+		admission.source = Source::Miss(Box::new(Miss {
+			path: path.clone(),
+			binding: None,
+			handler: handler.clone(),
+			name: named.clone(),
+			requester,
+			stats: self.stats.egress(&named),
+		}));
+		admission
+	}
+
 	fn from_producer(producer: &Producer, stats: stats::Session) -> Self {
 		Self {
+			unlisted: None,
 			node: producer.node,
 			max_hops: producer.max_hops,
 			scope: producer.scope.clone(),
@@ -9778,6 +10300,7 @@ impl Consumer {
 		// is the same whichever handle creates it. No `..self` here, so a new per-handle
 		// field cannot leak in.
 		let own = |upstream, local| Self {
+			unlisted: None,
 			node: self.node,
 			max_hops: self.max_hops,
 			scope: OriginScope::default(),
@@ -10016,9 +10539,8 @@ impl Consumer {
 		self.hidden.include
 	}
 
-	/// The egress stats context this handle was tagged with.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stats(&self) -> &stats::Session {
+	/// The egress context set by [`Self::with_stats`], for registering a gateway's wire counters.
+	pub fn stats(&self) -> &stats::Session {
 		&self.stats
 	}
 
@@ -10552,7 +11074,7 @@ impl Consumer {
 		// request. The watcher materializes the path from the best covering
 		// route, resolves the channel, and switches the front between routes for
 		// as long as one serves.
-		let broadcast = broadcast::Producer::new(broadcast::Info {
+		let broadcast = broadcast::Producer::front(broadcast::Info {
 			pool: self.pool.clone(),
 			cache_duration: self.cache_duration,
 			path: absolute.clone(),
@@ -10561,9 +11083,6 @@ impl Consumer {
 			frames: Default::default(),
 			edges: Default::default(),
 		});
-		// Each route's source decides which copy a metadata reader gets; the front keeps
-		// the two apart either way.
-		broadcast.serve_meta();
 		let request = kio::Producer::new(PendingFront::Selected(Incarnation(best, epoch)));
 		let consumer = request.consume();
 		// The front starts held by this request; see [`Front::new`].
@@ -10626,7 +11145,7 @@ pub struct Routes {
 	// One registration per table cursor feeding `state`: more than one when the
 	// consumer reads through a mount.
 	ids: Vec<ConsumerId>,
-	shared: SendCell<kio::Shared<OriginState>>,
+	shared: kio::Shared<SendCell<OriginState>>,
 	root: Path,
 
 	// Pending updates queued for this cursor. Coalesced so a slow consumer
@@ -10740,7 +11259,7 @@ impl Routes {
 		cursors: Vec<TableCursor>,
 		state: kio::Producer<OriginConsumerState>,
 		stats: stats::Session,
-		shared: &SendCell<kio::Shared<OriginState>>,
+		shared: &kio::Shared<SendCell<OriginState>>,
 		timers: Deadlines,
 	) -> Self {
 		let mut ids = Vec::with_capacity(cursors.len());
@@ -11091,8 +11610,10 @@ impl futures::Stream for Routes {
 
 	fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx).clone();
-		this.poll_next(&waiter)
+		let mut park = std::mem::take(&mut this.park);
+		let result = park.poll(cx, |waiter| this.poll_next(waiter));
+		this.park = park;
+		result
 	}
 }
 

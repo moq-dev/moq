@@ -7,6 +7,7 @@
 //! Relay fixtures opt out of process signals with `with_signals(false)`: only
 //! `shutdown_signal` owns those signals, which reach every listener in this process.
 
+mod activity;
 mod auth_lifetime;
 // Its listeners are the simulator (`test-support`) and the io_uring workers.
 #[cfg(any(feature = "test-support", uring))]
@@ -18,6 +19,8 @@ mod cluster_close;
 mod cluster_drain;
 mod cluster_idle;
 mod cluster_one_socket;
+#[cfg(feature = "test-support")]
+mod cluster_peers;
 #[cfg(feature = "test-support")]
 mod cluster_two_sessions;
 #[cfg(feature = "test-support")]

@@ -147,9 +147,9 @@ function coalesce(prev: Pending | undefined, event: RouteEvent): Pending | undef
 
 /** Reactive backing state shared by announcement producers and consumers. */
 class AnnounceState {
-	queue = new Signal(new Map<string, Pending>());
+	queue = new Map<string, Pending>();
 	// Keep a cursor across reads to avoid rescanning deleted entries.
-	cursor = this.queue.peek().entries();
+	cursor = this.queue.entries();
 	closed = new Once<Error | null>();
 	synced = new Signal(false);
 	// The queued events still to read before the stream counts as synced, or undefined
@@ -161,6 +161,15 @@ class AnnounceState {
 	// Open consumer handles; the stream is wanted while any is.
 	consumers = 0;
 	wanted = new Signal(false);
+
+	// Readers wait only while the queue is empty. Share one wakeup until an append,
+	// close or release makes them recheck, without a signal flush per event.
+	waiting?: PromiseWithResolvers<void>;
+
+	wake() {
+		this.waiting?.resolve();
+		this.waiting = undefined;
+	}
 }
 
 // Synced once nothing is owed and the reader has come back for more.
@@ -172,10 +181,9 @@ function settle(state: AnnounceState) {
 function closeState(state: AnnounceState, abort?: Error) {
 	if (state.closed.peek() !== undefined) return;
 	state.closed.set(abort ?? null);
-	state.queue.mutate((queue) => {
-		queue.clear();
-		state.cursor = queue.entries();
-	});
+	state.queue.clear();
+	state.cursor = state.queue.entries();
+	state.wake();
 	// Nothing more is coming, so nothing waiting on the boundary should hang.
 	state.owed = new Set();
 	state.reading = false;
@@ -223,20 +231,20 @@ export class Producer {
 		// Lite-07 forwarders follow each identity independently at the same prefix.
 		const { identity } = event.route;
 		const key = this.#claims ? JSON.stringify([event.prefix, typeof identity, identity?.toString()]) : event.prefix;
-		state.queue.mutate((queue) => {
-			const pending = coalesce(queue.get(key), event);
-			if (pending) {
-				// Lite-07 reports a new claim before withdrawing the old one. Don't let a
-				// queued update pull that withdrawal ahead of the replacement.
-				if (this.#claims && (pending.kind === "end" || pending.kind === "offline")) queue.delete(key);
-				queue.set(key, pending);
-			} else {
-				queue.delete(key);
-				state.cursor = queue.entries();
-				state.owed?.delete(key);
-				settle(state);
-			}
-		});
+		const queue = state.queue;
+		const pending = coalesce(queue.get(key), event);
+		if (pending) {
+			// Lite-07 reports a new claim before withdrawing the old one. Don't let a
+			// queued update pull that withdrawal ahead of the replacement.
+			if (this.#claims && (pending.kind === "end" || pending.kind === "offline")) queue.delete(key);
+			queue.set(key, pending);
+			state.wake();
+		} else {
+			queue.delete(key);
+			state.cursor = queue.entries();
+			state.owed?.delete(key);
+			settle(state);
+		}
 	}
 
 	/**
@@ -248,7 +256,7 @@ export class Producer {
 	synced() {
 		const state = this.#state;
 		if (state.owed !== undefined) return;
-		state.owed = new Set(state.queue.peek().keys());
+		state.owed = new Set(state.queue.keys());
 		settle(state);
 	}
 
@@ -282,7 +290,7 @@ let makeRoutes: (state: AnnounceState) => Routes;
 export class Routes {
 	#state: AnnounceState;
 	// Set once this handle closes, ending its own reads and guarding the consumer count.
-	#released = new Signal(false);
+	#released = false;
 
 	private constructor(state: AnnounceState) {
 		this.#state = state;
@@ -327,8 +335,8 @@ export class Routes {
 		state.reading = false;
 		settle(state);
 		for (;;) {
-			if (this.#released.peek()) return undefined;
-			const queue = state.queue.peek();
+			if (this.#released) return undefined;
+			const queue = state.queue;
 			if (queue.size) {
 				const next = state.cursor.next();
 				if (next.done) throw new Error("pending route missing from queue");
@@ -349,7 +357,8 @@ export class Routes {
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) return undefined;
 
-			await Signal.race(state.queue, state.closed, this.#released);
+			state.waiting ??= Promise.withResolvers<void>();
+			await state.waiting.promise;
 		}
 	}
 
@@ -359,8 +368,9 @@ export class Routes {
 	 * Idempotent.
 	 */
 	close() {
-		if (this.#released.peek()) return;
-		this.#released.set(true);
+		if (this.#released) return;
+		this.#released = true;
+		this.#state.wake();
 		if (--this.#state.consumers === 0) this.#state.wanted.set(false);
 	}
 }
@@ -389,7 +399,6 @@ export class Consumer {
 	}
 
 	/** Settles once the stream closes: `null` on a clean close, or the abort {@link Error}. */
-	// fallow-ignore-next-line unused-class-member
 	get closed(): GetPromise<Error | null> {
 		return this.#routes.closed;
 	}

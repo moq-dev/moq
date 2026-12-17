@@ -130,7 +130,7 @@ one-group refusal.
 - When this lands, move the cross-relay drill's transport-link subscriber to
   lite-07 (its TODO in `rs/moq-relay/tests/drills.rs`, from
   [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601); if
-  [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) lands first, it
+  [drop-moq-cluster](/quest/0.23/kixel-net/drop-moq-cluster.md) lands first, it
   replaces any remaining `PeerLink::Transport` cluster drill with a lite or
   Kixel peer drill) and test `moq-transport` range proxying through a relay
   connected to a `moq-transport` edge publisher (not a `cluster.connect`
@@ -169,5 +169,5 @@ Public API: none. Wire: none (existing messages only).
 
 ## Related
 
+- [Remove moq-cluster](/quest/0.23/kixel-net/drop-moq-cluster.md) - once `moq-cluster` drops in `0.23` wire phase, `moq-transport` becomes edge-only (single-hop `moq-transport` upstream range `FETCH` proxying stays, while relay-to-relay `moq-transport` clustering is removed)
 - [Restore single-group moq-transport FETCH serving in js/net](https://github.com/moq-dev/moq/pull/11930) - restores single-group FETCH serving in JavaScript
-- [Remove moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) - once `moq-cluster` drops in `0.23` wire phase, `moq-transport` becomes edge-only (single-hop `moq-transport` upstream range `FETCH` proxying stays, while relay-to-relay `moq-transport` clustering is removed)

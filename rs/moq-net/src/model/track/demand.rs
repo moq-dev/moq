@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::super::subscription::{Joining, max_of, widest};
-use super::{JoinAsk, Position, Range, Start, Subscription, TrackState, clamp_combined};
+use super::{Backend, JoinAsk, Position, Range, RoutedState, Start, Subscription, TrackState, clamp_combined};
 use crate::model::subscription::Policy;
 
 mod ranges;
@@ -1186,14 +1186,24 @@ impl Preferences {
 	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
 	/// read of what the track already reached. One on a track still requested joins until
 	/// the track resolves: see [`Self::settle`].
-	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
-		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
-		let pool = state.cache.pool().downgrade();
-		let opened = state.cache.pool().now_wall();
+	pub(super) fn register(
+		state: Backend<kio::Ref<'_, TrackState>, kio::Ref<'_, RoutedState>>,
+		value: Subscription,
+	) -> Self {
 		let shaped = value.history && value.exact_bounded();
-		let reached = shaped && state.reached(&value);
-		// A logical track asks the copy serving it too, which holds what the front has not read.
-		let routes = (shaped && !reached).then(|| state.routes().cloned()).flatten();
+		let (subscriptions, pool, opened) = dispatch!(&state, |guard| {
+			let pool = guard.cache.pool();
+			(
+				(!guard.is_closed()).then(|| guard.subscriptions.clone()),
+				pool.downgrade(),
+				pool.now_wall(),
+			)
+		});
+		let (reached, routes) = match &state {
+			Backend::Cached(copy) => (shaped && copy.reached(&value), None),
+			Backend::Routed(front) => (false, shaped.then(|| front.data.clone())),
+		};
+		// Never take a serving copy's lock under the front's.
 		drop(state);
 		let reached = reached
 			|| routes

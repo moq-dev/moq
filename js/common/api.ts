@@ -7,8 +7,8 @@
 // broken declaration fails the check. A workspace dependency resolves to its source, so a package's
 // report never depends on whether its dependencies are built.
 //
-// `bun js/common/api.ts check <dir>...` checks built packages, as `just check` and `just fix` run it
-// after their builds, in one process so the reports share the parsed standard library. Outside CI it
+// `bun js/common/api.ts check <dir>...` checks built packages. `just check` and `just fix` stream
+// each finished directory as a JSON line to `check -` to share one compiler cache. Outside CI the check
 // reuses a package's reports while every input of their last render is unchanged. A package's own
 // build does not run it, so a consumer building one from source needs none of this toolchain.
 // TypeDoc comes from moq-doc-api and resolves the TypeScript 6 it needs.
@@ -33,11 +33,13 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import {
 	Application,
 	type Context,
 	Converter,
 	type DeclarationReflection,
+	IntrinsicType,
 	type ParameterReflection,
 	ProjectReflection,
 	ReferenceReflection,
@@ -48,6 +50,7 @@ import {
 	type SignatureReflection,
 	type SomeType,
 	type TypeParameterReflection,
+	UnionType,
 } from "typedoc";
 import { bundleDeclarations } from "./bundled.ts";
 
@@ -99,7 +102,7 @@ async function reports(
 	dir: string,
 	declarations: string,
 	check: boolean,
-	loaded?: Set<string>,
+	loaded?: Map<string, string>,
 ): Promise<Map<string, string>> {
 	const work = mkdtempSync(join(tmpdir(), "moq-api-"));
 	try {
@@ -171,6 +174,19 @@ async function reports(
 			if (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) constants.add(reflection);
 			const written = (declaration as { type?: TypeNode }).type;
 			if (!written) return;
+			// A member of a written type literal, whose written type TypeDoc's `convertProperty` already
+			// converted as this would, except that it drops an optional member's `undefined`, which
+			// `exactOptionalPropertyTypes` tells apart: restore that rather than converting again,
+			// which would convert every nested member again too, doubling the work per level.
+			if (
+				context.convertingTypeNode &&
+				declaration.kind === ts.SyntaxKind.PropertySignature &&
+				literal(written) &&
+				reflection.type
+			) {
+				if (reflection.flags.isOptional) reflection.type = restoreUndefined(reflection.type, written);
+				return;
+			}
 			reflection.type = context.converter.convertType(
 				context.withScope(reflection),
 				literal(written) ? written : context.checker.getTypeOfSymbolAtLocation(symbol, declaration),
@@ -232,22 +248,31 @@ async function reports(
 			if (!program) return;
 			context.setActiveProgram(program);
 			const checker = program.getTypeChecker();
-			// TypeDoc converts a `@reexport` alias as the declaration it names, so a type written with
-			// the alias's name would resolve to nothing: register the alias for that reflection too.
+			// TypeDoc converts a `@reexport` alias as the declaration it names: the name it re-exports.
+			const reexported = (symbol: TsSymbol): TsSymbol | undefined => {
+				if (!(symbol.flags & ts.SymbolFlags.TypeAlias)) return undefined;
+				if (!context.getComment(symbol, ReflectionKind.TypeAlias)?.hasModifier("@reexport")) return undefined;
+				const declaration = symbol.declarations?.[0] as
+					| { type?: TypeNode & { typeName?: TypeNode } }
+					| undefined;
+				const named = declaration?.type?.typeName;
+				if (!named) return undefined;
+				const type = checker.getTypeAtLocation(named);
+				return type.aliasSymbol ?? type.getSymbol();
+			};
+			// So a type written with the alias's name would resolve to nothing: register the alias for
+			// that reflection too.
 			for (const source of program.getSourceFiles()) {
 				if (!own(source.fileName)) continue;
 				for (const statement of source.statements) {
-					const alias = statement as { name?: TypeNode; type?: TypeNode & { typeName?: TypeNode } };
-					const named = alias.type?.typeName;
-					if (statement.kind !== ts.SyntaxKind.TypeAliasDeclaration || !alias.name || !named) continue;
+					const alias = statement as { name?: TypeNode };
+					if (statement.kind !== ts.SyntaxKind.TypeAliasDeclaration || !alias.name) continue;
 					const symbol = checker.getSymbolAtLocation(alias.name);
-					if (!symbol || !context.getComment(symbol, ReflectionKind.TypeAlias)?.hasModifier("@reexport"))
-						continue;
-					const type = checker.getTypeAtLocation(named);
-					const target = type.aliasSymbol ?? type.getSymbol();
+					const target = symbol && reexported(symbol);
 					const reflection =
 						target && context.project.getReflectionFromSymbolId(context.createSymbolId(target));
-					if (reflection) context.project.registerSymbolId(reflection, context.createSymbolId(symbol));
+					if (symbol && reflection)
+						context.project.registerSymbolId(reflection, context.createSymbolId(symbol));
 				}
 			}
 			const queue: { symbol: TsSymbol; specifier: string; path: string[] }[] = [];
@@ -272,8 +297,11 @@ async function reports(
 				for (const child of checker.getExportsOfModule(symbol)) {
 					const target = context.resolveAliasedSymbol(child);
 					const at = [...path, child.name];
-					const id = key(context.createSymbolId(target));
-					if (!exported.has(id)) exported.set(id, { specifier, path: at.join(".") });
+					// A dependency's `@reexport` alias names the declaration it converts as, too.
+					for (const named of [target, reexported(target)]) {
+						const id = named && key(context.createSymbolId(named));
+						if (id && !exported.has(id)) exported.set(id, { specifier, path: at.join(".") });
+					}
 					if (target.flags & ts.SymbolFlags.Module && !seen.has(target)) {
 						seen.add(target);
 						queue.push({ symbol: target, specifier, path: at });
@@ -292,7 +320,10 @@ async function reports(
 			host: compilerHost(options),
 		});
 		for (const file of program.getSourceFiles()) {
-			loaded?.add(own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName);
+			if (!loaded || file.fileName.split("/").includes("node_modules")) continue;
+			// A shared source may have changed on disk since the compiler parsed it.
+			const path = own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName;
+			loaded.set(path, digest(file.text));
 		}
 		const project = app.converter.convert(
 			[...entries.keys()].map((file) => {
@@ -363,13 +394,16 @@ const ts: {
 		ImportType: number;
 		TypeAliasDeclaration: number;
 		ComputedPropertyName: number;
+		PropertySignature: number;
+		ParenthesizedType: number;
+		UnionType: number;
+		UndefinedKeyword: number;
 	};
 	forEachChild<T>(node: TypeNode, visit: (child: TypeNode) => T | undefined): T | undefined;
 } = createRequire(import.meta.resolve("typedoc"))("typescript");
 
-// The standard library as parsed once per process, by file and parse options. Each report compiles
-// a fresh program, where parsing the library is most of the work; the compiler binds a shared file
-// only once, as its language service does.
+// Parse shared files once per process and set of parse options. Each report compiles a fresh
+// program, but the compiler binds a shared file only once, as its language service does.
 const libraries = new Map<string, SourceFile>();
 
 // A compiler host that reads the standard library from `libraries`.
@@ -377,8 +411,13 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 	const host = ts.createCompilerHost(options);
 	const read = host.getSourceFile.bind(host);
 	const lib = dirname(ts.getDefaultLibFilePath(options));
+	const checking = import.meta.main && process.argv[2] === "check";
 	host.getSourceFile = (fileName, ...rest) => {
-		if (dirname(fileName) !== lib) return read(fileName, ...rest);
+		// The CLI checks one fixed checkout. Workspace dependencies resolve to those same
+		// sources across reports. Never retain a temporary package copy or a test fixture.
+		if (dirname(fileName) !== lib && !(checking && fileName.startsWith(`${ROOT}/`))) {
+			return read(fileName, ...rest);
+		}
 		const key = `${fileName}\0${JSON.stringify(rest[0])}`;
 		const cached = libraries.get(key);
 		if (cached) return cached;
@@ -387,6 +426,27 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 		return file;
 	};
 	return host;
+}
+
+// The type TypeDoc converted from `written`, with the `undefined` members of its top-level union,
+// which TypeDoc removes from an optional member's type, put back.
+function restoreUndefined(type: SomeType, written: TypeNode): SomeType {
+	// TypeDoc converts a parenthesized type as the type inside.
+	const unwrap = (at: TypeNode) => {
+		let node = at as TypeNode & { type?: TypeNode; types?: TypeNode[] };
+		while (node.kind === ts.SyntaxKind.ParenthesizedType && node.type) node = node.type;
+		return node;
+	};
+	const node = unwrap(written);
+	if (node.kind !== ts.SyntaxKind.UnionType || !node.types) return type;
+	const removed = node.types.filter((member) => unwrap(member).kind === ts.SyntaxKind.UndefinedKeyword).length;
+	if (removed === 0) return type;
+	const missing = Array.from({ length: removed }, () => new IntrinsicType("undefined"));
+	// With one other member left, TypeDoc replaced the union with that member.
+	if (node.types.length - removed === 1) return new UnionType([type, ...missing]);
+	if (type.type !== "union") throw new Error("TypeDoc converted a written union as another type");
+	type.types.push(...missing);
+	return type;
 }
 
 // Whether a written type names no value with `typeof`, and TypeDoc can convert it as written.
@@ -417,6 +477,11 @@ function locate(project: ProjectReflection, modules: Map<Reflection, string>, ex
 		if (type.refersToTypeParameter) return undefined;
 		const target = type.reflection;
 		if (target) {
+			// A dependency's declaration is named where its package exports it, so re-exporting that
+			// package here, which reflects the declaration, never renames an existing reference.
+			const id = project.getSymbolIdFromReflection(target);
+			const at = id && exported.get(key(id));
+			if (at) return at;
 			let module: Reflection | undefined = target;
 			while (module && !modules.has(module)) module = module.parent;
 			const specifier = module && modules.get(module);
@@ -554,7 +619,13 @@ class Renderer {
 		// declared here or comes from two places, when it is spelled with `import()` instead, or
 		// imported under another name where a clause needs one.
 		const sources = new Map<string, Set<string>>();
-		for (const child of module.children ?? []) sources.set(child.name, new Set([specifier ?? ""]));
+		for (const child of module.children ?? []) {
+			// A declaration re-exported from a dependency under its own name is that dependency's, as
+			// `locate` names references to it, so the re-export never renames them.
+			const id = this.#project.getSymbolIdFromReflection(child);
+			const at = id && id.packageName !== this.#name ? this.#exported.get(key(id)) : undefined;
+			sources.set(child.name, new Set([at?.path === child.name ? at.specifier : (specifier ?? "")]));
+		}
 		for (const [, , from = "", path = ""] of body.matchAll(placeholder)) {
 			const [head = ""] = path.split(".");
 			sources.set(head, (sources.get(head) ?? new Set()).add(from));
@@ -1038,9 +1109,17 @@ function declare(dir: string, out: string, manifest: Manifest) {
 // The checkout whose install provides this renderer's toolchain.
 const ROOT = resolve(import.meta.dir, "../..");
 
-async function checkAll(dirs: string[]): Promise<string[]> {
+async function* completed() {
+	for await (const line of createInterface({ input: process.stdin })) {
+		const dir: unknown = JSON.parse(line);
+		if (typeof dir !== "string" || !dir) throw new Error("Expected a package directory");
+		yield dir;
+	}
+}
+
+async function checkAll(dirs: string[] | AsyncIterable<string>): Promise<string[]> {
 	const stale: string[] = [];
-	for (const dir of dirs) {
+	for await (const dir of dirs) {
 		const current =
 			process.env.GITHUB_ACTIONS === "true"
 				? await reports(resolve(dir), join(resolve(dir), "dist"), true)
@@ -1072,7 +1151,7 @@ export async function cached(
 		return new Map(Object.entries(entry.reports));
 	}
 
-	const loaded = new Set<string>();
+	const loaded = new Map<string, string>();
 	const current = await reports(dir, join(dir, "dist"), true, loaded);
 	const manifest: Manifest = JSON.parse(readFileSync(join(dir, "dist/package.json"), "utf8"));
 	const inputs = new Set([import.meta.path, join(ROOT, "bun.lock"), join(dir, "dist/package.json")]);
@@ -1083,8 +1162,7 @@ export async function cached(
 		const installed = installation(dir, name);
 		if (installed) inputs.add(join(installed, "package.json"));
 	}
-	for (const file of loaded) {
-		if (file.split("/").includes("node_modules")) continue;
+	for (const file of loaded.keys()) {
 		inputs.add(file);
 		for (let at = dirname(file); dirname(at) !== at; at = dirname(at)) {
 			if (existsSync(join(at, "package.json"))) {
@@ -1094,7 +1172,7 @@ export async function cached(
 		}
 	}
 	const stored: Entry = {
-		inputs: Object.fromEntries([...inputs].sort().map((file) => [file, fingerprint(file)])),
+		inputs: Object.fromEntries([...inputs].sort().map((file) => [file, loaded.get(file) ?? fingerprint(file)])),
 		reports: Object.fromEntries(current),
 	};
 	// Written then renamed, so a concurrent reader never sees a partial entry.
@@ -1118,7 +1196,7 @@ if (import.meta.main) {
 	const [command, ...args] = process.argv.slice(2);
 	const [checkout, out] = args;
 	if (command === "check" && args.length > 0) {
-		const stale = await checkAll(args);
+		const stale = await checkAll(args.length === 1 && args[0] === "-" ? completed() : args);
 		if (stale.length > 0) {
 			console.error("The public API no longer matches its committed report; run `just fix` and review the diff:");
 			for (const file of stale) console.error(`  ${file}`);
@@ -1127,7 +1205,7 @@ if (import.meta.main) {
 	} else if (command === "baseline" && checkout && out && args.length === 2) {
 		await baseline(checkout, out);
 	} else {
-		console.error("usage: bun js/common/api.ts check <dir>... | baseline <checkout> <out>");
+		console.error("usage: bun js/common/api.ts check (- | <dir>...) | baseline <checkout> <out>");
 		process.exit(2);
 	}
 }

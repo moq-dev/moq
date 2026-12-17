@@ -78,7 +78,7 @@ moq-shaper = { path = "../moq-shaper" }
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 # Tests run workers on a manual clock.
 moq-uring = { path = ".", features = ["_manual"] }
-nix = { workspace = true }
+nix = { workspace = true, features = ["net", "socket", "uio"] }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }

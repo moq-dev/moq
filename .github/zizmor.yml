@@ -2,6 +2,10 @@
 # suppressed with its reason: inline as `# zizmor: ignore[rule]` beside the
 # code it justifies, or here when the reason covers a whole rule or file.
 rules:
+  # Enforce the one-day minimum used for dependency updates.
+  dependabot-cooldown:
+    config:
+      days: 1
   # `./.github/...` is how every local action is referenced, and actionlint
   # does not accept the `$/` self-repository syntax zizmor suggests instead.
   self-repository:

@@ -120,7 +120,10 @@ func publish(_ session: Session, _ options: Options) async throws {
     }
     try audio.finish()
     try video.finish()
-    guard let ack = options.ack else { return }
+    guard let ack = options.ack else {
+        try route.broadcast.close()
+        return
+    }
     try catalog.finish()
     report("finish ready linger_us=10000000")
     try await Task.sleep(for: .seconds(10))

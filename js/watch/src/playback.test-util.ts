@@ -66,11 +66,25 @@ class AudioCodec {
 	constructor(init: AudioDecoderInit) {
 		this.init = init;
 	}
-	configure() {}
-	reset() {}
-	async flush() {}
-	close() {}
+	state: CodecState = "unconfigured";
+	#drained = false;
+	configure() {
+		this.state = "configured";
+		this.#drained = false;
+	}
+	reset() {
+		this.state = "unconfigured";
+	}
+	async flush() {
+		// The libav fallback drains the codec until its next configuration.
+		if (this.#drained) throw new Error("audio decoder already drained");
+		this.#drained = true;
+	}
+	close() {
+		this.state = "closed";
+	}
 	decode({ timestamp }: EncodedAudioChunkInit) {
+		if (this.#drained) throw new Error("audio decoder already drained");
 		this.init.output({
 			timestamp,
 			sampleRate: RATE,
@@ -108,7 +122,7 @@ class Picture {
 }
 
 /** Install WebCodecs, canvas refresh and the two ends of the real render processor's port. */
-export function browser(transport: unknown) {
+export function browser(transport: unknown, audioDelay?: Duration) {
 	const callbacks = new Map<number, FrameRequestCallback>();
 	let id = 0;
 	let worklet: FakeWorklet | undefined;
@@ -118,6 +132,7 @@ export function browser(transport: unknown) {
 	let painted: Picture | undefined;
 
 	class FakeWorklet {
+		readonly channels: Float32Array[];
 		readonly context: FakeContext;
 		output?: FakeGain;
 		readonly render = new Render();
@@ -128,7 +143,8 @@ export function browser(transport: unknown) {
 				this.render.port.onmessage?.({ data } as MessageEvent<Message>);
 			},
 		});
-		constructor(context: FakeContext) {
+		constructor(context: FakeContext, _name: string, options: { outputChannelCount: number[] }) {
+			this.channels = Array.from({ length: options.outputChannelCount[0] }, () => new Float32Array(QUANTUM));
 			this.context = context;
 		}
 		connect(output: FakeGain) {
@@ -137,6 +153,19 @@ export function browser(transport: unknown) {
 		}
 		disconnect() {
 			if (worklet === this) worklet = undefined;
+		}
+	}
+
+	class DelayedAudioCodec extends AudioCodec {
+		#last = Promise.resolve();
+		override decode(chunk: EncodedAudioChunkInit) {
+			this.#last = sleep(audioDelay ?? Duration.ZERO).then(() => {
+				if (this.state === "configured") super.decode(chunk);
+			});
+		}
+		override async flush() {
+			await this.#last;
+			await super.flush();
 		}
 	}
 
@@ -164,6 +193,10 @@ export function browser(transport: unknown) {
 			this.reset();
 			this.state = "closed";
 		}
+		#last = Promise.resolve();
+		flush() {
+			return this.#last;
+		}
 		decode({ type, data, timestamp }: EncodedVideoChunkInit) {
 			const [height, publisher, key] = data as Uint8Array;
 			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
@@ -171,7 +204,7 @@ export function browser(transport: unknown) {
 			this.#publisher = publisher;
 			submitted ??= now();
 			const { signal } = this.#pending;
-			void sleep(Duration.millis(DECODE), { signal }).then(
+			this.#last = sleep(Duration.millis(DECODE), { signal }).then(
 				() => {
 					if (signal.aborted) return;
 					decoded ??= now();
@@ -202,7 +235,7 @@ export function browser(transport: unknown) {
 		AudioWorkletNode: FakeWorklet,
 		GainNode: FakeGain,
 		AudioEncoder: class {},
-		AudioDecoder: AudioCodec,
+		AudioDecoder: audioDelay ? DelayedAudioCodec : AudioCodec,
 		VideoDecoder: VideoCodec,
 		EncodedAudioChunk: Chunk,
 		EncodedVideoChunk: Chunk,
@@ -221,7 +254,6 @@ export function browser(transport: unknown) {
 	for (const [key, value] of Object.entries(globals))
 		Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
 
-	const output = new Float32Array(QUANTUM);
 	return {
 		canvas: canvas as unknown as HTMLCanvasElement,
 		get submitted() {
@@ -233,21 +265,24 @@ export function browser(transport: unknown) {
 		get readings() {
 			return readings;
 		},
-		paint() {
+		refresh() {
 			const pending = [...callbacks.values()];
 			callbacks.clear();
 			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
 			return painted;
 		},
+		get painted() {
+			return painted;
+		},
 		quantum() {
 			if (!worklet?.output?.connected || worklet.context.state !== "running") return;
-			const { context, render, port } = worklet;
+			const { context, render, port, channels } = worklet;
 			Reflect.set(globalThis, "currentTime", context.currentTime);
-			output.fill(0);
-			render.process([], [[output]], {});
+			for (const channel of channels) channel.fill(0);
+			render.process([], [channels], {});
 			context.currentTime += QUANTUM / RATE;
 			for (const data of render.sent.splice(0)) port.dispatchEvent(new MessageEvent("message", { data }));
-			return worklet.output.gain.value > 0 ? output : undefined;
+			return worklet.output.gain.value > 0 ? channels[0] : undefined;
 		},
 		[Symbol.dispose]() {
 			for (const [key, descriptor] of saved) {

@@ -27,7 +27,9 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
 # It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
+test-support = ["_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
+# Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
+_manual = ["kio/manual"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension on moq-relay's own links. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]
@@ -73,8 +75,8 @@ serde = { workspace = true }
 serde_with = { workspace = true, features = ["hex"] }
 thiserror = { workspace = true }
 # `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
-tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"], optional = true }
+tikv-jemallocator = { version = "0.8", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
 tokio = { workspace = true, features = ["full"] }
 # The TLS stream `tcp::TlsAcceptor` accepts from a listener sharing its port.
 tokio-rustls = { workspace = true }
@@ -103,6 +105,7 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
+kla = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.

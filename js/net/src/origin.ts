@@ -11,6 +11,7 @@
  * @module
  */
 import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import { RouteCursor, RouteTable } from "./advertisements.ts";
 import type * as Announce from "./announce.ts";
 import * as announce from "./announced.ts";
 import type { Credential } from "./auth.ts";
@@ -45,6 +46,11 @@ import {
 } from "./wire.ts";
 
 export type { Cost, Incarnation, RouteInfo } from "./hop.ts";
+
+/** A scoped table and its position in the origin's change history. */
+class Projection extends RouteTable {
+	readonly source = new RouteCursor();
+}
 
 /** The rooted permissions shared by a handle and every route it inserts. */
 class Scope {
@@ -302,41 +308,48 @@ class Scope {
 		return out;
 	}
 
-	// The origin replaces its table on each write. Preserve that identity through the
-	// projection so grant-only wakes can reuse the publisher's claim index.
-	#projections = new WeakMap<Advertisements, Advertisements>();
+	// The scoped handle can outlive the session. Keep a projection only while a sender holds it.
+	#projection?: WeakRef<Projection>;
 
 	/**
-	 * The advertisements that may serve this scope, relative to its root. Every prefix at or
-	 * above the root presents as the empty path, as far above it as its claim is above the root,
-	 * most specific first, since that is the order a request beneath the root resolves in.
+	 * The candidates a reader of this scope may use, at or beneath `from`: one limited to exact paths
+	 * stays only while one of them, at or beneath both the row and the root, is a path this scope may
+	 * ask for. Whoever reads the row keeps those that serve the path asked for.
 	 */
+	#shown(from: Path.Valid, candidates: readonly Advertised[] | undefined): readonly Advertised[] | undefined {
+		if (!candidates) return undefined;
+		const shown = ({ only, alone }: Advertised) => this.shares(from, only, alone);
+		const visible = candidates.every(shown) ? candidates : candidates.filter(shown);
+		return visible.length === 0 ? undefined : visible;
+	}
+
+	/** Project changed filings relative to this handle, merging all ancestors at the root. */
 	projectRoutes(values: Advertisements | undefined): Advertisements | undefined {
-		if (!values || this === Scope.all) return values;
-		const cached = this.#projections.get(values);
-		if (cached) return cached;
-		const out = new Map<Path.Valid, readonly Advertised[]>();
-		const covering: [Path.Valid, Advertised[]][] = [];
-		const rootDepth = Path.parts(this.root).length;
-		for (const [path, candidates] of values) {
-			const relative = Path.stripPrefix(this.root, path);
-			const above = relative === null || relative === Path.empty();
-			if (above && !Path.hasPrefix(path, this.root)) continue;
+		if (!values) return undefined;
+		let out = this.#projection?.deref();
+		const paths = out?.source.read(values);
+		if (!out || !paths) {
+			out = new Projection();
+			out.source.read(values);
+			this.#projection = new WeakRef(out);
+		}
+		let rootChanged = false;
+		for (const path of paths ?? values.keys()) {
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
 			if (!this.overlaps(path)) continue;
-			// One limited to exact paths stays only while one of them, at or beneath both the row and the
-			// root, is a path this scope may ask for: whoever reads this row keeps those that serve the
-			// path asked for.
-			const from = above ? this.root : path;
-			const shown = ({ only, alone }: Advertised) => this.shares(from, only, alone);
-			const visible = candidates.every(shown) ? candidates : candidates.filter(shown);
-			if (visible.length === 0) continue;
-			if (!above) {
-				out.set(relative, visible);
-				continue;
+			if (Path.hasPrefix(path, this.root)) rootChanged = true;
+			else {
+				const relative = Path.stripPrefix(this.root, path);
+				if (relative !== null) out.write(relative, this.#shown(path, values.get(path)));
 			}
-			// Hold the empty path's place in the order until every covering prefix is known.
-			if (covering.length === 0) out.set(Path.empty(), []);
+		}
+		if (!rootChanged) return out;
+
+		const covering: [Path.Valid, Advertised[]][] = [];
+		const rootDepth = Path.parts(this.root).length;
+		for (const path of coveringPrefixes(this.root)) {
+			const visible = this.#shown(this.root, values.get(path));
+			if (!visible) continue;
 			// Raised to the root, a claim is that much further above it, so its Above names its own
 			// prefix: claims of one prefix supersede each other wherever each is filed. It keeps
 			// where it is filed, so a read beneath the root ranks it as a request there resolves, and
@@ -380,12 +393,11 @@ class Scope {
 					compareTier(this.root, a, b) ||
 					compareTie(this.root, a, b),
 			);
-			out.set(
+			out.write(
 				Path.empty(),
 				ranked.map(({ value }) => value),
 			);
-		}
-		this.#projections.set(values, out);
+		} else out.write(Path.empty(), undefined);
 		return out;
 	}
 }
@@ -833,7 +845,10 @@ class OriginState {
 			}
 		};
 		change(this.filed);
-		if (originated) change(this.offered);
+		if (originated) {
+			change(this.offered);
+			this.originated.mutate((table) => table?.write(prefix, this.#advertisements(prefix)));
+		}
 		for (const front of this.#below.get(prefix) ?? []) {
 			if (previous && (!route || previous.route.identity !== route.identity))
 				front.update(previous.route.identity);
@@ -886,7 +901,7 @@ class OriginState {
 	// originated dynamics. Ref is the local front or the route entry, so a
 	// republish diffs as retract-then-announce and a re-price as another active.
 	// Undefined once the origin closes, which ends the sessions publishing it.
-	originated = new Signal<Advertisements | undefined>(new Map());
+	originated = new Signal<RouteTable | undefined>(new RouteTable());
 
 	// Every open prefix route's server, advertised or not, so the origin's close ends each
 	// handler loop even for a route that is hidden or withdrawn.
@@ -1633,28 +1648,19 @@ class OriginState {
 		for (const covered of beneath) this.refresh(covered);
 	}
 
-	/** Rebuild the publisher-facing originated table after an advertisement write. */
-	rebuildOriginated(): void {
-		if (this.closed.peek() !== undefined) {
-			this.originated.set(undefined);
-			return;
-		}
-		// A local broadcast and an originated dynamic at one path compete on cost, as they do for requests.
-		const out = new Map<Path.Valid, Advertised[]>();
-		for (const path of new Set([...this.routes.peek(), ...this.local.keys()])) {
-			const ranking = this.offered.get(path);
-			if (!ranking) continue;
-			const rows = [...ranking.values()].sort(
-				(a, b) =>
-					Number((a.route.above ?? 0n) - (b.route.above ?? 0n)) ||
-					compareRoutes(a.route, b.route) ||
-					Number(b.exact) - Number(a.exact) ||
-					routeHops(a.route) - routeHops(b.route) ||
-					b.arrival - a.arrival,
-			);
-			out.set(path, rows.map(present));
-		}
-		this.originated.set(out);
+	// A local broadcast and an originated dynamic at one path compete on cost, as they do for requests.
+	#advertisements(path: Path.Valid): Advertised[] | undefined {
+		const ranking = this.offered.get(path);
+		if (!ranking) return undefined;
+		const rows = [...ranking.values()].sort(
+			(a, b) =>
+				Number((a.route.above ?? 0n) - (b.route.above ?? 0n)) ||
+				compareRoutes(a.route, b.route) ||
+				Number(b.exact) - Number(a.exact) ||
+				routeHops(a.route) - routeHops(b.route) ||
+				b.arrival - a.arrival,
+		);
+		return rows.map(present);
 	}
 
 	/**
@@ -2180,7 +2186,6 @@ export class Producer implements Table {
 		if (this.#state.created.get(path)?.front !== front) throw new Error("broadcast is closed");
 		this.#state.local.set(path, front);
 		this.#state.file(path, front, route, true, { only: this.#state.created.get(path)?.only });
-		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
 
@@ -2188,7 +2193,6 @@ export class Producer implements Table {
 		if (this.#state.local.get(path) !== front) return;
 		this.#state.local.delete(path);
 		this.#state.file(path, front, undefined, true);
-		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
 
@@ -2251,7 +2255,6 @@ export class Producer implements Table {
 			}
 		};
 		const refresh = () => {
-			if (originated) this.#state.rebuildOriginated();
 			for (const [at] of filed) this.#state.refreshPrefix(at);
 		};
 
@@ -2544,6 +2547,7 @@ let makeRequesting: (
 let makeFollowing: (
 	path: Path.Valid,
 	active: Getter<broadcast.Consumer | undefined>,
+	synced: Getter<boolean>,
 	closed: Once<Error | null>,
 	dispose: Dispose,
 ) => Following;
@@ -2668,6 +2672,9 @@ export class Following {
 	 */
 	readonly active: Getter<broadcast.Consumer | undefined>;
 
+	/** Whether this follower has processed its sources' initial announcements and resolved any matching claim. */
+	readonly synced: Getter<boolean>;
+
 	/**
 	 * Settles on refusal, origin shutdown, or explicit close.
 	 * Waits through gaps in announcements for a later start, even when pinned to an identity.
@@ -2680,17 +2687,19 @@ export class Following {
 	private constructor(
 		path: Path.Valid,
 		active: Getter<broadcast.Consumer | undefined>,
+		synced: Getter<boolean>,
 		closed: GetPromise<Error | null>,
 		dispose: Dispose,
 	) {
 		this.path = path;
 		this.active = active;
+		this.synced = synced;
 		this.closed = closed;
 		this.#dispose = dispose;
 	}
 
 	static {
-		makeFollowing = (path, active, closed, dispose) => new Following(path, active, closed, dispose);
+		makeFollowing = (path, active, synced, closed, dispose) => new Following(path, active, synced, closed, dispose);
 	}
 
 	/** Withdraw the follower. The path stays routed for any other open request. Idempotent. */
@@ -2926,7 +2935,19 @@ export class Consumer implements Reader {
 			throw error;
 		}
 
-		return makeFollowing(path, active, closed, () => finish(null));
+		const synced = new Derived(
+			[this.#state.snapshots, this.#state.sessions, closed, active, watched.version],
+			(snapshots, sessions, end, value) => {
+				if (end !== undefined) return true;
+				if (sessions.discovery !== sessions.total) return false;
+				for (const prefix of coveringPrefixes(absolute)) if (snapshots.has(prefix)) return false;
+				// Discovery can finish while an announced handler is preparing its answer.
+				if (value) return true;
+				if (identity === undefined) return !this.#state.identity(absolute);
+				return !(this.#state.best(absolute, identity) instanceof ServeState);
+			},
+		);
+		return makeFollowing(path, active, synced, closed, () => finish(null));
 	}
 
 	// One resolution of `path`. A follower's (`announced`) takes only an announced front and
@@ -3468,7 +3489,7 @@ export class Consumer implements Reader {
 
 	/**
 	 * The announced local broadcast at `path`, when it beats the originated routes there.
-	 * Resolves through what rebuildOriginated advertised: a peer never sees received routes.
+	 * Resolves through the originated rankings: a peer never sees received routes.
 	 */
 	#local(path: Path.Valid, identity?: Identity.Valid): broadcast.Consumer | undefined {
 		if (!this.#state.local.has(path)) return undefined;

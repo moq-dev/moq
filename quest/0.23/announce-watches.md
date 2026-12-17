@@ -76,4 +76,4 @@ Public API stays unchanged. Only the unpublished lite-08 wire changes.
 
 ## Related
 
-- [MoQ over Kixel](/quest/m3/kixel-net/moq-service.md) - owns routing removal and the mixed-cluster bridge
+- [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md) - owns routing removal and the mixed-cluster bridge

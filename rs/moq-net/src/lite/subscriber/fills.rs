@@ -759,6 +759,7 @@ impl Recovery {
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
+			recovery: true,
 			producer: serving.clone(),
 			framing: lite::Framing::new(serving.info(), serve.subscriber.version),
 		};
@@ -973,13 +974,13 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Start(start))
 							if active.started.is_none() && start.id == 0 =>
 						{
-							// Below its start the publisher delivers nothing.
 							let from = start.start.unwrap_or(groups.end);
-							given_up(
-								groups.start..from.clamp(groups.start, groups.end),
-								Refusal::Passing(StreamError::NotFound),
-								None,
-							);
+							// Lite-07 has already sent FIN. Leave the prefix outstanding until
+							// the peer's verdicts or FIN so a reset still answers the gaps.
+							if !version.has_skip() {
+								let prefix = groups.start..from.clamp(groups.start, groups.end);
+								given_up(prefix, Refusal::Passing(StreamError::NotFound), None);
+							}
 							active.started = Some(start.start);
 							self.start = Some(start.start);
 							// Starting past the run answers all of it, so nothing more is asked.
@@ -988,16 +989,13 @@ impl Recovery {
 								cap(&self.groups, active)?;
 							}
 						}
-						// Before lite-07 a drop only ever named staleness. A lite-07 drop is this
-						// subscription's alone, so it answers the fills owing the groups now. Below
-						// its start the SUBSCRIBE_START already answered them, which a publisher
-						// naming them again, as an OLD too, does not change.
+						// Only legacy drops leave START's answer standing.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							let refusal = match version.has_skip() {
-								true => Refusal::Passing(StreamError::NotFound),
-								false => Refusal::Stale,
-							};
-							given_up(dropped.groups, refusal, answered);
+							if version.has_skip() {
+								given_up(dropped.groups, Refusal::Passing(StreamError::NotFound), None);
+							} else {
+								given_up(dropped.groups, Refusal::Stale, answered);
+							}
 						}
 						// Never produced, such as the keys between two sparse group starts: the copy
 						// records the skip, as the subscription itself does, and a fill owing one is
@@ -1009,7 +1007,10 @@ impl Recovery {
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
-							given_up(old.groups, Refusal::Stale, answered);
+							let named = old.groups.start.max(groups.start)..old.groups.end.min(groups.end);
+							self.serving
+								.give_up(named, track::Hole::stale(old.max_age).capped(active.stale_cap));
+							given_up(old.groups, Refusal::Stale, None);
 						}
 						// Nothing at or past the track's end will be produced. Lite-05 specified an
 						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
@@ -1036,6 +1037,20 @@ impl Recovery {
 						// still arriving/reading before removing the subscription entry. Lite-07
 						// names every start without a grace timer.
 						Recv::Ended if *finished => {
+							// START rules out delivery, but only FIN rules out a more specific
+							// verdict. Include refusals already handed to fills in earlier polls.
+							if version.has_skip()
+								&& let Some(end) = answered
+								&& groups.start < end
+							{
+								let prefix = groups.start..end;
+								if let Ok(mut tail) = active.tail.write() {
+									tail.account(prefix.clone(), now);
+								}
+								for gap in self.refused.gaps(&prefix) {
+									self.fresh.insert(gap, Refusal::Passing(StreamError::NotFound));
+								}
+							}
 							let settled = {
 								let tail = active.tail.read();
 								tail.covers(groups.clone()) && !tail.is_reading()
@@ -1050,6 +1065,11 @@ impl Recovery {
 								};
 								*draining = Some(Box::new(settle));
 							}
+						}
+						Recv::Ended
+							if version == lite::Version::Lite05 && active.end.is_some() && active.started.is_none() =>
+						{
+							self.end(StreamError::NotFound);
 						}
 						// Or once it finished the track, before every stream it opened landed.
 						Recv::Ended if active.end.is_some() => {

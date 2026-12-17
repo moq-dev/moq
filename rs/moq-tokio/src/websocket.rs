@@ -566,7 +566,11 @@ async fn connect_tls_override(
 		.await
 		.map(crate::spawn_qmux)
 		.map_err(Error::connect)?;
-	Ok(crate::client::Reached { session, chain })
+	Ok(crate::client::Reached {
+		session,
+		chain,
+		watch: None,
+	})
 }
 
 /// The most response header bytes [`upgrade`] reads before giving up on the server.

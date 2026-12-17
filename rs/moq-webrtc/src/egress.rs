@@ -5,7 +5,7 @@
 //! `MediaAdded` event the session loop calls [`EgressSource::on_track`]
 //! which spawns a pump task that serves the best enabled rendition in any of the
 //! line's negotiated codecs, re-picks as the catalog changes, and feeds RTP-ready
-//! frames back to the session loop via an mpsc channel.
+//! frames back to the session loop via separate audio and video channels.
 //!
 //! Used by `server subscribe` (WHEP server) and `client publish` (WHIP
 //! client). SDP negotiation lives in the matching modules; this file is
@@ -31,6 +31,8 @@ use crate::{Error, Result, codec};
 /// Pump tasks build these and send them down the channel; the session loop
 /// receives them and calls `rtc.writer(mid).write(pt, wallclock, time, payload)`.
 pub struct WriteRequest {
+	/// Where the frame sits in the video dependency chain, if any.
+	pub group: Group,
 	/// Negotiated media line to write to.
 	pub mid: Mid,
 	/// Negotiated RTP payload type.
@@ -39,8 +41,14 @@ pub struct WriteRequest {
 	pub time: MediaTime,
 	/// Complete encoded media frame.
 	pub payload: Bytes,
-	/// Counts the frame's payload as read once str0m takes it ([`codec::PacketizedFrame::charge`]).
+	/// Counts the original payload on delivery ([`codec::PacketizedFrame::charge`]).
 	pub charge: (moq_net::stats::Bill, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Group {
+	Audio { expires: Instant },
+	Video { start: bool },
 }
 
 /// Maps the shared MoQ presentation timeline to str0m's wallclock.
@@ -87,6 +95,29 @@ impl EgressClock {
 	}
 }
 
+/// Keep live audio readable even while an admitted video frame drains.
+pub(crate) struct Writes {
+	audio_rx: mpsc::Receiver<WriteRequest>,
+	video_rx: mpsc::Receiver<WriteRequest>,
+}
+
+impl Writes {
+	/// Close only once all pumps have finished and both queues are empty.
+	pub async fn recv(&mut self, allow_video: bool) -> Option<WriteRequest> {
+		tokio::select! {
+			biased;
+			Some(req) = self.audio_rx.recv() => Some(req),
+			Some(req) = self.video_rx.recv(), if allow_video => Some(req),
+			else => if allow_video { None } else { std::future::pending().await },
+		}
+	}
+}
+
+struct Senders {
+	audio: mpsc::Sender<WriteRequest>,
+	video: mpsc::Sender<WriteRequest>,
+}
+
 /// Holds the export source and catalog, and spawns per-rendition pump tasks.
 pub struct EgressSource {
 	timelines: Timelines,
@@ -98,10 +129,10 @@ pub struct EgressSource {
 	catalog: watch::Receiver<Catalog>,
 	/// Why the catalog stopped, until the session takes it.
 	catalog_end: Option<tokio::task::JoinHandle<Result<()>>>,
-	/// Cloned into each pump until [`Self::end`], so the writes channel closes once the
+	/// Cloned into each pump until [`Self::end`], so the channels close once the
 	/// catalog ended and every pump has written what it holds.
-	writes_tx: Option<mpsc::Sender<WriteRequest>>,
-	writes_rx: Option<mpsc::Receiver<WriteRequest>>,
+	writes_tx: Option<Senders>,
+	writes: Option<Writes>,
 }
 
 impl EgressSource {
@@ -111,30 +142,31 @@ impl EgressSource {
 	/// rendition whose catalog `broadcast` field references a sibling broadcast is
 	/// resolved against the same origin.
 	///
-	/// The session loop drives the pumps via the returned channel; the
+	/// The session loop drives the pumps via the returned channels; the
 	/// caller hands `EgressSource` to [`Session::egress`](crate::session::Session::egress)
-	/// which takes the receiver via [`Self::take_writes`].
+	/// which takes the receivers via [`Self::take_writes`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
 		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
 
-		let (tx, rx) = mpsc::channel(64);
+		let (audio, audio_rx) = mpsc::channel(64);
+		let (video, video_rx) = mpsc::channel(64);
 		Ok(Self {
 			timelines: watch::Sender::new(HashMap::new()),
 			source,
 			catalog,
 			catalog_end: Some(catalog_end),
-			writes_tx: Some(tx),
-			writes_rx: Some(rx),
+			writes_tx: Some(Senders { audio, video }),
+			writes: Some(Writes { audio_rx, video_rx }),
 		})
 	}
 
-	/// One-shot extractor for the write-request receiver. The session loop
+	/// One-shot extractor for both write-request receivers. The session loop
 	/// awaits on this to forward frames into str0m.
-	pub fn take_writes(&mut self) -> mpsc::Receiver<WriteRequest> {
-		self.writes_rx.take().expect("EgressSource writes_rx already taken")
+	pub fn take_writes(&mut self) -> Writes {
+		self.writes.take().expect("EgressSource writes already taken")
 	}
 
 	/// One-shot extractor for why the catalog stopped. A failure, such as the source's route
@@ -143,7 +175,7 @@ impl EgressSource {
 		self.catalog_end.take().expect("EgressSource catalog_end already taken")
 	}
 
-	/// Open no more lines, as the catalog ended cleanly: the writes channel closes once every
+	/// Open no more lines, as the catalog ended cleanly: both channels close once every
 	/// pump has served its rendition to the end.
 	pub(crate) fn end(&mut self) {
 		self.writes_tx = None;
@@ -160,13 +192,14 @@ impl EgressSource {
 			tracing::debug!(?mid, "egress track added after the catalog ended; ignored");
 			return Ok(());
 		};
-		if !formats
+		let Some(format) = formats
 			.iter()
-			.any(|format| format.codec == Codec::Opus || video_kind(format.codec).is_some())
-		{
+			.find(|format| format.codec == Codec::Opus || video_kind(format.codec).is_some())
+		else {
 			tracing::warn!(?formats, "unsupported egress codecs; egress track ignored");
 			return Ok(());
-		}
+		};
+		let tx = if format.codec.is_audio() { &tx.audio } else { &tx.video };
 		let pump = Pump {
 			timelines: self.timelines.clone(),
 			interval: None,
@@ -657,7 +690,9 @@ impl Pump {
 					None => serving = None,
 				},
 				frame = read(self.mid, &mut next) => match frame {
-					Some(frame) if self.joins(&frame) => {
+					Some(mut frame) if self.joins(&frame) => {
+						// The join keyframe starts this rendition for the viewer even mid-group.
+						frame.1.group_start = true;
 						// Held frames play out first unless the new rendition covers their time.
 						while let Some((_, prev)) = held.frames.front()
 							&& prev.timestamp_us < frame.1.timestamp_us
@@ -746,6 +781,15 @@ impl Pump {
 		self.playhead = self.playhead.max(Some(frame.timestamp_us));
 		let ticks = us_to_ticks(frame.timestamp_us, format.clock_rate);
 		let request = WriteRequest {
+			group: if format.codec.is_audio() {
+				Group::Audio {
+					expires: Instant::now().saturating_add(MAX_DELAY),
+				}
+			} else {
+				Group::Video {
+					start: frame.group_start,
+				}
+			},
 			mid: self.mid,
 			pt: format.pt,
 			time: MediaTime::new(ticks, format.clock_rate),
@@ -840,32 +884,27 @@ fn us_to_ticks(timestamp_us: u64, clock_rate: Frequency) -> u64 {
 	((timestamp_us as u128 * rate) / 1_000_000) as u64
 }
 
-/// Write one `WriteRequest` into str0m.
+/// Return whether str0m accepted the frame while connected.
 ///
 /// Lives here (not in session.rs) so the egress data shape is colocated
 /// with the channel definition. Logs and swallows non-fatal errors; an
 /// `UnknownPt` error after renegotiation isn't worth tearing down the
 /// session over.
-pub fn dispatch(rtc: &mut str0m::Rtc, request: WriteRequest, wallclock: Instant) {
+pub fn dispatch(rtc: &mut str0m::Rtc, request: &WriteRequest, wallclock: Instant) -> bool {
 	// str0m holds what it takes before the peer connects, sending it only once SRTP is up and
 	// then only what its buffers kept, so only a write once connected counts. The few frames
 	// held across the handshake go uncounted rather than charge a peer that never connects.
 	let connected = rtc.is_connected();
 	let Some(writer) = rtc.writer(request.mid) else {
 		tracing::debug!(?request.mid, "egress write before media available");
-		return;
+		return false;
 	};
-	let WriteRequest {
-		pt,
-		time,
-		payload,
-		charge: (bill, bytes),
-		mid: _,
-	} = request;
-	match writer.write(pt, wallclock.into_std(), time, payload.to_vec()) {
-		Ok(()) if connected => bill.deliver(bytes),
-		Ok(()) => {}
-		Err(err) => tracing::warn!(%err, "egress write rejected by str0m"),
+	match writer.write(request.pt, wallclock.into_std(), request.time, request.payload.to_vec()) {
+		Ok(()) => connected,
+		Err(err) => {
+			tracing::warn!(%err, "egress write rejected by str0m");
+			false
+		}
 	}
 }
 

@@ -8088,8 +8088,8 @@ fn video_raw_publish_from_many_threads() {
 		.join()
 		.unwrap();
 
-	// The raw track also carries the container's end marker.
-	for _ in 0..8 + 1 {
+	// The group end times the last picture without adding a ninth frame.
+	for _ in 0..8 {
 		assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
 	}
 	assert_eq!(frames.recv_terminal(), 0);
@@ -8770,6 +8770,7 @@ fn session_connect_invalid_url() {
 
 #[test]
 fn session_connect_and_close() {
+	crate::ffi::start_host_clock();
 	let cb = States::new();
 	let url = b"moqt://localhost:1";
 	let session = id(unsafe {
@@ -8798,6 +8799,7 @@ fn session_connect_and_close() {
 /// A failing first dial reaches `on_state` as the terminal snapshot, naming its failure.
 #[test]
 fn a_failing_dial_reports_its_failure() {
+	crate::ffi::start_host_clock();
 	// Hang up on every connection, so a WebSocket dial fails fast. Holding the listener
 	// keeps a parallel test from taking the port.
 	let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -9851,6 +9853,7 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 /// another session's broadcast only from a `proxy` origin.
 #[test]
 fn announce_route_crosses_a_relay_session() {
+	crate::ffi::start_host_clock();
 	let source = id(moq_origin_create());
 	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
 	let sink = id(moq_origin_create());
@@ -9920,6 +9923,7 @@ fn announce_route_crosses_a_relay_session() {
 /// not its text, pins a request or a follower to that stream.
 #[test]
 fn a_minted_identity_pins_request_and_follow() {
+	crate::ffi::start_host_clock();
 	let source = id(moq_origin_create());
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
@@ -10031,6 +10035,7 @@ fn a_minted_identity_pins_request_and_follow() {
 /// the next producer's group instead of ending the track.
 #[test]
 fn raw_track_reads_past_a_group_a_drop_left_open() {
+	crate::ffi::start_host_clock();
 	let info = || moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
 	let payload = |frame_id: u32| {
@@ -10152,6 +10157,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 
 #[test]
 fn server_accepts_a_session() {
+	crate::ffi::start_host_clock();
 	let served = id(moq_origin_create());
 	let broadcast = publish_broadcast(served, b"demo");
 
@@ -10273,6 +10279,7 @@ fn server_accepts_a_session() {
 
 #[test]
 fn server_rejects_a_session() {
+	crate::ffi::start_host_clock();
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
 
@@ -11144,6 +11151,7 @@ impl AuthServer {
 /// and swapping it renews the announcement on the same session, withdrawing the old token.
 #[test]
 fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
+	crate::ffi::start_host_clock();
 	for version in ["moq-transport-18", "moq-transport-22"] {
 		let sink = id(moq_origin_create());
 		let (addr, seen) = base_moqt_server(version, sink);
@@ -11190,6 +11198,7 @@ fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
 /// A claim's credential rides its announcement too, and zero takes it off again.
 #[test]
 fn a_claim_credential_rides_the_moq_transport_announce() {
+	crate::ffi::start_host_clock();
 	let sink = id(moq_origin_create());
 	let (addr, seen) = base_moqt_server("moq-transport-18", sink);
 	let source = id(moq_origin_create());
@@ -11255,6 +11264,7 @@ fn a_credential_needs_a_token_and_a_session() {
 /// On moq-lite 07 the peer's AUTH verdict answers a credential: a grant, or its refusal code.
 #[test]
 fn a_moq_lite_peer_answers_a_credential_over_auth() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
@@ -11290,6 +11300,7 @@ fn a_moq_lite_peer_answers_a_credential_over_auth() {
 /// moq-lite before 07 has no AUTH, and its requests carry no token, so nothing can.
 #[test]
 fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-06");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-06", 0);
@@ -11306,6 +11317,7 @@ fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
 /// A dialed session presents its credentials again on every reconnect, with no new mint.
 #[test]
 fn a_credential_rides_every_reconnect() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, false);
@@ -11336,6 +11348,7 @@ fn a_credential_rides_every_reconnect() {
 /// and ends its wait.
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	// The server cannot finish the transport handshake before its first admit.
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
@@ -11366,6 +11379,7 @@ fn freeing_a_credential_offline_cancels_it() {
 /// its wait.
 #[test]
 fn freeing_a_credential_awaiting_auth_cancels_it() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
@@ -11385,6 +11399,7 @@ fn freeing_a_credential_awaiting_auth_cancels_it() {
 /// Closing a session ends the wait of a credential still waiting for it.
 #[test]
 fn a_pending_credential_ends_with_its_session() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 	let credential = mint(client, b"pending");

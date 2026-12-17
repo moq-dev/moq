@@ -276,22 +276,26 @@ impl Worker {
 		}
 
 		let cx = Context::from_waker(waker);
-		let waiter = self.park.hold(&cx);
-		if let Poll::Ready(value) = waiter.poll_future(future) {
-			return Ok(Some(value));
-		}
-		// The waiter stays registered for the next push even once the set is
-		// drained.
-		let passes = self.tasks.poll_passes(waiter, self.passes);
-		self.shared.metrics.passes.add(passes as u64);
-		#[cfg(feature = "_probe")]
-		if previous != self.tasks.len() {
-			self.shared
-				.metrics
-				.tasks
-				.store(self.tasks.len() as u64, Ordering::Relaxed);
-		}
-		Ok(None)
+		let result = self.park.poll(&cx, |waiter| {
+			if let Poll::Ready(value) = waiter.poll_future(future) {
+				return Poll::Ready(value);
+			}
+			// Stay registered for the next push even once the set is drained.
+			let passes = self.tasks.poll_passes(waiter, self.passes);
+			self.shared.metrics.passes.add(passes as u64);
+			#[cfg(feature = "_probe")]
+			if previous != self.tasks.len() {
+				self.shared
+					.metrics
+					.tasks
+					.store(self.tasks.len() as u64, Ordering::Relaxed);
+			}
+			Poll::Pending
+		});
+		Ok(match result {
+			Poll::Ready(value) => Some(value),
+			Poll::Pending => None,
+		})
 	}
 
 	/// End a turn: park on its submissions when nothing is left to run, or

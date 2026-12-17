@@ -1,13 +1,13 @@
 {
   "git+https://github.com/kixel-ai/swole?rev=c294c0a1bde83c320ef33e396527c098105ee4ee#0.1.3": "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84",
   "git+https://github.com/kixel-ai/swole?rev=c294c0a1bde83c320ef33e396527c098105ee4ee#swole-macros@0.1.3": "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_macros@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7"
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
+  "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8"
 }

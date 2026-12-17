@@ -7,9 +7,11 @@
 
 /** A package's directory of self-hosted files. */
 export * as Assets from "./assets.ts";
+export { remix } from "./channels.ts";
 /** Unlocking Web Audio on a user gesture. */
 export * as Gesture from "./gesture.ts";
 /** Browser detection for engine-specific workarounds. */
 export * as Hacks from "./hacks.ts";
 /** The libav WebCodecs polyfill. */
 export * as Libav from "./libav.ts";
+export { Resampler } from "./resampler.ts";

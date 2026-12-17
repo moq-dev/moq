@@ -2,16 +2,18 @@
 //!
 //! A [`Consumer`] lists a [`Store`] prefix a [`Producer`](crate::Producer) wrote and creates every
 //! stored track on a `moq_net` broadcast, the archived catalog included, with its stored
-//! timescale and priority and no max age: the store's retention bounds what it holds. Each
+//! timescale and priority and no max age. [`Config::retention`] can limit playback independently
+//! of when the store deletes old objects, even after the archive has finished. Each
 //! track's live feed starts at its newest stored sequence, and every older group is served on
 //! demand from the store through [`track::Requests`](moq_net::track::Requests) fills.
 //!
 //! A reader's time start older than the newest group is looked up from the object keys, each of
 //! which carries where its group starts, so the range starts at the stored group containing it
-//! however old, and a time end stops just past the group containing it.
+//! or the oldest retained group for an earlier time, and a time end stops just past the group containing it.
 //!
-//! A growing archive is followed: every [`Config::refresh`], one delimiter LIST of the prefix
-//! finds added tracks, and one LIST per track after its newest key finds new objects. That LIST
+//! Every [`Config::refresh`], one delimiter LIST of a growing archive finds added tracks,
+//! and one LIST per track finds new objects. With retention it also includes the last media
+//! object and any end-only continuation the recorder may have refreshed. That LIST
 //! covers the whole track instead once the objects added since its last whole listing outnumber
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
 //! once, so a reader attached to a pruned archive indexes about what the store retains. When the
@@ -70,6 +72,12 @@ pub struct Config {
 	pub refresh: Duration,
 	/// The most object bytes kept in memory, so neighbouring groups come from one GET.
 	pub cache: u64,
+	/// Limit reads from this consumer to objects whose store last-modified time is less
+	/// than this age behind the kio wall clock. Rewriting an object restarts its window.
+	/// Always keep the newest object of each track, track metadata and skip records.
+	/// Defaults to no limit. Readers can finish a group they already hold. This cannot
+	/// revoke copies already sent to a downstream relay or another independent cache.
+	pub retention: Option<Duration>,
 }
 
 impl Default for Config {
@@ -78,6 +86,7 @@ impl Default for Config {
 			finished: false,
 			refresh: Duration::from_secs(1),
 			cache: 64 * 1024 * 1024,
+			retention: None,
 		}
 	}
 }
@@ -92,6 +101,12 @@ impl Config {
 	/// Set [`refresh`](Self::refresh).
 	pub fn with_refresh(mut self, refresh: Duration) -> Self {
 		self.refresh = refresh;
+		self
+	}
+
+	/// Set [`retention`](Self::retention) without changing the store.
+	pub fn with_retention(mut self, retention: impl Into<Option<Duration>>) -> Self {
+		self.retention = retention.into();
 		self
 	}
 
@@ -132,6 +147,7 @@ impl Finisher {
 }
 
 struct Shared<S> {
+	retention: Option<Duration>,
 	store: Store<S>,
 	cache: quick_cache::sync::Cache<Path, Arc<Object>, Weight>,
 }
@@ -172,6 +188,7 @@ impl<S: ObjectStore> Consumer<S> {
 	/// [`Error::Path`] when it holds a key the layout does not name.
 	pub async fn open(store: Store<S>, broadcast: broadcast::Producer, config: Config) -> Result<Self> {
 		let shared = Arc::new(Shared {
+			retention: config.retention,
 			store,
 			cache: quick_cache::sync::Cache::with_weighter(
 				// Estimated item count; the byte capacity below is the real bound.
@@ -388,7 +405,9 @@ async fn refresh<S: ObjectStore>(
 		};
 		let info = track::info(&stored)?;
 		let skips_dir = layout::track_skips_dir(prefix, &name)?;
-		let index = Arc::new(Mutex::new(Index::new(dir, skips_dir, &stored)?));
+		let mut index = Index::new(dir, skips_dir, &stored)?;
+		index.retention = shared.retention;
+		let index = Arc::new(Mutex::new(index));
 		refreshed.added.push((name.clone(), info, index.clone()));
 		tracks.push(Snapshot {
 			name,
@@ -401,6 +420,10 @@ async fn refresh<S: ObjectStore>(
 	'tracks: for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
+		// On opening, preserve fallback candidates until the newest GET succeeds.
+		if track.started {
+			shared.expire(&mut track.index.lock().unwrap());
+		}
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
 		if skips {
 			let late = index::refresh_skips(store.inner(), &track.index).await?;
@@ -413,7 +436,15 @@ async fn refresh<S: ObjectStore>(
 		}
 
 		let (objects, from, newest) = match track.started {
-			true => (listed.objects, 0, None),
+			true => (
+				listed
+					.objects
+					.into_iter()
+					.map(|(start, stored)| (start, stored.path))
+					.collect(),
+				0,
+				None,
+			),
 			false => {
 				// A lifecycle batch may expire the newest before older objects.
 				// Walk strictly backwards, even if reconciliation finds newer keys.
@@ -452,6 +483,14 @@ async fn refresh<S: ObjectStore>(
 	Ok(refreshed)
 }
 
+impl<S> Shared<S> {
+	fn expire(&self, index: &mut Index) {
+		index.expire(|path| {
+			self.cache.remove(path);
+		});
+	}
+}
+
 /// The object at `path`, from the cache or one GET, checked against the key it is listed under.
 /// Only a confirming listing turns an unavailable object into a retention gap.
 async fn object<S: ObjectStore>(
@@ -461,6 +500,9 @@ async fn object<S: ObjectStore>(
 	start: Start,
 	timed: bool,
 ) -> Result<Option<Arc<Object>>> {
+	if shared.retention.is_some() && !index.lock().unwrap().contains(start) {
+		return Ok(None);
+	}
 	let result = shared
 		.cache
 		.get_or_insert_async(path, async {
@@ -473,6 +515,15 @@ async fn object<S: ObjectStore>(
 			Ok(Arc::new(object))
 		})
 		.await;
+	// A fill can wait for storage across the cutoff, or race another fill's pruning.
+	if shared.retention.is_some() && result.is_ok() {
+		let mut index = index.lock().unwrap();
+		shared.expire(&mut index);
+		if !index.contains(start) {
+			shared.cache.remove(path);
+			return Ok(None);
+		}
+	}
 	match result {
 		Ok(object) => Ok(Some(object)),
 		Err(err) => match index::pruned(shared.store.inner(), index, start).await {

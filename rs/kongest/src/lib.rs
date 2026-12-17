@@ -26,6 +26,7 @@ mod rate;
 pub mod scream;
 mod unlimited;
 
+pub use pacer::payload::Pacer;
 pub use rate::{Delivery, Packet};
 pub use unlimited::Unlimited;
 
@@ -455,3 +456,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod invariants;

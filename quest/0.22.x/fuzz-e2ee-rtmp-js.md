@@ -2,7 +2,7 @@
 
 ## Goal
 
-Close the remaining untrusted-input parser and protocol gaps not covered by [fuzz-gateway-parsers](/quest/0.22.x/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md) (MoQ TS adapters), or [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220) (pure-TS engine): fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine.
+Close the remaining untrusted-input parser and protocol gaps not covered by [fuzz-gateway-parsers](/quest/0.22.x/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, [ts-verify/fuzz](/quest/0.22.x/ts-verify/fuzz.md) (MoQ TS adapters), or [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220) (pure-TS engine): fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine.
 
 Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/0.22.x/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, `hang` catalog) or the existing targets for `mp4::repair`, `moq-archive::layout`, and LOC frames (moq-mux's `loc`).
 
@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Fuzz gateway parsers](/quest/0.22.x/fuzz-gateway-parsers.md) - covers `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, and `hang` catalog
-- [MPEG-TS adapter fuzzer](/quest/m3/ts-verify/fuzz.md) - covers MoQ-layer MPEG-TS catalog, passthrough, MPTS, and export fuzzing (pure-TS engine fuzzing moved to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220))
+- [MPEG-TS adapter fuzzer](/quest/0.22.x/ts-verify/fuzz.md) - covers MoQ-layer MPEG-TS catalog, passthrough, MPTS, and export fuzzing (pure-TS engine fuzzing moved to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220))

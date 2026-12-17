@@ -3954,6 +3954,44 @@ test("published names refuse navigation segments", () => {
 	}
 });
 
+test("a follower waits for an announced claim to answer before reporting sync", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.from("pool"));
+	const following = origin.follow(Path.from("pool/job"));
+	const requests = claim.requested();
+	const request = (await requests.next()).value;
+	expect(following.synced.peek()).toBe(false);
+	const broadcast = new BroadcastProducer();
+	request.serve(broadcast);
+	await settle();
+	expect(following.active.peek()).toBeDefined();
+	expect(following.synced.peek()).toBe(true);
+	following.close();
+	await requests.return?.();
+	broadcast.close();
+	claim.close();
+	origin.close();
+});
+
+test("a follower syncs with just the initial sets covering its path", () => {
+	const origin = new Producer();
+	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());
+	const following = scoped.follow(Path.from("room/cam"));
+	const beneath = wireOf(scoped).snapshot(Path.from("room/cam/other"));
+	expect(following.synced.peek()).toBe(true);
+	const above = wireOf(scoped).snapshot(Path.from("room"));
+	expect(following.synced.peek()).toBe(false);
+	above();
+	expect(following.synced.peek()).toBe(true);
+	const detach = wireOf(scoped).attach(false);
+	expect(following.synced.peek()).toBe(false);
+	detach();
+	expect(following.synced.peek()).toBe(true);
+	beneath();
+	following.close();
+	origin.close();
+});
+
 test("an exact listing reports only what could serve its path, and waits only on sets above it", async () => {
 	const origin = new Producer();
 	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());

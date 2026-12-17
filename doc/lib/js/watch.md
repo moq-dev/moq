@@ -207,8 +207,6 @@ const player = new Watch.Player({
     video: { canvas },
     viewer: { viewers: connection.viewers },
 });
-// player.broadcast, player.video, player.audio, player.text, player.sync,
-// player.renderer, and player.emitter expose the pipeline.
 // Call player.close() when playback ends.
 ```
 
@@ -235,6 +233,33 @@ in bits per second instead while media downloads, which also caps what video sel
 leave the connection's estimate unclaimed. Without a claim, video selects the best rendition its
 `video.target` allows. To stop the relay probing while still adapting, keep the claim and call
 `connection.viewers.setTarget(0)`.
+
+### Custom rendering
+
+For a compositor with its own canvas, pass `video: { visible: "always" }` to
+`Player` so it downloads video without a canvas to observe.
+
+```ts
+const scope = new Watch.Signals.Effect();
+const latest = Watch.latestFrame(scope, player.video.frames);
+// In each paint, draw latest.peek() if defined. Call scope.close() when done.
+```
+
+The helper owns the picture and closes it on replacement, stream end or
+teardown. Clone it before keeping it beyond the current paint. The last
+picture stays available during a pause or disconnect. Close the scope to
+clear the tile.
+
+For an independent stream of paced pictures, use
+`player.video.frames.subscribe(scope)`. Close every frame you read. The
+subscription survives rendition switches and ends when the decoder closes.
+A slow reader drops its oldest queued frames.
+
+The stream is transferable, but browsers clone its chunks, leaving sender
+handles to garbage collection. For a worker, read one frame whenever the
+worker asks for the next picture and transfer ownership explicitly with
+`worker.postMessage(frame, [frame])`. Close the frame in the worker after
+drawing, or on the sender if posting fails.
 
 ## Catching up
 

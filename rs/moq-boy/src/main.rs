@@ -360,6 +360,7 @@ fn run_emulator(
 	let mut game_stats = stats::Stats::new();
 	let mut status = status::Status {
 		buttons: Vec::new(),
+		inputs: BTreeMap::new(),
 		latency: BTreeMap::new(),
 		stats: game_stats.report(),
 		location: session.location.clone(),
@@ -396,7 +397,9 @@ fn run_emulator(
 			let elapsed = start.elapsed();
 			let encode_ms = u32::try_from(session.video_encoder.encode_duration().as_millis()).unwrap_or(u32::MAX);
 
+			let mut changed = false;
 			while let Ok(cmd) = cmd_rx.try_recv() {
+				changed = true;
 				match cmd {
 					input::Command::Buttons {
 						buttons,
@@ -442,6 +445,11 @@ fn run_emulator(
 					}
 				}
 			}
+			// Rebuild both views once per batch, without copying held inputs on idle frames.
+			if changed {
+				status.inputs = emu.viewer_buttons();
+				status.buttons = emu.pressed_buttons().into_iter().collect();
+			}
 		}
 
 		// Wait for next frame.
@@ -472,7 +480,6 @@ fn run_emulator(
 
 		// Publish status (only if changed). It is updated in place, so a frame copies none of the
 		// viewers' latency breakdowns just to serialize them.
-		status.buttons = emu.pressed_buttons().iter().copied().collect();
 		status.stats = game_stats.report();
 		status_publisher.publish(&status);
 

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Once } from "@moq/signals";
 import fc from "fast-check";
@@ -101,6 +101,40 @@ test.each(["pending", "outside", "duplicate"])("rejects a %s claim", async (kind
 	if (kind === "duplicate") await routed.receive({ ...start, claim: { ...start.claim, unavailable: true } });
 	await expect(routed.receive(start)).rejects.toThrow(ProtocolViolation);
 	routed.close();
+});
+
+test("a large listing logs once at sync and never per claim", async () => {
+	const { routed } = session();
+	const producer = new announce.Producer();
+	const reader = producer.consume();
+	routed.attach(producer, requests[0]);
+	await yieldNow();
+	await routed.receive({ status: "ok" });
+
+	const debug = spyOn(console, "debug").mockImplementation(() => {});
+	try {
+		const listing = Array.from({ length: 1_000 }, (_, i) => Path.from(`live/${i}`));
+		for (const suffix of listing) {
+			await routed.receive({ status: "start", suffix, identity: names[0], claim: ownClaim(0n) });
+		}
+		expect(debug).not.toHaveBeenCalled();
+		await routed.receive({ status: "synced", prefix: 0n });
+		for (const prefix of listing) {
+			expect(await reader.next()).toMatchObject({ kind: "start", prefix, route: { identity: names[0] } });
+		}
+		expect(debug).toHaveBeenCalledTimes(1);
+		debug.mockClear();
+
+		await routed.receive({ status: "change", id: 0n, claim: { ...ownClaim(0n), draining: true } });
+		expect(await reader.next()).toMatchObject({ kind: "update", prefix: listing[0] });
+		await routed.receive({ status: "endedId", id: 0n });
+		expect(await reader.next()).toMatchObject({ kind: "end", prefix: listing[0] });
+		expect(debug).not.toHaveBeenCalled();
+	} finally {
+		debug.mockRestore();
+		reader.close();
+		routed.close();
+	}
 });
 
 test("a reader attached by a GOAWAY listener starts with the draining winner", async () => {

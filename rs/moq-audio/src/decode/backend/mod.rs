@@ -98,6 +98,9 @@ type Open = fn(&AudioConfig) -> Result<Box<dyn Backend>, Error>;
 struct Candidate {
 	name: &'static str,
 	supports: fn(&AudioConfig) -> bool,
+	/// Run the static part of open for inspection. Playback runs it inside
+	/// open so it can report precise configuration errors without parsing twice.
+	configured: fn(&AudioConfig) -> bool,
 	open: Open,
 }
 
@@ -107,12 +110,14 @@ const PLATFORM: &[Candidate] = &[
 	Candidate {
 		name: audiotoolbox::NAME,
 		supports: audiotoolbox::supports,
+		configured: audiotoolbox::configured,
 		open: audiotoolbox::AudioToolbox::open,
 	},
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
 		supports: mediafoundation::supports,
+		configured: |_| true,
 		open: mediafoundation::MediaFoundation::open,
 	},
 ];
@@ -121,22 +126,31 @@ const SOFTWARE: &[Candidate] = &[
 	Candidate {
 		name: libopus::NAME,
 		supports: |config| matches!(config.codec, AudioCodec::Opus),
+		configured: |config| libopus::Libopus::configuration(config).is_ok(),
 		open: libopus::Libopus::open,
 	},
 	Candidate {
 		name: pcm::NAME,
 		supports: |config| matches!(config.codec, AudioCodec::Pcm),
+		configured: |config| pcm::Pcm::configuration(config).is_ok(),
 		open: pcm::Pcm::open,
 	},
-	// Claims every AAC profile and refuses at open what it can't decode: the
-	// profile that matters is the description's, which the catalog string can
-	// contradict.
 	Candidate {
 		name: symphonia::NAME,
 		supports: |config| matches!(config.codec, AudioCodec::AAC(_)),
+		configured: |config| symphonia::Symphonia::configuration(config).is_ok(),
 		open: symphonia::Symphonia::open,
 	},
 ];
+
+pub(super) fn available_names(catalog: &AudioConfig) -> Vec<&'static str> {
+	PLATFORM
+		.iter()
+		.chain(SOFTWARE)
+		.filter(|candidate| (candidate.supports)(catalog) && (candidate.configured)(catalog))
+		.map(|candidate| candidate.name)
+		.collect()
+}
 
 /// Open the first backend that advertises the catalog rendition and accepts the track.
 pub(crate) fn open(catalog: &AudioConfig, config: &Config) -> Result<Box<dyn Backend>, Error> {
@@ -362,6 +376,7 @@ mod tests {
 	const PLATFORM_STUB: Candidate = Candidate {
 		name: "platform",
 		supports: |config| matches!(config.codec, AudioCodec::Opus),
+		configured: |_| true,
 		open: |_| Ok(Box::new(Stub("platform"))),
 	};
 
@@ -370,12 +385,14 @@ mod tests {
 	const REFUSING: Candidate = Candidate {
 		name: "refusing",
 		supports: |config| matches!(config.codec, AudioCodec::Opus),
+		configured: |_| true,
 		open: |_| Err(Error::Unsupported("not this track".into())),
 	};
 
 	const SOFTWARE_STUB: Candidate = Candidate {
 		name: "software",
 		supports: |config| matches!(config.codec, AudioCodec::Opus),
+		configured: |_| true,
 		open: |_| Ok(Box::new(Stub("software"))),
 	};
 
@@ -383,6 +400,7 @@ mod tests {
 	const PCM_ONLY: Candidate = Candidate {
 		name: "pcm-only",
 		supports: |config| matches!(config.codec, AudioCodec::Pcm),
+		configured: |_| true,
 		open: |_| panic!("opened for a codec it does not advertise"),
 	};
 
@@ -454,6 +472,7 @@ mod tests {
 		const FAULTY: Candidate = Candidate {
 			name: "faulty",
 			supports: |config| matches!(config.codec, AudioCodec::Opus),
+			configured: |_| true,
 			open: |_| Err(Error::Codec("allocation failed".into())),
 		};
 

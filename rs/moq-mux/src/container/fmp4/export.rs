@@ -11,6 +11,7 @@ use crate::Result;
 use crate::catalog::Stream;
 use crate::container::Frame;
 use crate::container::consumer::Event;
+use crate::container::declared::{self, DeclaredClock};
 use crate::container::fmp4::Error;
 use crate::container::{ExportSource, Resume};
 use moq_net::Timestamp;
@@ -416,6 +417,81 @@ impl Buffer {
 	}
 }
 
+/// One decode timeline across fragment and group boundaries.
+#[derive(Default)]
+pub(super) struct Clock {
+	declared: Option<DeclaredClock<Frame>>,
+	/// Unsigned tfdt needs one fixed translation for the entire decode timeline.
+	shift: Option<i128>,
+}
+
+impl Clock {
+	/// An independently fetched segment cannot know the preceding segment's last
+	/// DTS. Reserve one tick per leading picture before the earliest slot.
+	/// The muxer anchors the resulting run at the segment keyframe.
+	pub(super) fn segment(depth: usize) -> Self {
+		let mut clock = DeclaredClock::new(depth);
+		clock.floor(declared::Floor::Pending);
+		Self {
+			declared: Some(clock),
+			shift: Some(depth as i128),
+		}
+	}
+
+	pub(super) fn finish_cadence(&mut self) -> Option<u64> {
+		self.declared.as_mut().and_then(DeclaredClock::finish_cadence)
+	}
+
+	fn cadence(&self) -> Option<u64> {
+		self.declared.as_ref().and_then(DeclaredClock::cadence)
+	}
+
+	/// Whether the clock holds a frame it has yet to release.
+	pub(super) fn holds(&self) -> bool {
+		self.declared.as_ref().is_some_and(|clock| clock.len() > 0)
+	}
+
+	/// The newest frame the clock holds, still unreleased.
+	pub(super) fn last_mut(&mut self) -> Option<&mut Frame> {
+		self.declared.as_mut().and_then(DeclaredClock::last_mut)
+	}
+
+	pub(super) fn start(&mut self, depth: Option<usize>) {
+		let prior = self.declared.take();
+		self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
+	}
+
+	pub(super) fn push(&mut self, mut frame: Frame, scale: u64, out: &mut VecDeque<Frame>) -> Result<()> {
+		// Only authored decode times reach encode_fragment. Undeclared tracks
+		// continue to infer their timeline from durations.
+		frame.decode = None;
+		if let Some(clock) = &mut self.declared {
+			let source = frame.timestamp;
+			let pts = super::timestamp_ticks(source, moq_net::Timescale::new(scale)?)?;
+			clock.push(frame, pts, source)?;
+			self.release(false, scale, out)?;
+		} else {
+			out.push_back(frame);
+		}
+		Ok(())
+	}
+
+	pub(super) fn release(&mut self, flush: bool, scale: u64, out: &mut VecDeque<Frame>) -> Result<()> {
+		if let Some(clock) = &mut self.declared {
+			while let Some((mut frame, dts, pts)) = clock.pop(flush)? {
+				// Leave PTS (and audio) in place. Signed trun offsets carry the
+				// difference, including for pictures now presented before decode.
+				let shift = *self.shift.get_or_insert_with(|| (-dts).max(0));
+				let decode = u64::try_from(dts + shift).map_err(|_| Error::PtsOverflow)?;
+				frame.decode = Some(Timestamp::from_scale(decode, scale)?);
+				frame.timestamp = Timestamp::from_scale(pts, scale)?;
+				out.push_back(frame);
+			}
+		}
+		Ok(())
+	}
+}
+
 struct Fmp4Track {
 	phase: Phase,
 
@@ -425,8 +501,12 @@ struct Fmp4Track {
 	/// must keep its sample entry, except to settle a provisional one.
 	declaration: Option<Declaration>,
 
-	/// The next decoded frame from the source, used for cross-track timestamp ordering.
-	pending: Option<Frame>,
+	/// One frame, or the bounded burst a declared clock releases after its lookahead.
+	pending: VecDeque<Frame>,
+	/// Close the buffer once the short group released at GroupEnd has drained.
+	closing: bool,
+	clock: Clock,
+	declared_group: Option<u64>,
 
 	buffer: Buffer,
 
@@ -441,9 +521,8 @@ struct Fmp4Track {
 	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate.
 	default_frame: Duration,
 
-	/// The latest presentation time written, so a resubscription that replays it fails
-	/// instead of writing the track's history twice.
-	written: Option<Duration>,
+	/// Highest source PTS, before the declared clock rounds or separates ties.
+	latest: Option<Timestamp>,
 
 	/// Where the last written fragment's decode timeline ended, in ticks at `timescale`.
 	///
@@ -478,14 +557,35 @@ impl Fmp4Track {
 			default_frame: config.default_frame(),
 			config,
 			declaration: None,
-			pending: None,
+			pending: VecDeque::new(),
+			closing: false,
+			clock: Clock::default(),
+			declared_group: None,
 			buffer: Buffer::Empty,
-			written: None,
+			latest: None,
 			decode_end: None,
 			held: 0,
 			track_id,
 			timescale,
 		})
+	}
+
+	/// Reject replay at independent boundaries while allowing reordered pictures within a GOP.
+	fn observe(&mut self, name: &str, timestamp: Timestamp, independent: bool) -> Result<()> {
+		if let Some(latest) = self.latest {
+			if independent && Duration::try_from(timestamp)? <= Duration::try_from(latest)? {
+				return Err(Error::TrackRewound {
+					track: name.to_string(),
+					start: Duration::try_from(timestamp)?,
+					written: Duration::try_from(latest)?,
+				}
+				.into());
+			}
+			self.latest = Some(crate::container::later(latest, timestamp));
+		} else {
+			self.latest = Some(timestamp);
+		}
+		Ok(())
 	}
 
 	/// When the next content this track will contribute starts: the first frame of
@@ -497,7 +597,7 @@ impl Fmp4Track {
 	fn next_start(&self) -> Option<Duration> {
 		self.buffer
 			.first()
-			.or(self.pending.as_ref())
+			.or(self.pending.front())
 			.and_then(|frame| crate::container::time(frame.timestamp))
 	}
 
@@ -519,6 +619,12 @@ impl Fmp4Track {
 	/// Nothing more will be read: the subscription ended, or the rendition left.
 	fn finished(&self) -> bool {
 		!matches!(self.phase, Phase::Reading(_))
+	}
+
+	fn drained(&self) -> bool {
+		self.clock.declared.as_ref().is_none_or(|clock| clock.len() == 0)
+			&& self.pending.is_empty()
+			&& self.buffer.is_empty()
 	}
 
 	fn described(&self) -> bool {
@@ -547,11 +653,21 @@ impl Fmp4Track {
 
 	/// The rendition left the catalog after the init: end the subscription, keeping where
 	/// it stopped for a return. What was already read still goes out.
-	fn depart(&mut self) {
-		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-			Phase::Reading(subscription) | Phase::Ended(subscription) => Phase::Departed(subscription.source.resume()),
-			phase => phase,
+	fn depart(&mut self) -> Result<()> {
+		let (Phase::Reading(subscription) | Phase::Ended(subscription)) = &self.phase else {
+			return Ok(());
 		};
+		let mut resume = subscription.source.resume();
+		self.close_group()?;
+		// Flushing before the earliest slot was known can leave no room for
+		// leading pictures. Both a returning rendition and a spare use this cursor.
+		if self.clock.declared.as_ref().is_some_and(DeclaredClock::forced)
+			&& let Some(group) = self.declared_group
+		{
+			resume.past_group(group);
+		}
+		self.phase = Phase::Departed(resume);
+		Ok(())
 	}
 
 	/// Apply a newer catalog entry for the same rendition.
@@ -569,11 +685,16 @@ impl Fmp4Track {
 		self.describe(name)
 	}
 
-	/// End what the rendition read from the track it moved off: the frame read ahead is
-	/// dropped, and the buffered run goes out as a fragment of its own, before the new track's.
-	fn moved(&mut self) {
-		self.pending = None;
-		self.buffer.close();
+	/// Drain a short group's lookahead before closing its last fragment. A
+	/// replacement continues the same output track, including its decode clock.
+	fn close_group(&mut self) -> Result<()> {
+		self.clock.release(true, self.timescale, &mut self.pending)?;
+		if self.pending.is_empty() {
+			self.buffer.close();
+		} else {
+			self.closing = true;
+		}
+		Ok(())
 	}
 
 	/// Resubscribe a rendition that left the catalog after the init and came back, or moved
@@ -768,14 +889,14 @@ impl<S: Stream> Export<S> {
 	/// useful for downstream consumers that throttle by fragment rate, or to bound an
 	/// audio track whose publisher never cuts it. [`Duration::ZERO`] emits one fragment
 	/// per frame. Video with unknown duration waits for the next timestamp or endpoint
-	/// marker; audio and samples with explicit durations remain immediate. Otherwise
+	/// marker. Declared video first waits for its decode slots. Audio and
+	/// samples with explicit durations then go out immediately. Otherwise
 	/// the cap applies in addition to the group boundary.
 	///
 	/// A fragment cut inside a GOP continues the decode timeline where the previous one
-	/// ended, so B-frame video keeps increasing decode times. Such a fragment cannot see
-	/// the reordering around it, so unless the catalog declares `reorder: 0` (or the codec
-	/// never reorders), a video sample with unknown duration lasts no longer than the
-	/// catalog frame rate's cadence.
+	/// ended. A declared reorder depth clocks the whole group from its presentation
+	/// slots. Otherwise, when the codec may reorder, inferred durations inside
+	/// a GOP are capped at the catalog cadence.
 	///
 	/// Accepts either `Duration` or `Option<Duration>` (where `None` restores
 	/// the per-group default).
@@ -876,7 +997,13 @@ impl<S: Stream> Export<S> {
 			let waiting = !self.init.written();
 			let mut lost = Vec::new();
 			for (name, track) in &mut self.tracks {
-				if track.pending.is_some() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
+				if track.finished() {
+					track.clock.release(true, track.timescale, &mut track.pending)?;
+				}
+				if track.pending.is_empty() && std::mem::take(&mut track.closing) {
+					track.buffer.close();
+				}
+				if !track.pending.is_empty() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
 					continue;
 				}
 				while let Phase::Reading(subscription) = &mut track.phase {
@@ -900,31 +1027,61 @@ impl<S: Stream> Export<S> {
 							if waiting {
 								track.held += crate::container::consumer::frame_cost(&frame);
 							}
-							track.pending = Some(frame);
-							break;
+							if track.is_video {
+								track.observe(name, frame.timestamp, frame.keyframe)?;
+							}
+							if frame.keyframe
+								&& let Rendition::Video(config) = &track.config
+							{
+								track.clock.release(true, track.timescale, &mut track.pending)?;
+								track.clock.start(declared::depth(config)?);
+								track.declared_group = track.subscription().and_then(|s| s.source.group());
+								if let (Some(clock), Some(end)) = (&mut track.clock.declared, track.decode_end) {
+									clock.floor(declared::Floor::At(
+										i128::from(end) - track.clock.shift.unwrap_or_default(),
+									));
+								}
+							}
+							track.clock.push(frame, track.timescale, &mut track.pending)?;
+							if !track.pending.is_empty() {
+								break;
+							}
 						}
 						Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
+							// The marker ends the last presentation slot, which may
+							// belong to an earlier picture in decode order.
+							let latest = track.clock.declared.as_ref().and_then(DeclaredClock::latest);
 							if track.is_video
-								&& let Some(last) = track.buffer.last_mut()
+								&& let Some(last) = track
+									.clock
+									.declared
+									.as_mut()
+									.and_then(DeclaredClock::last_mut)
+									.or_else(|| track.buffer.last_mut())
 								&& last.duration.is_none()
 							{
-								last.duration =
-									timestamp_gap(last.timestamp, end, moq_net::Timescale::new(track.timescale)?)?;
-								if self.fragment_duration == Some(Duration::ZERO) && last.duration.is_some() {
+								let scale = moq_net::Timescale::new(track.timescale)?;
+								let start = latest
+									.map(|tick| Timestamp::new(tick, scale))
+									.transpose()?
+									.or(track.latest)
+									.unwrap_or(last.timestamp);
+								last.duration = timestamp_gap(start, end, scale)?;
+								if self.fragment_duration == Some(Duration::ZERO)
+									&& track.buffer.last().is_some_and(|frame| frame.duration.is_some())
+								{
 									break;
 								}
 							}
 						}
-						// The fragment ends at the gap the next group reads.
-						Poll::Ready(Some(Event::Cut { .. })) => {}
-						Poll::Ready(Some(Event::GroupEnd)) => {
-							if track.buffer.is_empty() {
-								continue;
+						Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
+							track.close_group()?;
+							if track.buffer.is_closed() || !track.pending.is_empty() {
+								break;
 							}
-							track.buffer.close();
-							break;
 						}
 						Poll::Ready(None) => {
+							track.clock.release(true, track.timescale, &mut track.pending)?;
 							track.end();
 							break;
 						}
@@ -991,7 +1148,7 @@ impl<S: Stream> Export<S> {
 				.tracks
 				.iter()
 				.filter_map(|(name, t)| {
-					let f = t.pending.as_ref()?;
+					let f = t.pending.front()?;
 					Some((crate::container::time(f.timestamp)?, !t.is_video, name.clone()))
 				})
 				.min()
@@ -1000,7 +1157,7 @@ impl<S: Stream> Export<S> {
 			if let Some(name) = chosen {
 				let frag = self.fragment_duration;
 				let track = self.tracks.get_mut(&name).unwrap();
-				let frame = track.pending.take().unwrap();
+				let frame = track.pending.pop_front().unwrap();
 				// A zero cap emits one sample at a time. Unknown video duration still
 				// needs a successor timestamp or endpoint before it can be encoded.
 				let cut = if frag == Some(Duration::ZERO) {
@@ -1008,7 +1165,7 @@ impl<S: Stream> Export<S> {
 						// A catalog change can leave buffered frames behind. Drain them
 						// first and retry this frame on the next poll.
 						let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
-						track.pending = Some(frame);
+						track.pending.push_front(frame);
 						cut
 					} else if track.is_video && frame.duration.is_none() {
 						track.buffer.push(frame);
@@ -1113,7 +1270,7 @@ impl<S: Stream> Export<S> {
 			.filter_map(|(name, track)| {
 				let first = crate::container::time(track.buffer.first()?.timestamp)?;
 				// A stopped track's pending frame joins its buffer first.
-				let complete = (track.finished() && track.pending.is_none())
+				let complete = (track.finished() && track.pending.is_empty())
 					|| track.buffer.is_closed()
 					|| (self.fragment_duration == Some(Duration::ZERO)
 						&& track.buffer.last().is_some_and(|frame| frame.duration.is_some()));
@@ -1194,7 +1351,7 @@ impl<S: Stream> Export<S> {
 					// content, which continues past what was read under the declared track.
 					let source = match std::mem::replace(&mut track.phase, Phase::Stopped) {
 						Phase::Reading(previous) | Phase::Ended(previous) | Phase::Lost(previous) => {
-							track.moved();
+							track.close_group()?;
 							source.continuing(&previous.source)
 						}
 						Phase::Departed(resume) => source.resuming(&resume),
@@ -1224,15 +1381,15 @@ impl<S: Stream> Export<S> {
 				// for a spare to continue, which may join as its rendition leaves.
 				for (name, track) in &mut self.tracks {
 					if !active.contains(name) && !track.lost() {
-						track.depart();
+						track.depart()?;
 					}
 				}
 				// A departed track still holding media waits for the next catalog to move.
-				let drained = self.tracks.extract_if(|_, track| {
-					track.subscription().is_none() && track.pending.is_none() && track.buffer.is_empty()
-				});
+				let drained = self
+					.tracks
+					.extract_if(|_, track| track.subscription().is_none() && track.drained());
 				for (name, track) in drained {
-					if track.written.is_some() || track.track_id < *first_late {
+					if track.decode_end.is_some() || track.track_id < *first_late {
 						self.departed.insert(name, track);
 					}
 				}
@@ -1320,9 +1477,7 @@ impl<S: Stream> Export<S> {
 			let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
 				// The catalog entry names no track to read, so the declared track stays as it was.
 				match track.phase {
-					Phase::Departed(_) if track.subscription().is_none() && track.buffer.is_empty() => {
-						self.departed.insert(previous, track)
-					}
+					Phase::Departed(_) if track.drained() => self.departed.insert(previous, track),
 					_ => self.tracks.insert(previous, track),
 				};
 				continue;
@@ -1336,7 +1491,7 @@ impl<S: Stream> Export<S> {
 				_ => unreachable!("picked a lost or departed track"),
 			};
 			tracing::info!(track = %name, replaces = %previous, "continuing a declared rendition");
-			track.moved();
+			track.close_group()?;
 			track.rejoin(&name, config, source)?;
 			self.tracks.insert(name, track);
 			continued = true;
@@ -1466,7 +1621,8 @@ fn should_flush(buffer: &Buffer, frame: &Frame, fragment_duration: Option<Durati
 /// Encode a buffered run of samples as a single CMAF moof+mdat fragment,
 /// consuming the next `mfhd` sequence number of the file.
 ///
-/// A run that opens a GOP (and every audio run) anchors its `tfdt` at its first frame's
+/// A declared run carries its own shifted decode time, bounded below by the previous decode end.
+/// Otherwise a run that opens a GOP (and every audio run) anchors its `tfdt` at its first frame's
 /// presentation time to preserve gaps, but never before the previous decode end. A sample
 /// timed by its cadence can run past the next keyframe's presentation time. Inside a GOP
 /// always continue from the previous end, even when a reference frame presents later.
@@ -1480,9 +1636,12 @@ fn encode_fragment(
 		return Err(Error::NoFrames.into());
 	};
 	let timescale = moq_net::Timescale::new(track.timescale)?;
-	let base_dts = match track.decode_end {
-		Some(end) if !opens_gop => end,
-		end => super::base_ticks(first, timescale)?.max(end.unwrap_or_default()),
+	let base_dts = match (first.decode, track.decode_end) {
+		// A late declaration or an explicit duration can leave less than
+		// one tick per leading picture. Continue from the written end.
+		(Some(decode), end) => decode.value().max(end.unwrap_or_default()),
+		(None, Some(end)) if !opens_gop => end,
+		(None, end) => super::base_ticks(first, timescale)?.max(end.unwrap_or_default()),
 	};
 	let info = crate::container::fmp4::FragmentInfo {
 		track_id: track.track_id,
@@ -1498,6 +1657,71 @@ fn encode_fragment(
 	*sequence_number += 1;
 	track.decode_end = Some(decode_end);
 	Ok(data)
+}
+
+/// Recover each decode slot from this group's own cursor. A following keyframe
+/// can shorten the tail, but a pause before it must never stretch the group.
+pub(super) fn time_group(
+	frames: &mut [Frame],
+	base_override: Option<u64>,
+	successor: Option<&Frame>,
+	tail_end: Option<u64>,
+	cadence: Option<u64>,
+	scale: moq_net::Timescale,
+	fallback: Duration,
+) -> Result<()> {
+	let first_decode = frames[0].decode.ok_or(Error::PtsOverflow)?.value();
+	let mut cursor = base_override.unwrap_or(first_decode);
+	let tail_gap = tail_end.and_then(|end| tail(frames, end));
+	for i in 0..frames.len() {
+		let next = frames.get(i + 1).or(successor);
+		let duration = time_frame(&frames[i], next, cursor, tail_gap, cadence, scale, fallback)?;
+		frames[i].duration = Some(duration);
+		cursor = cursor
+			.checked_add(u64::from(super::trun_duration(duration, scale)?))
+			.ok_or(Error::PtsOverflow)?;
+	}
+	Ok(())
+}
+
+/// The ticks from a released group's last presented picture to `end`, when it ends later. The
+/// clock releases PTS and DTS in output ticks, and the final decoded picture need not own the last
+/// presentation slot.
+pub(super) fn tail(frames: &[Frame], end: u64) -> Option<u64> {
+	let max_pts = frames.iter().map(|frame| frame.timestamp.value()).max()?;
+	end.checked_sub(max_pts).filter(|gap| *gap > 0)
+}
+
+/// One released frame's decode duration, as [`time_group`] times each: its own, else the gap from
+/// its group's decode `cursor` to `next` in the same group, else, for a group's last frame, `tail`
+/// or the catalog cadence, never past `next`.
+pub(super) fn time_frame(
+	frame: &Frame,
+	next: Option<&Frame>,
+	cursor: u64,
+	tail: Option<u64>,
+	cadence: Option<u64>,
+	scale: moq_net::Timescale,
+	fallback: Duration,
+) -> Result<Timestamp> {
+	let gap = next
+		.and_then(|frame| frame.decode)
+		.map(|decode| decode.value().saturating_sub(cursor).max(1));
+	Ok(match frame.duration.filter(|time| !time.is_zero()) {
+		Some(duration) => duration,
+		None if next.is_some_and(|frame| !frame.keyframe) => Timestamp::new(gap.ok_or(Error::PtsOverflow)?, scale)?,
+		None => {
+			let ticks = if let Some(tail) = tail {
+				tail
+			} else {
+				let fallback = fallback_duration(fallback, scale).ok_or(Error::PtsOverflow)?;
+				let ticks = u64::from(super::trun_duration(fallback, scale)?);
+				let tail = cadence.map_or(ticks, |step| step.min(ticks));
+				gap.map_or(tail, |gap| gap.min(tail))
+			};
+			Timestamp::new(ticks, scale)?
+		}
+	})
 }
 
 /// Encode a buffered run and wrap it with the metadata a segmenting consumer needs.
@@ -1517,27 +1741,29 @@ fn emit_fragment(
 		independent,
 	} = batch;
 	apply_codec_durations(&mut frames, track.opus);
+	if let Some(decode) = frames.first().and_then(|frame| frame.decode) {
+		time_group(
+			&mut frames,
+			Some(decode.value().max(track.decode_end.unwrap_or_default())),
+			successor,
+			None,
+			track.clock.cadence(),
+			moq_net::Timescale::new(track.timescale)?,
+			track.default_frame,
+		)?;
+	}
 	// A run that starts or ends inside a GOP sees only part of its reordering.
 	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
 	// Every audio sample is independently decodable, so every audio fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
 	let independent = !track.is_video || independent;
-	if let (Some(first), Some(written)) = (frames.first(), track.written) {
-		let start = Duration::try_from(first.timestamp)?;
-		if independent && start <= written {
-			return Err(Error::TrackRewound {
-				track: name.to_string(),
-				start,
-				written,
-			}
-			.into());
+	if !track.is_video {
+		for (index, frame) in frames.iter().enumerate() {
+			track.observe(name, frame.timestamp, index == 0)?;
 		}
 	}
-	for frame in &frames {
-		track.written = track.written.max(Some(Duration::try_from(frame.timestamp)?));
-	}
 	let timescale = moq_net::Timescale::new(track.timescale)?;
-	let run = if partial && track.config.may_reorder() {
+	let run = if partial && frames.first().is_some_and(|frame| frame.decode.is_none()) && track.config.may_reorder() {
 		Run::PartialGop
 	} else {
 		Run::Whole
@@ -1699,7 +1925,7 @@ pub(crate) fn infer_missing_duration(
 
 /// Snap floating-point catalog cadence to an output tick only when the mismatch is no more
 /// than the nanosecond precision used by `Duration`.
-fn fallback_duration(default_frame: Duration, timescale: moq_net::Timescale) -> Option<Timestamp> {
+pub(super) fn fallback_duration(default_frame: Duration, timescale: moq_net::Timescale) -> Option<Timestamp> {
 	if let Some(ticks) = super::rounded_duration_ticks(default_frame, timescale.as_u64()) {
 		Timestamp::new(ticks, timescale).ok()
 	} else {
@@ -1787,7 +2013,7 @@ mod tests {
 	use bytes::Bytes;
 
 	use super::*;
-	use crate::container::test_util::{Live, video_frame};
+	use crate::container::test_util::Live;
 
 	/// A well-formed source cannot publish overlapping groups. Inject the malformed batch
 	/// where the exporter sees it, before any adjustment to its decode time.
@@ -1798,24 +2024,9 @@ mod tests {
 		export.update_catalog(&live.catalog.snapshot()).unwrap();
 		let name = live.track.name();
 		let track = export.tracks.get_mut(name).unwrap();
-		let mut sequence = 0;
-		let mut emit = |frames| {
-			emit_fragment(
-				name,
-				track,
-				&mut sequence,
-				Batch {
-					frames,
-					independent: true,
-				},
-				None,
-			)
-		};
-		emit(vec![video_frame(0, true), video_frame(40_000, false)]).unwrap();
-		assert!(matches!(
-			emit(vec![video_frame(30_000, true)]),
-			Err(crate::Error::Cmaf(Error::TrackRewound { .. }))
-		));
+		track.observe(name, ts(0), true).unwrap();
+		track.observe(name, ts(40_000), false).unwrap();
+		assert!(track.observe(name, ts(30_000), true).is_err());
 	}
 
 	fn ts(micros: u64) -> Timestamp {

@@ -136,7 +136,7 @@ impl std::future::Future for Driver {
 	type Output = Result<(), Error>;
 	fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
 		let Self { machine, park, .. } = &mut *self;
-		machine.poll(park.hold(cx))
+		park.poll(cx, |waiter| machine.poll(waiter))
 	}
 }
 

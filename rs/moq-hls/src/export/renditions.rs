@@ -12,7 +12,7 @@
 use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use moq_mux::catalog::hang::Catalog;
@@ -170,8 +170,8 @@ enum Hold {
 	Opening(moq_mux::binding::Open<Unmetered>),
 	Held {
 		_broadcast: moq_net::broadcast::Consumer,
-		_track: moq_net::track::Consumer,
-		_subscriber: moq_net::track::Subscriber,
+		_track: moq_net::meta::Consumer,
+		_subscriber: moq_net::meta::Subscriber,
 	},
 }
 
@@ -197,12 +197,12 @@ impl kio::Task for Hold {
 /// Subscribes to a track as demand the export makes for itself rather than for a client, so a
 /// metered source counts no viewer for it.
 struct Unmetered {
-	track: moq_net::track::Consumer,
-	subscribing: moq_net::track::Subscribing,
+	track: moq_net::meta::Consumer,
+	subscribing: moq_net::meta::Subscribing,
 }
 
 impl kio::Task for Unmetered {
-	type Output = moq_net::Result<(moq_net::track::Consumer, moq_net::track::Subscriber)>;
+	type Output = moq_net::Result<(moq_net::meta::Consumer, moq_net::meta::Subscriber)>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
 		let subscriber = std::task::ready!(self.subscribing.poll_ok(waiter))?;
@@ -315,6 +315,32 @@ impl Producer {
 		}
 	}
 
+	/// The rendition `kind` and `name` name, once the catalog lists it, or `None` once a catalog
+	/// declaring its join interval, which lists every rendition it names, lacks it, or the set
+	/// closed without it. A rendition an emptied catalog dropped waits for the set to close, whose
+	/// ended tail serves it again.
+	#[cfg(feature = "server")]
+	pub(crate) fn poll_found(&self, waiter: &kio::Waiter, kind: Kind, name: &str) -> Poll<Option<Arc<Rendition>>> {
+		let key = (kind, name.to_string());
+		match self.state.poll_ref(waiter, |state| match state.listed().0.get(&key) {
+			Some(rendition) => Poll::Ready(Some(rendition.clone())),
+			None if state
+				.emptied
+				.as_ref()
+				.is_some_and(|(emptied, _)| emptied.contains_key(&key)) =>
+			{
+				Poll::Pending
+			}
+			None if state.sync.is_some_and(|sync| sync.interval.is_some()) => Poll::Ready(None),
+			None => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(rendition)) => Poll::Ready(rendition),
+			// Read through the closed state's guard: `get` would lock it again.
+			Poll::Ready(Err(state)) => Poll::Ready(state.listed().0.get(&key).cloned()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
 	/// Snapshot video by name and audio in catalog quality order (for the master playlist).
 	pub fn snapshot(&self) -> Vec<Arc<Rendition>> {
 		let current = self.state.read();
@@ -341,18 +367,19 @@ impl Producer {
 		self.state.read().listed().0.is_empty()
 	}
 
-	/// Whether any rendition could still be listed: enabled and not failed on its own.
+	/// Whether the root still has tracks awaiting its interval or a rendition it can list.
 	#[cfg_attr(
 		not(feature = "server"),
 		allow(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub fn listable(&self) -> bool {
-		self.state
-			.read()
-			.listed()
-			.0
-			.values()
-			.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
+		let current = self.state.read();
+		!current.waiting.is_empty()
+			|| current
+				.listed()
+				.0
+				.values()
+				.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
 	}
 
 	/// Release every rendition the map is holding.
@@ -540,9 +567,8 @@ impl Producer {
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let poll = self.state.poll_ref(waiter, |current| {
 			let (renditions, _) = current.listed();
-			let advertised = |rendition: &Arc<Rendition>| {
-				rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
-			};
+			let advertised =
+				|rendition: &Arc<Rendition>| rendition.is_enabled() && rendition.poll_advertised(waiter).is_ready();
 			let mut listable = renditions
 				.values()
 				.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
@@ -562,8 +588,29 @@ impl Producer {
 		}
 	}
 
+	/// Whether any included rendition can be listed, once the catalog and all enabled
+	/// bindings have answered. No media track is needed to advertise a lazy rendition.
+	pub(super) fn poll_included(&self, waiter: &kio::Waiter) -> Poll<bool> {
+		let mut settled = Poll::Pending;
+		let _ = self.state.poll_ref(waiter, |current| {
+			// Until the root supplies its grid even an enabled rendition has no binding.
+			if !current.is_closed() && current.sync.is_none_or(|sync| sync.interval.is_none()) {
+				return Poll::Pending;
+			}
+			let mut listable = false;
+			for rendition in current.listed().0.values() {
+				if rendition.is_enabled() && rendition.poll_refused(waiter).is_pending() {
+					listable |= ready!(rendition.poll_resolved(waiter));
+				}
+			}
+			settled = Poll::Ready(listable);
+			// An empty catalog is settled, but a new variant can end the wait for an offline sibling.
+			if listable { Poll::Ready(()) } else { Poll::Pending }
+		});
+		settled
+	}
+
 	/// Ready once a catalog was read, or the set closed.
-	#[cfg(feature = "server")]
 	pub(crate) fn poll_catalogued(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
@@ -734,7 +781,7 @@ impl Producer {
 			let owner = self.fanout.spawn(Hold::Opening(
 				binding
 					.open(move |broadcast| {
-						let track = broadcast.track(&track_name)?.unmetered();
+						let track = broadcast.meta(&track_name)?.unmetered();
 						let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
 						Ok(Unmetered { track, subscribing })
 					})

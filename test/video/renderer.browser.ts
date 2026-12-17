@@ -317,14 +317,14 @@ test("buffered audio keeps its opening while video fills, with a running audio c
 	}
 }, 30_000);
 
-test("disconnect releases capture, preview, audio context, and the watch GPU, and reconnect resumes", async () => {
+test("disconnect releases capture, preview, audio context, and the watch canvas, and reconnect reuses the shared GPU device", async () => {
 	const page = await open();
 	try {
 		await page.evaluate(() => window.startLifecycle());
 		await page.locator("body").click();
 		await page.waitForFunction(() => {
 			const state = window.lifecycle.state();
-			return state.tracks.length === 2 && state.context && state.devices === 1;
+			return state.tracks.length === 2 && state.context && state.devices === 1 && state.surfaces === 1;
 		});
 		await page.evaluate(() => window.lifecycle.move());
 		expect(await page.evaluate(() => window.lifecycle.state())).toMatchObject({
@@ -337,7 +337,8 @@ test("disconnect releases capture, preview, audio context, and the watch GPU, an
 			return (
 				state.tracks.every((track) => track === "ended") &&
 				state.context === "closed" &&
-				state.devices === 0 &&
+				state.surfaces === 0 &&
+				state.devices === 1 &&
 				!state.preview &&
 				state.retained
 			);
@@ -349,6 +350,7 @@ test("disconnect releases capture, preview, audio context, and the watch GPU, an
 				state.tracks.length === 2 &&
 				state.tracks.every((track) => track === "live") &&
 				state.devices === 1 &&
+				state.surfaces === 1 &&
 				state.retained
 			);
 		});

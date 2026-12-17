@@ -24,6 +24,8 @@ pub struct LatencyEntry {
 pub struct Status {
 	/// Currently pressed buttons (union across all viewers).
 	pub buttons: Vec<Button>,
+	/// Nonempty held buttons by viewer. Keep the empty object when everyone releases.
+	pub inputs: BTreeMap<crate::input::ViewerId, Vec<Button>>,
 	/// Per-viewer latency breakdown: viewer id to its ordered components. The player count is
 	/// the number of keys.
 	pub latency: BTreeMap<crate::input::ViewerId, Vec<LatencyEntry>>,
@@ -78,3 +80,6 @@ fn now() -> moq_net::Timestamp {
 		.and_then(|millis| moq_net::Timestamp::from_millis(millis).ok())
 		.expect("a process's uptime fits a timestamp")
 }
+
+#[cfg(test)]
+mod test;

@@ -462,7 +462,7 @@ impl Session {
 			callback.call(&Lifecycle::observed(state.clone()));
 		}
 		while !closed(&state) {
-			let Ok(next) = monitor.state_changed(state.revision).await else {
+			let Ok(next) = monitor.lifecycle_changed(state.lifecycle_revision).await else {
 				break;
 			};
 			state = next;

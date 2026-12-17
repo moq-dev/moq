@@ -108,7 +108,7 @@ impl Delivery {
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.3>
     pub fn on_ack(&mut self, ack: &Ack<'_>) {
         for acked in ack.packets {
-            self.delivered += u64::from(acked.bytes);
+            self.delivered = self.delivered.saturating_add(u64::from(acked.bytes));
             self.delivered_time = Some(ack.now);
         }
         if self.app_limited != 0 && self.delivered > self.app_limited {
@@ -122,7 +122,7 @@ impl Delivery {
     /// Counts a loss's packets lost.
     pub fn on_loss(&mut self, loss: &Loss<'_>) {
         for lost in loss.packets {
-            self.lost += u64::from(lost.bytes);
+            self.lost = self.lost.saturating_add(u64::from(lost.bytes));
         }
     }
 
@@ -130,7 +130,7 @@ impl Delivery {
     /// delivered are application-limited.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.4>
     pub fn mark_app_limited(&mut self, in_flight: u64) {
-        self.app_limited = Ord::max(self.delivered + in_flight, 1);
+        self.app_limited = self.delivered.saturating_add(in_flight).max(1);
     }
 
     /// equivalent to C.delivered: bytes delivered on this path.
@@ -234,3 +234,6 @@ impl Sample {
         })
     }
 }
+
+#[cfg(kani)]
+mod proofs;

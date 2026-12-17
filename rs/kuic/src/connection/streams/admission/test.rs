@@ -506,7 +506,12 @@ proptest::proptest! {
 					let (granted, _) = rank(ids[i]).unwrap();
 					for &other in &ids {
 						if let Some((other_rank, Blocked::Waiting)) = rank(other) {
-							proptest::prop_assert!(other_rank <= granted, "{other} outranks granted {}", ids[i]);
+							let outranks = if other_rank.group == granted.group {
+								other_rank.stream > granted.stream
+							} else {
+								other_rank.group.map(|g| std::cmp::Reverse(g.0)) < granted.group.map(|g| std::cmp::Reverse(g.0))
+							};
+							proptest::prop_assert!(!outranks, "{other} outranks granted {}", ids[i]);
 						}
 					}
 				}
@@ -551,6 +556,91 @@ fn a_blocked_writer_that_writes_stops_counting() {
 		conn.free(1);
 		assert_eq!(conn.poll(id, &noop, 1), 1, "{limit:?}");
 		assert_eq!(conn.state.admission.len(), 0, "{limit:?}: no writer waits");
+	}
+}
+
+#[test]
+fn equal_groups_take_turns_even_on_partial_grants() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let a = conn.group(0);
+		let b = conn.group(0);
+		let low = conn.open(Some(&a), 0);
+		let high = conn.open(Some(&a), i64::MAX);
+		let peer = conn.open(Some(&b), i64::MIN);
+		let (wl, wh, wp) = (Counter::new(), Counter::new(), Counter::new());
+		conn.fill(low, &wl);
+		assert_eq!(conn.poll(high, &wh, WINDOW), 0);
+		assert_eq!(conn.poll(peer, &wp, WINDOW), 0);
+		for _ in 0..8 {
+			conn.free(16);
+			conn.free(16);
+			assert_eq!(wl.wakes(), 0);
+			let share = match limit {
+				Limit::SendWindow => 15,
+				Limit::MaxData => 16,
+			};
+			assert_eq!(conn.fill(high, &wh), share, "{limit:?}");
+			assert_eq!(conn.fill(peer, &wp), share, "{limit:?}");
+		}
+	}
+}
+
+#[test]
+fn only_local_headroom_blocks_the_send_window() {
+	for limit in LIMITS {
+		let mut s = Session::new(limit);
+		let waiter = Counter::new();
+		s.conn.fill(s.video, &waiter);
+		assert_eq!(s.conn.state.send_window_full(), matches!(limit, Limit::SendWindow));
+		s.conn.send(s.video).finish().unwrap();
+		assert!(!s.conn.state.send_window_full());
+	}
+}
+
+#[test]
+fn an_unpolled_grant_keeps_headroom_blocked() {
+	let mut conn = Conn::new(Limit::SendWindow);
+	let group = conn.group(0);
+	let a = conn.open(Some(&group), 1);
+	let b = conn.open(Some(&group), 0);
+	let (wa, wb) = (Counter::new(), Counter::new());
+	conn.fill(a, &wa);
+	conn.fill(b, &wb);
+	conn.free(16);
+	assert_eq!((wa.wakes(), wb.wakes()), (1, 0));
+	assert!(conn.state.send_window_full());
+	drop(wb);
+	assert!(conn.state.send_window_full());
+	assert_eq!(conn.poll(a, &wa, WINDOW), 15);
+	assert!(!conn.state.send_window_full());
+
+	// A full grant leaves the queue before the writer has had a chance to run.
+	assert_eq!(conn.poll(a, &wa, 15), 0);
+	conn.free(16);
+	assert!(conn.state.send_window_full());
+	assert_eq!(conn.poll(a, &wa, 15), 15);
+	assert!(!conn.state.send_window_full());
+}
+
+#[test]
+fn unsuccessful_repoll_preserves_the_group_turn() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let a = conn.group(0);
+		let b = conn.group(0);
+		let high = conn.open(Some(&a), 1);
+		let low = conn.open(Some(&a), 0);
+		let peer = conn.open(Some(&b), -1);
+		let (wh, wl, wp) = (Counter::new(), Counter::new(), Counter::new());
+		conn.fill(high, &wh);
+		conn.fill(low, &wl);
+		conn.fill(peer, &wp);
+		conn.free(16);
+		assert!(conn.fill(high, &wh) > 0);
+		assert_eq!(conn.poll(peer, &wp, WINDOW), 0);
+		conn.free(16);
+		assert_eq!(wp.wakes(), 1, "{limit:?}");
 	}
 }
 

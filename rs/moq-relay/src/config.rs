@@ -67,7 +67,7 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads. One shared runtime unless
+	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
 	/// `runtime.workers` is set.
 	#[usage(flatten)]
 	#[serde(default)]
@@ -128,6 +128,24 @@ pub struct Config {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
+
+	/// Separate final drain for the dedicated cluster listener and dialed peer links.
+	///
+	/// By default peers drain with every other session. To keep them serving,
+	/// create a [trigger and observer](crate::shutdown::Observer::new) and set
+	/// this observer before [loading the relay](crate::Relay::load). Starting
+	/// [the relay drain](crate::Relay::shutdown_trigger) then refuses new external
+	/// connections immediately. After the external sessions drain, the relay
+	/// continues serving peers until you start the final trigger. Starting the
+	/// final trigger first starts both drains. Keep the trigger until you fire it,
+	/// even after a shutdown signal or socket handoff.
+	///
+	/// Peers on public ports still drain with clients. Closing the web listeners
+	/// also ends the RTMP incoming stream. The final timeout bounds peer shutdown
+	/// only. Lease reconnects and token rotation still use `drain_timeout`.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub cluster_shutdown: Option<crate::shutdown::Observer>,
 
 	/// If provided, load the configuration from this file.
 	#[serde(default)]
@@ -242,7 +260,16 @@ impl Config {
 			}
 		};
 		config.log.init()?;
-		tracing::trace!(?config, "final config");
+		if tracing::enabled!(tracing::Level::TRACE) {
+			let mut redacted = config.clone();
+			redacted.cluster.node = config
+				.cluster
+				.lan_node()
+				.ok()
+				.flatten()
+				.map(|url| moq_tokio::RedactedUrl::new(&url).to_string());
+			tracing::trace!(config = ?redacted, "final config");
+		}
 		Ok(config)
 	}
 
@@ -387,6 +414,13 @@ impl Config {
 
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
+	cluster_shutdown: Option<crate::shutdown::Observer>,
+	auth_codes: Option<crate::auth::Codes>,
+	stats_registry: moq_net::stats::Config,
+	listen_provider: Option<moq_tokio::crypto::Provider>,
+	connect_provider: Option<moq_tokio::crypto::Provider>,
+	https_provider: Option<moq_tokio::crypto::Provider>,
+	cluster_provider: Option<moq_tokio::crypto::Provider>,
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
 	any_client_cert: bool,
@@ -408,6 +442,13 @@ impl Programmatic {
 	fn of(config: &Config) -> Self {
 		let tls = &config.listen.tls;
 		Self {
+			cluster_shutdown: config.cluster_shutdown.clone(),
+			auth_codes: config.auth.codes.clone(),
+			stats_registry: config.stats.registry.clone(),
+			listen_provider: config.listen.tls.provider.clone(),
+			connect_provider: config.connect.tls.provider.clone(),
+			https_provider: config.web.https.provider.clone(),
+			cluster_provider: config.cluster.listen.provider.clone(),
 			identity: tls.identity.clone(),
 			connect_identity: config.connect.tls.identity.clone(),
 			any_client_cert: tls.any_client_cert,
@@ -429,6 +470,13 @@ impl Programmatic {
 	}
 
 	fn restore(self, config: &mut Config) {
+		config.cluster_shutdown = self.cluster_shutdown;
+		config.auth.codes = self.auth_codes;
+		config.stats.registry = self.stats_registry;
+		config.listen.tls.provider = self.listen_provider;
+		config.connect.tls.provider = self.connect_provider;
+		config.web.https.provider = self.https_provider;
+		config.cluster.listen.provider = self.cluster_provider;
 		let tls = &mut config.listen.tls;
 		tls.identity = self.identity;
 		tls.any_client_cert = self.any_client_cert;
@@ -1650,6 +1698,13 @@ max_streams = 64
 		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
 			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
 		let mut config = parsed.config;
+		let new_provider = || Arc::new(rind_rustls::default_provider());
+		let providers = [new_provider(), new_provider(), new_provider(), new_provider()];
+		let [listen, connect, https, cluster] = providers.clone();
+		config.listen.tls.provider = Some(listen);
+		config.connect.tls.provider = Some(connect);
+		config.web.https.provider = Some(https);
+		config.cluster.listen.provider = Some(cluster);
 		config.listen.tls.identity = Some(identity.clone());
 		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
 		config.connect.tls.identity = Some(outbound.clone());
@@ -1658,6 +1713,7 @@ max_streams = 64
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
 		config.web.https.acme_tls_alpn01 = true;
+		config.auth.codes = Some(crate::auth::Codes::new(|_| Some(4031)));
 
 		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
 		let source = moq_tokio::cli::FileSource {
@@ -1668,6 +1724,23 @@ max_streams = 64
 			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
+		let mut forbidden = moq_auth::Refusal::default();
+		forbidden.reason = moq_auth::refusal::Reason::Forbidden;
+		forbidden.detail = Some("plan-limit".parse().unwrap());
+		let auth = crate::auth::Auth::refuse("test").with_codes(config.auth.codes.clone().expect("codes kept"));
+		assert_eq!(
+			auth.session_error(&crate::auth::Error::Refused(forbidden)),
+			moq_net::SessionError::App(4031)
+		);
+		let kept = [
+			config.listen.tls.provider.as_ref(),
+			config.connect.tls.provider.as_ref(),
+			config.web.https.provider.as_ref(),
+			config.cluster.listen.provider.as_ref(),
+		];
+		for (kept, original) in kept.into_iter().zip(providers) {
+			assert!(Arc::ptr_eq(kept.unwrap(), &original));
+		}
 		let tls = &config.listen.tls;
 		assert_eq!(
 			tls.identity.as_ref().map(|identity| identity.fingerprint()),
@@ -1697,6 +1770,7 @@ max_streams = 64
 		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
 		let mut config = parsed.config;
 		config.listen.implementation = Some("listener/1".into());
+		config.stats.registry.tracks = true;
 		config.connect.implementation = Some("dialer/2".into());
 		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
@@ -1719,6 +1793,7 @@ max_streams = 64
 		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
 		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
 		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert!(kept.stats.registry.tracks);
 		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
 		assert_eq!(
 			kept.connect.backoff.healthy,

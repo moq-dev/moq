@@ -2485,6 +2485,12 @@ async fn hevc_main10_is_described_from_its_sps() {
 /// still carries its source PTS exports at its moq-lite frame timestamp, B-frame order kept.
 #[tokio::test(start_paused = true)]
 async fn cmaf_source_exports_at_the_frame_timestamp() {
+	// A long interior decode delta doesn't extend the last presentation slot.
+	check_cmaf_timing(100_000, 20_000, 140).await;
+	check_cmaf_timing(40_000, 100_000, 220).await;
+}
+
+async fn check_cmaf_timing(interior: u64, tail: u64, end_ms: u64) {
 	use hang::catalog::{Container, VideoCodec, VideoConfig};
 
 	let mut config = VideoConfig::new(VideoCodec::VP8);
@@ -2512,17 +2518,18 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 		.insert("video".into(), config);
 
 	let source = 3_600_000_000;
-	let sample = |micros: u64, keyframe: bool| crate::container::Frame {
+	let sample = |micros: u64, duration, keyframe: bool| crate::container::Frame {
 		timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
 		decode: None,
 		payload: Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
 		keyframe,
-		duration: Some(moq_net::Timestamp::from_micros(33_000).unwrap()),
+		duration: Some(moq_net::Timestamp::from_micros(duration).unwrap()),
 	};
 	let samples = [
-		sample(source, true),
-		sample(source + 66_000, false),
-		sample(source + 33_000, false),
+		sample(source, 40_000, true),
+		sample(source + 120_000, interior, false),
+		sample(source + 40_000, 40_000, false),
+		sample(source + 80_000, tail, false),
 	];
 	let info = super::FragmentInfo {
 		timescale: moq_net::Timescale::MICRO,
@@ -2553,7 +2560,29 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 		.flat_map(|fragment| super::decode(fragment.data, None, super::Track::new(scale, super::Kind::Video)).unwrap())
 		.map(|sample| sample.timestamp.as_micros().unwrap())
 		.collect();
-	assert_eq!(presented, [10_000_000, 10_066_000, 10_033_000]);
+	assert_eq!(presented, [10_000_000, 10_120_000, 10_040_000, 10_080_000]);
+
+	let stream = crate::catalog::Consumer::<()>::new(&consumer, crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut mp4 = crate::container::mp4::Export::new(crate::source::announced(&consumer).await, stream);
+	let mut file = mp4.next().await.unwrap().unwrap().to_vec();
+	file.extend_from_slice(&mp4.next().await.unwrap().unwrap());
+	let mut repaired = file.clone();
+	crate::container::mp4::repair(&mut Cursor::new(&file), &[])
+		.unwrap()
+		.unwrap()
+		.write_to(&mut repaired)
+		.unwrap();
+	mp4.finish(&[]).unwrap().unwrap().write_to(&mut file).unwrap();
+	assert_eq!(file, repaired);
+	let mut cursor = Cursor::new(file.as_slice());
+	let movie = loop {
+		if let mp4_atom::Any::Moov(movie) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap().unwrap() {
+			break movie;
+		}
+	};
+	assert_eq!(movie.mvhd.duration * 1000, end_ms * u64::from(movie.mvhd.timescale));
 }
 
 /// The single track's media timescale, from an init segment.
@@ -3163,8 +3192,429 @@ async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn declared_departure_skips_only_forced_groups() {
+	check_departure(&[160, 240], &[80, 120, 200], &[160, 240, 320]).await;
+	check_departure(&[0, 160, 80], &[120, 200], &[0, 160, 80, 120, 200, 320]).await;
+}
+
+async fn check_departure(before: &[u64], after: &[u64], expected: &[u64]) {
+	let mut live = Live::avc3();
+	let name = live.track.name().to_string();
+	live.catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.get_mut(&name)
+		.unwrap()
+		.reorder = Some(2);
+	for (i, ms) in before.iter().enumerate() {
+		live.track.write(video_frame(ms * 1000, i == 0)).unwrap();
+	}
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut export).await.init().unwrap();
+	let mut fragments = drain_now(&mut export).await;
+	let config = live
+		.catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.remove(&name)
+		.unwrap();
+	fragments.extend(drain_now(&mut export).await);
+	assert_eq!(presentation_times(&init, &fragments)[&1].len(), before.len());
+	live.catalog.modify(None).unwrap().video.renditions.insert(name, config);
+	for ms in after {
+		live.track.write(video_frame(ms * 1000, false)).unwrap();
+	}
+	fragments.extend(drain_now(&mut export).await);
+	live.track.write(video_frame(320_000, true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	fragments.extend(drain_now(&mut export).await);
+	let mut end = 0;
+	for fragment in &fragments {
+		let traf = super::first_traf(&fragment.data);
+		let start = traf.tfdt.unwrap().base_media_decode_time;
+		assert!(start >= end);
+		end = start
+			+ traf.trun[0]
+				.samples
+				.iter()
+				.map(|s| u64::from(s.duration.unwrap()))
+				.sum::<u64>();
+	}
+	assert_eq!(
+		presentation_times(&init, &fragments)[&1],
+		expected.iter().map(|&ms| u128::from(ms) * 1000).collect::<Vec<_>>()
+	);
+}
+
+/// A 160 ms stall survives even one-sample fragments at a catalog cadence of 33 ms.
+/// The first two slots put DTS 160 ms before zero. Only decode time moves.
+#[tokio::test(start_paused = true)]
+async fn declared_slots_survive_a_stall_and_an_exact_repeat() {
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = Some(2);
+	}
+	for (index, ms) in [0, 160, 80, 40, 120, 440, 360, 320, 400, 400, 600, 680, 640]
+		.into_iter()
+		.enumerate()
+	{
+		live.track
+			.write(video_frame(ms * 1000, index == 0 || index == 10))
+			.unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(
+			crate::container::Delay::default()
+				.with_min(std::time::Duration::from_secs(1))
+				.with_max(std::time::Duration::from_secs(1)),
+		)
+		.with_fragment_duration(std::time::Duration::ZERO);
+	chunk_now(&mut export).await.init().unwrap();
+	let fragments = drain_now(&mut export).await;
+	let mut timing = Vec::new();
+	for fragment in fragments {
+		let traf = super::first_traf(&fragment.data);
+		let dts = traf.tfdt.unwrap().base_media_decode_time as i64;
+		let sample = traf.trun[0].samples.iter().next().unwrap();
+		timing.push((dts, dts + sample.cts.unwrap_or(0), sample.duration.unwrap()));
+	}
+	let decode = [0, 80, 160, 200, 240, 280, 320, 480, 520, 560, 680, 720, 760];
+	let present = [0, 160, 80, 40, 120, 440, 360, 320, 400, 400, 600, 680, 640];
+	assert_eq!(timing.len(), decode.len());
+	for (i, &(dts, pts, duration)) in timing.iter().enumerate() {
+		assert_eq!(pts, present[i] * 30 + i64::from(i == 9));
+		assert_eq!(dts, decode[i] * 30, "sample {i}");
+		if let Some(next) = timing.get(i + 1) {
+			assert!(dts + i64::from(duration) <= next.0);
+		}
+	}
+}
+
+/// HLS fetches each segment independently. The first two pictures fit before
+/// the earliest slot without consulting an earlier request. GROUP_END times
+/// only the last presentation slot, even if the decode run ends earlier.
+#[test]
+fn fetched_declared_segment_keeps_the_stall_and_ends_on_its_boundary() {
+	let mut config = hang::catalog::VideoConfig::new("avc1.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+	config.reorder = Some(2);
+	config.framerate = Some(30.0);
+	config.container = hang::catalog::Container::Legacy;
+	let muxer = super::Muxer::video(&config).unwrap();
+	let frames: Vec<_> = [0, 160, 80, 40, 120, 440, 360, 320, 400]
+		.into_iter()
+		.map(|ms| video_frame(ms * 1000, ms == 0))
+		.collect();
+	let end = moq_net::Timestamp::from_millis(480).unwrap();
+	let fragment = muxer.fragment(0, &frames, Some(end)).unwrap();
+	let traf = super::first_traf(&fragment);
+	let mut dts = traf.tfdt.unwrap().base_media_decode_time;
+	let mut decode = Vec::new();
+	for sample in traf.trun[0].samples.iter() {
+		decode.push(dts);
+		dts += u64::from(sample.duration.unwrap());
+	}
+	assert_eq!(decode, [0, 1, 2, 1202, 2402, 3602, 4802, 9602, 10802]);
+	assert!(dts <= 14400);
+	assert_eq!(super::sample_durations(&fragment).last(), Some(&Some(1200)));
+}
+
+#[test]
+fn fetched_declared_groups_resume_at_cadence() {
+	for depth in [0, 2] {
+		let mut config = hang::catalog::VideoConfig::new("avc1.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+		config.reorder = Some(depth);
+		config.framerate = Some(25.0);
+		config.container = hang::catalog::Container::Legacy;
+		let muxer = super::Muxer::video(&config).unwrap();
+		let frames = [0, 40, 600, 640].map(|ms| video_frame(ms * 1000, ms == 0 || ms == 600));
+		for len in [4, 3] {
+			let end = moq_net::Timestamp::from_millis(if len == 4 { 680 } else { 640 }).unwrap();
+			let bytes = muxer.fragment(0, &frames[..len], Some(end)).unwrap();
+			assert_eq!(
+				&super::sample_durations(&bytes)[2..],
+				vec![Some(1000); len - 2],
+				"depth {depth}"
+			);
+		}
+	}
+}
+
+#[test]
+fn fetched_declared_pyramid_fits_presentation_boundary() {
+	let mut config = hang::catalog::VideoConfig::new("avc1.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+	config.reorder = Some(2);
+	config.framerate = Some(25.0);
+	config.container = hang::catalog::Container::Legacy;
+	let muxer = super::Muxer::video(&config).unwrap();
+	let frames = [0, 160, 80, 40, 120].map(|ms| video_frame(ms * 1000, ms == 0));
+	let end = moq_net::Timestamp::from_millis(200).unwrap();
+	let bytes = muxer.fragment(0, &frames, Some(end)).unwrap();
+	let traf = super::first_traf(&bytes);
+	let mut dts = traf.tfdt.unwrap().base_media_decode_time as i64;
+	for sample in &traf.trun[0].samples {
+		dts += i64::from(sample.duration.unwrap());
+		assert!(dts + sample.cts.unwrap_or(0) <= 200 * 25);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn declared_mp4_ends_one_picture_after_the_last_presentation() {
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = Some(1);
+		config.framerate = Some(25.0);
+	}
+	for ms in [0, 120, 40, 80, 1200, 1120, 1160] {
+		live.track.write(video_frame(ms * 1000, ms == 0)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	let mut export = crate::container::mp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_fragment_duration(std::time::Duration::ZERO);
+	let mut file = Vec::new();
+	while let Some(bytes) = export.next().await.unwrap() {
+		file.extend_from_slice(&bytes);
+	}
+	export.finish(&[]).unwrap().unwrap().write_to(&mut file).unwrap();
+	let mut cursor = Cursor::new(file.as_slice());
+	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
+		if let mp4_atom::Any::Moov(moov) = atom {
+			assert_eq!(moov.mvhd.duration * 1000 / u64::from(moov.mvhd.timescale), 1240);
+			return;
+		}
+	}
+	panic!("missing moov");
+}
+
+#[test]
+fn declared_segment_does_not_extend_samples_across_a_pause() {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+	config.reorder = Some(0);
+	config.container = hang::catalog::Container::Legacy;
+	config.framerate = Some(25.0);
+	let muxer = super::Muxer::video(&config).unwrap();
+	let mut frames = [
+		video_frame(0, true),
+		video_frame(100_000, false),
+		video_frame(1_000_000, true),
+	];
+	frames[0].duration = Some(moq_net::Timestamp::from_millis(20).unwrap());
+	frames[2].duration = Some(moq_net::Timestamp::from_millis(10).unwrap());
+	let bytes = muxer
+		.fragment(0, &frames, Some(moq_net::Timestamp::from_millis(1020).unwrap()))
+		.unwrap();
+	assert_eq!(super::sample_durations(&bytes), [Some(500), Some(1000), Some(250)]);
+	let bytes = muxer
+		.fragment(0, &frames, Some(moq_net::Timestamp::from_millis(1005).unwrap()))
+		.unwrap();
+	assert_eq!(super::sample_durations(&bytes), [Some(500), Some(1000), Some(125)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn declared_move_drains_lookahead_and_keeps_decode_time() {
+	use crate::container::test_util::{Moving, marked_frame, marks};
+	let mut moving = Moving::new();
+	let point = |moving: &mut Moving, name| {
+		let mut config = Moving::config(name, None, SPS);
+		config.reorder = Some(2);
+		moving
+			.catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.insert(Moving::RENDITION.to_string(), config);
+	};
+	point(&mut moving, "a");
+	for i in [0, 4] {
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+	}
+	let mut export = super::Export::new(moving.source().await, moving.catalog_stream().await)
+		.with_fragment_duration(std::time::Duration::ZERO);
+	chunk_now(&mut export).await.init().unwrap();
+	assert!(drain_now(&mut export).await.is_empty());
+	point(&mut moving, "b");
+	let mut fragments = drain_now(&mut export).await;
+	for i in [30, 60, 45] {
+		let mut frame = marked_frame(i, 0xb1);
+		frame.keyframe = i == 30;
+		moving.b.write(frame).unwrap();
+	}
+	moving.b.finish_in_place().unwrap();
+	fragments.extend(drain_now(&mut export).await);
+	assert_eq!(
+		fragments.iter().flat_map(|f| marks(&f.data)).collect::<Vec<_>>(),
+		[0xa1, 0xa1, 0xb1, 0xb1, 0xb1]
+	);
+	assert!(
+		fragments
+			.windows(2)
+			.all(|pair| super::timeline(&pair[0].data).0 < super::timeline(&pair[1].data).0)
+	);
+}
+
+#[test]
+fn declared_open_gop_starts_at_the_segment_keyframe() {
+	let mut config = hang::catalog::VideoConfig::new("avc1.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+	config.reorder = Some(2);
+	config.framerate = Some(25.0);
+	config.container = hang::catalog::Container::Legacy;
+	let muxer = super::Muxer::video(&config).unwrap();
+	let boundary = moq_net::Timestamp::from_millis(2080).unwrap();
+	let prior = muxer
+		.fragment(0, &[video_frame(1_960_000, true)], Some(boundary))
+		.unwrap();
+	let frames = [2080, 2000, 2040, 2120].map(|ms| video_frame(ms * 1000, ms == 2080));
+	let bytes = muxer
+		.fragment(1, &frames, Some(moq_net::Timestamp::from_millis(2160).unwrap()))
+		.unwrap();
+	let traf = super::first_traf(&bytes);
+	let mut dts = traf.tfdt.unwrap().base_media_decode_time;
+	assert_eq!(dts, 2080 * 25);
+	assert_eq!(dts, 1960 * 25 + u64::from(super::sample_durations(&prior)[0].unwrap()));
+	for (sample, pts) in traf.trun[0].samples.iter().zip([2080, 2000, 2040, 2120]) {
+		assert_eq!(dts as i64 + sample.cts.unwrap_or(0), pts * 25);
+		dts += u64::from(sample.duration.unwrap());
+	}
+	assert_eq!(dts, 2160 * 25);
+}
+
+#[test]
+fn declared_segment_keeps_a_tick_when_boundaries_round_together() {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+	config.reorder = Some(0);
+	config.container = hang::catalog::Container::Legacy;
+	config.framerate = Some(25.0);
+	let muxer = super::Muxer::video(&config).unwrap();
+	let end = moq_net::Timestamp::from_micros(40_001).unwrap();
+	for count in 1..=2 {
+		let frames = [video_frame(40_000, true), video_frame(40_000, false)];
+		let bytes = muxer.fragment(0, &frames[..count], Some(end)).unwrap();
+		assert_eq!(super::sample_durations(&bytes), vec![Some(1); count]);
+	}
+}
+
+#[test]
+fn declared_segment_caps_accumulated_durations() {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+	config.reorder = Some(0);
+	config.container = hang::catalog::Container::Legacy;
+	config.framerate = Some(25.0);
+	let muxer = super::Muxer::video(&config).unwrap();
+	let mut frames = [video_frame(0, true), video_frame(40_000, false)];
+	frames[0].duration = Some(moq_net::Timestamp::from_millis(60).unwrap());
+	let bytes = muxer
+		.fragment(0, &frames, Some(moq_net::Timestamp::from_millis(100).unwrap()))
+		.unwrap();
+	assert_eq!(super::sample_durations(&bytes), [Some(1500), Some(1000)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn declared_gop_tails_do_not_accumulate_drift() {
+	for (depth, period, jitter) in [(1, 16667, 0), (0, 33000, 1000)] {
+		let mut live = Live::avc3();
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+			config.reorder = Some(depth);
+			config.framerate = None;
+		}
+		for i in 0..32 {
+			live.track
+				.write(video_frame(
+					i * period + if i % 4 == 3 { jitter } else { 0 },
+					i % 4 == 0,
+				))
+				.unwrap();
+			if i % 4 == 3 {
+				live.track.cut_unended().unwrap();
+			}
+		}
+		live.track.finish_in_place().unwrap();
+		live.catalog.finish().unwrap();
+		let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(
+				crate::container::Delay::default()
+					.with_max(std::time::Duration::from_secs(2))
+					.with_min(std::time::Duration::from_secs(2)),
+			)
+			.with_fragment_duration(std::time::Duration::ZERO);
+		chunk_now(&mut export).await.init().unwrap();
+		let fragments = drain_now(&mut export).await;
+		assert_eq!(fragments.len(), 32);
+		for (i, fragment) in fragments.iter().enumerate() {
+			let traf = super::first_traf(&fragment.data);
+			let offset = traf.trun[0].samples.iter().next().unwrap().cts.unwrap_or(0);
+			// At 90 kHz the only overshoot can be the previous group's
+			// one millisecond of jitter. The next slot absorbs it.
+			let allowed = if depth == 0 && i % 4 == 0 { 90 } else { 1 };
+			assert!(offset.abs() <= allowed, "depth {depth} frame {i} offset {offset}");
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn marker_times_only_the_trailing_presentation_slot() {
+	check_marker(Some(1)).await;
+	check_marker(None).await;
+}
+
+async fn check_marker(depth: Option<u8>) {
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = depth;
+		config.framerate = Some(25.0);
+	}
+	let mut subscriber = live.track.track().subscribe(None).ordered();
+	let mut muxer = super::Muxer::video(
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.values()
+			.next()
+			.unwrap(),
+	)
+	.unwrap();
+	for ms in [0, 120, 40, 80] {
+		live.track.write(video_frame(ms * 1000, ms == 0)).unwrap();
+	}
+	// Equal-time markers leave the duration open. The later bound must still
+	// use the highest PTS from before the read parked, not the last B-frame.
+	let mut group = subscriber.next_group().await.unwrap().unwrap();
+	let mut read = Box::pin(muxer.read(&mut group));
+	assert!(futures::poll!(&mut read).is_pending());
+	for us in [120_000, 120_000, 160_000] {
+		let mut marker = video_frame(us, false);
+		marker.payload = Default::default();
+		live.track.write(marker).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	let frames = read.await.unwrap();
+	assert_eq!(frames.last().unwrap().duration.unwrap().as_micros().unwrap(), 40_000);
+	let fetched = muxer.fragment(0, &frames, None).unwrap();
+	assert_eq!(super::sample_durations(&fetched).last(), Some(&Some(1000)));
+	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	chunk_now(&mut export).await.init().unwrap();
+	let fragments = drain_now(&mut export).await;
+	assert_eq!(super::sample_durations(&fragments[0].data).last(), Some(&Some(1000)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn video_group_start_respects_the_previous_decode_end() {
 	check_group_start(Live::avc3(), video_frame).await;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = Some(0);
+	}
+	check_group_start(live, video_frame).await;
 }
 
 #[tokio::test(start_paused = true)]

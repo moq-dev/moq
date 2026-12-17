@@ -55,7 +55,7 @@ struct State {
 	/// a prefix.
 	deny_missing: bool,
 	/// When each key was last PUT through this mock, which [`Mock::expire`] ages.
-	uploaded: HashMap<Path, kio::clock::Instant>,
+	uploaded: HashMap<Path, (kio::clock::Instant, Option<kio::clock::Wall>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,7 +224,7 @@ impl Mock {
 			let expired: Vec<Path> = state
 				.uploaded
 				.iter()
-				.filter(|(_, at)| now.saturating_duration_since(**at) >= age)
+				.filter(|(_, (at, _))| now.saturating_duration_since(*at) >= age)
 				.map(|(path, _)| path.clone())
 				.collect();
 			for path in &expired {
@@ -262,6 +262,19 @@ impl Mock {
 			Some(offset) => store.list_with_offset(prefix, offset),
 			None => store.list(prefix),
 		};
+		// InMemory uses the host wall clock. Date the listing by
+		// the mock PUT times so that hours of storage history take no real time.
+		let mock = self.clone();
+		let listed = listed
+			.map_ok(move |mut meta| {
+				if let Some(&(_, Some(wall))) = mock.state().uploaded.get(&meta.location) {
+					#[expect(clippy::disallowed_types, reason = "convert kio wall time to object_store metadata")]
+					let modified = std::time::SystemTime::from(wall);
+					meta.last_modified = modified.into();
+				}
+				meta
+			})
+			.boxed();
 		let state = self.state();
 		if let Some(blocked) = &state.stall_offset
 			&& Some(blocked) == offset
@@ -317,7 +330,13 @@ impl ObjectStore for Mock {
 		}
 		self.wait_held(location).await;
 		let put = self.inner.put_opts(location, payload, opts).await?;
-		self.state().uploaded.insert(location.clone(), kio::clock::now());
+		self.state().uploaded.insert(
+			location.clone(),
+			(
+				kio::clock::now(),
+				kio::clock::Installed::current().map(|clock| clock.wall()),
+			),
+		);
 		if self
 			.state()
 			.lose_reply

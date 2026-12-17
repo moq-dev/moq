@@ -19,8 +19,10 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
+	TimestampMismatch,
 	toTransport,
 } from "../error.ts";
+import { Encoder } from "../flate/encoder.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -1975,6 +1977,50 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 	};
 }
 
+test.each([
+	{ declared: 1, end: false },
+	{ declared: 3, end: true },
+])(
+	"lazy inflation stops the open Group Stream with WRONG_SIZE (declared $declared, GROUP_END $end)",
+	async ({ declared, end }) => {
+		const version = Version.DRAFT_07;
+		const { quic, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const track = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe({ ranges: [{}] });
+		try {
+			const info = await opened(0);
+			info.inbound.enqueue(
+				await Writer.collect(version, (w) => new TrackInfo({ compress: true }).encode(w, version)),
+			);
+			info.inbound.close();
+			const stream = await deliver(subscriber, await opened(1));
+			const slice = new Encoder().frame(new Uint8Array([1, 2]));
+			stream.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(slice.length + 1);
+					await w.u53(declared);
+					await w.write(slice);
+					if (end) {
+						await w.u53(0);
+						await w.u53(1);
+					}
+				}),
+			);
+			const group = await track.recvGroup();
+			await expect(group?.readFrame()).rejects.toMatchObject({ code: StreamCode.WrongSize });
+			await stream.running;
+			expect(await stream.stopped).toMatchObject({ code: StreamCode.WrongSize });
+			group?.close();
+		} finally {
+			track.close();
+			subscriber.close();
+		}
+	},
+);
+
 // A bare reader keeps the first verdict. A legacy drop carries no reset code.
 test.each([
 	{ name: "lite-06", version: Version.DRAFT_06, dropFirst: false },
@@ -2111,13 +2157,9 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 		expect(err).toMatchObject({ code: StreamCode.DeliveryTimeout });
 		expect(await track.recvGroup()).toBeUndefined();
 
-		// The reader that still wants the group asks upstream again, on a new copy whose fill asks
-		// the group on a SUBSCRIBE of its own, and gets it whole.
+		// The reader that still wants the group asks upstream again, on the finished copy, and gets it whole.
 		const fetch = consumer.fetchGroup(0n);
-		await opened(2);
-		await answerTrackInfo(streams[2], version, 1000);
-		await opened(3);
-		const recovery = await opened(4);
+		const recovery = await opened(2);
 		const sent = new Reader(recovery.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
 		const asked = await Subscribe.decode(sent, version);
@@ -2723,6 +2765,58 @@ test("a lite-07 GROUP_END accounts for the starts inside its group's span", asyn
 	}
 });
 
+// Lite-07: a GROUP_END past the next group's start would hold that start inside the group's span,
+// so it fails only its group with TimestampMismatch; an end at that start is adjacent, and taken.
+// Mirrors the Rust `a_group_end_past_the_next_start_is_refused`.
+test.each([
+	[1001n, false],
+	[1000n, true],
+])("a lite-07 GROUP_END %p past its start fails its group unless the next starts there", async (end, taken) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await (await opened(1)).reading;
+
+		// Each frame 0 at its group's start, the higher group's first.
+		for (const [key, delta] of [
+			[2000n, undefined],
+			[1000n, end],
+		] as const) {
+			const stream = handStream(version);
+			stream.write(await liteFrame(new Uint8Array([1])));
+			if (delta !== undefined) {
+				stream.write(
+					await Writer.collect(version, async (w) => {
+						await w.u53(0);
+						await w.u62(delta);
+					}),
+				);
+			}
+			stream.finish();
+			await subscriber.runGroup(new Group({ subscribe: 0n, key }), stream.reader);
+		}
+		const groups = new Map<bigint, Awaited<ReturnType<typeof track.recvGroup>>>();
+		for (let i = 0; i < 2; i++) {
+			const group = await track.recvGroup();
+			if (group) groups.set(group.start, group);
+		}
+		const lower = groups.get(1000n);
+		expect((await lower?.readFrame())?.timestamp?.value).toBe(1000);
+		if (taken) expect(lower?.end).toBe(2000n);
+		else expect(await lower?.closed).toBeInstanceOf(TimestampMismatch);
+	} finally {
+		track.close();
+		subscriber.close();
+	}
+});
+
 // A TRACK reset while its SUBSCRIBE is live fails the subscription, so the origin can try another
 // route, and resets the SUBSCRIBE.
 test("a reset track rejects the subscription and resets its subscribe", async () => {
@@ -2819,6 +2913,22 @@ test("a fetch's SUBSCRIBE goes out before TRACK_INFO answers", async () => {
 	expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 	subscriber.close();
+});
+
+test.each([undefined, 1n])("a fetch honors OLD after START at %p", async (start) => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+		await answerTrackInfo(await opened(0), version);
+		const request = await opened(1);
+		await respond(request, version, [{ start: answer(version, start) }]);
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }], true);
+		await expect(fetch).rejects.toMatchObject({ code: StreamCode.Old });
+	} finally {
+		subscriber.close();
+	}
 });
 
 test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {

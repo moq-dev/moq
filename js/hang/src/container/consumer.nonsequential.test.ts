@@ -132,7 +132,7 @@ test("Consumer reads on without a gap past a group it skipped", async () => {
 	const empty = hooks.createEmpty(track, 1n);
 	await clock.advance(Duration.ZERO);
 	const last = hooks.createEmpty(track, 20n);
-	write(last, [400_000, 1_000_000]);
+	write(last, [400_001, 1_000_000]);
 	last.finish();
 	empty.finish();
 	await clock.advance(Duration.ZERO);

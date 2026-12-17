@@ -215,3 +215,43 @@ fn rebinding_holds_acks_for_a_capped_challenge() {
 fn rebinding_holds_acks_for_a_capped_challenge_many() {
 	holds_acks_for_a_capped_challenge(true);
 }
+
+/// A rebound client keeps its IP, so the server's path to its new port keeps the RTT sample the
+/// old one gave (RFC 9000 section 9.4): with every PATH_CHALLENGE there lost, the server falls
+/// back within three of that path's probe timeouts, not three of RFC 9002's 999 ms initial ones
+fn known_rtt_falls_back_quickly(many: bool) {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(many, server_config());
+	let old = pair.client.addr;
+	let rebound = rebind(&mut pair);
+	pair.client_conn_mut(client_ch).ping();
+	let mut migrated = None;
+	let fell_back = loop {
+		pair.drive_client();
+		pair.server.drive(pair.time, pair.client.addr);
+		pair.server.outbound.retain(|(packet, _)| packet.remote != rebound);
+		pair.drive_server();
+		match pair.server_conn_mut(server_ch).remote_address() {
+			addr if addr == rebound => {
+				migrated.get_or_insert(pair.time);
+			}
+			addr if addr == old && migrated.is_some() => break pair.time,
+			_ => {}
+		}
+		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).expect("nothing scheduled");
+		pair.time = pair.time.max(next);
+	};
+	let waited = fell_back.saturating_duration_since(migrated.unwrap());
+	// The pair's 40 ms RTT gives a probe timeout far below RFC 9002's 999 ms
+	assert!(waited < Duration::from_secs(1), "waited {waited:?} to fall back");
+}
+
+#[test]
+fn rebinding_with_a_known_rtt_falls_back_quickly() {
+	known_rtt_falls_back_quickly(false);
+}
+
+#[test]
+fn rebinding_with_a_known_rtt_falls_back_quickly_many() {
+	known_rtt_falls_back_quickly(true);
+}

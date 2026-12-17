@@ -43,8 +43,8 @@ Public API: additive in moq-ffi and the Swift package. Wire: none.
 
 ## Required
 
-- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/m3/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
+- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/0.23/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the decisions this builds on
+- [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the decisions this builds on

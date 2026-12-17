@@ -6,31 +6,30 @@ const tone = (length: number) => Array.from({ length }, (_, i) => 0.5 * Math.sin
 
 describe("classify", () => {
 	test("a quantum the ring filled is full", () => {
-		expect(classify(quantum(tone(128))).fill).toBe("full");
+		expect(classify(quantum(tone(128)), 128, 0).fill).toBe("full");
 	});
 
-	test("trailing zeros in every channel are the samples the ring did not have", () => {
-		const values = [...tone(100), ...new Array(28).fill(0)];
-		expect(classify(quantum(values))).toMatchObject({ fill: "short", missing: 28 });
+	test("what the ring did not supply is missing, however the player faded it", () => {
+		// A fade to the shortfall ends on an exact zero one sample early; the ring's count does not.
+		const values = [...tone(99), ...new Array(29).fill(0)];
+		expect(classify(quantum(values), 128, 28)).toMatchObject({ fill: "short", missing: 28 });
 	});
 
-	test("one channel still playing means the ring supplied that sample", () => {
-		const left = Float32Array.from([...tone(100), ...new Array(28).fill(0)]);
-		const right = Float32Array.from(tone(128));
-		expect(classify([left, right])).toMatchObject({ fill: "full", missing: 0 });
+	test("a quantum the player concealed still counts as missing", () => {
+		expect(classify(quantum(tone(128)), 128, 128)).toMatchObject({ fill: "silent", missing: 128 });
 	});
 
-	test("all zeros is silent, however it came about", () => {
-		expect(classify(quantum(new Array(128).fill(0)))).toMatchObject({ fill: "silent", missing: 128 });
-		expect(classify([])).toMatchObject({ fill: "silent", missing: 0 });
+	test("declared silence the ring owed nothing for is full, though it is quiet", () => {
+		expect(classify(quantum(new Array(128).fill(0)), 128, 0)).toMatchObject({ fill: "full", missing: 0, power: 0 });
+		expect(classify([], 128, 128)).toMatchObject({ fill: "silent", missing: 128, power: 0 });
 	});
 });
 
 describe("Ledger", () => {
 	const RATE = 48000;
-	const full = classify(quantum(tone(128)));
-	const short = classify(quantum([...tone(64), ...new Array(64).fill(0)]));
-	const silent = classify(quantum(new Array(128).fill(0)));
+	const full = classify(quantum(tone(128)), 128, 0);
+	const short = classify(quantum([...tone(64), ...new Array(64).fill(0)]), 128, 64);
+	const silent = classify(quantum(new Array(128).fill(0)), 128, 128);
 
 	test("the tune-in before the first audible quantum is not a gap", () => {
 		const ledger = new Ledger(RATE, 0.001);

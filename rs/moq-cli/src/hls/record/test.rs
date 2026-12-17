@@ -559,6 +559,17 @@ async fn a_transition_appends_a_discontinuity() {
 	);
 	assert!(text.ends_with("#EXT-X-GAP\n#EXTINF:4.50000,\n5.m4s\n"), "{text}");
 	assert_eq!(text.matches("#EXT-X-DISCONTINUITY\n").count(), 2, "{text}");
+
+	playlist.push(Entry {
+		duration: Duration::ZERO,
+		gap: true,
+		..entry(6, 1)
+	});
+	playlist.flush(dir.path()).await.unwrap();
+	assert_eq!(read(dir.path().join("media.m3u8")), text);
+	playlist.push(entry(7, 1));
+	playlist.flush(dir.path()).await.unwrap();
+	assert_eq!(listed(&read(dir.path().join("media.m3u8"))), [0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]

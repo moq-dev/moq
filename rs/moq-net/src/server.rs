@@ -198,8 +198,14 @@ impl Server {
 	fn stat_tagged_origins(
 		&self,
 		allocator: &crate::bandwidth::Allocator,
+		session: &Transport,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
-		let egress = self.stats.clone().with_audience(allocator.audience());
+		let egress = self
+			.stats
+			.clone()
+			.with_audience(allocator.audience())
+			.with_wire(session.wire())
+			.with_peer_acks(session.peer_acks());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
@@ -226,7 +232,7 @@ impl Server {
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
-		let (publish, subscribe) = self.stat_tagged_origins(&allocator);
+		let (publish, subscribe) = self.stat_tagged_origins(&allocator, &session);
 
 		// We report what the transport actually measures; a server never
 		// advertises a request Path or Role. Versions without a Setup Stream have
@@ -241,6 +247,7 @@ impl Server {
 				hop: None,
 				node: None,
 				token: None,
+				track_resync: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}
@@ -411,7 +418,7 @@ impl Future for Accept {
 			handshake,
 			park,
 		} = self.get_mut();
-		Self::resolve(server, timer, handshake, park.hold(cx))
+		park.poll(cx, |waiter| Self::resolve(server, timer, handshake, waiter))
 	}
 }
 
@@ -820,7 +827,7 @@ impl PausedIetf {
 		} = self;
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
 		let allocator = server.allocator();
-		let (publish, subscribe) = server.stat_tagged_origins(&allocator);
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator, &session);
 		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back
@@ -1164,6 +1171,13 @@ impl Answer {
 				runtime,
 				handshake: paused,
 			}) => {
+				#[cfg(feature = "_relay")]
+				let server = {
+					let mut server = server;
+					server.stats.observation =
+						origin::Inspection::connection(server.publish.as_ref(), server.subscribe.as_ref());
+					server
+				};
 				let (session, version) = paused.transport();
 				let unanswered = Unanswered(Some((session, version, server.stats.clone())));
 				(

@@ -518,9 +518,11 @@ impl Lifecycle {
 			.await
 			.map_err(|err| {
 				// Cluster admission owns this refusal; only local/drain refusals remain here.
-				let mut error = Rejection::from(err);
-				error.refusal = None;
-				error
+				Rejection {
+					code: self.auth.session_error(&err),
+					refusal: None,
+					source: err.into(),
+				}
 			})?;
 		let registration = self
 			.sessions
@@ -559,6 +561,10 @@ pub fn supervise(
 	mut serving: crate::shutdown::Serving,
 	registration: Option<crate::session::Registration>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
+	let session = std::sync::Arc::new(session);
+	if let Some(registration) = &registration {
+		registration.established(&session, &lease);
+	}
 	let mut lease = lease.authorizing(&session);
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
@@ -587,12 +593,12 @@ pub fn supervise(
 							draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect).await
 						}
 						auth::Ended::Close(why) => {
-							tracing::info!(%why, "lease ended, closing session");
-							session.abort(crate::auth::error(&why));
+							tracing::info!(?why, "lease ended, closing session");
+							session.abort(why.error());
 							why
 						}
 					};
-					lease.close(why, session_bytes(&session));
+					lease.conclude(why, session_bytes(&session));
 					break Ok(());
 				}
 				_ = shutdown.started() => {
@@ -602,7 +608,7 @@ pub fn supervise(
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
 					let why = draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown).await;
-					lease.close(why, session_bytes(&session));
+					lease.conclude(why, session_bytes(&session));
 					break Ok(());
 				}
 				() = nudged(&registration) => lease.revalidate(),
@@ -622,7 +628,7 @@ pub fn supervise(
 
 /// Run `drain` while the lease stays enforced: a credential that ends mid-drain is
 /// withdrawn at once, in-band AUTH keeps attaching, and a lease that stops covering the
-/// session closes it before the deadline. Returns the reason the session ended with,
+/// session closes it before the deadline. Returns the verdict the session ended with,
 /// `drained` when the drain ran its course.
 async fn draining(
 	session: &moq_net::Session,
@@ -630,20 +636,20 @@ async fn draining(
 	registration: &Option<crate::session::Registration>,
 	drain: impl std::future::Future<Output = ()>,
 	drained: moq_auth::lease::Reason,
-) -> moq_auth::lease::Reason {
+) -> auth::Verdict {
 	tokio::pin!(drain);
 	loop {
 		tokio::select! {
 			// The drain ends first once the session closes, so the withdrawals a close
 			// causes are never mistaken for a revocation.
 			biased;
-			() = &mut drain => return drained,
+			() = &mut drain => return drained.into(),
 			ended = lease.outcome() => match ended {
 				// Already draining: the credential asking keeps its grant until the drain ends.
 				auth::Ended::Drain => {}
 				auth::Ended::Close(why) => {
-					tracing::info!(%why, "lease ended while draining, closing session");
-					session.abort(crate::auth::error(&why));
+					tracing::info!(?why, "lease ended while draining, closing session");
+					session.abort(why.error());
 					// The drain counts the session until it has left.
 					(&mut drain).await;
 					return why;

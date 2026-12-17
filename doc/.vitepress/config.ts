@@ -16,18 +16,34 @@ import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 import { syncDrafts } from "./drafts";
+import { brokenFragments } from "./fragments";
+import { deadSidebarLinks } from "./sidebar";
 import { publishSkill } from "./skill";
 
-// Generated before VitePress enumerates routes, so the pages and this sidebar
-// list stay in sync with the kramdown-rfc sources under drafts/.
-const drafts = syncDrafts();
+// The JS API reference under lib/js/api/, generated before VitePress enumerates
+// routes from the packages' TSDoc. TypeDoc runs in its own process, since it
+// holds the whole program in memory and needs its own TypeScript. It reuses a
+// cached reference while none of its inputs has changed.
+const generatorPath = fileURLToPath(new URL("./api/index.ts", import.meta.url));
+const generator = spawn("bun", [generatorPath], { stdio: "inherit" });
+const generated = new Promise<void>((resolve, reject) => {
+	generator.on("error", reject);
+	generator.on("close", (code) => (code === 0 ? resolve() : reject(new Error("JS API reference failed"))));
+});
 
-// The JS API reference under lib/js/api/, generated the same way from the
-// packages' TSDoc. TypeDoc runs in its own process, since it holds the whole
-// program in memory and needs its own TypeScript. It reuses a cached reference
-// while none of its inputs has changed.
-const generator = fileURLToPath(new URL("./api/index.ts", import.meta.url));
-execFileSync("bun", [generator], { stdio: "inherit" });
+// Generated the same way while TypeDoc runs, so the pages and this sidebar
+// list stay in sync with the kramdown-rfc sources under drafts/.
+const drafts = (() => {
+	try {
+		return syncDrafts();
+	} catch (error) {
+		// A failed load stops the reference it no longer waits for.
+		generator.kill();
+		generated.catch(() => {});
+		throw error;
+	}
+})();
+await generated;
 const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultTheme.SidebarItem[] =>
 	items
 		// A package with several entrypoints lists its main one again under itself.
@@ -201,6 +217,7 @@ export default defineConfig({
 						{ text: "moq-lite", link: "/concept/moq-lite" },
 						{ text: "Addressing by time", link: "/concept/time-addressing" },
 						{ text: "Identity and recovery", link: "/concept/identity" },
+						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
 						{ text: "Archives", link: "/concept/archives" },
 						{ text: "Audio jitter", link: "/concept/audio-jitter" },
@@ -214,6 +231,7 @@ export default defineConfig({
 								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
 								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
 								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
+								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
 								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
 								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
 								{ text: "For AI", link: "/concept/use-case/ai" },
@@ -359,9 +377,9 @@ export default defineConfig({
 			text: "Edit this page on GitHub",
 		},
 
-		search: {
-			provider: "local",
-		},
+		// A server-only build (`vitepress build --mpa`, which local checks run) ships no client app
+		// to load a search index, so it skips building one.
+		search: process.argv.includes("--mpa") ? undefined : { provider: "local" },
 
 		lastUpdated: {
 			text: "Last updated",
@@ -413,11 +431,18 @@ export default defineConfig({
 	srcExclude: ["AGENTS.md", "public/**"],
 
 	// A build writes into its own output so a running dev server keeps its reference.
-	async buildEnd({ outDir }) {
-		// The home page is a Vue layout. Its Markdown equivalent is the docs index.
-		copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
+	async buildEnd(site) {
+		const { outDir, mpa } = site;
+		const dead = deadSidebarLinks(site);
+		if (dead.length) throw new Error(`sidebar links name no page: ${dead.join(", ")}`);
+		// The home page is a Vue layout. Its Markdown equivalent is the docs index, which the client
+		// build writes; a local check renders only on the server (`--mpa`), skipping it.
+		if (!mpa) copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
 		publishSkill(outDir);
 		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
+		// VitePress checks that a linked page exists, not the section within it.
+		const broken = brokenFragments(outDir);
+		if (broken.length > 0) throw new Error(`Links to missing sections:\n${broken.join("\n")}`);
 	},
 
 	ignoreDeadLinks: [

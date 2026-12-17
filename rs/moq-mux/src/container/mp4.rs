@@ -12,7 +12,8 @@
 //!
 //! The file starts with `ftyp`, a reserved 16-byte `free` box and the fragmented `moov`, then
 //! an optional [presentation window](Export::with_window) in a `free` box and the moof+mdat
-//! fragments. Finishing appends a `moov` indexing the samples of each track that plays,
+//! fragments.
+//! Finishing appends a `moov` indexing the samples of each track that plays,
 //! then overwrites the reserved box with a 64-bit `mdat` header covering
 //! everything before that `moov`. The reserved box must stay `free` until then: an `mdat`
 //! header there would swallow the fragmented `moov` and leave a crashed file unreadable.
@@ -517,7 +518,7 @@ pub fn repair<F: Read + Seek>(file: &mut F, chapters: &[Chapter]) -> Result<Opti
 	// its trailer stays as it is.
 	let indexed = (eof - end == finish.tail.len() as u64
 		&& read_at(file, end, eof - end, eof)?.is_some_and(|trailer| trailer == finish.tail))
-		|| (chapters.is_empty() && keeps_chapters(file, end, eof, &finish.tail)?);
+		|| (chapters.is_empty() && keeps_chapters(file, end, eof, &finish.tail, &index)?);
 	// A trailer that is already right stays on disk, so no crash leaves the file without it.
 	finish.kept = indexed;
 	if indexed && slot == finish.mdat {
@@ -557,7 +558,7 @@ fn terminal<F: Read + Seek>(file: &mut F, moov: &Atom, eof: u64) -> Result<()> {
 ///
 /// The chapters it lists are read from the `chpl` box, and the text track, its `mdat`, and the
 /// reference to it must be what a finish writes for those chapters.
-fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8]) -> Result<bool> {
+fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8], index: &Index) -> Result<bool> {
 	let Some(text) = Atom::read(file, end, eof)?.filter(|atom| atom.kind == *b"mdat") else {
 		return Ok(false);
 	};
@@ -658,7 +659,9 @@ fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8]
 	moov.mvhd.next_track_id = next;
 	let mut buf = Vec::new();
 	moov.encode(&mut buf).map_err(crate::Error::mp4)?;
-	Ok(buf == plain)
+	// Only rebuild the old index after the chapter text, track and references
+	// have all verified. No other difference in the media tables is allowed.
+	Ok(buf == plain || buf == index.finish_with(end, &[], MovieEnd::Legacy)?.tail)
 }
 
 /// The `len` bytes at `start`, or `None` when they do not end by `limit`.
@@ -906,13 +909,17 @@ impl Index {
 
 	/// The writes that make the file a regular MP4 with its chapter text and `moov` at `end`.
 	fn finish(&self, end: u64, chapters: &[Chapter]) -> Result<Finish> {
+		self.finish_with(end, chapters, MovieEnd::Current)
+	}
+
+	fn finish_with(&self, end: u64, chapters: &[Chapter], movie_end: MovieEnd) -> Result<Finish> {
 		let mut timelines = Vec::new();
 		let mut starts = Vec::new();
 		for (&id, track) in self.tracks.iter().filter(|(_, track)| !track.samples.is_empty()) {
 			let Some(Description { trak, .. }) = self.descriptions.get(&id) else {
 				return Err(unindexable(id, "the track has no declaration").into());
 			};
-			let mut timeline = Timeline::new(id, trak, track)?;
+			let mut timeline = Timeline::new(id, trak, track, movie_end)?;
 			let scale = trak.mdia.mdhd.timescale;
 			let recorded_start = timeline.start;
 			if let Some(window) = &self.window {
@@ -957,8 +964,26 @@ impl Index {
 			let mut trak = trak.clone();
 			trak.mdia.mdhd.duration = timeline.deltas.iter().map(|&delta| u64::from(delta)).sum();
 			trak.tkhd.duration = delay.checked_add(presented).ok_or(Error::PtsOverflow)?;
-			trak.edts = edits(delay, timeline.media_time, presented, self.window.is_some());
-			trak.mdia.minf.stbl = sample_table(&trak.mdia.minf.stbl.stsd, track, &timeline);
+			// FFmpeg shifts the edit origin for negative composition offsets. Move
+			// both the pictures and the edit by the same amount, so ctts is unsigned.
+			let shift = if matches!(movie_end, MovieEnd::Current) {
+				timeline
+					.offsets
+					.iter()
+					.copied()
+					.min()
+					.unwrap_or(0)
+					.min(0)
+					.unsigned_abs()
+			} else {
+				0
+			};
+			let media_time = timeline
+				.media_time
+				.checked_add(u64::from(shift))
+				.ok_or(Error::PtsOverflow)?;
+			trak.edts = edits(delay, media_time, presented, self.window.is_some());
+			trak.mdia.minf.stbl = sample_table(&trak.mdia.minf.stbl.stsd, track, &timeline, shift);
 			traks.push(trak);
 		}
 		traks.sort_by_key(|trak| (trak.mdia.hdlr.handler != b"vide".into(), trak.tkhd.track_id));
@@ -1258,8 +1283,15 @@ struct Timeline {
 	duration: u64,
 }
 
+#[derive(Clone, Copy)]
+enum MovieEnd {
+	Current,
+	/// Existing recordings timed each picture by its own decode delta.
+	Legacy,
+}
+
 impl Timeline {
-	fn new(id: u32, trak: &mp4_atom::Trak, track: &Written) -> Result<Self> {
+	fn new(id: u32, trak: &mp4_atom::Trak, track: &Written, movie_end: MovieEnd) -> Result<Self> {
 		// Older fragments can anchor at a reordered sample's presentation time. Continue
 		// one decode clock across them, preserving forward gaps at sync samples and
 		// recomputing composition offsets to keep every presentation time.
@@ -1305,12 +1337,22 @@ impl Timeline {
 				duration: 0,
 			});
 		};
-		let mut presented = i128::MAX;
-		let mut end = i128::MIN;
-		for (&pts, sample) in presentations.iter().zip(&track.samples) {
-			presented = presented.min(pts);
-			end = end.max(pts + i128::from(sample.duration));
-		}
+		let presented = *presentations.iter().min().ok_or(Error::NoFrames)?;
+		// CMAF durations are decode deltas. An interior delta can span a stall
+		// before its picture, so only the tail extends the presentation timeline.
+		let end = match movie_end {
+			MovieEnd::Current => {
+				let last = *presentations.iter().max().ok_or(Error::NoFrames)?;
+				let tail = track.samples.last().ok_or(Error::NoFrames)?;
+				last + i128::from(tail.duration)
+			}
+			MovieEnd::Legacy => presentations
+				.iter()
+				.zip(&track.samples)
+				.map(|(&pts, sample)| pts + i128::from(sample.duration))
+				.max()
+				.ok_or(Error::NoFrames)?,
+		};
 		// An Opus track presents one pre-skip into its first packet, and nothing is presented
 		// before the first decode time.
 		let priming = fmp4::priming(trak);
@@ -1352,7 +1394,7 @@ fn edits(delay: u64, media_time: u64, presented: u64, windowed: bool) -> Option<
 }
 
 /// The sample tables indexing `track` where its samples lie, each `trun` one chunk.
-fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline) -> mp4_atom::Stbl {
+fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline, shift: u32) -> mp4_atom::Stbl {
 	let mut stts: Vec<mp4_atom::SttsEntry> = Vec::new();
 	for &delta in &timeline.deltas {
 		match stts.last_mut() {
@@ -1366,7 +1408,7 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline) -> 
 
 	let mut ctts: Vec<mp4_atom::CttsEntry> = Vec::new();
 	for &offset in &timeline.offsets {
-		let offset = i64::from(offset);
+		let offset = i64::from(offset) + i64::from(shift);
 		match ctts.last_mut() {
 			Some(last) if last.sample_offset == offset => last.sample_count += 1,
 			_ => ctts.push(mp4_atom::CttsEntry {
@@ -1918,6 +1960,37 @@ mod tests {
 		assert_eq!(samples(&file, trak(&moov, b"soun")), vec![OPUS; 5]);
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn departed_late_video_flushes_short_groups() {
+		let mut live = Live::avc3();
+		let mut export = export(&live).await;
+		let mut file = Vec::new();
+		record(&mut export, &mut file).await;
+		let mut written = 0;
+		for count in [0, 1, 0, 2] {
+			let mut video = live.add_track(".late", |catalog, name| {
+				Live::insert_avc3(catalog, name.clone());
+				catalog
+					.modify(None)
+					.unwrap()
+					.video
+					.renditions
+					.get_mut(&name)
+					.unwrap()
+					.reorder = Some(2);
+			});
+			for i in 0..count {
+				video.write(video_frame(i * 40_000, i == 0)).unwrap();
+			}
+			record(&mut export, &mut file).await;
+			live.catalog.modify(None).unwrap().video.renditions.remove(video.name());
+			record(&mut export, &mut file).await;
+			written += usize::from(count > 0);
+			assert_eq!(export.fmp4.declarations().count(), 1 + written);
+			assert_eq!(export.fmp4.stats().tracks.len(), written);
+		}
+	}
+
 	/// A track that starts later waits behind an empty edit, and a gap stretches the sample
 	/// before it rather than pulling later samples early. Opus starts at its Hang time, its
 	/// edit skipping the pre-skip in its media.
@@ -2018,7 +2091,13 @@ mod tests {
 		assert_eq!(video.tkhd.duration, duration);
 		let edits = &video.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
 		assert_eq!(edits.len(), 1);
-		assert_eq!(edits[0].media_time, Some(u64::from(video.mdia.mdhd.timescale) / 10));
+		// The first picture presents at the composition shift, 100 ms before the edit.
+		let ctts = video.mdia.minf.stbl.ctts.as_ref().unwrap();
+		let first = u64::try_from(ctts.entries[0].sample_offset).unwrap();
+		assert_eq!(
+			edits[0].media_time,
+			Some(first + u64::from(video.mdia.mdhd.timescale) / 10)
+		);
 		assert_eq!(edits[0].segment_duration, duration);
 		assert_eq!(samples(&file, video).len(), 10);
 		assert!(repair(&file).unwrap().is_none());
@@ -2114,7 +2193,10 @@ mod tests {
 				.collect(),
 			None => vec![0; presentations.len()],
 		};
-		let mut decode = 0;
+		// FFmpeg adjusts the edit origin again if any ctts entry is negative.
+		assert!(offsets.iter().all(|&offset| offset >= 0));
+		let edits = &video.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
+		let mut decode = -i64::try_from(edits[0].media_time.unwrap()).unwrap();
 		let mut presented = Vec::new();
 		for (delta, offset) in deltas.zip(offsets) {
 			assert!(delta > 0, "decode time advances");
@@ -2536,6 +2618,34 @@ mod tests {
 		let expected = vec![(0, "Start".to_string()), (66, "Middle".to_string())];
 		assert_eq!(chpl, expected);
 		assert_eq!(track, expected);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn repair_keeps_verified_legacy_chapters() {
+		let mut live = Live::avc3();
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+			config.reorder = Some(1);
+			config.framerate = Some(25.0);
+		}
+		for ms in [0, 120, 40, 80, 1200, 1120, 1160] {
+			live.track.write(video_frame(ms * 1000, ms == 0)).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		let mut export = export(&live).await.with_fragment_duration(Duration::ZERO);
+		let mut file = Vec::new();
+		record(&mut export, &mut file).await;
+		let index = export.index.unwrap();
+		let end = file.len() as u64;
+		let current = index.finish(end, &[]).unwrap();
+		assert_same(&repair(&file).unwrap().unwrap(), &current, file.len());
+		let mut finished = file.clone();
+		apply(current, &mut finished);
+		let movie = moov(atoms(&finished));
+		assert_eq!(movie.mvhd.duration * 1000, 1240 * u64::from(movie.mvhd.timescale));
+		let legacy = index.finish_with(end, &chapters(), super::MovieEnd::Legacy).unwrap();
+		assert_ne!(legacy.tail, index.finish(end, &chapters()).unwrap().tail);
+		apply(legacy, &mut file);
+		assert!(repair(&file).unwrap().is_none());
 	}
 
 	/// A recording that no chapter falls in is the same file as one given none.

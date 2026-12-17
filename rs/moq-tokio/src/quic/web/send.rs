@@ -366,8 +366,10 @@ impl Drop for Stream {
 impl tokio::io::AsyncWrite for Stream {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: &[u8]) -> Poll<io::Result<usize>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx).clone();
-		this.poll_write_buf(&waiter, &mut buf).map_err(|err| match err {
+		let mut park = std::mem::take(&mut this.park);
+		let result = park.poll(cx, |waiter| this.poll_write_buf(waiter, &mut buf));
+		this.park = park;
+		result.map_err(|err| match err {
 			Error::ClosedStream => io::ErrorKind::BrokenPipe.into(),
 			err => io::Error::other(err),
 		})
@@ -415,11 +417,14 @@ impl moq_net::transport::poll::SendStream for Stream {
 		}
 	}
 
-	fn observe_acks(&self, offset: &send::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+	fn observe_acks(&self, offset: &send::Offset, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
 		match &self.state {
 			State::Open { stream, .. } => stream.observe_acks(*offset, report),
 			State::Finished { stream, .. } => stream.observe_acks(*offset, report),
-			State::Reset { .. } | State::Unsent(_) => {}
+			State::Reset { ended, .. } | State::Unsent(ended) => {
+				let offset = u64::from(*offset);
+				report(offset.saturating_sub(ended.sent), offset.saturating_sub(ended.acked));
+			}
 			State::Transitioning => unreachable!("transient state"),
 		}
 	}
@@ -523,7 +528,7 @@ impl Future for Finished {
 	type Output = Result<Option<u32>, Error>;
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
-		this.stream.poll_closed(this.park.hold(cx))
+		this.park.poll(cx, |waiter| this.stream.poll_closed(waiter))
 	}
 }
 

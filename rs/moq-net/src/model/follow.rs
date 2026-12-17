@@ -161,6 +161,21 @@ impl Following {
 		}
 	}
 
+	/// Ready once this follower has processed its sources' initial announcements.
+	///
+	/// Poll [`Self::poll_available`] first with the same waiter to drain changes and
+	/// drive any announced route to completion. See [`Routes::poll_synced`] for scope.
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		// Sources can sync between the two polls, before the initial route was ranked.
+		// A claim may also still be answering after its announcement was consumed.
+		if (self.handed == Handed::Initial && self.unseen)
+			|| self.resolving.as_ref().is_some_and(Requesting::awaiting_answer)
+		{
+			return Poll::Pending;
+		}
+		self.follow.poll_synced(waiter)
+	}
+
 	/// The next change to the identity serving the path; see
 	/// [`Consumer::follow`](crate::origin::Consumer::follow).
 	///
@@ -194,10 +209,9 @@ impl Following {
 			if !self.unseen
 				&& self.follow.serving().is_some()
 				&& let Some(last) = &mut self.last
-				&& let broadcast = last.broadcast.consume()
-				&& broadcast.poll_closed(waiter).is_ready()
+				&& let Poll::Ready(info) = last.broadcast.poll_closed(waiter)
 			{
-				let moved = match &broadcast.info().identity {
+				let moved = match &info.identity {
 					_ if last.absorbed => true,
 					Some(identity) => last
 						.moved

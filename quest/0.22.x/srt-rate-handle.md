@@ -35,7 +35,7 @@ enforcement needs it and nobody owned it.
   is released gradually instead of waiting forever or exceeding cap plus
   burst. Decide drops only before a group starts: past cap plus burst, skip
   to the next group; dropping 188-byte TS packets would leave partial
-  frames. As in [moq-webrtc pacing](/quest/0.22.x/rtc-pacing.md), a group (or
+  frames. As in WHEP, a group (or
   frame) larger than the burst is paced through to its end.
   Retransmissions draw from the same bucket, and one with no credit left is
   skipped, which needs a hook in the fork's sender.
@@ -67,7 +67,3 @@ which both `Play::accept` and a dial-out `Client::publish` take, never a
 ## Closes
 
 - [#10162](https://github.com/moq-dev/moq/issues/10162)
-
-## Related
-
-- [moq-webrtc pacing](/quest/0.22.x/rtc-pacing.md) - the same pacing and retransmit charging on WHEP

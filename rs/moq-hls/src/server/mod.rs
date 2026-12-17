@@ -17,13 +17,13 @@
 //! identity and a named one with the same text never share URLs. A publisher that restarts gets
 //! its own URLs, so a playlist URL never resets its media sequence. A replaced identity keeps
 //! serving its URLs while its broadcast stays open, but its playlists end at the segments listed
-//! before the replacement, even if its publisher keeps sending, so a player already on it plays
-//! those out and then reloads the master to reach the replacement. A recording cursor on it
-//! ends there too.
+//! before the replacement, even if its publisher keeps sending. Reload the master to reach the
+//! replacement. A recording cursor on the old identity ends there too.
 //!
-//! A broadcast that ends with nothing taking it over keeps serving its last identity's URLs, its
-//! playlists ended, so a player trailing the live edge plays out the tail. The server follows a
-//! broadcast only while it is requested or a [`Server::broadcaster`] handle to it lives: once no
+//! When a remote publisher disconnects without a replacement, its last identity's URLs linger.
+//! A playlist can list segments from metadata alone. Only cached media remains available,
+//! so a listed segment missing from the cache answers 404 with `Cache-Control: no-store`.
+//! The server follows a broadcast while requested or held by [`Server::broadcaster`]. Once no
 //! request is served from it for the playlist window plus a grace period, its subscriptions end,
 //! live or not, and the next request follows it afresh.
 //! A refused request answers a short plain-text reason, such as `publisher identity not live`
@@ -77,21 +77,24 @@
 
 #[cfg(test)]
 mod include_tests;
+mod range;
 mod routes;
 
+pub use range::Range;
 pub use routes::{READY_TIMEOUT, Request};
 
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
 use kio::clock::Instant;
 
-use crate::export::{self, Broadcaster};
+use crate::export::driver::{Owner, Spawner};
+use crate::export::{self, Broadcaster, Driver};
 
 /// How long to wait for the route serving a requested broadcast to answer: a covering
 /// dynamic route may never do so.
@@ -133,6 +136,9 @@ struct Inner {
 	/// client could otherwise name without bound.
 	_watch: moq_net::announce::Consumer,
 	config: Config,
+	spawner: Spawner,
+	/// Taken by the caller or started on Tokio at the first export, once across all clones.
+	driver: Mutex<Option<Driver>>,
 	/// Each requested broadcast, followed until it goes a linger without a request.
 	broadcasts: Mutex<HashMap<String, Arc<Followed>>>,
 }
@@ -152,18 +158,18 @@ struct Followed {
 	/// How many handles [`Server::broadcaster`] gave out are alive; each holds the path followed.
 	leases: kio::Producer<usize>,
 	/// Follows the path. Aborted with the last handle, so a dropped server stops following.
-	task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+	task: OnceLock<Owner>,
 }
 
 struct Identities {
 	/// The identity the master playlist and manifest list: the latest to take over, which keeps
-	/// serving its ended tail once nothing serves the path. A takeover no request has asked for
+	/// serving cached media once nothing serves the path. A takeover no request has asked for
 	/// is not listed here (see [`Serving::Pending`]).
 	current: Broadcaster,
 	/// Who serves the path now.
 	serving: Serving,
 	/// Every identity a listed URL still names, the current one included. A replaced
-	/// identity stays until its broadcast closes, so a player already on it plays out what it listed.
+	/// identity stays until its broadcast closes so its listed URLs still address the same stream.
 	by_id: HashMap<Arc<str>, Broadcaster>,
 	/// When the path was last used: first followed, or since, a lease that served something dropped.
 	used: Instant,
@@ -263,7 +269,7 @@ impl Followed {
 				used: kio::clock::now(),
 			}),
 			leases: kio::Producer::new(0),
-			task: Mutex::new(None),
+			task: OnceLock::new(),
 		}
 	}
 
@@ -314,8 +320,8 @@ impl Followed {
 		self.identities.lock().unwrap().used = kio::clock::now();
 	}
 
-	fn used(&self) -> Instant {
-		self.identities.lock().unwrap().used
+	fn idle_deadline(&self, linger: Duration) -> Instant {
+		self.identities.lock().unwrap().used.saturating_add(linger)
 	}
 
 	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
@@ -334,7 +340,7 @@ impl Followed {
 
 	/// Whether no lease holds the path and no use came within `linger` of now.
 	fn idle(&self, linger: Duration) -> bool {
-		*self.leases.read() == 0 && self.used().saturating_add(linger) <= kio::clock::now()
+		*self.leases.read() == 0 && self.idle_deadline(linger) <= kio::clock::now()
 	}
 
 	/// Ready once no lease holds the path.
@@ -393,14 +399,6 @@ impl Followed {
 	}
 }
 
-impl Drop for Followed {
-	fn drop(&mut self) {
-		if let Some(task) = self.task.lock().unwrap().take() {
-			task.abort();
-		}
-	}
-}
-
 /// Whether `broadcast` carries an identity its publisher named.
 fn named(broadcast: &moq_net::broadcast::Consumer) -> bool {
 	broadcast
@@ -414,15 +412,31 @@ impl Server {
 	/// Build a server reading broadcasts from `origin`, which it watches whole while it
 	/// lives. Every request is served; gate access by layering middleware onto
 	/// [`router`](Self::router).
+	///
+	/// The first export starts the driver on Tokio unless you [`take_driver`](Self::take_driver)
+	/// before serving requests.
 	pub fn new(origin: moq_net::origin::Consumer, config: Config) -> Self {
+		let (spawner, driver) = Spawner::new();
 		Self {
 			inner: Arc::new(Inner {
 				_watch: origin.clone().with_hidden(true).announced(),
 				origin,
 				config,
+				spawner,
+				driver: Mutex::new(Some(driver)),
 				broadcasts: Mutex::new(HashMap::new()),
 			}),
 		}
+	}
+
+	/// Take responsibility for driving this server without spawning on Tokio.
+	///
+	/// Call before serving requests. Returns `None` if any clone already took the driver or
+	/// started it on Tokio. Poll it or run [`Driver::run`] alongside requests and keep driving
+	/// it while any broadcaster or rendition still serves, even after the server drops.
+	#[must_use = "dropping the driver stops the server's background work"]
+	pub fn take_driver(&self) -> Option<Driver> {
+		self.inner.driver.lock().unwrap().take()
 	}
 
 	/// The axum router for the HLS endpoints, ready to nest or wrap in middleware.
@@ -439,10 +453,6 @@ impl Server {
 	/// [`renditions`](Broadcaster::renditions) and [`segments`](crate::export::Rendition::segments)
 	/// cursors finish cleanly after the segments it listed before the takeover, even if its
 	/// publisher keeps sending. Ask again for the replacement, which starts on that ask.
-	///
-	/// Spawns the path's follower and each identity's driver on the tokio runtime, since the
-	/// server is an axum edge. The follower ends once the path goes a linger without a request
-	/// or the server drops; a driver lasts while its [`Broadcaster`] or renditions are held.
 	///
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub async fn broadcaster(&self, name: &str) -> Option<Broadcaster> {
@@ -553,6 +563,9 @@ impl Server {
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);
 		}
+		if let Some(driver) = self.take_driver() {
+			tokio::spawn(driver.run());
+		}
 		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
 		{
@@ -570,18 +583,17 @@ impl Server {
 		let leased = followed.lease();
 
 		let linger = self.inner.config.export.window + IDLE_GRACE;
-		let mut follow = Follow {
+		let follow = Follow {
 			inner: Arc::downgrade(&self.inner),
 			name: name.to_string(),
 			followed: Arc::downgrade(&followed),
 			identities: Some(identities),
 			served: Some(broadcast),
-			idle: Box::pin(kio::clock::sleep(linger)),
+			idle: Box::pin(kio::clock::sleep_until(followed.idle_deadline(linger))),
 			linger,
 			failed: false,
 		};
-		let task = tokio::spawn(kio::wait(move |waiter| follow.poll(waiter)));
-		*followed.task.lock().unwrap() = Some(task);
+		followed.task.get_or_init(|| self.inner.spawner.spawn(follow));
 		Ok(leased)
 	}
 }
@@ -589,9 +601,8 @@ impl Server {
 impl Inner {
 	/// A broadcaster serving the identity `broadcast`.
 	///
-	/// Its driver runs on its own task rather than the path's follower: a replaced identity
-	/// keeps serving after the follower that started it moves on, and the driver ends with the
-	/// broadcaster.
+	/// The broadcaster owns its tasks independently of the follower, so a replaced identity
+	/// keeps serving after the follower that started it moves on.
 	fn serve(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
@@ -603,9 +614,13 @@ impl Inner {
 			origin: self.origin.clone(),
 			named: self.config.named,
 		};
-		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes), catalog);
-		tokio::spawn(driver.run());
-		broadcaster
+		Broadcaster::start(
+			source,
+			self.config.export.clone(),
+			Some(includes),
+			catalog,
+			&self.spawner,
+		)
 	}
 
 	/// Stop following `name` if `followed` still follows it and has gone `linger` unused,
@@ -638,7 +653,7 @@ struct Follow {
 	/// The path's identities, until following them fails for good.
 	identities: Option<moq_net::origin::Following>,
 	served: Option<moq_net::broadcast::Consumer>,
-	/// Fires a linger after the last use, re-armed as requests arrive and leases drop.
+	/// Re-armed for the latest use only once the previous deadline fires.
 	idle: Pin<Box<kio::clock::Sleep>>,
 	linger: Duration,
 	/// The last poll failed, and none has waited since.
@@ -664,23 +679,23 @@ impl Follow {
 			None => Poll::Pending,
 		}
 	}
+}
+
+impl kio::Task for Follow {
+	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			let (Some(inner), Some(followed)) = (self.inner.upgrade(), self.followed.upgrade()) else {
 				return Poll::Ready(());
 			};
-			// A use re-arms the timer lazily: the old deadline wakes this, which re-arms it for the
-			// use's linger.
-			let idle = followed.used().saturating_add(self.linger);
-			if self.idle.deadline() != idle {
-				self.idle.as_mut().reset(idle);
-			}
 			if waiter.poll_future(self.idle.as_mut()).is_ready() && followed.poll_unleased(waiter).is_ready() {
 				if inner.forget_idle(&self.name, &followed, self.linger) {
 					return Poll::Ready(());
 				}
-				// A use or lease landed since: neither wait above registered for it, so re-arm on it.
+				// A later use or a racing lease kept the path alive. Resetting a still-parked
+				// timer would wake this task on a spurious poll, so only re-arm here.
+				self.idle.as_mut().reset(followed.idle_deadline(self.linger));
 				continue;
 			}
 			followed.forget_closed(waiter);

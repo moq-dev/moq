@@ -8,9 +8,8 @@ spanning another repository lands there first; then bump to the published versio
 
 import subprocess
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
 

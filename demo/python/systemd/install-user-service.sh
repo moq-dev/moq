@@ -11,8 +11,14 @@ units_var="${prefix}_SYSTEMD_USER_DIR"
 config_var="${prefix}_CONFIG_DIR"
 unit_dir="${!units_var:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
 env_dir="${!config_var:-${XDG_CONFIG_HOME:-$HOME/.config}/moq}"
+env_file="$env_dir/$name.env"
 systemctl_bin="${SYSTEMCTL:-systemctl}"
 
+# EnvironmentFile requires an absolute path and expands specifiers and globs.
+if [[ ! "$env_dir" =~ ^/[[:alnum:]._/@+\ -]+$ ]]; then
+    echo "service install: unsupported config path: $env_dir" >&2
+    exit 1
+fi
 if [[ ! "$repo" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
     echo "service install: unsupported repository path: $repo" >&2
     exit 1
@@ -32,6 +38,7 @@ for unit in "$@"; do
     template="$(<"$demo/systemd/$unit")"
     template="${template//@${prefix}_REPO@/$repo}"
     template="${template//@NIX_BIN@/$nix_bin}"
+    template="${template//@ENV_FILE@/$env_file}"
     install -m 0600 /dev/null "$unit_dir/$unit"
     printf '%s\n' "$template" >"$unit_dir/$unit"
 done
@@ -41,7 +48,7 @@ done
 cat <<EOF
 $prefix user services installed from $repo
 
-Before starting, write these settings to $env_dir/$name.env
+Before starting, write these settings to $env_file
 
 EOF
 cat

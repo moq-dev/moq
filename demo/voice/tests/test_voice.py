@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import moq
 import pytest
 from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterruptionFrame,
+    LLMContextFrame,
+    LLMTextFrame,
     OutputAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -17,7 +20,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 
 from moq_voice_demo import bot, voice
-from moq_voice_demo.bot import _FakeSTT, _FakeTTS
+from moq_voice_demo.bot import _FakeLLM, _FakeSTT, _FakeTTS
 from moq_voice_demo.voice import AgentWords, UserTrack, VoiceTimeline, _legacy_timestamp_us
 
 
@@ -141,6 +144,32 @@ def test_legacy_timestamp_varint_decoding():
     assert _legacy_timestamp_us(bytes([42])) is None
     with pytest.raises(ValueError, match="no legacy timestamp"):
         _legacy_timestamp_us(b"")
+
+
+@pytest.mark.parametrize("hang_up", [True, False])
+async def test_fake_llm_follow_up(monkeypatch, hang_up):
+    sleeping = asyncio.get_running_loop().create_future()
+    resume = asyncio.Event()
+
+    async def delay(_seconds: float) -> None:
+        sleeping.set_result(asyncio.current_task())
+        await resume.wait()
+
+    monkeypatch.setattr(bot, "asyncio", Mock(sleep=delay))
+    llm = _FakeLLM()
+    llm.push_frame = AsyncMock()
+    await llm.process_frame(LLMContextFrame(), FrameDirection.DOWNSTREAM)
+    follow_up = await sleeping
+    await llm.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+    if not hang_up:
+        resume.set()
+        await follow_up
+
+    await llm.cleanup()
+    assert follow_up.cancelled() is hang_up
+    replies = [call.args[0].text for call in llm.push_frame.await_args_list if isinstance(call.args[0], LLMTextFrame)]
+    expected = [1] if hang_up else [1, 2]
+    assert replies == [bot._fake_reply(n) for n in expected]
 
 
 async def test_fake_tts_emits_timed_agent_words_in_voice_window(monkeypatch):

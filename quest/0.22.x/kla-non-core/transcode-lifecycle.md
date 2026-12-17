@@ -33,5 +33,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Broadcast transcoding upgrades in moq-transcode](/quest/0.22.x/transcode-broadcast/README.md) - audio rungs and codec compatibility extensions
-- [Start live transcode only on live subscribers](/quest/m4/transcode-live-on-subscribers.md) - live vs fetch demand policy
 - [Keep cold transcode rungs off the GPU](/quest/m4/transcode-cold-rungs.md) - idle resource release

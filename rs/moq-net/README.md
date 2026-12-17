@@ -21,6 +21,14 @@ Without it, use the model's `poll_*` APIs and origin driver, polled with explici
 time without a native runtime. This excludes sessions and `clock::run`; the origin's
 core serving logic remains available.
 
+The default `unsafe` feature enables lock-free log reads, shared slices of
+unfinished frames, and unchecked UTF-8 for inline paths. With
+`default-features = false`, `moq-net`, `kixel-net`, and `kio` forbid unsafe Rust, use
+mutexes and checked UTF-8, and copy only the requested range of an unfinished
+segment. Sealed segments stay shared. You can enable `async` in either build.
+Cargo combines features, so check that no other dependency enables `unsafe`
+on `moq-net`, `kixel-net`, or `kio`.
+
 ## Examples
 
 - [Publishing a chat track](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/examples/chat.rs)

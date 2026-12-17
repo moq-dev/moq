@@ -51,4 +51,4 @@ Public API: additive CLI flag `--render <window|terminal|kitty|halfblock>` on `m
 ## Related
 
 - [Ship capture and playback](/quest/m3/cli-packaging.md) - moves `play` (including terminal rendering) into `moq-cli`'s default features
-- [moq play plays compose.json compositions](/quest/m3/layers/play.md) - future composited playback on `moq play`
+- [moq play plays compose.json compositions](/quest/0.22.x/layers/play.md) - future composited playback on `moq play`

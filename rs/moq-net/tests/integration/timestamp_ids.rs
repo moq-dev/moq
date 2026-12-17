@@ -88,7 +88,7 @@ async fn through(hops: &[&str], head: usize) -> Vec<(Timestamp, Vec<u8>)> {
 	for frame in frames(head..TIMES.len()) {
 		group.write_frame(frame).unwrap();
 	}
-	group.finish().unwrap();
+	group.finish_at(1133).unwrap();
 
 	assert_eq!(subscriber.info().timescale, Some(Timescale::MILLI), "{hops:?}: untimed");
 	let mut reading = subscriber.recv_group().await.unwrap().expect("a group");
@@ -100,6 +100,7 @@ async fn through(hops: &[&str], head: usize) -> Vec<(Timestamp, Vec<u8>)> {
 			frame.payload.to_vec(),
 		));
 	}
+	assert_eq!(reading.end(), Some(1133), "{hops:?}");
 	drop(pairs);
 	read
 }

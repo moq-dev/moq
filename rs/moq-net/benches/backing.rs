@@ -414,6 +414,7 @@ fn backing(mut input: Receiving) -> Receiving {
 /// Runs the deferred frees the group log has queued, which it frees through epoch-based
 /// reclamation.
 fn reclaim() {
+	#[cfg(feature = "unsafe")]
 	for _ in 0..64 {
 		crossbeam_epoch::pin().flush();
 	}

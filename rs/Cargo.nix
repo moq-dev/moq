@@ -480,9 +480,9 @@ rec {
     crates = {
       "ab_glyph" = rec {
         crateName = "ab_glyph";
-        version = "0.2.32";
-        edition = "2021";
-        sha256 = "1hkc7y8yjd261d5cm9771dawnwc26rgdlniv3jysb3n3f9s4bh01";
+        version = "0.2.33";
+        edition = "2024";
+        sha256 = "1sgz5gzsfn1n35f5adxby2kc79mw7dn2xazadxzcvf0yp1hsv5xi";
         authors = [
           "Alex Butler <alexheretic@gmail.com>"
         ];
@@ -9716,7 +9716,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
         ];
 
@@ -10169,7 +10169,7 @@ rec {
           "v2_90" = [ "v2_88" ];
         };
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2" = rec {
         crateName = "uniffi";
         version = "0.32.2";
         edition = "2021";
@@ -10177,8 +10177,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10212,21 +10212,21 @@ rec {
           }
           {
             name = "uniffi_bindgen";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2";
             optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "uniffi_core";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2";
           }
           {
             name = "uniffi_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
         ];
         features = {
@@ -10267,15 +10267,15 @@ rec {
           "default"
         ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_bindgen@0.32.2" = rec {
         crateName = "uniffi_bindgen";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10307,19 +10307,19 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
           {
             name = "uniffi_udl";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2";
           }
           {
             name = "glob";
@@ -10373,15 +10373,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "cargo-metadata" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_core@0.32.2" = rec {
         crateName = "uniffi_core";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10406,15 +10406,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2" = rec {
         crateName = "uniffi_internal_macros";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         procMacro = true;
         dependencies = [
@@ -10448,15 +10448,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_macros@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_macros@0.32.2" = rec {
         crateName = "uniffi_macros";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         procMacro = true;
         dependencies = [
@@ -10470,7 +10470,7 @@ rec {
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "once_cell";
@@ -10507,15 +10507,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2" = rec {
         crateName = "uniffi_meta";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10524,11 +10524,11 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "uniffi_pipeline";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2";
           }
           {
             name = "siphasher";
@@ -10537,15 +10537,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_pipeline@0.32.2" = rec {
         crateName = "uniffi_pipeline";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10554,7 +10554,7 @@ rec {
           }
           {
             name = "uniffi_internal_macros";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_internal_macros@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_internal_macros@0.32.2";
           }
           {
             name = "heck";
@@ -10571,15 +10571,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_udl@0.32.2" = rec {
         crateName = "uniffi_udl";
         version = "0.32.2";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         dependencies = [
           {
@@ -10588,11 +10588,11 @@ rec {
           }
           {
             name = "uniffi_meta";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_meta@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi_meta@0.32.2";
           }
           {
             name = "weedle2";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0";
           }
           {
             name = "textwrap";
@@ -10603,15 +10603,15 @@ rec {
         ];
 
       };
-      "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0" = rec {
+      "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#weedle2@5.0.0" = rec {
         crateName = "weedle2";
         version = "5.0.0";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixelated/uniffi-rs";
-          rev = "35209f3f87051b940f68138fe685ed3ecfb02038";
-          sha256 = "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7";
+          rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00";
+          sha256 = "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8";
         };
         libName = "weedle";
         authors = [
@@ -12052,6 +12052,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -15435,6 +15436,7 @@ rec {
           {
             name = "crossbeam-epoch";
             packageId = "crossbeam-epoch";
+            optional = true;
           }
           {
             name = "futures";
@@ -15451,6 +15453,7 @@ rec {
           {
             name = "libc";
             packageId = "libc";
+            optional = true;
             target =
               { target, features }:
               (
@@ -15458,6 +15461,18 @@ rec {
                 || ("android" == target."os" or null)
                 || ("apple" == target."vendor" or null)
               );
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                || ("android" == target."os" or null)
+                || ("apple" == target."vendor" or null)
+              );
+            features = [ "time" ];
           }
           {
             name = "rand";
@@ -15510,6 +15525,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "manual"
@@ -15544,6 +15560,7 @@ rec {
         ];
         features = {
           "async" = [ "macros" ];
+          "default" = [ "unsafe" ];
           "macros" = [ "dep:kio-macros" ];
           "manual" = [ "runtime" ];
           "runtime" = [ "dep:tokio" ];
@@ -15558,6 +15575,10 @@ rec {
             "dep:serde_json"
             "dep:tempfile"
           ];
+          "unsafe" = [
+            "dep:crossbeam-epoch"
+            "dep:libc"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -15568,6 +15589,7 @@ rec {
           "runtime"
           "serde"
           "sim"
+          "unsafe"
         ];
       };
       "kio-macros" = rec {
@@ -15642,6 +15664,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "macros" ];
           }
           {
@@ -15662,11 +15685,16 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "manual"
               "runtime"
               "sim"
             ];
+          }
+          {
+            name = "kla";
+            packageId = "kla";
           }
           {
             name = "serde_json";
@@ -15686,12 +15714,15 @@ rec {
             "kio/async"
             "kio/runtime"
           ];
+          "default" = [ "unsafe" ];
+          "unsafe" = [ "kio/unsafe" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "async"
           "default"
           "test-support"
+          "unsafe"
         ];
       };
       "kla" = rec {
@@ -15799,9 +15830,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.3.1";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "1p8n62d2i8772dvihpqr524kybgd9nwv4ikm6yn54dh7g5zf12xy";
+        sha256 = "11dxblx9l3mwgqz0v2xrpms2dn6ivgjw12a74j6j2bpbl5ib6al7";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15993,6 +16024,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "rand";
@@ -16130,6 +16162,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "kongest";
@@ -16213,6 +16246,10 @@ rec {
               "runtime"
               "sim"
             ];
+          }
+          {
+            name = "kla";
+            packageId = "kla";
           }
           {
             name = "kongest";
@@ -16315,6 +16352,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -16594,6 +16632,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -16670,7 +16709,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "runtime" ];
+            features = [ "manual" ];
           }
           {
             name = "moq-tokio";
@@ -17041,11 +17080,36 @@ rec {
           "unicode-xid" = [ "dep:unicode-xid" ];
         };
       };
-      "lock_api" = rec {
+      "lock_api 0.4.14" = rec {
         crateName = "lock_api";
         version = "0.4.14";
         edition = "2021";
         sha256 = "0rg9mhx7vdpajfxvdjmgmlyrn20ligzqvn8ifmaz7dc79gkrjhr2";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "scopeguard";
+            packageId = "scopeguard";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "atomic_usize" ];
+          "owning_ref" = [ "dep:owning_ref" ];
+          "serde" = [ "dep:serde" ];
+        };
+        resolvedDefaultFeatures = [
+          "atomic_usize"
+          "default"
+        ];
+      };
+      "lock_api 0.5.0" = rec {
+        crateName = "lock_api";
+        version = "0.5.0";
+        edition = "2024";
+        sha256 = "1bsr9bn8b8fh1nq077l4yris6lizar4q7v6nykf175hpv8i1pnb5";
         authors = [
           "Amanieu d'Antras <amanieu@gmail.com>"
         ];
@@ -17625,7 +17689,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "portable-atomic";
@@ -17684,12 +17748,16 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_archive"
+              "async"
+            ];
           }
           {
             name = "object_store";
@@ -17756,6 +17824,11 @@ rec {
             packageId = "moq-crypto";
             usesDefaultFeatures = false;
             features = [ "provider" ];
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
           }
           {
             name = "object_store";
@@ -17867,6 +17940,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -18201,6 +18275,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "serde" ];
           }
           {
@@ -18427,6 +18502,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -18549,6 +18625,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -18702,6 +18779,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -18711,7 +18789,6 @@ rec {
           {
             name = "moq-audio";
             packageId = "moq-audio";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
@@ -18775,7 +18852,6 @@ rec {
           {
             name = "moq-video";
             packageId = "moq-video";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
@@ -18951,8 +19027,6 @@ rec {
             "dep:rind-object-store"
           ];
           "capture" = [
-            "dep:moq-video"
-            "dep:moq-audio"
             "moq-video/capture"
             "moq-audio/capture"
           ];
@@ -18971,46 +19045,40 @@ rec {
           ];
           "jemalloc" = [ "moq-tokio/jemalloc" ];
           "nvidia" = [
-            "moq-video?/nvidia"
+            "moq-video/nvidia"
             "moq-transcode?/nvidia"
           ];
           "openh264" = [
-            "moq-video?/openh264"
+            "moq-video/openh264"
             "moq-transcode?/openh264"
           ];
           "pipewire" = [
-            "moq-video?/pipewire"
-            "moq-audio?/pipewire"
+            "moq-video/pipewire"
+            "moq-audio/pipewire"
           ];
           "play" = [
-            "dep:moq-video"
             "moq-video/render"
-            "dep:moq-audio"
             "moq-audio/playback"
             "dep:pollster"
             "dep:wgpu"
             "dep:winit"
           ];
-          "pulseaudio" = [ "moq-audio?/pulseaudio" ];
+          "pulseaudio" = [ "moq-audio/pulseaudio" ];
           "s3" = [
             "object_store/aws-base"
             "object_store/reqwest"
             "dep:rind-object-store"
           ];
-          "transcode" = [
-            "dep:moq-transcode"
-            "dep:moq-video"
-            "dep:moq-audio"
-          ];
+          "transcode" = [ "dep:moq-transcode" ];
           "v4l2" = [
-            "moq-video?/v4l2"
+            "moq-video/v4l2"
             "moq-transcode?/v4l2"
           ];
           "vaapi" = [
-            "moq-video?/vaapi"
+            "moq-video/vaapi"
             "moq-transcode?/vaapi"
           ];
-          "vpx" = [ "moq-video?/vpx" ];
+          "vpx" = [ "moq-video/vpx" ];
         };
         resolvedDefaultFeatures = [
           "azure"
@@ -19058,6 +19126,7 @@ rec {
             name = "kio";
             packageId = "kio";
             optional = true;
+            usesDefaultFeatures = false;
           }
           {
             name = "notify";
@@ -19189,6 +19258,10 @@ rec {
             packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -19255,6 +19328,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "moq-net";
@@ -19361,6 +19435,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19476,7 +19551,10 @@ rec {
         ];
         features = {
           "openh264" = [ "moq-video/openh264" ];
-          "testing" = [ "kio/manual" ];
+          "testing" = [
+            "kio/manual"
+            "moq-tokio/_manual"
+          ];
         };
         resolvedDefaultFeatures = [
           "openh264"
@@ -19526,6 +19604,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19656,6 +19735,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19845,6 +19925,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -19913,6 +19994,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
           }
           {
             name = "moq-net";
@@ -20078,6 +20160,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -20301,6 +20384,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "macros" ];
           }
           {
@@ -20328,6 +20412,7 @@ rec {
           {
             name = "slab";
             packageId = "slab";
+            optional = true;
           }
           {
             name = "thiserror";
@@ -20354,6 +20439,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "manual"
               "runtime"
@@ -20416,18 +20502,26 @@ rec {
           ];
           "async" = [
             "dep:futures"
+            "dep:slab"
             "kio/async"
             "kio/runtime"
             "kixel-net/async"
           ];
+          "default" = [ "unsafe" ];
           "test-support" = [ "kixel-net/test-support" ];
+          "unsafe" = [
+            "kio/unsafe"
+            "kixel-net/unsafe"
+          ];
         };
         resolvedDefaultFeatures = [
+          "_archive"
           "_fuzz"
           "_relay"
           "async"
           "default"
           "test-support"
+          "unsafe"
         ];
       };
       "moq-net-tests" = rec {
@@ -20572,6 +20666,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "runtime"
               "serde"
@@ -20922,6 +21017,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21039,6 +21135,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21165,6 +21262,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -21243,6 +21341,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21309,6 +21408,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -21451,6 +21551,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [
               "async"
               "runtime"
@@ -21630,6 +21731,10 @@ rec {
             ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "kuic";
             packageId = "kuic";
             usesDefaultFeatures = false;
@@ -21715,6 +21820,7 @@ rec {
           }
         ];
         features = {
+          "_manual" = [ "kio/manual" ];
           "_relay" = [ "moq-net/_relay" ];
           "default" = [
             "env-filter"
@@ -21727,6 +21833,7 @@ rec {
             "dep:tikv-jemalloc-ctl"
           ];
           "test-support" = [
+            "_manual"
             "kio/sim"
             "kuic/sim"
             "moq-net/test-support"
@@ -21735,6 +21842,7 @@ rec {
           "watch" = [ "moq-crypto/watch" ];
         };
         resolvedDefaultFeatures = [
+          "_manual"
           "_relay"
           "default"
           "env-filter"
@@ -21768,6 +21876,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "async" ];
           }
           {
@@ -21934,6 +22043,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
             features = [
               "async"
@@ -22271,6 +22381,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -22716,7 +22827,12 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
+          }
+          {
+            name = "kongest";
+            packageId = "kongest";
           }
           {
             name = "kuic-sock";
@@ -22786,8 +22902,21 @@ rec {
               "v4"
             ];
           }
+          {
+            name = "windows-sys";
+            packageId = "windows-sys 0.101.0";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_System_IO"
+              "Win32_Networking_WinSock"
+            ];
+          }
         ];
         devDependencies = [
+          {
+            name = "kla";
+            packageId = "kla";
+          }
           {
             name = "rind";
             packageId = "rind";
@@ -23611,6 +23740,7 @@ rec {
           "memoffset"
           "net"
           "socket"
+          "time"
           "uio"
         ];
       };
@@ -39258,7 +39388,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "percent-encoding";
@@ -39827,9 +39957,9 @@ rec {
       };
       "owned_ttf_parser" = rec {
         crateName = "owned_ttf_parser";
-        version = "0.25.1";
+        version = "0.25.3";
         edition = "2021";
-        sha256 = "0fsqzcbc4sq8qhkmc3rgcfg1xg389nmhlxvmvi6h38dca680x0in";
+        sha256 = "0zzi3im8vdp9pm2p2ll3jv9b0flzq7fkf4xk1yb5svs5zmdfch4r";
         authors = [
           "Alex Butler <alexheretic@gmail.com>"
         ];
@@ -39882,7 +40012,7 @@ rec {
           "loom" = [ "dep:loom" ];
         };
       };
-      "parking_lot" = rec {
+      "parking_lot 0.12.5" = rec {
         crateName = "parking_lot";
         version = "0.12.5";
         edition = "2021";
@@ -39893,11 +40023,11 @@ rec {
         dependencies = [
           {
             name = "lock_api";
-            packageId = "lock_api";
+            packageId = "lock_api 0.4.14";
           }
           {
             name = "parking_lot_core";
-            packageId = "parking_lot_core";
+            packageId = "parking_lot_core 0.9.12";
           }
         ];
         features = {
@@ -39912,7 +40042,81 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "parking_lot_core" = rec {
+      "parking_lot 0.13.0" = rec {
+        crateName = "parking_lot";
+        version = "0.13.0";
+        edition = "2024";
+        sha256 = "09njdx4da5163x3h43x0qpkrmhrg89ir0mc4hxbvgl71liy97kx9";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "lock_api";
+            packageId = "lock_api 0.5.0";
+          }
+          {
+            name = "parking_lot_core";
+            packageId = "parking_lot_core 0.10.0";
+          }
+        ];
+        features = {
+          "arc_lock" = [ "lock_api/arc_lock" ];
+          "deadlock_detection" = [ "parking_lot_core/deadlock_detection" ];
+          "nightly" = [ "parking_lot_core/nightly" ];
+          "owning_ref" = [ "lock_api/owning_ref" ];
+          "serde" = [ "lock_api/serde" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
+      };
+      "parking_lot_core 0.10.0" = rec {
+        crateName = "parking_lot_core";
+        version = "0.10.0";
+        edition = "2024";
+        sha256 = "09lqs4hjq55zz70gbiszx2wpz366h2pzq42hh6kqmhcc0rhg1zww";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "libc";
+            packageId = "libc";
+            target =
+              { target, features }:
+              (
+                ((target."unix" or false) && (!("aix" == target."os" or null))) || ("wasi" == target."os" or null)
+              );
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            target = { target, features }: ("aix" == target."os" or null);
+          }
+          {
+            name = "redox_syscall";
+            packageId = "redox_syscall 0.9.4";
+            target = { target, features }: ("redox" == target."os" or null);
+          }
+          {
+            name = "smallvec";
+            packageId = "smallvec";
+          }
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.2.1";
+            target = { target, features }: (target."windows" or false);
+          }
+        ];
+        features = {
+          "backtrace" = [ "dep:backtrace" ];
+          "deadlock_detection" = [
+            "petgraph"
+            "backtrace"
+          ];
+          "petgraph" = [ "dep:petgraph" ];
+        };
+      };
+      "parking_lot_core 0.9.12" = rec {
         crateName = "parking_lot_core";
         version = "0.9.12";
         edition = "2021";
@@ -39953,17 +40157,6 @@ rec {
           ];
           "petgraph" = [ "dep:petgraph" ];
         };
-      };
-      "paste" = rec {
-        crateName = "paste";
-        version = "1.0.15";
-        edition = "2018";
-        sha256 = "02pxffpdqkapy292harq6asfjvadgp1s005fip9ljfsn9fvxgh2p";
-        procMacro = true;
-        authors = [
-          "David Tolnay <dtolnay@gmail.com>"
-        ];
-
       };
       "pastey" = rec {
         crateName = "pastey";
@@ -41162,7 +41355,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "prometheus-client-derive-encode";
@@ -41523,6 +41716,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
+            usesDefaultFeatures = false;
             features = [ "runtime" ];
           }
           {
@@ -41724,9 +41918,9 @@ rec {
       };
       "quick_cache" = rec {
         crateName = "quick_cache";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2021";
-        sha256 = "0p0kbyx8kbj2n25g1ai0jb5jm11lh8v1w813napmr2gc5y8ilg20";
+        sha256 = "1xgfl9kpn5x2h9n0rgf7d4z895mx7q038ppp6jd1wq0kzdzam931";
         authors = [
           "Arthur Silva <arthurprs@gmail.com>"
         ];
@@ -41748,7 +41942,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.13.0";
             optional = true;
           }
         ];
@@ -47185,9 +47379,9 @@ rec {
       };
       "serde" = rec {
         crateName = "serde";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "1fp04fq4a79bpm61xz1zy0pbz4kpc7d771zii1k3inmszq55jj21";
+        sha256 = "1agphjlp1ay4cakcyjnniwpyc3kn3k980d3p1k771rqyc2sahdw4";
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
           "David Tolnay <dtolnay@gmail.com>"
@@ -47225,9 +47419,9 @@ rec {
       };
       "serde_core" = rec {
         crateName = "serde_core";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "0j1ajiha76h3nmd976il9li6975k121xa7jb39ws8n0yqp4s5p37";
+        sha256 = "0a4xgplrx7pi5c4bhr68cgkfw90n9xg6jscnv78kin5hv7sbil8h";
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
           "David Tolnay <dtolnay@gmail.com>"
@@ -47261,9 +47455,9 @@ rec {
       };
       "serde_derive" = rec {
         crateName = "serde_derive";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "0j4k63i7h1bikxwz2c89ig0hrwbnl9mz1czn85xx99x5cc9dg9g7";
+        sha256 = "0pmqrwi79ni485v1cm8pai5qyvg9kcydapahy2qij7rx9akprbmh";
         procMacro = true;
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
@@ -47301,9 +47495,9 @@ rec {
       };
       "serde_json" = rec {
         crateName = "serde_json";
-        version = "1.0.154";
+        version = "1.0.157";
         edition = "2021";
-        sha256 = "1mjby21g8fxhrsfp73yz8wg6n2f4h23ah0nczds409l53f5wrsg7";
+        sha256 = "1k5rgrb1glikgq6gqn0lb9zgmj6v6gc1wp5px74xyn2bhpbhgg6y";
         dependencies = [
           {
             name = "foldhash";
@@ -48807,7 +49001,7 @@ rec {
         dependencies = [
           {
             name = "lock_api";
-            packageId = "lock_api";
+            packageId = "lock_api 0.4.14";
             rename = "lock_api_crate";
             optional = true;
           }
@@ -50287,9 +50481,9 @@ rec {
       };
       "tikv-jemalloc-ctl" = rec {
         crateName = "tikv-jemalloc-ctl";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "0hpiynvp9x8qn0dmn85amvs35xpmwdb5bd9k4zgl2bxbp11lq61s";
+        sha256 = "1i3bjairlwkfhsdi3iw948p08qsil39lidjymljjraazz8y0vdgm";
         libName = "tikv_jemalloc_ctl";
         authors = [
           "Steven Fackler <sfackler@gmail.com>"
@@ -50301,10 +50495,6 @@ rec {
             name = "libc";
             packageId = "libc";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "paste";
-            packageId = "paste";
           }
           {
             name = "tikv-jemalloc-sys";
@@ -50328,10 +50518,10 @@ rec {
       };
       "tikv-jemalloc-sys" = rec {
         crateName = "tikv-jemalloc-sys";
-        version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8";
+        version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72";
         edition = "2018";
         links = "jemalloc";
-        sha256 = "1w17qfz5r09q5jchapwlvrsphmx91f36fj072h1sxd46hg3jaa0s";
+        sha256 = "018s7z4hwsblr0l5hvzracpphc3wfmhwkh6my4y55icykqpq0lh2";
         libName = "tikv_jemalloc_sys";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50367,9 +50557,9 @@ rec {
       };
       "tikv-jemallocator" = rec {
         crateName = "tikv-jemallocator";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "1gb1fn21vp4vjfgi2pwmda6x3shv4f26wxscycv98q5ikbj0k7r4";
+        sha256 = "1c4b4di9ldz8y2w7r0mfnp7j60pwpw8hl7yb0fgsbl9khqb0j21q";
         libName = "tikv_jemallocator";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50391,12 +50581,17 @@ rec {
           }
         ];
         features = {
-          "background_threads" = [ "tikv-jemalloc-sys/background_threads" ];
+          "background_threads" = [
+            "background_threads_runtime_support"
+            "tikv-jemalloc-sys/background_threads"
+          ];
           "background_threads_runtime_support" = [ "tikv-jemalloc-sys/background_threads_runtime_support" ];
+          "compare_bench" = [ "alloc_trait" ];
           "debug" = [ "tikv-jemalloc-sys/debug" ];
           "default" = [ "background_threads_runtime_support" ];
           "disable_cache_oblivious" = [ "tikv-jemalloc-sys/disable_cache_oblivious" ];
           "disable_initial_exec_tls" = [ "tikv-jemalloc-sys/disable_initial_exec_tls" ];
+          "nightly_bench" = [ "alloc_trait" ];
           "override_allocator_on_supported_platforms" = [
             "unprefixed_malloc_on_supported_platforms"
             "tikv-jemalloc-sys/override_allocator_on_supported_platforms"
@@ -50796,7 +50991,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {
@@ -53314,7 +53509,7 @@ rec {
         dependencies = [
           {
             name = "uniffi";
-            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2";
+            packageId = "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39b#uniffi@0.32.2";
             optional = true;
             features = [ "cli" ];
           }
@@ -56588,7 +56783,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {
@@ -56906,7 +57101,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "portable-atomic";
@@ -57419,7 +57614,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {
@@ -62557,6 +62752,36 @@ rec {
             ];
           }
           {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
             name = "nom";
             packageId = "nom 7.1.3";
             rename = "nom-15128469a54ed75a";
@@ -64072,6 +64297,36 @@ rec {
             features = [
               "net"
               "os-ext"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
+            ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "net"
+              "time"
+              "uio"
             ];
           }
           {

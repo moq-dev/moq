@@ -407,6 +407,20 @@ impl Fill {
 		}
 	}
 
+	/// A GROUP_FIN in the head proves that no live tail is needed. A fill ending below
+	/// Largest Group finishes that earlier group but still owes the head of Largest.
+	fn settle(self, largest: Option<u64>) -> Result<Self, Error> {
+		let Self::Ready { key, next, producer } = self else {
+			return Ok(Self::failed(largest));
+		};
+		let earlier = largest.is_some_and(|largest| key < largest);
+		if earlier || producer.handle().group_fin().is_some() {
+			finish_group(crate::recv::Group::new(producer))?;
+			return Ok(if earlier { Self::failed(largest) } else { Self::Done });
+		}
+		Ok(Self::Ready { key, next, producer })
+	}
+
 	/// Install the head a finished fetch stream produced.
 	///
 	/// [`Fill::Done`] and [`Fill::Ended`] are terminal: the subscription ended while the
@@ -668,7 +682,7 @@ impl RangeWriter {
 	/// Finish the current group, with the slot already settled.
 	fn close_group(current: &mut Option<(u64, Option<crate::recv::Group>)>) -> Result<(), Error> {
 		match current.take() {
-			Some((_, Some(producer))) => producer.finish(),
+			Some((_, Some(producer))) => finish_group(producer),
 			_ => Ok(()),
 		}
 	}
@@ -719,13 +733,13 @@ impl RangeWriter {
 
 /// A group FETCH's entry in [`State::group_fetches`], removed when its request ends.
 struct GroupFetchEntry {
-	state: Lock<State>,
+	state: Lock<crate::util::SendCell<State>>,
 	fetch_id: RequestId,
 	slot: kio::Producer<GroupFetch>,
 }
 
 impl GroupFetchEntry {
-	fn new(state: &Lock<State>, fetch_id: RequestId, slot: kio::Producer<GroupFetch>) -> Self {
+	fn new(state: &Lock<crate::util::SendCell<State>>, fetch_id: RequestId, slot: kio::Producer<GroupFetch>) -> Self {
 		state.lock().group_fetches.insert(fetch_id, slot.clone());
 		Self {
 			state: state.clone(),
@@ -1175,7 +1189,8 @@ pub(super) struct Subscriber {
 	// Local policy for what pulling from this peer costs, overriding whatever it
 	// declared. See `cluster::link_cost`.
 	cost: Option<u64>,
-	state: Lock<State>,
+	// Check the recursive subscription graph once, before it nests inside driver tasks.
+	state: Lock<crate::util::SendCell<State>>,
 	tasks: Tasks,
 	version: Version,
 	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
@@ -1594,6 +1609,7 @@ impl Subscriber {
 					request.request_id = Some(request_id);
 					let (token, credential) = self.credential();
 					request.credential = credential;
+					request.messages.carrying(&self.auth, credential);
 
 					let msg = ietf::SubscribeNamespace {
 						authorization_token: token,
@@ -1625,6 +1641,7 @@ impl Subscriber {
 						ietf::RequestOk::ID => ietf::RequestOk::decode_msg(&mut data, self.version)?.active,
 						ietf::RequestError::ID => {
 							let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
+							request.messages.refused(msg.error_code);
 							let err =
 								request::from_code(msg.error_code, request::Kind::SubscribeNamespace, self.version);
 							tracing::warn!(%err, reason = %msg.reason_phrase, "subscribe_namespace error");
@@ -1770,6 +1787,7 @@ impl Subscriber {
 					.stream
 					.writer
 					.buffer_message(ietf::SubscribeUpdate::ID, &update)?;
+				request.messages.carrying(&self.auth, request.credential);
 				request.renewing = true;
 			}
 			let super::request_stream::Framed(type_id, body) =
@@ -1852,6 +1870,7 @@ impl Subscriber {
 					request.renewing = false;
 					if type_id == ietf::RequestError::ID {
 						let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
+						request.messages.refused(msg.error_code);
 						tracing::debug!(%prefix, reason = %msg.reason_phrase, "subscribe_namespace renewal refused");
 					} else {
 						ietf::RequestOk::decode_msg(&mut data, self.version)?;
@@ -5013,6 +5032,8 @@ impl SubscribeOnce {
 				Served::Ended(Ending::Cancelled { err, revoked: false })
 			}
 			ServeEnd::Update(update_id, update, bounds) => {
+				req.messages
+					.carrying(&this.auth, update.token.as_ref().and(live.credential));
 				let changed_range = update.filter.is_some();
 				let (asked, new_group) = (update.priority, update.new_group);
 				if let Err(err) = req.stream.writer.buffer_message(
@@ -5557,6 +5578,7 @@ impl ReadPublishDone {
 				}
 				_ => {
 					let msg = ietf::RequestError::decode_msg(&mut data, version)?;
+					messages.refused(msg.error_code);
 					tracing::debug!(message = ?msg, "subscription update refused");
 					self.refused = true;
 				}
@@ -6256,6 +6278,7 @@ impl Subscriber {
 
 		let tie = match &datagram.properties {
 			Some(raw) => match super::object::read(&bytes::Bytes::copy_from_slice(raw), self.version) {
+				Ok(decoded) if decoded.group_fin => return Ok(None),
 				Ok(decoded) => decoded.tie.unwrap_or(0),
 				Err(err) => {
 					tracing::debug!(%err, "dropping a datagram with unreadable object properties");
@@ -6481,21 +6504,14 @@ impl RecvGroup {
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
 				let end = if timing.is_some() && object > 0 {
-					match track.consume().peek_group(group.group_id) {
-						Some(existing) if existing.is_finished() => track::Position {
-							group: group.group_id,
-							frame: existing.timed_frame(object).unwrap_or(existing.frame_count() as u64),
-						},
-						_ => track::Position {
-							group: group.group_id.checked_add(1).ok_or(Error::ProtocolViolation)?,
-							frame: 0,
-						},
-					}
+					let frame = track
+						.consume()
+						.peek_group(group.group_id)
+						.filter(|existing| existing.is_finished())
+						.map(|existing| existing.timed_frame(object).unwrap_or(existing.frame_count() as u64));
+					timed_track_end(group.group_id, frame)?
 				} else {
-					track::Position {
-						group: group.group_id,
-						frame: object,
-					}
+					track::Position::new(group.group_id, object)
 				};
 				return Poll::Ready(end_track(&mut track, end, properties));
 			}
@@ -6569,25 +6585,28 @@ impl RecvGroup {
 				}
 				Ok(())
 			}
-			Ok(Ended::Group) => {
-				let _ = producer.finish();
+			Ok(ended) => {
+				// A standalone tail has no frame ordinal for its first object. Consume GROUP_FIN
+				// but never advertise this copy as whole. A stitched group retains its head's wire state.
+				let tail = producer
+					.wire()
+					.is_some_and(|wire| !wire.first_object && wire.first_id > 0);
+				let frames = (timing.is_some() && !tail && matches!(ended, Ended::Track { .. }))
+					.then(|| producer.frame_count() as u64);
+				if tail {
+					producer.finish()?;
+				} else {
+					finish_group(producer)?;
+				}
+				if let Ended::Track { object, properties } = ended {
+					let end = if timing.is_some() {
+						timed_track_end(group.group_id, frames)?
+					} else {
+						track::Position::new(group.group_id, object)
+					};
+					end_track(&mut track, end, properties)?;
+				}
 				Ok(())
-			}
-			// No object past this group's last one exists, so the track ends after it.
-			Ok(Ended::Track { object, properties }) => {
-				let frame = match timing.is_some() {
-					true => producer.frame_count() as u64,
-					false => object,
-				};
-				let _ = producer.finish();
-				end_track(
-					&mut track,
-					track::Position {
-						group: group.group_id,
-						frame,
-					},
-					properties,
-				)
 			}
 		};
 		// Held until the group settles above, so a frame the track or group cut short drops
@@ -6863,6 +6882,7 @@ pub(crate) struct GroupIngest {
 	group_gap: Option<u64>,
 	/// The object's Timestamp Tie (`0x40B72`), subtracted from `Group ID + Object ID`.
 	tie: Option<u64>,
+	group_fin: bool,
 	inflated: Option<u64>,
 	phase: IngestPhase,
 }
@@ -6903,6 +6923,7 @@ impl GroupIngest {
 			gap: None,
 			group_gap: None,
 			tie: None,
+			group_fin: false,
 			inflated: None,
 			phase: IngestPhase::Delta,
 		}
@@ -7055,7 +7076,7 @@ impl RecvFill {
 			Poll::Pending => run.poll(waiter, stream, serving),
 		});
 
-		let mut head = match res {
+		let head = match res.and_then(|head| head.settle(largest)) {
 			Ok(head) => head,
 			Err(err) => {
 				if let Ok(mut state) = fill.write() {
@@ -7071,13 +7092,6 @@ impl RecvFill {
 			}
 		};
 
-		if matches!(head, Fill::Ready { key, .. } if largest.is_some_and(|largest| key < largest)) {
-			head.release();
-		}
-		// A fill that ended without reaching the Largest Group still owed that group's head.
-		if matches!(head, Fill::Done) {
-			head = Fill::failed(largest);
-		}
 		// The subscription can end while the head is being written, and its teardown cannot
 		// reach a producer this task still owns. So the handoff is where that is settled.
 		let res = match fill.write() {
@@ -7311,7 +7325,7 @@ impl RunFill {
 		}
 		if current.is_none() || group.is_some_and(|group| Some(group) != current) {
 			if let Some((_, _, producer)) = self.head.take() {
-				producer.finish()?;
+				finish_group(producer)?;
 			}
 			self.skipped = None;
 			let key = group.ok_or(Error::ProtocolViolation)?;
@@ -8225,8 +8239,8 @@ struct GroupFetchObjects {
 	next: u64,
 	prior_group: Option<u64>,
 	first: bool,
-	/// The prior entry was draft-23's End of Group or End of Track, so the current group
-	/// takes no more objects.
+	/// GROUP_FIN or draft-23's End of Group or End of Track forbids further objects
+	/// in this group, even when another copy won the cache race.
 	ended: bool,
 	/// The object whose payload is being read: its group, its Object ID, and where it goes.
 	payload: Option<(u64, u64, FetchPayloadRead)>,
@@ -8243,6 +8257,8 @@ enum FetchPayloadRead {
 	Write(FetchPayloadRecv),
 	/// Cached already, or a datagram: read past it.
 	Skip(SkipPayload),
+	/// A duplicate group's marker still proves the wire group ended.
+	CachedFin,
 }
 
 impl GroupFetchObjects {
@@ -8273,6 +8289,11 @@ impl GroupFetchObjects {
 						ready!(recv.poll(waiter, stream, producer))?;
 					}
 					FetchPayloadRead::Skip(skip) => ready!(skip.poll(waiter, stream))?,
+					FetchPayloadRead::CachedFin => {
+						if ready!(stream.poll_varint(waiter))? != 0 {
+							return Poll::Ready(Err(Error::MalformedTrack));
+						}
+					}
 				}
 				let (key, id) = (*key, *id);
 				self.payload = None;
@@ -8344,6 +8365,11 @@ impl GroupFetchObjects {
 			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
 				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
+			if decoded.group_fin && writer.skip_frames > 0 {
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
+			}
+			// The payload must validate before the next header or EOF can be read.
+			self.ended = decoded.group_fin;
 			let payload = if writer.skip_frames > 0 {
 				writer.skip_frames -= 1;
 				FetchPayloadRead::Skip(SkipPayload::new())
@@ -8356,14 +8382,22 @@ impl GroupFetchObjects {
 						id,
 						first: next == 0,
 					})),
+					None if decoded.group_fin => {
+						if timing.is_none() || object.datagram || decoded.inflated.unwrap_or(0) != 0 {
+							return Poll::Ready(Err(Error::MalformedTrack));
+						}
+						object_time(timing, key, id, decoded.tie.unwrap_or(0))?;
+						FetchPayloadRead::CachedFin
+					}
 					None => FetchPayloadRead::Skip(SkipPayload::new()),
 				}
 			};
 			self.payload = Some((key, id, payload));
 		}
 
-		// Largest Object may be in an open group. An end marker would have closed it already.
-		if writer.fetch.require_group_end && writer.key() == Some(writer.fetch.last) {
+		// Largest Object may be in an open group. End of Group closes it immediately,
+		// while GROUP_FIN waits for this stream boundary.
+		if writer.fetch.require_group_end && writer.key() == Some(writer.fetch.last) && !self.ended {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
 		}
 
@@ -8455,6 +8489,18 @@ impl FetchPayloadRecv {
 			first,
 		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
+		if decoded.group_fin {
+			if size != 0 || timing.is_none() || decoded.inflated != producer.compressed().then_some(0) {
+				return Poll::Ready(Err(Error::MalformedTrack));
+			}
+			return Poll::Ready(producer.handle().set_group_fin(
+				timestamp.value(),
+				crate::model::object::Fields {
+					id,
+					properties: decoded.properties,
+				},
+			));
+		}
 		// A timed group starts at its first object's time, so that object sits at the Group ID.
 		if timing.is_some() && first && timestamp.value() != producer.key {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::TimestampMismatch)));
@@ -8652,12 +8698,12 @@ impl Head {
 impl Heading {
 	/// The group whose head the fill may still bring, or `None` once the head landed or
 	/// none is coming.
-	fn pending(&self, state: &Lock<State>) -> Option<Head> {
+	fn pending(&self, state: &Lock<crate::util::SendCell<State>>) -> Option<Head> {
 		self.read(state, None)
 	}
 
 	/// Ready once [`Self::pending`] no longer answers `head`.
-	fn poll_changed(&self, state: &Lock<State>, head: Head, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll_changed(&self, state: &Lock<crate::util::SendCell<State>>, head: Head, waiter: &kio::Waiter) -> Poll<()> {
 		match self.read(state, Some(waiter)) == Some(head) {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
@@ -8667,7 +8713,7 @@ impl Heading {
 	/// [`Self::pending`], registering `waiter` on the fill read before reading it, so a change
 	/// after the read still wakes it. The group only changes with the fill's state, and a
 	/// widening cancels the fill it replaces, which wakes a waiter on that one.
-	fn read(&self, state: &Lock<State>, waiter: Option<&kio::Waiter>) -> Option<Head> {
+	fn read(&self, state: &Lock<crate::util::SendCell<State>>, waiter: Option<&kio::Waiter>) -> Option<Head> {
 		// The state lock first, as SUBSCRIBE_OK takes it to name the group and serve the fill.
 		// Holding it across the read keeps a widening from swapping the fill in between.
 		let state = state.lock();
@@ -8710,6 +8756,25 @@ fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) ->
 			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Stream(crate::StreamError::NotSupported))
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
+	}
+}
+
+/// A positive terminal Object ID places the track end after this group. If the
+/// ordinal is unknown or only GROUP_FIN arrived, frame zero would exclude the group.
+fn timed_track_end(group: u64, frame: Option<u64>) -> Result<track::Position, Error> {
+	match frame {
+		Some(frame) if frame > 0 => Ok(track::Position::new(group, frame)),
+		_ => Ok(track::Position::group(
+			group.checked_add(1).ok_or(Error::ProtocolViolation)?,
+		)),
+	}
+}
+
+/// Only commit a declared end after the final object and the stream boundary were validated.
+fn finish_group(group: crate::recv::Group) -> Result<(), Error> {
+	match group.handle().group_fin() {
+		Some(end) => group.finish_at(end),
+		None => group.finish(),
 	}
 }
 
@@ -8804,6 +8869,7 @@ impl GroupIngest {
 					self.gap = None;
 					self.group_gap = None;
 					self.tie = None;
+					self.group_fin = false;
 					self.inflated = None;
 					self.phase = match self.has_extensions {
 						true => IngestPhase::ExtSize,
@@ -8819,6 +8885,7 @@ impl GroupIngest {
 					let decoded = super::object::read(&ext, self.version)?;
 					self.group_gap = decoded.group_gap;
 					self.tie = decoded.tie;
+					self.group_fin = decoded.group_fin;
 					self.properties = decoded.properties;
 					self.raw = ext;
 					self.gap = decoded.gap;
@@ -8830,6 +8897,9 @@ impl GroupIngest {
 					if size == 0 {
 						self.phase = IngestPhase::Status;
 						continue;
+					}
+					if self.group_fin {
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let id = self.prior_object.expect("payload follows object ID");
 					let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
@@ -8858,6 +8928,22 @@ impl GroupIngest {
 					if status == 0 {
 						let id = self.prior_object.expect("status follows object ID");
 						let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
+						if self.group_fin {
+							if self.timing.is_none() || self.inflated != group.compressed().then_some(0) {
+								return Poll::Ready(Err(Error::MalformedTrack));
+							}
+							self.skip_prior(group.start, self.group_gap)?;
+							group.mark_gap(id, self.gap)?;
+							group.handle().set_group_fin(
+								timestamp.value(),
+								crate::model::object::Fields {
+									id,
+									properties: std::mem::take(&mut self.properties),
+								},
+							)?;
+							self.phase = IngestPhase::Delta;
+							continue;
+						}
 						self.check_first(group, id, timestamp)?;
 						let header = self.header(group, frame::Info { size: 0, timestamp })?;
 						self.phase = IngestPhase::Admit { header };

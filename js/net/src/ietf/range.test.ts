@@ -601,7 +601,7 @@ test("draft-23: a stream failing after an End of Group keeps the finished group"
 });
 
 test.each(VERSIONS)(
-	"%p: standalone FETCH decodes sparse moq-timestamp Object IDs and TIMESTAMP_TIE",
+	"%p: standalone FETCH decodes sparse moq-timestamp Object IDs with TIMESTAMP_TIE and GROUP_FIN",
 	async (version) => {
 		const fx = fixture(version);
 		const pending = fx.broadcast.track("video").fetchGroup(1000n);
@@ -611,7 +611,7 @@ test.each(VERSIONS)(
 		await TrackStatusRequest.decode(statusStream.reader, version);
 		await statusStream.writer.u53(TrackStatusOk.id);
 		await new TrackStatusOk({
-			largest: { groupId: 1000n, objectId: 34n },
+			largest: { groupId: 1000n, objectId: 35n },
 			properties: { timescale: Timescale.MILLI },
 		}).encode(statusStream.writer, version);
 		statusStream.writer.close();
@@ -621,8 +621,8 @@ test.each(VERSIONS)(
 		await new FetchOk({
 			endOfTrack: false,
 			// Draft-18's End Location is exclusive, later drafts' inclusive.
-			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 35n : 34n },
-			largest: { group: 1000n, object: 34n },
+			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 36n : 35n },
+			largest: { group: 1000n, object: 35n },
 			properties: { timescale: Timescale.MILLI },
 		}).encode(stream.writer, version);
 
@@ -644,6 +644,11 @@ test.each(VERSIONS)(
 				{ group: 1000n, object: 34, first: false, previousObject: 33 },
 				version,
 			);
+			await new FetchFrame({ priority: 0, groupFin: true, tie: 1n }).encode(
+				writer,
+				{ group: 1000n, object: 35, first: false, previousObject: 34 },
+				version,
+			);
 			if (version === Version.DRAFT_23) await writer.write(Uint8Array.of(0x80, 0x80));
 		});
 		await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
@@ -655,6 +660,7 @@ test.each(VERSIONS)(
 			if (!frame) break;
 			got.push({ text: new TextDecoder().decode(frame.payload), ms: frame.timestamp.as(Timescale.MILLI) });
 		}
+		expect(group.end).toBe(1034n);
 		expect(got).toEqual([
 			{ text: "f0", ms: 1000 },
 			{ text: "f1", ms: 1033 },

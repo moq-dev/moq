@@ -480,6 +480,7 @@ struct Playlist {
 }
 
 struct Previous {
+	covered: bool,
 	segment: u64,
 	discontinuity: u64,
 	/// The wall clock a player derives for the next segment.
@@ -573,9 +574,11 @@ impl Playlist {
 		)
 		.unwrap();
 		self.last = Some(Previous {
+			covered: entry.gap && entry.duration.is_zero(),
 			segment: entry.segment,
 			discontinuity,
-			derived: entry.program_date_time.map(|pdt| pdt + entry.duration),
+			// Past `Wall`'s range, the next segment restates its own.
+			derived: entry.program_date_time.and_then(|pdt| pdt.checked_add(entry.duration)),
 		});
 	}
 
@@ -586,7 +589,8 @@ impl Playlist {
 
 	async fn flush(&mut self, dir: &Path) -> anyhow::Result<()> {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-		if self.pending.is_empty() {
+		// Keep a covered slot numbered, but never offer it as the live edge to hls.js.
+		if self.pending.is_empty() || self.last.as_ref().is_some_and(|last| last.covered) {
 			return Ok(());
 		}
 		let path = dir.join("media.m3u8");

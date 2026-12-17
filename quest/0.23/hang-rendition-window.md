@@ -124,9 +124,9 @@ catalog rendition fields (`start`, `end`, `timescale`).
 
 ## Related
 
-- [Implement the moq-agent Rust crate](/quest/m3/agent/rust.md) - publishes
+- [Implement the moq-agent Rust crate](/quest/0.23/agent/rust.md) - publishes
   rendition `start`/`end` windows on barge-in
-- [Implement the @moq/agent TypeScript package](/quest/m3/agent/js.md) - plays
+- [Implement the @moq/agent TypeScript package](/quest/0.23/agent/js.md) - plays
   agent broadcasts using Hang rendition windows
 - [moq-dev/moq#10940](https://github.com/moq-dev/moq/issues/10940) - `moq-gst`
   follow-up (update to honor Hang rendition `start`/`end` instead of cutting on

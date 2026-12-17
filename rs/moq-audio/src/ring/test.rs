@@ -27,6 +27,59 @@ fn queue(input_rate: u32, output_rate: u32, capacity: Duration) -> (Producer, Co
 	(prod, cons)
 }
 
+/// Race clock and utterance changes against a device callback. Rendezvous
+/// every four packets so neither side can run the whole stream on its own.
+#[test]
+fn concurrent_callbacks_preserve_frames_through_writer_teardown() {
+	let (mut prod, mut cons, _) = tone(48_000, Duration::from_millis(50));
+	let base = prod.base;
+	let packet = |n: u8| [f32::from(n) / 128.0; 480 * STEREO];
+	let at = |n: u8| base + Duration::from_millis(u64::from(n) * 10);
+	// Prime two batches so even a reader running first leaves 40 ms queued.
+	for n in 1..=8 {
+		assert_eq!(prod.push(&packet(n)), Push::Ok);
+	}
+	assert_eq!(cons.read(&mut [0.0; LATENCY * STEREO]), Read::Ok);
+	prod.due(at(8), Duration::ZERO);
+
+	std::thread::scope(|scope| {
+		let (sent, batches) = std::sync::mpsc::sync_channel(0);
+		scope.spawn(move || {
+			for n in 9..=80 {
+				if n % 4 == 1 {
+					sent.send(()).unwrap();
+				}
+				let latency = Duration::from_millis(if n % 2 == 0 { 20 } else { 40 });
+				assert!(prod.set_latency(latency));
+				prod.silence();
+				prod.resume();
+				assert_eq!(prod.push(&packet(n)), Push::Ok);
+				// Follow the clock without stretching the samples being compared.
+				prod.due(at(n), Duration::ZERO);
+			}
+			assert!(prod.flush());
+		});
+
+		for n in 1..=72 {
+			if n % 4 == 1 {
+				batches.recv().unwrap();
+			}
+			let mut out = [f32::NAN; 240 * STEREO];
+			assert_eq!(pull(&mut cons, &mut out, at(n - 1)), Read::Ok);
+			assert_eq!(out, packet(n)[..out.len()]);
+			assert_eq!(cons.discard(240), 240);
+		}
+	});
+
+	// Dropping the writer leaves the last two batches available in order.
+	for n in 73..=80 {
+		let mut out = [f32::NAN; 480 * STEREO];
+		assert_eq!(pull(&mut cons, &mut out, at(n - 1)), Read::Ok);
+		assert_eq!(out, packet(n));
+	}
+	assert_eq!(cons.available(), 0);
+}
+
 /// Output frames the next chunk needs, or one frame when nothing converts.
 fn next_chunk(prod: &Producer) -> usize {
 	prod.convert

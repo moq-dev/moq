@@ -371,7 +371,7 @@ print_runtime_comparison() {
     done
 
     printf '\nRuntime comparison (%d workers, median of %d rounds)\n' "$RUNTIME_WORKERS" "$ROUNDS"
-    printf 'tokio-shared uses %d runtime threads; worker modes use %d data threads plus one control thread.\n' \
+    printf 'tokio-shared uses %d workers plus one QUIC I/O thread. Worker modes use %d data threads plus one control thread.\n' \
         "$RUNTIME_WORKERS" "$RUNTIME_WORKERS"
     printf '%-13s %-16s %10s %8s %7s %8s %8s %9s %9s %9s %9s %7s\n' \
         workload runtime recv-Mbps p99-ms loss-% CPU user-CPU sys-CPU vol-ctx/s invol/s RSS-MiB threads
@@ -584,7 +584,7 @@ run_shard_sweep() {
         done
     done
 
-    printf '\nShard sweep (0 shards is the shared runtime on %d threads)\n' "$cpus"
+    printf '\nShard sweep (0 shards uses %d shared workers plus one QUIC I/O thread)\n' "$cpus"
     # sock-drops: datagrams the kernel dropped at the relay's own UDP sockets
     # (full receive queues), and gen-drops at the load generator's; see the README.
     printf '%-8s %11s %7s %10s %10s %8s %7s %8s %9s %9s %10s %9s\n' \

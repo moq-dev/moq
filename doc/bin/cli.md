@@ -615,6 +615,20 @@ FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
+A feed more than 0.1% off real time is no clock: an importer starved of CPU, or a
+path narrower than the media draining its backlog oldest first. It costs latency
+instead. Once it leaves the frames the delay behind, the export drops what it made
+late and re-anchors the clock a delay behind them, as after a pause. It does so
+once per timeline, which a pause doesn't renew: falling that far behind again once
+a new group arrived fails the export, even after the rate settled between, as a
+path's backlog drains back ahead once it widens while a starved importer never
+catches up. Within a group, which the relay cannot expire before the next one
+starts, the lag only drops late frames, until a track's frames have missed every
+deadline for ten minutes: video whose group never ends, refreshed without
+keyframes, fails then.
+One running the delay ahead of where it ever lagged fails too,
+unless the relay skipped media in the last ten minutes, each skip renewing that:
+a backlog it trimmed drains ahead.
 A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
 as at startup rather than read the step as drift. A source that pauses for longer
@@ -666,6 +680,12 @@ of `--follow`.
 
 ## Reports and feedback
 
+`export preflight` prints one [media check](/bin/inspect#check-a-broadcast) as
+JSON. `--window` includes discovery (default `10s`). `--max-skew` limits the
+audio/video difference (default `125ms`) and `--max-jump` limits forward
+timestamp steps (default `1s`). Use `export --catalog-format hang` or
+`export --catalog-format msf` before `preflight` to override suffix detection.
+
 `import --report` names a track in the catalog's `stats` section and reports
 what each rendition has written, about once a second while someone subscribes,
 with the connection's RTT, estimated send rate, and loss. The stdin imports, capture, and
@@ -686,7 +706,7 @@ Both read feedback solicitations from a hang catalog.
 Archive imports replay the recorded tracks verbatim, including any publisher
 reports and catalog echo path. They refuse both `--report` and `--echo-path`.
 
-The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
+The continuous sinks print JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`
 prints the same follow as [health](/concept/stats#health) instead, each report graded
 against the one before it over the time their `uptime`s span (a report without one has

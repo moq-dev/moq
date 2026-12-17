@@ -78,6 +78,9 @@ pub struct Connect {
 	/// `rtmp://host[:1935]/<app>` or `rtmps://host[:443]/<app>`, without the stream key.
 	pub url: Url,
 
+	/// Which resolved destinations to dial. Defaults to every address.
+	pub policy: moq_net::DialPolicy,
+
 	/// The TLS client configuration for `rtmps://`, which requires one.
 	pub tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -86,7 +89,11 @@ impl Connect {
 	/// Dial `url` (`rtmp://host[:port]/<app>` or `rtmps://...`), without TLS until
 	/// [`with_tls`](Self::with_tls) supplies it.
 	pub fn new(url: Url) -> Self {
-		Self { url, tls: None }
+		Self {
+			url,
+			policy: Default::default(),
+			tls: None,
+		}
 	}
 
 	/// Use `tls` to dial `rtmps://`; it decides which server certificates to trust.
@@ -216,11 +223,19 @@ impl Client<Conn> {
 		};
 
 		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, async {
-			let stream = match &target.host {
-				url::Host::Domain(name) => TcpStream::connect((name.as_str(), target.port)).await?,
-				url::Host::Ipv4(ip) => TcpStream::connect((*ip, target.port)).await?,
-				url::Host::Ipv6(ip) => TcpStream::connect((*ip, target.port)).await?,
+			// RTMP URLs can also represent numeric addresses as domains. Resolve once and
+			// pass only checked addresses to TCP, retaining the original host for TLS.
+			let mut addresses: Vec<std::net::SocketAddr> = match &target.host {
+				url::Host::Domain(name) => tokio::net::lookup_host((name.as_str(), target.port)).await?.collect(),
+				url::Host::Ipv4(ip) => vec![(*ip, target.port).into()],
+				url::Host::Ipv6(ip) => vec![(*ip, target.port).into()],
 			};
+			let nonempty = !addresses.is_empty();
+			addresses.retain(|addr| connect.policy.allows(addr.ip()));
+			if nonempty && addresses.is_empty() {
+				return Err(crate::Error::DialRefused);
+			}
+			let stream = TcpStream::connect(addresses.as_slice()).await?;
 			crate::server::configure_socket(&stream, stream.peer_addr()?);
 			let conn = match tls {
 				Some(connector) => {
@@ -611,10 +626,13 @@ impl<S: Stream> Client<S> {
 					{
 						return Err(crate::Error::Session(format!("rtmp play failed by remote: {code}")));
 					}
-					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
-						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
-					{
+					// The remote's clean end of the stream it plays out, after its final media:
+					// `NetStream.Play.Complete` arrives as `PlaybackFinished`.
+					ClientSessionEvent::PlaybackFinished => {
+						tracing::debug!("rtmp play completed by remote");
+						return Ok(true);
+					}
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. } if code == "NetStream.Play.Stop" => {
 						tracing::debug!(%code, "rtmp play completed by remote");
 						return Ok(true);
 					}
@@ -881,6 +899,7 @@ fn event_kind(event: &ClientSessionEvent) -> &'static str {
 		ClientSessionEvent::PlaybackRequestAccepted => "PlaybackRequestAccepted",
 		ClientSessionEvent::PublishRequestAccepted => "PublishRequestAccepted",
 		ClientSessionEvent::PlaybackRequestRejected { .. } => "PlaybackRequestRejected",
+		ClientSessionEvent::PlaybackFinished => "PlaybackFinished",
 		ClientSessionEvent::PublishRequestRejected { .. } => "PublishRequestRejected",
 		ClientSessionEvent::StreamMetadataReceived { .. } => "StreamMetadataReceived",
 		ClientSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
@@ -977,6 +996,9 @@ impl Publisher {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod policy_test;
 
 #[cfg(test)]
 mod test;
@@ -1192,6 +1214,27 @@ mod tests {
 			assert_eq!(result.ok(), clean.then_some(true));
 			drop(publisher);
 		}
+	}
+
+	/// `NetStream.Play.Complete`, raised as `PlaybackFinished`, ends a pull cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn pull_completes_on_playback_finished() {
+		let (stream, _peer) = tokio::io::duplex(1024);
+		let session = ClientSession::new(ClientSessionConfig::new());
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session,
+			work: VecDeque::new(),
+			app: "live".into(),
+			metadata: crate::metadata::Dropped::new("status"),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+		let finished = ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackFinished);
+		let result = client.pull_results([finished], &mut publisher).await;
+		assert_eq!(result.ok(), Some(true));
+		drop(publisher);
 	}
 
 	use crate::server::{Export, Import, Request, Server};

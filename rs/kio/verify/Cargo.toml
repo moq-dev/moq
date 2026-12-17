@@ -13,18 +13,23 @@ publish = false
 name = "kio"
 path = "../src/lib.rs"
 
-# kio's non-optional dependencies, at its versions: the proof covers the default build.
+[features]
+default = ["unsafe"]
+unsafe = ["dep:crossbeam-epoch", "dep:libc"]
+
+# kio's default dependencies, at its versions: the proof covers the default build.
 [dependencies]
-crossbeam-epoch = "0.9.21"
+crossbeam-epoch = { version = "0.9.21", optional = true }
 rand = "0.10.1"
 smallvec = { version = "1.15", features = ["const_new", "union"] }
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
+nix = { version = "0.32.0", features = ["time"] }
 
-# kio's features, which this package leaves off, and the cfgs `cargo verus` sets.
+# kio's remaining features, which this package leaves off, and the cfgs `cargo verus` sets.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("async", "runtime", "sim", "manual", "serde", "macros", "model"))',

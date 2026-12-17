@@ -10,6 +10,10 @@
 //! - `m=request`: re-mux a broadcast from the origin back to MPEG-TS and stream
 //!   it to the caller, so a plain SRT player (VLC, ffmpeg) can watch it.
 //!
+//! Set [`Import::passthrough`] and [`Export::passthrough`] to carry whole multiplexes
+//! verbatim. A single-broadcast listener can use [`Server::accept_publish`] or
+//! [`Server::accept_play`] to accept callers without a stream ID.
+//!
 //! Loop on [`Server::accept`], inspect [`Request::resource`] /
 //! [`Request::stream_id`] (treat the stream id as a token if you like), then match
 //! on the [`Request`]: accept a [`Publish`] into an origin with an [`Import`], or accept a

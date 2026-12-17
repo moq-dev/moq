@@ -532,6 +532,10 @@ impl Config {
 				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.provider.is_some(),
+				"tls.provider needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				!tcp_tls && self.tls.resolver.is_some(),
 				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
@@ -929,7 +933,8 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 8] = [
+		let cases: [(&str, Set); 9] = [
+			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),

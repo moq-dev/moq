@@ -68,9 +68,11 @@ macro_rules! handle_traits {
 
 		// SAFETY: the exhaustive destructure above proves every field is Send
 		// and Sync for arbitrary T: Send, including non-Sync payloads.
+		#[cfg(feature = "unsafe")]
 		unsafe impl<T: Send> Send for $handle<T> {}
 
 		// SAFETY: the same assertion checks Sync.
+		#[cfg(feature = "unsafe")]
 		unsafe impl<T: Send> Sync for $handle<T> {}
 	};
 }

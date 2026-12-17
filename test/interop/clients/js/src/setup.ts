@@ -107,6 +107,7 @@ if (role === "finish-publish" || role === "finish-subscribe") {
 		versions: versions?.split(","),
 		generation: Number(params.get("generation") ?? 0),
 		audioCodec: audioCodec as AudioCodec,
+		echoPath: params.get("echo-path") ?? undefined,
 	};
 	let fixture: Fixture | undefined = new Fixture(host, props);
 
@@ -151,6 +152,10 @@ if (role === "finish-publish" || role === "finish-subscribe") {
 	// Only the late-join negative control passes this, to hold the player behind live.
 	const delay = params.get("delay");
 	if (delay) el.setAttribute("delay", delay);
+
+	// Only the media feedback case passes this: the name this player publishes its `.echo` under.
+	const echo = params.get("echo");
+	if (echo) el.setAttribute("echo", echo);
 
 	// Only the CEA-608 check passes this, to draw the caption track extracted from the video.
 	const captions = params.get("captions");

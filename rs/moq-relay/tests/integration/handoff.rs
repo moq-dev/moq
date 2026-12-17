@@ -143,7 +143,7 @@ async fn an_io_uring_relay_takes_over() {
 /// Both backends hand on the same group, with connection IDs in the same layout.
 #[cfg(uring)]
 #[tokio::test]
-async fn a_relay_takes_over_across_backends() {
+async fn a_relay_takes_over_from_tokio_to_uring() {
 	if crate::runtime_uring::supported() {
 		takes_over(Backend::Tokio, Backend::Uring).await;
 	}
@@ -359,6 +359,18 @@ impl Drop for Reap {
 	}
 }
 
+fn relay_command() -> tokio::process::Command {
+	let mut command = tokio::process::Command::new(
+		std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"),
+	);
+	// Isolate relay config while keeping the parent's sanitizer suppressions.
+	command.env_clear();
+	if let Some(options) = std::env::var_os("TSAN_OPTIONS") {
+		command.env("TSAN_OPTIONS", options);
+	}
+	command
+}
+
 /// Start `moq-relay --handoff-supervise` with its config in the environment, which
 /// is all it reads: the test's own would reach it too.
 fn stand_in(dir: &Path, cert: &Path, key: &Path, notify: &Path) -> StandIn {
@@ -367,22 +379,19 @@ fn stand_in(dir: &Path, cert: &Path, key: &Path, notify: &Path) -> StandIn {
 
 /// [`stand_in`], with a `drain_timeout` of `drain`.
 fn stand_in_draining(dir: &Path, cert: &Path, key: &Path, notify: &Path, drain: &str) -> StandIn {
-	let child = tokio::process::Command::new(
-		std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"),
-	)
-	.arg("--handoff-supervise")
-	.env_clear()
-	.env("MOQ_LISTEN", "127.0.0.1:0")
-	.env("MOQ_LISTEN_TLS_CERT", cert)
-	.env("MOQ_LISTEN_TLS_KEY", key)
-	.env("MOQ_RUNTIME_WORKERS", "1")
-	.env("MOQ_AUTH_PUBLIC", "")
-	.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
-	.env("NOTIFY_SOCKET", notify)
-	.env("MOQ_DRAIN_TIMEOUT", drain)
-	.kill_on_drop(true)
-	.spawn()
-	.expect("start the stand-in");
+	let child = relay_command()
+		.arg("--handoff-supervise")
+		.env("MOQ_LISTEN", "127.0.0.1:0")
+		.env("MOQ_LISTEN_TLS_CERT", cert)
+		.env("MOQ_LISTEN_TLS_KEY", key)
+		.env("MOQ_RUNTIME_WORKERS", "1")
+		.env("MOQ_AUTH_PUBLIC", "")
+		.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
+		.env("NOTIFY_SOCKET", notify)
+		.env("MOQ_DRAIN_TIMEOUT", drain)
+		.kill_on_drop(true)
+		.spawn()
+		.expect("start the stand-in");
 	StandIn(child)
 }
 
@@ -429,23 +438,20 @@ async fn a_relay_no_successor_takes_over_from_drains() {
 /// Start a relay process with its config in the environment, serving QUIC on `port`
 /// with a shared reset key, and sessions that outlast the test unless closed.
 fn relay(dir: &Path, cert: &Path, key: &Path, port: u16, notify: &Path) -> tokio::process::Child {
-	tokio::process::Command::new(
-		std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"),
-	)
-	.env_clear()
-	.env("MOQ_LISTEN", format!("127.0.0.1:{port}"))
-	.env("MOQ_LISTEN_TLS_CERT", cert)
-	.env("MOQ_LISTEN_TLS_KEY", key)
-	.env("MOQ_LISTEN_RESET_SECRET", dir.join("reset.key"))
-	.env("MOQ_QUIC_IDLE_TIMEOUT", format!("{}s", NEVER.as_secs()))
-	.env("MOQ_DRAIN_TIMEOUT", format!("{}s", NEVER.as_secs()))
-	.env("MOQ_RUNTIME_WORKERS", "2")
-	.env("MOQ_AUTH_PUBLIC", "")
-	.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
-	.env("NOTIFY_SOCKET", notify)
-	.kill_on_drop(true)
-	.spawn()
-	.expect("start the relay")
+	relay_command()
+		.env("MOQ_LISTEN", format!("127.0.0.1:{port}"))
+		.env("MOQ_LISTEN_TLS_CERT", cert)
+		.env("MOQ_LISTEN_TLS_KEY", key)
+		.env("MOQ_LISTEN_RESET_SECRET", dir.join("reset.key"))
+		.env("MOQ_QUIC_IDLE_TIMEOUT", format!("{}s", NEVER.as_secs()))
+		.env("MOQ_DRAIN_TIMEOUT", format!("{}s", NEVER.as_secs()))
+		.env("MOQ_RUNTIME_WORKERS", "2")
+		.env("MOQ_AUTH_PUBLIC", "")
+		.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
+		.env("NOTIFY_SOCKET", notify)
+		.kill_on_drop(true)
+		.spawn()
+		.expect("start the relay")
 }
 
 /// A new relay killed while the old one drains leaves its clients to the old one,
@@ -488,6 +494,9 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	while !matches!(seen.phase, moq_tokio::connection::Phase::Disconnected { .. }) {
 		seen = monitor.state_changed(seen.revision).await.unwrap();
 	}
+	// Reap the draining relay before exiting; `kill_on_drop` only signals it without waiting,
+	// which can leave inherited stdio handles open past test exit under nextest.
+	old.kill().await.unwrap();
 }
 
 /// Wait for a READY notification on `notify`, as a service manager does, failing

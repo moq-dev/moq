@@ -18,10 +18,12 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 
 	const video = {
 		catalog: new Signal<{ renditions: Record<string, { codec: string }> } | undefined>(undefined),
+		error: new Signal<Error | undefined>(undefined),
 		available: new Signal<Record<string, { codec: string }>>({}),
 	};
 	const audio = {
-		catalog: new Signal({ renditions: { mic: { codec: "opus" } } }),
+		catalog: new Signal({ renditions: { mic: { codec: "opus", enabled: false } } }),
+		error: new Signal<Error | undefined>(undefined),
 		available: new Signal<Record<string, { codec: string }>>({}),
 	};
 	const pending = new Signal(true);
@@ -42,7 +44,12 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		);
 		expect(container.style.display).toBe("none");
 
+		// Disabled renditions release startup before WebCodecs answers.
 		pending.set(false);
+		await yieldNow();
+		expect(container.style.display).toBe("none");
+
+		audio.error.set(new DOMException("no supported audio renditions", "NotSupportedError"));
 		await waitFor(
 			() => text.textContent === "This audio codec is not supported by your browser: opus",
 			(value) => value,
@@ -68,6 +75,7 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		expect(container.style.display).toBe("none");
 
 		video.available.set({});
+		video.error.set(new DOMException("no supported video renditions", "NotSupportedError"));
 		await waitFor(
 			() => text.textContent === "This video codec is not supported by your browser: avc1.640028",
 			(value) => value,

@@ -543,7 +543,7 @@ impl Session {
 					return Poll::Ready(Ok(RecvStream::new(recv, &self.handles)));
 				}
 				let ended = loop {
-					match self.conn.poll_accept_uni(state.uni_park.hold(cx)) {
+					match state.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter)) {
 						Poll::Ready(Ok(recv)) => state.pending_uni.push(PendingUni::new(recv)),
 						Poll::Ready(Err(err)) => break Some(err),
 						Poll::Pending => break None,
@@ -585,7 +585,7 @@ impl Session {
 					)));
 				}
 				let ended = loop {
-					match self.conn.poll_accept_bi(state.bi_park.hold(cx)) {
+					match state.bi_park.poll(cx, |waiter| self.conn.poll_accept_bi(waiter)) {
 						Poll::Ready(Ok((send, recv))) => state.pending_bi.push(PendingBi::new(send, recv)),
 						Poll::Ready(Err(err)) => break Some(err),
 						Poll::Pending => break None,
@@ -790,6 +790,9 @@ impl moq_net::transport::poll::Session for Session {
 	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
 		Some(Self::receive_window(self))
 	}
+	fn peer_acks(&self) -> bool {
+		true
+	}
 	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
 	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
@@ -965,10 +968,10 @@ impl Closing {
 /// under the capsule.
 fn quiesce(conn: &Connection, web: &Web, connect: super::stream::Id, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 	web.state.poll(waiter, |state, cx| {
-		while let Poll::Ready(Ok(recv)) = conn.poll_accept_uni(state.uni_park.hold(cx)) {
+		while let Poll::Ready(Ok(recv)) = state.uni_park.poll(cx, |waiter| conn.poll_accept_uni(waiter)) {
 			state.pending_uni.push(PendingUni::new(recv));
 		}
-		while let Poll::Ready(Ok((send, recv))) = conn.poll_accept_bi(state.bi_park.hold(cx)) {
+		while let Poll::Ready(Ok((send, recv))) = state.bi_park.poll(cx, |waiter| conn.poll_accept_bi(waiter)) {
 			state.pending_bi.push(PendingBi::new(send, recv));
 		}
 		classify_uni(web.session_id, state, cx);
@@ -1102,7 +1105,9 @@ impl VarRead {
 				}
 				return Poll::Ready(VarPoll::Value(value));
 			}
-			match ready!(recv.poll_read_buf(self.park.hold(cx), &mut &mut self.buf[self.have..need])) {
+			match ready!(self.park.poll(cx, |waiter| {
+				recv.poll_read_buf(waiter, &mut &mut self.buf[self.have..need])
+			})) {
 				Ok(Some(n)) => self.have += n,
 				Ok(None) | Err(_) => return Poll::Ready(VarPoll::End),
 			}

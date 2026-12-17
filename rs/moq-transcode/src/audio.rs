@@ -302,6 +302,7 @@ impl Ladder {
 		&self,
 		source: &broadcast::Consumer,
 		request: moq_net::track::Request,
+		linger: Duration,
 	) -> Option<impl Future<Output = Result<(), Error>> + Send + 'static> {
 		let Some(rung) = self.rungs.values().find(|rung| rung.name == request.name()) else {
 			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
@@ -325,6 +326,7 @@ impl Ladder {
 			let feed = media.input.feed.clone();
 			rung::serve(
 				rung::Rung {
+					linger,
 					media,
 					source,
 					feed,

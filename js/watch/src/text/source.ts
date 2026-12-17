@@ -1,6 +1,7 @@
 import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
+import type { Origin } from "../sync.ts";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
 // are still listed in `available` for a picker, but selecting one warns and renders nothing.
@@ -53,6 +54,11 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
+	// The timeline origin of the catalog `available` came from.
+	readonly #available = new Signal<Origin | undefined>(undefined);
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
 
 	#signals = new Effect();
 
@@ -72,10 +78,12 @@ export class Source {
 
 		effect.set(this.#out.catalog, catalog);
 		this.#out.available.set(catalog?.renditions ?? {});
+		this.#available.set(broadcast ? effect.get(broadcast.origin) : undefined);
 	}
 
 	#runSelected(effect: Effect): void {
 		const available = effect.get(this.#out.available);
+		effect.set(this.#origin, effect.get(this.#available));
 		const target = effect.get(this.in.target);
 
 		const config = target ? available[target] : undefined;

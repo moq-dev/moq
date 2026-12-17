@@ -44,7 +44,13 @@ fn listing(i: u8) -> Listing {
 		group: u64::from(i) * 3,
 		frame: 0,
 	};
-	((start.group, 0), Path::from("t").join(start.name().unwrap()))
+	(
+		(start.group, 0),
+		super::Stored {
+			path: Path::from("t").join(start.name().unwrap()),
+			modified: kio::clock::Wall::UNIX_EPOCH,
+		},
+	)
 }
 
 fn media(i: u8, version: u64) -> Object {
@@ -108,14 +114,14 @@ impl Machine for Reader {
 			Step::Refresh(stale) => self.index.reconcile(self.index.known, &self.snapshot(stale)),
 			Step::GetErr(i, response) => {
 				self.retry |= 1 << i;
-				let (start, path) = listing(i);
+				let (start, object) = listing(i);
 				// None is a LIST failure, never an exhausted listing.
 				let gone = response.and_then(|stale| {
 					self.snapshot(stale)
 						.iter()
-						.map(|(_, key)| Some(key))
+						.map(|(_, stored)| Some(&stored.path))
 						.chain([None])
-						.find_map(|next| confirmation(&path, next))
+						.find_map(|next| confirmation(&object.path, next))
 				});
 				if self.mutation == Mutation::DropOnGetError {
 					self.index.remove(start);

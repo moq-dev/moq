@@ -7,6 +7,7 @@ mod conformance;
 mod disconnect;
 mod finish;
 mod import;
+mod player;
 mod restart;
 mod server;
 mod support;

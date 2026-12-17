@@ -218,6 +218,15 @@ pub(crate) mod request {
 	/// An expired AUTHORIZATION TOKEN.
 	const EXPIRED_AUTH_TOKEN: u64 = 0x5;
 
+	/// Only these refusals identify the credential. UNAUTHORIZED can deny just the path.
+	pub(in crate::ietf) fn token_refusal(code: u64) -> Option<SessionError> {
+		match code {
+			EXPIRED_AUTH_TOKEN => Some(SessionError::Expired),
+			MALFORMED_AUTH_TOKEN => Some(SessionError::MalformedAuthToken),
+			_ => None,
+		}
+	}
+
 	fn invalid_range(kind: Kind) -> Option<u64> {
 		(kind == Kind::Fetch).then_some(INVALID_RANGE)
 	}

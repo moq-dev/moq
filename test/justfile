@@ -13,8 +13,8 @@
 set fallback
 set working-directory := '.'
 
-# Where cargo puts the in-tree qmux interop examples `just test qmux` runs.
-qmux_examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
+# Where cargo puts the examples used by the interop tests.
+examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
 
 harness_browser_tests := '''
     ./audio-unsupported.browser.ts
@@ -61,6 +61,11 @@ harness:
     cd .. && bun test {{ replace(harness_compat_tests, "\n", " ") }}
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
+
+# macOS platform audio encoders. Enable Safari remote automation before running locally.
+priming-macos:
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && PRIMING_ENGINES=chrome,safari bun test ./priming.browser.ts
 
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
@@ -129,7 +134,7 @@ interop-negative *args:
 # Browser-to-browser media QA against a deterministic fixture: presented frame progress, audible
 # tone, audio/video skew, and the publication lifecycle (cold start, pause, rejoin, detach,
 # republish, late join), audio format changes, rendition switches, mute and volume at the
-# speakers, AAC, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
+# speakers, AAC, viewer feedback read back by `moq export echo`, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
 # negative controls that inject a frozen picture, silence, a shifted tone, a leaked session, and
 # delayed native audio; each must fail the assertion it names. --timeout 30 gives
 
@@ -167,6 +172,7 @@ native-play:
 # --enforce. Narrow it with `--profiles mild --codecs opus --runtimes chromium --duration 20`;
 # `--runtimes native` is the native player alone.
 # `--replays` grades only the recorded traces, in seconds, as `just ci` does on a diff touching the player.
+# `--listen --out DIR` records real speech and music through both players for a blinded A/B page.
 # See audio-quality/README.md.
 
 # Grade browser and native audio playout over an impaired path.
@@ -297,6 +303,11 @@ steady *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
+# Play the live HLS conformance ladder in Chrome over a rate-limited link.
+hls-player:
+    uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-hls --test integration --run-ignored only -E 'test(=player::playback)'
+
 # The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:
     uv run --no-project python ../sh/js/install.py frozen
@@ -307,6 +318,7 @@ video:
 # limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
 js-peers:
     uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-archive --lib dvr_interop --run-ignored only
     bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
         -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
 
@@ -356,4 +368,10 @@ route-race:
 qmux:
     cargo build --locked --quiet --manifest-path ../rs/qmux/Cargo.toml --example interop-server --example interop-client
     uv run --no-project python ../sh/js/install.py frozen
-    cd .. && QMUX_INTEROP_BIN={{ quote(qmux_examples) }} bun test ./test/qmux/interop.test.ts
+    cd .. && QMUX_INTEROP_BIN={{ quote(examples) }} bun test ./test/qmux/interop.test.ts
+
+# Play an unlisted local broadcast from an embedded relay in Chromium.
+unlisted:
+    cargo build --locked -p moq-relay --example unlisted
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && UNLISTED_RELAY={{ quote(examples / "unlisted") }} bun test ./unlisted.browser.ts

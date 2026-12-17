@@ -228,16 +228,22 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
-		let (reader, control, max_age) = Reader::open(binding, catalog, &name.into(), &options).await?;
-		let tuning = reader.tuning.clone();
-		Ok(Self {
-			name: reader.decoder.name().to_owned(),
-			control: Some(control),
-			max_age,
-			slot: SyncWrapper::new(Slot::Idle(Box::new(reader))),
-			arrival: None,
+		Self::prepare(catalog, options).await?.subscribe(binding, name).await
+	}
+
+	/// Open the decoder before requesting the rendition's broadcast.
+	pub async fn prepare(catalog: &VideoConfig, options: Options) -> Result<Prepared<'_>, Error> {
+		let decoder = Sink::open(catalog, &options.decoder).await.map_err(|err| match err {
+			// Only a codec or description this build cannot decode is a refusal of the
+			// rendition. Backend and worker faults keep their own variants.
+			Error::UnsupportedCodec(reason) => Error::UnsupportedConfig(reason),
+			err => err,
+		})?;
+
+		Ok(Prepared {
+			catalog,
 			options,
-			tuning,
+			decoder,
 		})
 	}
 
@@ -387,22 +393,22 @@ impl Consumer {
 	}
 }
 
-impl Reader {
-	/// Subscribe per `options`, starting at the live edge when the caller asked for
-	/// [`Start::Latest`].
-	async fn open(
-		binding: &moq_mux::Binding,
-		catalog: &VideoConfig,
-		name: &str,
-		options: &Options,
-	) -> Result<(Self, moq_net::track::Control, Option<std::time::Duration>), Error> {
-		let decoder = Sink::open(catalog, &options.decoder).await.map_err(|err| match err {
-			// Only a codec or description this build cannot decode is a refusal of the
-			// rendition. Backend and worker faults keep their own variants.
-			Error::UnsupportedCodec(reason) => Error::UnsupportedConfig(reason),
-			err => err,
-		})?;
+/// An open decoder ready to subscribe to its catalog rendition.
+pub struct Prepared<'a> {
+	catalog: &'a VideoConfig,
+	options: Options,
+	decoder: Sink,
+}
 
+impl Prepared<'_> {
+	/// Subscribe through the resolved binding, reusing the open decoder.
+	pub async fn subscribe(self, binding: &moq_mux::Binding, name: impl Into<String>) -> Result<Consumer, Error> {
+		let Self {
+			catalog,
+			options,
+			decoder,
+		} = self;
+		let name = name.into();
 		// A decoder often opens on a track that is already cached: a replacement decoder
 		// subscribes while its predecessor still holds groups, and a rendition switched away from
 		// and back to stays warm on the origin for `moq_net::model::track::IDLE_LINGER` (cached
@@ -433,7 +439,7 @@ impl Reader {
 				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
 		);
 		let (_, mut subscriber) = binding
-			.subscribe(hang::catalog::Reference::track(catalog, name), subscription)
+			.subscribe(hang::catalog::Reference::track(catalog, &name), subscription)
 			.await
 			.map_err(Error::from_mux)?;
 		let max_age = subscriber.info().max_age;
@@ -460,7 +466,7 @@ impl Reader {
 		// at the group covering the live edge less the min delay, waiting for it.
 		let track = playout.consumer(track, container);
 
-		let reader = Self {
+		let reader = Reader {
 			decoder,
 			track,
 			pending: VecDeque::new(),
@@ -473,9 +479,20 @@ impl Reader {
 			stated,
 			tuning: kio::Lock::new(Tuning { delay, retune: None }),
 		};
-		Ok((reader, control, max_age))
+		let tuning = reader.tuning.clone();
+		Ok(Consumer {
+			name: reader.decoder.name().to_owned(),
+			control: Some(control),
+			max_age,
+			slot: SyncWrapper::new(Slot::Idle(Box::new(reader))),
+			arrival: None,
+			options,
+			tuning,
+		})
 	}
+}
 
+impl Reader {
 	fn retune(&mut self) {
 		let max = self.tuning.lock().retune.take();
 		if let Some(max) = max {

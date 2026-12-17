@@ -138,20 +138,23 @@ pub(crate) struct Route {
 
 impl Route {
 	pub(crate) fn learn(&mut self, peer: SocketAddr, candidate: SocketAddr, ip: IpAddr) {
-		let pair = (peer, candidate);
+		let pair = (crate::ice::canonical(peer), candidate);
 		self.paths.retain(|(key, _)| *key != pair);
 		self.paths.push_front((pair, ip));
 		self.paths.truncate(MAX_ADDRS);
 	}
 
 	pub(crate) fn source(&self, peer: SocketAddr, candidate: SocketAddr) -> Option<IpAddr> {
-		self.paths
-			.iter()
-			.find(|(key, _)| *key == (peer, candidate))
-			.map(|(_, ip)| *ip)
+		let pair = (crate::ice::canonical(peer), candidate);
+		self.paths.iter().find(|(key, _)| *key == pair).map(|(_, ip)| *ip)
 	}
 
-	/// Take `src` if this session claimed it: its ICE connected, and `src` answered a check
+	/// A request for an unknown ufrag can fall through to the address holder.
+	pub(crate) fn named_by(&self, request: &StunMessage<'_>) -> bool {
+		request.split_username().is_some_and(|(local, _)| self.ufrag == local)
+	}
+
+	/// Take `src` if this session claimed it: its ICE connected, and `src` successfully answered a check
 	/// the session sent there, which proves its peer is at `src` (see `ice::agent::answers_check`).
 	pub(crate) fn confirm(&self, src: SocketAddr) {
 		let mut registry = self.registry.lock().unwrap();
@@ -165,6 +168,21 @@ impl Route {
 }
 
 impl Registry {
+	fn register(&mut self, creds: &IceCreds, sender: mpsc::Sender<Packet>) {
+		let entry = Arc::new(Entry {
+			ufrag: creds.ufrag.clone(),
+			pass: creds.pass.clone(),
+			sender,
+		});
+		self.by_ufrag.insert(
+			creds.ufrag.clone(),
+			Session {
+				entry,
+				addrs: VecDeque::new(),
+			},
+		);
+	}
+
 	/// The sessions a datagram from `src` goes to.
 	///
 	/// A binding request goes to the session it names. Signed with that session's password,
@@ -256,9 +274,9 @@ impl Registry {
 enum Datagram<'a> {
 	/// A STUN binding request, which names its session.
 	Request(Box<StunMessage<'a>>),
-	/// Any other STUN message, such as the answer to a check.
+	/// A successful or failed STUN binding response.
 	Answer,
-	/// DTLS, RTP, or RTCP, which carries no session.
+	/// Traffic for the address holder, including STUN keepalives, DTLS, RTP and RTCP.
 	Other,
 }
 
@@ -270,7 +288,8 @@ impl<'a> Datagram<'a> {
 		}
 		match StunMessage::parse(data) {
 			Ok(message) if message.is_binding_request() => Self::Request(Box::new(message)),
-			_ => Self::Answer,
+			Ok(message) if crate::ice::binding_response(&message) => Self::Answer,
+			_ => Self::Other,
 		}
 	}
 }
@@ -325,20 +344,7 @@ impl Mux {
 	pub(crate) fn register(&self) -> (IceCreds, Inbound, Registration) {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
-		let entry = Arc::new(Entry {
-			ufrag: creds.ufrag.clone(),
-			pass: creds.pass.clone(),
-			sender: tx,
-		});
-		let session = Session {
-			entry,
-			addrs: VecDeque::new(),
-		};
-		self.registry
-			.lock()
-			.unwrap()
-			.by_ufrag
-			.insert(creds.ufrag.clone(), session);
+		self.registry.lock().unwrap().register(&creds, tx);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
@@ -352,6 +358,7 @@ impl Mux {
 		let inbound = Inbound {
 			packets: rx,
 			route: Some(route),
+			failure: None,
 		};
 		(creds, inbound, registration)
 	}
@@ -520,7 +527,12 @@ mod tests {
 				.data
 		};
 		const DTLS: &[u8] = &[22, 254, 253];
-		const ANSWER: &[u8] = &[1, 1, 0, 0];
+		let peer_addr = peer.local_addr().unwrap();
+		let mut buf = [0; 1024];
+		let len = StunMessage::binding_reply(TransId::new(), peer_addr)
+			.to_bytes(Some(b"peer"), &mut buf, sha1_hmac)
+			.unwrap();
+		let answer = &buf[..len];
 
 		let request = binding_request(&old);
 		send(&request).await;
@@ -533,22 +545,21 @@ mod tests {
 		});
 		send(&forged).await;
 		assert_eq!(recv(&mut new_inbound).await, forged);
-		send(ANSWER).await;
-		assert_eq!(recv(&mut old_inbound).await, ANSWER);
+		send(answer).await;
+		assert_eq!(recv(&mut old_inbound).await, answer);
 
 		// Signed: a claim, so the new session gets the answers to its checks, while the old one
 		// keeps the address.
 		let request = binding_request(&new);
 		send(&request).await;
 		assert_eq!(recv(&mut new_inbound).await, request);
-		send(ANSWER).await;
-		assert_eq!(recv(&mut old_inbound).await, ANSWER);
-		assert_eq!(recv(&mut new_inbound).await, ANSWER);
+		send(answer).await;
+		assert_eq!(recv(&mut old_inbound).await, answer);
+		assert_eq!(recv(&mut new_inbound).await, answer);
 		send(DTLS).await;
 		assert_eq!(recv(&mut old_inbound).await, DTLS, "a claim moved the address");
 
 		// Confirmed: the address moves.
-		let peer_addr = peer.local_addr().unwrap();
 		new_inbound.route.as_ref().unwrap().confirm(peer_addr);
 		send(DTLS).await;
 		assert_eq!(recv(&mut new_inbound).await, DTLS);
@@ -849,3 +860,6 @@ mod tests {
 		drop(registration);
 	}
 }
+
+#[cfg(test)]
+mod model;

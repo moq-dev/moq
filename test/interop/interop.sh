@@ -671,6 +671,12 @@ build_cargo() {
         # The `moq-cli` crate ships its binary as `moq` (a `[[bin]]` override).
         [[ -n "$MOQ" ]] || MOQ="$TARGET_BASE/$PROFILE/moq"
     fi
+    # The media feedback case parses `moq export echo` output into hang's typed snapshot, even
+    # against override binaries.
+    if [[ "$MEDIA" -eq 1 ]]; then
+        clients=(interop-echo)
+        packages+=(moq-interop)
+    fi
     if needs c && have_c; then packages+=(libmoq); fi
     if needs gst && [[ -z "$(gst_missing)" ]]; then packages+=(moq-gst); fi
     if [[ ${#packages[@]} -gt 0 ]]; then
@@ -2339,6 +2345,9 @@ run_media() {
         harness_spawn "native-$MEDIA_RUNS" "$HARNESS_RUN/native-$MEDIA_RUNS.log" run_native_media "$codecs" "$offset" "$broadcast"
         pub="$HARNESS_PID"
         set -- --publisher native --broadcast "$broadcast" "$@"
+    else
+        # The fixture's feedback case reads the player's feedback back through the Rust CLI.
+        set -- --moq "$MOQ" --echo-check "$EXAMPLES/interop-echo" "$@"
     fi
     # Firefox only resumes an AudioContext on an output device, and a Linux CI runner has none. A
     # private null sink gives it one, and keeps a local run off the desktop's speakers. macOS always

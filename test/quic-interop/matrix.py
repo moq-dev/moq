@@ -15,9 +15,8 @@ import json
 import re
 import shutil
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 CONFIG = Path(__file__).with_name("cases.toml")
 SELF = "kuic"

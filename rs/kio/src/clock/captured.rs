@@ -114,10 +114,10 @@ impl Clock {
 	/// How long the host has spent suspended, which [`now`](Self::now) does not count.
 	///
 	/// Its growth between two reads is how long the host slept between them, so adding it to the
-	/// instants' difference measures time as the wall clock does across a suspend. The host's reads
-	/// the platform where its monotonic clock stops while asleep (Linux, Android, Apple) and is zero
-	/// elsewhere, as on Windows, whose monotonic clock already counts sleep. A paused runtime reads
-	/// the host's too. Two reads taken within nanoseconds of each other can differ by that much.
+	/// instants' difference measures elapsed time across a suspend. Linux, Android and Apple
+	/// report how long the host slept. Other platforms report
+	/// zero for the host. A paused runtime also reads the host's suspend time. Two reads taken
+	/// within nanoseconds of each other can differ by that much.
 	///
 	/// # Panics
 	///

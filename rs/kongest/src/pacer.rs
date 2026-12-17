@@ -1,5 +1,8 @@
 //! Pacing of packet transmissions.
 
+mod bucket;
+pub(crate) mod payload;
+
 use kio::clock::Instant;
 use std::time::Duration;
 
@@ -48,22 +51,13 @@ impl Pacer {
 
     /// Record that a packet has been transmitted.
     pub(crate) fn on_transmit(&mut self, packet_length: u16) {
-        let bytes = u64::from(packet_length);
-        let spent = bytes.min(self.tokens);
-        self.tokens -= spent;
-        // Unpaced packets such as loss probes can spend beyond the budget too. Bound their
-        // repayment to one burst, while retaining the pending datagram's entire cost.
-        self.debt = (self.debt + bytes - spent).min(self.capacity.max(bytes));
+        (self.tokens, self.debt) =
+            bucket::spend(self.capacity, self.tokens, self.debt, packet_length);
     }
 
     /// Repays overshoot before adding earned credit to the burst budget.
     fn refill(&mut self, earned: u64) {
-        let repaid = earned.min(self.debt);
-        self.debt -= repaid;
-        self.tokens = self
-            .tokens
-            .saturating_add(earned - repaid)
-            .min(self.capacity);
+        (self.tokens, self.debt) = bucket::refill(self.capacity, self.tokens, self.debt, earned);
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -880,3 +874,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -1526,15 +1526,14 @@ async fn trimmed_leading_pictures_keep_their_slots() {
 /// timeline step and starts a new clock period instead of inferring a decode delay.
 #[tokio::test(start_paused = true)]
 async fn export_declared_zero_reorder_decodes_at_presentation() {
-	let (mut export, _keep) = export_declared(0, &[&[0, 40, 80, 120]]).await;
+	let (mut export, _keep) = export_declared(0, &[&[0, 40, 40, 120]]).await;
 	let bytes: Vec<u8> = drain_frames(&mut export)
 		.await
 		.iter()
 		.flat_map(|frame| frame.payload.iter().copied())
 		.collect();
 	let timing = video_pes_timing(&bytes);
-	assert_eq!(timing.len(), 4);
-	assert!(timing.iter().all(|(pts, dts)| pts == dts), "{timing:?}");
+	assert_eq!(timing, [0, 3600, 3601, 10800].map(|tick| (tick, tick)));
 
 	let (mut export, _keep) = export_declared(0, &[&[0, 80, 40, 120, 80, 160], &[200, 240]]).await;
 	let frames = drain_frames(&mut export).await;
@@ -6703,6 +6702,7 @@ async fn a_start_group_cut_short_goes_out() {
 	let stats = export.stats().release;
 	assert_eq!(stats.dropped, 0, "nothing that went out lost a frame");
 	assert_eq!(stats.gaps, 1, "the cut is counted");
+	assert!(export.gapped(), "the release clock never heard of the cut");
 	assert_eq!(stats.trimmed, 0, "nothing of the cut-off start is trimmed");
 }
 
@@ -9125,14 +9125,18 @@ async fn a_timeline_restarting_at_zero_fails_the_export() {
 		.unwrap();
 	let start = kio::clock::now();
 	// One-second groups of 20 ms frames for 10 s, then a group back at zero. The track refuses
-	// a group whose first frame doesn't pass the previous group's, so that group opens a
-	// millisecond past the previous start.
+	// a group whose first frame doesn't pass every previous frame, so the new keyframe
+	// precedes the restart in the payload.
 	for sequence in 0..11u64 {
 		kio::clock::sleep_until(start.saturating_add(Duration::from_secs(sequence))).await;
 		let base = if sequence < 10 { sequence * 1_000 } else { 0 };
 		let mut group = Lazy::new(&track);
 		for k in 0..50u64 {
-			let millis = if sequence == 10 && k == 0 { 9_001 } else { base + k * 20 };
+			let millis = if sequence == 10 && k == 0 {
+				10_000
+			} else {
+				base + k * 20
+			};
 			let frame = Frame {
 				timestamp: Timestamp::from_millis(millis).unwrap(),
 				decode: None,

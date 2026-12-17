@@ -39,6 +39,6 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 - Harden TS passthrough memory, stall shedding, warm stitch, and follower priming (ts-passthrough-hardening, landed in #10986) - ready `m3` PR lands before extraction starts
 - [Simplify TS import shell clocks, multiplex health wiring, and modules](/quest/m4/ts-simplify-import.md) - MoQ shell remainder after pure-TS clock/health consolidation moves to `moq-dev/kodecs#219`
 - [Simplify TS export Program handoff and CLI runner](/quest/m4/ts-simplify-export.md) - MoQ/CLI remainder after pure-TS schedule simplification moves to `moq-dev/kodecs#219`
-- [Add proptest state-machine verification for jitter](/quest/m3/ts-verify/proptest.md) - MoQ remainder after TS property models move to `moq-dev/kodecs#220`
-- [Fuzz MoQ MPEG-TS catalog, passthrough, MPTS, and export surfaces](/quest/m3/ts-verify/fuzz.md) - MoQ remainder after pure-TS fuzzing moves to `moq-dev/kodecs#220`
+- [Add proptest state-machine verification for jitter](/quest/0.22.x/ts-verify/proptest.md) - MoQ remainder after TS property models move to `moq-dev/kodecs#220`
+- [Fuzz MoQ MPEG-TS catalog, passthrough, MPTS, and export surfaces](/quest/0.22.x/ts-verify/fuzz.md) - MoQ remainder after pure-TS fuzzing moves to `moq-dev/kodecs#220`
 - [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - MoQ remainder after pure-TS unit tests move to `moq-dev/kodecs#220`

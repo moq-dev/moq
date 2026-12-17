@@ -1,4 +1,5 @@
-//! Archive replay per delivered group, cold seek per track, and one incremental refresh per track.
+//! Archive replay per delivered group (within and past the cache), cold seek per track, and
+//! one incremental refresh per track.
 //! Run with `cargo bench -p moq-archive --bench archive_consumer`.
 
 use std::collections::BTreeMap;
@@ -80,9 +81,8 @@ async fn populate(store: &impl ObjectStore, objects: u64, tracks: u64) {
 
 type Run = BoxFuture<'static, moq_archive::Result<()>>;
 
-async fn open(store: impl ObjectStore, finished: bool) -> (broadcast::Producer, Run) {
+async fn open(store: impl ObjectStore, config: Config) -> (broadcast::Producer, Run) {
 	let source = broadcast::Info::new().produce();
-	let config = Config::default().with_finished(finished);
 	let consumer = Consumer::open(Store::new(store, "bench"), source.clone(), config)
 		.await
 		.unwrap();
@@ -122,17 +122,37 @@ async fn serve<T>(run: &mut Run, read: impl Future<Output = T>) -> T {
 	}
 }
 
-fn vod(case: Case) -> (Case, broadcast::Producer, Run) {
+fn finished(cache: u64, case: Case) -> (Case, broadcast::Producer, Run) {
 	RUNTIME.block_on(async {
 		let store = InMemory::new();
 		populate(&store, case.objects, 1).await;
-		let (source, run) = open(store, true).await;
+		let (source, run) = open(store, Config::default().with_finished(true).with_cache(cache)).await;
 		(case, source, run)
 	})
 }
 
+fn vod(case: Case) -> (Case, broadcast::Producer, Run) {
+	finished(Config::default().cache, case)
+}
+
+// About a hundred 160-byte objects (at most 32 shards for 1024 estimated items, so each holds
+// three or more), so longer replays insert and evict once per object.
+fn tiny(case: Case) -> (Case, broadcast::Producer, Run) {
+	finished(16 * 1024, case)
+}
+
 #[bench(args = cases(&[1, 8, 32]), setup = vod, items = |c: Case| c.objects * c.width)]
-fn drain((case, source, mut run): (Case, broadcast::Producer, Run)) -> Run {
+fn drain(vod: (Case, broadcast::Producer, Run)) -> Run {
+	replay(vod)
+}
+
+#[bench(args = cases(&[1, 8]), setup = tiny, items = |c: Case| c.objects * c.width)]
+fn evict(vod: (Case, broadcast::Producer, Run)) -> Run {
+	replay(vod)
+}
+
+// Readers advance in lockstep and share each group's fill, so each object is fetched and cached once.
+fn replay((case, source, mut run): (Case, broadcast::Producer, Run)) -> Run {
 	RUNTIME.block_on(serve(&mut run, async {
 		let mut readers = join_all((0..case.width).map(|_| subscribe(&source, 0, 0))).await;
 		for index in 0..case.objects {
@@ -156,7 +176,7 @@ fn cold(case: Case) -> (Case, InMemory) {
 #[bench(args = cases(&[1, 4]), setup = cold, items = |c: Case| c.width)]
 fn seek((case, store): (Case, InMemory)) -> (broadcast::Producer, Run) {
 	RUNTIME.block_on(async {
-		let (source, mut run) = open(store, true).await;
+		let (source, mut run) = open(store, Config::default().with_finished(true)).await;
 		let middle = case.objects / 2;
 		serve(&mut run, async {
 			for track in 0..case.width {
@@ -182,7 +202,7 @@ fn growing(case: Case) -> Growing {
 			..Default::default()
 		});
 		populate(&store, case.objects, case.width).await;
-		let (source, mut run) = open(store.clone(), false).await;
+		let (source, mut run) = open(store.clone(), Config::default()).await;
 		let readers = serve(&mut run, async {
 			let mut readers = Vec::new();
 			for track in 0..case.width {

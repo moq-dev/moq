@@ -301,8 +301,8 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 		connect(): void {}
 		disconnect(): void {}
 		// What the processor posts once the graph renders a quantum, by default now.
-		render(rendered = wall().asUnixMillis(), samples = 128): void {
-			const data = { channels: [new Float32Array(samples)], rendered };
+		render(rendered = wall().asUnixMillis(), samples = 128, value = 0): void {
+			const data = { channels: [new Float32Array(samples).fill(value)], rendered };
 			this.port.dispatchEvent(new MessageEvent("message", { data }));
 		}
 	}
@@ -434,6 +434,45 @@ test("tears a running capture down without errors", async () => {
 	}
 });
 
+test("a rate swap keeps delivering until the first replacement quantum, and a layout change reuses the graph", async () => {
+	using webaudio = installGatedWebAudio();
+	webaudio.gesture();
+	const capture = new Capture({ source: fakeSource() as never });
+	const scope = new Effect();
+	try {
+		await settle();
+		const frames = capture.out.frames.peek();
+		const reader = frames?.subscribe(scope).getReader();
+		webaudio.worklets[0].render(undefined, 128, 1);
+		await reader?.read();
+		capture.sampleRate.set(24_000);
+		await settle();
+		expect(capture.out.format.peek()?.sampleRate).toBe(48_000);
+		expect(capture.out.frames.peek()).toBe(frames);
+		webaudio.worklets[0].render(undefined, 128, 1);
+		const last = (await reader?.read())?.value;
+		if (!last) throw new Error("lost outgoing quantum");
+		// A fresh MediaStreamAudioSource can render zero-filled quanta before it receives input.
+		webaudio.worklets[1].render();
+		expect(capture.out.format.peek()?.sampleRate).toBe(48_000);
+		webaudio.worklets[1].render(undefined, 128, 1);
+		const first = (await reader?.read())?.value;
+		expect(first?.timestamp.asMicros()).toBeCloseTo(
+			last.timestamp.asMicros() + (last.channels[0].length * 1e6) / 48_000,
+			3,
+		);
+		expect(capture.out.format.peek()?.sampleRate).toBe(24_000);
+		expect(webaudio.roots[0].outputs.size).toBe(0);
+		capture.channelCount.set(2);
+		await settle();
+		expect(webaudio.contexts).toHaveLength(2);
+		expect(webaudio.worklets).toHaveLength(2);
+	} finally {
+		scope.close();
+		capture.close();
+	}
+});
+
 // A suspended graph carries nothing, so an interrupted context (Safari, on a phone call) must not
 // leave the format behind for the encoder to keep advertising.
 test("drops the format while the context is interrupted", async () => {
@@ -503,7 +542,7 @@ test("blocks when the worklet node can't be built, until its inputs change", asy
 
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, channelCount: 64 });
-	await settle();
+	while (!capture.blocked.peek()) await capture.blocked.changed();
 	expect(webaudio.contexts[0].state).toBe("running");
 	expect(capture.blocked.peek()).toBe(true);
 

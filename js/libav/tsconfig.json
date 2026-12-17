@@ -4,5 +4,5 @@
 		"noEmit": true,
 		"types": ["bun"]
 	},
-	"include": ["build.ts", "index.d.ts"]
+	"include": ["build.ts", "stage.ts", "stage.test.ts", "index.d.ts"]
 }

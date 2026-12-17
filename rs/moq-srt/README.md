@@ -8,9 +8,8 @@ by its stream id `m=` mode:
 - `m=publish` (the default): ingest. Demux the connection's transport stream
   with [`moq-mux`](../moq-mux) and publish it into a MoQ origin as an ordinary
   broadcast. The contribution-ingest analogue of `moq-cli` HLS import and
-  `moq-webrtc`'s WHIP. Once a second it logs the importer's per-stream counters
-  the way `moq import ts` does, so a PID that goes silent behind a running mux
-  is named.
+  `moq-webrtc`'s WHIP. Only the default demux mode logs per-stream counters
+  once a second, naming any PID that goes silent behind a running mux.
 - `m=request`: egress. Re-mux a broadcast from the origin back to MPEG-TS and
   stream it to the caller, so `vlc srt://...` and `ffmpeg -i srt://...` can play
   any broadcast the origin carries (H.264/H.265 video, AAC/AC-3/MP2 audio).
@@ -22,14 +21,18 @@ Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crate
 Drive `Server` / `Request` against your own origin, mirroring `moq-tokio`'s
 `Server` / `Request`: the routing and auth policy live in your accept loop.
 
-Each request's direction and resource come from its SRT stream id:
+For one broadcast, `Server::accept_publish` or `Server::accept_play` supplies
+the direction and accepts callers with no stream ID. With `Server::accept`,
+the direction and resource come from the SRT stream ID:
 
 - Standard form `#!::r=<resource>,m=<mode>` -> `<resource>`, with `m=request`
   selecting egress and anything else (including absent) selecting ingest.
 - Otherwise the raw stream id (e.g. OBS-style `app/key`), always ingest.
 
 A request waits for its broadcast to be announced, so a player may connect
-before the publisher does. A multi-program feed is refused unless
+before the publisher does. Set `Import::passthrough` and `Export::passthrough`
+to carry a complete multiplex verbatim, paced by PCR at the negotiated delay.
+In the default mode, a multi-program feed is refused unless
 `Import::program` picks one program (`Program::One(n)`) or every program
 (`Program::All`), which publishes each on its own broadcast under the path:
 `live/cam0/1`, `live/cam0/2`, and so on.
@@ -90,5 +93,5 @@ match publish.handshake(passphrase.as_ref()).await {
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
-top of this library. Its listener bridges the single `--broadcast` and ignores
-the stream id; see [`doc/bin/srt.md`](../../doc/bin/srt.md).
+top of this library. Its listener bridges the single `--broadcast` and accepts
+callers without a stream ID. See [`doc/bin/srt.md`](../../doc/bin/srt.md).

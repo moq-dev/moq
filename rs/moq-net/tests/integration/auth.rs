@@ -159,9 +159,9 @@ async fn moqt_22_renewing_a_cancelled_announce_keeps_the_session() {
 			.unwrap();
 		let (_, first) = tokens.next().await.expect("the announce's token");
 
-		// Ending the grant cancels the announcement. The idle request reads that and the
-		// retry offers it again under the token the route still holds, so the swap renews
-		// the new request.
+		// Ending the grant cancels the announcement, or refuses it if the server had yet to
+		// accept it. Either way the retry offers it again under the token the route still
+		// holds, so the swap renews the new request.
 		drop(first);
 		let (token, _again) = tokens.next().await.expect("offered again after the cancel");
 		assert_eq!(token, b"first");

@@ -385,15 +385,19 @@ async fn the_setup_path_reaches_the_decider_and_roots_the_grant() {
 	assert_eq!(&frame.payload[..], b"cam");
 
 	let seen = decider.await.expect("decider");
-	let publisher = &seen[0];
+	// Both handshakes can be in flight before the decider runs.
+	let by_role = |role| {
+		seen.iter()
+			.find(|request| request.role == Some(role))
+			.expect("admission")
+	};
+	let publisher = by_role(moq_auth::Role::Publisher);
 	assert_eq!(publisher.transport, moq_auth::Transport::Quic);
 	assert_eq!(publisher.path, "/room");
 	assert_eq!(publisher.query.as_deref(), Some("jwt=token"));
-	assert_eq!(publisher.role, Some(moq_auth::Role::Publisher));
-	let subscriber = &seen[1];
+	let subscriber = by_role(moq_auth::Role::Subscriber);
 	assert_eq!(subscriber.path, "/");
 	assert_eq!(subscriber.query, None);
-	assert_eq!(subscriber.role, Some(moq_auth::Role::Subscriber));
 }
 
 /// The relay's stats count an admitted session while it is open and a refused one

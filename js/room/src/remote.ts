@@ -45,8 +45,8 @@ export class Member {
 
 	/** Canvas to paint into; assign from the app. */
 	readonly canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
-	/** Mute this member's audio; defaults to true. */
-	readonly muted = new Signal(true);
+	/** Mute this member's audio; defaults to false. */
+	readonly muted = new Signal(false);
 	/** Playback volume, 0..1. */
 	readonly volume = new Signal(0.5);
 

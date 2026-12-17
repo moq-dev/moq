@@ -14,6 +14,7 @@ use std::time::Duration;
 /// The transport config the resolved quic knobs describe, for either role.
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
+	transport.address_discovery = quic.address_discovery.into();
 	transport.idle_timeout = quic.idle_timeout;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// The windows replace kuic's own defaults, so every runtime honors the same section.
@@ -311,6 +312,14 @@ pub struct Dialer {
 }
 
 impl Dialer {
+	pub(crate) fn provider(&self, requested: Option<&crate::crypto::Provider>) -> Result<crate::crypto::Provider> {
+		let provider = self.endpoint.provider();
+		if requested.is_some_and(|requested| !Arc::ptr_eq(requested, &provider)) {
+			return Err(driver::endpoint::ConnectError::ProviderMismatch.into());
+		}
+		Ok(provider)
+	}
+
 	pub(crate) fn is_running(&self) -> bool {
 		self.endpoint.is_running()
 	}
@@ -335,7 +344,14 @@ impl std::fmt::Debug for Dialer {
 
 /// Where a client's endpoints get their sockets
 #[derive(Clone)]
-enum Bind {
+struct Bind {
+	socket: Socket,
+	/// kuic requires the same handle as the dial's TLS config, including on redial.
+	provider: crate::crypto::Provider,
+}
+
+#[derive(Clone)]
+enum Socket {
 	/// A UDP socket at this address
 	Udp(net::SocketAddr),
 	/// This port, or an ephemeral one for 0, on a simulated host
@@ -348,35 +364,32 @@ enum Bind {
 impl Bind {
 	/// Whether each endpoint takes an ephemeral port, which a fresh one can replace.
 	fn ephemeral(&self) -> bool {
-		match self {
-			Self::Udp(addr) => addr.port() == 0,
+		match &self.socket {
+			Socket::Udp(addr) => addr.port() == 0,
 			#[cfg(feature = "test-support")]
-			Self::Sim(_, port) => *port == 0,
-			Self::Server(_) => false,
+			Socket::Sim(_, port) => *port == 0,
+			Socket::Server(_) => false,
 		}
 	}
 
 	/// A new endpoint, and whether its socket reaches IPv4 destinations as well as its own family
-	#[cfg_attr(
-		not(feature = "test-support"),
-		allow(unused_mut, reason = "only a simulated socket seeds the endpoint")
-	)]
 	fn endpoint(&self) -> Result<(driver::endpoint::Endpoint, bool)> {
 		let mut config = driver::endpoint::Config::default();
-		let (socket, dual_stack): (driver::endpoint::Socket, _) = match self {
-			Self::Udp(addr) => {
+		config.provider = Some(self.provider.clone());
+		let (socket, dual_stack): (driver::endpoint::Socket, _) = match &self.socket {
+			Socket::Udp(addr) => {
 				let socket = crate::bind::udp(crate::bind::Udp::new(*addr)).map_err(Error::BindSocket)?;
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
 				(socket.into(), dual_stack)
 			}
 			#[cfg(feature = "test-support")]
-			Self::Sim(host, port) => {
+			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
 				config.rng_seed = Some(seed);
 				// A host has one concrete address, so it reaches only its own family.
 				(socket.into(), false)
 			}
-			Self::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
+			Socket::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
 		};
 		let endpoint = driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)?;
 		Ok((endpoint, dual_stack))
@@ -397,35 +410,70 @@ impl Client {
 		// A server can close its listener independently of this client. No retry
 		// can replace that socket, unlike an ephemeral client endpoint.
 		let closed = self.endpoints.lock().unwrap().closed;
-		closed || (matches!(self.bind, Bind::Server(_)) && !self.quic.is_running())
+		closed || (matches!(self.bind.socket, Socket::Server(_)) && !self.quic.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
 	pub fn is_simulated(&self) -> bool {
-		match &self.bind {
-			Bind::Udp(_) => false,
+		match &self.bind.socket {
+			Socket::Udp(_) => false,
 			#[cfg(feature = "test-support")]
-			Bind::Sim(..) => true,
+			Socket::Sim(..) => true,
 			#[cfg(feature = "test-support")]
-			Bind::Server(dialer) => dialer.simulated,
+			Socket::Server(dialer) => dialer.simulated,
 			#[cfg(not(feature = "test-support"))]
-			Bind::Server(_) => false,
+			Socket::Server(_) => false,
 		}
 	}
 
-	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
-		Self::bound(config, quic, Bind::Udp(config.resolve().bind))
+	pub fn new(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Udp(config.resolve().bind),
+				provider,
+			},
+		)
 	}
 
 	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
-	pub fn shared(config: &connect::Config, quic: &crate::quic::Config, dialer: Dialer) -> Result<Self> {
-		Self::bound(config, quic, Bind::Server(dialer))
+	pub fn shared(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		dialer: Dialer,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Server(dialer),
+				provider,
+			},
+		)
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
 	#[cfg(feature = "test-support")]
-	pub fn simulated(config: &connect::Config, quic: &crate::quic::Config, host: driver::sim::Host) -> Result<Self> {
-		Self::bound(config, quic, Bind::Sim(host, config.resolve().bind.port()))
+	pub fn simulated(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		host: driver::sim::Host,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Sim(host, config.resolve().bind.port()),
+				provider,
+			},
+		)
 	}
 
 	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
@@ -442,8 +490,8 @@ impl Client {
 			.map(Arc::new);
 
 		let quic = endpoint;
-		let owned = match &bind {
-			Bind::Server(_) => Vec::new(),
+		let owned = match &bind.socket {
+			Socket::Server(_) => Vec::new(),
 			_ => vec![quic.downgrade()],
 		};
 		let endpoints = Arc::new(Mutex::new(Endpoints {
@@ -515,7 +563,7 @@ impl Client {
 	/// Keep `connecting` for [`Self::close`] when the endpoint is a server's, which close
 	/// leaves open. A dial that raced a close is closed at once.
 	fn dialed(&self, connecting: &driver::connection::Connecting) {
-		if !matches!(self.bind, Bind::Server(_)) {
+		if !matches!(self.bind.socket, Socket::Server(_)) {
 			return;
 		}
 		if let Some(owner) = &self.owner {
@@ -659,7 +707,11 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(crate::client::Reached { session, chain })
+		Ok(crate::client::Reached {
+			watch: Some(session.connection().watch()),
+			session,
+			chain,
+		})
 	}
 }
 
@@ -889,7 +941,7 @@ impl Server {
 			Some(host) => {
 				let (socket, seed) = host.bind(listen.port()).map_err(Error::BindSocket)?;
 				endpoint_config.rng_seed = Some(seed);
-				Some(Box::new(socket) as Box<dyn driver::endpoint::AsyncUdpSocket>)
+				Some(driver::endpoint::Socket::from(socket))
 			}
 			None => None,
 		};
@@ -906,21 +958,14 @@ impl Server {
 					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
 				};
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(
-					driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?,
-					dual_stack,
-				)
+				(socket.into(), dual_stack)
 			}
 		};
-		let socket = demux.wrap(socket);
-		let (quic, peers) = match forward {
-			Some(Forwarding { forward, watcher }) => (
-				driver::endpoint::Endpoint::forwarding(endpoint_config, socket, forward),
-				Some(watcher),
-			),
-			None => (driver::endpoint::Endpoint::new(endpoint_config, socket), None),
-		};
-		let quic = quic.map_err(endpoint_error)?;
+		let (forward, peers) = forward
+			.map(|Forwarding { forward, watcher }| (forward, watcher))
+			.unzip();
+		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
+			.map_err(endpoint_error)?;
 		demux.attach(&quic);
 
 		Ok(Self {
@@ -1212,7 +1257,8 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &crate::quic::Config::default()).expect("client init");
+		let client =
+			Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let result = kio::clock::timeout(Duration::from_secs(5), client.connect(&tls, url.into(), &versions))
@@ -1253,7 +1299,9 @@ mod tests {
 		let port = server.local_addr().port();
 		let addr = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
 
+		// Connected, so stray loopback traffic from parallel tests can't reach the peer.
 		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		peer.connect(addr).await.unwrap();
 		let check: &[u8] = &[
 			0x00, 0x01, 0x00, 0x08, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x00, 0x06, 0x00,
 			0x03, b'a', b':', b'b', 0,
@@ -1261,9 +1309,9 @@ mod tests {
 		let query = &check[..20];
 		let query = [&[0x00, 0x01, 0x00, 0x00][..], &query[4..]].concat();
 		let sent: [&[u8]; 3] = [check, &[0x16, 0xfe, 0xfd, 1], &[0x80, 0x00, 0, 1]];
-		peer.send_to(&query, addr).await.unwrap();
+		peer.send(&query).await.unwrap();
 		for datagram in sent {
-			peer.send_to(datagram, addr).await.unwrap();
+			peer.send(datagram).await.unwrap();
 		}
 
 		let mut tls_config = crate::tls::Connect::default();
@@ -1274,7 +1322,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1350,7 +1398,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1481,7 +1529,7 @@ mod tests {
 		};
 
 		let tls = client_config.tls.build().expect("tls config");
-		let client = Client::new(&client_config, &quic).expect("client init");
+		let client = Client::new(&client_config, &quic, tls.crypto_provider().clone()).expect("client init");
 		// Dial the loopback IP directly so the system resolver is never involved.
 		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 

@@ -113,8 +113,18 @@ export class Join {
 	 * A fetch stream ended cleanly, having written `producer` (what `open` gave it): the head
 	 * waits for its tail, or none came at all. A stream `open` turned away changes nothing.
 	 */
-	finish(producer: netGroup.Producer | undefined): void {
+	finish(producer: netGroup.Producer | undefined, end?: bigint): void {
 		const state = this.#state;
+		if (
+			end !== undefined &&
+			producer &&
+			(state.kind === "writing" || state.kind === "ended") &&
+			producer === state.producer
+		) {
+			producer.finishAt(end);
+			this.#transition({ kind: "done" });
+			return;
+		}
 		if (state.kind === "pending") {
 			// An empty fetch stream: there is no head.
 			this.#transition({ kind: "done" });

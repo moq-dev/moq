@@ -4,7 +4,7 @@ use super::*;
 pub(in super::super) struct Subscriber {
 	/// Shared with the groups it hands out, so one stuck on a dead route can follow the
 	/// reader onto the next route without the reader polling for groups.
-	pub(super) reader: Arc<Mutex<Reader>>,
+	pub(super) reader: Arc<ReaderLock>,
 	pub(super) subscription: track::Preferences,
 	/// The group read that last parked, answered again without the walk until something it
 	/// parked on fires, once it first parks; see [`super::super::idle`].
@@ -21,6 +21,16 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
+		let mut reader = self.reader();
+		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
+		if reader.route.serving().is_some() {
+			reader.follow(frontier);
+		} else if let Some(frontier) = frontier {
+			frontier.follow(None);
+		}
+	}
+
 	pub(super) fn reader(&self) -> MutexGuard<'_, Reader> {
 		self.reader.lock().unwrap_or_else(PoisonError::into_inner)
 	}
@@ -40,7 +50,7 @@ impl Subscriber {
 /// their sources without waiting for the reader's next poll: a reader that demotes a track
 /// it has stopped reading would otherwise keep its old priority upstream.
 #[derive(Clone)]
-pub(in super::super) struct Mirror(pub(super) Weak<Mutex<Reader>>);
+pub(in super::super) struct Mirror(pub(super) Weak<ReaderLock>);
 
 impl Mirror {
 	pub(in super::super) fn sync(&self) {
@@ -82,8 +92,7 @@ impl Subscriber {
 			return Poll::Pending;
 		}
 		let mut idle = Idle::start(&mut self.idle, waiter);
-		let polled = {
-			let waiter = idle.waiter();
+		let polled = idle.with_waiter(|waiter| {
 			let mut reader = self.reader();
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
@@ -105,7 +114,7 @@ impl Subscriber {
 				record.delivered.forget_below(end);
 			}
 			polled
-		};
+		});
 		idle.finish(&mut self.idle, walk, polled.is_pending());
 		polled
 	}
@@ -469,7 +478,9 @@ impl Subscriber {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
-		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader
+			.window
+			.coverage(ids, |id| reader.mirrored.ranges().get(&id), visit);
 		reader.window.revision()
 	}
 
@@ -504,7 +515,7 @@ impl Subscriber {
 			.into_iter()
 			.map(|key| match reader.window.resolved_key(key) {
 				Some(_) => None,
-				None => reader.mirrored.ranges.contains_key(&key).then_some(key),
+				None => reader.mirrored.ranges().contains_key(&key).then_some(key),
 			})
 			.collect();
 		let mut found = match reader.copies.last_mut().map(|copy| &mut copy.sub) {

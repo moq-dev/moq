@@ -145,6 +145,24 @@ const packet = (timestamp: number) => ({
 });
 const opus = (timestamp: number) => ({ timestamp, sampleRate: 48_000, numberOfFrames: 960 });
 
+test("packet eligibility matches the samples left after pre-skip, warmup and terminal trim", () => {
+	for (const preSkip of [0, 312, 960, 1_200]) {
+		for (const warmup of [0, 15_000, 20_000, 40_000]) {
+			for (const stop of [0, 10_000, 20_000, 60_000]) {
+				const terminal = new Terminal();
+				terminal.clear(preSkip, warmup);
+				update(terminal, end(0n, stop));
+				for (const at of [0, 20_000, 40_000]) {
+					const read = frame(0n, at);
+					update(terminal, read);
+					const playable = terminal.playable(read.frame.timestamp, Duration.millis(20));
+					expect(playable).toBe(terminal.span(opus(at)).frames > 0);
+				}
+			}
+		}
+	}
+});
+
 test("a gap re-primes the decoder on the warmup before it, so the audio after it plays whole", () => {
 	const terminal = new Terminal();
 	terminal.clear(312, 80_000);

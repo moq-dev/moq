@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_srt::{Export, Import, Passphrase, Reject, Request, Server};
+use moq_srt::{Export, Import, Passphrase, Server};
 use moq_tokio::RedactedUrl;
 use url::Url;
 
@@ -31,7 +31,7 @@ pub struct Args {
 	pub passphrase: Option<Passphrase>,
 
 	/// Requested SRT latency in both directions. Export uses the larger of this and
-	/// the receiver's requested latency, with a one-second minimum.
+	/// the receiver's requested latency. Only remuxing needs at least a second.
 	#[usage(long, default = "500ms")]
 	pub latency: moq_tokio::cli::Duration,
 }
@@ -68,9 +68,13 @@ pub struct ImportArgs {
 
 	/// Import one program of a multi-program feed, by its PAT program number, or `all` to
 	/// publish each program as its own broadcast (`event.hang` becomes `event/1.hang`,
-	/// `event/2.hang`, ...). Without it, a feed carrying more than one program is refused.
+	/// `event/2.hang`, ...). A multi-program feed requires this flag or `--passthrough`.
 	#[usage(long)]
 	pub program: Option<TsProgram>,
+
+	/// Carry the entire MPEG-TS multiplex verbatim on one track.
+	#[usage(long, conflicts = "--program")]
+	pub passthrough: bool,
 }
 
 /// SRT export args: the endpoint, plus how a broadcast ending or being replaced is followed.
@@ -91,6 +95,10 @@ pub struct ExportArgs {
 	/// on the same SRT connection.
 	#[usage(long)]
 	pub stitch: bool,
+
+	/// Send the original multiplex from a passthrough track without remuxing.
+	#[usage(long)]
+	pub passthrough: bool,
 }
 
 impl ImportArgs {
@@ -120,7 +128,9 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 	);
 	let err = anyhow::Error::from(err);
 	if multiplex {
-		err.context("choose one with `--program <n>`, or publish each with `--program all`")
+		err.context(
+			"choose one with `--program <n>`, publish each with `--program all`, or carry the whole feed with `--passthrough`",
+		)
 	} else {
 		err
 	}
@@ -128,38 +138,29 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
-	let program = args.program();
 	let ImportTarget { origin, name, ingest } = target;
+	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
-	while let Some(request) = server.accept().await {
-		match request {
-			Request::Publish(publish) => {
-				let origin = origin.clone();
-				let name = name.clone();
-				let ingest = ingest.clone();
-				let passphrase = args.endpoint.passphrase.clone();
-				tokio::spawn(async move {
-					let mut import = Import::new(&origin, name.clone());
-					import.ingest = ingest;
-					import.program = program;
-					import.passphrase = passphrase;
-					if let Err(err) = publish.accept(import).await {
-						let err = suggest_program(err);
-						tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
-					}
-				});
+	while let Some(publish) = server.accept_publish(&name).await {
+		let origin = origin.clone();
+		let name = name.clone();
+		let ingest = ingest.clone();
+		let passphrase = args.endpoint.passphrase.clone();
+		tokio::spawn(async move {
+			let mut import = Import::new(&origin, name.clone());
+			import.ingest = ingest;
+			import.program = program;
+			import.passphrase = passphrase;
+			import.passthrough = args.passthrough;
+			if let Err(err) = publish.accept(import).await {
+				let err = suggest_program(err);
+				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
 			}
-			Request::Play(play) => {
-				tokio::spawn(async move {
-					let _ = play.reject(Reject::Forbidden).await;
-				});
-			}
-			_ => {}
-		}
+		});
 	}
 
 	Ok(())
@@ -178,29 +179,20 @@ pub async fn listen_export(
 	tracing::info!(%addr, %name, "SRT listening (export)");
 	notify_ready();
 
-	while let Some(request) = server.accept().await {
-		match request {
-			Request::Play(play) => {
-				let origin = origin.clone();
-				let name = name.clone();
-				let passphrase = args.endpoint.passphrase.clone();
-				tokio::spawn(async move {
-					let mut export = Export::new(&origin, name.clone());
-					export.follow = follow;
-					export.stitch = stitch;
-					export.passphrase = passphrase;
-					if let Err(err) = play.accept(export).await {
-						tracing::warn!(%name, %err, "SRT request ended with error");
-					}
-				});
+	while let Some(play) = server.accept_play(&name).await {
+		let origin = origin.clone();
+		let name = name.clone();
+		let passphrase = args.endpoint.passphrase.clone();
+		tokio::spawn(async move {
+			let mut export = Export::new(&origin, name.clone());
+			export.follow = follow;
+			export.stitch = stitch;
+			export.passphrase = passphrase;
+			export.passthrough = args.passthrough;
+			if let Err(err) = play.accept(export).await {
+				tracing::warn!(%name, %err, "SRT request ended with error");
 			}
-			Request::Publish(publish) => {
-				tokio::spawn(async move {
-					let _ = publish.reject(Reject::Forbidden).await;
-				});
-			}
-			_ => {}
-		}
+		});
 	}
 
 	Ok(())
@@ -217,6 +209,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	let mut import = Import::new(&target.origin, name);
 	import.ingest = target.ingest;
 	import.program = args.program();
+	import.passthrough = args.passthrough;
 	import.passphrase = args.endpoint.passphrase;
 	client.pull(import).await.map_err(suggest_program)
 }
@@ -237,6 +230,7 @@ pub async fn connect_export(
 	let mut export = Export::new(&origin, name);
 	export.follow = args.follow.into();
 	export.stitch = args.stitch;
+	export.passthrough = args.passthrough;
 	export.passphrase = args.endpoint.passphrase;
 	Ok(client.publish(export).await?)
 }

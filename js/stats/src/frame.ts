@@ -7,11 +7,12 @@ const counter = z._default(count, 0);
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);
 
-/** Payload a subscriber skipped for falling behind its delay budget. */
-export const ContentSchema = zeros({ bytes: counter, frames: counter, groups: counter });
+const content = { bytes: counter, frames: counter, groups: counter };
 
-/** Bytes by a sampled media-time value, one bucket per upper edge, the last open above `5s`. */
-export const HistogramSchema = zeros({
+/** Payload a subscriber skipped for falling behind its delay budget. */
+export const ContentSchema = zeros(content);
+
+const histogram = {
 	"50ms": counter,
 	"100ms": counter,
 	"250ms": counter,
@@ -20,7 +21,10 @@ export const HistogramSchema = zeros({
 	"2s": counter,
 	"5s": counter,
 	inf: counter,
-});
+};
+
+/** Bytes by a sampled media-time value, one bucket per upper edge, the last open above `5s`. */
+export const HistogramSchema = zeros(histogram);
 
 /** Cumulative traffic counters for one slice of a node's traffic; a live count is `*_started - *_ended`. */
 export const TrafficSchema = zeros({
@@ -38,6 +42,9 @@ export const TrafficSchema = zeros({
 	datagrams: counter,
 	inflated: counter,
 	stale: ContentSchema,
+	// Only senders that see peer ACKs can report viewer lag and undelivered payload.
+	lag: z.optional(z.object(histogram)),
+	dropped: z.optional(z.object({ ...content, datagrams: counter })),
 	// Ingress only: live timed frames' bytes by how late they arrived against their track's
 	// pace, frames below the newest timestamp of the group before theirs, and the
 	// publisher's pauses over a second.
@@ -97,6 +104,8 @@ export const PresenceSchema = zeros({
 	requests: counter,
 	sessions_started: counter,
 	sessions_ended: counter,
+	// Connected sessions with at least one accepted subscription. Older nodes omit this gauge.
+	subscribers: z.optional(count),
 	sent_bytes: counter,
 	received_bytes: counter,
 	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node

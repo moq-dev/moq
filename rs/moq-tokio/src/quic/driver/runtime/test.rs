@@ -146,3 +146,70 @@ fn a_probe_is_a_lone_datagram_past_the_mtu() {
 	assert_eq!(Payload::of(&transmit(1201, None), 1200), Payload::MtuProbe);
 	assert_eq!(Payload::of(&transmit(12_000, Some(1200)), 1200), Payload::Data);
 }
+
+/// Simulate a full send buffer until a real loopback packet makes the socket readable.
+/// The dedicated reactor must wake a connection on the caller's worker pool.
+#[derive(Debug)]
+struct Backpressure {
+	socket: Box<dyn AsyncUdpSocket>,
+	writable: std::sync::atomic::AtomicBool,
+}
+
+impl AsyncUdpSocket for Backpressure {
+	fn poll_recv(&self, _: &mut Context<'_>, _: &mut [IoSliceMut<'_>], _: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+		unreachable!()
+	}
+	fn try_send(&self, _: &Transmit<'_>) -> io::Result<()> {
+		if self.writable.load(std::sync::atomic::Ordering::Acquire) {
+			Ok(())
+		} else {
+			Err(io::ErrorKind::WouldBlock.into())
+		}
+	}
+	fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		ready!(
+			self.socket
+				.poll_recv(cx, &mut [IoSliceMut::new(&mut [0; 8])], &mut [RecvMeta::default()])
+		)?;
+		self.writable.store(true, std::sync::atomic::Ordering::Release);
+		Poll::Ready(Ok(()))
+	}
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.socket.local_addr()
+	}
+}
+
+#[test]
+fn blocked_senders_wake_across_runtimes() {
+	use std::net::UdpSocket;
+	let caller = ::tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(1)
+		.enable_all()
+		.build()
+		.unwrap();
+	let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+	socket.set_nonblocking(true).unwrap();
+	let addr = socket.local_addr().unwrap();
+	let socket = caller.block_on(async {
+		use crate::runtime::Spawner;
+		assert!(matches!(Spawner::current().quic_io().unwrap(), Spawner::Tokio(io) if io.id() != caller.handle().id()));
+		wrap_udp_socket(socket).unwrap()
+	});
+	let slot = Slot::new(Box::new(Backpressure {
+		socket,
+		writable: false.into(),
+	}));
+	caller.block_on(async {
+		let mut trigger = Some(UdpSocket::bind("127.0.0.1:0").unwrap());
+		std::future::poll_fn(|cx| {
+			let result = slot.poll_send(&transmit(), Payload::Data, cx);
+			if let Some(sender) = trigger.take() {
+				assert!(result.is_pending(), "{result:?}");
+				sender.send_to(b"ready", addr).unwrap();
+			}
+			result
+		})
+		.await
+		.unwrap()
+	});
+}

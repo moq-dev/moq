@@ -1118,6 +1118,104 @@ async fn a_refusal_closes_live_sessions() {
 	}
 }
 
+#[tokio::test]
+async fn http_read_trace_context() {
+	let _clock = crate::manual();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	check_read_traces(listener, url).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_read_trace_context() {
+	let _clock = crate::manual();
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("auth.sock");
+	let listener = tokio::net::UnixListener::bind(&path).unwrap();
+	check_read_traces(listener, format!("unix://{}", path.display()).parse().unwrap()).await;
+}
+
+async fn check_read_traces(listener: impl axum::serve::Listener<Addr: std::fmt::Debug>, url: url::Url) {
+	use axum::http::HeaderMap;
+	use serde_json::Value;
+
+	// Hold both admissions open together. The raw query distinguishes two reads
+	// of the same path independently of the trace headers and arrival order.
+	let both = Arc::new(tokio::sync::Barrier::new(2));
+	let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+	let app = Router::new().route(
+		"/",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let both = both.clone();
+			let send = send.clone();
+			async move {
+				let connect = body["event"] == "connect";
+				send.send((headers, body)).unwrap();
+				if connect {
+					both.wait().await;
+				}
+				Json(Grant::new(all(), all()))
+			}
+		}),
+	);
+	let server = tokio::spawn(async move { axum::serve(listener, app).await });
+	let (port, relay) = spawn_ws_relay(build_auth(url)).await;
+	let http = reqwest::Client::new();
+	let read = |path| http.get(format!("http://127.0.0.1:{port}/{path}"));
+	let first = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+	let second = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-00";
+	let (announced, fetch) = tokio::join!(
+		read("announced/room?key=a%2Fb")
+			.header("traceparent", first)
+			.header("tracestate", "vendor=one")
+			.header("baggage", "private=value")
+			.send(),
+		read("fetch/room/video?key=b")
+			.header("traceparent", second)
+			.header("tracestate", "vendor=two")
+			.send(),
+	);
+	assert_eq!(announced.unwrap().status(), StatusCode::OK);
+	assert_eq!(fetch.unwrap().status(), StatusCode::NOT_FOUND);
+	let (missing, invalid) = tokio::join!(
+		read("announced/room?key=c").send(),
+		read("announced/room?key=d")
+			.header("traceparent", "invalid")
+			.header("tracestate", "vendor=orphan")
+			.send(),
+	);
+	assert_eq!(missing.unwrap().status(), StatusCode::OK);
+	assert_eq!(invalid.unwrap().status(), StatusCode::OK);
+
+	let mut events = std::collections::HashSet::new();
+	// One connect and one end per read, in any order across leases.
+	while events.len() < 8 {
+		let (headers, body) = seen.recv().await.unwrap();
+		assert_eq!(body["path"], "/room");
+		let query = body["query"].as_str().unwrap();
+		let (parent, state) = match query {
+			"key=a%2Fb" => (Some(first), Some("vendor=one")),
+			"key=b" => (Some(second), Some("vendor=two")),
+			"key=c" | "key=d" => (None, None),
+			_ => panic!("unexpected query {query}"),
+		};
+		let event = body["event"].as_str().unwrap();
+		assert!(matches!(event, "connect" | "end"));
+		assert!(events.insert((query.to_owned(), event.to_owned())));
+		for (name, expected) in [("traceparent", parent), ("tracestate", state), ("baggage", None)] {
+			assert_eq!(
+				headers.get(name).map(|v| v.to_str().unwrap()),
+				expected,
+				"{query} {name}"
+			);
+			assert!(body.get(name).is_none());
+		}
+	}
+	relay.abort();
+	server.abort();
+}
+
 /// The one-shot HTTP routes are sessions of their own: `/announced` is admitted
 /// as `http` and ended when it answers, and `/fetch` holds its lease for as long
 /// as the body streams, so a refusal on re-check cuts the transfer and the `end`
@@ -1399,6 +1497,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 /// with a client certificate, and over WebSocket where none can be presented.
 #[tokio::test]
 async fn a_certificate_admits_only_what_the_server_grants() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1509,6 +1608,7 @@ async fn an_mtls_client_ingests_here() {
 /// asks nobody for a certificate, so the same peer dialing it arrives anonymous.
 #[tokio::test]
 async fn the_cluster_listener_requires_a_certificate() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1628,6 +1728,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 /// entering from, admitted by `moq auth serve` with the peer link role when requested,
 /// or `None` when it entered here.
 async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());

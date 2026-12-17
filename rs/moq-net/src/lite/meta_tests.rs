@@ -192,6 +192,34 @@ async fn settle() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 }
 
+#[kio::test]
+async fn metadata_completion_and_skips_do_not_consume_headers() {
+	let broadcast = crate::broadcast::Info::new().produce();
+	let track = broadcast.create_track("video", timed()).unwrap();
+	let mut reader = broadcast
+		.consume()
+		.meta("video")
+		.unwrap()
+		.unmetered()
+		.subscribe(crate::track::Subscription::default().with_ranges([crate::track::Start::Time(0).into()]))
+		.await
+		.unwrap()
+		.ordered();
+	let first = track.append_group(Frame::new(Timestamp::ZERO, vec![0; BIG])).unwrap();
+	let mut group = reader.next_group().await.unwrap().unwrap();
+	let mut copy = group.clone();
+	assert!(copy.poll_finished(&kio::Waiter::noop()).is_pending());
+	first.finish_at(3).unwrap();
+	assert_eq!(copy.finished().await.unwrap(), 0);
+	assert_eq!(copy.end(), Some(3));
+	assert_eq!(group.next_header().await.unwrap().unwrap().size, BIG as u64);
+	assert_eq!(group.finished().await.unwrap(), 1);
+	assert_eq!(copy.next_header().await.unwrap().unwrap().size, BIG as u64);
+	track.requests().skip_groups(3..7);
+	assert!(reader.is_skipped(3..7));
+	assert_eq!(reader.next_skip().await, Some(3..7));
+}
+
 /// Over lite-07 hops a metadata reader's demand travels upstream as a metadata subscription:
 /// the reader gets every header, and neither hop carries a payload.
 #[kio::test]

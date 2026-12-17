@@ -35,6 +35,10 @@ pub enum Error {
 	/// The SRT handshake refused the caller, before any media flowed.
 	#[error("SRT handshake refused: {0}")]
 	Refused(#[from] Refused),
+
+	/// Passthrough carries every program, so a program selection cannot apply.
+	#[error("SRT passthrough cannot select a program")]
+	ProgramWithPassthrough,
 }
 
 /// Why the SRT handshake refused a caller accepted with a passphrase or without one.

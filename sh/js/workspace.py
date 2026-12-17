@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,8 +22,8 @@ SOURCES = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
 # to it checks every package.
 SHARED = ("js/common",)
 # Packages whose dist/ sh/js/install.py already materializes via root postinstall under
-# .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs).
-# Rebuilding them outside that lock would delete dist/ while parallel lanes run install.py.
+# .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs), so
+# rebuilding them here would only repeat that work.
 INSTALL_BUILT = frozenset({"@moq/libav"})
 # The doc site, whose build also renders the API reference of the packages its reference workspace declares.
 SITE = "moq-doc"
@@ -43,6 +44,18 @@ SITE_INPUTS = (
     "uv.lock",
     "patches",
 )
+# Where a local check builds the site, leaving doc/.vitepress/dist to full builds, which can be previewed
+# or deployed.
+LOCAL_SITE_OUTPUT = Path("node_modules/.cache/moq-doc-check")
+
+
+def local_site(root):
+    """How a local check in ROOT builds the site: on the server alone, rendering every page with its link,
+    sidebar and TypeDoc checks, without the client bundle, search index and llms.txt that no local check
+    reads."""
+    return ("--mpa", "--outDir", str(root / LOCAL_SITE_OUTPUT))
+
+
 # A string literal climbing out of its directory, like a test reading a shared corpus.
 RELATIVE = re.compile(r"""["'`]((?:\.\./)+[^"'`$?\s]*)""")
 # A `tsc` invocation that emits from a project, however the build script spells it.
@@ -279,11 +292,11 @@ def run(action, plan):
     slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
-    def script(verb, name):
+    def script(verb, name, args=()):
         with slots:
             started = time.monotonic()
             with subprocess.Popen(
-                ["bun", "run", verb],
+                ["bun", "run", verb, *args],
                 cwd=ROOT / plan["directories"][name],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -297,26 +310,58 @@ def run(action, plan):
             print(f"{name}:{verb} | {status} in {time.monotonic() - started:.2f}s", flush=True)
         return process.returncode == 0
 
-    def scripts(verb, names=packages):
+    def scripts(verb, names=packages, report=None):
         names = [
             name
             for name in names
             if verb in plan["manifests"][name].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
         ]
         with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
-            passed = list(pool.map(lambda name: script(verb, name), names))
-        if failed := [name for name, ok in zip(names, passed) if not ok]:
-            raise RuntimeError(f"js: {verb} failed in {' '.join(failed)}")
+            pending = {pool.submit(script, verb, name): name for name in names}
+            failed = []
+            for future in as_completed(pending):
+                name = pending[future]
+                if not future.result():
+                    failed.append(name)
+                elif report:
+                    report(name)
+        if failed:
+            raise RuntimeError(f"js: {verb} failed in {' '.join(sorted(failed))}")
 
-    def reports():
-        # Each published package's API reports against its fresh build; `just fix` sets
-        # MOQ_API_REPORT=update to rewrite them. No package build runs this, so a consumer
-        # building one from source needs none of the report toolchain.
-        directories = [
-            package["directory"] for package in packages.values() if "release" in package["manifest"].get("scripts", {})
-        ]
-        if directories:
-            command("bun", "js/common/api.ts", "check", *directories)
+    def build(names, *checks):
+        # One renderer shares TypeScript's parsed library. It reads only its package's dist/
+        # and dependencies' sources, so it can start as each build finishes.
+        published = {name for name, p in packages.items() if "release" in p["manifest"].get("scripts", {})}
+        with dist_lock():
+            if not published:
+                scripts("build", names)
+                parallel(*checks)
+                return
+            args = ["bun", "js/common/api.ts", "check", "-"]
+            with subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer:
+
+                def report(name):
+                    if name not in published or renderer.stdin.closed:
+                        return
+                    try:
+                        renderer.stdin.write(json.dumps(packages[name]["directory"]) + "\n")
+                        renderer.stdin.flush()
+                    except BrokenPipeError:
+                        # Keep collecting build failures. Closing can retry the failed flush.
+                        with contextlib.suppress(BrokenPipeError):
+                            renderer.stdin.close()
+
+                for name in published:
+                    if name in INSTALL_BUILT or "build" not in packages[name]["manifest"]["scripts"]:
+                        report(name)
+                scripts("build", names, report)
+                disconnected = renderer.stdin.closed
+                renderer.stdin.close()
+                parallel(*checks)
+                if renderer.wait():
+                    raise subprocess.CalledProcessError(renderer.returncode, args)
+                if disconnected:
+                    raise RuntimeError("js: API reporter exited before receiving every package")
 
     def parallel(*tasks):
         if len(tasks) <= 1:
@@ -333,9 +378,7 @@ def run(action, plan):
         scripts("test")
         return
     if action == "build":
-        with dist_lock():
-            scripts("build")
-            reports()
+        build(packages)
         return
 
     missing = unmapped(ROOT, plan["inputs"])
@@ -386,6 +429,16 @@ def run(action, plan):
     ]
 
     def site():
+        # The dispatcher gives js-check and then js-doc a private TMPDIR. Its initially
+        # empty list records only completed builds, never units skipped by the task cache.
+        if scratch := os.environ.get("TMPDIR"):
+            record = Path(scratch) / "moq-js-built"
+            if record.is_file():
+                if SITE in packages:
+                    built.extend(record.read_text().splitlines())
+                else:
+                    with record.open("a") as output:
+                        output.writelines(f"{name}\n" for name in built)
         if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
             return
         if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -399,7 +452,12 @@ def run(action, plan):
             print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
             return
         stamp.unlink(missing_ok=True)
-        scripts("build", [SITE])
+        # A server-only build never empties its output, so a previous build's stale pages would reach
+        # output checks such as the fragment check.
+        if (ROOT / LOCAL_SITE_OUTPUT).exists():
+            shutil.rmtree(ROOT / LOCAL_SITE_OUTPUT)
+        if not script("build", SITE, local_site(ROOT)):
+            raise RuntimeError(f"js: build failed in {SITE}")
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(key)
 
@@ -419,21 +477,6 @@ def run(action, plan):
                 path = "./" + packages[name]["directory"] + "/dist/index.js"
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
-    def build():
-        with dist_lock():
-            scripts("build", built)
-            # The dispatcher gives js-check and then js-doc a private TMPDIR. Its initially
-            # empty list records only completed builds, never units skipped by the task cache.
-            if scratch := os.environ.get("TMPDIR"):
-                record = Path(scratch) / "moq-js-built"
-                if record.is_file():
-                    if SITE in packages:
-                        built.extend(record.read_text().splitlines())
-                    else:
-                        with record.open("a") as output:
-                            output.writelines(f"{name}\n" for name in built)
-            parallel(reports, check_dist, site)
-
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.
     parallel(
@@ -443,7 +486,7 @@ def run(action, plan):
         lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
         check_harnesses,
-        build,
+        lambda: build(built, check_dist, site),
     )
 
 

@@ -6513,7 +6513,8 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	let (bytes, fin, reset) = stream(&streams);
 	assert!(sent(&bytes, b"aaaa") && !sent(&bytes, b"bbbb") && fin && !reset);
-	write_group(&mut track, 1, 1);
+	// Past group 0's last frame, where the next group may start.
+	write_group(&mut track, 1, 2);
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert!(
 		!streams
@@ -6569,6 +6570,59 @@ async fn lite07_a_position_end_keeps_the_end_of_group_record() {
 	assert!(bytes.windows(4).any(|w| w == b"bbbb"));
 	assert!(!bytes.windows(4).any(|w| w == b"cccc"));
 	assert!(streams.resets().is_empty());
+}
+
+/// A Position cap beyond the last frame permits GROUP_FIN, even if lifted while open.
+#[kio::test]
+async fn lite07_position_cap_keeps_group_fin() {
+	for lift in [false, true] {
+		let track = track_producer("test");
+		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.set_wire(group::Wire {
+				sparse: false,
+				first_object: true,
+				first_id: 0,
+				extensions: true,
+				has_end: false,
+				hole: None,
+				last: None,
+			})
+			.unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"live".as_slice()))
+			.unwrap();
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			..lite::Range::OPEN
+		};
+		let bounds = Bounds::new(
+			&[lite::Range {
+				end: Some(lite::Anchor::Absolute(track::Position::new(0, 2))),
+				..range
+			}],
+			None,
+		);
+		let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+		let streams = Log::default();
+		let (mut run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
+		run.ctx.object_records = true;
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert!(group_stream(&streams, Version::Lite07, 0).unwrap().1.ends_with(b"live"));
+
+		if lift {
+			run.update(lite07_add(&run, &[], 1, &[range]));
+		}
+		let fin = crate::ietf::object::group_fin(0, Some(0), 10, crate::ietf::Version::Draft23, None).unwrap();
+		let block = fin.properties.block.as_ref().unwrap().bytes.clone();
+		group.handle().set_group_fin(10, fin).unwrap();
+		group.finish_at(10).unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert_eq!(group_headers(&streams, Version::Lite07), [0]);
+		let (_, bytes) = group_stream(&streams, Version::Lite07, 0).unwrap();
+		assert!(bytes.windows(block.len()).any(|part| part == block));
+	}
 }
 
 /// A finished group of N frames requested with exclusive End at Position(G, N) still emits

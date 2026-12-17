@@ -25,6 +25,8 @@ const LatencyEntrySchema: z.ZodMiniType<LatencyEntry> = z.object({
 /** Per-frame status published by the emulator on the "status" track. */
 export const GameStatusSchema = z.object({
 	buttons: z.array(z.string()),
+	/** Held buttons by viewer, absent on servers reporting only the union. */
+	inputs: z.optional(z.record(z.string(), z.array(z.string()))),
 	/** Each viewer's latency breakdown, keyed by viewer id. The player count is the number of keys. */
 	latency: z.record(z.string(), z.array(LatencyEntrySchema)),
 	location: z.optional(z.string()),

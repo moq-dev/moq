@@ -1,34 +1,51 @@
 # `@moq/watch`
 
 ```ts
+import { AudioConfig } from "@moq/hang/catalog";
+import { Bandwidth } from "@moq/net";
+import { BufferedRanges } from "@moq/hang/container";
 import { Catalog } from "@moq/msf";
+import { Connection } from "@moq/net";
+import { Duration } from "@moq/clock";
+import { Effect } from "@moq/signals";
+import { Getter } from "@moq/signals";
+import { Inputs } from "@moq/signals";
+import { Origin } from "@moq/net";
+import { Path } from "@moq/net";
+import { Readonlys } from "@moq/signals";
+import { Root } from "@moq/hang/catalog";
+import { TextConfig } from "@moq/hang/catalog";
+import { ThumbnailBox } from "@moq/hang/catalog";
+import { ThumbnailConfig } from "@moq/hang/catalog";
+import { VideoConfig } from "@moq/hang/catalog";
+import { Wall } from "@moq/clock";
 
 export namespace Audio {
 	export class Decoder {
 		constructor(props: Audio.DecoderProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Audio.DecoderInput>;
-		readonly out: Signals.Readonlys<Audio.DecoderOutput>;
+		readonly in: Readonlys<Audio.DecoderInput>;
+		readonly out: Readonlys<Audio.DecoderOutput>;
 		reset(): void;
 		readonly source: Audio.Source;
 		readonly sync: Sync;
 	}
 	export type DecoderInput = {
-		enabled: Signals.Getter<boolean>;
-		priority: Signals.Getter<number>;
+		enabled: Getter<boolean>;
+		priority: Getter<number>;
 	};
 	export type DecoderOutput = {
-		buffered: Signals.Getter<BufferedRanges>;
-		context: Signals.Getter<AudioContext | undefined>;
-		ended: Signals.Getter<boolean>;
-		error: Signals.Getter<Error | undefined>;
-		root: Signals.Getter<AudioNode | undefined>;
-		sampleRate: Signals.Getter<number | undefined>;
-		stalled: Signals.Getter<boolean>;
-		stats: Signals.Getter<Audio.Stats | undefined>;
-		timestamp: Signals.Getter<Clock.Duration | undefined>;
+		buffered: Getter<BufferedRanges>;
+		context: Getter<AudioContext | undefined>;
+		ended: Getter<boolean>;
+		error: Getter<Error | undefined>;
+		root: Getter<AudioNode | undefined>;
+		sampleRate: Getter<number | undefined>;
+		stalled: Getter<boolean>;
+		stats: Getter<Audio.Stats | undefined>;
+		timestamp: Getter<Duration | undefined>;
 	};
-	export type DecoderProps = Signals.Inputs<Audio.DecoderInput> & {
+	export type DecoderProps = Inputs<Audio.DecoderInput> & {
 		source: Audio.Source;
 		sync: Sync;
 	};
@@ -36,52 +53,52 @@ export namespace Audio {
 		constructor(props: Audio.EmitterProps);
 		close(): void;
 		readonly decoder: Audio.Decoder;
-		readonly in: Signals.Readonlys<Audio.EmitterInput>;
-		readonly out: Signals.Readonlys<Audio.EmitterOutput>;
+		readonly in: Readonlys<Audio.EmitterInput>;
+		readonly out: Readonlys<Audio.EmitterOutput>;
 	}
 	export type EmitterInput = {
-		muted: Signals.Getter<boolean>;
-		paused: Signals.Getter<boolean>;
-		volume: Signals.Getter<number>;
+		muted: Getter<boolean>;
+		paused: Getter<boolean>;
+		volume: Getter<number>;
 	};
 	export type EmitterOutput = {
-		enabled: Signals.Getter<boolean>;
+		enabled: Getter<boolean>;
 	};
-	export type EmitterProps = Signals.Inputs<Audio.EmitterInput> & {
+	export type EmitterProps = Inputs<Audio.EmitterInput> & {
 		decoder: Audio.Decoder;
 	};
 	export class Source {
 		constructor(props?: Audio.SourceProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Audio.SourceInput>;
-		readonly out: Signals.Readonlys<Audio.SourceOutput>;
+		readonly in: Readonlys<Audio.SourceInput>;
+		readonly out: Readonlys<Audio.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Signals.Getter<Broadcast | undefined>;
-		target: Signals.Getter<Audio.Target | undefined>;
+		broadcast: Getter<Broadcast | undefined>;
+		target: Getter<Audio.Target | undefined>;
 	};
 	export type SourceOutput = {
-		available: Signals.Getter<Record<string, Hang.Catalog.AudioConfig>>;
-		catalog: Signals.Getter<Hang.Catalog.Audio | undefined>;
-		config: Signals.Getter<Hang.Catalog.AudioConfig | undefined>;
-		error: Signals.Getter<Error | undefined>;
-		track: Signals.Getter<string | undefined>;
+		available: Getter<Record<string, AudioConfig>>;
+		catalog: Getter<import("@moq/hang/catalog").Audio | undefined>;
+		config: Getter<AudioConfig | undefined>;
+		error: Getter<Error | undefined>;
+		track: Getter<string | undefined>;
 	};
-	export type SourceProps = Signals.Inputs<Audio.SourceInput>;
+	export type SourceProps = Inputs<Audio.SourceInput>;
 	export interface Stats {
-		accelerated: Clock.Duration;
+		accelerated: Duration;
 		arrival?: {
-			timestamp: Clock.Duration;
-			wall: Clock.Wall;
+			timestamp: Duration;
+			wall: Wall;
 		};
 		bytes: number;
 		errors: number;
 		frames: number;
 		late: number;
 		skips: number;
-		stalled: Clock.Duration;
+		stalled: Duration;
 		stalls: number;
-		trimmed: Clock.Duration;
+		trimmed: Duration;
 		underruns: number;
 	}
 	export type Target = {
@@ -93,28 +110,29 @@ export namespace Audio {
 export class Broadcast {
 	constructor(props?: BroadcastProps);
 	close(): void;
-	readonly in: Signals.Readonlys<BroadcastInput>;
-	include(effect: Signals.Effect, id: string): Broadcast;
-	readonly out: Signals.Readonlys<BroadcastOutput>;
+	readonly in: Readonlys<BroadcastInput>;
+	include(effect: Effect, id: string): Broadcast;
+	readonly out: Readonlys<BroadcastOutput>;
 }
 
 export type BroadcastInput = {
-	catalog: Signals.Getter<Hang.Catalog.Root | undefined>;
-	catalogFormat: Signals.Getter<CatalogFormat | undefined>;
-	enabled: Signals.Getter<boolean>;
-	follow: Signals.Getter<boolean>;
-	name: Signals.Getter<Net.Path.Valid>;
-	origin: Signals.Getter<Net.Origin.Reader | undefined>;
+	catalog: Getter<Root | undefined>;
+	catalogFormat: Getter<CatalogFormat | undefined>;
+	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
+	enabled: Getter<boolean>;
+	follow: Getter<boolean>;
+	name: Getter<Path.Valid>;
+	origin: Getter<Origin.Reader | undefined>;
 };
 
 export type BroadcastOutput = {
-	active: Signals.Getter<Net.Broadcast.Consumer | undefined>;
-	catalog: Signals.Getter<Hang.Catalog.Root | undefined>;
-	error: Signals.Getter<Error | undefined>;
-	status: Signals.Getter<Status>;
+	active: Getter<import("@moq/net").Broadcast.Consumer | undefined>;
+	catalog: Getter<Root | undefined>;
+	error: Getter<Error | undefined>;
+	status: Getter<Status>;
 };
 
-export type BroadcastProps = Signals.Inputs<BroadcastInput>;
+export type BroadcastProps = Inputs<BroadcastInput>;
 
 export { BufferedRange } from "@moq/hang/container";
 
@@ -126,9 +144,17 @@ export type CatalogFormat = typeof CATALOG_FORMATS[number];
 
 export * as Clock from "@moq/clock";
 
-export type Delay = Clock.Duration | "auto" | "instant";
+export type Delay = Duration | "auto" | "instant";
+
+export interface Fanout<T> {
+	subscribe(effect: Effect, queue?: number): ReadableStream<T>;
+}
 
 export * as Hang from "@moq/hang";
+
+export type Mode = "dvr" | "live";
+
+export * as Msf from "@moq/msf";
 
 export * as Net from "@moq/net";
 
@@ -138,9 +164,10 @@ export class Player {
 	readonly broadcast: Broadcast;
 	close(): void;
 	readonly emitter: Audio.Emitter;
-	readonly in: Signals.Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Signals.Readonlys<PlayerInput[K]> };
+	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
 	readonly renderer: Video.Renderer;
 	reset(): void;
+	seek(timestamp: Duration): void;
 	readonly sync: Sync;
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;
@@ -149,39 +176,41 @@ export class Player {
 
 export type PlayerInput = {
 	audio: {
-		muted: Signals.Getter<boolean>;
-		priority: Signals.Getter<number>;
-		target: Signals.Getter<Audio.Target | undefined>;
-		volume: Signals.Getter<number>;
+		muted: Getter<boolean>;
+		priority: Getter<number>;
+		target: Getter<Audio.Target | undefined>;
+		volume: Getter<number>;
 	};
-	catalog: Signals.Getter<Hang.Catalog.Root | undefined>;
-	catalogFormat: Signals.Getter<CatalogFormat | undefined>;
-	delay: Signals.Getter<Delay>;
-	enabled: Signals.Getter<boolean>;
-	follow: Signals.Getter<boolean>;
-	lookahead: Signals.Getter<Clock.Duration>;
-	name: Signals.Getter<Net.Path.Valid>;
-	origin: Signals.Getter<Net.Origin.Reader | undefined>;
-	paused: Signals.Getter<boolean>;
-	stretch: Signals.Getter<Clock.Duration>;
+	catalog: Getter<Root | undefined>;
+	catalogFormat: Getter<CatalogFormat | undefined>;
+	delay: Getter<Delay>;
+	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
+	enabled: Getter<boolean>;
+	follow: Getter<boolean>;
+	lookahead: Getter<Duration>;
+	mode?: Getter<Mode>;
+	name: Getter<Path.Valid>;
+	origin: Getter<Origin.Reader | undefined>;
+	paused: Getter<boolean>;
+	stretch: Getter<Duration>;
 	text: {
-		container: Signals.Getter<HTMLElement | undefined>;
-		target: Signals.Getter<string | undefined>;
+		container: Getter<HTMLElement | undefined>;
+		target: Getter<string | undefined>;
 	};
 	video: {
-		backend: Signals.Getter<Video.Backend>;
-		canvas: Signals.Getter<Video.Canvas | undefined>;
-		priority: Signals.Getter<number>;
-		target: Signals.Getter<Video.Target | undefined>;
-		visible: Signals.Getter<Video.Visible>;
+		backend: Getter<Video.Backend>;
+		canvas: Getter<Video.Canvas | undefined>;
+		priority: Getter<number>;
+		target: Getter<Video.Target | undefined>;
+		visible: Getter<Video.Visible>;
 	};
 	viewer: {
-		max: Signals.Getter<number | undefined>;
-		viewers: Signals.Getter<Pick<Net.Bandwidth.Viewers, "watch"> | undefined>;
+		max: Getter<number | undefined>;
+		viewers: Getter<Pick<Bandwidth.Viewers, "watch"> | undefined>;
 	};
 };
 
-export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Signals.Inputs<PlayerInput[K]> };
+export type PlayerProps = Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Inputs<PlayerInput[K]> };
 
 export * as Signals from "@moq/signals";
 
@@ -190,62 +219,84 @@ export type Status = "connecting" | "error" | "live" | "loading" | "offline" | "
 export class Sync {
 	constructor(props?: SyncProps);
 	close(): void;
-	readonly in: Signals.Readonlys<SyncInput>;
-	now(): Clock.Duration | undefined;
-	readonly out: Signals.Readonlys<SyncOutput>;
+	readonly in: Readonlys<SyncInput>;
+	now(): Duration | undefined;
+	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
 }
 
 export type SyncInput = {
-	delay: Signals.Getter<Delay>;
-	lookahead: Signals.Getter<Clock.Duration>;
-	stretch: Signals.Getter<Clock.Duration>;
+	delay: Getter<Delay>;
+	lookahead: Getter<Duration>;
+	mode?: Getter<Mode>;
+	stretch: Getter<Duration>;
 };
 
 export type SyncOutput = {
-	buffered: Signals.Getter<boolean>;
-	delay: Signals.Getter<Clock.Duration>;
-	instant: Signals.Getter<boolean>;
-	maxDelay: Signals.Getter<Clock.Duration>;
-	timestamp: Signals.Getter<Clock.Duration | undefined>;
+	buffered: Getter<boolean>;
+	delay: Getter<Duration>;
+	instant: Getter<boolean>;
+	maxDelay: Getter<Duration>;
+	timestamp: Getter<Duration | undefined>;
 };
 
-export type SyncProps = Signals.Inputs<SyncInput>;
+export type SyncProps = Inputs<SyncInput>;
 
 export namespace Text {
 	export class Renderer {
 		constructor(props: Text.RendererProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Text.RendererInput>;
+		readonly in: Readonlys<Text.RendererInput>;
 		readonly source: Text.Source;
 		readonly sync: Sync;
 	}
 	export type RendererInput = {
-		container: Signals.Getter<HTMLElement | undefined>;
-		enabled: Signals.Getter<boolean>;
+		container: Getter<HTMLElement | undefined>;
+		enabled: Getter<boolean>;
 	};
-	export type RendererProps = Signals.Inputs<Text.RendererInput> & {
+	export type RendererProps = Inputs<Text.RendererInput> & {
 		source: Text.Source;
 		sync: Sync;
 	};
 	export class Source {
 		constructor(props?: Text.SourceProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Text.SourceInput>;
-		readonly out: Signals.Readonlys<Text.SourceOutput>;
+		readonly in: Readonlys<Text.SourceInput>;
+		readonly out: Readonlys<Text.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Signals.Getter<Broadcast | undefined>;
-		target: Signals.Getter<string | undefined>;
+		broadcast: Getter<Broadcast | undefined>;
+		target: Getter<string | undefined>;
 	};
 	export type SourceOutput = {
-		available: Signals.Getter<Record<string, Hang.Catalog.TextConfig>>;
-		catalog: Signals.Getter<Hang.Catalog.Text | undefined>;
-		config: Signals.Getter<Hang.Catalog.TextConfig | undefined>;
-		track: Signals.Getter<string | undefined>;
+		available: Getter<Record<string, TextConfig>>;
+		catalog: Getter<import("@moq/hang/catalog").Text | undefined>;
+		config: Getter<TextConfig | undefined>;
+		track: Getter<string | undefined>;
 	};
-	export type SourceProps = Signals.Inputs<Text.SourceInput>;
-	export function renderable(config: Hang.Catalog.TextConfig): boolean;
+	export type SourceProps = Inputs<Text.SourceInput>;
+	export function renderable(config: TextConfig): boolean;
+}
+
+export namespace Thumbnail {
+	export class Source {
+		constructor(props?: Thumbnail.SourceProps);
+		close(): void;
+		readonly in: Readonlys<Thumbnail.SourceInput>;
+		readonly out: Readonlys<Thumbnail.SourceOutput>;
+	}
+	export type SourceInput = {
+		box: Getter<ThumbnailBox | undefined>;
+		broadcast: Getter<Broadcast | undefined>;
+		enabled: Getter<boolean>;
+		supported: Getter<(mime: string) => boolean>;
+	};
+	export type SourceOutput = {
+		image: Getter<Blob | undefined>;
+		selected: Getter<[string, ThumbnailConfig] | undefined>;
+	};
+	export type SourceProps = Inputs<Thumbnail.SourceInput>;
+	export function decodable(mime: string): boolean;
 }
 
 export namespace Video {
@@ -254,28 +305,29 @@ export namespace Video {
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Video.DecoderInput>;
-		readonly out: Signals.Readonlys<Video.DecoderOutput>;
+		readonly frames: Fanout<VideoFrame>;
+		readonly in: Readonlys<Video.DecoderInput>;
+		readonly out: Readonlys<Video.DecoderOutput>;
 		readonly source: Video.Source;
 		readonly sync: Sync;
 	}
 	export type DecoderInput = {
-		enabled: Signals.Getter<boolean>;
-		priority: Signals.Getter<number>;
+		enabled: Getter<boolean>;
+		priority: Getter<number>;
 	};
 	export type DecoderOutput = {
-		buffered: Signals.Getter<BufferedRanges>;
-		display: Signals.Getter<undefined | {
+		buffered: Getter<BufferedRanges>;
+		display: Getter<undefined | {
 			height: number;
 			width: number;
 		}>;
-		ended: Signals.Getter<boolean>;
-		error: Signals.Getter<Error | undefined>;
-		stalled: Signals.Getter<boolean>;
-		stats: Signals.Getter<Video.Stats | undefined>;
-		timestamp: Signals.Getter<Clock.Duration | undefined>;
+		ended: Getter<boolean>;
+		error: Getter<Error | undefined>;
+		stalled: Getter<boolean>;
+		stats: Getter<Video.Stats | undefined>;
+		timestamp: Getter<Duration | undefined>;
 	};
-	export type DecoderProps = Signals.Inputs<Video.DecoderInput> & {
+	export type DecoderProps = Inputs<Video.DecoderInput> & {
 		source: Video.Source;
 		sync: Sync;
 	};
@@ -283,51 +335,51 @@ export namespace Video {
 		constructor(props: Video.RendererProps);
 		close(): void;
 		readonly decoder: Video.Decoder;
-		readonly in: Signals.Readonlys<Video.RendererInput>;
-		readonly out: Signals.Readonlys<Video.RendererOutput>;
+		readonly in: Readonlys<Video.RendererInput>;
+		readonly out: Readonlys<Video.RendererOutput>;
 	}
 	export type RendererInput = {
-		backend: Signals.Getter<Video.Backend>;
-		canvas: Signals.Getter<Video.Canvas | undefined>;
-		visible: Signals.Getter<Video.Visible>;
+		backend: Getter<Video.Backend>;
+		canvas: Getter<Video.Canvas | undefined>;
+		visible: Getter<Video.Visible>;
 	};
 	export type RendererOutput = {
-		error: Signals.Getter<Error | undefined>;
-		timestamp: Signals.Getter<Clock.Duration | undefined>;
-		visible: Signals.Getter<boolean>;
+		error: Getter<Error | undefined>;
+		timestamp: Getter<Duration | undefined>;
+		visible: Getter<boolean>;
 	};
-	export type RendererProps = Signals.Inputs<Video.RendererInput> & {
+	export type RendererProps = Inputs<Video.RendererInput> & {
 		decoder: Video.Decoder;
 	};
 	export class Source {
 		constructor(props?: Video.SourceProps);
 		close(): void;
-		readonly in: Signals.Readonlys<Video.SourceInput>;
-		readonly out: Signals.Readonlys<Video.SourceOutput>;
+		readonly in: Readonlys<Video.SourceInput>;
+		readonly out: Readonlys<Video.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Signals.Getter<Broadcast | undefined>;
-		rate: Signals.Getter<number | undefined>;
-		target: Signals.Getter<Video.Target | undefined>;
+		broadcast: Getter<Broadcast | undefined>;
+		rate: Getter<number | undefined>;
+		target: Getter<Video.Target | undefined>;
 	};
 	export type SourceOutput = {
-		available: Signals.Getter<Record<string, Hang.Catalog.VideoConfig>>;
-		catalog: Signals.Getter<Hang.Catalog.Video | undefined>;
-		config: Signals.Getter<Hang.Catalog.VideoConfig | undefined>;
-		error: Signals.Getter<Error | undefined>;
-		track: Signals.Getter<string | undefined>;
+		available: Getter<Record<string, VideoConfig>>;
+		catalog: Getter<import("@moq/hang/catalog").Video | undefined>;
+		config: Getter<VideoConfig | undefined>;
+		error: Getter<Error | undefined>;
+		track: Getter<string | undefined>;
 	};
-	export type SourceProps = Signals.Inputs<Video.SourceInput>;
+	export type SourceProps = Inputs<Video.SourceInput>;
 	export interface Stats {
 		arrival?: {
-			timestamp: Clock.Duration;
-			wall: Clock.Wall;
+			timestamp: Duration;
+			wall: Wall;
 		};
 		bytes: number;
 		errors: number;
 		frames: number;
 		late: number;
-		stalled: Clock.Duration;
+		stalled: Duration;
 		stalls: number;
 	}
 	export type Target = {
@@ -342,5 +394,7 @@ export namespace Video {
 
 export function assets(url: URL | string): void;
 
-export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
+export function latestFrame(effect: Effect, frames: Getter<Fanout<VideoFrame> | undefined> | Fanout<VideoFrame>): Getter<VideoFrame | undefined>;
+
+export function toHang(msf: Catalog, base?: Path.Valid): Root;
 ```

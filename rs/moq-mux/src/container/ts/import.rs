@@ -10598,7 +10598,7 @@ pub(super) mod test {
 		import.finish_in_place().unwrap();
 		assert_eq!(import.stats().streams[&VIDEO].damaged, 1);
 
-		// Each group as published, its empty end marker included.
+		// Read the declared end separately from the media frames.
 		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
@@ -10615,13 +10615,16 @@ pub(super) mod test {
 				let frame = hang::container::Frame::decode(frame.read_all().await.unwrap()).unwrap();
 				frames.push((frame.timestamp.as_micros().unwrap(), frame.payload.is_empty()));
 			}
+			if groups.is_empty() {
+				assert_eq!(group.end(), Some(1_080_000));
+			}
 			groups.push(frames);
 		}
 		let us = |ms: u64| u128::from(at(ms)) * 1_000_000 / 90_000;
 		assert_eq!(
 			groups,
 			[
-				vec![(us(0), false), (us(40), false), (us(80), true)],
+				vec![(us(0), false), (us(40), false)],
 				vec![(us(1200), false), (us(1040), false), (us(1280), false)],
 			],
 			"the first group ends at the break, one frame after its last picture"

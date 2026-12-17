@@ -1556,3 +1556,6 @@ mod test {
 		);
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

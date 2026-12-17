@@ -69,7 +69,7 @@ A few things the catalog can express beyond decoder config:
 - **Track names.** The map key is a rendition's ID and, by default, its track name. A rendition sets `track` only when the two must differ, such as two renditions of same-named tracks in different broadcasts, or a rendition whose media changed and so needs a new name; readers subscribe to `track` when present. An ID can't name both a video and an audio rendition.
 - **Jitter.** A rendition can say how much media it writes behind a frame's timestamp, in whole milliseconds rounded up: the reorder delay of B-frames and the span of a fragment or batch written together. It is measured from media timestamps alone, never the time a frame was written, so neither a constant encoder delay nor a capture clock counts. It describes the publisher, never the network, only grows over the life of a stream, and a player sizes its buffer to at least this much. A `0` is read as absent.
 - **Delay.** A rendition can also say how far its frames' timestamps persistently trail those another rendition already wrote, so a video encoder running 200 ms behind audio advertises `delay: 200` on video. The publisher takes the least any frame trails within each window of a second or more and keeps the largest window, so lateness only some frames have, such as B-frame reorder, is left to jitter. A rendition alone measures none. It follows the same rules as jitter. A player holds the largest `delay + jitter` among the renditions it subscribes to, and never subtracts one rendition's `delay` from another's.
-- **Reorder depth.** A video rendition may declare `reorder`, the most frames that can precede one in decode order and follow it in presentation, as H.264 `max_num_reorder_frames` counts them; `0` declares none, which is not the same as absent. The Rust H.264 and H.265 importers copy it from the SPS when the SPS declares one (progressive H.264 only), and `@moq/publish` declares `0`. The MPEG-TS, Matroska, and FLV exporters then derive each group's decode times from that group's frames, spacing the first ones by the frame period the group before showed, so exports that joined at different groups agree from the second whole group both read, and they end the export on a frame reordered deeper than declared or a depth the codec level cannot reach. Without it they infer decode times from the timestamps they have read, as before. A publisher never changes it once declared.
+- **Reorder depth.** A video rendition may declare `reorder`, the most frames that can precede one in decode order and follow it in presentation, as H.264 `max_num_reorder_frames` counts them; `0` declares none, which is not the same as absent. The Rust H.264 and H.265 importers copy it from the SPS when the SPS declares one (progressive H.264 only), and `@moq/publish` declares `0`. MPEG-TS, Matroska, FLV, fMP4, MP4 and HLS exports use the declaration to derive decode times from each group's presentation slots. This preserves variable-rate pauses even in short fragments. Leading frames use the preceding group's cadence when available. Exact timestamp ties take successive free clock ticks in decode order. A depth beyond the codec level or a frame reordered too deeply can end the export. Without it they infer decode times from the timestamps they have read, as before. A publisher never changes it once declared.
 - **Colour.** A video rendition may carry `color`: the H.273 primaries, transfer, matrix, and range, plus the HDR10 mastering display and content light levels, so a renderer can set up HDR without parsing the bitstream. The Rust importers fill it from the SPS VUI, AV1 sequence header, and VP9 header, then fill gaps from a container's `colr` box or Matroska `Colour` element; the stream wins a disagreement. The HDR10 values come from H.264 and H.265 SEI or AV1 metadata OBUs in MPEG-TS and raw elementary streams, an AV1 track's av1C, or Matroska, but not yet from H.264 or H.265 in fMP4 or FLV. Nothing in `@moq/watch` reads it yet.
 - **Spatial media.** A video rendition may carry `projection` (flat `rectilinear`, or `equirectangular` with the degrees of longitude it spans, 180 for VR180) and `stereo` (`mono`, `left-right`, or `top-bottom` frame packing), and an audio rendition may carry `layout: "ambisonic"` for AmbiX channels. Readers treat a value they don't recognize as absent. The Rust importers fill them from MP4 `sv3d` and `st3d`, Matroska, and Opus channel mapping family 2. `@moq/watch` plays the picture and channels as they are.
 - **Disabled renditions.** An audio or video rendition with `enabled: false` has no new frames coming, and a player must not select it. A subscriber may still get audio retained from before the disable, as when it subscribed a moment earlier. Disabling a rendition in `@moq/publish`, as hiding video does, keeps it in the catalog this way rather than removing it, so it is a one-field update; a disabled video rendition encodes one black keyframe first, so a player that predates the field shows black instead of a frozen picture. The field is written only when false. The older video `stalled` field is no longer written, and readers ignore it. A muted `@moq/publish` microphone is not disabled: it stays enabled and sends nothing, ending each utterance with a discontinuity marker, so listeners stay subscribed and play the gap as intentional silence. An unmuted one does the same while its talker is silent.
@@ -141,6 +141,20 @@ requires moq-lite 07 at every hop. A reader can receive a cached image or
 one already in flight. To see the result of an action, request a refresh
 once it settles and check the sampling time on the broadcast clock. Request
 again if the image predates the action.
+
+To read one, `Thumbnail::select` (Rust `hang::catalog`) or
+`Catalog.Thumbnail.select` (`@moq/hang`) picks the smallest decodable image
+covering a pixel box, or the largest when none does. With no box, it picks
+the smallest. Open the rendition's track and read it with
+`hang::thumbnail::Consumer` or `@moq/hang`'s `Thumbnail.Consumer`, then drop
+it so the publisher stops sampling. A broadcast without a `thumbnail` section
+selects nothing and opens no subscription.
+
+In the browser, `@moq/watch`'s `Thumbnail.Source` does both for a `Broadcast`:
+it reads the latest available still each time `enabled` turns true and exposes
+it as a typed `Blob`. The watch demo shows a tile's still while idle and plays
+its video only while the tile is hovered, keyboard-focused, or tapped on a
+touch screen.
 
 ## Data tracks
 
@@ -244,11 +258,15 @@ timestamp alone, without rewriting the fragment. An untimed track's frames carry
 no timestamp, so their samples present at `tfdt`. A timed CMAF track declares the
 init segment's `mdhd` timescale, so the frame timestamp lands on a media tick.
 
-A Legacy, LOC, or raw video publisher can close the last frame's duration with an empty
-codec payload whose timestamp is that frame's exclusive end. Consumers treat it
-as metadata and never pass it to a decoder. This lets a group close immediately
-without waiting for the next frame. Audio has codec-defined durations, and CMAF
-carries sample durations directly, so neither needs per-group duration markers.
+On timed Legacy, LOC, and raw video tracks, finish the group at the exclusive
+end of its last picture. With moq-lite-07 or [moq-timestamp](/draft/moq-timestamp),
+readers can infer a missing duration while that picture is still buffered and
+known to be last in presentation order. A later end updates the timeline only.
+Older trailing empty codec payloads still decode if every frame precedes the
+next group. A marker at the next keyframe's time violates that rule and can
+cost a whole group. Retire those publishers before upgrading relays. Upgrade
+readers before sending timed ends over moq-transport, since an older reader
+may treat the end as an empty frame.
 Audio retains its separate terminal marker before codec drain packets, allowing
 consumers to discard encoder padding beyond the source endpoint. On a data
 track, a group of one object with no bytes marks a discontinuity. Every other

@@ -39,6 +39,17 @@ pub enum Mode {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
+	/// Programmatic collection settings for full and aggregate modes.
+	///
+	/// Call [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
+	/// on this field before starting the relay. A counter for the stats prefix
+	/// measures direct reads. For a mounted [`Self::roots`] view, register the
+	/// absolute path `<root>/<prefix>` separately. Each registration excludes
+	/// that subtree from ordinary reports on every tier.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub registry: moq_net::stats::Config,
+
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
 	/// Defaults to full when stats-enabled is true and off otherwise.
 	#[usage(long = "stats-mode", env = "MOQ_STATS_MODE", setting = "stats.mode", value_enum)]
@@ -122,6 +133,7 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
+			registry: Default::default(),
 			mode: None,
 			enabled: false,
 			prefix: ".stats".into(),
@@ -199,7 +211,7 @@ impl Config {
 	/// one unconditionally, keep the producer, and run any publisher on its driver. Fails on an
 	/// interval under 1 ms or an empty prefix.
 	pub(crate) fn build(
-		&self,
+		self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
 		if self.mode() == Mode::Off {
@@ -208,7 +220,7 @@ impl Config {
 		let prefix = self.prefix()?;
 		if self.mode() == Mode::Aggregate {
 			// Other nodes may publish stats even when this node only collects them.
-			let config = moq_net::stats::Config::new().with_exclude(prefix);
+			let config = self.registry.with_exclude(prefix);
 			return Ok((
 				moq_stats::Producer::from_registry(moq_net::stats::Registry::aggregate(config)),
 				None,
@@ -231,6 +243,7 @@ impl Config {
 		let roots = self.roots;
 		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
 		let mut config = moq_stats::produce::Config::new(origin)
+			.with_registry(self.registry)
 			.with_prefix(prefix)
 			.with_node(node)
 			.with_depth(depth)

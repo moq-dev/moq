@@ -123,9 +123,8 @@ pub struct Stats {
 
 	/// Total bytes sent over the connection, including retransmissions and overhead.
 	///
-	/// A transport that exposes a wire but has no byte count of its own, such as a WebSocket
-	/// where the platform cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
-	/// samples sees no bytes moved, which grades the same as an absent counter.
+	/// Both byte totals are `None` when the transport cannot measure them, even if it
+	/// reports credit stalls. A measured idle connection can report `Some(0)`.
 	///
 	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
 	/// diffs samples detects the reset only when the new count is lower, so one interval can
@@ -243,6 +242,8 @@ impl From<&Stats> for Estimate {
 /// the stats sample) is relayed through the driver.
 #[derive(Clone)]
 pub struct Session {
+	#[cfg(feature = "_relay")]
+	observation: Option<Arc<crate::stats::Observation>>,
 	/// Handle side to driver: `Some` once [`abort`](Self::abort) or
 	/// [`close`](Self::close) ran; the channel closing (the last handle
 	/// dropping) is the implicit Cancel, unless a drain was already requested.
@@ -412,6 +413,55 @@ impl Session {
 	/// each new session's.
 	pub fn viewers(&self) -> bandwidth::Viewers {
 		self.viewers.with_estimate(self.recv_bandwidth.clone())
+	}
+
+	/// Notify the relay when the scope issued to this peer changes.
+	#[cfg(feature = "_relay")]
+	pub fn observe(&self, id: u64, changes: crate::stats::Changes) {
+		if let Some(observation) = &self.observation {
+			let _ = observation.id.set(id);
+		}
+		self.link.observe(changes);
+	}
+
+	/// Absolute paths with accepted egress subscriptions on this connection.
+	#[cfg(feature = "_relay")]
+	pub fn subscriptions(&self) -> Vec<crate::Path> {
+		self.observation
+			.as_ref()
+			.map(|observation| observation.subscriptions())
+			.unwrap_or_default()
+	}
+
+	/// Current session-wide grant, or `None` when only the origins enforce the admission.
+	#[cfg(feature = "_relay")]
+	pub fn scope(&self) -> Option<auth::Grant> {
+		self.link.scope()
+	}
+
+	/// Ask the driver for one new sample without retaining a session handle.
+	#[cfg(feature = "_relay")]
+	pub fn sample(&self) -> impl Future<Output = Option<Stats>> + Send + 'static + use<> {
+		let stats = self.stats.clone();
+		let closed = self.closed.clone();
+		let unrouted = self.datagrams_unrouted.clone();
+		let before = self.stats().at;
+		kio::wait(move |waiter| {
+			if poll_ended(&closed, waiter, |_| ()).is_ready() {
+				return Poll::Ready(None);
+			}
+			let state = ready!(stats.poll(waiter, |state| {
+				if state.sample.at != before || !state.demanded {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			}));
+			Poll::Ready(Some(Stats {
+				datagrams_unrouted: unrouted.as_ref().map(|count| count.load(Ordering::Relaxed)),
+				..state.sample
+			}))
+		})
 	}
 
 	/// Returns a snapshot of the current connection statistics.
@@ -810,6 +860,8 @@ impl Session {
 		};
 
 		let session = Self {
+			#[cfg(feature = "_relay")]
+			observation: context.observation.clone(),
 			close,
 			closed: closed_consumer,
 			stats,
@@ -996,7 +1048,13 @@ impl Supervisor {
 			Poll::Ready(err) => match err.close_kind() {
 				// The transport only knows this side closed it, so the reason is ours.
 				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
-				_ => return Poll::Ready(self.version.transport_error(err)),
+				_ => {
+					return Poll::Ready(self.version.transport_error_with(err, |err| {
+						if self.version.is_lite() && !self.session.closing().is_local() {
+							tracing::warn!(%err, "session transport error");
+						}
+					}));
+				}
 			},
 			// A peer that is gone may never let a transport confirm a close, so a close this
 			// side sent, by a handle or the protocol, ends the session after three round trips
@@ -1320,11 +1378,12 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::I
 	// Metrics first: a transport that polls its byte counts refreshes its wire while reading them.
 	let metrics = session.metrics();
 	let wire = session.wire();
+	let bytes = wire.as_ref().filter(|wire| wire.counts_bytes());
 	Stats {
 		rtt: metrics.rtt(),
 		estimated_send_rate: metrics.estimated_send_rate(),
-		bytes_sent: wire.as_ref().map(crate::transport::Wire::sent_bytes),
-		bytes_received: wire.as_ref().map(crate::transport::Wire::received_bytes),
+		bytes_sent: bytes.map(crate::transport::Wire::sent_bytes),
+		bytes_received: bytes.map(crate::transport::Wire::received_bytes),
 		bytes_lost: metrics.bytes_lost(),
 		packets_sent: metrics.packets_sent(),
 		packets_received: metrics.packets_received(),
@@ -1358,7 +1417,10 @@ struct WithdrawalState {
 
 impl Withdrawal {
 	pub(crate) fn begin(&self) {
-		self.0.lock().closing = true;
+		let mut state = self.0.lock();
+		if !state.closing {
+			state.closing = true;
+		}
 	}
 
 	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {

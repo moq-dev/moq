@@ -140,7 +140,13 @@ impl Client {
 
 		let target = match url.scheme() {
 			// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
-			"unix" => url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned(),
+			"unix" => {
+				let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
+				if !target.is_empty() && !target.starts_with('/') {
+					target.insert(0, '/');
+				}
+				target
+			}
 			// A trailing `?` parses as an empty query, which is not a query: appending it
 			// would spell one target two ways.
 			_ => match url.query().filter(|query| !query.is_empty()) {
@@ -149,7 +155,7 @@ impl Client {
 			},
 		};
 
-		(!target.is_empty()).then_some(target)
+		(!target.is_empty()).then(|| lite::encode_target(target))
 	}
 
 	/// The URI authority our SETUP carries, which a raw-QUIC `moqt://` client must send
@@ -326,11 +332,17 @@ impl Client {
 		&self,
 		peer_node: crate::Hop,
 		allocator: &crate::bandwidth::Allocator,
+		session: &Transport,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
 			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
-		let egress = self.stats.clone().with_audience(allocator.audience());
+		let egress = self
+			.stats
+			.clone()
+			.with_audience(allocator.audience())
+			.with_wire(session.wire())
+			.with_peer_acks(session.peer_acks());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
@@ -352,7 +364,7 @@ impl Client {
 		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
-		let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+		let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -371,6 +383,7 @@ impl Client {
 				node: None,
 				// Older versions carry the credential in the URL query instead.
 				token: self.setup_token.clone().filter(|_| version.has_auth()),
+				track_resync: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}
@@ -474,7 +487,7 @@ impl Client {
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
 				let allocator = self.allocator();
-				let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+				let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.

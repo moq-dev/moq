@@ -17,7 +17,7 @@ rs/moq-ffi/src/bench.rs 3
 rs/moq-ffi/src/video.rs 1
 rs/moq-hls/src/export/mod.rs 1
 rs/moq-hls/src/export/renditions.rs 1
-rs/moq-hls/src/server/mod.rs 2
+rs/moq-hls/src/server/mod.rs 1
 rs/moq-mux/src/source.rs 1
 rs/moq-relay/src/cluster.rs 1
 rs/moq-relay/src/listener/idle.rs 2

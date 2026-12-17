@@ -54,11 +54,9 @@ impl AsyncRead for Receive {
 			return Poll::Ready(Ok(()));
 		}
 		let this = &mut *self;
-		let waiter = this.park.hold(cx);
 		let current = this.bucket.as_ref().map(|bucket| bucket.cap);
 		let mut cap = current;
-		// Reporting a change does not park the waiter for the next one.
-		while let Poll::Ready(next) = this.limit.poll_changed(waiter) {
+		while let Poll::Ready(next) = this.park.poll(cx, |waiter| this.limit.poll_changed(waiter)) {
 			cap = next;
 		}
 		if cap != current {

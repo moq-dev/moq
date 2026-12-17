@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
 - A listener with no loaded certificate logs a handshake its resolver declines at debug instead of warning.
 - `connect::Target`'s `Debug` omits userinfo, queries, and paths from dial URLs except for Unix socket paths, which identify the socket.
+- The `jemalloc` feature uses tikv-jemallocator 0.8. A binary that depends on `tikv-jemallocator` itself must move to 0.8 too, since both majors link `jemalloc`; or install `moq_tokio::jemalloc::Allocator` instead.
 
 ### Deprecated
 

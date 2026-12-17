@@ -1388,8 +1388,9 @@ async fn unlaced_block_duration_does_not_use_track_default() {
 			let frame = hang::container::Frame::decode(frame.payload).unwrap();
 			last = Some((frame.timestamp.as_micros().unwrap(), frame.payload.len()));
 		}
+		assert_eq!(group.end(), Some(80_000));
 	}
-	assert_eq!(last, Some((80_000, 0)));
+	assert_eq!(last, Some((40_000, 5)));
 }
 
 /// The SPS outranks the Colour element, which still fills what the SPS leaves unsaid: here the

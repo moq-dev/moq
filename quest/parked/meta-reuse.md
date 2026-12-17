@@ -38,7 +38,7 @@ group, with no gap or repeat. A reader joining while the payload copy covers
 only part of its range is served from both. [moq-dev/moq#8882](https://github.com/moq-dev/moq/pull/8882)
 found this cross-copy splice the expensive part of metadata serving and
 dropped mode switching in place; the 2026-11-16 decision in
-[route-health](/quest/m3/route-health/README.md) keeps the two subscriptions
+[route-health](/quest/0.22.x/route-health/README.md) keeps the two subscriptions
 separate for that reason. Reuse the logical-track splice the origin front
 already does across route switches (`rs/moq-net/src/model/resume.rs`,
 checked by `/verify-resume`) rather than a second machine, and extend that
@@ -53,4 +53,4 @@ for this case, so the behavior is stated.
 
 ## Related
 
-- [Route health](/quest/m3/route-health/README.md) - the metadata standby that creates mixed demand
+- [Route health](/quest/0.22.x/route-health/README.md) - the metadata standby that creates mixed demand

@@ -29,7 +29,7 @@ tracking since PR #3345 and closes with this.
   Playwright has a worker `MediaStreamTrackProcessor` or transfers a
   `MediaStreamTrack`; the harness's capability probe already reports the path
   taken, and the fixture must take it.
-- Safari publishers then pace from `getStats()`'s `estimatedSendRate`, which Safari 26.4 still reports as null, so they hold their rate until WebKit fills it (decided 2026-11-07 in [Browser publishers adapt to their send estimate](/quest/m3/probe/browser-send-estimate.md)). Check the `return_object_property_estimatedSendRate` entry under `api.WebTransport.getStats` in browser-compat-data, or a Safari publisher's `Reservation.rate`, and record which.
+- Safari publishers then pace from `getStats()`'s `estimatedSendRate`, which Safari 26.4 still reports as null, so they hold their rate until WebKit fills it (decided 2026-11-07 in [Browser publishers adapt to their send estimate](/quest/parked/probe/browser-send-estimate.md)). Check the `return_object_property_estimatedSendRate` entry under `api.WebTransport.getStats` in browser-compat-data, or a Safari publisher's `Reservation.rate`, and record which.
 - Update `doc/lib/js/index.md`.
 - `isWebTransportUserAgentSupported` in `js/net/src/connection/browser.ts`
   refuses WebKit and iOS unconditionally and parses no Safari or iOS version;
@@ -42,7 +42,3 @@ tracking since PR #3345 and closes with this.
 ## Closes
 
 - [#2388](https://github.com/moq-dev/moq/issues/2388) - close this issue when the quest finishes
-
-## Related
-
-- [macOS browser lane](/quest/0.22.0/macos-browser-lane.md) - the nightly lane that drives Safari through safaridriver; the Safari publisher joins it

@@ -638,6 +638,7 @@ async fn an_mtls_client_authenticates_without_a_token() {
 /// Runs one real session through io_uring workers running `congestion` and returns
 /// every qlog record they wrote, each checked to be JSON on a line of its own.
 async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) -> Vec<serde_json::Value> {
+	kio::clock::host_time(); // real QUIC sockets and io_uring workers
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let traces = dir.path().join("qlog");

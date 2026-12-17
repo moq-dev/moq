@@ -1,0 +1,23 @@
+# [S] Clear the workspace simulation sweep findings
+
+## Goal
+
+Once every subsystem simulation finding in this epic lands, the full workspace `just rs sweep` passes under fresh random and PCT seeds with `KIO_SIM_PROBE=1`, unblocking the metamorphic cache and cluster fault schedule oracles.
+
+## Plan
+
+All 11 child quests in this epic stem from [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648) (`sim-adversarial-sweep.md`), where the maintainer chose to land the widened Nightly sweep failing loudly and track each remaining subsystem failure in parallel rather than quarantining tests. PR #11648 already resolved the earlier `cluster_drain`, `goaway`, `drain`, `goaway_cluster`, `session_close`, `a_request_stream_goaway_leaves_the_session_up`, and `fetch_fanout` failures in its own validation, so these 11 children cover all remaining sweep findings.
+
+Shared replay recipe for every child quest:
+- Prefix `just rs test --workspace --exclude moq-gst --features moq-net/async,moq-relay/test-support -E "test(<name>)"` with `KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random KIO_SIM_SEED=1` (or the schedule and seed noted in the child; `run_seeded` cases supply their own seed).
+- Keep every test enabled, minimize each failing schedule, retain a regression test for the violated invariant, and verify under both `random` and `pct` schedules with `KIO_SIM_PROBE=1`.
+
+Final verification task (runs after all 11 child quests finish):
+- Run the full `just rs sweep` with fresh `random` and `pct` seeds (`KIO_SIM_PROBE=1`) and confirm zero failures in both passes.
+- Update `/quest/0.22.0/sim-metamorphic-cache.md` and `/quest/0.22.0/cluster-fault-schedules.md` to clear any `#12057` waits added by PR #11648 (do not edit those two files before PR #11648 merges).
+
+Public API: none. Wire: none.
+
+## Closes
+
+- [#12057](https://github.com/moq-dev/moq/issues/12057)

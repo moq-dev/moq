@@ -1,34 +1,33 @@
-# [S] Verify the B2 Rust cache
+# [S] Verify the shared R2 Rust cache
 
 ## Goal
 
-Confirm the B2 Rust cache earns its keep for the hosted Nightly jobs on
-`main` (Linux, macOS and Windows), and record the numbers in the PR that
-closes this:
+Confirm Kixel Quest's shared Cloudflare R2 `mbx-public` Rust cache (after
+[kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144) moves it off
+Backblaze B2 and re-enables conditional writes) earns its keep for the hosted
+Nightly jobs on `main` (Linux, macOS and Windows), and record the numbers in the
+PR that closes this:
 
 - Nightly's Linux, macOS and Windows jobs hit what the previous Nightly
   wrote, and Windows keeps the hit rate it reached on 2026-11-14 once the
   download budget stopped binding.
-- Restore plus build time on B2 (`us-east-005`) against the same jobs' last
-  R2 runs (WNAM), and against the 150-210s Actions restore of the ~6 GB store
-  the cache replaced, from the same commit where a quiet day gives one.
-- Each object expires 30 days after upload (the retired `mbx-moq-dev`'s
-  `infra/mbx/lifecycle.json`; read the shared bucket's own rule from
-  kixel.quest), so a crate no hosted job builds in that window stays cold for
-  the next hosted job. Count how often a Nightly job pays that rebuild, including when
-  `Cargo.lock` changed more than 8 times since the previous Nightly (see
-  Plan).
-- The bucket's size and monthly download bytes after its first 30 days,
-  against B2's free egress (3x stored bytes, then $0.01/GB), so the cost
-  once the Flamethrower credits end (about 2027-11-17) is known before then.
-- How many reads B2 throttles with `503 SlowDown` per Nightly, and whether
-  the prefetches and action lookups that fail after retries cost hits (see
-  Plan).
+- Restore plus build time on shared R2 `mbx-public` against the earlier B2
+  runs, and against the 150-210s Actions restore of the ~6 GB store the cache
+  replaced, from the same commit where a quiet day gives one.
+- Read the shared bucket's lifecycle/expiry rule from `kixel-ai/quest` and
+  count how often a Nightly job pays a rebuild for expired objects or when
+  `Cargo.lock` changed more than 8 times since the previous Nightly (see Plan),
+  noting whether expiry waves like 2026-11-13's reappear once conditional
+  writes are re-enabled.
+- Confirm B2's `503 SlowDown` throttling and manifest-overwrite losses are
+  gone on R2 with conditional writes re-enabled (no separate B2 egress/503
+  verification needed).
+- The shared bucket's size and monthly Class A/B operations after its first 30
+  days on R2 (egress is free on R2).
 
 Use scheduled Nightly runs on `main` only (`gh run list --workflow
 nightly.yml --branch main --event schedule`), never a dispatch on a branch.
-The bucket starts empty, so count only Nightlies after the first that ran
-on B2.
+Count Nightlies after `mbx-public` cuts over to R2.
 
 ## Plan
 
@@ -67,10 +66,17 @@ verbatim with its own runtime identifiers, followed by the `(Written by
 
 Changed 2026-12-10 ([moq-dev/moq#11281](https://github.com/moq-dev/moq/pull/11281)): hosted jobs
 now trade their OIDC token for Kixel Quest's shared public bucket
-(`mbx-public`, same per-platform namespaces) instead of `mbx-moq-dev`, so
-count Nightlies only from the first scheduled one on it, and read the bucket's
-size and download bytes from kixel.quest's account rather than moq's B2
-console. The throttling and hit-rate questions below carry over unchanged.
+(`mbx-public`, same per-platform namespaces) instead of `mbx-moq-dev`.
+
+Decided 2026-12-15 (maintainer, triage of [moq-dev/moq#12085](https://github.com/moq-dev/moq/issues/12085)):
+✅ leave Backblaze B2 strictly for `moq.pro` storage and move `mbx-public`
+onto Cloudflare R2 with conditional writes re-enabled
+([kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144)). Skip
+duplicating B2 egress/503 verification and verify the shared R2 `mbx-public`
+cache once `#2144` lands; on R2 egress is free while Class A/B operations are
+billed, so request counts matter again (superseding the 2026-11-23 B2 note).
+When posting the `jdx/mr-boxington#950` follow-up above, note the remote moved
+to shared R2 `mbx-public` if not already posted.
 
 Decided 2026-10-22 (maintainer): narrowed to hosted jobs. Since
 [#6040](https://github.com/moq-dev/moq/pull/6040) the merge queue runs on a
@@ -86,7 +92,7 @@ Nightly is the only hosted writer for Windows and macOS, so after more than 8
 (maintainer): accept that, and count it under the rebuild item in the Goal
 before asking upstream for a deeper lookback.
 
-What R2 settled, for reading the B2 numbers:
+What the earlier R2 baseline settled:
 
 - Windows missed about 90% of looked-up keys until
   [#8631](https://github.com/moq-dev/moq/pull/8631) raised mbx's download
@@ -102,20 +108,29 @@ What R2 settled, for reading the B2 numbers:
   near 0, but hits stayed inside each job's depth-1 range while the 5 GiB
   budget bound. Still open: whether full history now raises hits above the
   depth-1 range. Writers keep full history either way:
-  `.github/actions/rust-cache/action.yml` refuses a shallow writer, since full
+  `kixel-ai/quest`'s `setup-mbx` action refuses a shallow writer, since full
   history seeds a new lockfile's manifest for every later job. Measure that
   value by later jobs' hits on a lockfile's first manifest, not the writer's
   own hits; only read-only jobs could go back to `fetch-depth: 1` (found
   re-reviewing [moq-dev/moq#9753](https://github.com/moq-dev/moq/pull/9753)).
-- A refused conditional put never refreshed an object on R2. B2 runs with
-  `MBX_REMOTE_S3_CONDITIONAL_WRITES=off`, so a writer that re-uploads an
-  object B2 still holds writes a new version and restarts its 30 days, while
-  a restore refreshes nothing. Note whether expiry waves like 2026-11-13's
-  still appear.
+- A refused conditional put never refreshed an object on R2. On B2,
+  `MBX_REMOTE_S3_CONDITIONAL_WRITES=off` caused writers to overwrite and
+  restart objects' 30-day clocks (at the cost of lost manifest updates). Once
+  [kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144) re-enables
+  conditional writes on R2, note whether expiry waves like 2026-11-13's
+  reappear.
 
-Size and download bytes come from the B2 console's Reports page, read
-through the maintainer's agent Chrome.
+Size and Class A/B operation counts come from the Cloudflare R2 dashboard in
+Kixel Quest's account, read through the maintainer's agent Chrome.
+
+## Waiting
+
+- kixel-ai/quest: [kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144)
+  moves `mbx-public` from Backblaze B2 onto Cloudflare R2 and re-enables
+  conditional writes; check once `#2144` is closed and 30 days of scheduled
+  Nightlies on `main` have run against the R2-backed `mbx-public` bucket (so
+  both warm hit rates and 30-day R2 size and Class A/B operation counts exist).
 
 ## Required
 
-- [R2's Rust cache is torn down](/quest/0.22.0/ci/mbx-b2.md) - lands only once a scheduled Nightly hits B2
+- [R2's Rust cache is torn down](/quest/0.22.0/ci/mbx-b2.md) - retires the old per-repo `mbx-moq-dev` R2 bucket and secrets

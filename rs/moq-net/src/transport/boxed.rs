@@ -21,8 +21,6 @@ use super::{Address, CloseKind, Limits, LimitsError, Liveness, Probe, ReceiveWin
 #[derive(Clone)]
 pub(crate) struct Session {
 	inner: Arc<Shared<dyn ErasedSession>>,
-	/// Shared by every clone, so whichever task closes the transport first says why.
-	closing: std::sync::Arc<crate::session::Closing>,
 	/// Shared by every clone, so each task counts the subscriptions and fetches it carries.
 	work: crate::session::Work,
 	/// Shared by every clone, so every open waits for the peer's stream credit in one line.
@@ -32,6 +30,7 @@ pub(crate) struct Session {
 impl Session {
 	pub(crate) fn new<S: poll::Boxable>(session: S) -> Self {
 		let inner: Arc<Shared<dyn ErasedSession>> = Arc::new(Shared {
+			closing: Default::default(),
 			paused: AtomicU64::new(0),
 			slots: Mutex::default(),
 			liveness: OnceLock::new(),
@@ -40,7 +39,6 @@ impl Session {
 		Self {
 			opens: Default::default(),
 			inner,
-			closing: Default::default(),
 			work: Default::default(),
 		}
 	}
@@ -146,9 +144,14 @@ impl Session {
 		watch.as_ref()
 	}
 
+	/// Observe control faults without keeping the session alive.
+	pub(crate) fn control_log(&self) -> ControlLog {
+		ControlLog(Some(self.budget()))
+	}
+
 	/// How this side closed the transport.
 	pub(crate) fn closing(&self) -> &std::sync::Arc<crate::session::Closing> {
-		&self.closing
+		&self.inner.closing
 	}
 
 	/// Resolve once the session is ending: this side closed the transport, or it closed.
@@ -156,7 +159,7 @@ impl Session {
 	/// Unlike `poll_closed`, which a backend holds until its close is on the wire, this sees a
 	/// local close the moment it is sent.
 	pub(crate) fn poll_ending(&self, waiter: &kio::Waiter) -> Poll<()> {
-		if self.closing.is_sent() {
+		if self.inner.closing.is_sent() {
 			return Poll::Ready(());
 		}
 		poll::Session::poll_closed(self, waiter).map(|_| ())
@@ -169,13 +172,30 @@ impl Session {
 
 	/// Close with `code` over `cause`, this side's reason for ending the session.
 	pub(crate) fn abort(&self, cause: &crate::Error, code: u32, reason: &str) {
-		self.closing.sent(code, Some(cause));
+		self.inner.closing.sent(code, Some(cause));
 		self.inner.session.close(code, reason);
+	}
+}
+
+/// Only Lite control streams report individual faults. The supervisor reports a
+/// failed connection once, however many streams it wakes.
+#[derive(Clone, Default)]
+pub(crate) struct ControlLog(Option<Budget>);
+
+impl ControlLog {
+	pub(crate) fn report(&self, err: &impl super::Error) {
+		if let Some(session) = self.0.as_ref().and_then(Weak::upgrade)
+			&& !session.closing.is_sent()
+			&& session.session.poll_closed(&kio::Waiter::noop()).is_pending()
+		{
+			tracing::warn!(%err, "control stream transport error");
+		}
 	}
 }
 
 /// A boxed transport and the receive credit its paused streams hold.
 pub(super) struct Shared<S: ?Sized> {
+	closing: Arc<crate::session::Closing>,
 	/// The connection credit held by streams this session stopped reading to pace a group's
 	/// writer, at most half the connection window; see [`ReceiveWindow`].
 	paused: AtomicU64,
@@ -491,11 +511,6 @@ impl SendStream {
 	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
 	pub(crate) fn held(&self) -> bool {
 		self.read(|held| held.floor.is_some())
-	}
-
-	/// Whether the peer acknowledged everything written so far.
-	pub(crate) fn acknowledged(&self) -> bool {
-		self.read(Held::acknowledged)
 	}
 
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
@@ -886,6 +901,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn wire(&self) -> Option<Wire>;
 	fn probe(&self) -> Option<Probe>;
 	fn receive_window(&self) -> Option<ReceiveWindow>;
+	fn peer_acks(&self) -> bool;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
 	fn probes(&self) -> bool;
@@ -1034,6 +1050,10 @@ impl<S: poll::Boxable> ErasedSession for S {
 
 	fn receive_window(&self) -> Option<ReceiveWindow> {
 		poll::Session::receive_window(self)
+	}
+
+	fn peer_acks(&self) -> bool {
+		poll::Session::peer_acks(self)
 	}
 
 	fn reliable_reset(&self) -> bool {
@@ -1327,7 +1347,7 @@ impl poll::Session for Session {
 	}
 
 	fn close(&self, code: u32, reason: &str) {
-		self.closing.sent(code, None);
+		self.inner.closing.sent(code, None);
 		self.inner.session.close(code, reason)
 	}
 
@@ -1349,6 +1369,10 @@ impl poll::Session for Session {
 
 	fn receive_window(&self) -> Option<ReceiveWindow> {
 		self.inner.session.receive_window()
+	}
+
+	fn peer_acks(&self) -> bool {
+		self.inner.session.peer_acks()
 	}
 
 	fn reliable_reset(&self) -> bool {

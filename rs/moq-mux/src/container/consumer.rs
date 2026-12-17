@@ -1033,12 +1033,7 @@ impl<F: Container> Consumer<F> {
 						}
 						// A group its producer finished whole presents up to its end, which can pass
 						// what its frames reach when they carry no duration.
-						let whole = group
-							.group
-							.end()
-							.zip(group.group.timescale())
-							.and_then(|(end, scale)| Timestamp::new(end, scale).ok())
-							.and_then(time);
+						let whole = group.presentation.end(&group.group).and_then(time);
 						if let Some(end) = group.max_end.max(whole) {
 							self.presented_end = Some(end);
 							// Frames it carried say where its last picture ends: exactly when a duration
@@ -1620,7 +1615,7 @@ struct GroupBuffer<F: Container> {
 	min_timestamp: Option<Timestamp>,
 
 	// The maximum timestamp in the group.
-	max_timestamp: Option<Timestamp>,
+	presentation: super::Presentation,
 
 	// The furthest presentation point reached so far, i.e. max(timestamp + duration).
 	// Equals the max timestamp when the container carries no per-frame duration.
@@ -1638,7 +1633,7 @@ enum Content {
 	/// since it has no timestamp of its own.
 	Bare { ended: bool },
 	/// A decodable (non-marker) frame was buffered.
-	Media,
+	Media { untimed_tail: bool },
 }
 
 impl<F: Container> GroupBuffer<F> {
@@ -1651,7 +1646,7 @@ impl<F: Container> GroupBuffer<F> {
 			buffered: VecDeque::new(),
 			markers: VecDeque::new(),
 			delivered: 0,
-			max_timestamp: None,
+			presentation: Default::default(),
 			min_timestamp: None,
 			max_end: None,
 			memory,
@@ -1735,7 +1730,20 @@ impl<F: Container> GroupBuffer<F> {
 		// the tail behind a malformed frame must not hide that frame.
 		let wire = match ready!(self.group.poll_read_frame(waiter)) {
 			Ok(Some(wire)) => wire,
-			Ok(None) => return Poll::Ready(Ok(false)),
+			Ok(None) => {
+				// Report a late end to streaming exporters, even after the picture was delivered.
+				if let Content::Media { untimed_tail: true } = self.content
+					&& let Some(end) = self.presentation.end(&self.group)
+					&& let Some(at) = time(end)
+					&& Some(at) > self.max_end
+				{
+					self.note_end(at);
+					self.markers.push_back((self.index, end));
+					self.charge(MARKER_COST);
+					return Poll::Ready(Ok(true));
+				}
+				return Poll::Ready(Ok(false));
+			}
 			Err(err) if self.poll_aborted(waiter) => return Poll::Ready(Err(Failure::Lost(err.into()))),
 			Err(err) => return Poll::Ready(Err(Failure::Decode(err.into()))),
 		};
@@ -1748,7 +1756,7 @@ impl<F: Container> GroupBuffer<F> {
 		if format.kind() == super::Kind::Data {
 			// A data track's marker is one object with no bytes, alone in its group.
 			match (&self.content, frames.is_empty()) {
-				(Content::Bare { .. }, _) | (Content::Media, true) => {
+				(Content::Bare { .. }, _) | (Content::Media { .. }, true) => {
 					let err = moq_net::Error::Decode(moq_net::DecodeError::ExpectedEnd).into();
 					return Poll::Ready(Err(Failure::Decode(err)));
 				}
@@ -1765,6 +1773,9 @@ impl<F: Container> GroupBuffer<F> {
 		let unscaled = || Failure::Decode(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		for mut frame in frames {
 			if let Some(bound) = format.end(&frame) {
+				if let Content::Media { untimed_tail } = &mut self.content {
+					*untimed_tail = false;
+				}
 				let end = time(bound).ok_or_else(unscaled)?;
 				self.note_end(end);
 				self.markers.push_back((self.index, bound));
@@ -1783,10 +1794,7 @@ impl<F: Container> GroupBuffer<F> {
 				_ => frame.timestamp,
 			});
 
-			self.max_timestamp = Some(match self.max_timestamp {
-				Some(existing) if existing > frame.timestamp => existing,
-				_ => frame.timestamp,
-			});
+			self.presentation.observe(format, &frame);
 
 			// Furthest presentation point, in wall-clock terms so timestamp and
 			// duration can be at different scales without extra conversions. A frame
@@ -1800,7 +1808,11 @@ impl<F: Container> GroupBuffer<F> {
 			// the container's flag otherwise so CMAF mid-group keyframes survive.
 			frame.keyframe = frame.keyframe || self.index == 0;
 			self.index += 1;
-			self.content = Content::Media;
+			self.content = Content::Media {
+				untimed_tail: format.kind() == super::Kind::Video
+					&& frame.duration.is_none()
+					&& self.presentation.highest == Some(frame.timestamp),
+			};
 
 			let cost = frame_cost(&frame);
 			views += frame.payload.len();
@@ -1858,7 +1870,7 @@ impl<F: Container> GroupBuffer<F> {
 		// Keep reading more frames just to advance the max timestamp.
 		let looked = self.look_all(waiter, format);
 
-		if let Some(max) = self.max_timestamp {
+		if let Some(max) = self.presentation.highest {
 			return Poll::Ready(Some(max));
 		}
 		// Frames left unread behind a full max buffer may still carry one.
@@ -3565,7 +3577,7 @@ mod tests {
 				&mut group.writer(),
 				&[
 					frame(start, Bytes::from_static(&[1])),
-					frame(start + 33_000, Bytes::new()),
+					frame(start + 32_999, Bytes::new()),
 				],
 			)
 			.unwrap();
@@ -6205,7 +6217,7 @@ mod tests {
 		finisher.await.unwrap();
 	}
 	#[kio::test]
-	async fn live_duration_marker_follows_an_immediately_delivered_frame() {
+	async fn live_group_end_follows_an_immediately_delivered_frame() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let mut consumer = Consumer::new(track.subscribe(None), Wire::legacy(crate::container::Kind::Video));
 		let mut group = Lazy::new(&track);
@@ -6227,7 +6239,7 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(frame.timestamp, ts(0));
-		write_marker(&mut group, ts(15_000));
+		group.finish_at(15_000).unwrap();
 		let event = kio::wait(|waiter| consumer.poll_event(waiter)).await.unwrap();
 		assert!(matches!(event, Some(Event::FrameEnd { end, opens: false }) if end == ts(15_000)));
 	}

@@ -8,7 +8,7 @@ Non-goals: duplicating `swole test`'s runner/sandbox/caching logic inside `moq`;
 
 ## Plan
 
-Promoted out of [adopt-swole-runner](/quest/0.22.0/dev-loops/adopt-swole-runner.md) so `moq` adopts `swole test` immediately once its remaining upstream prerequisites land in `kixel-ai/swole`:
+Promoted out of adopt-swole-runner (fast linker settled on `rust-lld` in [moq-dev/moq#11624](https://github.com/moq-dev/moq/pull/11624)) so `moq` adopts `swole test` immediately once its remaining upstream prerequisites land in `kixel-ai/swole`:
 
 - [elf-digest](https://github.com/kixel-ai/swole/blob/main/quest/m1/test/elf-digest.md) (loaded-ELF segment digests excluding non-loaded debuginfo/host paths so `mbx-cache` keys share cleanly across worktrees and hosts),
 - [build-profile](https://github.com/kixel-ai/swole/blob/main/quest/m1/test/build-profile.md) (default `line-tables-only` debuginfo and debugless `build-override` aligned with Cargo profile flags),
@@ -33,6 +33,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Dogfood vango on kixel-net and moq-net pure sync tests](/quest/parked/dogfood-vango-sync-tests.md) - long-term `vango test` successor
 - [moq-dev/moq#11255](https://github.com/moq-dev/moq/pull/11255) - open PR inheriting runner remote `mbx` cache on self-hosted Linux

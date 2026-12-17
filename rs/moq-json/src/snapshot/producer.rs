@@ -81,9 +81,9 @@ impl<T: Serialize> Producer<T> {
 	/// A join wants one once the open group's deltas outweigh the track's
 	/// [`refresh`](moq_net::track::Info::refresh) ratio times its snapshot (see
 	/// [`Demand::wanted`](moq_net::track::Demand::wanted)). It is a soft trigger: that joiner still
-	/// reads the cached group, then the new one. The snapshot carries the newest timestamp written,
-	/// where its group starts; while that is the newest group's own start, the refresh waits for a
-	/// later update, since two groups never share a start. Nothing happens before the first update,
+	/// reads the cached group, then the new one. The snapshot starts one tick after the newest
+	/// timed edit, or at the newest scale-less key. While the edit is at the group's own start,
+	/// the refresh waits for a later one. Nothing happens before the first update,
 	/// or on a track without a ratio.
 	///
 	/// The producer has no runtime of its own, so the owner drives this: loop on it, or select on it

@@ -117,7 +117,7 @@ fn sequences(arrivals: &Arrivals) -> Vec<u64> {
 /// the client's datagrams and `down` the server's, on a fresh simulator seeded with `seed`.
 fn run(version: &str, seed: u64, up: Path, down: Path) -> (Arrivals, Network) {
 	let version: Version = version.parse().unwrap();
-	kio::clock::sim::run(async move {
+	kio::clock::sim::run_seeded(seed, async move {
 		let network = Network::new(seed);
 		network.path(CLIENT, SERVER, |path| *path = up);
 		network.path(SERVER, CLIENT, |path| *path = down);

@@ -96,6 +96,7 @@
 //! instant.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in the scale arithmetic's
 // proof (`model/time.rs`). Only Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
@@ -117,6 +118,7 @@ mod auth;
 #[cfg(feature = "async")]
 mod client;
 mod coding;
+mod dial;
 #[cfg(feature = "async")]
 mod discovery;
 #[cfg(feature = "async")]
@@ -168,6 +170,7 @@ pub mod transport;
 #[cfg(feature = "async")]
 pub use client::*;
 pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
+pub use dial::DialPolicy;
 #[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;

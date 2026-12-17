@@ -2,6 +2,12 @@ use super::*;
 use crate::frame::Frame;
 
 #[test]
+fn consumer_is_unwind_safe() {
+	fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	assert_unwind_safe::<Consumer>();
+}
+
+#[test]
 fn max_hops_caps_at_the_wire_bound() {
 	assert_eq!(Config::default().max_hops.get(), MAX_HOPS);
 	for (max, effective) in [(1, 1), (6, 6), (32, 32), (33, 32), (usize::MAX, 32)] {
@@ -160,10 +166,10 @@ async fn a_finished_logical_track_does_not_warn() {
 
 		let routes = crate::model::resume::Producer::new();
 		routes.serve(source.consume());
-		let request = track::Request::new(broadcast, "catalog.json");
+		let request = track::RouteRequest::new(broadcast, "catalog.json", routes.consume());
 		let consumer = request.consume();
 		let weak = request.weak();
-		let accepted = request.routes(routes.consume()).accept(None);
+		let accepted = request.accept(track::Info::default());
 		let mut io = TrackIo {
 			ready: crate::util::QueueWake::new("catalog.json".into(), kio::Queue::new()),
 			park: Default::default(),
@@ -2426,6 +2432,8 @@ async fn follow_ranks_claims_after_sync() {
 		);
 		assert!(winner.poll_requested(&waiter).is_pending());
 		drop(snapshot);
+		// Sync can arrive between a fetch polling availability and checking for a miss.
+		assert!(following.poll_synced(&waiter).is_pending());
 		let resolved = serve_through(winner, "pipe/u/job", async {
 			Ok(following.available().await?.unwrap())
 		})
@@ -3263,6 +3271,7 @@ async fn listed(tracks: &mut broadcast::Tracks) -> String {
 		Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => format!("-{}", named(kind, name)),
 		Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => format!("~{}", named(kind, name)),
 		Ok(Some(broadcast::TracksEvent::Synced)) => "synced".into(),
+		Ok(Some(broadcast::TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(None) => "end".into(),
 		Err(err) => format!("error: {err}"),
 	}
@@ -3331,6 +3340,13 @@ async fn a_front_forwards_the_finishes_before_its_source_closed() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_ends_its_listing_with_its_sources() {
+	for failure in [None, Some(Error::Stream(crate::StreamError::Unroutable))] {
+		listing_withdrawal(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_withdrawal(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3343,7 +3359,10 @@ async fn a_front_ends_its_listing_with_its_sources() {
 	assert_eq!(listed(&mut tracks).await, "+video");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	lister.end();
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
 	assert!(
 		tracks.poll_next(&kio::Waiter::noop()).is_pending(),
@@ -3360,6 +3379,17 @@ async fn a_front_ends_its_listing_with_its_sources() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
+	for failure in [
+		None,
+		Some(Error::Stream(crate::StreamError::Unroutable)),
+		Some(Error::Session(crate::SessionError::Cancel)),
+	] {
+		listing_failover(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_failover(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let serving = producer
@@ -3388,19 +3418,118 @@ async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
 	assert_eq!(listed(&mut tracks).await, "+b");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	// The front takes the end in while its source is still live.
-	lister.end();
+	// Consume the listing failure before the route changes.
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
-	drop(lister);
+	assert!(tracks.next().now_or_never().is_none());
 	drop(serving);
 	let upstream = broadcast::Info::new().produce();
-	let _b = upstream.create_track("b", None).unwrap();
-	let _c = upstream.create_track("c", None).unwrap();
+	let answer = upstream.requests().lister().unwrap();
+	answer.add("b", crate::track::Info::default()).unwrap();
+	answer.add("c", crate::track::Info::default()).unwrap();
 	queued(&standby).await.serve(&upstream);
 
 	assert_eq!(listed(&mut tracks).await, "+c");
+	assert!(tracks.next().now_or_never().is_none(), "a stays until sync");
+	let mut joining = front.tracks().unwrap();
+	for event in ["+a", "+b", "+c"] {
+		assert_eq!(listed(&mut joining).await, event);
+	}
+	assert!(joining.next().now_or_never().is_none(), "partial inventory");
+
+	answer.synced();
 	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+	assert!(tracks.next().now_or_never().is_none(), "only one sync");
 	assert!(!front.is_closed());
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_forwards_terminal_listing_errors() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	for code in [crate::StreamError::NotSupported, crate::StreamError::Unauthorized] {
+		let mut tracks = front.tracks().unwrap();
+		lister.synced();
+		assert_eq!(listed(&mut tracks).await, "synced");
+		let err = Error::Stream(code);
+		lister.abort(err.clone());
+		assert_eq!(listed(&mut tracks).await, format!("error: {err}"));
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_retries_a_listing_when_the_same_route_still_wins() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	assert_eq!(listed(&mut tracks).await, "synced");
+	lister.abort(Error::Session(crate::SessionError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(tracks.next().now_or_never().is_none());
+
+	// Each abandoned inventory adds a different name. Only the last complete
+	// inventory survives, even if the partial answer also listed one of its names.
+	for (cost, name) in [(2, "b"), (3, "c")] {
+		source.set_cost(cost).unwrap();
+		lister.add("a", crate::track::Info::default()).unwrap();
+		lister.add(name, crate::track::Info::default()).unwrap();
+		assert_eq!(listed(&mut tracks).await, format!("+{name}"));
+		lister.abort(Error::Stream(crate::StreamError::Unroutable));
+		kio::clock::sim::yield_now().await;
+		assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("-{name}")));
+	}
+	let mut joining = front.tracks().unwrap();
+	assert_eq!(listed(&mut joining).await, "+a");
+	assert!(joining.next().now_or_never().is_none());
+	source.set_cost(4).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_stream_reset_retries_once_even_before_listing_sync() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	lister.abort(Error::Stream(crate::StreamError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	assert_eq!(listed(&mut tracks).await, "-a");
+	lister.add("b", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+b");
+	assert_eq!(listed(&mut tracks).await, "synced");
+
+	// Sync restores the retry. A second reset without progress must surface.
+	let reset = Error::Stream(crate::StreamError::Internal);
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("error: {reset}")));
+	assert!(lister.poll_unwanted(&kio::Waiter::noop()).is_ready());
 }
 
 /// A same-identity route taking the front over lists the same tracks: readers see
@@ -3568,8 +3697,8 @@ async fn announce_stats_follow_the_advertisement() {
 
 /// Ingress timeliness samples a live timed track's complete frames: their bytes by
 /// drift, one stall per pause of the publisher's broadcast however many tracks resume,
-/// and a group starting below the newest timestamp of the group before it. An untimed
-/// track is left out.
+/// and a group starting below the newest timestamp of the group before it, which the track
+/// refuses. An untimed track is left out.
 #[kio::test]
 async fn ingress_timeliness_samples_live_timed_frames() {
 	let registry = stats::Registry::new(stats::Config::new());
@@ -3622,11 +3751,7 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 		.finish()
 		.unwrap();
 	// A group starting below the newest timestamp of the group before it.
-	video
-		.append_group(Frame::new(at(1200), b"rew".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	assert!(video.append_group(Frame::new(at(1200), b"rew".as_ref())).is_err());
 	// An untimed track samples nothing.
 	let mut untimed = data
 		.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref()))
@@ -3638,13 +3763,13 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 
 	let traffic = ingress();
 	assert_eq!(traffic.drift.buckets()[0], 8 + 2);
-	assert_eq!(traffic.drift.buckets()[5], 4 + 3 + 2, "1 s to 2 s late");
-	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3 + 2 + 2);
+	assert_eq!(traffic.drift.buckets()[5], 4 + 2, "1 s to 2 s late");
+	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 2 + 2);
 	assert_eq!(traffic.stalls, 1, "one pause of the broadcast");
 	assert_eq!(traffic.timestamp_regressions, 1);
 	assert_eq!(
 		traffic.bytes,
-		3 + 5 + 4 + 5 + 3 + 2 + 2 + 4 + 4,
+		3 + 5 + 4 + 5 + 2 + 2 + 4 + 4,
 		"the untimed track still counts its bytes"
 	);
 }
@@ -6960,6 +7085,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 		panic!("front requested its route");
 	};
 	drop(driver);
+	let request = request.0;
 	assert!(matches!(request.producer.read().resolved, Some(Err(Error::Closed))));
 }
 
@@ -6967,7 +7093,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 #[test]
 fn refusing_route_requests_wakes_after_unlocking() {
 	struct Reenter {
-		table: SendCell<kio::Shared<OriginState>>,
+		table: kio::Shared<SendCell<OriginState>>,
 		server: kio::Shared<ServeState>,
 		woken: AtomicBool,
 	}
@@ -10332,6 +10458,8 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		priority: Priority::new(0),
 		via: Hop::UNKNOWN,
 		peer_node: None,
+		#[cfg(feature = "_relay")]
+		registration: None,
 		local: false,
 		link: Link::Peer,
 		marked: false,
@@ -10511,6 +10639,8 @@ proptest::proptest! {
 				priority: Priority::new((seed[6] % 5) as i8 - 2),
 				via: Hop::UNKNOWN,
 				peer_node: None,
+				#[cfg(feature = "_relay")]
+				registration: None,
 				local: link == Link::Local,
 				link,
 				marked: (seed[6] / 5).is_multiple_of(2),
@@ -13122,4 +13252,150 @@ async fn scope_exact_files_a_peer_announcement_at_its_own_exact_path() {
 		};
 		assert_eq!(listed, expected, "peer {peer}");
 	}
+}
+
+#[cfg(feature = "async")]
+#[kio::test]
+async fn unlisted_selections_keep_their_identity_source_and_bill() {
+	let producer = origin(1).produce();
+	let source = Path::from_static("tenant/camera");
+	let alias = Path::from_static("tenant/replay");
+	let path = Path::from_static("replay");
+	let first = broadcast::Info::new().produce();
+	let second = broadcast::Info::new().produce();
+	let _track = first.create_track("video", track::Info::timed()).unwrap();
+	let original = Unlisted::new(source.clone(), &first);
+	let current = Arc::new(std::sync::Mutex::new(original.clone()));
+	let index = current.clone();
+	let handler = move |miss: Request<UnlistedClaim>| {
+		assert_eq!(miss.path().as_str(), "tenant/replay");
+		let entry = index.lock().unwrap();
+		assert!(miss.requester().permits(&entry.source));
+		assert!(!miss.requester().permits(&Path::from_static("other/camera")));
+		miss.serve_unlisted(entry.clone());
+	};
+	let stats = stats::Registry::new(stats::Config::new().with_tracks(true));
+	let session = stats
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()));
+	let consumer = producer
+		.scope("tenant", &Prefixes::all())
+		.unwrap()
+		.consume()
+		.with_stats(session.clone())
+		.with_unlisted(handler);
+	let auth = crate::auth::Link::new(true);
+	let mut grant = crate::auth::Grant::default();
+	grant.subscribe = scopes(&["camera"]);
+	auth.handle().authorize(&crate::auth::Grant::default());
+	let mut old = consumer.request_gate(&auth, &path, Some(original.identity()));
+	// A request token can provide the first source grant after dispatch.
+	auth.handle().authorize(&grant);
+	let waiter = &kio::Waiter::noop();
+	assert!(matches!(old.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(old.auth.poll_denied(&kio::Waiter::noop()).is_pending());
+	let held = old.selected().unwrap();
+	assert_eq!(held.info().path, path);
+	let _sub = held.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(session.track(&alias, "video").unwrap().egress.subscriptions, 1);
+	assert!(session.track(&source, "video").is_none());
+	*current.lock().unwrap() = Unlisted::new(source, &second);
+	let mut same = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(same.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_eq!(same.selected().unwrap().info().identity, held.info().identity);
+	let another = crate::auth::Link::new(true);
+	another.handle().authorize(&grant);
+	let mut fresh = consumer.request_gate(&another, &path, None);
+	assert!(matches!(fresh.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_ne!(fresh.selected().unwrap().info().identity, held.info().identity);
+	assert_eq!(held.info().identity.as_ref(), Some(original.identity()));
+	let mut stale = consumer.request_gate(&another, &path, Some(original.identity()));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	auth.handle().authorize(&crate::auth::Grant::default());
+	assert!(old.auth.poll_denied(waiter).is_ready());
+	assert!(fresh.auth.poll_denied(waiter).is_pending());
+	let mut narrowed = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(narrowed.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(narrowed.auth.poll_denied(waiter).is_ready());
+
+	auth.handle().authorize(&grant);
+	let _explicit = producer.route(alias, RouteOptions::default()).unwrap();
+	let explicit = consumer.request_gate(&auth, &path, None);
+	assert!(!explicit.pending());
+	assert!(!explicit.auth.allows());
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_waiters_share_one_claim_until_cancelled_or_closed() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let request = || consumer.request_gate(&auth, &path, None);
+	let waiter = &kio::Waiter::noop();
+	let mut first = request();
+	let mut second = request();
+	assert!(first.poll_select(waiter).is_pending());
+	assert!(second.poll_select(waiter).is_pending());
+	let take = || claim.lock().unwrap().take().unwrap();
+	let pending = take();
+	drop(first);
+	assert!(pending.poll_unwanted(waiter).is_pending());
+	drop(second);
+	assert!(pending.poll_unwanted(waiter).is_ready());
+
+	let mut active = request();
+	assert!(active.poll_select(waiter).is_pending());
+	let a = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &a));
+	assert!(matches!(active.poll_select(waiter), Poll::Ready(Ok(()))));
+	// Dispatch precedes token verification. A broadcast closed during
+	// verification must not be selected when that request is admitted.
+	let mut replacement = request();
+	a.close();
+	assert!(replacement.poll_select(waiter).is_pending());
+	drop(active);
+	let b = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &b));
+	assert!(matches!(replacement.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut joined = request();
+	assert!(matches!(joined.poll_select(waiter), Poll::Ready(Ok(()))));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let pin = Identity::random();
+	let waiter = &kio::Waiter::noop();
+	let take = || claim.lock().unwrap().take().unwrap();
+	let mut pinned = consumer.request_gate(&auth, &path, Some(&pin));
+	let mut current = consumer.request_gate(&auth, &path, None);
+	assert!(pinned.poll_select(waiter).is_pending());
+	assert!(current.poll_select(waiter).is_pending());
+	let old = take();
+	assert_eq!(old.requester().identity(), Some(&pin));
+	drop(old);
+	assert!(current.poll_select(waiter).is_pending());
+	assert!(matches!(pinned.poll_select(waiter), Poll::Ready(Err(_))));
+	let fresh = take();
+	assert!(fresh.requester().identity().is_none());
+	let broadcast = broadcast::Info::new().produce();
+	fresh.serve_unlisted(Unlisted::new(path.clone(), &broadcast));
+	assert!(matches!(current.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut stale = consumer.request_gate(&auth, &path, Some(&pin));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	assert!(claim.lock().unwrap().is_none());
 }

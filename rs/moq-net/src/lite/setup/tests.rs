@@ -470,3 +470,58 @@ fn ignores_unknown_parameters() {
 	let got = crate::coding::decode_buf(&mut slice, Version::Lite05, |r, v| Setup::decode(r, v)).unwrap();
 	assert_eq!(got.path.as_deref(), Some("/foo"));
 }
+
+#[test]
+fn setup_request_target_syntax() {
+	let decode = |path: &str| {
+		let setup = Setup {
+			path: Some(path.to_owned()),
+			..Default::default()
+		};
+		let buf = setup.encode_bytes(Version::Lite07).unwrap();
+		Setup::decode_slice(&buf, Version::Lite07).map(|(msg, _)| msg.path)
+	};
+	for valid in ["", "?a", "/a:b@c/!$&'()*+,;=~%20?x=/??%af", "room", "room/live?auth=a"] {
+		assert_eq!(decode(valid).unwrap().as_deref(), Some(valid));
+	}
+	for invalid in [
+		"/#frag",
+		"/a b",
+		"/%fa%",
+		"/%aZ",
+		"/a?x=[",
+		"/é",
+		"https://host",
+		r"/a\b",
+		"a\nb",
+	] {
+		assert!(matches!(decode(invalid), Err(DecodeError::InvalidValue)), "{invalid:?}");
+	}
+}
+
+#[test]
+fn track_resync_needs_two_empty_offers() {
+	let version = Version::Lite07;
+	let offer = Setup {
+		track_resync: true,
+		..Default::default()
+	};
+	let wire = offer.encode_bytes(version).unwrap();
+	assert_eq!(&wire[..], [3, 1, 8, 0]);
+	assert_eq!(Setup::decode_slice(&wire, version).unwrap().0, offer);
+	assert!(Setup::decode_slice(&[4, 1, 8, 1, 1], version).is_err());
+	assert!(offer.encode_bytes(Version::Lite06).is_err());
+	for local in [false, true] {
+		for remote in [false, true] {
+			let peer = PeerSetup::new(false, crate::transport::Address::Setup).offer_track_resync(local);
+			let waiter = kio::Waiter::noop();
+			assert_eq!(peer.poll_track_resync(&waiter).is_pending(), local);
+			peer.set(Setup {
+				track_resync: remote,
+				..Default::default()
+			})
+			.unwrap();
+			assert_eq!(peer.poll_track_resync(&waiter), std::task::Poll::Ready(local && remote));
+		}
+	}
+}

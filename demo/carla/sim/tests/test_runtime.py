@@ -6,7 +6,7 @@ import pytest
 
 from moq_carla_sim import runtime
 from moq_carla_sim.drive import Command, Drive, DriveState, Gear, TimestampEntry
-from moq_carla_sim.publish import Pose
+from moq_carla_sim.publish import Drivers, Pose
 from moq_carla_sim.runtime import MAX_STAGE_MS, StuckDetector, latency_breakdown
 from moq_carla_sim.world import STARTUP_HOLD, Clock, Truck, drive_hold, status_hold
 
@@ -23,24 +23,6 @@ class FakeClock:
 
     def release(self, reason: str) -> None:
         self.held.discard(reason)
-
-
-class Revocations:
-    """Records which driver runs the truck revoked, until their departure."""
-
-    def __init__(self) -> None:
-        self.revoked_runs: list[tuple[str, str | None]] = []
-
-    def revoke(self, driver: str, identity: str | None) -> None:
-        self.revoked_runs.append((driver, identity))
-
-    def revoked(self, command: Command) -> bool:
-        key = (command.driver_id, command.identity)
-        if key not in self.revoked_runs:
-            return False
-        if command.kind == "driver_left":
-            self.revoked_runs.remove(key)
-        return True
 
 
 class DemandPublisher:
@@ -71,132 +53,107 @@ def test_latency_breakdown_survives_any_finite_timestamps() -> None:
     assert [stage["ms"] for stage in latency_breakdown(stages)] == [MAX_STAGE_MS, 0]
 
 
-@pytest.mark.parametrize("gear", [Gear.FORWARD, Gear.REVERSE])
-def test_takeover_preserves_steering_and_gear_but_resets_pedals(gear: Gear) -> None:
+def control_session() -> runtime.TruckSession:
+    """Exercise the gate, CARLA actuation and snapshot publisher with a stationary actor."""
+    controls = []
+    vehicle = SimpleNamespace(
+        get_transform=SimpleNamespace,
+        get_control=lambda: controls[-1],
+        get_velocity=lambda: SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        set_autopilot=lambda *_args: None,
+        apply_control=controls.append,
+    )
+    truck = Truck(
+        "truck1", vehicle, [], SimpleNamespace(listen=lambda _callback: None), 8000, road_map=SimpleNamespace()
+    )
+    truck.telemetry = lambda: None
+    route = SimpleNamespace(
+        broadcast=SimpleNamespace(publish_track=lambda *_args: SimpleNamespace(demand=SimpleNamespace)),
+        announce=lambda: None,
+    )
+    return runtime.TruckSession(truck, route, SimpleNamespace(), None, None, FakeClock())
+
+
+def test_independent_watchdogs_ignore_legacy_stops_and_queued_traffic(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
-        measured = DriveState(steering=-0.3, throttle=0.85, brake=0.0, gear=gear)
-        commands = asyncio.Queue()
-        commands.put_nowait(Command(kind="drive", driver_id="driver", identity="driver", sequence=1, state=measured))
+        now = 0.0
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        session = control_session()
+        published = session._status._producer.values
+        stages = (TimestampEntry("received", 10), TimestampEntry("decoded", 14))
+        forward = DriveState(-0.5, 0.75, 0, Gear.FORWARD)
+        reverse = DriveState(0.5, 0.25, 0, Gear.REVERSE)
+        session._handle(Command("drive", "a", "first", 1, forward, stages))
+        assert session._truck._vehicle.get_control().throttle == 0.75
+        assert session._clock.held == {"drive:truck1"}
 
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(
-            name="truck1",
-            autonomous=True,
-        )
-        session._drive = Drive()
-        session._commands = commands
-        session._deadline = None
-        session._drivers = Revocations()
-        actuated = []
-        published = asyncio.Event()
-        session._truck.actuate = lambda accepted, *, has_driver: actuated.append((accepted, has_driver))
-        session._publish = published.set
+        now = runtime.COMMAND_TIMEOUT / 2
+        session._handle(Command("drive", "b", "second", 2, reverse))
+        session._handle(Command("estop", "a", "first", 3))
+        session._handle(Command("reset_estop", "a", "first", 4))
+        session._handle(Command("estop", "c", "other", 5))
+        assert len(published) == 2
+        assert published[-1]["accepted"] == {"steering": 0, "throttle": 0.25, "brake": 0, "gear": "forward"}
+        assert published[-1]["media_pipeline"] == {"a": [{"label": "received→decoded", "ms": 4}], "b": []}
+        assert published[-1]["sequence"] == 1
+        assert published[-1]["estopped"] is False
+        assert session._truck._vehicle.get_control().throttle == 0.25
 
-        task = asyncio.create_task(session._loop())
-        published_waiter = asyncio.create_task(published.wait())
-        try:
-            await asyncio.wait({task, published_waiter}, return_when=asyncio.FIRST_COMPLETED)
-            if task.done():
-                await task
-            assert session._drive.driver == "driver"
-            assert session._drive.state == DriveState(steering=-0.3, throttle=0.0, brake=1.0, gear=gear)
-            assert actuated == [(session._drive.accepted(), True)]
-        finally:
-            task.cancel()
-            published_waiter.cancel()
-            await asyncio.gather(task, published_waiter, return_exceptions=True)
+        now = runtime.COMMAND_TIMEOUT
+        session.commands.put_nowait(Command("drive", "b", "second", 6, reverse, stages))
+        expired = await session._next_command()
+        assert expired == Command("watchdog_expired", "a", "first")
+        session._handle(expired)
+        assert published[-1]["media_pipeline"] == {"b": []}
+        assert published[-1]["driver"] == "b"
+        assert published[-1]["sequence"] == 2
+        assert session._truck._vehicle.get_control().reverse
+        assert not session._truck.autonomous
+        assert session._clock.held == {"drive:truck1"}
+
+        session._handle(await session._next_command())
+        assert published[-1]["drivers"]["b"]["sequence"] == 6
+        assert published[-1]["media_pipeline"] == {"b": [{"label": "received→decoded", "ms": 4}]}
+
+        # With an empty queue the timer itself must wake the control loop.
+        def advance() -> None:
+            nonlocal now
+            now += runtime.COMMAND_TIMEOUT
+
+        asyncio.get_running_loop().call_soon(advance)
+        session._handle(await session._next_command())
+        assert published[-1]["drivers"] == published[-1]["media_pipeline"] == {}
+        assert published[-1]["autonomy"] == "autonomous"
+        assert session._clock.held == set()
 
     asyncio.run(scenario())
 
 
-def test_only_the_holders_accepted_commands_are_acknowledged_in_status() -> None:
-    """The ack and the pipeline echo are the holder's alone."""
-
+def test_only_active_runs_can_respawn_and_all_their_queued_inputs_are_revoked() -> None:
     async def scenario() -> None:
-        stages = (TimestampEntry(label="received", ts=10.0), TimestampEntry(label="decoded", ts=14.0))
-        commands = asyncio.Queue()
-        for command in (
-            Command(kind="drive", driver_id="holder", identity="s1", sequence=1, state=DriveState(), timestamps=stages),
-            # Another run of the same id is another driver, refused while the lease is held.
-            Command(kind="drive", driver_id="holder", identity="s2", sequence=2, state=DriveState()),
-            # A bystander's e-stop latches, but is not the lease's to acknowledge.
-            Command(kind="estop", driver_id="bystander", identity="s3", sequence=3),
-            Command(kind="estop", driver_id="holder", identity="s1", sequence=4),
-        ):
-            commands.put_nowait(command)
+        session = control_session()
+        published = session._status._producer.values
+        session._truck.respawn = session._truck.engage_autonomy
+        first = Command("drive", "a", "first")
+        second = Command("drive", "b", "second")
+        session._handle(first)
+        session._handle(second)
+        session._handle(Command("respawn", "c", "other"))
+        session._handle(Command("respawn", "a", "stale"))
+        assert len(published) == 2
 
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(name="truck1", autonomous=False)
-        session._drive = Drive()
-        session._commands = commands
-        session._deadline = None
-        session._media_pipeline = {}
-        session._drivers = Revocations()
-        session._actuate = lambda: None
-        published: list[tuple[int | None, dict]] = []
-        session._publish = lambda: published.append((session._drive.sequence, session._media_pipeline))
+        session._handle(Command("respawn", "b", "second"))
+        session._handle(first)
+        session._handle(second)
+        assert len(published) == 3
+        assert published[-1]["drivers"] == published[-1]["media_pipeline"] == {}
+        assert published[-1]["autonomy"] == "autonomous"
+        assert session._clock.held == set()
 
-        task = asyncio.create_task(session._loop())
-        try:
-            for _ in range(10):
-                if commands.empty():
-                    break
-                await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert published == [
-                (1, {"holder": [{"label": "received→decoded", "ms": 4}]}),
-                # The bystander's latch publishes, still echoing the holder's sequence.
-                (1, {"holder": [{"label": "received→decoded", "ms": 4}]}),
-                (4, {"holder": []}),
-            ]
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-
-    asyncio.run(scenario())
-
-
-def test_only_unestopped_lease_holder_can_respawn_truck() -> None:
-    async def scenario() -> None:
-        commands = asyncio.Queue()
-        commands.put_nowait(Command(kind="respawn", driver_id="bystander", identity="bystander", sequence=2))
-        commands.put_nowait(Command(kind="respawn", driver_id="holder", identity="holder", sequence=3))
-        commands.put_nowait(Command(kind="reset_estop", driver_id="holder", identity="holder", sequence=4))
-        commands.put_nowait(Command(kind="respawn", driver_id="holder", identity="holder", sequence=5))
-        respawns: list[str] = []
-        published: list[bool] = []
-
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(name="truck1", respawn=lambda: respawns.append("truck1"))
-        session._drive = Drive()
-        session._stuck = StuckDetector()
-        assert session._drive.apply(
-            Command(kind="drive", driver_id="holder", identity="holder", sequence=1, state=DriveState())
-        )
-        assert session._drive.apply(Command(kind="estop", driver_id="bystander", identity="bystander", sequence=2))
-        session._commands = commands
-        session._deadline = None
-        session._drivers = Revocations()
-        session._actuate = lambda: None
-        session._publish = lambda: published.append(True)
-
-        task = asyncio.create_task(session._loop())
-        try:
-            for _ in range(10):
-                if respawns:
-                    break
-                await asyncio.sleep(0)
-            assert respawns == ["truck1"]
-            assert session._drive.driver is None
-            assert published == [True, True]
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        session._handle(Command("drive", "a", "new"))
+        session._handle(Command("driver_left", "a", "first"))
+        assert published[-1]["driver"] == "a"
+        assert not session._drivers.revoked(first)
 
     asyncio.run(scenario())
 
@@ -304,8 +261,7 @@ def telemetry_session(pose, *, autonomous: bool = True) -> runtime.TruckSession:
         release=lambda: None,
     )
     session._drive = Drive()
-    session._deadline = None
-    session._drivers = Revocations()
+    session._drivers = Drivers(asyncio.Queue())
     session._stuck = StuckDetector()
     return session
 
@@ -336,16 +292,11 @@ def test_telemetry_timer_keeps_releasing_a_driverless_truck(monkeypatch: pytest.
             await session._publish_telemetry()
         assert releases == 5
 
-        # A held truck, or one whose e-stop is latched, is not handed back.
-        for hold in (holding, estopped_by_bystander):
-            ticks = releases = 0
-            session = telemetry_session(pose=lambda: Pose(x=0.0, y=0.0, yaw=0.0, speed=0.0), autonomous=False)
-            session._truck.release = release
-            session._publish = lambda _telemetry: None
-            hold(session._drive)
-            with pytest.raises(asyncio.CancelledError):
-                await session._publish_telemetry()
-            assert releases == 0
+        ticks = releases = 0
+        assert session._drive.apply(Command("drive", "a"), now=0)
+        with pytest.raises(asyncio.CancelledError):
+            await session._publish_telemetry()
+        assert releases == 0
 
     asyncio.run(scenario())
 
@@ -398,258 +349,33 @@ def test_autonomous_truck_wedged_for_the_timeout_is_respawned(monkeypatch: pytes
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("reset_before_handback", [False, True], ids=["latched", "reset"])
-@pytest.mark.parametrize("handback", ["driver_left", "watchdog_expired"])
-def test_a_wedged_truck_handed_back_respawns_whether_or_not_its_estop_was_reset(
-    monkeypatch: pytest.MonkeyPatch, reset_before_handback: bool, handback: str
-) -> None:
-    """The public-demo incident: a viewer drives, e-stops, and leaves.
-
-    Nobody may come back to reset the latch, so a latched truck must not sit
-    wedged forever: the stuck watchdog respawns it and clears the latch.
-    """
-
+def test_a_wedged_truck_revokes_every_active_run_on_respawn(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
-        clock = 0.0
-        respawns: list[float] = []
-        controls: list[SimpleNamespace] = []
-        published: list[tuple[bool, str | None, bool]] = []
-        wedged = Pose(x=5.0, y=5.0, yaw=90.0, speed=0.0)
-        vehicle = SimpleNamespace(
-            get_transform=lambda: SimpleNamespace(),
-            get_control=lambda: controls[-1],
-            get_velocity=lambda: SimpleNamespace(x=0.0, y=0.0, z=0.0),
-            set_autopilot=lambda *_args: None,
-            apply_control=controls.append,
-        )
-        truck = Truck(
-            "truck1", vehicle, [], SimpleNamespace(listen=lambda _callback: None), 8000, road_map=SimpleNamespace()
-        )
-        truck.telemetry = lambda: SimpleNamespace(pose=wedged, measured=DriveState(gear=Gear.FORWARD))
+        now = 0.0
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        session = control_session()
+        session._truck.respawn = session._truck.engage_autonomy
+        wedged = Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0)
+        session._truck.telemetry = lambda: SimpleNamespace(pose=wedged)
+        session._publish = lambda *_args: None
+        first = Command("drive", "a", "first")
+        second = Command("drive", "b", "second")
 
-        def respawn() -> None:
-            respawns.append(clock)
-            truck.engage_autonomy()
-
-        truck.respawn = respawn
-        session = telemetry_session(pose=lambda: wedged)
-        session._truck = truck
-
-        def publish(_telemetry=None) -> None:
-            published.append((session._drive.estopped, session._drive.estop_by, truck.autonomous))
-
-        session._publish = publish
-
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: clock)
-
-        async def command(command: Command) -> None:
-            commands = iter([command])
-
-            async def next_command() -> Command:
-                next_ = next(commands, None)
-                if next_ is None:
-                    raise asyncio.CancelledError
-                return next_
-
-            with monkeypatch.context() as patch:
-                patch.setattr(session, "_next_command", next_command)
-                with pytest.raises(asyncio.CancelledError):
-                    await session._loop()
-
-        # Claim with the brake applied, then supply a pedal input. This also
-        # exercises a genuine manual takeover with the takeover pedal hold.
-        await command(
-            Command(
-                kind="drive", driver_id="holder", identity="holder", sequence=1, state=DriveState(gear=Gear.FORWARD)
-            )
-        )
-        await command(
-            Command(
-                kind="drive",
-                driver_id="holder",
-                identity="holder",
-                sequence=2,
-                state=DriveState(throttle=0.5, brake=0.0, gear=Gear.FORWARD),
-            )
-        )
-        assert not truck.autonomous
-        assert controls[-1].throttle == 0.5
-        await command(Command(kind="estop", driver_id="holder", identity="holder", sequence=3))
-        assert controls[-1].brake == 1.0 and controls[-1].hand_brake
-        if reset_before_handback:
-            await command(Command(kind="reset_estop", driver_id="holder", identity="holder", sequence=4))
-        if handback == "watchdog_expired":
-            assert session._deadline is not None
-            clock = session._deadline
-            expired = await session._next_command()
-            assert expired.kind == "watchdog_expired"
-            await command(expired)
-        else:
-            await command(Command(kind="driver_left", driver_id="holder", identity="holder"))
-        assert session._drive.driver is None
-        assert session._drive.estopped is not reset_before_handback
-        assert truck.autonomous is reset_before_handback
-        assert session._clock.running
-        handed_back = clock
-
-        async def sleep(delay: float) -> None:
-            nonlocal clock
-            clock += delay
-            if clock - handed_back > runtime.STUCK_TIMEOUT + 1.0:
+        async def sleep(_delay: float) -> None:
+            nonlocal now
+            if now > runtime.STUCK_TIMEOUT:
                 raise asyncio.CancelledError
+            now += runtime.COMMAND_TIMEOUT / 2
+            session._handle(first)
+            session._handle(second)
 
         monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
         with pytest.raises(asyncio.CancelledError):
             await session._publish_telemetry()
-
-        assert len(respawns) == 1
-        assert runtime.STUCK_TIMEOUT <= respawns[0] - handed_back < runtime.STUCK_TIMEOUT + 1.0
-        # The respawn cleared the latch and its attribution, and the status
-        # says so, so the player stops showing the truck as e-stopped.
-        assert session._drive.driver is None
-        assert not session._drive.estopped and session._drive.estop_by is None
-        assert truck.autonomous
-        assert published[-1] == (False, None, True)
-        # Until then the latch stood, attributed to the driver who set it.
-        if not reset_before_handback:
-            assert (True, "holder", False) in published
-
-    asyncio.run(scenario())
-
-
-def holding(drive: Drive) -> None:
-    """A driver parked with the brake on."""
-    assert drive.apply(
-        Command(kind="drive", driver_id="holder", identity="holder", sequence=1, state=DriveState(brake=1.0))
-    )
-
-
-def estopped_holding(drive: Drive) -> None:
-    """A driver who e-stopped and still holds the lease."""
-    holding(drive)
-    assert drive.apply(Command(kind="estop", driver_id="holder", identity="holder", sequence=2))
-    assert drive.driver == "holder" and drive.estopped
-
-
-def estopped_by_bystander(drive: Drive) -> None:
-    """A bystander's e-stop outlives the lease it never held."""
-    assert drive.apply(Command(kind="estop", driver_id="bystander", identity="bystander", sequence=1))
-    assert drive.driver is None and drive.estopped
-
-
-@pytest.mark.parametrize("hold", [holding, estopped_holding])
-def test_a_held_truck_stopped_for_the_timeout_respawns_and_revokes_its_driver(
-    monkeypatch: pytest.MonkeyPatch, hold
-) -> None:
-    """An open tab holds the lease for as long as it heartbeats, e-stopped or not."""
-
-    async def scenario() -> None:
-        clock = 0.0
-        respawns: list[float] = []
-
-        async def sleep(delay: float) -> None:
-            nonlocal clock
-            clock += delay
-            if clock > runtime.STUCK_TIMEOUT + 1.0:
-                raise asyncio.CancelledError
-
-        monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: clock)
-
-        session = telemetry_session(pose=lambda: Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0), autonomous=False)
-
-        def respawn() -> None:
-            respawns.append(clock)
-            session._truck.autonomous = True
-
-        session._truck.respawn = respawn
-        session._publish = lambda _telemetry: None
-        hold(session._drive)
-        # Whatever the lease held, the respawn must let go of it.
-        session._clock.hold(drive_hold("truck1"))
-
-        with pytest.raises(asyncio.CancelledError):
-            await session._publish_telemetry()
-
-        assert len(respawns) == 1
-        assert runtime.STUCK_TIMEOUT <= respawns[0] < runtime.STUCK_TIMEOUT + 1.0
-        assert session._drivers.revoked_runs == [("holder", "holder")]
-        assert session._drive.driver is None and not session._drive.estopped
-        assert session._clock.held == set()
-
-    asyncio.run(scenario())
-
-
-def test_a_revoked_drivers_commands_never_reclaim_the_fresh_spawn() -> None:
-    async def scenario() -> None:
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(name="truck1", actuate=lambda *_args, **_kwargs: None)
-        session._drive = Drive()
-        session._deadline = None
-        session._media_pipeline = {}
-        session._drivers = Revocations()
-        session._drivers.revoke("holder", "holder")
-        session._publish = lambda: None
-        session._commands = asyncio.Queue()
-        session._commands.put_nowait(
-            Command(kind="drive", driver_id="holder", identity="holder", sequence=9, state=DriveState(throttle=0.5))
-        )
-        session._commands.put_nowait(Command(kind="estop", driver_id="holder", identity="holder", sequence=10))
-        session._commands.put_nowait(Command(kind="driver_left", driver_id="holder", identity="holder"))
-        task = asyncio.create_task(session._loop())
-        try:
-            while not session._commands.empty():
-                await asyncio.sleep(0)
-            await asyncio.sleep(0)
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        assert session._drive.driver is None and not session._drive.estopped
-        # Its departure was read last, which forgot the run.
-        assert session._drivers.revoked_runs == []
-
-    asyncio.run(scenario())
-
-
-def test_a_wedged_truck_latched_by_a_bystander_respawns_and_clears_the_latch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A latch nobody holds a lease over is still cleared by the respawn."""
-
-    async def scenario() -> None:
-        clock = 0.0
-        respawns: list[float] = []
-
-        async def sleep(delay: float) -> None:
-            nonlocal clock
-            clock += delay
-            if clock > runtime.STUCK_TIMEOUT + 1.0:
-                raise asyncio.CancelledError
-
-        monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: clock)
-
-        session = telemetry_session(pose=lambda: Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0), autonomous=False)
-
-        def respawn() -> None:
-            respawns.append(clock)
-            session._truck.autonomous = True
-
-        session._truck.respawn = respawn
-        session._publish = lambda _telemetry: None
-        estopped_by_bystander(session._drive)
-
-        with pytest.raises(asyncio.CancelledError):
-            await session._publish_telemetry()
-
-        assert len(respawns) == 1
-        assert runtime.STUCK_TIMEOUT <= respawns[0] < runtime.STUCK_TIMEOUT + 1.0
-        assert not session._drive.estopped and session._drive.estop_by is None
+        session._handle(first)
+        session._handle(second)
+        assert not session._drive.drivers
+        assert session._truck.autonomous
         assert session._clock.held == set()
 
     asyncio.run(scenario())
@@ -681,35 +407,28 @@ async def expect_held(session: runtime.TruckSession, held: set[str]) -> None:
     pytest.fail(f"holds never became {held}, still {session._clock.held}")
 
 
-def test_a_driver_keeps_the_world_stepping_with_nobody_watching(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Video demand and the lease are independent; the gate must hold for both."""
-
+def test_last_departure_returns_to_autonomy(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
-        # Time stands still, so only the watchdog command below ends the lease.
         monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 0.0)
-        commands = asyncio.Queue()
-        commands.put_nowait(
-            Command(kind="drive", driver_id="holder", identity="holder", sequence=1, state=DriveState(throttle=0.5))
-        )
-
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(name="truck1", autonomous=False)
-        session._drive = Drive()
-        session._commands = commands
-        session._deadline = None
-        session._drivers = Revocations()
-        session._stuck = StuckDetector()
-        session._actuate = lambda: None
-        session._publish = lambda: None
-
+        session = control_session()
+        for command in (
+            Command("drive", "a", "first"),
+            Command("drive", "b", "second"),
+            Command("driver_left", "a", "first"),
+            Command("driver_left", "b", "second"),
+        ):
+            session.commands.put_nowait(command)
+        snapshots = asyncio.Queue()
+        session._status.publish = snapshots.put_nowait
         task = asyncio.create_task(session._loop())
         try:
-            await expect_held(session, {"drive:truck1"})
-
-            # The watchdog hands the truck back, and the hold goes with the lease.
-            session._commands.put_nowait(Command(kind="watchdog_expired"))
-            await expect_held(session, set())
+            assert [(await snapshots.get())["autonomy"] for _ in range(4)] == [
+                "manual",
+                "manual",
+                "manual",
+                "autonomous",
+            ]
+            assert not session._clock.held
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -718,8 +437,7 @@ def test_a_driver_keeps_the_world_stepping_with_nobody_watching(monkeypatch: pyt
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("latched", [False, True], ids=["autonomous", "latched"])
-def test_a_parked_world_is_not_a_stuck_truck(monkeypatch: pytest.MonkeyPatch, latched: bool) -> None:
+def test_a_parked_world_is_not_a_stuck_truck(monkeypatch: pytest.MonkeyPatch) -> None:
     """Nothing is meant to be moving, so respawning on it would fire forever."""
 
     async def scenario() -> None:
@@ -740,12 +458,10 @@ def test_a_parked_world_is_not_a_stuck_truck(monkeypatch: pytest.MonkeyPatch, la
 
         monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
         pose = Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0)
-        session = telemetry_session(pose=lambda: samples.append(pose) or pose, autonomous=not latched)
+        session = telemetry_session(pose=lambda: samples.append(pose) or pose)
         session._clock = clock
         session._truck.respawn = lambda: respawns.append(True)
         session._publish = lambda telemetry: published.append(telemetry.pose)
-        if latched:
-            estopped_by_bystander(session._drive)
 
         task = asyncio.create_task(session._publish_telemetry())
         try:
@@ -770,7 +486,6 @@ def test_a_parked_world_is_not_a_stuck_truck(monkeypatch: pytest.MonkeyPatch, la
                 await task
 
         assert respawns == []
-        assert session._drive.estopped is latched
 
     asyncio.run(scenario())
 
@@ -798,66 +513,5 @@ def test_a_status_subscriber_keeps_the_world_stepping() -> None:
                 await watcher
         # Cancelled mid-subscription, as a session shutting down would be.
         assert session._clock.held == set()
-
-    asyncio.run(scenario())
-
-
-def test_an_estopped_holder_neither_steps_the_world_nor_keeps_its_lease(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A latched truck stands still, so its refused frames must let the lease lapse."""
-
-    async def scenario() -> None:
-        now = 0.0
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: now)
-        published: list[bool] = []
-
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._clock = FakeClock()
-        session._truck = SimpleNamespace(name="truck1", autonomous=False)
-        session._drive = Drive()
-        session._commands = asyncio.Queue()
-        session._deadline = None
-        session._drivers = Revocations()
-        session._actuate = lambda: None
-        session._publish = lambda: published.append(True)
-
-        async def settle(count: int) -> None:
-            for _ in range(10):
-                if len(published) == count:
-                    return
-                await asyncio.sleep(0)
-            pytest.fail(f"expected {count} publishes, saw {len(published)}")
-
-        task = asyncio.create_task(session._loop())
-        try:
-            session._commands.put_nowait(
-                Command(kind="drive", driver_id="holder", identity="holder", sequence=1, state=DriveState(brake=1.0))
-            )
-            await settle(1)
-            assert session._clock.held == {"drive:truck1"}
-
-            session._commands.put_nowait(Command(kind="estop", driver_id="holder", identity="holder", sequence=2))
-            await settle(2)
-            assert session._drive.driver == "holder"
-            assert session._clock.held == set()
-            assert session._deadline == runtime.COMMAND_TIMEOUT
-
-            # The holder keeps sending and the gate refuses every frame. A
-            # bystander's e-stop publishes without refreshing the lease, which
-            # marks the refused frame as processed.
-            now = runtime.COMMAND_TIMEOUT / 2
-            session._commands.put_nowait(
-                Command(kind="drive", driver_id="holder", identity="holder", sequence=3, state=DriveState(throttle=0.5))
-            )
-            session._commands.put_nowait(Command(kind="estop", driver_id="bystander", identity="bystander", sequence=1))
-            await settle(3)
-            assert session._deadline == runtime.COMMAND_TIMEOUT
-            assert session._clock.held == set()
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
 
     asyncio.run(scenario())

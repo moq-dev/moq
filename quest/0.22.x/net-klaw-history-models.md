@@ -11,7 +11,7 @@ Upstream `kla` moved to [kixel-ai/klaw](https://github.com/kixel-ai/klaw), and t
 1. Once `klaw` publishes `History`, bump the workspace dev-dependency in `Cargo.toml` (migrating `kla` -> `klaw` as appropriate) plus `Cargo.lock` and `rs/Cargo.nix`, keeping it test-only.
 2. Pilot on `rs/moq-net/src/model/gaps_model.rs` and `rs/moq-net/src/model/spans_model.rs` first (both currently replay twice per candidate, in `step` and `invariant`):
    - Preserve exact production calls, event order, refusals, depths, early deadlock failures, and shortest witness replays.
-   - Verify exact accepted-prefix equality against the existing models (including the empty history) and preserve `spans_overlap` overlap witnesses or their regression checks if [group-span-overlap](/quest/0.22.0/group-span-overlap.md) has merged.
+   - Verify exact accepted-prefix equality against the existing models (including the empty history), on timed and scale-less tracks for `spans_model`, and keep its refused-overlap regression checks (`overlapping_calls_are_refused`, `scale_less_overlapping_calls_are_refused`).
    - Record before/after replay calls, runtime, and peak memory on identical inputs.
 3. In `rs/moq-net/src/lite/accounting_model.rs`, use `find` to prove the model reaches `Open -> Abort -> Update(Narrow)` at depth 3 and verify removing the relevant update eliminates the witness.
 4. Port `lite/accounting_model.rs`, `lite/publisher/accounting_model.rs`, and `tests/integration/publisher_accounting.rs` with the same parity checks (preserving peer variants, history-dependent IDs, explicit longer tests, and known-divergence handling). Keep `rs/moq-net/src/lite/bounds_tests.rs` on the state-graph `Machine`.
@@ -29,4 +29,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove non-core media, JSON, and gateway invariants with kla](/quest/0.22.x/kla-non-core/README.md) - non-core media/mux suites waiting on `History` adoption here
-- [Keep producer group spans from overlapping](/quest/0.22.0/group-span-overlap.md) - updates `spans_model.rs` overlap witnesses

@@ -426,6 +426,19 @@ async fn an_offset_stays_acknowledged_through_a_reset() {
 		let end = SendStream::offset(&send);
 
 		SendStream::reset(&mut send, 1);
+		let written = cut.unwrap_or(payload);
+		let (tx, rx) = std::sync::mpsc::channel();
+		SendStream::observe_acks(
+			&send,
+			&written,
+			Box::new(move |unsent, unacked| {
+				tx.send((unsent, unacked)).unwrap();
+			}),
+		);
+		assert_eq!(
+			rx.try_recv().unwrap(),
+			(SendStream::unsent(&send, &written), if finish { 0 } else { 4 })
+		);
 		let acked = |offset| SendStream::poll_acked(&send, &Waiter::noop(), offset);
 		assert!(
 			matches!(acked(&payload), Poll::Ready(Ok(()))),

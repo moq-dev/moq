@@ -879,3 +879,54 @@ fn a_session_without_request_tokens_carries_none() {
 	set.set(tokens(&["second"]));
 	assert_eq!(carried(&session.link), None);
 }
+
+#[test]
+fn rotated_request_credential_waits_for_the_peers_verdict() {
+	for accepted in [true, false] {
+		let set = Tokens::new(tokens(&["old"]));
+		let first = dial(&set, false, true);
+		set.set(tokens(&["new"]));
+		let watch = set.watch(&"new".parse().unwrap());
+		assert_eq!(carried(&first.link), Some(b"new".to_vec()));
+		assert!(watch.peek().verdict.is_none());
+		assert!(answered(&set).is_pending());
+		first.lost();
+		set.set(tokens(&["new", "extra"]));
+		assert!(watch.peek().verdict.is_none());
+		assert!(answered(&set).is_pending());
+		set.set(tokens(&["new"]));
+		let next = dial_awaiting_setup(&set);
+		assert!(answered(&set).is_pending());
+		if accepted {
+			next.accepted();
+			ok(&set);
+			assert!(matches!(watch.peek().verdict, Some(Ok(()))));
+		} else {
+			next.close(Error::Session(SessionError::Unauthorized));
+			refused(&set, SessionError::Unauthorized);
+			assert!(matches!(
+				watch.peek().verdict,
+				Some(Err(Error::Session(SessionError::Unauthorized)))
+			));
+		}
+	}
+}
+
+#[test]
+fn a_request_refusal_only_answers_its_own_rotation() {
+	let set = Tokens::new(tokens(&["old"]));
+	let session = dial(&set, false, true);
+	set.set(tokens(&["second"]));
+	let mut revision = 0;
+	session.link.carried(&mut revision);
+	set.set(tokens(&["third"]));
+	session.link.refused_carried(revision, SessionError::Expired);
+	assert!(answered(&set).is_pending());
+	session.link.carried(&mut revision);
+	session.link.refused_carried(revision, SessionError::Expired);
+	refused(&set, SessionError::Expired);
+	assert!(matches!(
+		set.watch(&"third".parse().unwrap()).peek().verdict,
+		Some(Err(Error::Session(SessionError::Expired)))
+	));
+}

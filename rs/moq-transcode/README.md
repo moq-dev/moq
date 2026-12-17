@@ -9,10 +9,14 @@ combined ladder and the transcoder never proxies what it doesn't re-encode.
 
 Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 
-- **Subscribe** to a rung and the transcoder decodes the source live, resizing
-  and re-encoding group for group until the last subscriber leaves. Every
-  active rung of a source shares one subscription and one decoder, so decode
-  cost scales with sources, not ladder depth.
+- **Subscribe** through the live edge to start live encoding. Before a rung
+  sees its first source group, use a live join or an open-ended range.
+  Active rungs share one source subscription and decoder. Set `Config::linger`
+  to keep encoding across brief gaps in live demand. A session budget disables
+  linger. Track-info queries, specific group fetches and past-only subscriptions
+  never extend it. After linger, the rung finishes its open group unless it goes
+  eight seconds without a decoded frame. Then it aborts the unwatched group
+  and releases the session.
 - **Fetch** a specific group and the transcoder fetches that same group from
   the source and transcodes just that group. If every caller leaves before the
   request is accepted, nothing is encoded. Output groups mirror source group
@@ -78,6 +82,12 @@ rendition. A ladder with no such ranking is an error rather than a guess: two
 rungs sharing a bitrate have no lower one, and a rung that costs more without
 having a larger short side means bitrate and resolution disagree about which rendition is
 below which. Filtering against the source drops rungs but never reorders them.
+
+Use `config.ladder.resolve(&catalog.video)` to preview a fresh transcode without
+subscribing or opening codecs. The plan names the source rendition and lists
+each rung's bitrate and even coded dimensions. Use `rung.size.pixels()` for
+the pixel count per frame. Actual outputs depend on the codecs available on
+the host.
 
 ## Example
 

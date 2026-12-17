@@ -413,8 +413,7 @@ impl Timer {
 	}
 
 	pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-		let waiter = self.park.hold(cx);
-		self.deadline.poll(waiter)
+		self.park.poll(cx, |waiter| self.deadline.poll(waiter))
 	}
 }
 
