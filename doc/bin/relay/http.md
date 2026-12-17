@@ -203,7 +203,9 @@ its history go away once it is removed from the peer list.
 `reconnects` counts the peer's returns to service after that first connect,
 whether its session redialed, a failed attempt was retried, or a replaced dial
 took over once the old one had ended. A replacement that serves before the old
-session leaves is not one. `last_disconnected_seconds_ago` is the time since
+session leaves is not one. Returns between two reads of the connection count
+too, except while a credential renewal overlaps two sessions, when either may
+have been serving. `last_disconnected_seconds_ago` is the time since
 the peer's last session ended with none left, null until it first does.
 Peers that dialed this relay are not listed, since they declare no URL.
 

@@ -154,6 +154,65 @@ fn a_drop_between_two_reads_still_counts() {
 	assert_eq!(history(&nodes), (2, 1, down));
 }
 
+#[kio::test]
+async fn the_disconnect_time_is_the_connection_s_not_the_read_s() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut connected = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &connected);
+
+	let dropped = kio::clock::now();
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	connected.connects += 1;
+	connected.disconnects += 1;
+	connected.last_connected = Some(kio::clock::now());
+	connected.last_disconnected = Some(dropped);
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	dial.observe(1, &connected);
+	assert_eq!(history(&nodes), (1, 1, Some(dropped)));
+}
+
+#[test]
+fn a_drop_before_the_first_read_counts() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut connected = observation(Some(moq_tokio::Transport::Quic));
+	connected.connects += 1;
+	connected.disconnects += 1;
+	connected.last_disconnected = Some(kio::clock::now());
+	dial.observe(1, &connected);
+	assert_eq!(history(&nodes), (1, 1, connected.last_disconnected));
+}
+
+#[test]
+fn every_return_between_two_reads_counts() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut leg = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &leg);
+
+	// Dropped and back twice.
+	leg.connects += 2;
+	leg.disconnects += 2;
+	leg.last_disconnected = Some(kio::clock::now());
+	dial.observe(1, &leg);
+	assert_eq!(history(&nodes).1, 2);
+
+	// Back, then down again: one return, and the peer is down.
+	leg.connects += 1;
+	leg.disconnects += 2;
+	leg.phase = observation(None).phase;
+	dial.observe(1, &leg);
+	let (sessions, reconnects, _) = history(&nodes);
+	assert_eq!((sessions, reconnects), (0, 3));
+
+	// The leg's count carries over its time offline: its return counts once.
+	leg.connects += 1;
+	leg.phase = observation(Some(moq_tokio::Transport::Quic)).phase;
+	dial.observe(1, &leg);
+	assert_eq!(history(&nodes).1, 4);
+}
+
 #[test]
 fn history_survives_disconnects_and_a_replaced_dial() {
 	let nodes = Nodes::default();

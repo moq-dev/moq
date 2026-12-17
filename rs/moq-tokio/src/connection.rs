@@ -433,6 +433,8 @@ struct State<S = moq_net::Session, E = Error, I = crate::client::DialInfo> {
 	ended: u64,
 	/// Sessions that ended with nothing serving in their place: `ended` less the handovers.
 	disconnects: u64,
+	/// When the last of those ended.
+	last_disconnected: Option<kio::clock::Instant>,
 }
 
 impl<S, E, I> Default for State<S, E, I> {
@@ -445,6 +447,7 @@ impl<S, E, I> Default for State<S, E, I> {
 			last_connected: None,
 			ended: 0,
 			disconnects: 0,
+			last_disconnected: None,
 		}
 	}
 }
@@ -622,6 +625,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 			Lifecycle::Live(live) => {
 				self.ended += 1;
 				self.disconnects += 1;
+				self.last_disconnected = Some(kio::clock::now());
 				self.lifecycle = Lifecycle::Offline {
 					failure: failure.or_else(|| live.migrating.take()?.failure),
 					predecessor: live.predecessor.take(),
@@ -657,6 +661,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 			Lifecycle::Live(_) => {
 				self.ended += 1;
 				self.disconnects += 1;
+				self.last_disconnected = Some(kio::clock::now());
 			}
 			Lifecycle::Connecting { .. } | Lifecycle::Offline { .. } => {}
 		}
@@ -897,6 +902,8 @@ pub struct Observation {
 	/// How many sessions ended with nothing serving, so a drop and reconnect between two reads
 	/// still shows. A GOAWAY handover is not one.
 	pub disconnects: u64,
+	/// When the last of those ended, retained after a reconnect.
+	pub last_disconnected: Option<kio::clock::Instant>,
 	/// The current lifecycle phase and its data, distinct from cumulative statistics presence.
 	pub phase: Phase,
 }
@@ -912,6 +919,7 @@ impl Observation {
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
 			disconnects: 0,
+			last_disconnected: None,
 			phase: Phase::Connected { transport, version },
 		}
 	}
@@ -925,6 +933,7 @@ impl Observation {
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
 			disconnects: 1,
+			last_disconnected: Some(kio::clock::now()),
 			phase: Phase::Disconnected { failure: None },
 		}
 	}
@@ -973,6 +982,7 @@ impl State {
 			connects: self.connects,
 			last_connected: self.last_connected,
 			disconnects: self.disconnects,
+			last_disconnected: self.last_disconnected,
 			phase,
 		}
 	}
@@ -2477,11 +2487,14 @@ mod tests {
 		state.connected(1, (), None, now);
 		// A GOAWAY handover: the replacement serves in the same write.
 		state.connected(2, (), None, now);
-		assert_eq!(state.disconnects, 0);
+		assert_eq!((state.disconnects, state.last_disconnected), (0, None));
 		// Dropped and back before any reader polls.
 		state.offline(None);
+		let dropped = state.last_disconnected;
+		assert!(dropped.is_some());
 		state.connected(3, (), None, now);
 		assert_eq!((state.connects, state.ended, state.disconnects), (3, 2, 1));
+		assert_eq!(state.last_disconnected, dropped, "a reconnect keeps when the drop was");
 		state.end(None);
 		assert_eq!(state.disconnects, 2);
 	}
