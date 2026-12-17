@@ -105,10 +105,7 @@ export class Renderer {
 
 		effect.spawn(async () => {
 			const device = await probe();
-			if (effect.abort.aborted) {
-				if (typeof device !== "string") device.destroy();
-				return;
-			}
+			if (effect.abort.aborted) return;
 
 			if (typeof device === "string") {
 				if (backend === "webgpu") {
@@ -127,8 +124,6 @@ export class Renderer {
 			// getContext overloads do not resolve on a union receiver, so name the result.
 			const context = canvas.getContext("webgpu") as GPUCanvasContext | null;
 			if (!context) {
-				device.destroy();
-
 				// Only "auto" may fall back, and only because nothing has drawn to the canvas through
 				// WebGPU: the canvas already holds a 2d context, which it will hand back.
 				if (backend === "auto") {
@@ -155,7 +150,8 @@ export class Renderer {
 		effect.set(this.#surface, new Canvas2D(ctx), undefined);
 	}
 
-	// Keep drawing through `device`, replacing it whenever it is lost, until the run ends.
+	// Keep drawing through the shared `device`, switching to its replacement whenever it is lost,
+	// until the run ends. Other renderers share the device, so only this canvas's surface is closed.
 	async #useGpu(effect: Effect, context: GPUCanvasContext, device: GPUDevice): Promise<void> {
 		let current = device;
 		let surface: Gpu | undefined;
@@ -163,7 +159,6 @@ export class Renderer {
 		effect.cleanup(() => {
 			this.#surface.set(undefined);
 			surface?.close();
-			current.destroy();
 		});
 
 		for (;;) {
@@ -179,10 +174,7 @@ export class Renderer {
 			console.warn(`[video] WebGPU device lost (${lost.reason}): ${lost.message}`);
 
 			const next = await probe();
-			if (effect.abort.aborted) {
-				if (typeof next !== "string") next.destroy();
-				return;
-			}
+			if (effect.abort.aborted) return;
 
 			// The canvas already has a WebGPU context and never hands out a 2d one, so there is
 			// nothing to fall back to on this canvas.
@@ -233,7 +225,7 @@ export class Renderer {
 		else effect.animate(draw);
 	}
 
-	/** Stop drawing and release the canvas context, the GPU device, and the painted frame. */
+	/** Stop drawing, close owned frames, and unconfigure the canvas, leaving the shared GPU device alive. */
 	close(): void {
 		this.#signals.close();
 		this.#out.frame.update((current) => {
