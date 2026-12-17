@@ -88,15 +88,6 @@ pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::
 	tokio::net::UdpSocket::from_std(socket)
 }
 
-/// Run `future` in the background with nobody to join it, where [`Spawner::current`] picks.
-pub(crate) fn detach<F>(future: F)
-where
-	F: Future + Send + 'static,
-	F::Output: Send + 'static,
-{
-	Spawner::current().spawn(future);
-}
-
 fn fallback() -> &'static tokio::runtime::Runtime {
 	// Its workers would wake the simulator's tasks at moments no seed replays.
 	#[cfg(feature = "test-support")]

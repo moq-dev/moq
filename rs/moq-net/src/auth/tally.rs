@@ -184,6 +184,18 @@ impl Delta {
 			}
 		}
 	}
+
+	/// Follow with `next`, a change from where this one leaves the set: opposite changes cancel,
+	/// so the result is the exact change across both.
+	#[cfg(feature = "async")]
+	pub(crate) fn then(&mut self, next: &Self) {
+		for p in &next.gone {
+			self.removed(p.clone());
+		}
+		for p in &next.came {
+			self.added(p.clone());
+		}
+	}
 }
 
 /// The latest change to each member, indexed both ways. A reader compares the

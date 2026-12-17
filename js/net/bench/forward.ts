@@ -43,7 +43,7 @@ class FakeSession {
 		});
 	}
 
-	routes(): Announce.Routes {
+	wireRoutes(): Announce.WireRoutes {
 		const stream = new Announce.Producer();
 		this.streams.push(stream);
 		// This peer has no initial routes; later announcements are live updates.

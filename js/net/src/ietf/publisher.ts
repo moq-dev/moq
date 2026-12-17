@@ -59,7 +59,7 @@ import { GivenUp } from "../util/given_up.ts";
 import { max, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
 import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
-import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../wire.ts";
+import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
 import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
@@ -373,6 +373,9 @@ function refusedAs(err: Error): RequestCondition {
 
 // A draft-18 SUBSCRIBE saves exactly what its SUBSCRIBE_OK promised, independent of
 // later appends, cache eviction and the producer going away after PUBLISH_DONE.
+/** Fetches a group of a served track through its source. */
+type JoinFetch = (key: bigint, options: FetchOptions) => Promise<group.Consumer>;
+
 type Join =
 	| Refusal
 	| {
@@ -383,6 +386,8 @@ type Join =
 			ranking: Priority;
 			track: TrackSubscriber;
 			head?: group.Consumer;
+			/** Fetches the joined group through the serving copy when neither the head nor the cache holds it yet. */
+			fetch?: JoinFetch;
 			closed: AbortController;
 	  };
 const missingJoin: Refusal = { condition: "invalid_joining_request_id", reasonPhrase: "no such subscription" };
@@ -605,6 +610,13 @@ export class Publisher {
 		};
 		let datagrams = datagramOf();
 		let track = subscribe(broadcast);
+		// A joining FETCH reads the joined group through the same source as the subscription.
+		const fetchOf = (source: broadcast.Consumer): JoinFetch | undefined => {
+			const wire = wireOf(source);
+			const fetchGroup = wire.fetchGroup?.bind(wire);
+			if (!fetchGroup) return;
+			return (key, options) => fetchGroup(msg.trackName, key, options);
+		};
 
 		let datagramTrack: TrackProducer | undefined;
 		const resolve = async () => {
@@ -660,6 +672,7 @@ export class Publisher {
 				datagrams,
 				datagramDemand: wireOf(broadcast).localDatagrams,
 				datagramTrack,
+				fetch: datagramTrack ? undefined : fetchOf(broadcast),
 			});
 			// A pause drops the subscription, and its demand with it; a resume subscribes again as
 			// a new SUBSCRIBE would, so nothing carries across but the request.
@@ -701,6 +714,7 @@ export class Publisher {
 					datagrams,
 					datagramDemand: wireOf(broadcast).localDatagrams,
 					datagramTrack,
+					fetch: datagramTrack ? undefined : fetchOf(broadcast),
 				});
 			}
 		} finally {
@@ -812,6 +826,7 @@ export class Publisher {
 		datagrams,
 		datagramDemand,
 		datagramTrack,
+		fetch,
 	}: {
 		msg: Subscribe;
 		request: RequestStream;
@@ -826,6 +841,8 @@ export class Publisher {
 		datagramDemand: boolean;
 		/** Metadata-only track whose lifetime follows the datagram sender. */
 		datagramTrack?: TrackProducer;
+		/** Fetches a group of the served track through its source; absent where the source cannot fetch. */
+		fetch?: JoinFetch;
 	}): Promise<Paused | undefined> {
 		const version = this.#session.version;
 		const name = msg.trackNamespace;
@@ -891,6 +908,10 @@ export class Publisher {
 			ranking = ranked;
 			const properties = trackProperties(info, msg.propertiesWanted);
 
+			// Where a draft-18 joining FETCH takes over the Largest group this subscription joined:
+			// that FETCH carries the objects below it, so no range serves them here, even once an
+			// update widens the range below the join. Mirrors the Rust `TrackServe::joined`.
+			let joined: { group: bigint; object: bigint } | undefined;
 			if (!Filter.isDraft20(version)) {
 				const largest = edge.largest;
 				let join: Join;
@@ -898,7 +919,8 @@ export class Publisher {
 				else if (msg.filter.kind !== "nextObject")
 					join = { condition: "not_supported", reasonPhrase: "joining filter not supported" };
 				else if (!largest) join = emptyJoin;
-				else
+				else {
+					joined = { group: largest.group, object: largest.object + 1n };
 					join = {
 						namespace: name,
 						info,
@@ -907,8 +929,10 @@ export class Publisher {
 						ranking: ranked,
 						track,
 						head: hooks.cachedGroup(track, largest.group),
+						fetch,
 						closed: new AbortController(),
 					};
+				}
 				this.#setJoin(msg.requestId, join);
 			}
 
@@ -1152,7 +1176,16 @@ export class Publisher {
 				for (;;) {
 					const group = await servingGroup(track);
 					if (group) {
-						serveGroup(group, groupSlice(range, group.start));
+						const slice = groupSlice(range, group.start);
+						if (joined?.group === group.start && joined.object > slice.skip) {
+							// The joining FETCH carries everything the range wants of this group.
+							if (slice.until !== undefined && slice.until <= joined.object) {
+								group.close();
+								continue;
+							}
+							slice.skip = joined.object;
+						}
+						serveGroup(group, slice);
 						continue;
 					}
 					const pending = updating ?? filling;
@@ -1874,9 +1907,16 @@ export class Publisher {
 				info = join.info;
 				ranking = join.ranking;
 				selection = { kind: "joining", key, skip: 0n, until: join.until };
-				// Transfer the detached head once. Further requests can use the ordinary cache.
+				// Transfer the detached head once. Further requests can use the ordinary cache, or fetch
+				// a group the subscription learned of before it arrived, given up with the subscription.
 				group = join.head ?? hooks.cachedGroup(join.track, key);
 				join.head = undefined;
+				if (!group && join.fetch)
+					group = await join.fetch(key, {
+						priority,
+						signal: AbortSignal.any([stop.signal, join.closed.signal]),
+						drain: stop.signal,
+					});
 			} else {
 				const bounds = fetchBounds(type);
 				if ("condition" in bounds) return request.refuse("fetch", bounds);

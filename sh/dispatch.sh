@@ -308,8 +308,8 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
-module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
+# The notices (LICENSE-OPUS, LICENSE-IJG) linking artifacts ship against the resolved crates'.
+module license_notices '^(LICENSE-(OPUS|IJG)|Cargo\.(toml|lock)|sh/license-notices\.sh)$' \
     tools='cargo jq'
 # deny.toml alone can only move its bans, which `rs lint` runs on every Rust
 # diff, so it runs those rather than the Rust build.
@@ -593,7 +593,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:opus_license) run sh/opus-license.sh ;;
+        check:license_notices) run sh/license-notices.sh ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables) run python3 sh/coverage-tables.py ;;

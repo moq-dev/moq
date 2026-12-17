@@ -3252,6 +3252,75 @@ test("LARGEST_OBJECT is the live edge", async () => {
 	}
 });
 
+/**
+ * A draft-18 subscription that joined partway through a group leaves that group's head to its
+ * joining FETCH even once an update widens its range below the join: the subscriber already
+ * reads the head there. The FETCH arrives before the joined group does, so it reads the group
+ * through the track's source rather than refusing it. Mirrors the Rust
+ * `a_widening_update_leaves_the_joined_head_to_the_joining_fetch`.
+ */
+test("draft-18: a widening update leaves the joined head to the joining FETCH", async () => {
+	using clock = manual();
+	const fx = fixture(Version.DRAFT_18);
+	const track = defined(fx.broadcast.createTrack("video"));
+	// A handler leaves a fetched group past the newest unanswered until it is written.
+	const requests = track.requests();
+	const write = (group: ReturnType<typeof hooks.createEmpty>, count: number) => {
+		for (let index = 0; index < count; index++) {
+			group.writeFrame({
+				payload: new TextEncoder().encode(`${group.start}.${index}`),
+				timestamp: Timestamp.unscaled(group.start),
+			});
+		}
+		group.finish();
+	};
+	write(hooks.createEmpty(track, 0n), 1);
+	// Largest names object 0 of a group that has yet to land.
+	hooks.reportedLargest(track, { group: 1n, frame: 0 }, false);
+	const { client, ok } = await runSubscribe(fx, nextObject());
+	try {
+		expect(ok.largest).toEqual({ groupId: 1n, objectId: 0n });
+		const parameters = new Parameters();
+		parameters.subscriptionFilter = { kind: "unfiltered" };
+		await client.writer.u53(SubscribeUpdate.id);
+		await new SubscribeUpdate({ requestId: 4n, parameters }).encode(client.writer, fx.version);
+		expect(await client.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(client.reader, fx.version);
+
+		const request = fetchRequest(fx, joinHead);
+		// The FETCH waits on the group through the track's source, not refused as missing.
+		expect(await settlesWithin(request.task, clock)).toBeFalse();
+		write(hooks.createEmpty(track, 1n), 2);
+		await request.task;
+		const wire = request.wire();
+		expect(await wire.u53()).toBe(FetchOk.id);
+		expect((await FetchOk.decode(wire, fx.version)).endLocation).toEqual({ group: 1n, object: 1n });
+
+		// The widened subscription serves group 0 whole and group 1 past the head; the FETCH, the head.
+		const firsts = new Map<bigint, number>();
+		let fetched: ServedFill | undefined;
+		for (let streams = 0; streams < 3; streams++) {
+			const reader = new Reader(await nextUni(fx.uni), undefined, fx.version);
+			if ((await reader.peekU62()) === BigInt(FetchHeader.type)) {
+				fetched = await readFill(reader, "ascending");
+				continue;
+			}
+			const header = await GroupMessage.decode(reader, fx.version);
+			expect(firsts.has(header.groupId)).toBeFalse();
+			// The first Object ID delta is its absolute Object ID.
+			firsts.set(header.groupId, header.flags.firstObject ? 0 : await reader.u53());
+		}
+		expect(Object.fromEntries(firsts)).toEqual({ 0: 0, 1: 1 });
+		expect(fetched).toEqual({ requestId: 2n, objects: [{ group: 1, id: 0, payload: "1.0" }], reset: undefined });
+	} finally {
+		client.close();
+		requests.close();
+		track.finish();
+		track.close();
+		fx.close();
+	}
+});
+
 /** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; Object IDs stay timestamps either way. */
 test.each([
 	[ALPN.DRAFT_20, Version.DRAFT_20],

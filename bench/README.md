@@ -562,7 +562,7 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
    Then `swole bench` times each of those rows and `connection_blocked`
    paired, the counted base against the head, and a row misses when swole's
-   verdict, which weighs the change against its noise floor, is `slower`. Last, `bench/run.sh <base>` over QUIC runs
+   verdict, which flags a change whose interval lies past 2%, is `slower`. Last, `bench/run.sh <base>` over QUIC runs
    the paired relay rounds, then `bench/run.sh <head>` runs them again
    with the head's commit on both sides as their A/A. A figure's A/A is the
    wider spread between the copies of one side; the head's median over its

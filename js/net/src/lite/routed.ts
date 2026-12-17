@@ -1,7 +1,7 @@
 // Lite-07: what the peer sends on its Announce Stream as a publisher, and the prefixes this
 // session asks it for on its own.
 //
-// Every `routes()` reader of the session shares the one stream. The session asks the peer only
+// Every `wireRoutes()` reader of the session shares the one stream. The session asks the peer only
 // for the covering set of what its readers want, no prefix at or below another, edited in place
 // one ANNOUNCE_REQUEST at a time, and each reader is fed from the claims the stream carries,
 // presented under the reader's own prefix as the peer would present them to a request for it.
@@ -10,11 +10,10 @@
 // Each claim is one identity's at a path, with what the peer's own reader shows of it: its cost,
 // how far above the path it was made, and whether a route still reaches it.
 
-import { type Dispose, type GetPromise, type Getter, race } from "@moq/signals";
+import { type Dispose, type Getter, race } from "@moq/signals";
 import type * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import { Cursor, changes } from "../auth_tally.ts";
-import type { Goaway } from "../connection/goaway.ts";
 import type { BroadcastCache } from "../consume.ts";
 import { error, ProtocolViolation, peerEnded } from "../error.ts";
 import { Cost, routesEqual, WireRoute } from "../hop.ts";
@@ -33,7 +32,7 @@ import {
 } from "./announce.ts";
 import type { Version } from "./version.ts";
 
-/** What a `routes()` reader asked for. */
+/** What a `wireRoutes()` reader asked for. */
 export interface Request {
 	/** The prefix the reader lists: claims at or beneath it. */
 	prefix: Path.Valid;
@@ -54,13 +53,12 @@ export interface Session {
 	slots: Slots;
 	/** The session's budget for the bytes of its claims' paths. */
 	bytes: Slots;
-	/** Rank a route last once the peer sent GOAWAY. */
-	drained(route: WireRoute): WireRoute;
 	/** What crossing this link adds to a claim's cost, once known. */
 	cost(): Promise<Cost>;
 	/** This link's rank, which every claim through it carries at most. */
 	priority: number;
-	goaway?: GetPromise<Goaway>;
+	/** Whether the session's claims rank last: the peer sent a GOAWAY or went stale. */
+	draining: Getter<boolean>;
 	/** Our grant: the peer answers a prefix wider than what it lets us subscribe to region by region. */
 	grant?: Getter<Grant | undefined>;
 	/** Send one message on this session's Announce Stream. */
@@ -159,24 +157,29 @@ export class Routed {
 
 	// Set once the session lets go of its claims, which then show nothing anew.
 	#closing = false;
-	#stopDrain?: Dispose;
+	// The drain state every claim through this session carries: what a claim filed anew takes
+	// and what a change is compared against, so a flip between the two never strands a claim.
+	#draining: boolean;
+	#stopDrain: Dispose;
 	#stopGrant?: Dispose;
 
 	constructor(session: Session) {
 		this.#session = session;
 		this.#claims = new SlotMap(session.slots);
-		// A draining peer ranks its claims last from the GOAWAY itself.
-		this.#stopDrain = session.goaway?.changed(() => this.#drain());
+		// A draining or stale peer ranks its claims last from the session's state itself, and a
+		// stale one that is heard again restores them.
+		this.#draining = session.draining.peek();
+		this.#stopDrain = session.draining.subscribe(() => this.#drain());
 		this.#grant.read(session.grant, "subscribe");
 		this.#stopGrant = changes(session.grant)?.subscribe(() => this.#ask(false));
 	}
 
-	// A subscriber can attach a reader or a queued announce can change a claim before
-	// the GOAWAY waiter runs. Drain the whole ranking before replay or mutation.
+	// A subscriber can attach a reader or a queued announce can change a claim before the
+	// session's drain listener runs. Re-rank the whole ranking before replay or mutation.
 	#drain(): void {
-		if (this.#closing || !this.#stopDrain || this.#session.goaway?.peek() === undefined) return;
-		this.#stopDrain();
-		this.#stopDrain = undefined;
+		const draining = this.#session.draining.peek();
+		if (this.#closing || draining === this.#draining) return;
+		this.#draining = draining;
 		// As one change, so a path its claims cover never passes through another route: every
 		// claim re-ranked before any reader of a path they share is told.
 		this.#session.consumes.batch(() => {
@@ -402,7 +405,7 @@ export class Routed {
 	close(err?: Error): void {
 		if (this.#closing) return;
 		this.#closing = true;
-		this.#stopDrain?.();
+		this.#stopDrain();
 		this.#stopGrant?.();
 		for (const live of this.#claims.values()) {
 			if (live.path !== undefined && live.taken) this.#session.consumes.withdraw(live.path, live.owner);
@@ -427,22 +430,20 @@ export class Routed {
 	}
 
 	// A claim through this session: its cost plus this link's; ranked below every available claim
-	// while the peer or a node on its way drains, then by the lowest priority on its way, this
-	// link's included; and unavailable while no route reaches it.
+	// while the peer or a node on its way drains, or the peer is stale, then by the lowest
+	// priority on its way, this link's included; and unavailable while no route reaches it.
 	#candidate(live: Live, claim: Claim): WireRoute {
 		if (this.#cost === undefined) throw new Error("a claim before the link was priced");
-		return this.#session.drained(
-			WireRoute.normalize({
-				identity: live.identity,
-				epoch: claim.epoch,
-				cost: Cost.charged(claim.cost, this.#cost),
-				claimed: true,
-				priority: Math.min(this.#session.priority, claim.priority),
-				above: claim.above,
-				draining: claim.draining || undefined,
-				available: !claim.unavailable,
-			}),
-		);
+		return WireRoute.normalize({
+			identity: live.identity,
+			epoch: claim.epoch,
+			cost: Cost.charged(claim.cost, this.#cost),
+			claimed: true,
+			priority: Math.min(this.#session.priority, claim.priority),
+			above: claim.above,
+			draining: claim.draining || this.#draining || undefined,
+			available: !claim.unavailable,
+		});
 	}
 
 	// Whether `live` is shown: at a path this node can hold, on a run that was told available.

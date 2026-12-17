@@ -20,12 +20,11 @@ a blocker for this line.
 
 ## Plan
 
-Deferred to m2 in the 2026-09-30 audit: the consumer is moq.pro's edge. SRT is not blocked upstream:
-[SRT demux](/quest/0.22.x/one-port/srt-demux.md) decided on 2026-09-30 to drive
-sans-io `srt-protocol` directly instead of waiting on a socket abstraction in
-srt-tokio. Since 2026-11-28 it drives `kodecs-srt`, kodecs's
-[fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs instead, since upstream is
-unmaintained.
+Deferred to m2 in the 2026-09-30 audit: the consumer is moq.pro's edge. SRT
+landed in [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269):
+`moq_tokio::quic::demux::Demux::srt` (or `moq_relay::Relay::srt`) feeds
+`moq_srt::Server::feed`, which drives `kodecs-srt`, kodecs's sans-io
+[fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs.
 
 Decided 2026-10-05, from moq.pro's audit: `moq-webrtc` taking a fed socket
 ([rtc-feed](/quest/0.22.x/one-port/rtc-feed.md)) joins this line, and
@@ -46,7 +45,7 @@ fanning out to per-stack virtual sockets, so a QUIC datagram keeps its
 zero-copy, same-task path and its GRO batch. The API stays as shipped:
 `moq_tokio::quic::demux::Demux` in `server::Config::demux`, `Demux::webrtc()`
 returning the `WebRtc` feed, and `moq_relay::Relay::webrtc()`. SRT adds its
-class to the same inline split.
+class to the same inline split, with `Demux::srt()` and `Relay::srt()` beside them.
 
 ### Classifying a datagram
 
@@ -62,10 +61,13 @@ its data packets start with a 0 bit and its control packets with a 1, so both
 overlap. SRT is demuxed by flow instead. A 4-tuple ICE has succeeded on is pinned
 to WebRTC in the outer table before any SRT test, because an RTP v2 packet
 with marker 0 and payload type 0 begins `80 00`, the same two bytes as a
-naive SRT induction check. SRT induction is classified only for still-
-unknown tuples, and the check is the full handshake header (control bit,
-type 0, and the SRT magic), not the first two bytes. Every later packet
-from a pinned 4-tuple follows that pin regardless of byte. Anything else
+naive SRT induction check. An SRT caller's handshake request is classified
+only for unpinned tuples, by its full header (control type 0, no destination
+socket, and an HSv4 induction or HSv5 conclusion; only the listener's answer
+carries the SRT magic), not the first two bytes. The classification keeps no
+state, so a spoofed flood has no table to fill; the SRT listener pins a tuple
+once its handshake completes, before answering, and every later packet from it
+follows that pin regardless of byte until the connection ends. Anything else
 from an unknown 4-tuple with a QUIC-shaped first byte is QUIC, which
 handles its own migration by connection id. An RTP-shaped packet from an
 unknown tuple is not SRT; it is dropped or given to the WebRTC mux.
@@ -78,10 +80,8 @@ class into that stack's bounded feed, shared by every shard. Sends go
 straight to the shared socket, so every stack answers from the same address
 and port. `moq-webrtc`'s `Mux` already demuxes STUN by ufrag
 internally and takes a fed socket in
-[WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md). SRT skips `srt-tokio`,
-which accepts a `tokio::net::UdpSocket` but no abstraction, and feeds
-datagrams to `kodecs-srt`, the sans-io [SRT fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt), as
-[SRT demux](/quest/0.22.x/one-port/srt-demux.md) decided.
+[WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md). `moq-srt`
+feeds the SRT share's datagrams to `kodecs-srt`'s sans-io state machines.
 
 ### STUN
 

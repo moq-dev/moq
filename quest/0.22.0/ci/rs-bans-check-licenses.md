@@ -21,10 +21,6 @@ Public API: none. Wire: none.
 
 - moq-dev/moq: wait for [PR #11817](https://github.com/moq-dev/moq/pull/11817) (`audit-deps`) to merge so workspace crate licenses pass on `main`
 
-## Required
-
-- [Account for jpeg-encoder's IJG license in deny.toml and binary distributions](/quest/0.22.0/jpeg-encoder-ijg-license.md) - allows `jpeg-encoder`'s `IJG` license term so `cargo deny check licenses` passes on `main`
-
 ## Closes
 
 - [#12064](https://github.com/moq-dev/moq/issues/12064)

@@ -93,6 +93,8 @@ test("a fold reopens only the gaps no range judged", () => {
 	for (const key of [4n, 9n]) delivered.add(key);
 	// Ranges hold 2..5 and 6..8 as the fold closes every gap below 9.
 	delivered.foldBelow(9n, judged([2n, 5n], [6n, 8n]));
+	// A publisher lowering its start still checks the track's verdicts inside the fold.
+	expect([...delivered.reportGaps(2n, 10n)]).toEqual([{ start: 2n, end: 9n }]);
 	expect([...delivered.gaps(0n, 10n)]).toEqual([]);
 	expect(delivered.runs).toBe(4);
 	// A range added over 0..9 owes the gaps folded unjudged, never a hand-out nor what the budget judged.

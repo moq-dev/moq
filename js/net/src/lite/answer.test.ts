@@ -523,3 +523,56 @@ test("a grant change and its acknowledgement leave unrelated reads alone", async
 		snapshots.mockRestore();
 	}
 });
+
+// Narrowing the grant from `a` to `a/live` ends only what lies beside `a/live` and presents the
+// claim of `a` there instead; widening it back undoes just that. Nothing beneath `a/live`, which
+// both grants show, is sent again: the same moves the Rust answer makes when it reshapes its reads
+// in place (`a_grant_moving_within_a_read_sends_only_what_moves`), in whatever order.
+test("a grant moving within a read sends only what moves", async () => {
+	const claim = (identity: string) => ({
+		ref: {},
+		route: WireRoute.normalize({ identity: Identity.parse(identity), epoch: 0n }),
+	});
+	const table: Advertisements = new Map([
+		[Path.from("a"), [claim("i1")]],
+		[Path.from("a/live/x"), [claim("i2")]],
+		[Path.from("a/other"), [claim("i3")]],
+	]);
+	const grant = (path: string) => ({ publish: patterns([path]), subscribe: patterns([]) });
+	const granted = new Signal<Grant | undefined>(grant("a"));
+	const peer = new Peer();
+	let moves: string[] = [];
+	const { stream: fake } = stream((msgs) => {
+		for (const msg of msgs) {
+			if (msg.status === "start") {
+				peer.start(msg.suffix, msg.identity);
+				moves.push(`+${msg.suffix}`);
+			} else if (msg.status === "endedId") {
+				const [path] = peer.end(msg.id);
+				expect(msg.lost).toBe(true);
+				moves.push(`-${path}`);
+			} else if (msg.status === "change") {
+				moves.push(`~${peer.live.get(msg.id)?.[0]}`);
+			}
+		}
+	}, false);
+	const subject = answer(new Signal<Advertisements | undefined>(table), granted, undefined, fake);
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	const regrant = async (path: string) => {
+		moves = [];
+		granted.set(grant(path));
+		await settle();
+		return moves;
+	};
+	try {
+		await settle();
+		expect(moves.sort()).toEqual(["+a", "+a/live/x", "+a/other"]);
+		// What goes, goes before what comes, as the Rust answer sends it.
+		expect(await regrant("a/live")).toEqual(["-a", "-a/other", "+a/live"]);
+		expect(await regrant("a")).toEqual(["-a/live", "+a", "+a/other"]);
+		expect(peer.holds()).toEqual(new Set(["a i1", "a/live/x i2", "a/other i3"]));
+	} finally {
+		subject.close();
+		await running;
+	}
+});

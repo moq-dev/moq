@@ -1,6 +1,6 @@
 --------------------------------------------------------------------------------
 -- The route rule with nodes named as the binding names a `NodeId`
--- (`rs/moq-net/src/route/tests/algebra.rs`): 1000 × marked + relay.
+-- (`rs/kixel-net/src/route/tests/algebra.rs`): 1000 × marked + relay.
 --------------------------------------------------------------------------------
 
 module Named where

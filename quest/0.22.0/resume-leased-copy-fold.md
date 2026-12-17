@@ -18,7 +18,3 @@ can keep 1 indefinitely because the old copy alone cannot age it out. Check
 the serving copy's verdict at the publisher's max age when deciding which
 groups still prevent compaction. Exercise nested readers and widening before
 expiry with simulated time.
-
-## Related
-
-- [Reoffer skipped groups after widening](/quest/0.22.0/resume-owed-gap-fixes.md)

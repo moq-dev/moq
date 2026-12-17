@@ -22,7 +22,7 @@ use std::fmt;
 use crate::Path;
 
 pub use node::Node;
-pub use prefix::{ancestors, below, heads, within, within_any, within_set};
+pub use prefix::{ancestors, below, below_except, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
 /// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].

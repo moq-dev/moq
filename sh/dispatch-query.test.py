@@ -73,8 +73,8 @@ class QueryTests(unittest.TestCase):
         shell.chmod(0o755)
         for script in (
             "large-files.sh",
+            "license-notices.sh",
             "migrate.sh",
-            "opus-license.sh",
             "text.sh",
         ):
             path = self.repo / "sh" / script

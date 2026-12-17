@@ -35,7 +35,7 @@ const PATHS: &[&str] = &["a", "a/x", "a/x/y", "a/.h", "a/m/x", "b", "b/c", "b/c/
 /// The scopes claims are announced through, which bound what each may serve.
 const SCOPES: &[&[&str]] = &[&[""], &["a/x", "b/x"]];
 
-/// The grants the peer gives: widen, narrow, move, and revoke between them.
+/// The grants the peer gives: widen, narrow, move, and revoke between them, into a hidden region too.
 const GRANTS: &[&[&str]] = &[
 	&[""],
 	&["a"],
@@ -45,6 +45,7 @@ const GRANTS: &[&[&str]] = &[
 	&["a/m"],
 	&["a", "b"],
 	&["a", "b/c"],
+	&["a/.h", "b"],
 	&[],
 ];
 
@@ -317,10 +318,16 @@ struct Sim {
 	step: usize,
 	claims: BTreeMap<usize, Claimed>,
 	next_identity: u64,
-	/// The grant the answer started from, then each change it queued, with its step.
+	/// The grant the answer started from, then each change it asked the node to put in effect,
+	/// with its step: the grant it last noticed, then, as changes behind one in flight wait to
+	/// be read at once.
 	grants: Vec<(usize, Option<usize>)>,
-	/// The grant last given, queued or not.
+	/// How many of the answer's grant changes `grants` holds.
+	recorded: usize,
+	/// The grant last given, noticed or not.
 	given: Option<usize>,
+	/// The grant the answer last noticed.
+	noticed: Option<usize>,
 	prefixes: BTreeMap<u64, Asked>,
 	next_prefix: u64,
 	edit: Option<Edit>,
@@ -354,7 +361,9 @@ impl Sim {
 			claims: BTreeMap::new(),
 			next_identity: 0,
 			grants: vec![(0, case.initial)],
+			recorded: 0,
 			given: case.initial,
+			noticed: case.initial,
 			prefixes: BTreeMap::new(),
 			next_prefix: 0,
 			edit: None,
@@ -369,14 +378,22 @@ impl Sim {
 			.count()
 	}
 
-	/// Run `f`, recording a grant change it queued.
+	/// Run `f`, which has the answer notice the grant given, recording each grant change it
+	/// asks the node for.
 	fn queues<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-		let before = self.unanswered();
+		self.noticed = self.given;
 		let out = f(self);
-		if self.unanswered() > before {
-			self.grants.push((self.step, self.given));
-		}
+		self.record();
 		out
+	}
+
+	/// Record each grant change the answer asked the node for since the last time: the grant it
+	/// last noticed.
+	fn record(&mut self) {
+		for _ in self.recorded..self.answer.regrants {
+			self.grants.push((self.step, self.noticed));
+		}
+		self.recorded = self.answer.regrants;
 	}
 
 	fn apply(&mut self, op: &Op) -> Result<(), TestCaseError> {
@@ -512,6 +529,8 @@ impl Sim {
 		};
 		(self.answer.sourced(&mut self.writer, source, msg))
 			.map_err(|err| TestCaseError::fail(format!("output: {err:?}")))?;
+		// A grant change waiting for the one just put in effect is read now.
+		self.record();
 		self.origin.route_node();
 		flush(&mut self.writer);
 		self.read()?;
@@ -685,6 +704,12 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 		reads.extend(wanted);
 	}
 	prop_assert_eq!(&answer.reads, &reads, "what the session's key reads");
+	prop_assert!(answer.stale.is_empty(), "claims still to judge: {:?}", answer.stale);
+	prop_assert!(
+		answer.regrant.is_none(),
+		"a grant change still to read: {:?}",
+		answer.regrant
+	);
 	let keys: BTreeSet<&(Path, Identity)> = answer.told.map.keys().chain(answer.live.map.keys()).collect();
 	for key in keys {
 		let shown = answer.told.contains_key(key) && answer.shows(&key.0);
@@ -1131,4 +1156,335 @@ fn superseded_grants_neither_sync_early_nor_restart_surviving_claims() {
 	change(&mut answer, 3);
 	let again = sent(&mut answer, &mut writer, &mut peer);
 	assert!(again.is_empty(), "{again:?}");
+}
+
+/// What the peer reads in `msgs`, in order: `+path` for each Start, `-path` for each End, and
+/// each SYNCED, applying them to `peer`.
+fn moves(peer: &mut Peer, msgs: &[AnnounceBroadcast]) -> Vec<String> {
+	let mut moves = Vec::new();
+	for msg in msgs {
+		match msg {
+			AnnounceBroadcast::Start { suffix, identity, .. } => {
+				moves.push(format!("+{}", peer.start(suffix, identity).0));
+			}
+			AnnounceBroadcast::End { id, lost } => {
+				let (path, _) = peer.end(*id);
+				assert!(lost, "{path} ends as withdrawn while still announced");
+				moves.push(format!("-{path}"));
+			}
+			AnnounceBroadcast::Change { id, .. } => moves.push(format!("~{}", peer.live[id].0)),
+			AnnounceBroadcast::Synced { prefix } => moves.push(format!("SYNCED {prefix}")),
+			msg => moves.push(format!("{msg:?}")),
+		}
+	}
+	moves
+}
+
+/// A peer reading the root under a grant of `a`, with claims at `a`, at `a/live` and beneath it
+/// (one hidden), at `a/other`, and through a mount at `a/live/cam`: the answer, its writer, the
+/// peer, and the claims and mount it holds.
+struct Moving {
+	answer: Answer,
+	auth: crate::auth::Link,
+	writer: Writer,
+	peer: Peer,
+	_claims: Vec<crate::model::AnnounceProducer>,
+	_origin: origin::Producer,
+}
+
+impl Moving {
+	fn new() -> Self {
+		let origin = Hop::new(1).unwrap().produce();
+		let claims = (["a", "a/live", "a/live/x", "a/live/.h", "a/other", "s/feed"].into_iter())
+			.map(|path| origin.announce(path, origin::RouteInfo::new()).unwrap())
+			.collect();
+		let consumer = (origin.mount("a/live/cam", "s").unwrap())
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.consume();
+		let auth = crate::auth::Link::new(false);
+		auth.handle().authorize(&grant(1));
+		let mut answer = Answer::alone_on(consumer, auth.clone());
+		let (mut writer, mut peer) = stream();
+		answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+		let msgs = sent(&mut answer, &mut writer, &mut peer);
+		let mut held = moves(&mut peer, &msgs);
+		held.sort();
+		assert_eq!(
+			held,
+			[
+				"+a",
+				"+a/live",
+				"+a/live/cam/feed",
+				"+a/live/x",
+				"+a/other",
+				"Ok",
+				"SYNCED 0"
+			],
+		);
+		Self {
+			answer,
+			auth,
+			writer,
+			peer,
+			_claims: claims,
+			_origin: origin,
+		}
+	}
+
+	/// The grant moves to `subscribe`, which the answer notices.
+	fn regrant(&mut self, subscribe: &[&str]) {
+		let mut grant = crate::auth::Grant::default();
+		grant.subscribe = prefixes(subscribe);
+		self.auth.handle().authorize(&grant);
+		self.answer.poll_permit(&kio::Waiter::noop()).unwrap();
+	}
+
+	/// Everything queued goes out: what the peer reads.
+	fn send(&mut self) -> Vec<String> {
+		let msgs = sent(&mut self.answer, &mut self.writer, &mut self.peer);
+		moves(&mut self.peer, &msgs)
+	}
+
+	/// The mounts the answer reads, by the key reading each: what the session's key reads that
+	/// each lies beneath or above, and what it reads of its target for that.
+	fn mounts(&self) -> Vec<(super::Source, Vec<(Path, Path)>)> {
+		(self.answer.mounts.iter())
+			.map(|(source, mount)| (*source, mount.reads.clone().into_iter().collect()))
+			.collect()
+	}
+}
+
+/// Narrowing the grant from `a` to `a/live` ends only what lies beside `a/live` and presents the
+/// claim of `a` there instead; widening it back undoes just that. What both show, the claims
+/// beneath `a/live` and those read through the mount there, is never sent again, and the mount
+/// is read through the same key throughout. What goes, goes before what comes.
+#[test]
+fn a_grant_moving_within_a_read_sends_only_what_moves() {
+	let mut moving = Moving::new();
+	let mounts = moving.mounts();
+	moving.regrant(&["a/live"]);
+	assert_eq!(moving.send(), ["-a", "-a/other", "+a/live"]);
+	assert_eq!(moving.mounts(), [(mounts[0].0, vec![(path("a/live"), path("s"))])]);
+	moving.regrant(&["a"]);
+	assert_eq!(moving.send(), ["-a/live", "+a", "+a/other"]);
+	assert_eq!(moving.mounts(), mounts);
+	// Each held what the other did, the peer holds what it did before either.
+	let mut held: Vec<String> = moving.peer.live.values().map(|(path, _)| path.to_string()).collect();
+	held.sort();
+	assert_eq!(held, ["a", "a/live", "a/live/cam/feed", "a/live/x", "a/other"]);
+}
+
+/// Grant changes queued behind one still being put in effect are read once, at their net
+/// change, however many: the node holds no snapshot for each while the peer reads nothing.
+#[test]
+fn grant_changes_behind_one_in_flight_read_once_at_their_net_change() {
+	let mut moving = Moving::new();
+	moving.regrant(&["a/live"]);
+	for _ in 0..8 {
+		moving.regrant(&["a"]);
+		moving.regrant(&["a/live"]);
+	}
+	moving.regrant(&["a"]);
+	assert_eq!(
+		moving.send(),
+		["-a", "-a/other", "+a/live", "-a/live", "+a", "+a/other"]
+	);
+	assert!(moving.answer.stale.is_empty() && moving.answer.regrant.is_none());
+}
+
+/// A grant change before the prefix's SYNCED asks the mount beneath its new read for what it
+/// already reads, so the SYNCED follows a claim the mount took in after its first initial set.
+#[test]
+fn a_grant_change_before_synced_waits_for_what_its_mounts_queued() {
+	run(&Case {
+		mount: 1,
+		handle: 0,
+		initial: None,
+		claims: vec![],
+		ops: vec![
+			Op::Edit {
+				remove: 0,
+				add: vec![(0, false)],
+			},
+			Op::Main,
+			Op::Announce { path: 8, scope: 0 },
+			Op::Grant(6),
+			Op::Main,
+			Op::Quiet(0),
+			Op::Drain,
+		],
+		mounts_first: false,
+	})
+	.unwrap();
+}
+
+/// A prefix the peer removes before its SYNCED gets none: the removal retires the unsent claims
+/// of its reads once the backed-up queue coalesces, even those queued before what releases it.
+#[test]
+fn a_prefix_removed_before_synced_gets_none() {
+	run(&Case {
+		mount: 0,
+		handle: 0,
+		initial: None,
+		claims: vec![(5, 0), (3, 0), (2, 0)],
+		ops: vec![
+			Op::Edit {
+				remove: 0,
+				add: vec![(0, false)],
+			},
+			Op::Announce { path: 0, scope: 0 },
+			Op::Grant(2),
+			Op::Grant(0),
+			Op::Announce { path: 4, scope: 0 },
+			Op::Grant(3),
+			Op::Main,
+			Op::Grant(0),
+			Op::Grant(1),
+			Op::Grant(2),
+			Op::Edit {
+				remove: 0b0101_1011,
+				add: vec![],
+			},
+		],
+		mounts_first: false,
+	})
+	.unwrap();
+}
+
+/// A grant change before the peer's next edit is in effect by that edit's ANNOUNCE_OK, though
+/// another, queued behind the edit, is still to come.
+#[test]
+fn a_grant_change_is_in_effect_by_the_next_announce_ok() {
+	let mut moving = Moving::new();
+	moving.regrant(&["a/live"]);
+	moving.answer.request(false, Vec::new(), Vec::new()).unwrap();
+	moving.regrant(&["a/live", "b"]);
+	assert_eq!(moving.send(), ["-a", "-a/other", "+a/live", "Ok"]);
+	assert!(moving.answer.stale.is_empty() && moving.answer.regrant.is_none());
+}
+
+/// Narrowing the grant beneath a mount point narrows what the mount reads of its target in
+/// place, through the same key: only what lies beside the narrower read ends, and widening it
+/// back starts just that again.
+#[test]
+fn a_grant_moving_within_a_mount_reshapes_it_in_place() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _claims: Vec<_> = (["s/live/x", "s/live/y", "s/other"].into_iter())
+		.map(|path| origin.announce(path, origin::RouteInfo::new()).unwrap())
+		.collect();
+	let consumer = (origin.mount("a", "s").unwrap())
+		.scope("", &Prefixes::all())
+		.unwrap()
+		.consume();
+	let auth = crate::auth::Link::new(false);
+	let regrant = |answer: &mut Answer, subscribe: &[&str]| {
+		let mut grant = crate::auth::Grant::default();
+		grant.subscribe = prefixes(subscribe);
+		auth.handle().authorize(&grant);
+		answer.poll_permit(&kio::Waiter::noop()).unwrap();
+	};
+	auth.handle().authorize(&grant(1));
+	let mut answer = Answer::alone_on(consumer, auth.clone());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	let mut held = moves(&mut peer, &msgs);
+	held.sort();
+	assert_eq!(held, ["+a/live/x", "+a/live/y", "+a/other", "Ok", "SYNCED 0"]);
+	let reads = |answer: &Answer| -> Vec<(super::Source, Vec<(Path, Path)>)> {
+		(answer.mounts.iter())
+			.map(|(source, mount)| (*source, mount.reads.clone().into_iter().collect()))
+			.collect()
+	};
+	let before = reads(&answer);
+	assert_eq!(before.len(), 1);
+	regrant(&mut answer, &["a/live"]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(moves(&mut peer, &msgs), ["-a/other"]);
+	assert_eq!(reads(&answer), [(before[0].0, vec![(path("a/live"), path("s/live"))])]);
+	regrant(&mut answer, &["a"]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(moves(&mut peer, &msgs), ["+a/other"]);
+	assert_eq!(reads(&answer), before);
+}
+
+/// A peer that reads nothing while its edit continues over many parts, as the grant keeps
+/// changing, queues no grant change per part: only the last part, where the edit takes effect,
+/// reads the grant, at its net change.
+#[test]
+fn an_edit_continuing_over_parts_reads_the_grant_once() {
+	let mut moving = Moving::new();
+	let before = moving.answer.regrants;
+	let authorize = |moving: &mut Moving, subscribe: &[&str]| {
+		let mut grant = crate::auth::Grant::default();
+		grant.subscribe = prefixes(subscribe);
+		moving.auth.handle().authorize(&grant);
+	};
+	for n in 0..16 {
+		authorize(&mut moving, if n % 2 == 0 { &["a/live"] } else { &["a"] });
+		moving.answer.request(true, Vec::new(), Vec::new()).unwrap();
+	}
+	assert_eq!(moving.answer.regrants, before, "no part but the last reads the grant");
+	authorize(&mut moving, &["a/live"]);
+	moving.answer.request(false, Vec::new(), Vec::new()).unwrap();
+	assert_eq!(moving.answer.regrants, before + 1, "the last part reads it once");
+	assert_eq!(moving.send(), ["-a", "-a/other", "+a/live", "Ok"]);
+}
+
+/// A mount beneath several granted regions is read through one key for all of them. Dropping
+/// one region ends only what lies there and keeps reading the rest in place, and restoring it
+/// starts just that again.
+#[test]
+fn a_mount_keeps_the_regions_a_grant_change_leaves() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _claims: Vec<_> = (["s/live/x", "s/other", "s/rest"].into_iter())
+		.map(|path| origin.announce(path, origin::RouteInfo::new()).unwrap())
+		.collect();
+	let consumer = (origin.mount("a", "s").unwrap())
+		.scope("", &Prefixes::all())
+		.unwrap()
+		.consume();
+	let auth = crate::auth::Link::new(false);
+	let authorize = |subscribe: &[&str]| {
+		let mut grant = crate::auth::Grant::default();
+		grant.subscribe = prefixes(subscribe);
+		auth.handle().authorize(&grant);
+	};
+	let regrant = |answer: &mut Answer, subscribe: &[&str]| {
+		authorize(subscribe);
+		answer.poll_permit(&kio::Waiter::noop()).unwrap();
+	};
+	authorize(&["a/live", "a/other"]);
+	let mut answer = Answer::alone_on(consumer, auth.clone());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	let mut held = moves(&mut peer, &msgs);
+	held.sort();
+	assert_eq!(held, ["+a/live/x", "+a/other", "Ok", "SYNCED 0"]);
+	let reads = |answer: &Answer| -> Vec<(super::Source, Vec<(Path, Path)>)> {
+		(answer.mounts.iter())
+			.map(|(source, mount)| (*source, mount.reads.clone().into_iter().collect()))
+			.collect()
+	};
+	let before = reads(&answer);
+	assert_eq!(
+		before.iter().map(|(_, reads)| reads.clone()).collect::<Vec<_>>(),
+		[vec![
+			(path("a/live"), path("s/live")),
+			(path("a/other"), path("s/other"))
+		]],
+	);
+	regrant(&mut answer, &["a/live"]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(moves(&mut peer, &msgs), ["-a/other"]);
+	assert_eq!(reads(&answer), [(before[0].0, vec![(path("a/live"), path("s/live"))])]);
+	regrant(&mut answer, &["a/live", "a/rest"]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(moves(&mut peer, &msgs), ["+a/rest"]);
+	regrant(&mut answer, &["a/live", "a/other"]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(moves(&mut peer, &msgs), ["-a/rest", "+a/other"]);
+	assert_eq!(reads(&answer), before);
 }

@@ -20144,6 +20144,14 @@ fn a_stale_filled_group_is_written_off_before_the_newest_goes_out() {
 	assert_eq!(next(&mut subscriber), 5);
 	assert_eq!(subscriber.lowest_unread(0).map(|group| group.start), Some(4));
 	assert_eq!(next(&mut subscriber), 4);
+	// The answered fill no longer pins the delivery fold as sparse groups age.
+	for key in (7..64).step_by(2) {
+		producer.broadcast.pool.step(budget);
+		producer.skip_groups(key - 1..key);
+		write(key);
+		assert_eq!(next(&mut subscriber), key);
+	}
+	assert!(subscriber.delivered_runs() <= 3);
 	// A widened budget owes the stale groups again, the filled one included.
 	subscriber.update(subscriber.subscription().with_max(None)).unwrap();
 	let mut widened = Vec::new();
@@ -25908,7 +25916,7 @@ fn a_stale_skip_may_not_be_taken_once_its_successors_leave() {
 #[test]
 #[cfg(feature = "async")]
 fn a_widening_asks_again_for_a_lost_stale_skip() {
-	let read = |lost: bool| {
+	let read = |lost: bool, forgotten: bool| {
 		let mut producer = track_producer("test", Info::timed());
 		let requests = producer.requests();
 		let narrow = Subscription::default().with_max(Duration::from_millis(1500));
@@ -25922,8 +25930,11 @@ fn a_widening_asks_again_for_a_lost_stale_skip() {
 		if lost {
 			producer.evict(1);
 			producer.evict(2);
+			if forgotten {
+				producer.forget_lost();
+			}
 		}
-		// Handing out a group prunes the skipped runs.
+		// A hand-out can fold the gap even when the eviction log forgot it.
 		append_at(&mut producer, 7000);
 		assert_eq!(drain(&mut subscriber), vec![5]);
 		subscriber.update(narrow.with_max(Duration::from_secs(10))).unwrap();
@@ -25935,8 +25946,9 @@ fn a_widening_asks_again_for_a_lost_stale_skip() {
 		read.sort();
 		read
 	};
-	assert_eq!(read(false), [1, 2]);
-	assert_eq!(read(true), [1, 2], "the lost skip is asked again");
+	assert_eq!(read(false, false), [1, 2]);
+	assert_eq!(read(true, false), [1, 2], "the lost skip is asked again");
+	assert_eq!(read(true, true), [1, 2], "even after the pool forgets it");
 }
 
 /// Re-offered under a budget the track's max age bounds, a group still stale there is
@@ -26064,11 +26076,7 @@ fn a_skipped_group_outlives_the_fold_of_its_neighbours() {
 		append_at(&mut producer, millis);
 		assert_eq!(drain(&mut subscriber).len(), 1);
 	}
-	assert_eq!(
-		subscriber.delivered_runs(),
-		2,
-		"folded up to the skipped groups, no further"
-	);
+	assert_eq!(subscriber.delivered_runs(), 1, "the fold can pass dormant skips");
 
 	subscriber.update(narrow.with_max(Duration::from_secs(60))).unwrap();
 	assert_eq!(drain(&mut subscriber), vec![2, 1]);
@@ -26091,30 +26099,39 @@ fn a_skip_at_the_max_age_bound_folds_into_the_floor() {
 	assert_eq!(subscriber.delivered_runs(), 1, "the gap at group 0 folded");
 }
 
-/// A skipped group gone from the cache can never be offered again, so the cursor forgets
-/// it and a widening finds nothing.
+/// The run limit retires only old exceptions. A widening must not replay
+/// the interleaved keys that were really handed out.
 #[test]
 #[cfg(feature = "async")]
-fn an_evicted_skip_is_forgotten() {
+fn a_widening_past_the_skip_limit_retries_only_exact_exceptions() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let requests = producer.requests();
+	let narrow = Subscription::default().with_max(Duration::from_millis(1));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
-	assert_eq!(drain(&mut subscriber), vec![0]);
-	for millis in [1000, 2000, 3000, 6000] {
-		append_at(&mut producer, millis);
+	assert_eq!(drain(&mut subscriber), [0]);
+	let Inner::Plain(cursor) = &mut subscriber.inner else {
+		unreachable!()
+	};
+	// Seed the same sparse verdicts a long-lived reader accumulates, with no
+	// cache or eviction history left. Keep the widening small.
+	for i in 0..crate::ledger::MAX_RUNS as u64 + 2 {
+		cursor.skip(2 * i + 1, Duration::from_millis(if i < 4 { 1 } else { 50 }));
+		cursor.record.delivered.insert(2 * i + 2);
 	}
-	assert_eq!(drain(&mut subscriber), vec![4, 3]);
-	assert_eq!(skipped_runs(&subscriber), 1);
-
-	evict(&producer, 1);
-	evict(&producer, 2);
-	append_at(&mut producer, 7000);
-	assert_eq!(drain(&mut subscriber), vec![5]);
-	assert_eq!(skipped_runs(&subscriber), 0);
-	subscriber.update(narrow.with_max(Duration::from_secs(60))).unwrap();
-	assert_eq!(drain(&mut subscriber), Vec::<u64>::new());
+	cursor.record.delivered.fold_below(10, cursor.filter.window.groups());
+	assert_eq!(skipped_runs(&subscriber), crate::ledger::MAX_RUNS);
+	write_sized(producer.create_empty(group::Info { start: 10 }).map(Some), 10, 1);
+	subscriber.update(narrow.with_max(Duration::from_millis(10))).unwrap();
+	let mut read = drain(&mut subscriber);
+	let mut fills = Vec::new();
+	while serve_fills(&requests, &mut fills, 1) > 0 {
+		read.extend(drain(&mut subscriber));
+	}
+	read.sort();
+	assert_eq!(read, [5, 7]);
 }
+
 /// Distinct transport starts retain delivery outcomes, but share the same indexed
 /// bytes even while every earlier delivery is held by an unread consumer.
 #[kio::test]

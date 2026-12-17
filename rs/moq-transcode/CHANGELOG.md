@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Transcoder::decoded` hands out a `decoded::Consumer` pull handle on the newest picture of the ladder's shared video decode. Holding one keeps the source subscription and decoder running with no rung encoding (even with no video rung configured, or when the encoder refuses every rung), follows source switches, waits out a finished source track for the next one, skips pictures a slow reader missed instead of queueing them, and ends with the transcoder. A transcoder never asked for one does no work for it.
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.25...moq-transcode-v0.22.0) - 2026-12-06
 
 ### Changed

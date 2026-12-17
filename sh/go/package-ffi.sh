@@ -105,9 +105,10 @@ for f in "$SOURCE_DIR"/moq/*.go; do
     cp "$f" "$PKG_STAGE/moq/"
 done
 
-# Dual-license files lifted from the workspace root, plus the BSD notice of the
-# Opus (kodecs-opus) that moq-ffi links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS; do
+# Dual-license files lifted from the workspace root, plus the notices of Opus
+# (kodecs-opus) and jpeg-encoder's IJG code that moq-ffi links, which binary
+# redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG; do
     src="$WORKSPACE_DIR/${license%%:*}"
     [[ -f "$src" ]] || {
         echo "Error: missing $src" >&2

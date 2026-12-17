@@ -720,7 +720,8 @@ impl Producer {
 			rendition,
 			position: (state.resets, state.produced - state.rows.len() as u64),
 			listed: Some(state.produced),
-			// Yield after four misses. Late in a full window one miss can take over 500 ready polls.
+			// Yield after four misses: each opens a fresh subscription, and a long run of them must
+			// not hold the task.
 			skip_budget: kio::coop::Budget::new(3),
 			feed: None,
 			fetch: None,

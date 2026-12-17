@@ -287,13 +287,16 @@ impl Interval {
 /// Run a caller-driven state machine on the ambient clock until it returns an error.
 ///
 /// `poll` is called with the current instant and returns when it next wants to be
-/// polled: `Ok(Some(at))` by `at` or on a wake, `Ok(None)` only on a wake.
+/// polled: `Ok(Some(at))` by `at` or on a wake, `Ok(None)` only on a wake. An `at` later
+/// than the one asked before takes effect once the earlier timer fires, so `poll` may be
+/// called at that earlier instant first.
 #[cfg(feature = "async")]
 pub async fn drive<E>(mut poll: impl FnMut(Instant, &crate::Waiter) -> Result<Option<Instant>, E> + Unpin) -> E {
 	let mut timer: Option<Sleep> = None;
 	crate::wait(move |waiter| {
 		loop {
-			let at = match poll(crate::clock::now(), waiter) {
+			let now = crate::clock::now();
+			let at = match poll(now, waiter) {
 				Ok(Some(at)) => at,
 				Ok(None) => {
 					timer = None;
@@ -302,7 +305,11 @@ pub async fn drive<E>(mut poll: impl FnMut(Instant, &crate::Waiter) -> Result<Op
 				Err(err) => return Poll::Ready(err),
 			};
 			let sleep = timer.get_or_insert_with(|| sleep_until(at));
-			if sleep.deadline() != at {
+			// A sleep still ahead of a later `at` only polls early, which the contract
+			// allows: keep it rather than postpone, so a deadline that moved later without
+			// waking the machine re-arms nothing until the sleep fires.
+			let armed = sleep.deadline();
+			if at < armed || (at != armed && armed <= now) {
 				sleep.reset(at);
 			}
 			if waiter.poll_future(Pin::new(sleep)).is_pending() {

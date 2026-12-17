@@ -28,6 +28,16 @@ export namespace Announce {
 		covering?: boolean;
 		hidden?: boolean;
 	}
+	export type RouteEvent = {
+		kind: "end" | "offline" | "restart" | "start" | "update";
+	} & Announce.Announce;
+	export class Routes {
+		[Symbol.asyncIterator](): AsyncGenerator<Announce.RouteEvent, void, undefined>;
+		close(): void;
+		get closed(): GetPromise<Error | null>;
+		next(): Promise<Announce.RouteEvent | undefined>;
+		get synced(): Getter<boolean>;
+	}
 }
 
 export namespace Auth {
@@ -309,6 +319,7 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
+	routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Getter<Connection.Status>;
@@ -569,6 +580,7 @@ export namespace Origin {
 		get discovery(): Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
+		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	}
 	export type Cost = bigint;
 	export interface FollowOptions {
@@ -595,6 +607,7 @@ export namespace Origin {
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
+		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
 		scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
@@ -608,6 +621,7 @@ export namespace Origin {
 		readonly discovery: Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
+		routes?(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	}
 	export class Request {
 		readonly path: Path.Valid;

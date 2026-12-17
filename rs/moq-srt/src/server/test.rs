@@ -202,6 +202,21 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
 }
 
+/// A serve that ends before its connection's last report still returns only once that report
+/// is on the wire counters, so an embedder dropping its stats guard right after counts it.
+#[tokio::test]
+async fn settled_waits_for_the_last_report() {
+	let (reporter, statistics) = watch::channel(SocketStatistics::default());
+	let wire = Wire::new();
+	// The connection reports after the serve has already ended, then closes.
+	tokio::spawn(async move {
+		tokio::task::yield_now().await;
+		reporter.send_replace(report(3, 1316));
+	});
+	assert_eq!(settled(statistics, wire.clone(), async { 7 }).await, 7);
+	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
+}
+
 /// A play's connection counts at least the SRT packets of the payload it sent.
 /// kodecs-srt's own data-only counters give the ground truth: payload plus a 16 byte SRT
 /// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
@@ -227,7 +242,10 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	let mut receiver = caller.await.unwrap();
 
 	let (sent, received) = (Wire::new(), Wire::new());
-	let tracking = [track(&sender, sent.clone()), track(&receiver, received.clone())];
+	let tracking = [
+		tokio::spawn(record(reports(sender.statistics()), sent.clone())),
+		tokio::spawn(record(reports(receiver.statistics()), received.clone())),
+	];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
 	for _ in 0..MESSAGES {
@@ -1562,8 +1580,18 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 
 #[tokio::test]
 async fn accept_libsrt() {
+	accept_libsrt_on(loopback().await).await;
+}
+
+/// FFmpeg's libsrt caller connects, or is refused, through a QUIC listener's demuxed port as
+/// through a bound one.
+#[tokio::test]
+async fn accept_libsrt_on_the_quic_port() {
+	accept_libsrt_on(shared_port().await.0).await;
+}
+
+async fn accept_libsrt_on(mut server: Server) {
 	use crate::libsrt::{cases, receive, sender};
-	let mut server = loopback().await;
 	for (options, local, rejection) in cases("passphrase=shared-secret&pbkeylen=32") {
 		let mut peer = sender(server.local_addr(), "caller", options).await;
 		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
@@ -1581,4 +1609,86 @@ async fn accept_libsrt() {
 			peer.kill().await.unwrap();
 		}
 	}
+}
+
+/// A QUIC listener whose port also serves SRT through its demux, accepting every MoQ session.
+async fn shared_port() -> (Server, SocketAddr) {
+	kio::clock::host_time(); // real sockets
+	let demux = moq_tokio::quic::demux::Demux::default();
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.demux = demux.clone();
+	let mut listener = config.init().unwrap().listen().await.unwrap();
+	let quic = listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		while let Ok(request) = listener.accept().await {
+			tokio::spawn(async move {
+				if let Ok(session) = request.ok().await {
+					let _ = session.closed().await;
+				}
+			});
+		}
+	});
+	let server = Server::feed(demux.srt().unwrap(), Config { latency: LATENCY }).unwrap();
+	assert_eq!(server.local_addr(), quic);
+	(server, quic)
+}
+
+/// An SRT caller publishes to the QUIC port, and a QUIC client connecting from a new address
+/// mid-session still reaches QUIC, while the SRT session keeps flowing.
+#[tokio::test]
+async fn srt_shares_the_quic_port() {
+	let (mut server, quic) = shared_port().await;
+	let handshakes = async {
+		tokio::join!(
+			async {
+				let Some(Request::Publish(publish)) = server.accept().await else {
+					panic!("m=publish must create a publish request");
+				};
+				publish.handshake(None).await.unwrap()
+			},
+			call(quic, "#!::r=shared,m=publish", LATENCY),
+		)
+	};
+	let (mut published, mut caller) = kio::clock::timeout(Duration::from_secs(10), handshakes)
+		.await
+		.expect("the SRT handshake hung");
+
+	let mut deliver = async |payload: &'static [u8]| {
+		caller
+			.send(kio::clock::now(), Bytes::from_static(payload))
+			.await
+			.unwrap();
+		let (_, received) = kio::clock::timeout(Duration::from_secs(3), published.socket.recv())
+			.await
+			.expect("the SRT payload never arrived")
+			.expect("the SRT connection closed");
+		assert_eq!(received.as_ref(), payload);
+	};
+	deliver(b"before").await;
+
+	let mut client = moq_tokio::connect::Config::default();
+	client.tls.insecure = Some(true);
+	client.websocket.enabled = Some(false);
+	let client = client.init(Default::default()).unwrap();
+	let url: url::Url = format!("https://localhost:{}", quic.port()).parse().unwrap();
+	let session = kio::clock::timeout(Duration::from_secs(10), client.with_reconnect(false).connect(url))
+		.await
+		.expect("the QUIC handshake hung")
+		.expect("the QUIC session failed");
+
+	deliver(b"after").await;
+	drop(session);
+}
+
+/// A caller's encryption is refused through a demuxed port as through a bound one, and the
+/// refusal reaches the caller.
+#[tokio::test]
+async fn a_shared_port_refuses_a_wrong_passphrase() {
+	let (mut server, _) = shared_port().await;
+	let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
+	let (accepted, caller) = handshake(&mut server, "publish", Some(PASSPHRASE), caller).await;
+	assert_eq!(refused(accepted), Refused::Passphrase);
+	assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
 }

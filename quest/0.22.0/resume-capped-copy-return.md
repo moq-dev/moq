@@ -22,7 +22,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) - carries the test workaround for `#10337`
-- [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/0.22.0/resume-owed-gap-fixes.md) - sibling `resume.rs` backfill fixes
 
 ## Closes
 

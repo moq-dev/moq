@@ -1382,4 +1382,203 @@ fn independent_watches_share_split_horizon() {
 	assert!(told(&reopened).is_empty());
 }
 
+/// Where claims are filed for the reshape differential: the prefixes it moves between, the
+/// boundaries between them, a hidden path, and subtrees both sides of a move keep.
+const RESHAPED: &[&str] = &[
+	"",
+	"a",
+	"a/live",
+	"a/live/x",
+	"a/live/x/y",
+	"a/.h",
+	"a/.h/z",
+	"a/other",
+	"b",
+	"b/c",
+];
+
+/// The sets of prefixes the reader moves between, each one a reader may ask for at once.
+const ASKS: &[&[&str]] = &[
+	&[""],
+	&["a"],
+	&["a/live"],
+	&["a/live/x", "a/other"],
+	&["a/.h", "a/live"],
+	&["a", "b"],
+	&["a/live", "b/c"],
+	&["b"],
+	&[],
+];
+
+/// A peer reading a stream as it arrives: what it holds, and what each marker it awaits drops.
+struct Holder {
+	stream: Stream,
+	/// Each claim it holds, as it was last told.
+	held: BTreeMap<Broadcast, Claim>,
+	/// The prefixes asked for now, as the node sees them.
+	asks: BTreeSet<Path>,
+	/// What each `Edited` still to come drops at both sides: an edit's removed prefixes, or
+	/// nothing for a reshape.
+	markers: std::collections::VecDeque<Vec<Path>>,
+}
+
+impl Holder {
+	fn new(node: &Node, tag: u64) -> Self {
+		Self {
+			stream: node.connect(tag, port(Role::Scoped(Vec::new()))).unwrap(),
+			held: BTreeMap::new(),
+			asks: BTreeSet::new(),
+			markers: Default::default(),
+		}
+	}
+
+	/// Move to asking for `next`, in place or as the peer's own edit that drops what it removes.
+	fn ask(&mut self, next: &[&str], reshape: bool) {
+		let next: BTreeSet<Path> = next.iter().map(|path| Path::new(path).unwrap()).collect();
+		let edit = Edit {
+			remove: self.asks.difference(&next).cloned().collect(),
+			add: next.difference(&self.asks).cloned().collect(),
+		};
+		match reshape {
+			true => {
+				self.stream.reshape(edit).unwrap();
+				self.markers.push_back(Vec::new());
+			}
+			false => {
+				self.markers.push_back(edit.remove.clone());
+				self.stream.recv(Msg::Ask(edit)).unwrap();
+			}
+		}
+		self.stream.flush();
+		self.asks = next;
+	}
+
+	/// Read up to `count` messages, each in order with the markers before it.
+	fn read(&mut self, count: usize) {
+		for _ in 0..count {
+			let Some(msg) = self.stream.try_wire() else {
+				return;
+			};
+			match msg {
+				Msg::Edited => {
+					let removed: BTreeSet<Path> = self
+						.markers
+						.pop_front()
+						.expect("a marker answers an edit")
+						.into_iter()
+						.collect();
+					self.held
+						.retain(|(path, _), _| !crate::route::within_any(path, &removed));
+				}
+				Msg::Announce { changes } => {
+					for (broadcast, change) in changes {
+						match change {
+							Change::Live(claim) => _ = self.held.insert(broadcast, claim),
+							_ => assert!(self.held.remove(&broadcast).is_some(), "{broadcast:?} ends, never held"),
+						}
+					}
+				}
+				Msg::Synced(_) => {}
+				msg => panic!("a scoped reader is sent {msg:?}"),
+			}
+		}
+	}
+}
+
+/// A reader that reshapes what it asks for, in place or by its own edits, while claims churn
+/// and it reads late, ends up holding exactly what a fresh reader of the same prefixes is
+/// told: the stream keeps every change on its side of each marker, however it coalesces.
+#[test]
+fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
+	for seed in 0..48 {
+		let (node, clock) = node();
+		let mut rng = Rng(seed);
+		let identities: Vec<Identity> = ["i", "j"].map(|id| id.parse().unwrap()).to_vec();
+		let mut reader = Holder::new(&node, 1);
+		if rng.below(2) == 0 {
+			node.lock().queues[&reader.stream.key].lock().eager = true;
+		}
+		for step in 0..120 {
+			match rng.below(10) {
+				0..=2 => {
+					let batch: Vec<_> = (0..1 + rng.below(3))
+						.map(|_| {
+							let path = Path::new(RESHAPED[rng.below(RESHAPED.len() as u64) as usize]).unwrap();
+							let identity = identities[rng.below(2) as usize].clone();
+							let change = match rng.below(5) {
+								0 => Change::Ended,
+								1 => Change::Lost,
+								_ => live(rng.below(3)),
+							};
+							(Filing::default(), (path, identity), change)
+						})
+						.collect();
+					node.own_batch(batch);
+				}
+				3..=4 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], true),
+				5 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], false),
+				6 => {
+					if let Poll::Ready(Some(_)) = node.poll_deadline(None, &kio::Waiter::noop()) {
+						expire(&node, &clock);
+					}
+				}
+				_ => reader.read(rng.below(6) as usize),
+			}
+			if step % 20 != 19 {
+				continue;
+			}
+			reader.read(usize::MAX);
+			let mut fresh = Holder::new(&node, 2);
+			let asks: Vec<&str> = reader.asks.iter().map(Path::as_str).collect();
+			fresh.ask(&asks, false);
+			fresh.read(usize::MAX);
+			assert_eq!(reader.held, fresh.held, "seed {seed}, step {step}: asking for {asks:?}");
+		}
+	}
+}
+
+/// A reshape's changes stay between its marker and its SYNCED: behind what was queued before,
+/// a peer's edit included, and ahead of what a later edit queues, whether the peer keeps up or
+/// its queue coalesces.
+#[test]
+fn a_reshape_keeps_its_place_in_the_queue() {
+	let sent = |eager: bool| {
+		let (node, _) = node();
+		let reader = viewer(&node, 1);
+		node.lock().queues[&reader.key].lock().eager = eager;
+		while reader.try_wire().is_some() {}
+		node.own(Filing::default(), cast("a/x"), live(0));
+		node.own(Filing::default(), cast("a/y"), live(0));
+		let edit = |remove: &[&str], add: &[&str]| Edit {
+			remove: remove.iter().map(|path| Path::new(path).unwrap()).collect(),
+			add: add.iter().map(|path| Path::new(path).unwrap()).collect(),
+		};
+		// The peer's edit, still unread, then a reshape of what it asks for, then another edit.
+		reader.recv(Msg::Ask(edit(&[""], &["a", "b"]))).unwrap();
+		node.own(Filing::default(), cast("b/y"), live(0));
+		reader.reshape(edit(&["a"], &["a/x"])).unwrap();
+		node.own(Filing::default(), cast("a/x/z"), live(0));
+		reader.recv(Msg::Ask(edit(&["b"], &[]))).unwrap();
+		reader.flush();
+		std::iter::from_fn(|| reader.try_wire())
+			.flat_map(|msg| match msg {
+				Msg::Announce { changes } => (changes.iter())
+					.map(|((path, _), change)| format!("{path} {}", matches!(change, Change::Live(_))))
+					.collect(),
+				Msg::Synced(path) => vec![format!("Synced {path}")],
+				msg => vec![format!("{msg:?}")],
+			})
+			.collect::<Vec<String>>()
+	};
+	let reshaped = ["Edited", "a/y false", "Synced a/x", "a/x/z true", "Edited"];
+	let kept_up = [
+		"a/x true", "a/y true", "Edited", "a/x true", "a/y true", "Synced a", "Synced b", "b/y true",
+	];
+	assert_eq!(sent(false), [&kept_up[..], &reshaped].concat());
+	// Coalesced, the peer's edits retire what they drop before it was sent: what the root read
+	// queued, and `b/y`, which the last edit drops.
+	let coalesced = ["Edited", "a/x true", "a/y true", "Synced a", "Synced b"];
+	assert_eq!(sent(true), [&coalesced[..], &reshaped].concat());
+}
+
 mod turnover;

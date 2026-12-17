@@ -753,7 +753,7 @@ test("close waits for a request served while withdrawals are in flight", async (
 		connect({ url, transport: pair.client, consume: destination }),
 		accept({ url, transport: pair.server, publish: source.consume() }),
 	]);
-	const announced = destination.routes();
+	const announced = destination.wireRoutes();
 	let closed = false;
 	void pair.server.closed.then(() => {
 		closed = true;
@@ -1166,8 +1166,8 @@ for (const name of ["resets", "stops"] as const) {
 		]);
 		const cam = up.route(Path.from("up/cam"));
 		const room = down.route(Path.from("down/room"));
-		const atServer = fromClient.routes();
-		const atClient = fromServer.routes();
+		const atServer = fromClient.wireRoutes();
+		const atClient = fromServer.wireRoutes();
 		let closed = false;
 		void pair.client.closed.then(() => {
 			closed = true;
@@ -1225,7 +1225,7 @@ for (const [code, transport] of [
 			accept({ url, transport: pair.server, publish: down.consume() }),
 		]);
 		const room = down.route(Path.from("down/room"));
-		const atClient = fromServer.routes();
+		const atClient = fromServer.wireRoutes();
 		try {
 			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
 			serverAnnounce.reset(code);
@@ -1313,8 +1313,8 @@ test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 an
 	]);
 	const cam = up.route(Path.from("up/cam"));
 	const room = down.route(Path.from("down/room"));
-	const atServer = fromClient.routes();
-	const atClient = fromServer.routes();
+	const atServer = fromClient.wireRoutes();
+	const atClient = fromServer.wireRoutes();
 	let closed = false;
 	void pair.server.closed.then(() => {
 		closed = true;

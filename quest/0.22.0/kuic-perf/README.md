@@ -92,7 +92,7 @@ when one attribute moved.
   `sh/rs/instructions.sh` bypass `mbx` (`MBX_DISABLE=1`).
 - [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moved every
   bench to swole's harness: `just bench <base> -- -p kuic ...` times each
-  bench in pairs under the benchmark lock, on one leased core, and counts
+  bench in pairs under the benchmark lock, on one pinned CPU, and counts
   its calls with the hardware counters the host allows.
 - `just bench-relay <base> quic` compares the relay workloads over QUIC in
   paired rounds, and [loaded cells](/quest/m4/perf/bench-loaded-cells.md)
@@ -135,7 +135,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    `send_write_size/streams_1/bytes_64`, `endpoint_handshake`) and run
    `just bench <merge-base> --benchmarks <file> -- -p kuic --features _fuzz
    --bench receive --bench streams --bench endpoint`. It builds both sides,
-   times them in pairs on one leased core with an interval on the change,
+   times them in pairs on one pinned CPU with an interval on the change,
    and counts each side's calls with every counter the host allows, in
    passes the CPU counts without multiplexing.
    - Time per call is the paired change, never a fixed-duration run's

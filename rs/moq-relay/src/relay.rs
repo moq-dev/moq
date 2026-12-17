@@ -20,7 +20,7 @@
 //! Calling `load` means a new step arrives with the update, and a reshaped API
 //! is a compile error.
 
-use std::task::Poll;
+use std::{pin::Pin, task::Poll};
 
 use anyhow::Context;
 use axum::Router;
@@ -119,9 +119,12 @@ pub struct Relay {
 	/// The cluster's own QUIC listener, requiring a client certificate. `None`
 	/// unless `cluster.listen.bind` is set.
 	peers: Option<moq_tokio::Listener>,
-	/// The tokio QUIC listener's demux, which every worker shares. `None` when
-	/// nothing on tokio serves QUIC: a stream-only relay, or the io_uring workers.
+	/// The tokio QUIC listener's demux, which every worker shares, until its WebRTC
+	/// feed is taken. `None` when nothing on tokio serves QUIC: a stream-only relay, or
+	/// the io_uring workers.
 	demux: Option<moq_tokio::quic::demux::Demux>,
+	/// The same demux, which hands out one SRT feed at a time.
+	srt: Option<moq_tokio::quic::demux::Demux>,
 	/// The sockets this relay hands to the relay that replaces it. `None` unless
 	/// `handoff.socket` is set.
 	handoff: Option<crate::handoff::Handoff>,
@@ -140,12 +143,15 @@ impl Relay {
 	/// [`Driver`](crate::cluster::Driver), which holds the origin's lifecycle work and
 	/// the cache governor and stats publisher, is only stored, and no session is admitted until
 	/// [`Self::run`] drives both.
-	pub async fn load(config: Config) -> anyhow::Result<Self> {
-		// Keep the large debug state machine off the embedder's main-thread stack.
-		Box::pin(Self::load_inner(config.resolve()?)).await
+	pub fn load(config: Config) -> impl Future<Output = anyhow::Result<Self>> + Send {
+		// Only a pointer reaches the caller: a debug build reserves room in the
+		// awaiting poll frame for each copy of an awaited future, and an embedder's
+		// main thread pays for that frame.
+		Box::pin(Self::load_inner(config))
 	}
 
-	async fn load_inner(resolved: crate::config::Resolved) -> anyhow::Result<Self> {
+	async fn load_inner(config: Config) -> anyhow::Result<Self> {
+		let resolved = config.resolve()?;
 		let resolved_config = Box::new(Config::clone(&resolved));
 		let config = resolved.into_inner();
 		let drain_timeout = config.drain_timeout();
@@ -437,6 +443,7 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
+			srt: demux.clone(),
 			demux,
 			handoff,
 			alone,
@@ -498,6 +505,17 @@ impl Relay {
 	/// split the port yet.
 	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
 		self.demux.take().map(|demux| demux.webrtc())
+	}
+
+	/// SRT arriving on the QUIC port, for an embedder's SRT listener (`moq_srt::Server::feed`)
+	/// to serve and answer through the same port: each caller's handshake request, then its
+	/// session once the listener pins it.
+	///
+	/// Until it is taken, and once it is dropped, that traffic is dropped and counted.
+	/// `None` while a feed taken earlier on the same listening sockets is alive, or when no
+	/// tokio listener serves QUIC, as for [`Self::webrtc`].
+	pub fn srt(&self) -> Option<moq_tokio::quic::demux::Srt> {
+		self.srt.as_ref().and_then(moq_tokio::quic::demux::Demux::srt)
 	}
 
 	/// The RTMP and RTMPS connections the public web listeners classify, for the
@@ -613,7 +631,7 @@ impl Relay {
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
 	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.
-	pub async fn run(mut self) -> anyhow::Result<()> {
+	pub fn run(mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
 		// Held past `run_inner`, so a waiter sees the failure before the close.
 		let ready = self.ready.clone();
 		// Polled beside everything `run_inner` does, startup and teardown included. A
@@ -628,25 +646,32 @@ impl Relay {
 			}
 			Poll::<std::convert::Infallible>::Pending
 		});
-		// Serving branches must not inflate the caller's stack frame.
-		let result = tokio::select! {
-			biased;
-			result = Box::pin(self.run_inner()) => result,
-			never = driving => match never {},
-		};
-		if let Err(err) = &result {
-			// A handle may have reserved a dial port before startup failed, before
-			// run_inner reached its normal teardown.
-			cluster.close().await;
-			ready.send_if_modified(|startup| {
-				let starting = matches!(startup, Startup::Starting);
-				if starting {
-					*startup = Startup::Failed(format!("{err:#}").into());
-				}
-				starting
-			});
-		}
-		result
+		// Built and boxed here rather than in the async block below, whose poll
+		// frame stays on the stack while serving: a debug build would reserve room
+		// there for this large state machine, as it would in the caller for the
+		// returned future were it not boxed too. `dyn` keeps the proof that the
+		// returned future is `Send` from walking every await in `run_inner`.
+		let inner: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> = Box::pin(self.run_inner());
+		Box::pin(async move {
+			let result = tokio::select! {
+				biased;
+				result = inner => result,
+				never = driving => match never {},
+			};
+			if let Err(err) = &result {
+				// A handle may have reserved a dial port before startup failed, before
+				// run_inner reached its normal teardown.
+				cluster.close().await;
+				ready.send_if_modified(|startup| {
+					let starting = matches!(startup, Startup::Starting);
+					if starting {
+						*startup = Startup::Failed(format!("{err:#}").into());
+					}
+					starting
+				});
+			}
+			result
+		})
 	}
 
 	async fn run_inner(self) -> anyhow::Result<()> {
@@ -876,7 +901,7 @@ impl Relay {
 		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown).clone();
 		let serve_peers = Box::pin(async {
 			match peers.as_mut() {
-				Some(peers) => serve_listening(peers, &cluster, &auth, &peer_shutdown, &sessions).await,
+				Some(peers) => Box::pin(serve_listening(peers, &cluster, &auth, &peer_shutdown, &sessions)).await,
 				None => std::future::pending().await,
 			}
 		});
@@ -896,7 +921,7 @@ impl Relay {
 					left,
 					window,
 				};
-				match handoff.run(events).await {
+				match Box::pin(handoff.run(events)).await {
 					Ok(never) => match never {},
 					Err(err) => Err::<(), _>(err),
 				}
@@ -923,27 +948,56 @@ impl Relay {
 		// Release the dial tasks before waiting for their shutdown.
 		let closing = cluster.begin_close();
 		drop(running);
-		step("cluster.close", closing).await;
+		teardown(Teardown {
+			closing,
+			server,
+			peers,
+			workers,
+			#[cfg(uring)]
+			uring,
+		})
+		.await;
+
+		result
+	}
+}
+
+/// What [`teardown`] releases once serving ends.
+struct Teardown<C> {
+	closing: C,
+	server: moq_tokio::Listener,
+	peers: Option<moq_tokio::Listener>,
+	workers: Option<moq_tokio::worker::Group>,
+	#[cfg(uring)]
+	uring: Option<crate::uring::Spawned>,
+}
+
+/// Release the listeners and workers in order once serving ends.
+///
+/// A plain function building a boxed future, so the large shutdown futures occupy
+/// this short-lived frame instead of `run_inner`'s poll frame, which a debug build
+/// sizes for every future it awaits and keeps on the stack while serving.
+fn teardown<C: Future<Output = ()> + Send + 'static>(t: Teardown<C>) -> Pin<Box<impl Future<Output = ()> + Send>> {
+	Box::pin(async move {
+		step("cluster.close", t.closing).await;
 
 		// Dropping the listener would leave its QUIC socket open until the
 		// endpoint's closing connections finish in the background, past `run`.
-		step("server.close", server.close()).await;
-		if let Some(peers) = peers {
+		step("server.close", t.server.close()).await;
+		if let Some(peers) = t.peers {
 			step("peers.close", peers.close()).await;
 		}
 
 		// Explicitly, so the joins land on the blocking pool rather than on the
 		// executor thread this future happens to be running on.
-		if let Some(workers) = workers {
+		if let Some(workers) = t.workers {
 			step("workers.shutdown", workers.shutdown()).await;
 		}
 		#[cfg(uring)]
-		if let Some(uring) = uring {
+		if let Some(uring) = t.uring {
 			step("uring.shutdown", uring.shutdown()).await;
 		}
-
-		result
-	}
+	})
 }
 
 /// How long a step of the teardown runs before it is logged as still going.

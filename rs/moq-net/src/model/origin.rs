@@ -1344,6 +1344,49 @@ struct Pending {
 	wake: Option<Instant>,
 	/// The update hold, from the first poll that saw the entry as one.
 	held: Option<Held>,
+	/// For a metadata update queued over a delivered route, what the consumer saw before
+	/// it: the cursor moving back to that first cancels the update.
+	seen: Option<Seen>,
+}
+
+/// What a consumer was shown at a prefix, compared as [`TableCursor::update`] dedupes a
+/// winner: its metadata, servability, and for a lookup the entry. It holds the route's
+/// credential without presenting it, so an unread cursor keeps no replaced grant alive.
+struct Seen {
+	/// The metadata, less its credential.
+	meta: RouteMeta,
+	auth: Option<crate::auth::CredentialRef>,
+	served: bool,
+	/// The winning entry, for a lookup alone.
+	id: Option<u64>,
+}
+
+impl Seen {
+	fn new(mut route: CursorRoute, lookup: bool) -> Self {
+		let auth = route.meta.5.take().map(|auth| auth.downgrade());
+		Self {
+			meta: route.meta,
+			auth,
+			served: route.served,
+			id: lookup.then_some(route.id),
+		}
+	}
+
+	/// Whether the cursor would deliver nothing moving from this to `meta`.
+	fn shows(&self, meta: &RouteMeta, served: bool, id: u64) -> bool {
+		let auth = match (&self.auth, &meta.5) {
+			(None, None) => true,
+			(Some(seen), Some(auth)) => seen.is(auth),
+			_ => false,
+		};
+		let (hops, cost, peer, identity, epoch, _, node, available, above, standing) = &self.meta;
+		auth && self.served == served
+			&& self.id.is_none_or(|seen| seen == id)
+			&& (hops, cost, peer, identity, epoch, node, available, above, standing)
+				== (
+					&meta.0, &meta.1, &meta.2, &meta.3, &meta.4, &meta.6, &meta.7, &meta.8, &meta.9,
+				)
+	}
 }
 
 impl Pending {
@@ -1459,6 +1502,7 @@ impl OriginConsumerState {
 				seq,
 				wake: None,
 				held: None,
+				seen: None,
 			},
 		);
 	}
@@ -1494,6 +1538,28 @@ impl OriginConsumerState {
 			}
 		};
 		self.put(prefix, new);
+	}
+
+	/// The route of one identity at delivered `prefix` moved from `from` onto one that
+	/// delivers `meta`, `served`, through entry `id`: a metadata update, unless the cursor
+	/// moved back to what the consumer saw before an update it has yet to take, which
+	/// then says nothing.
+	fn apply_move(&mut self, prefix: Path, meta: RouteMeta, from: Seen, served: bool, id: u64) {
+		match self.pending.get(&prefix) {
+			None if self.delivered.contains_key(&prefix) => {
+				self.insert(prefix.clone(), PendingUpdate::Announce(meta), false);
+				self.pending.get_mut(&prefix).expect("just queued").seen = Some(from);
+			}
+			Some(Pending {
+				update: Some(PendingUpdate::Announce(_)),
+				seen: Some(seen),
+				..
+			}) if seen.shows(&meta, served, id) => {
+				let pending = self.remove(&prefix).expect("queued");
+				self.owed -= usize::from(pending.owed);
+			}
+			_ => self.apply_announce(prefix, meta),
+		}
 	}
 
 	/// Another identity replaces the route at `prefix`, `old`, which was `lost` if it went
@@ -2446,7 +2512,13 @@ impl TableCursor {
 			// lookup, which a refusal by the one before asks again.
 			Some(previous)
 				if previous.meta == meta && previous.served == served && !(self.lookup && previous.id != entry.id) => {}
-			_ => {
+			Some(previous) => {
+				if let Ok(mut state) = self.state.write() {
+					let from = Seen::new(previous, self.lookup);
+					state.apply_move(self.under.rejoin(presented), meta, from, served, entry.id);
+				}
+			}
+			None => {
 				if let Ok(mut state) = self.state.write() {
 					state.apply_announce(self.under.rejoin(presented), meta);
 				}
@@ -2690,6 +2762,11 @@ impl Mounted {
 	/// is broader than the mount point as the handle sees it, covers no more than that.
 	pub fn beneath(&self, path: &Path) -> u64 {
 		path.parts().count().saturating_sub(self.mount.at.parts().count()) as u64
+	}
+
+	/// Whether `other` reads through the same mount, whatever either reads of its target.
+	pub fn same_mount(&self, other: &Self) -> bool {
+		self.mount == other.mount
 	}
 }
 
@@ -4438,7 +4515,7 @@ impl Claim {
 	}
 
 	/// The route layer let go of the claim this follows: every copy of it the table holds,
-	/// each of the same node, identity and [`Lane::lifecycle`] at any epoch, goes with this one
+	/// each of the same identity and [`Lane::lifecycle`] from any claimant at any epoch, goes with this one
 	/// under one lock, rather than readers seeing the rest in turn as their sessions
 	/// retract them. They end with `ended`, else go offline.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -4750,15 +4827,23 @@ impl AnnounceProducer {
 			// claims, under the same lock, so overlapping withdrawals cannot
 			// invalidate a newer advertisement or miss the last withdrawal. A live copy
 			// of the same lite-07 claim, such as one a later showing serves over another
-			// chain, says its claimant still advertises it too.
-			let same_claim = |other: &RouteEntry| {
-				entry.node.is_some() && other.node == entry.node && other.identity == entry.identity
+			// chain, says its claimant still advertises it too. Retired, the route layer
+			// already let go of every copy of this showing, so a live copy left from
+			// another claimant whose chain passes through the peer is a later showing it
+			// still serves there.
+			let same_claim = |other: &RouteEntry, peer: &Hop| {
+				let claimant = other.node == entry.node
+					|| (matches!(how, Retract::Retired { .. }) && other.node.is_some() && other.hops.contains(peer));
+				entry.node.is_some() && claimant && other.identity == entry.identity
 			};
 			if matches!(how, Retract::Withdrawn | Retract::Retired { ended: true })
 				&& let Some(&peer) = entry.hops.iter().last()
 				&& peer != Hop::UNKNOWN
 				&& !shared.routes.node(prefix).is_some_and(|node| {
-					node.sent_by(&peer) || node.of(&entry.identity).any(|other| other.live() && same_claim(other))
+					node.sent_by(&peer)
+						|| node
+							.of(&entry.identity)
+							.any(|other| other.live() && same_claim(other, &peer))
 				}) {
 				shared.withdrawn.entry(prefix.clone()).or_default().insert(peer);
 				shared.restale(prefix, peer);
@@ -8753,20 +8838,20 @@ impl OriginState {
 	}
 
 	/// Retire every other copy at its prefix of the claim `entry` follows: the same
-	/// forwarding node, identity and showing ([`Lane::lifecycle`]), at any epoch, since a
-	/// copy whose session has yet to take a newer epoch would otherwise be left as the
-	/// fallback. See [`Claim::retire`].
+	/// identity and showing ([`Lane::lifecycle`]), whichever forwarding node claims it and at
+	/// any epoch, since a copy another claimant announced again, or one whose session has yet
+	/// to take a newer epoch, would otherwise be left as the fallback. See [`Claim::retire`].
 	///
 	/// Returns whether it retired any copy (one not retired already, live or not).
 	fn retire_copies(&mut self, entry: &RouteEntry) -> bool {
-		let Some(node) = entry.node else {
+		if entry.node.is_none() {
 			return false;
-		};
+		}
 		let Some(entries) = self.routes.node(&entry.prefix) else {
 			return false;
 		};
 		let copies: Vec<u64> = (entries.of(&entry.identity))
-			.filter(|other| other.node == Some(node) && other.lane.lifecycle == entry.lane.lifecycle && !other.retired)
+			.filter(|other| other.node.is_some() && other.lane.lifecycle == entry.lane.lifecycle && !other.retired)
 			.map(|other| other.id)
 			.collect();
 		for id in &copies {

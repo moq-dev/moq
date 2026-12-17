@@ -26,6 +26,8 @@ kio = { workspace = true, features = ["runtime"] }
 kodecs-srt = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
+# The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
+moq-tokio = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -35,6 +37,8 @@ tracing = { workspace = true }
 hang = { path = "../hang", features = ["async"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
+# A QUIC client beside an SRT caller on a demuxed port.
+url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]

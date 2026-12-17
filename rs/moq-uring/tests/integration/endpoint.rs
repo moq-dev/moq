@@ -204,6 +204,55 @@ fn dropping_the_last_connection_handle_closes_it() {
 		.expect("worker");
 }
 
+/// An endpoint left at its defaults bounds each accepted handshake by moq-net's
+/// server timeout, handing the rest of it to the layers on top, so a peer that
+/// trickles its handshake cannot hold a connection slot forever; an explicit
+/// `None` opts out.
+#[test]
+fn accepted_handshakes_have_a_deadline_by_default() {
+	let Some(mut worker) = worker("endpoint") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+	let socket = || {
+		handle
+			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+			.expect("socket")
+	};
+	let bounded = quic::Endpoint::new(
+		quic::endpoint::Config::default().with_server(server_config(&certs)),
+		socket(),
+	)
+	.expect("bounded endpoint");
+	let mut unbounded_config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	unbounded_config.handshake.timeout = None;
+	let unbounded = quic::Endpoint::new(unbounded_config, socket()).expect("unbounded endpoint");
+	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
+	let timeout = moq_net::server::DEFAULT_TIMEOUT;
+	worker
+		.block_on(async move {
+			let before = kio::clock::now();
+			let _conn = client
+				.connect(&dial_config(), bounded.local_addr(), "localhost")
+				.await
+				.expect("dial");
+			let accepted = bounded.accept().await.expect("accept");
+			let after = kio::clock::now();
+			let deadline = accepted.handshake().deadline.expect("a default deadline");
+			assert!(
+				(before.checked_add(timeout)..=after.checked_add(timeout)).contains(&Some(deadline)),
+				"the deadline is the default timeout past the first packet"
+			);
+
+			let _conn = client
+				.connect(&dial_config(), unbounded.local_addr(), "localhost")
+				.await
+				.expect("dial");
+			let accepted = unbounded.accept().await.expect("accept");
+			assert_eq!(accepted.handshake().deadline, None, "an explicit None has no deadline");
+		})
+		.expect("worker");
+}
+
 /// A close reaches both ends carrying the code and reason it was given. The
 /// closer reads its own close back out of `poll_closed`, which is what moq's
 /// session machine waits on, and the peer reads the same one off the wire.

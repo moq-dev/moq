@@ -318,6 +318,7 @@ export class Connection implements Session {
 			undefined,
 			this.#auth,
 			{ cost, priority },
+			liveness,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -470,12 +471,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
 	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	wireRoutes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	async #runSession() {

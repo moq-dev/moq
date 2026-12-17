@@ -189,7 +189,7 @@ impl Egress {
 const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The options a [`Server`] listens and a [`Client`](crate::Client) calls with: `latency` both
-/// ways, and statistics often enough for [`track`].
+/// ways, and statistics often enough for [`settled`].
 pub(crate) fn options(latency: Duration) -> SocketOptions {
 	let mut options = SocketOptions::default();
 	options.sender.peer_latency = latency;
@@ -207,15 +207,6 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
 }
 
-/// Record `socket`'s cumulative wire bytes on `wire`, from each statistics report until its
-/// connection ends.
-///
-/// The task holds only the report stream, which ends with the connection, so it outlives
-/// neither the socket nor the wait for the last report.
-fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(record(reports(socket.statistics()), wire))
-}
-
 /// Each report a connection's statistics take, ending with the connection's final one.
 fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = SocketStatistics> + Unpin {
 	Box::pin(futures::stream::unfold(statistics, |mut statistics| async move {
@@ -226,13 +217,12 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 	}))
 }
 
-/// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
-/// connection's last report, so an embedder that drops its stats guard once this returns
-/// has every report counted.
-async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
-	let result = serve.await;
-	// The task only copies counters, so it ends with the connection and cannot fail.
-	let _ = tracking.await;
+/// Run `serve`, which owns the socket and drops it, beside recording the socket's cumulative
+/// wire bytes from its `statistics` on `wire`, and return once both end: the reports end with
+/// the connection, so an embedder that drops its stats guard once this returns has every
+/// report counted. Dropping it early stops recording too.
+async fn settled<T>(statistics: watch::Receiver<SocketStatistics>, wire: Wire, serve: impl Future<Output = T>) -> T {
+	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire)).await;
 	result
 }
 
@@ -262,7 +252,21 @@ impl Server {
 		Ok(Self { listener })
 	}
 
-	/// The address the listener is bound to, with any `:0` port resolved.
+	/// Serve SRT on its share of a UDP port demuxed beside QUIC, such as
+	/// `moq_relay::Relay::srt`'s, as `config` says, so callers dial the QUIC port.
+	///
+	/// Each caller's address is pinned to SRT once its handshake completes, and released when
+	/// its connection ends. [`accept`](Self::accept) returns `None` once the port's listening
+	/// sockets are released. Fails with [`Error::Io`](crate::Error::Io) outside a tokio runtime,
+	/// which runs the listener.
+	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> Result<Self> {
+		let Config { latency } = config;
+		let listener = Listener::feed(srt, options(latency))?;
+		Ok(Self { listener })
+	}
+
+	/// The address the listener is bound to, with any `:0` port resolved, or the demuxed port's
+	/// it was fed from.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.listener.local_addr()
 	}
@@ -271,8 +275,8 @@ impl Server {
 	///
 	/// Connections whose stream id can't be routed (no usable resource name) are
 	/// rejected internally and skipped, so every [`Request`] returned is
-	/// actionable. Returns `None` only if the listener stops accepting (it
-	/// currently never does).
+	/// actionable. Returns `None` only once a [fed](Self::feed) listener's port is gone; a
+	/// bound one never stops accepting.
 	pub async fn accept(&mut self) -> Option<Request> {
 		self.incoming(None).await
 	}
@@ -701,8 +705,7 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 	let path = import.broadcast.as_str();
 	let selection = import.selection()?;
 	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
-	let tracking = track(&socket, import.wire);
-	settled(tracking, async move {
+	settled(socket.statistics(), import.wire, async move {
 		while let Some((sent, bytes)) = socket.recv().await {
 			// Only semantic ingest anchors on the SRT send time. Passthrough follows PCR.
 			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
@@ -721,9 +724,14 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
 pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
 	let latency = socket.settings().send_tsbpd_latency;
-	let tracking = track(&socket, export.wire.clone());
+	let statistics = socket.statistics();
 	let (sender, closed) = socket.into_egress();
-	settled(tracking, forward(export, latency, sender, closed)).await
+	settled(
+		statistics,
+		export.wire.clone(),
+		forward(export, latency, sender, closed),
+	)
+	.await
 }
 
 async fn forward(

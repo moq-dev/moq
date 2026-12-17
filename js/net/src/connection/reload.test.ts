@@ -225,7 +225,7 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 });
 
 // The paths `routes` has announced and not retracted since, read as they arrive.
-function present(routes: Announce.Routes): Getter<ReadonlySet<Path.Valid>> {
+function present(routes: Announce.WireRoutes): Getter<ReadonlySet<Path.Valid>> {
 	const paths = new Signal<ReadonlySet<Path.Valid>>(new Set());
 	void (async () => {
 		for await (const event of routes) {
@@ -280,7 +280,7 @@ test("a connection that gave up holds discovery open but another session can sti
 	});
 	const props = { url, consume: origin, websocket: { enabled: false } };
 	const healthy = new Reload(props);
-	const watching = origin.routes();
+	const watching = origin.wireRoutes();
 	present(watching);
 	try {
 		await clock.drive(waitFor(watching.synced, Boolean));
@@ -746,13 +746,17 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	// Each connect attempt gets a fresh server session that publishes "remote" and records
 	// what the client announced to it.
 	const servers = new Signal<
-		readonly { session: { abort: () => void }; watching: Announce.Routes; saw: Getter<ReadonlySet<Path.Valid>> }[]
+		readonly {
+			session: { abort: () => void };
+			watching: Announce.WireRoutes;
+			saw: Getter<ReadonlySet<Path.Valid>>;
+		}[]
 	>([]);
 	const stub = function StubWebTransport() {
 		const pair = createMockTransportPair(Lite.ALPN_05);
 		const saw = new OriginProducer();
 		// The server watches everything, so it asks the client for announcements.
-		const watching = saw.routes();
+		const watching = saw.wireRoutes();
 		const serverOrigin = new OriginProducer();
 		void accept(pair.server, url, { publish: serverOrigin.consume(), consume: saw }).then((session) => {
 			publish(serverOrigin, Path.from("remote"));
@@ -772,7 +776,7 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	});
 	const reader = subscribeOrigin.consume();
 	// A watch held across the reconnect: each session re-opens its announce request.
-	const watching = reader.routes();
+	const watching = reader.wireRoutes();
 	const remote = present(watching);
 
 	try {
@@ -1211,7 +1215,7 @@ test("announced refuses a starred prefix up front, before any session exists", (
 	const connection = new Connection({ enabled: false });
 	try {
 		expect(() => connection.announced(Path.from("room/*"))).toThrow();
-		expect(() => connection.routes(Path.from(Array(33).fill("a").join("/")))).toThrow();
+		expect(() => connection.wireRoutes(Path.from(Array(33).fill("a").join("/")))).toThrow();
 		expect(() => connection.announced(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 	} finally {
 		connection.close();
@@ -1277,7 +1281,7 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		};
 		const reload = viaOrigin ? new Reload({ ...props, consume: clientOrigin }) : undefined;
 		const connection = viaOrigin ? undefined : new Connection({ ...props, share: false });
-		const watching = connection ? connection.routes() : clientOrigin.routes();
+		const watching = connection ? connection.wireRoutes() : clientOrigin.wireRoutes();
 		const seen = new Set<string>();
 		void (async () => {
 			for await (const event of watching) {

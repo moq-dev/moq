@@ -1785,6 +1785,15 @@ export interface Reader {
 
 	/** The available broadcasts at or beneath `prefix`, as a live stream; see {@link Consumer.announced}. */
 	announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
+
+	/**
+	 * Every change to the routes at or beneath `prefix`; see {@link Consumer.routes}.
+	 *
+	 * {@link Consumer} and {@link Producer} both have it. It is optional only so implementations
+	 * of this interface written against 0.22.x still compile; it becomes required at the next
+	 * breaking release.
+	 */
+	routes?(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 }
 
 /**
@@ -2463,9 +2472,14 @@ export class Producer implements Table {
 		return this.#reader.announced(prefix, options);
 	}
 
-	/** Coalesced route changes at or beneath `prefix`; see {@link Consumer.routes}. @internal */
-	routes(prefix?: Path.Valid, options?: Announce.Options): announce.Routes {
+	/** Every change to the routes at or beneath `prefix`; see {@link Consumer.routes}. */
+	routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes {
 		return this.#reader.routes(prefix, options);
+	}
+
+	/** Coalesced route changes at or beneath `prefix`; see {@link Consumer.wireRoutes}. @internal */
+	wireRoutes(prefix?: Path.Valid, options?: Announce.Options): announce.WireRoutes {
+		return this.#reader.wireRoutes(prefix, options);
 	}
 
 	/**
@@ -3264,17 +3278,25 @@ export class Consumer implements Reader {
 	 * {@link Path.InvalidPrefix} for a prefix holding a `*`.
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
-		return announce.list(this.routes(prefix, options));
+		return announce.list(this.wireRoutes(prefix, options));
 	}
 
 	/**
-	 * Coalesced route changes at or beneath `prefix`, for code that forwards routes: a
-	 * re-price is an `update`, and another identity serving a path a `restart`. The prefix,
-	 * options and the watch are as for {@link announced}.
+	 * Every change to the routes at or beneath `prefix`, coalesced per prefix, for code that
+	 * ranks, forwards, or reports routes: a route changing in place is an `update`, such as one
+	 * starting or stopping to drain (see {@link RouteInfo.draining}), and another identity serving
+	 * a prefix a `restart`. The prefix, options and the watch are as for {@link announced}.
+	 */
+	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Routes {
+		return announce.routes(this.wireRoutes(prefix, options));
+	}
+
+	/**
+	 * {@link routes} with each route as the origin and sessions carry it.
 	 *
 	 * @internal
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): announce.Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): announce.WireRoutes {
 		const producer = new announce.Producer();
 		const reach: Reach = options?.exact ? "above" : options?.covering ? "both" : "beneath";
 		let listed = this.#scope.listed(prefix);

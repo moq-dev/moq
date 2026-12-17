@@ -400,7 +400,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		await waitFor(client.auth.grant, (g) => g !== undefined);
 		origin.route(Path.from("a/x"), { hidden: true }).announce();
 
-		const announced = server.routes();
+		const announced = server.wireRoutes();
 		const first = await nextRoute(announced);
 		expect(first?.prefix).toBe(Path.from("a/x"));
 		expect(first?.kind).toBe("start");
