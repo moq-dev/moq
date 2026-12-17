@@ -46,6 +46,7 @@ macro_rules! lite_message {
 			29 => $visit!(lite::Datagrams<'_>, "Datagrams", $version),
 			30 => $visit!(lite::DatagramsUpdate, "DatagramsUpdate", $version),
 			31 => $visit!(lite::DatagramsInfo, "DatagramsInfo", $version),
+			32 => $visit!(lite::Fetch<'_>, "Fetch", $version),
 			_ => unreachable!("kind is taken modulo LITE_KINDS"),
 		}
 	};
@@ -447,7 +448,7 @@ fn ietf_versions() -> impl Iterator<Item = (u8, ietf::Version)> {
 }
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 32;
+const LITE_KINDS: u8 = 33;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;

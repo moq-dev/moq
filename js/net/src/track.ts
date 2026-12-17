@@ -6378,11 +6378,12 @@ export class Subscriber {
 
 	// Ask a fill for a fetch's group at once, written yet or not, as the Rust `fetch_group` queues
 	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask; `"pending"` until the track is accepted.
-	#askFetch(key: bigint): boolean | "pending" {
+	#askFetch(key: bigint, cached = false): boolean | "pending" {
 		const producer = this.#state.producer;
 		if (!producer) return false;
 		if (this.#state.info.peek() === undefined && this.#state.closed.peek() === undefined) return "pending";
 		if (cachedHolds(producer, key) && !this.#expires(key)) return true;
+		if (cached) return false;
 		// Joins a fill already bringing it, handler or not; asks a new one only while one is open.
 		const asked = fillsOf(producer).ask(key, key + 1n, this.#askerOf());
 		if (asked.length === 0) return false;
@@ -7332,7 +7333,7 @@ export class Subscriber {
 			return dispose;
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
-		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
+		hooks.askFetch = (subscriber, key, cached) => subscriber.#askFetch(key, cached);
 		hooks.asFetch = (subscriber, recovering) => {
 			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;

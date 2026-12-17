@@ -1807,9 +1807,10 @@ interface Hooks {
 	/**
 	 * A fetch's group `key`, before it reads: `true` once it is cached or asked of a fill,
 	 * written yet or not, as the Rust `fetch_group` queues one; `false` with no handler to ask;
-	 * `"pending"` while the track awaits its accept, which opens its handler.
+	 * `"pending"` while the track awaits its accept, which opens its handler. With `cached`, asks
+	 * no fill: `false` unless the cache holds the group.
 	 */
-	askFetch: (subscriber: Subscriber, key: bigint) => boolean | "pending";
+	askFetch: (subscriber: Subscriber, key: bigint, cached?: boolean) => boolean | "pending";
 	/**
 	 * Bind a group to its track's info, so a frame whose timestamp doesn't `rescale` to the track
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.

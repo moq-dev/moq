@@ -27,6 +27,7 @@ import {
 	servedError,
 	sessionClosed,
 	TimestampMismatch,
+	TooFarBehind,
 	toStreamCode,
 	unauthorized,
 } from "../error.ts";
@@ -64,13 +65,14 @@ import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
 import { isEmpty, type Resolved, rangeKey } from "../window.ts";
-import { type Advertised, type Advertisements, sameIdentity, trackMetaOf, wireOf } from "../wire.ts";
+import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, trackMetaOf, wireOf } from "../wire.ts";
 import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, unsupported } from "./error.ts";
+import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe, probeBitrate } from "./probe.ts";
 import { ProbeLevel, type Setup, trackResync } from "./setup.ts";
@@ -1686,6 +1688,145 @@ export class Publisher {
 			legacy?.close(e);
 			stream.abort(e);
 			await Promise.all([datagrams, controls?.decoding]);
+		}
+	}
+
+	/**
+	 * Answers a lite-05/06 FETCH stream (0x3): one group, or a slice of its frames, as bare frame
+	 * records closed with a FIN. Mirrors the Rust `FetchServe`.
+	 *
+	 * @internal
+	 */
+	async runFetch(msg: Fetch, stream: Stream) {
+		// Like a subscription, the fetch holds its watch until the last frame: a group can stay
+		// open as long as its track, so a check at accept alone would keep serving after a shrink.
+		const revoked = unauthorized(msg.broadcast);
+		let fetched: group.Consumer | undefined;
+		const watch = this.#gate.watch(msg.broadcast, () => {
+			console.debug(`fetch revoked: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
+			if (fetched) hooks.releaseGroupReader(fetched, revoked);
+			stream.abort(revoked);
+		});
+		// FETCH has no message after the request, so only a reset or a lost session cancels it.
+		const left = new AbortController();
+		void stream.reader.closed.catch(() => left.abort());
+		void stream.writer.closed.catch(() => left.abort());
+		// Judges the group's budget until the FIN is acknowledged.
+		const drain = new AbortController();
+		let givenUp: GivenUp | undefined;
+		try {
+			if (watch.revoked()) throw revoked;
+			// The lookups hold the broadcast and track only until the track info answers.
+			const hold = new AbortController();
+			let info: TrackInfoMessage;
+			let front: broadcast.Consumer | undefined;
+			try {
+				const holding = AbortSignal.any([left.signal, hold.signal]);
+				front = await this.#resolve(msg, holding);
+				if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
+				// The timescale is immutable, so serve exactly what TRACK_INFO advertised.
+				info = await this.#resolveTrackInfo(front, msg.track, holding);
+			} finally {
+				hold.abort();
+			}
+			// Revoked while the lookups ran: the watch already reset the stream.
+			if (watch.revoked()) return;
+
+			// The subscriber opened this stream, so its send order only ranked the request. Rank the
+			// response here, on the same scale as the group streams it competes with.
+			stream.writer.setPriority(sendOrder({ priority: msg.priority }));
+			// A cached group, or one the track's request handler fills from frame 0, which the reply
+			// then slices: a compressed group cannot start without its prefix.
+			const options: FetchOptions = {
+				priority: msg.priority,
+				signal: left.signal,
+				frameEnd: msg.endFrame,
+				drain: drain.signal,
+			};
+			const group = await front.track(msg.track).fetchGroup(msg.group, options);
+			fetched = group;
+			if (watch.revoked()) throw revoked;
+			// The group's budget gives it up while a write waits on flow control and while its FIN
+			// waits for the acknowledgement: stale bytes must not hold the send window.
+			givenUp = new GivenUp(group);
+			await this.#runFetchGroup(group, stream.writer, {
+				stamp: stamping(this.version, info),
+				start: msg.startFrame,
+				end: msg.endFrame,
+				givenUp,
+			});
+			console.debug(`fetch done: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
+		} catch (err: unknown) {
+			const e = error(err);
+			// Giving up a group past its budget is routine, as in Rust's `RequestServe`.
+			const log = e === givenUp?.peek() || e instanceof NotFound ? console.debug : console.warn;
+			log(`fetch error: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group} error=${reason(e)}`);
+			if (fetched) hooks.releaseGroupReader(fetched, e);
+			stream.abort(servedError(e));
+		} finally {
+			givenUp?.close();
+			drain.abort();
+			watch.dispose();
+		}
+	}
+
+	// Writes a fetched group's frames as lite-05/06 bare records: a zigzag timestamp delta from 0
+	// (at the track's wire timescale, if any), the size, and the payload, then the FIN.
+	async #runFetchGroup(
+		group: group.Consumer,
+		stream: Writer,
+		{
+			stamp,
+			start,
+			end,
+			givenUp,
+		}: { stamp: Stamp | undefined; start: number; end: number | undefined; givenUp: GivenUp },
+	) {
+		const write = async (op: () => Promise<unknown>) => {
+			const stop = await givenUp.write(op);
+			if (stop) throw stop;
+		};
+		// The response carries no header, so the receiver numbers the first frame it gets as
+		// `start`: serve only a range this cursor covers exactly, resetting as Rust's `Lagged` does.
+		if (hooks.groupIndex(group) > start) throw new TooFarBehind();
+		let prevTs = 0n;
+		let reached = hooks.groupIndex(group) === start;
+		for (;;) {
+			// From the requested start, so a fill from frame 0 is sliced here.
+			const read = await race([hooks.readGroupFrame(group, false, start), stream.closed]);
+			if (!read) {
+				// A group that ends before the start can't serve the range: a FIN would claim it empty.
+				if (!reached && group.frameCount < start) throw new TooFarBehind();
+				break;
+			}
+			if (read.index + 1 >= start) reached = true;
+			if (read.index < start) continue;
+			if (end !== undefined && read.index > end) break;
+
+			let delta: bigint | undefined;
+			if (stamp !== undefined) {
+				const ts = wireTime(read.frame.timestamp, stamp);
+				delta = ts - prevTs;
+				prevTs = ts;
+			}
+			const header = frameHeader(stream.version, delta, undefined, readSize(read), false, false);
+			const chunks = read.chunks;
+			const payload = chunks ? undefined : read.frame.payload;
+			// One budget race covers the frame's header and payload.
+			await write(async () => {
+				await stream.frame(header, payload);
+				if (chunks) await sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed);
+			});
+			if (end !== undefined && read.index >= end) break;
+		}
+		stream.close();
+		group.close();
+		// Free stale bytes from the send window unless only the FIN remains: a reset then could
+		// turn a clean end into loss.
+		const stop = await givenUp.write(() => stream.closed);
+		if (stop) {
+			if (!(await stream.acknowledged())) throw stop;
+			await stream.closed;
 		}
 	}
 

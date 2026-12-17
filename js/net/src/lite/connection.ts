@@ -37,6 +37,7 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
 import { closeViolation, unsupported } from "./error.ts";
+import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { probeBitrate } from "./probe.ts";
@@ -52,6 +53,7 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
+	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -571,6 +573,14 @@ export class Connection implements Session {
 				(async () => {
 					const msg = await Datagrams.decode(stream.reader, this.#version);
 					await this.#publisher.runDatagrams(msg, stream);
+				})(),
+			);
+		} else if (typ === StreamId.Fetch) {
+			if (!hasFetch(this.#version)) throw unsupported("FETCH");
+			await this.#publisher.owe(
+				(async () => {
+					const msg = await Fetch.decode(stream.reader, this.#version);
+					await this.#publisher.runFetch(msg, stream);
 				})(),
 			);
 		} else if (typ === StreamId.Track) {

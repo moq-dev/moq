@@ -40,6 +40,7 @@ import {
 import { AuthError, AuthMessage, AuthOk, decodeAuthReplyMaybe } from "./auth.ts";
 import { ClientSetup, ServerSetup } from "./compat.ts";
 import { Datagram, Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
+import { Fetch as LiteFetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { Probe } from "./probe.ts";
@@ -153,6 +154,7 @@ const lite: Record<string, Decode<Version>> = {
 	ServerSetup: codec(ServerSetup),
 	Datagrams: codec(Datagrams),
 	DatagramsInfo: codec(DatagramsInfo),
+	Fetch: codec(LiteFetch),
 	DatagramsUpdate: async (r, v) => {
 		const m = required(await DatagramsUpdate.decodeMaybe(r, v));
 		return (w) => m.encode(w, v);

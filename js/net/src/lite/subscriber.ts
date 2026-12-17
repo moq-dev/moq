@@ -4328,7 +4328,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 			},
 			// On lite-07, fetchGroup deduplicates onto an active SUBSCRIBE when it covers or caches
 			// `key`, else opens a one-shot bounded SUBSCRIBE + FIN. On lite-05/06 it reads a copy, whose
-			// fill asks a missing group on a SUBSCRIBE of its own. Older drafts have no fill to ask.
+			// fill asks a missing whole group on a SUBSCRIBE of its own; part of a group, which that
+			// wire cannot ask, is served only from the cache, as in Rust. Older drafts have no fill.
 			fetchGroup: hasRanges(subscriber.version)
 				? (name, key, options) => {
 						if (baseFetchGroup && subscriber.canDeduplicateFetch(path, consumed, name, key)) {
@@ -4336,8 +4337,13 @@ class ConsumeBroadcast extends broadcast.Consumer {
 						}
 						return subscriber.fetchGroup(path, name, key, options, consumed);
 					}
-				: hasTrackStream(subscriber.version)
-					? baseFetchGroup
+				: hasTrackStream(subscriber.version) && baseFetchGroup
+					? (name, key, options) =>
+							baseFetchGroup(
+								name,
+								key,
+								options?.frameEnd === undefined ? options : { ...options, cached: true },
+							)
 					: undefined,
 		});
 		this.#subscriber = subscriber;
