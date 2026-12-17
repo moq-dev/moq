@@ -1,10 +1,12 @@
-//! Reading a Jetson decoder's frames on the CPU through NVIDIA's `NvBufSurface` libraries.
+//! A Jetson's frames in NVMM, through NVIDIA's `NvBufSurface` libraries.
 //!
 //! The Jetson decoder writes NV12 in the hardware's block-linear tiling, which the CPU cannot
 //! read as rows. `libnvbufsurftransform` has the VIC engine copy such a surface into a
-//! pitch-linear one, and `libnvbufsurface` maps that one into the process. A decoder capture
-//! buffer reaches the library as the DMA-BUF descriptor `VIDIOC_EXPBUF` returned for it, which
-//! `NvBufSurfaceFromFd` resolves to the surface `libnvv4l2` allocated behind it.
+//! pitch-linear one from a [`Pool`], and `libnvbufsurface` maps that one into the process. The
+//! same engine scales one pooled surface into another and copies one into an encoder's buffer,
+//! so a transcode's frames never pass through the CPU. A codec buffer reaches the library as
+//! the DMA-BUF descriptor `VIDIOC_EXPBUF` returned for it, which `NvBufSurfaceFromFd` resolves
+//! to the surface `libnvv4l2` allocated behind it.
 //!
 //! Both libraries are loaded at runtime, as `libnvv4l2` is, so a build carries no `NEEDED` on
 //! either and behaves as before wherever they are absent. The structs below mirror
@@ -14,8 +16,9 @@
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Size;
 
@@ -51,6 +54,8 @@ const TRANSFORM_FILTER: u32 = 1 << 2;
 const FLIP_NONE: c_int = 0;
 /// `NvBufSurfTransformInter_Nearest`, which for an unscaled copy is exact.
 const INTER_NEAREST: c_int = 0;
+/// `NvBufSurfTransformInter_Default`, the VIC's own choice of filter for scaling.
+const INTER_DEFAULT: c_int = 6;
 
 /// `NvBufSurfacePlaneParams`.
 #[repr(C)]
@@ -219,7 +224,7 @@ type Transform = unsafe extern "C" fn(*mut Surface, *mut Surface, *mut Transform
 
 /// The entry points of `libnvbufsurface` and `libnvbufsurftransform`, kept alongside the
 /// libraries that back them.
-pub(super) struct Lib {
+pub(crate) struct Lib {
 	allocate: Allocate,
 	destroy: Destroy,
 	map: Map,
@@ -232,7 +237,7 @@ pub(super) struct Lib {
 }
 
 /// The process's surface libraries, loaded on first use, or `None` where either is absent.
-pub(super) fn lib() -> Option<&'static Lib> {
+pub(crate) fn lib() -> Option<&'static Lib> {
 	static LIB: OnceLock<Option<Lib>> = OnceLock::new();
 	LIB.get_or_init(|| match Lib::load() {
 		Ok(lib) => Some(lib),
@@ -271,6 +276,54 @@ impl Lib {
 				_surface_library: surface,
 			})
 		}
+	}
+
+	/// The surface the library registered behind `fd`.
+	fn surface_of(&self, fd: c_int) -> io::Result<*mut Surface> {
+		let mut surface = ptr::null_mut();
+		// SAFETY: an out-pointer valid for the call; an unknown descriptor is an error, not UB.
+		check("NvBufSurfaceFromFd", unsafe { (self.from_fd)(fd, &mut surface) })?;
+		match surface.is_null() {
+			true => Err(io::Error::other("NvBufSurfaceFromFd returned no surface")),
+			false => Ok(surface.cast()),
+		}
+	}
+
+	/// Have the VIC copy `src` of `source` onto `dst` of `target`, scaling if they differ in size.
+	fn transform(
+		&self,
+		source: *mut Surface,
+		src: super::Rect,
+		target: *mut Surface,
+		dst: super::Rect,
+	) -> io::Result<()> {
+		if src.size.width == 0 || src.size.height == 0 {
+			return Err(io::Error::other("NvBufSurfTransform given an empty source"));
+		}
+		let rect = |at: super::Rect| Rect {
+			top: at.top,
+			left: at.left,
+			width: at.size.width,
+			height: at.size.height,
+			_reserved: [ptr::null_mut(); PADDING],
+		};
+		let (mut src_rect, mut dst_rect) = (rect(src), rect(dst));
+		let mut params = TransformParams {
+			transform_flag: TRANSFORM_FILTER | TRANSFORM_CROP_SRC | TRANSFORM_CROP_DST,
+			transform_flip: FLIP_NONE,
+			transform_filter: match src.size == dst.size {
+				true => INTER_NEAREST,
+				false => INTER_DEFAULT,
+			},
+			src_rect: &mut src_rect,
+			dst_rect: &mut dst_rect,
+			_reserved: [ptr::null_mut(); PADDING],
+		};
+		// SAFETY: two live surfaces and a whole `NvBufSurfTransformParams` whose rects outlive the
+		// call, which returns once the VIC has finished writing the destination.
+		check("NvBufSurfTransform", unsafe {
+			(self.transform)(source, target, &mut params)
+		})
 	}
 
 	/// Allocate one NV12 surface of `size` in `layout`, as `00_video_decode` does.
@@ -323,172 +376,274 @@ fn check(call: &str, status: c_int) -> io::Result<()> {
 	}
 }
 
-/// A pitch-linear NV12 surface the VIC copies decoded frames into and the CPU reads them from.
-///
-/// It is allocated and mapped once for a resolution and freed on drop.
-pub(super) struct Converter {
-	lib: &'static Lib,
-	surface: *mut Surface,
-	size: Size,
-	y: Plane,
-	uv: Plane,
-}
-
-/// Where one mapped plane of the converter's surface lies.
+/// Where one mapped plane of a pooled surface lies.
 #[derive(Clone, Copy)]
 struct Plane {
 	ptr: *const u8,
 	len: usize,
 	stride: usize,
+	offset: u32,
 }
 
-// SAFETY: the surface is allocated by and reachable only through this converter, and the
-// surface library keeps no tie between a `NVBUF_MEM_SURFACE_ARRAY` surface and the thread that
-// allocated or mapped it, so it may be used and freed from whichever thread holds the converter.
-unsafe impl Send for Converter {}
+/// A surface pointer, which the pool moves between threads.
+struct Owned(*mut Surface);
 
-impl Converter {
-	/// Allocate and map a pitch-linear NV12 surface of `size`.
-	pub(super) fn new(lib: &'static Lib, size: Size) -> io::Result<Self> {
-		let surface = lib.allocate(size, LAYOUT_PITCH)?;
-		// SAFETY: a surface this library allocated, with one buffer; -1 maps every plane.
-		if let Err(err) = check("NvBufSurfaceMap", unsafe { (lib.map)(surface, 0, -1, MAP_READ) }) {
-			// SAFETY: the surface was allocated above, is unmapped, and nothing else holds it.
-			unsafe { (lib.destroy)(surface) };
-			return Err(err);
-		}
-		// Built here so that an error below unmaps and frees the surface on drop.
-		let mut converter = Self {
+// SAFETY: the surface library keeps no tie between a `NVBUF_MEM_SURFACE_ARRAY` surface and the
+// thread that allocated or mapped it, so one may be used and freed from whichever thread holds it.
+unsafe impl Send for Owned {}
+
+/// Surfaces a pool keeps for reuse once their frames are dropped: a decoder's worth of pictures
+/// in flight, beyond which a returned surface is freed instead.
+const IDLE_LIMIT: usize = 8;
+
+/// Pitch-linear NV12 surfaces of one size, which the VIC copies Jetson pictures into: decoded
+/// frames out of the decoder's block-linear buffers, and scaled frames out of other surfaces.
+///
+/// Each surface is mapped for reading once, when allocated, so a frame read back on the CPU pays
+/// a cache sync rather than a map.
+pub(crate) struct Pool {
+	lib: &'static Lib,
+	size: Size,
+	idle: Mutex<Vec<Owned>>,
+}
+
+impl Pool {
+	pub(crate) fn new(lib: &'static Lib, size: Size) -> Arc<Self> {
+		Arc::new(Self {
 			lib,
-			surface,
 			size,
-			y: Plane {
-				ptr: ptr::null(),
-				len: 0,
-				stride: 0,
-			},
-			uv: Plane {
-				ptr: ptr::null(),
-				len: 0,
-				stride: 0,
-			},
-		};
-		// SAFETY: the library filled in the surface's one buffer when allocating and mapping it.
-		let params = unsafe { &*(*surface).surface_list };
-		let planes = &params.plane_params;
-		if planes.num_planes != 2 {
-			return Err(io::Error::other(format!(
-				"NvBufSurfaceAllocate gave NV12 {} planes",
-				planes.num_planes
-			)));
-		}
-		let plane = |index: usize, rows: u32| -> io::Result<Plane> {
-			let stride = planes.pitch[index] as usize;
-			let height = planes.height[index];
-			let ptr = params.mapped_addr.addr[index] as *const u8;
-			let len = stride * height as usize;
-			let row = planes.width[index] as usize * planes.bytes_per_pix[index] as usize;
-			if ptr.is_null() || height < rows || stride < row || len > planes.psize[index] as usize {
-				return Err(io::Error::other(format!(
-					"NvBufSurfaceMap gave plane {index} unusable: {stride} x {height} in {} bytes",
-					planes.psize[index]
-				)));
-			}
-			Ok(Plane { ptr, len, stride })
-		};
-		converter.y = plane(0, size.height)?;
-		converter.uv = plane(1, size.height.div_ceil(2))?;
-		Ok(converter)
+			idle: Mutex::new(Vec::new()),
+		})
 	}
 
-	/// Copy the block-linear NV12 surface behind `dmabuf_fd`, up to this converter's size, into
-	/// the top left of this converter's surface and return CPU-readable views of it, valid until the next call.
-	///
-	/// `dmabuf_fd` must be the descriptor the library registered for the surface, such as the
-	/// one `libnvv4l2` returns from `VIDIOC_EXPBUF`: the library looks a surface up by the
-	/// descriptor's number, so a `dup` of it is not found.
-	pub(super) fn convert(&mut self, dmabuf_fd: c_int) -> io::Result<Pitch<'_>> {
-		let mut source = ptr::null_mut();
-		// SAFETY: an out-pointer valid for the call; an unknown descriptor is an error, not UB.
-		check("NvBufSurfaceFromFd", unsafe {
-			(self.lib.from_fd)(dmabuf_fd, &mut source)
-		})?;
-		let source = source.cast::<Surface>();
-		if source.is_null() {
-			return Err(io::Error::other("NvBufSurfaceFromFd returned no surface"));
+	/// The size of every surface the pool hands out.
+	pub(crate) fn size(&self) -> Size {
+		self.size
+	}
+
+	/// A surface no frame holds, reused or newly allocated.
+	pub(crate) fn take(self: &Arc<Self>) -> io::Result<Nvmm> {
+		let reused = self.idle.lock().unwrap_or_else(|poison| poison.into_inner()).pop();
+		let surface = match reused {
+			Some(Owned(surface)) => surface,
+			None => self.allocate()?,
+		};
+		// SAFETY: a surface this pool allocated and mapped, checked when it was.
+		let planes = unsafe { planes(surface, self.size) };
+		match planes {
+			Ok((y, uv)) => Ok(Nvmm {
+				pool: self.clone(),
+				surface,
+				y,
+				uv,
+				cpu: Mutex::new(()),
+			}),
+			Err(err) => {
+				self.free(surface);
+				Err(err)
+			}
 		}
+	}
+
+	fn allocate(&self) -> io::Result<*mut Surface> {
+		let surface = self.lib.allocate(self.size, LAYOUT_PITCH)?;
+		// SAFETY: a surface this library allocated, with one buffer; -1 maps every plane.
+		if let Err(err) = check("NvBufSurfaceMap", unsafe { (self.lib.map)(surface, 0, -1, MAP_READ) }) {
+			// SAFETY: the surface was allocated above, is unmapped, and nothing else holds it.
+			unsafe { (self.lib.destroy)(surface) };
+			return Err(err);
+		}
+		Ok(surface)
+	}
+
+	/// Unmap and free a surface no frame holds.
+	fn free(&self, surface: *mut Surface) {
+		// SAFETY: a surface this pool allocated and mapped, which nothing holds any more. An unmap
+		// that fails still frees the surface.
+		unsafe {
+			(self.lib.unmap)(surface, 0, -1);
+			(self.lib.destroy)(surface);
+		}
+	}
+}
+
+impl Drop for Pool {
+	fn drop(&mut self) {
+		let idle = std::mem::take(self.idle.get_mut().unwrap_or_else(|poison| poison.into_inner()));
+		for Owned(surface) in idle {
+			self.free(surface);
+		}
+	}
+}
+
+/// Read the mapped planes of a pooled surface of `size`.
+///
+/// # Safety
+///
+/// `surface` must be one a [`Pool`] allocated and mapped, and still live.
+unsafe fn planes(surface: *mut Surface, size: Size) -> io::Result<(Plane, Plane)> {
+	// SAFETY: the library filled in the surface's one buffer when allocating and mapping it.
+	let params = unsafe { &*(*surface).surface_list };
+	let planes = &params.plane_params;
+	if planes.num_planes != 2 {
+		return Err(io::Error::other(format!(
+			"NvBufSurfaceAllocate gave NV12 {} planes",
+			planes.num_planes
+		)));
+	}
+	let plane = |index: usize, rows: u32| -> io::Result<Plane> {
+		let stride = planes.pitch[index] as usize;
+		let height = planes.height[index];
+		let ptr = params.mapped_addr.addr[index] as *const u8;
+		let len = stride * height as usize;
+		let row = planes.width[index] as usize * planes.bytes_per_pix[index] as usize;
+		if ptr.is_null() || height < rows || stride < row || len > planes.psize[index] as usize {
+			return Err(io::Error::other(format!(
+				"NvBufSurfaceMap gave plane {index} unusable: {stride} x {height} in {} bytes",
+				planes.psize[index]
+			)));
+		}
+		Ok(Plane {
+			ptr,
+			len,
+			stride,
+			offset: planes.offset[index],
+		})
+	};
+	Ok((plane(0, size.height)?, plane(1, size.height.div_ceil(2))?))
+}
+
+/// One pitch-linear NV12 surface out of a [`Pool`], back in the pool once dropped.
+///
+/// This is NVMM: memory the VIC, the encoder, and the CPU (through the mapping) all reach,
+/// so a frame in it goes from decode through scaling to encode without a copy on the CPU.
+pub(crate) struct Nvmm {
+	pool: Arc<Pool>,
+	surface: *mut Surface,
+	y: Plane,
+	uv: Plane,
+	/// Held across a cache sync and the read after it, so two readers cannot interleave them.
+	cpu: Mutex<()>,
+}
+
+// SAFETY: the surface belongs to this value alone until it drops (see `Owned`), the VIC writes it
+// only through `&mut self` or before the value is shared, and CPU reads are serialised by `cpu`.
+unsafe impl Send for Nvmm {}
+// SAFETY: as above; every `&self` method only reads the surface.
+unsafe impl Sync for Nvmm {}
+
+impl Nvmm {
+	/// The surface's size, which is its pool's.
+	pub(crate) fn size(&self) -> Size {
+		self.pool.size
+	}
+
+	/// The byte offset and row stride of the luma and then the chroma plane within the
+	/// surface's one DMA-BUF.
+	pub(crate) fn planes(&self) -> [(u32, u32); 2] {
+		[
+			(self.y.offset, self.y.stride as u32),
+			(self.uv.offset, self.uv.stride as u32),
+		]
+	}
+
+	/// A descriptor of the surface's DMA-BUF that the caller owns.
+	///
+	/// A duplicate, which `NvBufSurfaceFromFd` does not resolve: the library looks surfaces up
+	/// by the number it registered. Consumers on the Jetson take the surface itself instead.
+	pub(crate) fn export(&self) -> io::Result<OwnedFd> {
+		// SAFETY: the surface is live while `self` is, and its descriptor with it.
+		let fd = unsafe { (*(*self.surface).surface_list).buffer_desc } as RawFd;
+		// SAFETY: borrowed only to duplicate it; the surface keeps the original open.
+		unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
+	}
+
+	/// Copy `src` of the surface behind `fd`, such as a decoder buffer's `VIDIOC_EXPBUF`
+	/// descriptor, onto the whole of this surface, scaling if the sizes differ.
+	pub(crate) fn fill_from_fd(&mut self, fd: c_int, src: super::Rect) -> io::Result<()> {
+		let source = self.pool.lib.surface_of(fd)?;
 		// SAFETY: the library's own record for a live surface, which it keeps while the buffer
 		// behind the descriptor exists; only its first buffer's size is read.
 		let (width, height) = unsafe {
 			let params = &*(*source).surface_list;
 			(params.width, params.height)
 		};
-		// The two sizes need not match: on r39 the decoder's surface reports the visible size
-		// (1920x1080) while its V4L2 format reports the coded one (1920x1088). Copy the region
-		// both cover, unscaled, to the top left; any rows or columns past it are left as they were.
-		let (width, height) = (width.min(self.size.width), height.min(self.size.height));
-		if width == 0 || height == 0 {
-			return Err(io::Error::other("NvBufSurfaceFromFd returned an empty surface"));
-		}
-		let rect = || Rect {
-			top: 0,
-			left: 0,
-			width,
-			height,
-			_reserved: [ptr::null_mut(); PADDING],
+		// The source's own size can fall short of the rectangle: on r39 a decoder's surface
+		// reports the visible size (1920x1080) while its V4L2 format reports the coded one
+		// (1920x1088). Read only what it holds.
+		let src = super::Rect {
+			left: src.left,
+			top: src.top,
+			size: Size::new(
+				src.size.width.min(width.saturating_sub(src.left)),
+				src.size.height.min(height.saturating_sub(src.top)),
+			),
 		};
-		let (mut src_rect, mut dst_rect) = (rect(), rect());
-		let mut params = TransformParams {
-			transform_flag: TRANSFORM_FILTER | TRANSFORM_CROP_SRC | TRANSFORM_CROP_DST,
-			transform_flip: FLIP_NONE,
-			transform_filter: INTER_NEAREST,
-			src_rect: &mut src_rect,
-			dst_rect: &mut dst_rect,
-			_reserved: [ptr::null_mut(); PADDING],
-		};
-		// SAFETY: two live surfaces and a whole `NvBufSurfTransformParams` whose rects outlive the
-		// call, which returns once the VIC has finished writing the destination.
-		check("NvBufSurfTransform", unsafe {
-			(self.lib.transform)(source, self.surface, &mut params)
-		})?;
-		// SAFETY: the converter's mapped surface; -1 syncs every plane of its one buffer.
+		self.pool
+			.lib
+			.transform(source, src, self.surface, super::Rect::whole(self.size()))
+	}
+
+	/// Copy the whole of `source` onto the whole of this surface, scaling if the sizes differ.
+	pub(crate) fn fill_from(&mut self, source: &Nvmm) -> io::Result<()> {
+		self.pool.lib.transform(
+			source.surface,
+			super::Rect::whole(source.size()),
+			self.surface,
+			super::Rect::whole(self.size()),
+		)
+	}
+
+	/// Copy the whole of this surface onto the top left of the surface behind `fd`, such as an
+	/// encoder buffer's `VIDIOC_EXPBUF` descriptor.
+	pub(crate) fn copy_to_fd(&self, fd: c_int) -> io::Result<()> {
+		let target = self.pool.lib.surface_of(fd)?;
+		let whole = super::Rect::whole(self.size());
+		self.pool.lib.transform(self.surface, whole, target, whole)
+	}
+
+	/// Run `read` on CPU views of the surface's planes, after the VIC's writes are visible.
+	pub(crate) fn read<R>(&self, read: impl FnOnce(Pitch<'_>) -> R) -> io::Result<R> {
+		let _cpu = self.cpu.lock().unwrap_or_else(|poison| poison.into_inner());
+		// SAFETY: a mapped surface of this pool; -1 syncs every plane of its one buffer.
 		check("NvBufSurfaceSyncForCpu", unsafe {
-			(self.lib.sync_for_cpu)(self.surface, 0, -1)
+			(self.pool.lib.sync_for_cpu)(self.surface, 0, -1)
 		})?;
-		// SAFETY: each plane is mapped for reading at `ptr` for `len` bytes until drop, checked
-		// against the library's plane size in `new`, and the `&mut self` borrow keeps the next
-		// transform from writing it while the views live.
+		// SAFETY: each plane is mapped for reading at `ptr` for `len` bytes while the surface
+		// lives, checked against the library's plane size when taken, and nothing writes it
+		// while it is shared.
 		let (y, uv) = unsafe {
 			(
 				std::slice::from_raw_parts(self.y.ptr, self.y.len),
 				std::slice::from_raw_parts(self.uv.ptr, self.uv.len),
 			)
 		};
-		Ok(Pitch {
+		Ok(read(Pitch {
 			y,
 			y_stride: self.y.stride,
 			uv,
 			uv_stride: self.uv.stride,
-		})
+		}))
 	}
 }
 
-impl Drop for Converter {
+impl Drop for Nvmm {
 	fn drop(&mut self) {
-		// SAFETY: the surface was allocated and mapped in `new`, no view of it outlives `self`,
-		// and it is unmapped and freed once, here. An unmap that fails still frees the surface.
-		unsafe {
-			(self.lib.unmap)(self.surface, 0, -1);
-			(self.lib.destroy)(self.surface);
+		let mut idle = self.pool.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+		if idle.len() < IDLE_LIMIT {
+			idle.push(Owned(self.surface));
+		} else {
+			drop(idle);
+			self.pool.free(self.surface);
 		}
 	}
 }
 
-/// A converted frame's planes: luma, then interleaved chroma at half the height.
+/// A surface's planes: luma, then interleaved chroma at half the height.
 ///
 /// Each plane is `stride` bytes a row for its whole allocated height, which may run past the
-/// converter's size.
-pub(super) struct Pitch<'a> {
+/// surface's size.
+pub(crate) struct Pitch<'a> {
 	pub y: &'a [u8],
 	pub y_stride: usize,
 	pub uv: &'a [u8],
@@ -510,11 +665,20 @@ mod tests {
 		let source = lib.allocate(Size::new(320, 256), 1).expect("block-linear surface");
 		// SAFETY: the surface just allocated, whose one buffer's descriptor the library registered.
 		let fd = unsafe { (*(*source).surface_list).buffer_desc } as c_int;
-		let mut converter = Converter::new(lib, size).expect("converter");
-		let pitch = converter.convert(fd).expect("convert");
-		assert!(pitch.y_stride >= 320 && pitch.y.len() >= pitch.y_stride * 240);
-		assert!(pitch.uv_stride >= 320 && pitch.uv.len() >= pitch.uv_stride * 120);
-		drop(converter);
+		let pool = Pool::new(lib, size);
+		let mut target = pool.take().expect("pooled surface");
+		target
+			.fill_from_fd(fd, super::super::Rect::whole(size))
+			.expect("convert");
+		let (y_stride, uv_stride) = target
+			.read(|pitch| {
+				assert!(pitch.y.len() >= pitch.y_stride * 240 && pitch.uv.len() >= pitch.uv_stride * 120);
+				(pitch.y_stride, pitch.uv_stride)
+			})
+			.expect("read");
+		assert!(y_stride >= 320 && uv_stride >= 320);
+		drop(target);
+		drop(pool);
 		// SAFETY: the source is unmapped and nothing else holds it.
 		unsafe { (lib.destroy)(source) };
 	}

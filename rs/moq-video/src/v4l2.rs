@@ -22,10 +22,11 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kodecs_v4l::sys::{
@@ -45,11 +46,13 @@ use kodecs_v4l::sys::{
 use kodecs_v4l::v4l2::vidioc;
 
 use crate::color::{Matrix, Primaries, Range, Transfer};
-use crate::frame::I420;
-use crate::{Color, Error, Size};
+use crate::frame::{DmaBufFrame, DmaBufLayout, I420};
+use crate::{Color, DmaBuf, DmaBufPlane, DrmFormat, Error, Size, Surface};
 
 mod nv;
 mod nvbuf;
+
+pub(crate) use nvbuf::Nvmm as NvmmSurface;
 
 /// A V4L2 fourcc, which is its four ASCII bytes little-endian.
 ///
@@ -1411,61 +1414,174 @@ impl Planes {
 }
 
 /// Reads a Jetson decoder's pictures, which are block-linear: the CPU cannot address the tiles,
-/// so each picture is first copied into a pitch-linear NV12 surface by the VIC through
-/// `NvBufSurfTransform`, and the visible rectangle read out of that.
+/// so the VIC copies the visible rectangle of each picture into a pitch-linear NV12 surface
+/// through `NvBufSurfTransform`.
+///
+/// Under [`Output::Native`](crate::Output::Native) each picture is a surface of its own, handed
+/// out as a [`DmaBuf`] that the VIC can scale and the Jetson's encoder take without the CPU
+/// touching a pixel. Otherwise one surface is reused and read out into I420.
 pub(crate) struct Linear {
-	converter: nvbuf::Converter,
+	pool: Arc<nvbuf::Pool>,
 	visible: Rect,
+	/// The surface every picture is read out of, when pictures go out as I420.
+	scratch: Option<nvbuf::Nvmm>,
 }
 
 impl Linear {
-	/// A reader for `format`'s pictures on `device`, or `None` for a node whose pictures the CPU
-	/// reads in place.
-	pub(crate) fn new(device: &Device, format: &Format, visible: Rect) -> Result<Option<Self>, Error> {
+	/// A reader for `device`'s pictures, or `None` for a node whose pictures the CPU reads in
+	/// place. `native` hands each picture out as NVMM rather than reading it out.
+	pub(crate) fn new(device: &Device, visible: Rect, native: bool) -> Result<Option<Self>, Error> {
 		if !device.jetson() {
 			return Ok(None);
 		}
-		let lib = nvbuf::lib().ok_or_else(|| {
-			Error::codec(anyhow::anyhow!(
-				"{}: block-linear pictures need libnvbufsurface and libnvbufsurftransform",
-				device.path().display()
-			))
-		})?;
-		let converter = nvbuf::Converter::new(lib, format.size).map_err(|err| device.err("NvBufSurfaceCreate", err))?;
-		Ok(Some(Self { converter, visible }))
+		let lib = nvbuf_lib(device)?;
+		let pool = nvbuf::Pool::new(lib, visible.size);
+		let scratch = match native {
+			true => None,
+			false => Some(pool.take().map_err(|err| device.err("NvBufSurfaceAllocate", err))?),
+		};
+		Ok(Some(Self { pool, visible, scratch }))
 	}
 
-	/// Read the visible picture out of `buffer`.
-	pub(crate) fn read(&mut self, queue: &Queue, buffer: &Dequeued) -> Result<I420, Error> {
+	/// Copy the visible picture out of `buffer`.
+	pub(crate) fn read(&mut self, queue: &Queue, buffer: &Dequeued) -> Result<Surface, Error> {
 		let fd = queue
 			.dmabuf(buffer.index, 0)
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("a Jetson picture with no DMA-BUF")))?;
-		let pitch = self
-			.converter
-			.convert(fd)
-			.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}")))?;
-		let Rect { left, top, size } = self.visible;
-		let (left, top) = (left as usize & !1, top as usize & !1);
+		let transform = |err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}"));
+		match &mut self.scratch {
+			Some(scratch) => {
+				scratch.fill_from_fd(fd, self.visible).map_err(transform)?;
+				Ok(Surface::I420(nvmm_i420(scratch)?))
+			}
+			None => {
+				let mut picture = self
+					.pool
+					.take()
+					.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceAllocate: {err}")))?;
+				picture.fill_from_fd(fd, self.visible).map_err(transform)?;
+				Ok(Surface::DmaBuf(nvmm_dmabuf(picture)?))
+			}
+		}
+	}
+}
+
+/// The surface libraries, which a Jetson node's frames cannot be read without.
+fn nvbuf_lib(device: &Device) -> Result<&'static nvbuf::Lib, Error> {
+	nvbuf::lib().ok_or_else(|| {
+		Error::codec(anyhow::anyhow!(
+			"{}: block-linear pictures need libnvbufsurface and libnvbufsurftransform",
+			device.path().display()
+		))
+	})
+}
+
+/// Hand a pooled surface out as a frame's DMA-BUF.
+fn nvmm_dmabuf(nvmm: nvbuf::Nvmm) -> Result<DmaBuf, Error> {
+	let planes = nvmm
+		.planes()
+		.into_iter()
+		.map(|(offset, stride)| DmaBufPlane::new(offset, stride))
+		.collect();
+	DmaBuf::adopt(
+		DmaBufLayout {
+			format: DrmFormat::NV12,
+			// Pitch-linear, which is what DRM calls linear.
+			modifier: 0,
+			size: nvmm.size(),
+			planes,
+			color: None,
+		},
+		Arc::new(nvmm),
+	)
+}
+
+/// Read a pooled surface out into I420.
+fn nvmm_i420(nvmm: &nvbuf::Nvmm) -> Result<I420, Error> {
+	let size = nvmm.size();
+	nvmm.read(|pitch| {
 		let (width, height) = (size.width as usize, size.height as usize);
 		let (chroma_width, chroma_rows) = (width / 2, height / 2);
-
 		let mut data = vec![0u8; I420::len(size)?];
 		let (luma, chroma) = data.split_at_mut(width * height);
 		let (u, v) = chroma.split_at_mut(chroma_width * chroma_rows);
 		let y = Component {
 			plane: 0,
-			offset: top * pitch.y_stride + left,
+			offset: 0,
 			stride: pitch.y_stride,
 		};
 		let uv = Component {
 			plane: 1,
-			offset: top / 2 * pitch.uv_stride + left,
+			offset: 0,
 			stride: pitch.uv_stride,
 		};
 		gather(luma, pitch.y, y, width, height)?;
 		deinterleave(u, v, pitch.uv, uv, chroma_width, chroma_rows)?;
 		I420::new(size, data)
+	})
+	.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceSyncForCpu: {err}")))?
+}
+
+impl DmaBufFrame for nvbuf::Nvmm {
+	fn export(&self) -> std::io::Result<OwnedFd> {
+		nvbuf::Nvmm::export(self)
 	}
+
+	fn download_i420(&self) -> Result<I420, Error> {
+		nvmm_i420(self)
+	}
+
+	fn as_any(&self) -> Option<&dyn std::any::Any> {
+		Some(self)
+	}
+}
+
+/// The Jetson surface behind `buffer`, when a Jetson decoder or scaler produced it.
+pub(crate) fn nvmm(buffer: &DmaBuf) -> Option<&nvbuf::Nvmm> {
+	buffer.producer()
+}
+
+/// Pools for scaled frames, one per size: few, since a stream scales to the handful of sizes
+/// its renditions use.
+static SCALED: Mutex<Vec<Arc<nvbuf::Pool>>> = Mutex::new(Vec::new());
+
+/// Pools kept for scaled frames before the oldest is dropped.
+const SCALED_POOLS: usize = 4;
+
+/// Scale a Jetson surface to `size` on the VIC, into a new surface.
+pub(crate) fn resize(source: &nvbuf::Nvmm, size: Size) -> Result<DmaBuf, Error> {
+	let lib = nvbuf::lib().ok_or_else(|| Error::Unsupported("libnvbufsurftransform is not loaded".into()))?;
+	let pool = {
+		let mut pools = SCALED.lock().unwrap_or_else(|poison| poison.into_inner());
+		match pools.iter().position(|pool| pool.size() == size) {
+			Some(at) => pools[at].clone(),
+			None => {
+				if pools.len() >= SCALED_POOLS {
+					pools.remove(0);
+				}
+				let pool = nvbuf::Pool::new(lib, size);
+				pools.push(pool.clone());
+				pool
+			}
+		}
+	};
+	let mut scaled = pool
+		.take()
+		.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceAllocate: {err}")))?;
+	scaled
+		.fill_from(source)
+		.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}")))?;
+	nvmm_dmabuf(scaled)
+}
+
+/// Copy a Jetson surface into raw buffer `index` of an encoder's queue on the VIC.
+pub(crate) fn write_nvmm(queue: &Queue, index: u32, source: &nvbuf::Nvmm) -> Result<(), Error> {
+	let fd = queue
+		.dmabuf(index, 0)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("a Jetson encoder buffer with no DMA-BUF")))?;
+	source
+		.copy_to_fd(fd)
+		.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}")))
 }
 
 /// Luma rows the driver reserves before chroma starts.
