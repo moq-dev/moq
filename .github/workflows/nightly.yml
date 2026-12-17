@@ -131,9 +131,9 @@ jobs:
           path: ${{ runner.temp }}/moq-test-runs
           if-no-files-found: error
 
-  # Linux Playwright builds lack the platform AAC encoder.
+  # Linux Playwright builds lack the platform AAC encoder, and Playwright's macOS Firefox decodes no audio.
   priming-macos:
-    name: Audio priming (Chrome and Safari)
+    name: Audio priming (Chrome, Safari and Firefox)
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
