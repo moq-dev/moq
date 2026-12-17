@@ -102,17 +102,28 @@ fn padded(rate: u64) -> u64 {
 }
 
 /// The multiplex a padded export needs when its delay is too short to send audio a slot ahead:
-/// each slot then carries the AAC its own decode times hold, as much as two frames, beside a clock
-/// and tables. Sent further ahead, the audio spreads over slots and needs no floor.
+/// each slot then carries the AAC its own decode times hold, beside a clock and tables. Sent
+/// further ahead, the audio spreads over slots and needs no floor.
 ///
-/// A frame is as large as the catalog's `bitrate` makes the average one, when declared, or the
-/// largest the export has read, so the floor rises as frames arrive.
+/// A slot holds as many frames as its span at the sample rate allows (three at 96 kHz), each
+/// counted as its own PES with its own ADTS header, as a zero delay sends them. A frame is as large
+/// as the catalog's `bitrate` makes the average one, when declared, or the largest the export has
+/// read, so the floor rises as frames arrive.
 struct AudioFloor {
 	/// The padded catalog rate, which the floor only raises.
 	rate: u64,
-	/// Each AAC rendition's name, the frame its declared bitrate gives, and the decoder buffer no
-	/// frame outgrows.
-	renditions: Vec<(String, u64, u64)>,
+	renditions: Vec<FloorRendition>,
+}
+
+/// An AAC rendition an [`AudioFloor`] sizes.
+struct FloorRendition {
+	name: String,
+	/// The average frame its declared bitrate gives.
+	declared: u64,
+	/// The decoder buffer no frame outgrows.
+	size: u64,
+	/// The most frames whose decode times one slot spans.
+	per_slot: u64,
 }
 
 impl AudioFloor {
@@ -128,7 +139,15 @@ impl AudioFloor {
 				let declared = config.bitrate.map_or(0, |bitrate| {
 					(bitrate / 8).saturating_mul(1024) / u64::from(config.sample_rate.max(1))
 				});
-				Some((name.clone(), declared, size))
+				// A frame codes 1024 samples (HE-AAC's core at half its rate, so fewer frames).
+				let span = PCR_INTERVAL.as_nanos() as u64;
+				let per_slot = span.saturating_mul(u64::from(config.sample_rate)) / (1024 * 1_000_000_000) + 1;
+				Some(FloorRendition {
+					name: name.clone(),
+					declared,
+					size,
+					per_slot,
+				})
 			})
 			.collect();
 		Self { rate, renditions }
@@ -139,12 +158,12 @@ impl AudioFloor {
 		let packets: u64 = self
 			.renditions
 			.iter()
-			.map(|(name, declared, size)| {
-				let frame = (*declared).max(largest(name)).min(*size);
-				let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
+			.map(|rendition| {
+				let frame = rendition.declared.max(largest(&rendition.name)).min(rendition.size);
+				let pes = frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
 				match frame {
 					0 => 0,
-					_ => pes.div_ceil(schedule::PAYLOAD as u64),
+					_ => pes.div_ceil(schedule::PAYLOAD as u64).saturating_mul(rendition.per_slot),
 				}
 			})
 			.fold(0, u64::saturating_add);
@@ -3721,9 +3740,11 @@ where
 	/// counting pictures ([`Bound::Pictures`]) still holds, until that video's DTS reaches it
 	/// ([`jitter::Engine::hold_behind`]). Without a clock, muxing a frame lays every slot up to its
 	/// decode time, so a frame muxed meanwhile would carry the PCR past the held video's DTS,
-	/// delivering it late. Several such clocks wait on each other alike, so a shallow one does not
-	/// carry the PCR past a deeper one's first picture. Video that stalls holds the rest back at most [`MAX_REORDER`], the longest any decode
-	/// clock holds a frame. The active program keeps its hold while a replacement is prepared, and
+	/// delivering it late. Such video holds the rest from its first keyframe on, across the gap
+	/// between a group whose end settled its clock and the next. Several such clocks wait on each
+	/// other alike, so a shallow one does not carry the PCR past a deeper one's first picture.
+	/// Video that stalls holds the rest back at most [`MAX_REORDER`], the longest any decode clock
+	/// holds a frame. The active program keeps its hold while a replacement is prepared, and
 	/// a committed switch keeps arrival order, as the old program is no longer read.
 	fn hold_for_video(&mut self) -> &mut jitter::Buffer<TrackKey, Queued> {
 		// The hold is the active engine's: a replacement being prepared leaves it to the program
@@ -3737,7 +3758,9 @@ where
 					matches!(track.kind, Kind::Video(_))
 						&& track.read == Read::Live
 						&& matches!(track.timing.bound(), Bound::Pictures(_))
-						&& track.clock.front().is_some()
+						// Started on this timeline, so a clean group end that settled its clock
+						// still holds the rest behind the next keyframe's DTS.
+						&& (track.clock.front().is_some() || track.keyframe.is_some())
 				})
 				.map(|track| track.key.clone())
 				.collect(),

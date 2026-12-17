@@ -6619,7 +6619,7 @@ async fn zero_delay_keeps_arrival_order() {
 #[tokio::test(start_paused = true)]
 async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
 	for delay in [Duration::ZERO, Duration::from_millis(100)] {
-		untimed_keyframe_held_for_reordering(delay, false, false).await;
+		untimed_keyframe_held_for_reordering(delay, Untimed::default()).await;
 	}
 }
 
@@ -6628,7 +6628,14 @@ async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
 /// carrying the clock past it and past the audio waiting on it.
 #[tokio::test(start_paused = true)]
 async fn zero_delay_plain_video_waits_for_an_untimed_keyframe_held_for_reordering() {
-	untimed_keyframe_held_for_reordering(Duration::ZERO, true, false).await;
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			plain: true,
+			..Default::default()
+		},
+	)
+	.await;
 }
 
 /// The same with a second untimed High rendition at 360p, whose level bound reorders sixteen
@@ -6636,7 +6643,41 @@ async fn zero_delay_plain_video_waits_for_an_untimed_keyframe_held_for_reorderin
 /// picture rather than carrying the PCR past it and the Baseline keyframe.
 #[tokio::test(start_paused = true)]
 async fn zero_delay_untimed_clocks_of_different_depths_wait_for_each_other() {
-	untimed_keyframe_held_for_reordering(Duration::ZERO, true, true).await;
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			plain: true,
+			deep: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// The same with each GOP ended cleanly and the output read before the next keyframe arrives:
+/// the end settles the clock, and the audio read meanwhile still waits for the next keyframe's
+/// DTS rather than carrying the PCR past it.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_waits_across_a_clean_group_end_of_untimed_video() {
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			cut: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
+#[derive(Default)]
+struct Untimed {
+	/// A Baseline rendition of the same pictures.
+	plain: bool,
+	/// A second untimed High rendition at 360p, which the level lets reorder deeper.
+	deep: bool,
+	/// End each GOP cleanly, reading the output before the next keyframe.
+	cut: bool,
 }
 
 /// Video that stalls with its untimed keyframe still held for reordering, beside audio that
@@ -6732,9 +6773,9 @@ fn untimed_frame(offset: u64, tick: u64) -> Frame {
 	}
 }
 
-async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool, deep: bool) {
+async fn untimed_keyframe_held_for_reordering(delay: Duration, untimed: Untimed) {
+	let Untimed { plain, deep, cut } = untimed;
 	let mut rig = untimed_high().await;
-	// A second untimed High rendition at 360p, which the level lets reorder deeper.
 	let mut deep = deep.then(|| {
 		let track = rig
 			._broadcast
@@ -6782,6 +6823,9 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool, deep
 	for tick in 0..TICKS / 2 {
 		rig.at(tick * VIDEO_US).await;
 		untimed_picture(&mut rig, tick);
+		if cut && tick % GOP == GOP - 1 {
+			rig.video.cut(None).unwrap();
+		}
 		if let Some(deep) = &mut deep {
 			deep.write(untimed_frame(rig.offset, tick)).unwrap();
 		}
@@ -14301,4 +14345,67 @@ async fn a_zero_delay_aac_floor_rises_before_a_loud_frame_read_beside_silence() 
 	for slot in carrying.into_iter().filter(|&slot| slot < sizes.len()) {
 		assert_eq!(sizes[slot], raised, "slot {slot} of {sizes:?}");
 	}
+}
+
+/// A zero-delay export of 96 kHz AAC on a padded 480 kb/s multiplex, whose catalog declares a
+/// bitrate well below its loud frames: a slot spans three frames, each its own PES with its own
+/// headers, and the floor sized from the frames read still carries every one on time.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_aac_floor_fits_96_khz_frames_past_the_declared_bitrate() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let track = broadcast
+		.create_track("a.aac", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut cfg = AudioConfig::new(AAC { profile: 2 }, 96_000, 2);
+	// AAC-LC at 96 kHz, stereo.
+	cfg.description = Some(Bytes::from_static(&[0x10, 0x10]));
+	cfg.container = Container::Legacy;
+	cfg.bitrate = Some(128_000);
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.insert("a.aac".to_string(), cfg);
+		snapshot.ext.mpegts.mux_rate = Some(480_000);
+	}
+	let mut audio = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = Export::new(source, stream, Duration::ZERO);
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	const FRAMES: u64 = 200;
+	let period = |frame: u64| frame * 1024 * 1_000_000 / 96_000;
+	// A silent frame and a loud one arrive together, then loud frames past the declared
+	// bitrate's average, on time.
+	for frame in 1..FRAMES {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_micros(period(frame)))).await;
+		for at in if frame == 1 { 0..=1 } else { frame..=frame } {
+			let len = if at == 0 { 6 } else { 540 };
+			audio
+				.write(Frame {
+					decode: None,
+					timestamp: Timestamp::from_micros(60_000_000 + period(at)).unwrap(),
+					duration: None,
+					payload: Bytes::from(vec![0x21; len]),
+					keyframe: at + 1 == frame || at == frame && frame > 1,
+				})
+				.unwrap();
+		}
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(export.dropped(), 0);
+	assert_eq!(access_units(&out), FRAMES as usize);
+	assert!(assert_on_time(&out) > 100, "too little output to judge");
 }
