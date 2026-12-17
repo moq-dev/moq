@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { Duration, sleep, yieldNow } from "@moq/clock";
+import { yieldNow } from "@moq/clock";
 import { getter, Once, race, Signal } from "@moq/signals";
 import fc from "fast-check";
 import { announcedView } from "./announced.test-util";
@@ -20,7 +20,7 @@ import {
 	superseded,
 } from "./internal.ts";
 import * as Mint from "./mint.ts";
-import { SessionBroadcast, textFrame } from "./mock.ts";
+import { manual, SessionBroadcast, textFrame } from "./mock.ts";
 import type { Claim, Consumer, Table } from "./origin.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -5060,6 +5060,7 @@ test("a read through a plain claim stays open when an exact copy of its identity
 });
 
 test("a read through a withdrawn plain claim ends as it would without an exact copy", async () => {
+	using _clock = manual();
 	const outcome = async (withExact: boolean) => {
 		const origin = new Producer();
 		const z = Identity.random();
@@ -5075,10 +5076,8 @@ test("a read through a withdrawn plain claim ends as it would without an exact c
 		asked.serve(upstream.consume());
 		await yieldNow();
 		plain.close();
-		const closed = await Promise.race([
-			Promise.resolve(request.closed).then((err) => (err ? String(err) : "closed")),
-			sleep(Duration.millis(500)).then(() => "open"),
-		]);
+		const err = await request.closed;
+		const closed = err ? String(err) : "closed";
 		request.close();
 		upstream.close();
 		exact?.close();

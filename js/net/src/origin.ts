@@ -2009,10 +2009,9 @@ export class Producer implements Table {
 	 * `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
 	 * served; a covering listing shows the claim.
 	 *
-	 * A moq-lite-07 peer is not told a claim through the result for now: it would read the claim
-	 * as serving every path beneath the exact paths, and the claim cannot carry the limit yet. Its
-	 * moq-lite-06 and moq-transport peers are, and a broadcast through the result is told on every
-	 * version.
+	 * The limit stays local: a peer of any version is told each filing as a claim on the prefix it
+	 * is filed at, and on moq-lite-07 how far beneath the claim's own prefix it lies. A request it
+	 * sends beneath an exact path is refused here, or answered by another route covering it.
 	 */
 	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
 		if (this.#borrowed?.closed) throw new Error("origin handle is closed");
@@ -3324,8 +3323,9 @@ export class Consumer implements Reader {
 			for (const prefix of coveringPrefixes(path)) if (named.has(prefix)) return prefix;
 			return undefined;
 		};
-		const beneath = (path: Path.Valid) => {
-			if (path === Path.empty() || named.has(path)) return sorted.length > 0;
+		// Where the members strictly beneath `path` start in `sorted`: those that start `path/`.
+		const lowerBound = (path: Path.Valid) => {
+			if (path === Path.empty()) return 0;
 			const below = `${path}/`;
 			let lo = 0;
 			let hi = sorted.length;
@@ -3334,7 +3334,13 @@ export class Consumer implements Reader {
 				if (sorted[mid] < below) lo = mid + 1;
 				else hi = mid;
 			}
-			return sorted[lo]?.startsWith(below) ?? false;
+			return lo;
+		};
+		const under = (path: Path.Valid, head: Path.Valid | undefined) =>
+			head !== undefined && (path === Path.empty() || head.startsWith(`${path}/`));
+		const beneath = (path: Path.Valid) => {
+			if (path === Path.empty() || named.has(path)) return sorted.length > 0;
+			return under(path, sorted[lowerBound(path)]);
 		};
 		// Every candidate is a claim on the subtree it is filed at, a broadcast included, so a
 		// covering reader sees each one whose subtree overlaps its scope, as Rust's cursor does. A
@@ -3367,15 +3373,19 @@ export class Consumer implements Reader {
 		const sharing = (from: Path.Valid, { only, alone }: Filing) => scope.shares(from, only, alone);
 		// A row above the listed members serves the listing only through them: from each one
 		// beneath it, an exact listing asking for that member itself.
+		// A member is never beneath another, so a named path has none beneath it. Otherwise the members
+		// beneath it are the sorted run starting `path/`, looked up rather than scanned per row.
 		const above = (path: Path.Valid, filing: Filing) => {
-			if (!filing.only) return true;
-			const members = heads.filter((head) => head !== path && Path.hasPrefix(path, head));
-			if (members.length === 0) return sharing(path, filing);
-			return members.some(
-				(head) =>
-					(reach !== "above" || (filing.only?.admits(head) ?? true)) &&
-					scope.shares(head, filing.only, filing.alone),
-			);
+			const { only, alone } = filing;
+			if (!only) return true;
+			if (named.has(path)) return sharing(path, filing);
+			let index = lowerBound(path);
+			if (!under(path, sorted[index])) return sharing(path, filing);
+			for (; under(path, sorted[index]); index++) {
+				const head = sorted[index];
+				if ((reach !== "above" || only.admits(head)) && scope.shares(head, only, alone)) return true;
+			}
+			return false;
 		};
 		// The root's row stands for a request at the root where the root is itself a listed member,
 		// which this scope may then ask for: only one that serves the root, as a request there

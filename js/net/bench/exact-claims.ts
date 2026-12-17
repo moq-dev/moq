@@ -1,4 +1,9 @@
-/** Time a route change beside a claim filed at each of N exact paths, read by scoped readers: incremental projection keeps it flat in N. */
+/**
+ * Time a route change beside a claim filed at each of N exact paths, read by scoped readers:
+ * incremental projection keeps it flat in N. Then time opening a cold listing over N disjoint
+ * exact siblings, each holding a filing of one covering claim: each row looks up its own member,
+ * so the listing stays linear in N.
+ */
 import { yieldNow } from "@moq/clock";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
@@ -38,4 +43,20 @@ for (const exact of [0, 2000, 20000]) {
 		claim.close();
 		origin.close();
 	}
+}
+
+console.log("siblings,cold_listing_ms");
+for (const siblings of [2000, 20000]) {
+	const origin = new Producer();
+	const paths = Array.from({ length: siblings }, (_, i) => Path.from(`room/p${i}`));
+	const handle = origin.scopeExact(Path.empty(), paths);
+	const claim = handle.claim(Path.from("room"));
+	const start = performance.now();
+	// The first route arrives once the listing has worked out every row.
+	const routes = handle.consume().routes();
+	if (!(await routes.next())) throw new Error("the listing ended empty");
+	console.log(`${siblings},${(performance.now() - start).toFixed(3)}`);
+	routes.close();
+	claim.close();
+	origin.close();
 }
