@@ -79,8 +79,9 @@ armv7. The Nix cache at
 source. Nix asks before trusting it; `--accept-flake-config` says yes for one
 command.
 
-Every archive and package carries a `THIRD-PARTY-NOTICES` file with the
-license text of the code it links. A bare Linux executable has its own beside
+Every release archive and `.deb`/`.rpm` package carries a `THIRD-PARTY-NOTICES`
+file with the license text of the code it links (Nix outputs, and so the Docker
+images, hold it under `share/doc/<crate>/`). A bare Linux executable has its own beside
 it on the release (`<name>.THIRD-PARTY-NOTICES.txt`), which must travel with it
 when you redistribute the executable.
 
