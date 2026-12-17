@@ -10,16 +10,26 @@ Non-goals: breaking public `moq-video` APIs or weakening `quality_under_a_cap`'s
 
 Tracked in [moq-dev/moq#10334](https://github.com/moq-dev/moq/issues/10334).
 
-The encoder names the MFT it opened in its `opened encoder` log and in
-`Applied::controls`, and `quality_under_a_cap` prints it. An MFT whose
-`IsModifiable(AVEncCommonBufferSize)` is not `S_OK` keeps the buffer its
-stream started with through a retune, which `Applied` reports and `quality_under_a_cap` bounds
-a cut by (an AFK override of the non-goal in
-[moq-dev/moq#12262](https://github.com/moq-dev/moq/pull/12262), pending
-maintainer review). With that, `quality_under_a_cap` passes on NVIDIA's H.264
-and HEVC MFTs, which the `windows` host enumerates first.
+The encoder names the MFT it opened in its `opened encoder` log, in
+`Applied::controls`, and in an activation failure, and `quality_under_a_cap`
+prints the encoder each scene measures
+([moq-dev/moq#12262](https://github.com/moq-dev/moq/pull/12262)). The test's
+bounds stay as they were, so it fails on the `windows` host until both MFTs
+below hold the cap.
 
-What remains is Intel's Quick Sync H.264 MFT, measured on the `windows` host
+NVIDIA's MFTs, which the `windows` host enumerates first (NVIDIA driver
+32.0.16.2114, 2026-12-16), hold every scene's cap with HEVC (1,057,992 bits in
+the busiest second after the cut). H.264 holds every scene but the cut. Its
+`IsModifiable(AVEncCommonBufferSize)` is not `S_OK`, yet a mid-stream
+`SetValue` of it succeeds and is ignored: per-frame sizes stay byte-identical.
+After `set_bitrate` from 2 to 1 Mbit/s the stream keeps the 25,000-byte buffer
+it started with, so its busiest second carries 1,101,248 bits against the
+test's 1,100,000 (1,023,200 mean). Opened directly at 1 Mbit/s it peaks at
+1.004 Mbit/s. Bounding a cut by the starting buffer was rejected as weakening
+the test, and restarting the stream on each cut spends a keyframe while
+congested and breaks `Backend::set_bitrate`'s no-IDR contract.
+
+Intel's Quick Sync H.264 MFT overshoots further, measured on the `windows` host
 (Intel Graphics driver 32.0.101.9033 beside an RTX 5060 Ti on 32.0.16.2114,
 2026-12-16) at 640x360p30, reproducible with `quality_under_a_cap`'s scenes on
 an encoder whose `Config::adapter_luid` names the Intel adapter:
@@ -56,8 +66,9 @@ Microsoft documents `AVEncCommonBufferSize` in bytes for H.264, which is what
 
 ## Waiting
 
-- Maintainer (action): approve reporting the lockup to Intel (posting outside our orgs needs your approval, so nothing is filed yet). An agent drafts the report from the measurements above, prefilled in Chrome for you to review and submit; verify by linking the filed report here.
+- Maintainer (action): approve reporting Intel's lockup and NVIDIA's ignored mid-stream buffer resize to their vendors (posting outside our orgs needs your approval, so nothing is filed yet). An agent drafts each report from the measurements above, prefilled in Chrome for you to review and submit; verify by linking the filed reports here.
 - Intel: a Quick Sync H.264 driver whose rate control holds the cap on a stream that starts on noise; check by rerunning `quality_under_a_cap` pinned to the Intel adapter on a newer Intel Graphics driver.
+- NVIDIA: an H.264 MFT driver that applies a mid-stream `AVEncCommonBufferSize`, or reports it modifiable and resizes; check by rerunning `quality_under_a_cap`'s cut on a newer NVIDIA driver.
 
 ## Related
 
