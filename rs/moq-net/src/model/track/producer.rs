@@ -26,12 +26,12 @@ impl Writer<'_> {
 	/// starts the group at its key: refused before the group exists, so a refused frame leaves
 	/// no group behind. That includes a start inside a neighbor's span, which frame 0 checks
 	/// again as it lands.
-	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
+	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
-		if state.meta {
+		if state.meta != meta {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		// A request not yet accepted has no timescale to place the frame by.
@@ -46,7 +46,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
 		let group = self.create_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})?;
@@ -54,7 +54,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn claim_group(&self, mut frame: frame::Frame) -> Result<Option<group::Producer>> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
 		match self.claim_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})? {
@@ -64,7 +64,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.size)?;
+		let timestamp = self.first_frame(frame.timestamp, frame.size, false)?;
 		let group = self.create_unopened(group::Info {
 			start: timestamp.value(),
 		})?;
@@ -369,6 +369,14 @@ impl Writer<'_> {
 	}
 }
 
+fn open_header(mut group: group::Producer, header: frame::Info) -> Result<group::Producer> {
+	if let Err(err) = group.write_header(header) {
+		group.abort();
+		return Err(err);
+	}
+	Ok(group)
+}
+
 /// Write frame 0 into a group just created for it, ending the group if it is refused.
 pub(super) fn open_with(mut group: group::Producer, frame: frame::Frame) -> Result<group::Producer> {
 	match group.write_frame(frame) {
@@ -566,12 +574,8 @@ impl Producer {
 	/// frame's header. The timestamp and plain byte length must match the payload frame.
 	/// Write subsequent headers with [`group::Producer::write_header`].
 	pub fn append_header(&self, header: frame::Info) -> Result<group::Producer> {
-		let (mut group, timestamp) = self.append_first(header.timestamp, header.size, true)?;
-		if let Err(err) = group.write_header(frame::Info { timestamp, ..header }) {
-			group.abort();
-			return Err(err);
-		}
-		Ok(group)
+		let (group, timestamp) = self.append_first(header.timestamp, header.size, true)?;
+		open_header(group, frame::Info { timestamp, ..header })
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
@@ -640,12 +644,14 @@ impl Producer {
 		if let Some(first) = first
 			&& let Err(err) = state.cache.spans().neighbors(start).admit(start)
 		{
-			// Counted as the group would count the frame it refuses, had it opened it.
-			state
-				.data
-				.ingress
-				.meter()
-				.opened(state.data.ingest.timing(), start, first);
+			// Only payload frames feed the ingress meter.
+			if !state.meta {
+				state
+					.data
+					.ingress
+					.meter()
+					.opened(state.data.ingest.timing(), start, first);
+			}
 			return Err(err);
 		}
 
@@ -1849,6 +1855,17 @@ impl Requests {
 	/// [`Self::claim_group`] instead.
 	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
 		self.writer()?.create_group(frame)
+	}
+
+	/// Create a metadata group at any start without skipping earlier history.
+	/// Its first header follows [`Producer::append_header`]'s rules.
+	pub fn create_header(&self, header: frame::Info) -> Result<group::Producer> {
+		let writer = self.writer()?;
+		let timestamp = writer.first_frame(header.timestamp, header.size, true)?;
+		let group = writer.create_unopened(group::Info {
+			start: timestamp.value(),
+		})?;
+		open_header(group, frame::Info { timestamp, ..header })
 	}
 
 	/// [`Self::create_group`], unless another live group already holds the start: then

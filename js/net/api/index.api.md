@@ -122,9 +122,14 @@ export namespace Broadcast {
 		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
 		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
 		removeTrack(name: string): void;
-		requestedTrack(): Promise<Track.Request | undefined>;
+		requests(): Broadcast.Requests;
 		serveMeta(): void;
 		track(name: string): Track.Consumer;
+	}
+	export class Requests {
+		[Symbol.dispose](): void;
+		close(): void;
+		requestedTrack(): Promise<Track.Request | undefined>;
 	}
 	export class Tracks {
 		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksEvent, void, undefined>;
@@ -909,13 +914,14 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		reject(err: Error): void;
-		get subscription(): Readonly<Track.Subscription>;
+		get subscription(): Readonly<Track.Subscription> | undefined;
 	}
 	export class Requests {
 		[Symbol.dispose](): void;
 		close(): void;
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
+		createHeader(info: Frame.Info): Group.Producer;
 		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;

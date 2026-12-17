@@ -274,13 +274,14 @@ test("a payload lookup never gets the metadata copy", async () => {
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();
 	broadcast.serveMeta();
-	const pulled = broadcast.requestedTrack();
+	using requests = broadcast.requests();
+	const pulled = requests.requestedTrack();
 	const meta = consumer.meta("video").subscribe();
 	const metaRequest = defined(await pulled);
 	expect(metaRequest.meta).toBe(true);
 	const metaTrack = metaRequest.accept({ timescale: Timescale.MILLI });
 	const payload = consumer.track("video").subscribe();
-	const request = defined(await broadcast.requestedTrack());
+	const request = defined(await requests.requestedTrack());
 	expect(request.meta).toBe(false);
 	const payloadTrack = request.accept({ timescale: Timescale.MILLI });
 

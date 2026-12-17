@@ -93,7 +93,6 @@ async fn hop(
 
 /// A publisher, a relay, and an end reader, joined by two hops.
 struct Chain {
-	broadcast: crate::origin::Route,
 	track: crate::track::Producer,
 	/// The broadcast as the end reader resolves it, through the relay.
 	remote: crate::broadcast::Consumer,
@@ -102,6 +101,7 @@ struct Chain {
 	/// What the relay's session billed for sending to the end reader.
 	downstream: stats::Registry,
 	_keep: Vec<Box<dyn std::any::Any>>,
+	broadcast: crate::origin::Route,
 }
 
 async fn chain(upstream: &str, downstream: &str) -> Chain {
@@ -553,4 +553,25 @@ async fn publishers_can_serve_metadata_separately() {
 			assert!(chain.track.subscription().is_some());
 		}
 	}
+}
+
+#[kio::test]
+async fn metadata_can_seed_the_edge_before_older_groups() {
+	let publisher = crate::broadcast::Info::new().produce();
+	publisher.serve_meta();
+	let mut requests = publisher.requests();
+	let pending = publisher.consume().meta("video").unwrap().subscribe(None);
+	let request = requests.requested_track().await.unwrap();
+	let history = request.requests();
+	let track = request.accept(timed());
+	let header = |ms| crate::frame::Info {
+		timestamp: Timestamp::from_millis(ms).unwrap(),
+		size: 3,
+	};
+	history.create_header(header(20)).unwrap().finish().unwrap();
+	history.create_header(header(10)).unwrap().finish().unwrap();
+	let mut reader = pending.await.unwrap();
+	assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 20);
+	assert!(track.append_header(header(0)).is_err());
+	history.create_header(header(0)).unwrap().finish().unwrap();
 }

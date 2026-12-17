@@ -53,6 +53,8 @@ export interface FillTrack {
 	readonly released: GetPromise<unknown>;
 	/** Create a group at any key, as {@link Requests.createGroup} does. */
 	createGroup(frame: Frame): GroupProducer;
+	/** Create a metadata group at any key. */
+	createHeader(info: FrameInfo): GroupProducer;
 	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
 	createFrame(info: FrameInfo): FrameProducer;
 	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
@@ -681,7 +683,7 @@ export interface Lookup {
 
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
-let makeRequests: (state: FillState) => Requests;
+let makeRequests: (state: FillState, owners?: Set<Requests>) => Requests;
 
 // The most urgent delivery priority among the readers waiting on `pending` now.
 function priorityOf(pending: Pending): number {
@@ -695,8 +697,8 @@ function priorityOf(pending: Pending): number {
  *
  * @internal
  */
-export function requestsOf(state: FillState): Requests {
-	return makeRequests(state);
+export function requestsOf(state: FillState, owners?: Set<Requests>): Requests {
+	return makeRequests(state, owners);
 }
 
 /**
@@ -719,13 +721,17 @@ export class Requests {
 	#state: FillState;
 	#closed = new Signal(false);
 
-	private constructor(state: FillState) {
+	#owners?: Set<Requests>;
+
+	private constructor(state: FillState, owners?: Set<Requests>) {
+		this.#owners = owners;
+		owners?.add(this);
 		this.#state = state;
 		state.addHandler();
 	}
 
 	static {
-		makeRequests = (state) => new Requests(state);
+		makeRequests = (state, owners) => new Requests(state, owners);
 	}
 
 	/** The track's name, unique within its broadcast. */
@@ -767,6 +773,12 @@ export class Requests {
 	createGroup(frame: Frame): GroupProducer {
 		this.#open();
 		return fillOps.track(this.#state).createGroup(frame);
+	}
+
+	/** Create a metadata group without skipping earlier history, as {@link createGroup} does for payload. */
+	createHeader(info: FrameInfo): GroupProducer {
+		this.#open();
+		return fillOps.track(this.#state).createHeader(info);
 	}
 
 	/**
@@ -825,6 +837,7 @@ export class Requests {
 	close(): void {
 		if (this.#closed.peek()) return;
 		this.#closed.set(true);
+		this.#owners?.delete(this);
 		this.#state.removeHandler();
 	}
 
