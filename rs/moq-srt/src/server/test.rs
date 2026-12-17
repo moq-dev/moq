@@ -309,6 +309,214 @@ fn passthrough_stamps_the_release_even_when_pcr_drifts() {
 	assert_eq!(chunks[0].0, released);
 }
 
+/// The sender's too-late drop window at 500 ms latency: 125% of it, floored at a
+/// second (kodecs-srt's `SendBuffer`). [`a_send_past_the_drop_window_expires`] checks it.
+const SENDER_DROP_WINDOW: Duration = Duration::from_secs(1);
+
+/// Push one run per second of a clock `ppm` slow of the wall clock for `hours`, and
+/// return the most any run was stamped behind its send.
+fn slow_clock_lag(ppm: u64, hours: u64) -> Duration {
+	let start = Instant::ZERO;
+	let mut egress = Egress::new(false);
+	let mut worst = Duration::ZERO;
+	for second in 0..hours * 3_600 {
+		let now = start.saturating_add(Duration::from_secs(second));
+		let micros = second * 1_000_000 - second * ppm;
+		let chunks = egress.push(&frame(micros, &[1; 188]), 0, now);
+		worst = worst.max(now.saturating_duration_since(chunks[0].0));
+	}
+	worst
+}
+
+/// At 25 ppm slow, a fixed anchor stamps the run twelve hours in 1.08 s in the past,
+/// past the sender's drop window. Following the drift keeps every run within a step.
+#[test]
+fn semantic_stamps_follow_a_slow_publisher_clock() {
+	let worst = slow_clock_lag(25, 12);
+	assert!(worst < Duration::from_millis(1), "stamped {worst:?} behind the send");
+}
+
+/// Following the drift moves the whole anchor, so a reordered run keeps its distance
+/// from the edge across a shift.
+#[test]
+fn following_keeps_reorder_spacing() {
+	const STEP: u64 = 40;
+	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
+	let mut egress = Egress::new(false);
+	egress.push(&frame(0, &[1; 188]), 0, start);
+
+	// Every run arrives 5 ms late. The first window opened on the anchoring run, so the
+	// second is the one that takes the 5 ms.
+	let last = 3 * DRIFT_WINDOW.as_millis() as u64;
+	let mut now = start;
+	let mut edge = start;
+	for ms in (STEP..=last).step_by(STEP as usize) {
+		now = start.saturating_add(Duration::from_millis(ms + 5));
+		edge = egress.push(&frame(ms * 1_000, &[1; 188]), 0, now)[0].0;
+	}
+	assert_eq!(edge, now, "the shift took the 5 ms");
+
+	let reorder = egress.push(
+		&frame((last - STEP) * 1_000, &[2; 188]),
+		0,
+		now.saturating_add(Duration::from_millis(10)),
+	);
+	assert_eq!(
+		reorder[0].0,
+		now.saturating_sub(Duration::from_millis(STEP)),
+		"the reorder stays a step behind the edge"
+	);
+}
+
+/// A stall shorter than the window lands its backlog late, but punctual runs resume
+/// within the window, so the stamps keep their media instants.
+#[test]
+fn a_stall_does_not_move_the_stamps() {
+	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
+	let mut egress = Egress::new(false);
+	egress.push(&frame(0, &[1; 188]), 0, start);
+
+	let resumed = start.saturating_add(Duration::from_secs(2));
+	for ms in (40..2_000u64).step_by(40) {
+		let backlog = egress.push(&frame(ms * 1_000, &[1; 188]), 0, resumed);
+		assert_eq!(
+			backlog[0].0,
+			start.saturating_add(Duration::from_millis(ms)),
+			"backlog run {ms} ms keeps its media instant"
+		);
+	}
+	for ms in (2_000..=12_000u64).step_by(40) {
+		let now = start.saturating_add(Duration::from_millis(ms));
+		assert_eq!(egress.push(&frame(ms * 1_000, &[1; 188]), 0, now)[0].0, now);
+	}
+}
+
+/// Publish `hours` of one-second frames from a media clock 25 ppm slow of the wall clock
+/// (the most the export's release clock follows is 30) through the real semantic export,
+/// on a paused clock. Returns how far a fixed zero-lead anchor and the egress each stamped
+/// a run behind its send.
+///
+/// The release clock steers onto the source's arrivals, the wall clock, while the runs
+/// carry the source's media clock, so once it settles (a couple of hours) a fixed anchor
+/// loses about 30 ms every quarter hour. Twelve hours carry it past [`SENDER_DROP_WINDOW`]
+/// (asserted once by hand: minutes in a debug build, too slow for every run).
+async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
+	const PPM: u64 = 25;
+	const FRAME: u64 = 1_000;
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut source = Identity::publish(&origin, "audio");
+	let consumer = origin.consume();
+	let options = crate::ts::Options {
+		latency: DEFAULT_LATENCY,
+		..Default::default()
+	};
+
+	let start = kio::clock::now();
+	let publish = tokio::spawn(async move {
+		for i in 0..hours * 3_600 * 1_000 / FRAME {
+			kio::clock::sleep_until(start.saturating_add(Duration::from_millis(i * FRAME))).await;
+			let micros = i * FRAME * 1_000 - i * FRAME * PPM / 1_000;
+			source
+				.audio
+				.write(
+					Frame::new(
+						moq_net::Timestamp::from_micros(micros).unwrap(),
+						Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+					)
+					.with_keyframe(i % 10 == 0),
+				)
+				.unwrap();
+			if i % 10 == 9 {
+				source.audio.cut(None).unwrap();
+			}
+		}
+		source.finish();
+	});
+
+	let mut subscriber = crate::ts::Subscriber::new(&consumer, "live", options)
+		.await
+		.unwrap()
+		.expect("the broadcast is served");
+	let mut fixed = moq_mux::Pacer::default();
+	let mut egress = Egress::new(false);
+	let (mut fixed_lag, mut followed_lag) = (Duration::ZERO, Duration::ZERO);
+	while let Some(run) = subscriber.next().await.unwrap() {
+		let now = kio::clock::now();
+		fixed_lag = fixed_lag.max(now.saturating_duration_since(fixed.pace(run.timestamp, now)));
+		let stamped = egress.push(&run, subscriber.discontinuity(), now)[0].0;
+		followed_lag = followed_lag.max(now.saturating_duration_since(stamped));
+	}
+	publish.await.unwrap();
+	(fixed_lag, followed_lag)
+}
+
+/// Two hours of a slow publisher through the semantic export: a fixed anchor is already
+/// tens of milliseconds behind and growing, while the egress keeps within a step.
+#[tokio::test(start_paused = true)]
+async fn semantic_export_follows_a_slow_publisher_clock() {
+	let (fixed, followed) = slow_export_lag(2).await;
+	assert!(
+		fixed > Duration::from_millis(50),
+		"a fixed anchor fell only {fixed:?} behind"
+	);
+	assert!(
+		followed < Duration::from_millis(2),
+		"stamped {followed:?} behind the send"
+	);
+}
+
+/// Over a real connection at the default latency, kodecs-srt's sender expires a
+/// payload stamped past [`SENDER_DROP_WINDOW`] before sending it, and delivers one
+/// stamped at its send.
+#[tokio::test]
+async fn a_send_past_the_drop_window_expires() {
+	const EXPIRED: u64 = 32;
+	kio::clock::host_time(); // real SRT sockets
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+		.await
+		.unwrap();
+	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=request", DEFAULT_LATENCY));
+	let Some(Request::Play(play)) = server.accept().await else {
+		panic!("expected a play request");
+	};
+	let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
+	let mut receiver = caller.await.unwrap();
+	assert!(socket.settings().peer_too_late_packet_drop);
+	let mut stats = socket.statistics();
+	let (sender, _closed) = socket.into_egress();
+
+	// The 1.08 s twelve hours of 25 ppm leave a fixed anchor behind. Several, since the
+	// sender may probe with the first before it checks for expiry.
+	// SRT stamps count from the socket's start, so let it get further ago than the lag.
+	kio::clock::sleep(Duration::from_millis(1_200)).await;
+	let expired = Instant::now().saturating_sub(SENDER_DROP_WINDOW + Duration::from_millis(80));
+	for _ in 0..EXPIRED {
+		sender
+			.send((expired, Bytes::from_static(&[1; SRT_PAYLOAD])))
+			.await
+			.unwrap();
+	}
+	kio::clock::timeout(Duration::from_secs(5), async {
+		while stats.borrow_and_update().tx_dropped_data == 0 {
+			stats.changed().await.expect("connection closed before a drop");
+		}
+	})
+	.await
+	.expect("the sender kept a payload past its drop window");
+
+	sender
+		.send((Instant::now(), Bytes::from_static(&[2; SRT_PAYLOAD])))
+		.await
+		.unwrap();
+	let (_, payload) = kio::clock::timeout(Duration::from_secs(5), receiver.recv())
+		.await
+		.expect("the punctual payload never arrived")
+		.expect("the connection closed");
+	assert_eq!(payload, Bytes::from_static(&[2; SRT_PAYLOAD]));
+	assert!(stats.borrow().tx_dropped_data <= EXPIRED);
+}
+
 /// A reordered (B-frame) timestamp arrives on the same generation, so it must be
 /// clamped to the first packet rather than re-anchored: treating every backwards
 /// step as a rewind would drag the whole stream onto the reorder's instant.
