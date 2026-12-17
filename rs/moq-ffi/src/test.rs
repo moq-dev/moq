@@ -1329,8 +1329,7 @@ async fn raw_track_datagram_roundtrip() {
 	// scheduling pause between write and recv cannot expire the only datagram, while
 	// leaving the runtime and recv timeout on their own clocks.
 	let track = {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+		let _clock = frozen_datagram_clock();
 		broadcast
 			.create_datagrams(
 				"events".into(),
@@ -7152,20 +7151,32 @@ async fn datagram_connection(
 	(broadcast, remote, session, (server, server_origin, server_session))
 }
 
+/// Freezes the clock of each datagram track created while held. A track ages its datagrams
+/// on the clock it captured when created and drops them past 20 ms, so a loaded host slow to
+/// schedule a session or the reader would lose the only one a test writes. Hold it only around
+/// creating tracks: a timer armed under it never fires. A remote reader's track is created
+/// under it only when its broadcast is already available, so its consumer opens at once.
+fn frozen_datagram_clock() -> impl Sized {
+	kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter()
+}
+
 /// A native datagram-only reader reaches a publisher over the lite-06 bridge.
 #[tokio::test]
 async fn datagrams_cross_lite06() {
 	let (broadcast, remote, session, _server) = datagram_connection("sensor", vec!["moq-lite-06".into()]).await;
-	let producer = broadcast
-		.create_datagrams(
-			"events".into(),
-			Some(MoqDatagramInfo {
-				timescale: Some(90_000),
-				priority: 7,
-			}),
-		)
-		.unwrap();
-	let consumer = remote.datagrams("events".into()).unwrap();
+	let (producer, consumer) = {
+		let _clock = frozen_datagram_clock();
+		let producer = broadcast
+			.create_datagrams(
+				"events".into(),
+				Some(MoqDatagramInfo {
+					timescale: Some(90_000),
+					priority: 7,
+				}),
+			)
+			.unwrap();
+		(producer, remote.datagrams("events".into()).unwrap())
+	};
 	// A lite-06 receiver drops the wire's timestamps, so the track is scale-less and a datagram
 	// carries its sequence, the sender's key.
 	assert_eq!(consumer.info().await.unwrap().timescale, None);
@@ -7212,7 +7223,13 @@ async fn requested_datagrams_cross(versions: Vec<String>, negotiated: &str) {
 	let (broadcast, remote, session, _server) = datagram_connection("sensor", versions).await;
 	let requests = broadcast.requests().unwrap();
 	let datagrams = requests.datagrams().unwrap();
-	let consumer = remote.datagrams("events".into()).unwrap();
+	// A local reader asks first, so the request the remote reader joins was created on the
+	// frozen clock rather than by the server session on the host clock.
+	let (_local, consumer) = {
+		let _clock = frozen_datagram_clock();
+		let local = broadcast.consume().unwrap().datagrams("events".into()).unwrap();
+		(local, remote.datagrams("events".into()).unwrap())
+	};
 	let request = kio::clock::timeout(TIMEOUT, datagrams.requested())
 		.await
 		.unwrap()
