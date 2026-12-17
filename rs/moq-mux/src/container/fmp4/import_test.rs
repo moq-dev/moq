@@ -641,6 +641,30 @@ fn audio_metadata_overrides() {
 	}
 }
 
+/// A declared video bitrate fills a video track whose sample entry declares none, in both
+/// containers, and a zero declares nothing.
+#[test]
+fn a_declared_video_bitrate_fills_the_catalog() {
+	let _clock = crate::clock::mock();
+	let (init, ..) = bbb_init();
+	for cmaf in [false, true] {
+		for (declared, expected) in [(Some(3_000_000), Some(3_000_000)), (Some(0), None), (None, None)] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+			let mut import = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(cmaf);
+			if let Some(bitrate) = declared {
+				import = import.with_video_bitrate(bitrate);
+			}
+			import.decode(&init).unwrap();
+			let snapshot = catalog.snapshot();
+			let video = snapshot.video.renditions.values().next().unwrap();
+			assert_eq!(video.bitrate, expected, "cmaf {cmaf}, declared {declared:?}");
+			let audio = snapshot.audio.renditions.values().next().unwrap();
+			assert_ne!(audio.bitrate, Some(3_000_000), "the declaration is the video's alone");
+		}
+	}
+}
+
 #[test]
 fn test_bbb_catalog() {
 	let data = include_bytes!("test_data/bbb.mp4");

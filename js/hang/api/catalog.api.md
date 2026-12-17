@@ -765,6 +765,7 @@ export class UnsupportedVersion extends Error {
 export const VERSION: 4;
 
 export const Video: {
+	expectedBitrate: (config: VideoConfig) => number | undefined;
 	orientation: (section: {
 		display?: {
 			height: U53;
@@ -855,6 +856,7 @@ export const Video: {
 		rotation?: number;
 	}, config: VideoConfig) => "landscape" | "portrait" | undefined;
 	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+	typicalBitrate: (pixels: number, framerate: number, codec: string) => number;
 };
 
 export type Video = infer<typeof VideoSchema>;
