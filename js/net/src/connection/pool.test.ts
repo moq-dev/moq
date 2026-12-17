@@ -271,7 +271,8 @@ test("a shared connection outlasts an outage longer than a finite retry window",
 	const handle = new Connection({ url });
 	try {
 		await relay.outage(handle);
-		await advance(500);
+		// Short of the first redial, which waits at least 50ms.
+		await advance(40);
 		expect(handle.status.peek()).toBe("disconnected");
 
 		// A pooled connection must recover even after a minute offline.

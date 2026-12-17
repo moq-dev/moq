@@ -85,9 +85,8 @@ This README's own work, once its child lands:
   once, the higher-ranked relay moving onto the other's copy. The other
   uplink takes over when that one is lost.
 - Docs: warm and cold costs in `doc/bin/relay/cluster.md`, and a section on
-  the routing concept page once the
-  [routing guide](/quest/0.22.x/routing-guide.md) has added it.
+  the routing concept page, `doc/concept/routing.md`.
 
 ## Related
 
-- [Routing guide](/quest/0.22.x/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on
+- Routing concept page (`doc/concept/routing.md`) - the shipped route layer and its standing decisions, including the node routes this ranks on

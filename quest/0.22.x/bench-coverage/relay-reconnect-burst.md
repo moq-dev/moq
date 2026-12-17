@@ -38,5 +38,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Benchmark slow-viewer isolation, multi-relay failover, mixed priority, and join storms on simulated QUIC](/quest/0.22.x/bench-coverage/sim-isolation-failover.md) - sibling simulated-QUIC relay benchmark suite (`relay_sim.rs`)
-- [QUIC startup defaults and reconnect recovery tuning](/quest/0.22.x/quic-startup-reconnect-tuning.md) - PR [#11579](https://github.com/moq-dev/moq/pull/11579) that lowered default first-redial jitter to 50–200 ms
 - [A nightly simulated event runs a relay cluster at audience scale](/quest/m4/scale-sim/event.md) - audience-scale simulated-QUIC event benchmark

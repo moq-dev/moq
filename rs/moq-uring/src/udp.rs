@@ -1083,6 +1083,11 @@ impl TxBuf {
 		} = transmit;
 		let len = self.data.len();
 		let cap = self.sock.config.tx_buffer_len;
+		// A probe beyond the socket's limit is lost just like one the route
+		// refuses with EMSGSIZE. Discovery will try a smaller datagram.
+		if payload == Payload::MtuProbe && len > cap {
+			return Ok(());
+		}
 		// `UDP_SEGMENT` is a u16, so an oversized segment would silently
 		// truncate into a tiny stride and explode the implied segment count.
 		// A buffer grown past the pool's size is refused rather than sent, so

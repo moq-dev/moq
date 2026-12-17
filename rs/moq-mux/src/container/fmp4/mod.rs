@@ -12,6 +12,7 @@ mod export;
 mod import;
 pub(crate) mod metadata;
 mod muxer;
+mod parts;
 pub(crate) mod sample;
 pub mod stats;
 mod text;
@@ -19,6 +20,7 @@ mod text;
 pub use export::*;
 pub use import::*;
 pub use muxer::*;
+pub use parts::{Part, Parts};
 
 /// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
 pub use crate::container::isobmff::{Error, Result};

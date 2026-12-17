@@ -244,7 +244,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 // paces only redials of an established session: Dial returns the first dial's
 // error rather than retrying.
 //
-// A nil duration means the native default (1s, 5s, and no give-up), so a partial
+// A nil duration means the native default (200ms, 5s, and no give-up), so a partial
 // Backoff overrides only what it sets, and zero means zero: Initial or Max of 0
 // retries at once, and a Timeout of 0 gives up at the first failure. A zero
 // Multiplier keeps the default of x2. MaxUnlimited lifts the cap instead of Max.

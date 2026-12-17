@@ -1,9 +1,9 @@
 // Replays rs/moq-auth/tests/corpus.json, which the Rust crate replays too, so the two
-// parsers cannot disagree on a token, key, key set, grant, signable root, or wire field name without both failing.
+// parsers cannot disagree on a token, key, key set, grant, signable root, refusal detail, or wire field name without both failing.
 import { describe, expect, test } from "bun:test";
 import * as jose from "jose";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
-import { GrantSchema } from "./contract.ts";
+import { GrantSchema, RefusalDetailSchema, RefusalSchema } from "./contract.ts";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
 import { CappedWireSchema, PublishObjectWireSchema } from "./wire.ts";
@@ -17,6 +17,7 @@ const corpus = (await Bun.file(new URL("../../../rs/moq-auth/tests/corpus.json",
 	sets: Case[];
 	grants: Case[];
 	roots: { root: string; signable: boolean }[];
+	details: { detail: string; valid: boolean }[];
 	fields: Record<string, string[]>;
 };
 
@@ -93,6 +94,18 @@ describe("roots", () => {
 	}
 });
 
+// A refusal keeps a detail exactly when `moq_auth::refusal::Detail::new` accepts it.
+describe("details", () => {
+	for (const { detail, valid } of corpus.details) {
+		test(JSON.stringify(detail), () => {
+			expect(RefusalDetailSchema.safeParse(detail).success).toBe(valid);
+			const refusal = RefusalSchema.parse({ reason: "forbidden", detail });
+			expect(refusal.reason).toBe("forbidden");
+			expect(refusal.detail).toBe(valid ? detail : undefined);
+		});
+	}
+});
+
 describe("fields", () => {
 	const schemas: Record<string, { shape: Record<string, unknown> }> = {
 		scope: ScopeWireSchema,
@@ -101,6 +114,7 @@ describe("fields", () => {
 		grant: GrantSchema._zod.def.in,
 		publish: PublishObjectWireSchema,
 		access: CappedWireSchema,
+		refusal: RefusalSchema,
 	};
 	test("every listed object is checked", () => {
 		expect(Object.keys(schemas).sort()).toEqual(Object.keys(corpus.fields).sort());

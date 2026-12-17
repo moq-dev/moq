@@ -90,6 +90,9 @@ pub(super) struct Logical {
 	pub(super) dropping: bool,
 	/// Whether an [`Ordered`] reads it, which passes every key below the group it hands out.
 	pub(super) key_order: bool,
+	/// The end of the newest gap an [`Ordered`] read returned, which it read past as a plain
+	/// cursor's next key does. Unlike the delivered floor, a drop reported to it moves nothing.
+	pub(super) passed: u64,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -345,8 +348,9 @@ impl Subscriber {
 	/// a second route delivers too, is not handed out again. Once a group is past the
 	/// budget below, the subscriber stops expecting every group before it, so a gap that
 	/// old is never filled, which holds because a timed track refuses a group whose start
-	/// rewinds. The exception is a cached group it skipped as stale, which a wider budget
-	/// offers again.
+	/// rewinds. Widening the budget retries up to 4,096 runs of groups skipped as stale,
+	/// even after eviction. Beyond that limit the lowest runs are forgotten. Request
+	/// older history with a new subscription.
 	///
 	/// Groups are semi-reliable, and a live join's `max` is the other thing (alongside
 	/// eviction and a moving start) that decides which of them arrive: a group reached only
@@ -692,7 +696,9 @@ impl Subscriber {
 					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
 				}
 			}
-			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.skip_stale(*candidate),
+			(Inner::Resume(resume, logical), Reserved::Resume(candidate)) => {
+				resume.skip_stale(*candidate, &mut logical.record)
+			}
 			_ => unreachable!("a reservation is skipped on the subscriber that made it"),
 		}
 	}
@@ -706,7 +712,9 @@ impl Subscriber {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => Ok(cursor.take(peeked)),
 			(Inner::Resume(resume, logical), Reserved::Resume(candidate)) if !ordered => {
 				handed = true;
-				resume.take_unordered(*candidate, &mut logical.record.delivered)
+				let group = resume.take_unordered(*candidate, &mut logical.record.delivered)?;
+				logical.record.skipped.forget(group.start..group.start + 1);
+				Ok(group)
 			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
 			_ => unreachable!("a reservation is taken from the subscriber that made it"),
@@ -744,37 +752,26 @@ impl Subscriber {
 		}
 	}
 
-	/// How many groups this read's track cached so far, fetched ones included; see
-	/// [`Self::cached_in`]. A front's logical track caches none of its own.
-	pub(in super::super) fn cached(&self) -> u64 {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().data.cached,
-			Inner::Resume(..) => 0,
-		}
-	}
-
-	/// Whether a group in `groups` that a read in key order here hands out was cached after
-	/// the first `seen`, as [`Self::cached`] counts them: the check `Cursor::poll_owed` makes.
-	pub(in super::super) fn cached_in(&self, seen: u64, groups: &RangeSet<u64>) -> bool {
-		let Inner::Plain(cursor) = &self.inner else {
-			return false;
+	/// Retry an ordered read if a group landed after its scan, even before
+	/// the wake reaches it. Each plain cursor snapshots its own cache.
+	pub(in super::super) fn reopen_cached(&mut self, groups: &RangeSet<u64>) -> bool {
+		let cursor = match &mut self.inner {
+			Inner::Resume(resume, _) => return resume.reopen_cached(groups),
+			Inner::Plain(cursor) => cursor,
 		};
+		let Some(seen) = cursor.ordered_seen else { return false };
 		let state = cursor.state.read();
-		// Nothing cached since leaves no slot to look up.
-		state.data.cached > seen
+		let landed = state.data.cached > seen
 			&& groups.iter().any(|run| {
 				(state.walk(run.start, cursor.end_key, &cursor.filter.window))
 					.take_while(|slot| slot.group.start < run.end)
 					.any(|slot| slot.cached > seen)
-			})
-	}
-
-	/// Forget the parked group read: a group was cached that the caller saw before its wake
-	/// reached the read.
-	pub(in super::super) fn disarm(&mut self) {
-		if let Inner::Plain(cursor) = &mut self.inner {
+			});
+		if landed {
+			cursor.ordered_seen = None;
 			idle::Idle::disarm(&mut cursor.idle);
 		}
+		landed
 	}
 
 	/// Pass every key below `end` for good, as an ordered read does once it returns a gap ending
@@ -788,7 +785,10 @@ impl Subscriber {
 				cursor.skip_ordered(end);
 				cursor.record.delivered.forget_below(end);
 			}
-			Inner::Resume(..) => self.skip_ordered(end),
+			Inner::Resume(_, logical) => {
+				logical.passed = logical.passed.max(end);
+				self.skip_ordered(end);
+			}
 		}
 	}
 
@@ -803,6 +803,7 @@ impl Subscriber {
 				}
 				// Its retention decisions also need the containing reader's past prefix.
 				// This records what is no longer owed, without handing a group out.
+				logical.record.skipped.forget(0..floor);
 				logical.record.delivered.forget_below(floor);
 			}
 		}
@@ -849,6 +850,7 @@ impl Subscriber {
 					for (run, hole) in resume.take_drops_below(key, &record.delivered) {
 						record.pending.insert(run, Pending::own(hole));
 					}
+					record.skipped.forget(0..key + 1);
 					record.delivered.forget_below(key);
 				}
 				record.delivered.insert(key);
@@ -1089,7 +1091,9 @@ impl Subscriber {
 	pub(super) fn note_late(&mut self) {
 		let mut late = match &mut self.inner {
 			Inner::Plain(cursor) => cursor.late(cursor.next_key),
-			Inner::Resume(resume, logical) => resume.late(logical.record.delivered.floor()),
+			// Past the newest gap returned and group handed out, as a plain cursor's next key
+			// is: a drop reported settles its keys but reads past nothing.
+			Inner::Resume(resume, logical) => resume.late(logical.passed.max(resume.next_key())),
 		};
 		// A copy's window can be wider than this reader's ranges and bounds, so a late key they
 		// leave out is no gap of this reader's, as the plain path's window already clips it.
@@ -1170,6 +1174,14 @@ impl Subscriber {
 		self.poll_group(true, waiter)
 	}
 
+	/// Feed a front's ordered reader that holds no gap yet; see [`Cursor::fresh_order`]. Only a
+	/// drop scan not yet run takes it.
+	pub(in super::super) fn feed_fresh_order(&mut self) {
+		if let Inner::Plain(cursor) = &mut self.inner {
+			cursor.fresh_order = true;
+		}
+	}
+
 	/// Read this track's groups in key order instead of arrival order.
 	///
 	/// Consumes the subscriber, so one handle carries exactly one cursor: an
@@ -1181,6 +1193,7 @@ impl Subscriber {
 			Inner::Plain(cursor) => {
 				cursor.withdrawn = Some(RangeSet::new());
 				cursor.key_order = true;
+				cursor.fresh_order = true;
 				cursor.count_admitted();
 			}
 			Inner::Resume(_, logical) => logical.key_order = true,

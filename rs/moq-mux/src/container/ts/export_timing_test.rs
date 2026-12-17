@@ -1317,17 +1317,18 @@ async fn a_source_past_the_limit_is_counted() {
 	assert!(stats.release.out_of_tolerance > 0, "not counted");
 }
 
-/// A source 22% slow, as an importer starved of CPU, fails the export within seconds. Past the
-/// limit, a source fails once it has used half the delay however far off it runs; the jitter
-/// buffer's own tests time that at 40 and 400 ppm. On the few floors there are by then, the
-/// video's wandering lead fits its envelope as well as the audio does, and the one measuring
-/// less drift names the rate, so only its order is checked.
+/// A source 22% slow, as an importer starved of CPU, fails the export within seconds: past 0.1 %
+/// off ours it is a feed, whose lag the clock re-acquires behind once, as a pause's, before it
+/// fails on falling the delay behind again. Within that, a source fails once it has used half
+/// the delay; the jitter buffer's own tests time that at 40 and 400 ppm. On the few floors there
+/// are by then, the video's wandering lead fits its envelope as well as the audio does, and the
+/// one measuring less drift names the rate, so only its order is checked.
 #[tokio::test(start_paused = true)]
-#[should_panic(expected = "the source's clock runs -2")]
+#[should_panic(expected = "the source's media runs -2")]
 async fn a_source_far_off_real_time_fails_within_seconds() {
 	let mut live = Live::new(1.0 / 1.22, 0).await;
 	let mut leg = live.join(Duration::ZERO).await;
-	live.run(10_000_000 / VIDEO_US, &mut [&mut leg], |_| false);
+	live.run(20_000_000 / VIDEO_US, &mut [&mut leg], |_| false);
 }
 
 // A padded output writes every slot of its grid, so a sink that stops reading, or reads slower

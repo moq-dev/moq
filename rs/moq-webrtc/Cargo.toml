@@ -48,6 +48,10 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+# Turns off SIO_UDP_CONNRESET on a client's media socket.
+windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 kla = { workspace = true }
 # Signs the tests' STUN requests as str0m does.

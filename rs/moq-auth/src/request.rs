@@ -86,6 +86,10 @@ pub struct Request {
 	/// relay's own listeners do. Like [`tls`](Self::tls), it admits nothing by itself.
 	/// Absent from a relay that predates it.
 	pub identity: Option<String>,
+
+	/// On an [`End`](Event::End) whose reason is [`Forbidden`](Reason::Forbidden), the
+	/// detail of the refusal that ended it. Absent otherwise, and from a relay that predates it.
+	pub detail: Option<crate::refusal::Detail>,
 }
 
 impl std::fmt::Debug for Request {
@@ -109,6 +113,7 @@ impl std::fmt::Debug for Request {
 			.field("implementation", &self.implementation)
 			.field("tls", &self.tls)
 			.field("identity", &self.identity)
+			.field("detail", &self.detail)
 			.finish()
 	}
 }
@@ -137,6 +142,7 @@ impl Request {
 			implementation: None,
 			tls: None,
 			identity: None,
+			detail: None,
 		}
 	}
 }

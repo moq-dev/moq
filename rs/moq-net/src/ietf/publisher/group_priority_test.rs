@@ -171,6 +171,8 @@ async fn an_unacknowledged_inline_end_of_track_is_not_sent() {
 	for acked in [true, false] {
 		let mut session = SinkSession::new(Default::default());
 		if !acked {
+			// Its bytes too, or the stale stream would keep waiting for the bare FIN.
+			session.log.ack(0);
 			session = session.with_unacked_fin();
 		}
 		let log = session.log.clone();
@@ -962,12 +964,18 @@ async fn a_group_missing_its_prefix_fails() {
 	}
 }
 
-/// A FIN holds the subgroup's bytes until the peer acknowledges it, so a subgroup
-/// that goes stale while waiting still expires instead of pinning them.
+/// Expiry frees a subgroup's stale bytes, but must not race a bare FIN with a reset.
 #[kio::test]
-async fn unacknowledged_fin_expires_with_the_group() {
-	let session = SinkSession::new(Default::default()).with_unacked_fin();
-	let log = session.log.clone();
+async fn expiry_while_waiting_for_fin() {
+	for all_acked in [true, false] {
+		expire_finished_group(all_acked).await;
+	}
+}
+
+async fn expire_finished_group(all_acked: bool) {
+	let log = crate::lite::test_transport::Log::default();
+	log.ack(0);
+	let session = SinkSession::new(log.clone()).with_unacked_fin();
 	let track = track::Producer::new(
 		std::sync::Arc::new(crate::broadcast::Info::default()),
 		"test",
@@ -976,7 +984,6 @@ async fn unacknowledged_fin_expires_with_the_group() {
 	let mut subscriber = track.subscribe(None);
 	let mut old = track.append_next().unwrap();
 	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	old.finish().unwrap();
 	let group = subscriber.recv_group().await.unwrap().expect("old group");
 
 	let mut serve = GroupServe::new(
@@ -996,9 +1003,13 @@ async fn unacknowledged_fin_expires_with_the_group() {
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	assert!(
 		futures::poll!(serving.as_mut()).is_pending(),
-		"the FIN is unacknowledged"
+		"waiting for another frame"
 	);
 	assert!(log.resets().is_empty());
+
+	// Every byte so far, or all but the last.
+	let written = log.writes.lock().unwrap().len() as u64;
+	log.ack(written - u64::from(!all_acked));
 
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	let mut edge = track.append_next().unwrap();
@@ -1007,8 +1018,18 @@ async fn unacknowledged_fin_expires_with_the_group() {
 		b"edge".as_slice(),
 	))
 	.unwrap();
-	edge.finish().unwrap();
+	// Like a snapshot rollover: the next group lands before the previous one finishes, so the
+	// FIN goes out on an already expired group.
+	old.finish().unwrap();
 
+	if all_acked {
+		assert!(
+			futures::poll!(serving.as_mut()).is_pending(),
+			"the FIN is unacknowledged"
+		);
+		assert!(log.resets().is_empty(), "only the FIN is outstanding");
+		return;
+	}
 	assert!(matches!(
 		futures::poll!(serving.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Old)))

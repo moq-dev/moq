@@ -1384,11 +1384,20 @@ mod tests {
 		quick_resumes(true, true, Duration::from_millis(80)).await;
 	}
 
-	/// Audio stalls by congestion, then its backlog lands late and too far ahead
-	/// to fill, so it starts a fresh sink. Video keeps its own schedule throughout:
-	/// a stalled speaker never holds the picture.
+	/// With no stretch the late burst ages out. The gap exceeds the sink's
+	/// capacity to fill it, so audio resumes on a fresh sink while video plays on.
 	#[tokio::test]
 	async fn stalled_audio_no_longer_holds_video() {
+		assert_eq!(stalled_audio(Duration::ZERO).await, 2);
+	}
+
+	/// An explicit longer budget lets the burst continue on the original sink.
+	#[tokio::test]
+	async fn a_wider_audio_budget_keeps_the_late_burst() {
+		assert_eq!(stalled_audio(Duration::from_secs(2)).await, 1);
+	}
+
+	async fn stalled_audio(extra: Duration) -> usize {
 		struct Passthrough(Option<moq_video::Frame>);
 		impl super::super::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
@@ -1435,7 +1444,7 @@ mod tests {
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
-			max: Some(delay),
+			max: Some(delay + extra),
 		};
 		options.estimate = false;
 		options.output.format = moq_audio::Format::F32;
@@ -1513,9 +1522,6 @@ mod tests {
 			recorder.played().iter().any(|part| part.sample == 0.5),
 			"audio never resumed"
 		);
-		// The burst lands within the reach, so it continues the sink rather than
-		// aging out into a hole; the real ring skips it onto the clock.
-		assert_eq!(recorder.latencies().len(), 1, "the late burst replaced the sink");
 		assert!(shown.len() > 50, "video stalled: {} pictures", shown.len());
 		for (timestamp, at) in shown {
 			let due = start
@@ -1527,6 +1533,7 @@ mod tests {
 				"picture {timestamp:?} shown at {at:?}, due {due:?}"
 			);
 		}
+		recorder.latencies().len()
 	}
 
 	async fn quick_resumes(audio_end: bool, video_end: bool, audio_latency: Duration) {

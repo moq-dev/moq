@@ -94,7 +94,9 @@ const PROBE_MAX: Duration = Duration::from_secs(300);
 pub struct Backoff {
 	/// Delay before the first redial. Later delays grow from it, so zero turns retry
 	/// waiting off entirely; an immediate close still counts as a failed attempt and
-	/// spends the timeout. Defaults to 1 s.
+	/// spends the timeout. With the default delay (200 ms) and cap, a healthy session's
+	/// drop schedules a 50–200 ms wait unless the retry timeout expires first.
+	/// Raise the delay to spare a fragile peer.
 	pub initial: Duration,
 	/// Growth of the delay after each failure. 0 or 1 keeps it constant. Defaults to 2.
 	pub multiplier: u32,
@@ -124,7 +126,7 @@ pub struct Backoff {
 impl Default for Backoff {
 	fn default() -> Self {
 		Self {
-			initial: Duration::from_secs(1),
+			initial: Duration::from_millis(200),
 			multiplier: 2,
 			max: Some(Duration::from_secs(5)),
 			healthy: Duration::from_secs(1),
@@ -979,7 +981,7 @@ where
 					// Only an established session is left for the preferred transport: one that may
 					// still be a refusal is no session to hand over.
 					let probe = live.probe.as_mut().filter(|_| live.stage.established());
-					match probe.map(|probe| probe.poll(now, C::jitter)) {
+					match probe.map(|probe| probe.poll(now, C::probe_jitter)) {
 						None => return Step::Wait(handover),
 						Some(ProbePoll::Wait(at)) => return Step::Wait(earliest(at, handover)),
 						Some(ProbePoll::Abandon) => return Step::Abandon,
@@ -1042,7 +1044,7 @@ where
 			return;
 		}
 		if let Phase::Live(live) = &mut self.phase {
-			live.probe = Some(Probe::new(now, C::jitter));
+			live.probe = Some(Probe::new(now, C::probe_jitter));
 		}
 	}
 
@@ -1059,13 +1061,13 @@ where
 		};
 		if let Err(err) = result {
 			tracing::debug!(%err, "preferred transport still unreachable");
-			probe.failed(now, C::jitter);
+			probe.failed(now, C::probe_jitter);
 			return false;
 		}
 		// The peer's GOAWAY wins over a probe that got through with it, so its redirect is
 		// never lost: the next poll acts on it.
 		if !matches!(live.stage, Stage::Handoff) && self.io.goaway(&live.session, &kio::Waiter::noop()).is_ready() {
-			probe.failed(now, C::jitter);
+			probe.failed(now, C::probe_jitter);
 			return false;
 		}
 		let presented = presented.take();
@@ -1180,7 +1182,7 @@ where
 				if let Phase::Live(live) = &mut self.phase
 					&& let Some(probe) = live.probe.as_mut()
 				{
-					probe.failed(now, C::jitter);
+					probe.failed(now, C::probe_jitter);
 				}
 				Poll::Ready(None)
 			}
@@ -1547,7 +1549,7 @@ where
 
 	/// Wait out the next jittered delay, capped by what remains of `window`, if any.
 	fn back_off(&mut self, now: Instant, window: Option<Duration>, restart: bool, reason: &'static str) {
-		let wait = C::jitter(self.retry.delay);
+		let wait = C::retry_jitter(self.retry.delay);
 		let wait = match window {
 			None => wait,
 			Some(window) => match window.checked_sub(now.saturating_duration_since(self.retry.start)) {
@@ -1667,7 +1669,8 @@ trait Signer<A, E, P, D> {
 	fn url<'a>(&self, target: &'a A) -> Option<&'a Url> {
 		self.urls().map(|urls| (urls.url)(target))
 	}
-	fn jitter(delay: Duration) -> Duration;
+	fn probe_jitter(delay: Duration) -> Duration;
+	fn retry_jitter(delay: Duration) -> Duration;
 	fn ended(&self) -> Option<Error>;
 	fn request(&mut self, url: &Url, failure: Option<&E>) -> Option<P>;
 	fn answer(&mut self, pending: &P, waiter: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, E>>;
@@ -1686,9 +1689,12 @@ impl<A, E: Clone + From<Failure>> Signer<A, E, dials::Pending<E>, auth::Dial> fo
 	fn urls(&self) -> Option<&Urls<A>> {
 		self.urls.as_ref()
 	}
-	// Spread out a fleet knocked offline together over the second half of the delay.
-	fn jitter(delay: Duration) -> Duration {
+	fn probe_jitter(delay: Duration) -> Duration {
 		delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0)
+	}
+	// Spread retries more widely than probes so the short initial delay doesn't bunch a fleet's redials.
+	fn retry_jitter(delay: Duration) -> Duration {
+		delay.mul_f64(0.25 + kio::clock::rng().random::<f64>() * 0.75)
 	}
 	fn ended(&self) -> Option<Error> {
 		if let Some(tokens) = &self.tokens

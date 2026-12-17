@@ -930,86 +930,118 @@ test("a blocked group header is reset when the group expires", async () => {
 // whose FIN never completes is waited on only while the group is within the budget, then
 // reset like a stream still serving, as the Rust `GroupServe` does. The track ending first
 // does not end the wait: PUBLISH_DONE waits on the stream, so the budget still judges it.
-test("a group stream whose FIN never completes is reset when the group expires", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
+// With every byte acknowledged, only the FIN remains, so it keeps waiting for clean EOF.
+test.each([false, true])(
+	"a group stream whose FIN never completes resets at expiry only with bytes unacknowledged (bytes acked=%p)",
+	async (acked) => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		acknowledging(pair.server);
 
-	let closing!: () => void;
-	const closeStarted = new Promise<void>((resolve) => {
-		closing = resolve;
-	});
-	let reset = false;
-	let resetting!: () => void;
-	const streamReset = new Promise<void>((resolve) => {
-		resetting = resolve;
-	});
-	const stalled = new WritableStream<Uint8Array>({
-		start(controller) {
-			// An abort while the close is in flight reaches the sink only through its signal.
-			controller.signal.addEventListener("abort", () => {
-				reset = true;
-				resetting();
-			});
-		},
-		close() {
-			closing();
-			return new Promise<void>(() => {});
-		},
-	});
-	spyOn(pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
-
-	const budget = Duration.millis(5000);
-	const { pub, origin } = publisher(pair.server);
-	const broadcast = publish(origin, Path.from("test"));
-	// No subscriber max age, so the track's caps the budget.
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: budget }));
-	const client = await Stream.open(pair.client, { version: VERSION });
-	const server = await Stream.accept(pair.server, VERSION);
-	if (!server) throw new Error("publisher never accepted the subscribe stream");
-
-	try {
-		void pub.runSubscribe(
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("test"),
-				trackName: "video",
-				subscriberPriority: 0,
-			}),
-			server,
+		let closing!: () => void;
+		const closeStarted = new Promise<void>((resolve) => {
+			closing = resolve;
+		});
+		let reset = false;
+		let resetting!: () => void;
+		const streamReset = new Promise<void>((resolve) => {
+			resetting = resolve;
+		});
+		const stalled = new WritableStream<Uint8Array>({
+			start(controller) {
+				// An abort while the close is in flight reaches the sink only through its signal.
+				controller.signal.addEventListener("abort", () => {
+					reset = true;
+					resetting();
+				});
+			},
+			close() {
+				closing();
+				return new Promise<void>(() => {});
+			},
+		});
+		const asked = Promise.withResolvers<void>();
+		spyOn(pair.server, "createUnidirectionalStream").mockImplementationOnce(async () =>
+			withAcks(stalled, acked, asked),
 		);
 
-		const write = (key: bigint) => {
-			const group = hooks.createEmpty(track, key);
-			group.writeFrame({
-				payload: new TextEncoder().encode("frame"),
-				timestamp: Timestamp.fromMillis(Number(key)),
-			});
-			group.finish();
-		};
+		const budget = Duration.millis(5000);
+		const { pub, origin } = publisher(pair.server);
+		const broadcast = publish(origin, Path.from("test"));
+		// No subscriber max age, so the track's caps the budget.
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: budget }));
+		const client = await Stream.open(pair.client, { version: VERSION });
+		const server = await Stream.accept(pair.server, VERSION);
+		if (!server) throw new Error("publisher never accepted the subscribe stream");
 
-		write(0n);
-		await closeStarted;
-		// The newest group is never stale, however long its FIN takes.
-		await clock.advance(budget.mul(2));
-		expect(reset).toBe(false);
+		try {
+			void pub.runSubscribe(
+				new Subscribe({
+					requestId: 0n,
+					trackNamespace: Path.from("test"),
+					trackName: "video",
+					subscriberPriority: 0,
+				}),
+				server,
+			);
 
-		// Its successor presents no further, so only the wall clock since it arrived convicts
-		// group 0, after the track has ended.
-		write(1n);
-		track.finish();
-		track.close();
-		await clock.advance(budget.sub(Duration.millis(1)));
-		expect(reset).toBe(false);
-		await clock.advance(Duration.millis(1));
-		await streamReset;
-	} finally {
-		client.close();
-		broadcast.close();
-		origin.close();
-		installed.close();
-	}
-});
+			const write = (key: bigint) => {
+				const group = hooks.createEmpty(track, key);
+				group.writeFrame({
+					payload: new TextEncoder().encode("frame"),
+					timestamp: Timestamp.fromMillis(Number(key)),
+				});
+				group.finish();
+			};
+
+			write(0n);
+			await closeStarted;
+			// The newest group is never stale, however long its FIN takes.
+			await clock.advance(budget.mul(2));
+			expect(reset).toBe(false);
+
+			// Its successor presents no further, so only the wall clock since it arrived convicts
+			// group 0, after the track has ended.
+			write(1n);
+			track.finish();
+			track.close();
+			await clock.advance(budget.sub(Duration.millis(1)));
+			expect(reset).toBe(false);
+			await clock.advance(Duration.millis(1));
+			if (acked) {
+				await Promise.race([asked.promise, streamReset]);
+				await yieldNow();
+				expect(reset).toBe(false);
+			} else {
+				await streamReset;
+			}
+		} finally {
+			client.close();
+			broadcast.close();
+			origin.close();
+			installed.close();
+		}
+	},
+);
+
+/** Report `quic`'s streams' acknowledgements, as a qmux session does. Call before anything opens on it. */
+function acknowledging(quic: WebTransport) {
+	Object.defineProperty(quic, "transport", { value: "websocket" });
+}
+
+/**
+ * `stream`, reporting every byte acknowledged when `acked`, else none. `asked` resolves once the
+ * publisher first asks, which a finished stream does only when its group goes stale.
+ */
+function withAcks(stream: WritableStream<Uint8Array>, acked: boolean, asked: PromiseWithResolvers<void>) {
+	return Object.assign(stream, {
+		getStats: async () => {
+			asked.resolve();
+			return { bytesAcknowledged: acked ? Number.MAX_SAFE_INTEGER : 0 };
+		},
+	});
+}
 
 // Under a budget past the cache window, the cache evicts a stalled group and its successor
 // before the budget convicts the group. The verdict still waits only for the successor's
@@ -1450,12 +1482,12 @@ test("an acceptance resets the refusal wait", async () => {
 	// Refused twice, so the next refusal would wait 20 s. Taken, then ended by the peer,
 	// which brings the offer back at once.
 	const times = await offerTimes(["refuse", "refuse", "accept", "refuse", "refuse"]);
-	expect(times[3] - times[2]).toBeLessThan(SWEEP_SLACK);
+	expect(times[3] - times[2]).toBeLessThan(6_000);
 	expectWaits(times.slice(3), [5]);
 });
 
-/** How late our own retry may make an offer past its wait: one at its ceiling, plus a step. */
-const SWEEP_SLACK = 6_000;
+/** How late an offer may come past its wait: the retry wakes for the wait itself, so only a step. */
+const SWEEP_SLACK = 200;
 
 /** Expect each offer at `times` to come back after the next of `waits` seconds, never sooner. */
 function expectWaits(times: number[], waits: number[]) {
@@ -3036,6 +3068,75 @@ async function subscribeOkLargest(version: IetfVersion): Promise<SubscribeOk["la
 test("LARGEST_OBJECT is the live edge", async () => {
 	for (const version of IETF_VERSIONS) {
 		expect(await subscribeOkLargest(version)).toEqual({ groupId: 5n, objectId: 3n });
+	}
+});
+
+/**
+ * A draft-18 subscription that joined partway through a group leaves that group's head to its
+ * joining FETCH even once an update widens its range below the join: the subscriber already
+ * reads the head there. The FETCH arrives before the joined group does, so it reads the group
+ * through the track's source rather than refusing it. Mirrors the Rust
+ * `a_widening_update_leaves_the_joined_head_to_the_joining_fetch`.
+ */
+test("draft-18: a widening update leaves the joined head to the joining FETCH", async () => {
+	using clock = manual();
+	const fx = fixture(Version.DRAFT_18);
+	const track = defined(fx.broadcast.createTrack("video"));
+	// A handler leaves a fetched group past the newest unanswered until it is written.
+	const requests = track.requests();
+	const write = (group: ReturnType<typeof hooks.createEmpty>, count: number) => {
+		for (let index = 0; index < count; index++) {
+			group.writeFrame({
+				payload: new TextEncoder().encode(`${group.start}.${index}`),
+				timestamp: Timestamp.unscaled(group.start),
+			});
+		}
+		group.finish();
+	};
+	write(hooks.createEmpty(track, 0n), 1);
+	// Largest names object 0 of a group that has yet to land.
+	hooks.reportedLargest(track, { group: 1n, frame: 0 }, false);
+	const { client, ok } = await runSubscribe(fx, nextObject());
+	try {
+		expect(ok.largest).toEqual({ groupId: 1n, objectId: 0n });
+		const parameters = new Parameters();
+		parameters.subscriptionFilter = { kind: "unfiltered" };
+		await client.writer.u53(SubscribeUpdate.id);
+		await new SubscribeUpdate({ requestId: 4n, parameters }).encode(client.writer, fx.version);
+		expect(await client.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(client.reader, fx.version);
+
+		const request = fetchRequest(fx, joinHead);
+		// The FETCH waits on the group through the track's source, not refused as missing.
+		expect(await settlesWithin(request.task, clock)).toBeFalse();
+		write(hooks.createEmpty(track, 1n), 2);
+		await request.task;
+		const wire = request.wire();
+		expect(await wire.u53()).toBe(FetchOk.id);
+		expect((await FetchOk.decode(wire, fx.version)).endLocation).toEqual({ group: 1n, object: 1n });
+
+		// The widened subscription serves group 0 whole and group 1 past the head; the FETCH, the head.
+		const firsts = new Map<bigint, number>();
+		let fetched: ServedFill | undefined;
+		for (let streams = 0; streams < 3; streams++) {
+			const reader = new Reader(await nextUni(fx.uni), undefined, fx.version);
+			if ((await reader.peekU62()) === BigInt(FetchHeader.type)) {
+				fetched = await readFill(reader, "ascending");
+				continue;
+			}
+			const header = await GroupMessage.decode(reader, fx.version);
+			expect(firsts.has(header.groupId)).toBeFalse();
+			// The first Object ID delta is its absolute Object ID.
+			firsts.set(header.groupId, header.flags.firstObject ? 0 : await reader.u53());
+		}
+		expect(Object.fromEntries(firsts)).toEqual({ 0: 0, 1: 1 });
+		expect(fetched).toEqual({ requestId: 2n, objects: [{ group: 1, id: 0, payload: "1.0" }], reset: undefined });
+	} finally {
+		client.close();
+		requests.close();
+		track.finish();
+		track.close();
+		fx.close();
 	}
 });
 
@@ -4770,10 +4871,17 @@ test("draft-22: cancellation resets a fill whose FIN is unacknowledged", async (
 // subscription's budget, as the Rust fill does, rather than hold the connection for stale bytes.
 // Routed through an identity, the fill reads a resume reader whose own timeline stays empty, so
 // the group is judged by the copy that holds it.
-test.each(["plain", "routed"])(
-	"draft-22: a %s fill whose FIN is unacknowledged resets once its group goes stale",
-	async (route) => {
+// With every byte acknowledged, only the FIN remains, so it keeps waiting for clean EOF.
+test.each([
+	["plain", false],
+	["routed", false],
+	["plain", true],
+	["routed", true],
+])(
+	"draft-22: a %s fill whose FIN is unacknowledged resets at expiry only with bytes unacknowledged (bytes acked=%p)",
+	async (route, acked) => {
 		const fx = fixture(V22, undefined, undefined, route === "routed");
+		acknowledging(fx.pair.server);
 		const finished = Promise.withResolvers<void>();
 		let reset = false;
 		const resets = Promise.withResolvers<void>();
@@ -4789,7 +4897,10 @@ test.each(["plain", "routed"])(
 				return new Promise<void>(() => {});
 			},
 		});
-		spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => unacknowledged);
+		const asked = Promise.withResolvers<void>();
+		spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () =>
+			withAcks(unacknowledged, acked, asked),
+		);
 		const track = defined(
 			fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }),
 		);
@@ -4814,7 +4925,13 @@ test.each(["plain", "routed"])(
 				group.writeFrame({ payload: new TextEncoder().encode("edge"), timestamp: Timestamp.fromMillis(ms) });
 				group.finish();
 			}
-			await resets.promise;
+			if (acked) {
+				await Promise.race([asked.promise, resets.promise]);
+				await yieldNow();
+				expect(reset).toBe(false);
+			} else {
+				await resets.promise;
+			}
 		} finally {
 			client.close();
 			track.finish();
@@ -5648,47 +5765,61 @@ test("an empty live group cannot supply an implicit Largest or a whole group", a
 	}
 });
 
-test("FETCH keeps judging publisher max age until the peer acknowledges FIN", async () => {
-	using clock = manual();
-	const fx = fixture(Version.DRAFT_23);
-	const closing = Promise.withResolvers<void>();
-	const ack = Promise.withResolvers<void>();
-	const reset = new Once<true>();
-	const stalled = new WritableStream<Uint8Array>({
-		start(controller) {
-			controller.signal.addEventListener("abort", () => reset.set(true));
-		},
-		close() {
-			closing.resolve();
-			return ack.promise;
-		},
-	});
-	spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
-	const budget = Duration.millis(5000);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: budget }));
-	try {
-		writeGroup(track, 1);
-		const request = fetchRequest(fx, {
-			kind: "filtered",
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			filter: { kind: "relative", groups: 1n },
+// With every byte acknowledged, only the FIN remains, so a stale group keeps waiting for clean EOF.
+test.each([false, true])(
+	"FETCH keeps judging publisher max age until the peer acknowledges FIN, resetting only unacknowledged bytes (bytes acked=%p)",
+	async (acked) => {
+		using clock = manual();
+		const fx = fixture(Version.DRAFT_23);
+		acknowledging(fx.pair.server);
+		const asked = Promise.withResolvers<void>();
+		const closing = Promise.withResolvers<void>();
+		const ack = Promise.withResolvers<void>();
+		const reset = new Once<true>();
+		const stalled = new WritableStream<Uint8Array>({
+			start(controller) {
+				controller.signal.addEventListener("abort", () => reset.set(true));
+			},
+			close() {
+				closing.resolve();
+				return ack.promise;
+			},
 		});
-		await closing.promise;
-		await clock.advance(budget);
-		expect(reset.peek()).toBeUndefined();
-		writeGroup(track, 1);
-		await clock.advance(budget.sub(Duration.millis(1)));
-		expect(reset.peek()).toBeUndefined();
-		await clock.advance(Duration.millis(1));
-		expect(reset.peek()).toBeTrue();
-		await request.task;
-		expect(track.demand().wanted.peek()).toBeFalse();
-	} finally {
-		ack.resolve();
-		fx.close();
-	}
-});
+		spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () =>
+			withAcks(stalled, acked, asked),
+		);
+		const budget = Duration.millis(5000);
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: budget }));
+		try {
+			writeGroup(track, 1);
+			const request = fetchRequest(fx, {
+				kind: "filtered",
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				filter: { kind: "relative", groups: 1n },
+			});
+			await closing.promise;
+			await clock.advance(budget);
+			expect(reset.peek()).toBeUndefined();
+			writeGroup(track, 1);
+			await clock.advance(budget.sub(Duration.millis(1)));
+			expect(reset.peek()).toBeUndefined();
+			await clock.advance(Duration.millis(1));
+			if (acked) {
+				if (!reset.peek()) await Promise.race([asked.promise, reset.changed()]);
+				await yieldNow();
+				expect(reset.peek()).toBeUndefined();
+				ack.resolve();
+			}
+			await request.task;
+			expect(track.demand().wanted.peek()).toBeFalse();
+			expect(reset.peek()).toBe(acked ? undefined : true);
+		} finally {
+			ack.resolve();
+			fx.close();
+		}
+	},
+);
 
 test("FETCH revocation resets a blocked response and releases its live reader", async () => {
 	const grant = new Signal<Grant | undefined>(undefined);

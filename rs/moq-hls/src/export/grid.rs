@@ -42,8 +42,24 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 
 /// The rules placing groups into segments and muxing them, bumped whenever a group may land in
 /// another segment or a segment's bytes may differ from before, so a segment URL never names
-/// different media on edges running different rules.
-pub(crate) const RULES: u32 = 5;
+/// different media on edges running different rules. Every segment tag leads with it (see
+/// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
+///
+/// 6 cut each segment into parts (see [`part_step`]).
+pub(crate) const RULES: u32 = 6;
+
+/// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
+/// this bounds the latency parts add (maintainer, 2026-12-07).
+pub(crate) const MAX_PART: Duration = Duration::from_millis(500);
+
+/// The decode time each part of a segment `length` long spans: the length split into the fewest
+/// equal steps no longer than [`MAX_PART`], so 2 s cuts into four 500 ms parts and 1.2 s into
+/// three of 400 ms. It derives from the length alone, so every edge cuts alike.
+pub(crate) fn part_step(length: Duration) -> Duration {
+	let length = length.as_nanos().max(1);
+	let parts = length.div_ceil(MAX_PART.as_nanos()).max(1);
+	Duration::from_nanos(u64::try_from(length / parts).unwrap_or(u64::MAX))
+}
 
 /// How far past a line, as a fraction of the segment length, a group may start and still start that
 /// line's segment: a sixteenth, at least a frame at 24 fps on the shortest segment.
@@ -106,9 +122,14 @@ impl Groups {
 		}
 	}
 
-	/// Each group's start, oldest first.
-	pub fn starts(&self) -> std::vec::IntoIter<u64> {
-		self.starts.clone().into_iter()
+	/// The start of the group at `index`, oldest first, if listed.
+	pub fn get(&self, index: usize) -> Option<u64> {
+		self.starts.get(index).copied()
+	}
+
+	/// The starts of the first `count` groups listed, or every one when it lists fewer.
+	pub fn prefix(&self, count: usize) -> &[u64] {
+		&self.starts[..count.min(self.starts.len())]
 	}
 
 	/// Add a group starting after every one held, counting it once the list is full.
@@ -264,6 +285,12 @@ impl Grid {
 	/// The open segment, which a later group, its newest group's end, or the track's end completes.
 	pub fn open(&self) -> Option<u64> {
 		self.open.as_ref().map(|open| open.segment)
+	}
+
+	/// The open segment, its groups so far, and whether they are every group of its slot (see
+	/// [`Slot::Media`]'s `whole`).
+	pub fn opened(&self) -> Option<(u64, &Groups, bool)> {
+		self.open.as_ref().map(|open| (open.segment, &open.groups, open.whole))
 	}
 
 	/// The groups of the open segment so far.
@@ -683,6 +710,26 @@ mod test {
 		for (name, interval, starts, end, expected) in cases {
 			assert_eq!(run(*interval, starts, *end), *expected, "{name}");
 		}
+	}
+
+	/// Parts are the fewest equal steps of a segment no longer than 500 ms.
+	#[test]
+	fn parts_split_a_segment_into_equal_steps() {
+		for (length, step) in [
+			(1_000, 500_000),
+			(1_200, 400_000),
+			(1_998, 499_500),
+			(2_000, 500_000),
+			(2_500, 500_000),
+			(3_000, 500_000),
+		] {
+			assert_eq!(
+				part_step(Duration::from_millis(length)),
+				Duration::from_micros(step),
+				"{length} ms"
+			);
+		}
+		assert_eq!(part_step(Duration::from_millis(400)), Duration::from_millis(400));
 	}
 
 	/// Segments are whole intervals at least a second long: 20 ms audio groups pack into 1 s

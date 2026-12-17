@@ -545,6 +545,14 @@ Each run covers, against a real local relay:
   frame, and switching its rendition from Opus to AAC. Chromium encodes AAC only
   through a platform encoder, which Linux builds lack, so this run reports a skip
   naming the missing encoder wherever the capability probe finds none.
+- **viewer feedback** - the fixture's catalog solicits feedback at a path of its
+  own, and the cold-start `<moq-watch>` publishes a `player.echo` broadcast there.
+  The Rust CLI's `moq export echo` reads it back into `interop-echo`
+  (`clients/rust/echo.rs`), which parses each snapshot as `hang::echo::Snapshot`
+  and must see every rendition the player reads, under its catalog ID, with frames
+  received and decoded advancing between two snapshots. A break in the snapshot
+  shape, the rendition keys, or those counters on either the browser's or Rust's
+  side fails here; other counters read as zero when missing and go unchecked.
 - **native publisher** - the Rust CLI imports ffmpeg's rendering of the same
   pattern (`src/native.ts`: `drawbox` filters for the counter strip, an
   `aevalsrc` step table for the tone), so the player grades a native importer's

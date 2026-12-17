@@ -77,8 +77,10 @@
 
 #[cfg(test)]
 mod include_tests;
+mod range;
 mod routes;
 
+pub use range::Range;
 pub use routes::{READY_TIMEOUT, Request};
 
 use std::collections::HashMap;

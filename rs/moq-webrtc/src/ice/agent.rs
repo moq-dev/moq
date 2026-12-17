@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -41,6 +42,33 @@ pub enum Error {
 	/// str0m failed (SDP, DTLS, or ICE state).
 	#[error("rtc error: {0}")]
 	Rtc(String),
+
+	/// The UDP socket the agent owns failed to receive.
+	#[error("socket error: {0}")]
+	Socket(SocketError),
+}
+
+/// A receive error, shared so every later [`Agent::drive`] reports the same one.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct SocketError(pub Arc<std::io::Error>);
+
+// Only the model checker compares phases, and it never fails a socket.
+#[cfg(test)]
+impl PartialEq for SocketError {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+#[cfg(test)]
+impl Eq for SocketError {}
+
+#[cfg(test)]
+impl std::hash::Hash for SocketError {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		Arc::as_ptr(&self.0).hash(state)
+	}
 }
 
 impl Error {
@@ -108,6 +136,8 @@ enum Action<'a, E> {
 	Close,
 	Timeout,
 	Wait(Instant),
+	/// The establishment deadline passed: read what already arrived, then [`Driver::expire`].
+	Expired,
 	Failed(Error),
 }
 
@@ -154,8 +184,7 @@ impl<E, const N: usize> Driver<E, N> {
 		if let Phase::Establishing { started, .. } = self.phase {
 			let establish = started.saturating_add(ESTABLISH_TIMEOUT);
 			if establish <= now {
-				self.phase = Phase::Failed(Error::Timeout);
-				return Action::Failed(Error::Timeout);
+				return Action::Expired;
 			}
 			deadline = deadline.min(establish);
 		}
@@ -239,6 +268,14 @@ impl<E, const N: usize> Driver<E, N> {
 			return answered;
 		}
 		Vec::new()
+	}
+
+	/// Time out a connection still establishing once what arrived before the
+	/// deadline was read, since a failure among it is the cause.
+	fn expire(&mut self) {
+		if matches!(self.phase, Phase::Establishing { .. }) {
+			self.phase = Phase::Failed(Error::Timeout);
+		}
 	}
 
 	/// Keep the first reason the connection ended.
@@ -357,6 +394,11 @@ impl Agent {
 					continue;
 				}
 				Action::Timeout => {}
+				Action::Expired => {
+					self.receive_queued();
+					self.driver.expire();
+					continue;
+				}
 				Action::Wait(deadline) => tokio::select! {
 					result = async {
 						self.egress.as_mut().expect("paced viewer").flush(&self.socket.sender).await
@@ -365,12 +407,10 @@ impl Agent {
 						return Ok(None);
 					}
 					packet = self.socket.packets.recv() => {
-						let Some(packet) = packet else {
-							// Every sender dropped: nothing more will arrive.
-							self.driver.fail(Error::Rtc("media socket closed".into()));
-							continue;
-						};
-						self.receive(packet);
+						match packet {
+							Some(packet) => self.receive(packet),
+							None => self.inbound_ended(),
+						}
 						continue;
 					}
 					_ = kio::clock::sleep_until(deadline) => {}
@@ -382,6 +422,32 @@ impl Agent {
 				self.driver.fail(Error::rtc(err));
 			}
 		}
+	}
+
+	/// Feed what already arrived, at most a queue's worth, and find a socket error
+	/// queued behind it.
+	fn receive_queued(&mut self) {
+		for _ in 0..super::INBOX {
+			if matches!(self.driver.phase, Phase::Failed(_)) {
+				return;
+			}
+			let Ok(packet) = self.socket.packets.try_recv() else {
+				break;
+			};
+			self.receive(packet);
+		}
+		if self.socket.packets.is_closed() && self.socket.packets.is_empty() {
+			self.inbound_ended();
+		}
+	}
+
+	/// Every sender dropped: nothing more will arrive.
+	fn inbound_ended(&mut self) {
+		let failure = self.socket.failure.as_mut().and_then(|failure| failure.try_recv().ok());
+		self.driver.fail(match failure {
+			Some(err) => Error::Socket(SocketError(Arc::new(err))),
+			None => Error::Rtc("media socket closed".into()),
+		});
 	}
 
 	/// Poll str0m until it asks for a timeout: transmits are sent, events queued.

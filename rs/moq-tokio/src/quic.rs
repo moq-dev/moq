@@ -439,7 +439,8 @@ pub struct Config {
 	#[serde(default, skip_serializing)]
 	pub(crate) keep_alive: Option<crate::cli::Duration>,
 
-	/// Enable path MTU discovery. Defaults to off.
+	/// Enable path MTU discovery, which falls back to 1200-byte packets on a path that drops
+	/// larger ones. Defaults to on.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-mtu-discovery",
@@ -865,7 +866,7 @@ impl Config {
 			idle_timeout,
 			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
-			mtu_discovery: self.mtu_discovery.unwrap_or(false),
+			mtu_discovery: self.mtu_discovery.unwrap_or(true),
 			address_discovery: self.address_discovery.unwrap_or_default(),
 			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
@@ -1000,7 +1001,7 @@ mod tests {
 		assert_eq!(quic.max_streams, DEFAULT_MAX_STREAMS);
 		assert_eq!(quic.idle_timeout, Some(DEFAULT_IDLE_TIMEOUT));
 		assert_eq!(quic.ping_interval, None);
-		assert!(!quic.mtu_discovery);
+		assert!(quic.mtu_discovery);
 		assert_eq!(quic.gso, None);
 		assert!(quic.keylog.is_none());
 	}

@@ -8,7 +8,8 @@ description: Connect relays across hosts and regions
 Relays connect to each other and forward announcements and subscriptions. A
 viewer talks to the nearest relay; if the broadcast lives elsewhere, that relay
 pulls it from a peer and caches it, so the second viewer in a region costs no
-upstream bandwidth.
+upstream bandwidth. [Routing and federation](/concept/routing) explains the
+model and walks through a local cluster joining a CDN; this page configures it.
 
 Each broadcast carries the list of relays it passed through. That hop list
 catches loops and picks the shortest route, and every relay breaks ties the
@@ -174,44 +175,13 @@ topology check; whatever generates the peer list applies the layout's rules.
 
 A local cluster behind a firewall joins a CDN by dialing out: the CDN never
 dials in. Each local relay lists its CDN uplinks in `connect`, marked
-`upstream`, and its local peers as ordinary links. One outbound session
-carries both directions: the CDN reaches every local broadcast its grant
-covers, and the local relays reach every CDN broadcast it covers.
-
-```toml
-# local-a.toml: the primary uplink
-[cluster]
-connect = [
-  { url = "https://cdn-1.example.com/", token = "TENANT_A", upstream = true, root = "tenant-a" },
-]
-
-# local-b.toml: a backup uplink, ranked below the local peers
-[cluster]
-connect = [
-  { url = "https://cdn-2.example.com/", token = "TENANT_A", upstream = true, root = "tenant-a", priority = -1 },
-  "https://local-a.lan/",
-]
-```
-
-The CDN admits each local relay with a [grant](/bin/relay/auth#the-contract)
-that sets `"link": "peer"` and confines it to part of the tree, such as
-`"root": "tenant-a"`. A link confined that way carries claims, never routes:
-the CDN relay announces each claim it takes under its own identity, with a
-chain naming every relay that passed it across a grant, and refuses a claim
-whose chain already names it, so nested federation (a relay scoped behind a
-scoped local relay) never loops. A broadcast outside the grant stays where it
-is; the link carries the rest.
-
-Every relay forwards what it learns from one peer to the others, so CDN
-content reaches a local relay whose own uplink died through a local peer, and
-its broadcasts leave the same way. The `upstream` mark keeps the CDN's own
-traffic off the local network: nothing learned over one uplink goes out
-another, so two CDN relays never reach each other through the local cluster.
-Only moq-lite-07 carries the `upstream` mark and link [priority](#priority)
-across a relay: a moq-lite-06 or moq-transport link between local relays
-drops both, so CDN traffic may transit the local network and the backup
-uplink's lower priority is lost. Run moq-lite-07 on every link between
-local relays that share uplinks.
+`upstream` and scoped with the fields below, and its local peers as ordinary
+links. The CDN admits each uplink with a [grant](/bin/relay/auth#the-contract)
+that sets `"link": "peer"` and confines it, such as `"root": "tenant-a"`, so
+the link carries claims, never routes, and a broadcast outside the grant stays
+where it is. [Routing and federation](/concept/routing#walkthrough-a-local-cluster-behind-a-firewall)
+walks through the setup: admission, two-way delivery, a backup uplink,
+partitions, and the moq-lite-07 links it needs.
 
 ### Peer scope
 
@@ -239,21 +209,12 @@ path, so raising a link above the ones before it gains nothing: lower the
 fallback instead. `cluster.lan.priority` (`--cluster-lan-priority`) ranks
 links to [LAN](#lan-discovery) peers the same way.
 
-That gives each CDN broadcast one copy into the local network. In the example
-above, `local-b` reaches a CDN broadcast through `local-a` at priority 0 rather
-than over its own uplink at -1, even when that uplink is cheaper, so both
-local relays share the copy crossing `local-a`'s uplink. When that uplink
-dies, `local-b` fails over to its own, and `local-a` reaches the CDN through
-`local-b`. Several local relays with uplinks at one priority each pull their
-own copy over their own uplink, the cheapest first.
+A backup uplink set one step below the local links gives each CDN broadcast
+one copy into the local network ([Two uplinks, one
+copy](/concept/routing#two-uplinks-one-copy)).
 
 A client connected to both the CDN and a local relay ranks its sessions the
-same way: feed both sessions into one origin, give the CDN session's handle
-(`origin::Producer::with_priority` in Rust) a priority below every link on
-the local relay's path to the CDN, and keep it as a fallback. Its reads of a
-CDN broadcast move onto the local relay without a restart once that session
-is up, since both reach the same stream, so the CDN serves each track once,
-to the local relay, and holds no unused subscription for the client.
+same way ([Applications choose connections](/concept/routing#applications-choose-connections)).
 
 While a mesh mixes versions, a peer or upstream link that negotiates a version
 older than moq-lite-07 ranks one step below its `priority` (a positive one
@@ -261,11 +222,6 @@ counts as 0), so a route through an older relay ranks below any moq-lite-07
 path at the same priority while the older links keep their order. Every path
 behind such a link drops with it, so while the CDN is older than moq-lite-07,
 rank a client's CDN fallback one step lower too (-2 rather than -1).
-
-Two uplinks from one local relay to two CDN relays are two claims of one
-stream there, so a CDN reader moves to the other claim without a restart
-when one uplink is lost. A local relay that restarts is a new stream, which
-CDN readers request again.
 
 ## TLS links
 

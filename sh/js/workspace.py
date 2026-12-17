@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,18 @@ SITE_INPUTS = (
     "uv.lock",
     "patches",
 )
+# Where a local check builds the site, leaving doc/.vitepress/dist to full builds, which can be previewed
+# or deployed.
+LOCAL_SITE_OUTPUT = Path("node_modules/.cache/moq-doc-check")
+
+
+def local_site(root):
+    """How a local check in ROOT builds the site: on the server alone, rendering every page with its link,
+    sidebar and TypeDoc checks, without the client bundle, search index and llms.txt that no local check
+    reads."""
+    return ("--mpa", "--outDir", str(root / LOCAL_SITE_OUTPUT))
+
+
 # A string literal climbing out of its directory, like a test reading a shared corpus.
 RELATIVE = re.compile(r"""["'`]((?:\.\./)+[^"'`$?\s]*)""")
 # A `tsc` invocation that emits from a project, however the build script spells it.
@@ -279,11 +292,11 @@ def run(action, plan):
     slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
-    def script(verb, name):
+    def script(verb, name, args=()):
         with slots:
             started = time.monotonic()
             with subprocess.Popen(
-                ["bun", "run", verb],
+                ["bun", "run", verb, *args],
                 cwd=ROOT / plan["directories"][name],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -439,7 +452,12 @@ def run(action, plan):
             print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
             return
         stamp.unlink(missing_ok=True)
-        scripts("build", [SITE])
+        # A server-only build never empties its output, so a previous build's stale pages would reach
+        # output checks such as the fragment check.
+        if (ROOT / LOCAL_SITE_OUTPUT).exists():
+            shutil.rmtree(ROOT / LOCAL_SITE_OUTPUT)
+        if not script("build", SITE, local_site(ROOT)):
+            raise RuntimeError(f"js: build failed in {SITE}")
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(key)
 

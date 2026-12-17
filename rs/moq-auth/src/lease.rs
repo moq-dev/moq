@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, Grant};
+use crate::refusal::Detail;
+use crate::{Bytes, Grant, Refusal};
 
 /// Why a lease ended, from whichever side ended it.
 ///
@@ -110,10 +111,29 @@ struct State {
 	/// Bumped on every update, so a consumer can tell a change from a spurious wake.
 	epoch: u64,
 	/// Set once by whichever side ends the lease first; the other side reads it.
-	closed: Option<(Reason, Bytes)>,
+	closed: Option<Closed>,
 	/// Bumped on each re-check ask; the producer observes and clears, so a burst
 	/// coalesces into one wake.
 	revalidate: u64,
+}
+
+/// How a lease ended, set once.
+#[derive(Debug, Clone)]
+struct Closed {
+	reason: Reason,
+	bytes: Bytes,
+	/// The detail of the refusal that ended it [`Reason::Forbidden`].
+	detail: Option<Detail>,
+}
+
+impl Closed {
+	fn new(reason: Reason, bytes: Bytes) -> Self {
+		Self {
+			reason,
+			bytes,
+			detail: None,
+		}
+	}
 }
 
 /// What the grant's clock requires next.
@@ -285,12 +305,21 @@ impl Producer {
 		self.finish(reason, Bytes::default()).0
 	}
 
+	/// End the lease as a re-check answering `refusal` would, and return the reason the
+	/// lease ended with: the one `refusal` maps to, or the consumer's if it closed first.
+	/// A [`Forbidden`](crate::refusal::Reason::Forbidden) refusal's detail reaches
+	/// [`Consumer::detail`].
+	pub fn refuse(self, refusal: Refusal) -> Reason {
+		self.finish_refused(refusal).0
+	}
+
 	/// The lease's end, from either side: why it ended, and the totals the session reported.
 	/// A producer-side revoke, or a drop, reports zero bytes.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<(Reason, Bytes)> {
 		let state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.closed.is_some())));
-		Poll::Ready(state.closed.clone().expect("waited for a close"))
+		let closed = state.closed.as_ref().expect("waited for a close");
+		Poll::Ready((closed.reason.clone(), closed.bytes))
 	}
 
 	/// Resolves once at least one re-check has been asked since the last observation.
@@ -303,7 +332,29 @@ impl Producer {
 	}
 
 	pub(crate) fn finish(&self, reason: Reason, bytes: Bytes) -> (Reason, Bytes) {
-		self.state.lock().closed.get_or_insert((reason, bytes)).clone()
+		self.end(Closed::new(reason, bytes))
+	}
+
+	/// End the lease with the reason `refusal` maps to, keeping a forbidding one's detail.
+	pub(crate) fn finish_refused(&self, refusal: Refusal) -> (Reason, Bytes) {
+		let reason = refusal.reason.lease();
+		let detail = refusal.detail.filter(|_| reason == Reason::Forbidden);
+		self.end(Closed {
+			detail,
+			..Closed::new(reason, Bytes::default())
+		})
+	}
+
+	/// The detail the lease ended with, as [`Consumer::detail`] reads it.
+	#[cfg(feature = "client")]
+	pub(crate) fn detail(&self) -> Option<Detail> {
+		self.state.read().closed.as_ref()?.detail.clone()
+	}
+
+	fn end(&self, closed: Closed) -> (Reason, Bytes) {
+		let mut state = self.state.lock();
+		let closed = state.closed.get_or_insert(closed);
+		(closed.reason.clone(), closed.bytes)
 	}
 }
 
@@ -377,8 +428,8 @@ impl Consumer {
 				.state
 				.poll(waiter, |state| ready_if(state.epoch > seen || state.closed.is_some()))
 		);
-		if let Some((reason, _)) = &state.closed {
-			return Poll::Ready(Err(reason.clone()));
+		if let Some(closed) = &state.closed {
+			return Poll::Ready(Err(closed.reason.clone()));
 		}
 		self.seen = state.epoch;
 		Poll::Ready(Ok(state.grant.clone()))
@@ -388,7 +439,13 @@ impl Consumer {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Reason> {
 		let state = std::task::ready!(self.hold.state.poll(waiter, |state| ready_if(state.closed.is_some())));
-		Poll::Ready(state.closed.as_ref().expect("waited for a close").0.clone())
+		Poll::Ready(state.closed.as_ref().expect("waited for a close").reason.clone())
+	}
+
+	/// The detail of the [`Forbidden`](crate::refusal::Reason::Forbidden) refusal that
+	/// ended the lease, once it ended [`Reason::Forbidden`] with one.
+	pub fn detail(&self) -> Option<Detail> {
+		self.hold.state.read().closed.as_ref()?.detail.clone()
 	}
 
 	/// Ask the producer to re-check now. A no-op on a [`fixed`](Self::fixed)
@@ -415,13 +472,37 @@ impl Consumer {
 	/// End the lease with the session's own close classification and the totals it
 	/// moved, and return the reason the lease ended with:
 	/// `reason`, or the producer's if it revoked first. [`Drop`] reports zero bytes.
+	///
+	/// Closing [`Reason::Forbidden`] after the lease itself ended forbidden reports that
+	/// refusal's [`detail`](Self::detail) too; [`forbid`](Self::forbid) names it instead.
 	pub fn close(self, reason: impl Into<Reason>, bytes: Bytes) -> Reason {
 		let reason = reason.into();
+		let detail = match reason {
+			Reason::Forbidden => self.detail(),
+			_ => None,
+		};
+		self.finish(Closed {
+			detail,
+			..Closed::new(reason, bytes)
+		})
+	}
+
+	/// [`Close`](Self::close) the lease as [`Reason::Forbidden`] by a refusal with
+	/// `detail`, such as when another credential of the session was the one forbidden,
+	/// so the end reports that detail rather than this lease's own.
+	pub fn forbid(self, detail: Option<Detail>, bytes: Bytes) -> Reason {
+		self.finish(Closed {
+			detail,
+			..Closed::new(Reason::Forbidden, bytes)
+		})
+	}
+
+	fn finish(self, closed: Closed) -> Reason {
 		#[cfg(feature = "client")]
 		if let Some(context) = &self.hold.context {
-			context.close(reason.clone(), bytes);
+			context.close(closed.reason.clone(), closed.bytes, closed.detail.clone());
 		}
-		self.hold.state.lock().closed.get_or_insert((reason, bytes)).0.clone()
+		self.hold.state.lock().closed.get_or_insert(closed).reason.clone()
 	}
 }
 
@@ -429,12 +510,12 @@ impl Drop for Held {
 	fn drop(&mut self) {
 		#[cfg(feature = "client")]
 		if let Some(context) = &self.context {
-			context.close(Reason::Dropped, Bytes::default());
+			context.close(Reason::Dropped, Bytes::default(), None);
 		}
 		self.state
 			.lock()
 			.closed
-			.get_or_insert((Reason::Dropped, Bytes::default()));
+			.get_or_insert(Closed::new(Reason::Dropped, Bytes::default()));
 	}
 }
 
@@ -499,6 +580,37 @@ mod tests {
 		producer.revoke(Reason::Refused);
 		assert_eq!(poll(consumer.closed()), Poll::Ready(Reason::Refused));
 		assert_eq!(poll(consumer.changed()), Poll::Ready(Err(Reason::Refused)));
+	}
+
+	#[test]
+	fn a_forbidding_refusal_keeps_its_detail() {
+		use crate::refusal::{self, Detail};
+		let detail = Detail::new("plan-limit").unwrap();
+		let refusal = |reason| Refusal {
+			reason,
+			detail: Some(detail.clone()),
+			..Default::default()
+		};
+		for (reason, ended, kept) in [
+			(refusal::Reason::Forbidden, Reason::Forbidden, Some(detail.clone())),
+			(refusal::Reason::Expired, Reason::Expired, None),
+			(refusal::Reason::Malformed, Reason::Refused, None),
+		] {
+			let (producer, consumer) = Producer::new(grant("a"));
+			assert_eq!(consumer.detail(), None);
+			assert_eq!(producer.refuse(refusal(reason)), ended);
+			assert_eq!(poll(consumer.closed()), Poll::Ready(ended.clone()));
+			assert_eq!(consumer.detail(), kept, "{reason}");
+		}
+
+		// A lease the session closed first keeps its own reason, without the detail.
+		let (producer, consumer) = Producer::new(grant("a"));
+		consumer.clone().close("done", Bytes::default());
+		assert_eq!(
+			producer.refuse(refusal(refusal::Reason::Forbidden)),
+			Reason::Session("done".into())
+		);
+		assert_eq!(consumer.detail(), None);
 	}
 
 	#[test]

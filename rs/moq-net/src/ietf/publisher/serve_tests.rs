@@ -554,9 +554,9 @@ async fn publish_done_at_the_track_end_counts_and_follows_every_stream() {
 	wire.assert_streams_closed_before_publish_done();
 }
 
-/// A finished group's stream whose FIN is never acknowledged holds PUBLISH_DONE only until
-/// the group goes stale: its successor's arrival plus the budget, even under a budget past
-/// the cache window, which evicts both groups first.
+/// A finished group's stream whose bytes and FIN are never acknowledged holds PUBLISH_DONE
+/// only until the group goes stale: its successor's arrival plus the budget, even under a
+/// budget past the cache window, which evicts both groups first.
 #[kio::test]
 async fn publish_done_waits_on_an_unacknowledged_fin_until_the_group_is_stale() {
 	let version = Version::Draft22;
@@ -564,6 +564,8 @@ async fn publish_done_waits_on_an_unacknowledged_fin_until_the_group_is_stale() 
 	// Well past the cache window, which only dates idleness once a sweep passes.
 	let budget = crate::cache::DEFAULT_EXPIRY * 4;
 	let h = serve_session(version, crate::track::Info::timed().with_max_age(Some(budget)), session);
+	// Its bytes too, or the stale stream would keep waiting for the bare FIN.
+	h.log.ack(0);
 	let msg = subscribe(Filter::NextObject, None);
 
 	// `create_broadcast` registers the broadcast from a spawned task.
@@ -980,6 +982,122 @@ async fn a_joining_fetch_after_a_resume_is_served() {
 	let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
 	let id = crate::coding::decode_varint(&mut buf, version).unwrap();
 	assert_eq!(id, ietf::FetchOk::ID, "the joining FETCH was refused");
+}
+
+/// A REQUEST_UPDATE with Request ID `id` carrying only `filter`, framed for the stream of
+/// the [`subscribe`] it updates.
+fn filter_update(version: Version, id: u64, filter: Filter) -> Vec<u8> {
+	let mut body = Vec::new();
+	ietf::SubscribeUpdate {
+		new_group: None,
+		request_id: RequestId(id),
+		subscriber_priority: None,
+		forward: None,
+		filter: Some(filter),
+		authorization_token: None,
+		fill: None,
+	}
+	.encode_msg(&mut Encoder::new(&mut body, version.into()), version)
+	.unwrap();
+	ietf::message::framed(ietf::SubscribeUpdate::ID, &body, version)
+}
+
+/// A draft-18 subscription that joined partway through a group leaves that group's head to
+/// its joining FETCH even once an update widens its range below the join: the subscriber
+/// already reads the head there, and a second copy of it would cost it the whole group.
+#[kio::test]
+async fn a_widening_update_leaves_the_joined_head_to_the_joining_fetch() {
+	let version = Version::Draft18;
+	let h = serve(version);
+	let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
+	group
+		.write_frame(Frame::new(group.key_time(), b"head".as_slice()))
+		.unwrap();
+	let mut request = ScriptedSession::new(Vec::new());
+	request.log = h.log.clone();
+	let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+		.await
+		.unwrap();
+	// Waiting before the subscription starts, so it lands before the joined group goes out.
+	request.push(&filter_update(version, 4, Filter::Unfiltered));
+	let mut serve = std::pin::pin!(
+		h.publisher
+			.clone()
+			.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+	);
+	let sent = |payload: &[u8]| {
+		data_streams(&h.log)
+			.values()
+			.flatten()
+			.filter(|sent| **sent == Sent::Write(payload.to_vec()))
+			.count()
+	};
+	serve_until(serve.as_mut(), "the update's answer", || {
+		!h.log.trail().is_empty() && Wire::read(&h.log, version).sent(ietf::RequestOk::ID).is_some()
+	})
+	.await;
+	group
+		.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	serve_until(serve.as_mut(), "the tail", || sent(b"tail") == 1).await;
+	assert_eq!(sent(b"head"), 0, "the joining FETCH carries the head");
+}
+
+/// A draft-18 subscription an update turned absolute joins nothing when it resumes: the
+/// newest group goes out whole, rather than leaving its head to a joining FETCH the
+/// subscriber has no reason to send.
+#[kio::test]
+async fn a_resume_of_a_widened_subscription_serves_the_newest_head() {
+	let version = Version::Draft18;
+	let h = serve(version);
+	let mut first = h.track.create_empty(group::Info { start: 0 }).unwrap();
+	first
+		.write_frame(Frame::new(first.key_time(), b"first".as_slice()))
+		.unwrap();
+	let mut request = ScriptedSession::new(Vec::new());
+	request.log = h.log.clone();
+	let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+		.await
+		.unwrap();
+	let mut serve = std::pin::pin!(
+		h.publisher
+			.clone()
+			.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+	);
+	let answered = || {
+		if h.log.trail().is_empty() {
+			return 0;
+		}
+		let wire = Wire::read(&h.log, version);
+		wire.messages
+			.iter()
+			.filter(|(id, _)| *id == ietf::RequestOk::ID)
+			.count()
+	};
+	let absolute = Filter::Absolute {
+		start: Location { group: 0, object: 0 },
+		end: None,
+	};
+	request.push(&filter_update(version, 4, absolute));
+	serve_until(serve.as_mut(), "the widening", || answered() == 1).await;
+	request.push(&forward_update(version, 6, false));
+	serve_until(serve.as_mut(), "the pause", || h.track.subscription().is_none()).await;
+
+	let mut newest = h.track.create_empty(group::Info { start: 1 }).unwrap();
+	newest
+		.write_frame(Frame::new(newest.key_time(), b"newest".as_slice()))
+		.unwrap();
+	request.push(&forward_update(version, 8, true));
+	let sent = |payload: &[u8]| {
+		data_streams(&h.log)
+			.values()
+			.flatten()
+			.filter(|sent| **sent == Sent::Write(payload.to_vec()))
+			.count()
+	};
+	serve_until(serve.as_mut(), "the newest group's head", || sent(b"newest") == 1).await;
+	drop((first, newest));
 }
 
 /// A resume that cannot subscribe again fails its update: REQUEST_ERROR answers it, then
@@ -5220,13 +5338,24 @@ async fn a_fill_through_the_terminal_object_is_served_whole() {
 }
 
 /// A fill sent whole whose FIN the subscriber never acknowledges resets once its group goes
-/// stale, rather than hold the connection for stale bytes until the subscription ends.
+/// stale, rather than hold the connection for stale bytes until the subscription ends. With
+/// every byte acknowledged and only the FIN outstanding, it keeps waiting so the reader still
+/// sees clean EOF.
 #[kio::test]
-async fn a_fill_resets_once_its_unacknowledged_group_goes_stale() {
+async fn a_stale_fill_resets_only_with_bytes_unacknowledged() {
+	for acked in [false, true] {
+		stale_fill(acked).await;
+	}
+}
+
+async fn stale_fill(acked: bool) {
 	let version = Version::Draft22;
 	let budget = Duration::from_secs(2);
 	let session = ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_uni_fins(1);
 	let h = serve_session(version, track::Info::timed().with_max_age(Some(budget)), session);
+	if !acked {
+		h.log.ack(0);
+	}
 	// Frozen timestamps, so only the wall clock since group 5 arrived convicts group 4.
 	let mut group = h.track.create_empty(group::Info { start: 4 }).unwrap();
 	group
@@ -5271,6 +5400,11 @@ async fn a_fill_resets_once_its_unacknowledged_group_goes_stale() {
 	assert!(h.log.resets().is_empty());
 
 	kio::clock::sim::advance(Duration::from_millis(1)).await;
+	if acked {
+		assert!(futures::poll!(run.as_mut()).is_pending(), "only the FIN is outstanding");
+		assert!(h.log.resets().is_empty(), "{:?}", h.log.resets());
+		return;
+	}
 	kio::clock::timeout(budget, run).await.expect("the stale fill resets");
 	assert_eq!(h.log.resets().len(), 1, "the fill's stream reset");
 }

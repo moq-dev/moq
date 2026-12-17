@@ -58,11 +58,11 @@ or any moq-transport draft) reaches the [auth server](/bin/relay/auth#the-contra
 with it as `implementation`, which is where to count client versions; older clients
 arrive without one.
 
-`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media for an
-[embedder](/bin/relay/#embed) that takes it; otherwise that traffic is dropped,
-as are STUN Binding queries and anything else. `/metrics` counts the drops in
-`moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC with no
-embedder), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
+`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media and SRT
+for an [embedder](/bin/relay/#embed) that takes each feed; otherwise that traffic
+is dropped, as are STUN Binding queries and anything else. `/metrics` counts the
+drops in `moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC or SRT
+with no embedder feed), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
 serves QUIC alone.
 
 `reset.secret` lets a relay restarted on the same address reset its
@@ -115,7 +115,7 @@ max_streams = 10000                  # Concurrent streams per connection, bidi a
 # idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
-mtu_discovery = false                # Path MTU discovery. Default.
+mtu_discovery = true                 # Path MTU discovery, falling back to 1200 B. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
 stream_receive_window = 4194304      # Per-stream window, in bytes. Default (4 MiB).
 send_window = 4194304                # Unacknowledged outgoing data, in bytes. Default (4 MiB).

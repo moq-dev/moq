@@ -31,7 +31,7 @@ pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str
 
 #[cfg(test)]
 pub(crate) use agent::Driver;
-pub(crate) use agent::{Agent, Error, canonical};
+pub(crate) use agent::{Agent, Error, SocketError, canonical};
 pub(crate) use wire::{INBOX, Inbound, Packet, Sender, Socket, reader};
 
 /// Only answers to connectivity checks can belong to a pending claimant.

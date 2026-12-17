@@ -4427,7 +4427,11 @@ for (const routed of [false, true, "nested"] as const) {
 				);
 				const rest: string[] = [];
 				for (let key = 0n; key < start - 20n; key += 20n) rest.push(String([key + 1n, key + 20n]));
-				while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
+				while (!rest.every((gap) => named.has(gap))) {
+					const gap = String(await drop());
+					expect(named).not.toContain(gap);
+					named.add(gap);
+				}
 				// Nothing more: the next drop is a new one.
 				while (topPolicy(sub.track.subscription.peek())?.priority !== 3) await sub.track.subscription.changed();
 				hooks.dropTrackGroups(sub.track, 1041n, 1060n, { reason: "drop" });

@@ -686,6 +686,15 @@ impl Refused {
 		}
 	}
 
+	/// When a fresh offer may go out, or `None` if never.
+	fn offerable_at(&self, now: crate::clock::Instant) -> Option<crate::clock::Instant> {
+		match self {
+			Self::No => Some(now),
+			Self::Until(at) => Some(*at),
+			Self::Never => None,
+		}
+	}
+
 	/// Whether the loop should keep coming back at all. Only a refusal past the clock's
 	/// range ends it; a wait still has to arm the timer that counts it out.
 	fn pending(&self) -> bool {
@@ -1545,17 +1554,19 @@ impl SubscribeRequest {
 		})
 	}
 
-	/// Mark the subscription for joining FETCHes from the boundary it serves from: the
-	/// prefix ending right after `largest`.
+	/// Mark the subscription for joining FETCHes from the boundary `serve` serves from, as its
+	/// filter places it: the prefix ending right after `largest`, which `serve` then never
+	/// serves itself. Older drafts save it on every resume, from the filter updates left.
 	///
 	/// The end is exclusive, and End Object 0 reads the whole group, which is that prefix
 	/// when `largest` is the last Object ID a group can hold.
-	fn save_join(&self, filter: Filter, largest: Option<Location>, serve: &TrackServe) {
+	fn save_join(&self, largest: Option<Location>, serve: &mut TrackServe) {
 		let Some(join) = &self.join else {
 			return;
 		};
-		let joined = match (filter, largest) {
+		let joined = match (serve.filter, largest) {
 			(Filter::NextObject, Some(largest)) => {
+				serve.joined = Some(largest);
 				// A lookup by name can resolve to nothing once the producer drops.
 				let cache = serve.track.serving_copy();
 				Joined::Group {
@@ -1582,12 +1593,6 @@ type Failed = (Error, Option<Duration>);
 /// An admitted SUBSCRIBE's serve, which ends however its authority does: dropping it
 /// releases everything it holds upstream.
 struct Serving {
-	/// The filter the SUBSCRIBE asked for, which every saved join boundary follows.
-	///
-	/// Draft-22 replaced joining FETCH with subscription fills. Older drafts save the same
-	/// boundary used by the subscription so the two streams never overlap, again on every
-	/// resume.
-	filter: Filter,
 	step: ServingStep,
 }
 
@@ -1662,7 +1667,6 @@ impl Serving {
 	fn new(publisher: &Publisher, msg: &ietf::Subscribe<'_>) -> Self {
 		let fin_cancels = super::request_stream::fin_cancels(publisher.version);
 		Self {
-			filter: msg.filter,
 			// We just received a subscribe for this exact namespace, so the peer must have
 			// already seen the announcement. The immediate lookup resolves it at once, or
 			// falls back to the route covering it (an `origin::Route`), if any.
@@ -1772,6 +1776,8 @@ impl Serving {
 										version,
 										ServeRange::default(),
 									);
+									// Placed for the join alone: a datagram track has no Largest group.
+									serve.filter = request.msg.filter;
 									serve.datagram_track = Some(producer);
 									selected = Some((serve, LiveEdge::default(), cache));
 								}
@@ -1805,7 +1811,7 @@ impl Serving {
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
 							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-							request.save_join(self.filter, edge.largest, &serve);
+							request.save_join(edge.largest, &mut serve);
 							resolved.step = ResolvedStep::Resumed { track: serve, cache };
 						} else {
 							resolved.step = ResolvedStep::Properties {
@@ -1819,11 +1825,12 @@ impl Serving {
 						let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
 						let ServingStep::Resolved(Resolved {
 							broadcast,
-							step: ResolvedStep::Properties {
-								track: serve,
-								cache,
-								edge,
-							},
+							step:
+								ResolvedStep::Properties {
+									track: mut serve,
+									cache,
+									edge,
+								},
 						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
@@ -1833,7 +1840,7 @@ impl Serving {
 								Ok(properties) => properties,
 								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
 							};
-						request.save_join(self.filter, edge.largest, &serve);
+						request.save_join(edge.largest, &mut serve);
 
 						// The fill (when one was requested) runs alongside on its own fetch stream;
 						// its failures reset that stream and never touch the subscription. Every
@@ -2745,9 +2752,10 @@ impl RunFill {
 			tracing::debug!(%err, fill = %self.request_id, "fill stream close failed");
 			return Poll::Ready(());
 		}
-		// Or until the group expires: stale bytes must not hold the connection.
+		// Or until the group expires with bytes unacknowledged: stale bytes must not hold the
+		// connection, but a bare FIN holds none, and resetting it can turn clean EOF into loss.
 		let closed = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+			Poll::Pending if write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		match closed {
@@ -5429,10 +5437,11 @@ impl FetchRespond {
 			return Poll::Ready(Err(err));
 		}
 		// Settle: the writer keeps the stream, and its rank, until the acknowledgement, or
-		// until the group expires, which resets it.
+		// until the group expires with bytes unacknowledged, which resets it. Only the FIN
+		// outstanding, it keeps waiting so the reader still sees clean EOF.
 		writer.finish()?;
 		let settled = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+			Poll::Pending if self.write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		if let Err(err) = &settled {
@@ -5965,20 +5974,28 @@ impl ForwardNamespaces {
 			if !self.yielded {
 				ready!(self.budget.poll_yield(waiter));
 				self.yielded = true;
-				match ns.watched.values().any(|watch| watch.deferred) {
-					// Arm on the edge, so a turn that changes nothing else doesn't push the
-					// deadline out forever.
-					true => {
-						self.retry_at = self
+				let now = publisher.runtime.now();
+				let ready = (ns.watched.values())
+					.filter(|watch| watch.deferred)
+					.filter_map(|watch| watch.refused.offerable_at(now))
+					.min();
+				match ready {
+					// The backoff is armed on the edge, so a turn that changes nothing else
+					// doesn't push it out forever. Nothing goes out before the earliest wait a
+					// refusal named, so the sweep waits for that rather than waking for nothing
+					// and overshooting it by a doubled backoff.
+					Some(ready) => {
+						let backoff = *self
 							.retry_at
-							.or_else(|| Some(publisher.runtime.now().saturating_add(jitter(self.retry_delay))))
+							.get_or_insert_with(|| now.saturating_add(jitter(self.retry_delay)));
+						self.retry.set(Some(backoff.max(ready)));
 					}
-					false => {
+					None => {
 						self.retry_at = None;
 						self.retry_delay = RETRY_BASE;
+						self.retry.set(None);
 					}
 				}
-				self.retry.set(self.retry_at);
 				let rerooted = publisher.prune_updates(ns, &self.prefix);
 				if !rerooted.is_empty() {
 					self.work.extend(rerooted.into_iter().map(NamespaceWork::Sync));
@@ -6118,7 +6135,7 @@ impl ForwardNamespaces {
 
 				// A minimum wait the peer named is enforced by `sync_namespace`, which every
 				// path goes through, so a namespace still inside one simply makes no offer this
-				// turn. The next sweep is at most RETRY_MAX away.
+				// turn.
 				self.work.extend(
 					ns.watched
 						.iter()
@@ -6511,6 +6528,10 @@ struct TrackServe {
 	tail: Option<Box<FillTail>>,
 	/// The stream serving the highest group, where a widening fill's tail resumes.
 	live: Option<LiveGroup>,
+	/// The last object a draft-18 joining FETCH carries of the Largest group this subscription
+	/// joined: no range serves that FETCH's objects here, even once an update widens the range
+	/// below the join. Draft-22 replaced joining FETCH with subscription fills.
+	joined: Option<Location>,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
 	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
@@ -6606,6 +6627,7 @@ impl TrackServe {
 			opening: None,
 			tail: None,
 			live: None,
+			joined: None,
 			children: kio::Tasks::new(),
 			priority,
 			ranking,
@@ -6968,7 +6990,14 @@ impl TrackServe {
 					let key = group.start;
 					tracing::debug!(subscribe = %self.request_id, track = %self.track.name(), key, "serving group");
 
-					let slice = self.range.slice(key);
+					let mut slice = self.range.slice(key);
+					if let Some(joined) = self.joined.filter(|joined| joined.group == key) {
+						match joined.object.checked_add(1) {
+							Some(next) => slice.skip = slice.skip.max(next),
+							// The FETCH carries every object the group can hold.
+							None => continue,
+						}
+					}
 					if slice.until.is_some_and(|until| until <= slice.skip) {
 						continue;
 					}
@@ -8489,10 +8518,10 @@ impl GroupServe {
 					// the Drop fallback cannot reset the acknowledged stream.
 					let res = match writer.poll_close(waiter) {
 						Poll::Ready(res) => res,
-						// Those bytes still hold the connection until acknowledged, so a
-						// group gone stale meanwhile releases them like one still serving:
-						// dropping the writer resets the stream.
-						Poll::Pending if self.group.poll_expired(waiter) => {
+						// Free stale bytes from the send window, including any END_OF_TRACK:
+						// dropping the writer resets the stream. A bare FIN holds no bytes, and
+						// resetting it can turn clean EOF into loss.
+						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
 							self.state = GroupState::Done;
 							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}

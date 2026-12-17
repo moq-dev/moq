@@ -112,15 +112,15 @@ struct Candidate {
 
 const BBR3: Candidate = Candidate {
 	name: "BBR3",
-	transport: transport::Config::default,
+	transport: || transport::Config {
+		congestion: Arc::new(bbr3::Config::default()),
+		..transport::Config::default()
+	},
 };
 
 const KBR: Candidate = Candidate {
 	name: "KBR",
-	transport: || transport::Config {
-		congestion: Arc::new(bbr3::Config::kbr()),
-		..transport::Config::default()
-	},
+	transport: transport::Config::default,
 };
 
 const DELAY_BOUND: Candidate = Candidate {

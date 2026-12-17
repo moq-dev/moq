@@ -1359,6 +1359,23 @@ fn data_moves_to_a_path_that_can_send() {
 	assert_eq!(client.data_path_id(), PathId(2));
 }
 
+/// The idle timeout is shorter than the new path's first round trip.
+#[test]
+fn path_idle_allows_a_slow_path_to_validate() {
+	let _guard = subscribe();
+	let (mut pair, mut config) = pair(Some(2), Some(2));
+	config.transport.idle_timeout = Some(Duration::from_secs(1));
+	let (client_ch, _) = pair.connect_with(config);
+	let slow = pair.add_path(SECOND);
+	pair.extra[slow].latency = Duration::from_millis(750);
+	let open = to_server(&pair, SECOND);
+	let now = pair.time;
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+
+	keep_busy(&mut pair, client_ch, Duration::from_secs(2));
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+}
+
 /// An abandoned path with a long round trip drains on its own probe timeout, but stretches neither
 /// how long the old keys are kept after a key update nor the idle timeout, which take the open
 /// paths' alone

@@ -575,9 +575,9 @@ async fn a_grant_restored_inside_a_refusal_wait_still_comes_back() {
 	assert_waits(&offers, &[5]);
 }
 
-/// How late the retry sweep may make an offer past its wait: one sweep at the
-/// [`RETRY_MAX`] ceiling plus a step of [`reoffers`]' clock.
-const SWEEP_SLACK: Duration = Duration::from_secs(6);
+/// How late an offer may come past its wait: the sweep wakes for the wait itself, so only
+/// a step of [`reoffers`]' clock.
+const SWEEP_SLACK: Duration = Duration::from_millis(200);
 
 /// Assert the offers at `offers` came back after each of `waits` seconds, never sooner
 /// and no later than [`SWEEP_SLACK`] after.

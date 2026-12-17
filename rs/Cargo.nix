@@ -9716,7 +9716,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
         ];
 
@@ -15693,6 +15693,10 @@ rec {
             ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "serde_json";
             packageId = "serde_json";
           }
@@ -16344,6 +16348,10 @@ rec {
           {
             name = "core_affinity";
             packageId = "core_affinity";
+          }
+          {
+            name = "foldhash";
+            packageId = "foldhash";
           }
           {
             name = "kio";
@@ -17076,11 +17084,36 @@ rec {
           "unicode-xid" = [ "dep:unicode-xid" ];
         };
       };
-      "lock_api" = rec {
+      "lock_api 0.4.14" = rec {
         crateName = "lock_api";
         version = "0.4.14";
         edition = "2021";
         sha256 = "0rg9mhx7vdpajfxvdjmgmlyrn20ligzqvn8ifmaz7dc79gkrjhr2";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "scopeguard";
+            packageId = "scopeguard";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "atomic_usize" ];
+          "owning_ref" = [ "dep:owning_ref" ];
+          "serde" = [ "dep:serde" ];
+        };
+        resolvedDefaultFeatures = [
+          "atomic_usize"
+          "default"
+        ];
+      };
+      "lock_api 0.5.0" = rec {
+        crateName = "lock_api";
+        version = "0.5.0";
+        edition = "2024";
+        sha256 = "1bsr9bn8b8fh1nq077l4yris6lizar4q7v6nykf175hpv8i1pnb5";
         authors = [
           "Amanieu d'Antras <amanieu@gmail.com>"
         ];
@@ -17660,7 +17693,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "portable-atomic";
@@ -19227,6 +19260,10 @@ rec {
           {
             name = "toml";
             packageId = "toml 1.2.3+spec-1.1.0";
+          }
+          {
+            name = "tracing-test";
+            packageId = "tracing-test";
           }
           {
             name = "workspace-hack";
@@ -21325,6 +21362,11 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -21351,6 +21393,10 @@ rec {
           {
             name = "tracing-test";
             packageId = "tracing-test";
+          }
+          {
+            name = "url";
+            packageId = "url";
           }
           {
             name = "workspace-hack";
@@ -22867,6 +22913,15 @@ rec {
             features = [
               "v7"
               "v4"
+            ];
+          }
+          {
+            name = "windows-sys";
+            packageId = "windows-sys 0.101.0";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_System_IO"
+              "Win32_Networking_WinSock"
             ];
           }
         ];
@@ -39346,7 +39401,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "percent-encoding";
@@ -39970,7 +40025,7 @@ rec {
           "loom" = [ "dep:loom" ];
         };
       };
-      "parking_lot" = rec {
+      "parking_lot 0.12.5" = rec {
         crateName = "parking_lot";
         version = "0.12.5";
         edition = "2021";
@@ -39981,11 +40036,11 @@ rec {
         dependencies = [
           {
             name = "lock_api";
-            packageId = "lock_api";
+            packageId = "lock_api 0.4.14";
           }
           {
             name = "parking_lot_core";
-            packageId = "parking_lot_core";
+            packageId = "parking_lot_core 0.9.12";
           }
         ];
         features = {
@@ -40000,7 +40055,81 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "parking_lot_core" = rec {
+      "parking_lot 0.13.0" = rec {
+        crateName = "parking_lot";
+        version = "0.13.0";
+        edition = "2024";
+        sha256 = "09njdx4da5163x3h43x0qpkrmhrg89ir0mc4hxbvgl71liy97kx9";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "lock_api";
+            packageId = "lock_api 0.5.0";
+          }
+          {
+            name = "parking_lot_core";
+            packageId = "parking_lot_core 0.10.0";
+          }
+        ];
+        features = {
+          "arc_lock" = [ "lock_api/arc_lock" ];
+          "deadlock_detection" = [ "parking_lot_core/deadlock_detection" ];
+          "nightly" = [ "parking_lot_core/nightly" ];
+          "owning_ref" = [ "lock_api/owning_ref" ];
+          "serde" = [ "lock_api/serde" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
+      };
+      "parking_lot_core 0.10.0" = rec {
+        crateName = "parking_lot_core";
+        version = "0.10.0";
+        edition = "2024";
+        sha256 = "09lqs4hjq55zz70gbiszx2wpz366h2pzq42hh6kqmhcc0rhg1zww";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "libc";
+            packageId = "libc";
+            target =
+              { target, features }:
+              (
+                ((target."unix" or false) && (!("aix" == target."os" or null))) || ("wasi" == target."os" or null)
+              );
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            target = { target, features }: ("aix" == target."os" or null);
+          }
+          {
+            name = "redox_syscall";
+            packageId = "redox_syscall 0.9.4";
+            target = { target, features }: ("redox" == target."os" or null);
+          }
+          {
+            name = "smallvec";
+            packageId = "smallvec";
+          }
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.2.1";
+            target = { target, features }: (target."windows" or false);
+          }
+        ];
+        features = {
+          "backtrace" = [ "dep:backtrace" ];
+          "deadlock_detection" = [
+            "petgraph"
+            "backtrace"
+          ];
+          "petgraph" = [ "dep:petgraph" ];
+        };
+      };
+      "parking_lot_core 0.9.12" = rec {
         crateName = "parking_lot_core";
         version = "0.9.12";
         edition = "2021";
@@ -40041,17 +40170,6 @@ rec {
           ];
           "petgraph" = [ "dep:petgraph" ];
         };
-      };
-      "paste" = rec {
-        crateName = "paste";
-        version = "1.0.15";
-        edition = "2018";
-        sha256 = "02pxffpdqkapy292harq6asfjvadgp1s005fip9ljfsn9fvxgh2p";
-        procMacro = true;
-        authors = [
-          "David Tolnay <dtolnay@gmail.com>"
-        ];
-
       };
       "pastey" = rec {
         crateName = "pastey";
@@ -41250,7 +41368,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "prometheus-client-derive-encode";
@@ -41813,9 +41931,9 @@ rec {
       };
       "quick_cache" = rec {
         crateName = "quick_cache";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2021";
-        sha256 = "0p0kbyx8kbj2n25g1ai0jb5jm11lh8v1w813napmr2gc5y8ilg20";
+        sha256 = "1xgfl9kpn5x2h9n0rgf7d4z895mx7q038ppp6jd1wq0kzdzam931";
         authors = [
           "Arthur Silva <arthurprs@gmail.com>"
         ];
@@ -41837,7 +41955,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.13.0";
             optional = true;
           }
         ];
@@ -48896,7 +49014,7 @@ rec {
         dependencies = [
           {
             name = "lock_api";
-            packageId = "lock_api";
+            packageId = "lock_api 0.4.14";
             rename = "lock_api_crate";
             optional = true;
           }
@@ -49302,8 +49420,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
-          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
+          rev = "549d8cb79f66afd066a6599518190dd7d64a2003";
+          sha256 = "0wqfzvdwxk1wlyjxkxk90nszd84j74xm9isd5cv1i0353y00328z";
         };
         dependencies = [
           {
@@ -49324,8 +49442,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
-          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
+          rev = "549d8cb79f66afd066a6599518190dd7d64a2003";
+          sha256 = "0wqfzvdwxk1wlyjxkxk90nszd84j74xm9isd5cv1i0353y00328z";
         };
         procMacro = true;
         libName = "swole_macros";
@@ -50376,9 +50494,9 @@ rec {
       };
       "tikv-jemalloc-ctl" = rec {
         crateName = "tikv-jemalloc-ctl";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "0hpiynvp9x8qn0dmn85amvs35xpmwdb5bd9k4zgl2bxbp11lq61s";
+        sha256 = "1i3bjairlwkfhsdi3iw948p08qsil39lidjymljjraazz8y0vdgm";
         libName = "tikv_jemalloc_ctl";
         authors = [
           "Steven Fackler <sfackler@gmail.com>"
@@ -50390,10 +50508,6 @@ rec {
             name = "libc";
             packageId = "libc";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "paste";
-            packageId = "paste";
           }
           {
             name = "tikv-jemalloc-sys";
@@ -50417,10 +50531,10 @@ rec {
       };
       "tikv-jemalloc-sys" = rec {
         crateName = "tikv-jemalloc-sys";
-        version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8";
+        version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72";
         edition = "2018";
         links = "jemalloc";
-        sha256 = "1w17qfz5r09q5jchapwlvrsphmx91f36fj072h1sxd46hg3jaa0s";
+        sha256 = "018s7z4hwsblr0l5hvzracpphc3wfmhwkh6my4y55icykqpq0lh2";
         libName = "tikv_jemalloc_sys";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50456,9 +50570,9 @@ rec {
       };
       "tikv-jemallocator" = rec {
         crateName = "tikv-jemallocator";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "1gb1fn21vp4vjfgi2pwmda6x3shv4f26wxscycv98q5ikbj0k7r4";
+        sha256 = "1c4b4di9ldz8y2w7r0mfnp7j60pwpw8hl7yb0fgsbl9khqb0j21q";
         libName = "tikv_jemallocator";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50480,12 +50594,17 @@ rec {
           }
         ];
         features = {
-          "background_threads" = [ "tikv-jemalloc-sys/background_threads" ];
+          "background_threads" = [
+            "background_threads_runtime_support"
+            "tikv-jemalloc-sys/background_threads"
+          ];
           "background_threads_runtime_support" = [ "tikv-jemalloc-sys/background_threads_runtime_support" ];
+          "compare_bench" = [ "alloc_trait" ];
           "debug" = [ "tikv-jemalloc-sys/debug" ];
           "default" = [ "background_threads_runtime_support" ];
           "disable_cache_oblivious" = [ "tikv-jemalloc-sys/disable_cache_oblivious" ];
           "disable_initial_exec_tls" = [ "tikv-jemalloc-sys/disable_initial_exec_tls" ];
+          "nightly_bench" = [ "alloc_trait" ];
           "override_allocator_on_supported_platforms" = [
             "unprefixed_malloc_on_supported_platforms"
             "tikv-jemalloc-sys/override_allocator_on_supported_platforms"
@@ -50885,7 +51004,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {
@@ -56677,7 +56796,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {
@@ -56995,7 +57114,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
           }
           {
             name = "portable-atomic";
@@ -57508,7 +57627,7 @@ rec {
           }
           {
             name = "parking_lot";
-            packageId = "parking_lot";
+            packageId = "parking_lot 0.12.5";
             optional = true;
           }
           {

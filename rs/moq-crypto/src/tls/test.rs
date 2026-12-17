@@ -644,6 +644,72 @@ fn served_config_handshakes() {
 	assert!(handshake_kinds(Arc::new(client.build().unwrap()), server).is_ok());
 }
 
+/// A listener serving one self-signed identity per name, in order.
+fn serve_certs(names: &[&str]) -> ServeCerts {
+	let provider = crypto::provider();
+	let certs = ServeCerts::new(provider.clone());
+	certs.set_certs(
+		names
+			.iter()
+			.map(|name| {
+				let signer = generate(&[name.to_string()]).unwrap().sign(&provider).unwrap();
+				Arc::new(Certified::signed(&provider, signer))
+			})
+			.collect(),
+	);
+	certs
+}
+
+/// Whether `select` served the `index`th configured certificate.
+fn served(certs: &ServeCerts, server_name: Option<&str>, index: usize) -> bool {
+	let expected = certs.info.read().unwrap().certs[index].clone();
+	Arc::ptr_eq(&certs.select(server_name).unwrap(), &expected)
+}
+
+/// The level of each fallback `select` logged, in order.
+fn fallback_levels(lines: &[&str], expected: &[&str]) -> std::result::Result<(), String> {
+	let levels: Vec<&str> = lines
+		.iter()
+		.filter(|line| line.contains("no SNI certificate found"))
+		.filter_map(|line| line.split_whitespace().nth(1))
+		.collect();
+	if levels == expected {
+		Ok(())
+	} else {
+		Err(format!("fallback levels {levels:?}, expected {expected:?}"))
+	}
+}
+
+/// A handshake without SNI, such as an IP-address health probe, gets the first
+/// certificate without a warning, however many the listener holds.
+#[tracing_test::traced_test]
+#[test]
+fn fallback_without_sni_is_quiet() {
+	assert!(served(&serve_certs(&["a.invalid"]), None, 0));
+	assert!(served(&serve_certs(&["a.invalid", "b.invalid"]), None, 0));
+	logs_assert(|lines| fallback_levels(lines, &["DEBUG", "DEBUG"]));
+}
+
+/// A lone identity is the only choice, so serving it for an uncovered name is not
+/// worth a warning: the client decides whether to trust it.
+#[tracing_test::traced_test]
+#[test]
+fn fallback_to_a_lone_certificate_is_quiet() {
+	assert!(served(&serve_certs(&["a.invalid"]), Some("other.invalid"), 0));
+	logs_assert(|lines| fallback_levels(lines, &["DEBUG"]));
+}
+
+/// A name no identity covers on a listener holding several can mean one is
+/// missing, so it still warns; a covered name selects its identity silently.
+#[tracing_test::traced_test]
+#[test]
+fn named_miss_among_several_certificates_warns() {
+	let certs = serve_certs(&["a.invalid", "b.invalid"]);
+	assert!(served(&certs, Some("b.invalid"), 1));
+	assert!(served(&certs, Some("other.invalid"), 0));
+	logs_assert(|lines| fallback_levels(lines, &["WARN"]));
+}
+
 /// Every config built from one identity asks an external resolver per handshake,
 /// so a certificate it swaps in reaches each listener without a rebuild.
 #[test]

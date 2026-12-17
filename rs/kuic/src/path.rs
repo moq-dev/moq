@@ -145,7 +145,8 @@ pub(crate) enum Error {
 	/// The path does not exist, or is already abandoned
 	#[error("no such open path")]
 	Unknown,
-	/// No other path is live to carry the connection; close it instead
+	/// No other path can take over: none is live at both ends, answers, and holds a connection ID
+	/// of the peer's; close the connection instead
 	#[error("no other live path")]
 	Last,
 	/// The connection was lost or closed

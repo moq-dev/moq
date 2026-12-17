@@ -10,6 +10,9 @@
 //! - `m=request`: re-mux a broadcast from the origin back to MPEG-TS and stream
 //!   it to the caller, so a plain SRT player (VLC, ffmpeg) can watch it.
 //!
+//! [`Server::feed`] serves SRT on a QUIC listener's port, from its
+//! [`moq_tokio::quic::demux::Demux::srt`] feed, instead of binding a socket of its own.
+//!
 //! Set [`Import::passthrough`] and [`Export::passthrough`] to carry whole multiplexes
 //! verbatim. A single-broadcast listener can use [`Server::accept_publish`] or
 //! [`Server::accept_play`] to accept callers without a stream ID.

@@ -2419,7 +2419,14 @@ impl ServeCerts {
 
 		// The client asked for a hostname none of the certificates cover (or sent no
 		// SNI at all). Serve the first one and let it decide whether to trust it.
-		tracing::warn!(?server_name, "no SNI certificate found");
+		// Only a named miss among several identities can point at a missing
+		// certificate: no SNI (an IP-address health probe) and a lone identity are
+		// ordinary, and warning on every such handshake floods the logs.
+		if server_name.is_some() && info.certs.len() > 1 {
+			tracing::warn!(?server_name, "no SNI certificate found");
+		} else {
+			tracing::debug!(?server_name, "no SNI certificate found");
+		}
 		info.certs.first().cloned()
 	}
 }

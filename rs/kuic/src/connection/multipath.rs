@@ -230,6 +230,24 @@ pub(crate) struct ManyPath {
 	/// MTU probe was all it had in flight that elicits an ACK. Read only while that is its one
 	/// probe timeout.
 	pub(super) excused: bool,
+	/// Whether the peer is known to have validated it too; see [`PeerValidation`]
+	pub(super) peer: PeerValidation,
+}
+
+/// Whether the peer is known to have validated a path, so it may take over from one this end
+/// abandons
+///
+/// A later packet's acknowledgement is no such proof, as the peer still validates a path whose
+/// PATH_RESPONSE was lost; were the path it leaves abandoned meanwhile, a lost challenge would
+/// leave the peer no path and close the connection with `NO_VIABLE_PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PeerValidation {
+	/// Not yet: the 1-RTT packets that carried a PATH_RESPONSE on it, in order, any of which the
+	/// peer acknowledging shows it heard this end answer its challenge. Each is kept while its
+	/// path's sent or loss history still holds it, so they number no more than those do.
+	Pending(Vec<u64>),
+	/// By the handshake, for path 0, or once the peer acknowledged a PATH_RESPONSE sent on it
+	Validated,
 }
 
 impl PathState for ManyPath {
@@ -248,6 +266,7 @@ impl PathState for ManyPath {
 			unacked_since: None,
 			resent_below: 0,
 			excused: false,
+			peer: PeerValidation::Pending(Default::default()),
 		}
 	}
 
@@ -282,6 +301,16 @@ impl PathState for ManyPath {
 	#[inline]
 	fn on_acked(&mut self) {
 		self.unacked_since = None;
+	}
+
+	#[inline]
+	fn on_response_sent(&mut self, pn: u64) {
+		// A packet may carry several
+		if let PeerValidation::Pending(sent) = &mut self.peer
+			&& sent.last() != Some(&pn)
+		{
+			sent.push(pn);
+		}
 	}
 
 	#[inline]
@@ -497,8 +526,9 @@ impl Conn<Many> {
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
 	///
-	/// Errors on a path already abandoned or freed, when no other path is live to carry the
-	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
+	/// Errors on a path already abandoned or freed, when no other path can take over as
+	/// [`Self::can_leave`] has it, or once the connection is closed; [`Self::close`] ends the
+	/// last path instead.
 	pub(crate) fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), path::Error> {
 		if self.state.is_closed() {
 			return Err(path::Error::ConnectionLost);
@@ -506,7 +536,7 @@ impl Conn<Many> {
 		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
 			return Err(path::Error::Unknown);
 		}
-		if self.last_live(id) {
+		if !self.can_leave(id) {
 			return Err(path::Error::Last);
 		}
 		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
@@ -739,6 +769,39 @@ impl Conn<Many> {
 		if validated && mem::take(&mut p.pto_count) > 0 {
 			self.on_path_up(now, path);
 		}
+	}
+
+	/// Whether `ack`, of 1-RTT packets on `path`, first shows the peer validated it, acknowledging
+	/// a PATH_RESPONSE sent on it; it forgets those no history holds any more
+	pub(super) fn responses_acked(&mut self, path: PathId, ack: &frame::Ack) -> bool {
+		let p = &mut self.paths[path];
+		let PeerValidation::Pending(sent) = &mut p.route.peer else {
+			return false;
+		};
+		if sent.is_empty() {
+			return false;
+		}
+		if ack.iter().any(|range| sent.iter().any(|pn| range.contains(pn))) {
+			p.route.peer = PeerValidation::Validated;
+			return true;
+		}
+		let space = &p.spaces[SpaceId::Data];
+		let oldest = [
+			space.sent_packets.range(..).next().map(|(pn, _)| pn),
+			space.lost_packets.first().map(|(pn, _)| pn),
+		];
+		let oldest = oldest.into_iter().flatten().min().unwrap_or(space.next_packet_number);
+		sent.retain(|&pn| pn >= oldest);
+		false
+	}
+
+	/// The peer acknowledged a PATH_RESPONSE this end sent on `path`, so it validated the path too,
+	/// which may take over from those that idled out now
+	#[cold]
+	#[inline(never)]
+	pub(super) fn on_response_heard(&mut self, now: Instant, path: PathId) {
+		trace!(%path, "peer validated path");
+		self.abandon_expired(now);
 	}
 
 	/// `path` went live, or answers again after a probe timeout: rank the paths with it, and
@@ -976,9 +1039,9 @@ impl Conn<Many> {
 		if !self.sends_on(id) {
 			return;
 		}
+		let timeout = self.validation_window(id);
 		let path = &mut self.paths[id];
-		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
-		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		path.timers.set(PathTimer::PathValidation, now.saturating_add(timeout));
 		path.route.heard = now;
 		self.route.others_owe = true;
 		self.reset_path_idle(now, id);
@@ -1059,32 +1122,29 @@ impl Conn<Many> {
 		!self.paths.ids().any(|id| id != path && self.paths[id].is_open())
 	}
 
-	/// Whether no path but `path` is live to carry the connection
-	fn last_live(&self, path: PathId) -> bool {
-		!self
-			.paths
-			.ids()
-			.any(|id| id != path && self.paths[id].state() == State::Live)
+	/// Whether another path can take over from `path` once it is abandoned: one live at both ends,
+	/// answering, and holding a connection ID of the peer's
+	fn can_leave(&self, path: PathId) -> bool {
+		self.paths.ids().any(|id| {
+			let p = &self.paths[id];
+			id != path
+				&& p.state() == State::Live
+				&& p.route.peer == PeerValidation::Validated
+				&& p.is_answering()
+				&& self.cids.get(id).is_some_and(|cids| cids.remote.is_some())
+		})
 	}
 
 	/// Abandon `path`, which heard nothing for its idle timeout, unless no other path can take
 	/// over: then it waits for one to, while the connection's own idle timer decides
 	///
-	/// Another takes over once it is live, answers, and holds a connection ID of the peer's. In a
-	/// total outage none answers, so each end keeps every path rather than the one it heard last,
-	/// which may not be the peer's, and abandons the rest only once one answers again. Two ends
-	/// that each hear a different path answer first may still abandon each other's: the race RFC
-	/// 10069 leaves to each end, which closes the connection with `NO_VIABLE_PATH`.
+	/// Another takes over as [`Self::can_leave`] has it. In a total outage none answers, so each
+	/// end keeps every path rather than the one it heard last, which may not be the peer's, and
+	/// abandons the rest only once one answers again. Two ends that each hear a different path
+	/// answer first may still abandon each other's: the race RFC 10069 leaves to each end, which
+	/// closes the connection with `NO_VIABLE_PATH`.
 	fn on_path_idle(&mut self, now: Instant, path: PathId) {
-		let (paths, cids) = (&self.paths, &self.cids);
-		let takes_over = paths.ids().any(|id| {
-			let p = &paths[id];
-			id != path
-				&& p.state() == State::Live
-				&& p.is_answering()
-				&& cids.get(id).is_some_and(|cids| cids.remote.is_some())
-		});
-		if takes_over {
+		if self.can_leave(path) {
 			self.abandon(now, path, Reason::TimedOut, TransportErrorCode::PATH_UNSTABLE_OR_POOR);
 		}
 	}
@@ -1334,6 +1394,11 @@ impl Conn<Many> {
 		}
 		match &mut p.route.lifecycle {
 			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
+				// An unsampled path can have a longer validation window than its idle timeout.
+				if let Some(deadline) = p.timers.get(PathTimer::PathValidation).filter(|&at| at > now) {
+					*idle = Idle::At(deadline);
+					return;
+				}
 				*idle = Idle::Expired;
 				trace!(%path, "path idle");
 				self.on_path_idle(now, path);
@@ -1940,6 +2005,7 @@ impl Conn<One> {
 			route: ManyPath {
 				local_ip,
 				pacing: timers.get(Timer::Pacing),
+				peer: PeerValidation::Validated,
 				..ManyPath::new(heard)
 			},
 		};

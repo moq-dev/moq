@@ -4,3 +4,54 @@ Media-agnostic networking primitives, poll-native transport traits, and the sans
 
 Disable the default `unsafe` feature to check UTF-8 when reading inline paths
 and use safe storage in `kio`. The `async` feature is independent.
+
+## Routing model checks
+
+Run the ordinary Rust tests with `just rs test -p kixel-net --lib`. To isolate the
+models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots)'`.
+The three larger, ignored meshes run in `just test route-sweep`.
+These are bounded checks of the Rust machines. The unbounded route algebra
+has a [separate proof](../moq-net/verify/route-algebra/README.md).
+
+- `multicast_search` explores all orders of FIFO delivery, per-router flush
+  and reader timeout. The initial interest exchange travels with the flush.
+  Each mesh has one publisher and one claim path. The triangle and five-relay
+  diamond allow one claim change and one link change (the diamond's shared
+  link). Nightly also starts before the first flush, allows any diamond link
+  to change and allows two triangle link changes, in separate searches.
+  A two-relay line permits withdrawal and republication. Two cuts on a
+  settled triangle witness a temporary next-hop cycle. With both links to
+  relay 0 closed, relays 1 and 2 select each other, but a request naming 0
+  stops at the first neighbour. Each search follows requests from every
+  visible claim, including during churn.
+- Each directed queue, flush and timer is independently weakly fair.
+  Churn may stop at any prefix. Eventually the network stays quiet and each
+  connected reader sees and can route to every live claim. This assumes
+  reliable ordered sessions until close, finite churn and no bound on delay.
+  The search uses kla's 128-bit state matching, with relative deadlines,
+  the router's revision history and the reader's record of ended claims.
+  It omits derived indexes (checked by the router), counters used only for
+  measurement and traffic logs.
+- `remote_floor_drain_and_limits` interleaves a named drain, a session-2
+  closure and session-3 replacement with a delayed session-1 route changing
+  between 3, 31 and 32 hops. Both streams carry a near-saturated claim.
+- `turnover` races two ordered streams to the same neighbour. One schedule
+  family delays the old withdrawal, GOAWAY and close against epoch 2.
+  Another uses the same epoch on both streams and races staleness, recovery
+  and either close. The driver confirms service immediately. A flush can
+  split any receive burst and is weakly fair while outstanding.
+- `coalesced_snapshots` partitions each short input sequence into every
+  possible flush and interleaves individual pops and mute. One origin and
+  one claim exercise route resets, revisions, scoped restarts, revocation
+  and regrant. These short scripts coalesce immediately. A separate check
+  fills the normal raw queue to 64 with a route, 31 revisions and a marker.
+  It pops one or two messages and varies the next revision's flush to cover
+  both sides of the conversion threshold. The reference peer applies
+  every unbatched change. A revocation retires unsent snapshots but keeps
+  marker responses. Every prefix is also drained and compared. The writer
+  is weakly fair while there is output.
+
+A failure prints the shortest event prefix or a lasso. Replay it from the
+named fixture using the printed steps (`P` is the publisher), or step through
+`violation.replay()` in the test. The short stream and writer searches rebuild
+the real objects from their input history so branches share no mutable state.

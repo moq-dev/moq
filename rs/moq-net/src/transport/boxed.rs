@@ -513,11 +513,6 @@ impl SendStream {
 		self.read(|held| held.floor.is_some())
 	}
 
-	/// Whether the peer acknowledged everything written so far.
-	pub(crate) fn acknowledged(&self) -> bool {
-		self.read(Held::acknowledged)
-	}
-
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
 	pub(crate) fn held_acked(&self) -> bool {
 		self.read(|held| {

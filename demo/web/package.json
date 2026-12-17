@@ -9,7 +9,8 @@
 	"scripts": {
 		"dev": "vite",
 		"build": "vite build",
-		"check": "bun check --no-script"
+		"check": "bun check --no-script",
+		"test": "bun test --only-failures"
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:*",
@@ -26,6 +27,7 @@
 	"devDependencies": {
 		"@moq/common": "workspace:*",
 		"@tailwindcss/typography": "^0.5.20",
+		"@types/bun": "^1.4.5",
 		"@tailwindcss/vite": "^4.3.5",
 		"highlight.js": "^11.12.0",
 		"open": "^11.0.4",

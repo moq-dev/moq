@@ -155,6 +155,13 @@ export interface ConsumerProps {
 	 * long a hole is waited for, so size it to what the player can still play late.
 	 */
 	ordered?: Moq.Track.Ordered;
+	/**
+	 * Optional arrival-order observer subscription for the jitter estimate, toggled dynamically while
+	 * `track` keeps delivering in key order. The caller owns the lifecycle of each emitted subscriber.
+	 * When provided, delivery reads never feed the estimate and an undefined value disables observation.
+	 * @internal
+	 */
+	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	/** On a drained range, widen it and resume reading, or return false at the track end. @internal */
 	refill?: {
 		open: (start: bigint) => void;
@@ -270,8 +277,9 @@ export class Consumer {
 	#track: Moq.Track.Subscriber;
 	// The read that decides every hole and delivers the media.
 	#ordered: Moq.Track.Ordered;
-	// `#track` is a second subscription read in arrival order, which alone feeds the estimate.
-	#observing: boolean;
+	// The estimate learns from ordered delivery, an owned arrival subscription,
+	// or the caller's live observer, which may be disabled between updates.
+	#observation: "delivery" | "owned" | "external";
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
@@ -366,7 +374,7 @@ export class Consumer {
 	/** Start consuming the given track, decoding frames with `props.format`. */
 	constructor(track: Moq.Track.Subscriber, props: ConsumerProps) {
 		this.#track = track;
-		this.#observing = props.ordered !== undefined;
+		this.#observation = props.ordered ? "owned" : props.observer ? "external" : "delivery";
 		const ordered = props.ordered ?? track.ordered();
 		this.#ordered = ordered;
 		this.#format = props.format;
@@ -389,9 +397,26 @@ export class Consumer {
 			this.#joinBacklog();
 		});
 		this.#signals.spawn(this.#run.bind(this, ordered, props.refill));
-		if (this.#observing) this.#signals.spawn(this.#observe.bind(this));
+		if (this.#observation === "owned") {
+			this.#signals.spawn(() => this.#observe(this.#track, this.#signals.abort));
+		} else if (props.observer) {
+			const observer = props.observer;
+			let observed = false;
+			this.#signals.run((effect) => {
+				const sub = effect.get(observer);
+				if (!sub) return;
+				// A fixed-delay interval says nothing about the path. As on a same-path
+				// resume, carry the learned histogram into a fresh arrival window.
+				if (observed) {
+					this.#jitter = this.#jitter.fork();
+					this.#spread.set(Duration.millis(this.#jitter.measured));
+				}
+				observed = true;
+				effect.spawn(() => this.#observe(sub, effect.abort));
+			});
+		}
 		this.#signals.cleanup(() => {
-			if (this.#observing) this.#track.close();
+			if (this.#observation === "owned") this.#track.close();
 			this.#ordered.close();
 			for (const group of this.#groups) {
 				group.consumer.close();
@@ -475,7 +500,7 @@ export class Consumer {
 	// One produced since, such as an outage's, is no backlog, and a gap reaching past the join may
 	// land as one, so it folds nothing. The estimate observes every arrival itself when `#track` feeds it.
 	#backlog(end: bigint, landed: Instant): void {
-		if (this.#observing) return;
+		if (this.#observation !== "delivery") return;
 		if (this.#joined === undefined) {
 			// Only gaps ahead of the first group wait for it, which bounds the list a peer can grow.
 			if (this.#active === undefined) this.#unjoined?.push({ end, landed });
@@ -516,31 +541,34 @@ export class Consumer {
 		this.#signals.spawn(this.#watch.bind(this, group));
 	}
 
-	// Feed the arrival estimate from every frame of `#track` as it lands, while the ordered read
+	// Feed the arrival estimate from every frame of `track` as it lands, while the ordered read
 	// delivers: late media that read gives up on must still move the estimate, or it could never rise.
-	async #observe() {
+	async #observe(track: Moq.Track.Subscriber, abort: AbortSignal) {
 		try {
 			for (;;) {
-				const group = await this.#track.recvGroup();
+				const group = await track.recvGroup();
 				if (!group) return;
 				// Closed while the read waited: cleanup already ran, so nothing would release it.
-				if (this.#signals.abort.aborted) {
+				if (abort.aborted) {
 					group.close();
 					return;
 				}
-				this.#signals.spawn(this.#observeGroup.bind(this, group));
+				this.#signals.spawn(() => this.#observeGroup(group, abort));
 			}
 		} catch {
 			// The ordered reader reports how the track ended.
 		}
 	}
 
-	async #observeGroup(group: Moq.Group.Consumer) {
+	async #observeGroup(group: Moq.Group.Consumer, abort: AbortSignal) {
+		// The observer effect closes with the consumer. Wake even a stalled last frame.
+		const close = () => group.close();
+		abort.addEventListener("abort", close);
 		let media = false;
 		try {
 			for (;;) {
 				const wire = await group.readFrame();
-				if (!wire || this.#signals.abort.aborted) return;
+				if (!wire || abort.aborted) return;
 				// A payload that fails to decode is the ordered read's to raise.
 				let decoded: Frame[];
 				try {
@@ -559,6 +587,7 @@ export class Consumer {
 		} catch {
 			// A group cut short has no more frames to observe.
 		} finally {
+			abort.removeEventListener("abort", close);
 			group.close();
 		}
 	}
@@ -687,7 +716,7 @@ export class Consumer {
 				return;
 			}
 			group.bare = decoded.length === 0;
-			if (group.bare && !this.#observing) this.#declare(group.consumer.start);
+			if (group.bare && this.#observation === "delivery") this.#declare(group.consumer.start);
 		}
 
 		// Decoded payloads are views of the wire payload, which stays allocated until the last of them is
@@ -696,7 +725,8 @@ export class Consumer {
 		for (const sample of decoded) {
 			const marker = this.#format.end?.(sample) !== undefined;
 			// Observed here, as it comes off the transport, unless #observe sees every arrival instead.
-			if (!this.#observing) this.#note(group.consumer.start, marker, group.media, sample.timestamp, arrived);
+			if (this.#observation === "delivery")
+				this.#note(group.consumer.start, marker, group.media, sample.timestamp, arrived);
 			const frame: ReceivedFrame = {
 				arrival,
 				payload: sample.payload,
@@ -1080,7 +1110,7 @@ export class Consumer {
 		if (this.#error) return;
 		this.#error = error;
 		this.#finish(error);
-		if (this.#observing) this.#track.close(error);
+		if (this.#observation === "owned") this.#track.close(error);
 		this.#ordered.close(error);
 		this.#notify?.();
 		this.#notify = undefined;

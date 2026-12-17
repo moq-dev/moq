@@ -1,12 +1,11 @@
 //! Every order in which [`RelaySim`] can deliver, flush a router, let a reader's debounce
-//! run out, change a claim, and open or close a link on a small mesh, searched depth-first
-//! on [`relay::Router`], with the multicast rule's properties checked in every state it
-//! reaches: `search.rs` for the rule the switch puts lite-07 sessions on.
+//! run out, change a claim, and open or close a link on a small mesh, searched by kla
+//! on [`relay::Router`].
 //!
 //! A router reads any burst before it answers, so flushing one is a step of its own and
 //! every batching is an order. The interest exchange that opens a session crosses as the
 //! router flushes, as [`RelaySim`] carries it. A state is the whole [`RelaySim`],
-//! fingerprinted without what only records its past, with each reader deadline by how far
+//! keyed without traffic counters and logs, with each reader deadline by how far
 //! off it is. A broken property prints the path to it as [`RelaySim`] calls.
 //!
 //! The properties: no reader sees an end its publisher never made (NoFalseEnd) or a life
@@ -16,16 +15,17 @@
 //! waits to flush, and no debounce runs, each relay shows exactly the claims a path of
 //! open sessions carries, every request reaches its publisher, every route leads to its
 //! forwarding node, and nothing about a closed session is left (QuietIsSettled). Requests
-//! may loop while news is in flight, so loops are checked once quiet.
+//! name an origin and must stop even when selected routes temporarily loop.
 
 use std::{
-	collections::{BTreeSet, HashSet, VecDeque, hash_map::DefaultHasher},
+	collections::{BTreeSet, VecDeque},
 	fmt,
 	hash::{Hash, Hasher},
 	panic::{AssertUnwindSafe, catch_unwind},
 };
 
 use crate::route::relay;
+use kla::{Disabled, Explore, Fair, Machine, Property};
 
 use super::multi::Tie;
 use super::multicast::RelaySim;
@@ -43,7 +43,7 @@ struct Bounds {
 }
 
 /// One step of a path, printed as the [`RelaySim`] call that replays it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
 	Deliver(Node, Node),
 	Flush(Node),
@@ -54,7 +54,7 @@ enum Step {
 	Close(Node, Node),
 }
 
-impl fmt::Display for Step {
+impl fmt::Debug for Step {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Deliver(from, to) => write!(f, "sim.deliver({from}, {to});"),
@@ -65,60 +65,6 @@ impl fmt::Display for Step {
 			Self::Open(a, b) => write!(f, "sim.open({a}, {b});"),
 			Self::Close(a, b) => write!(f, "sim.close({a}, {b});"),
 		}
-	}
-}
-
-/// A property the search checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
-	NoFalseEnd,
-	NoRevival,
-	Truthful,
-	Budget,
-	QuietIsSettled,
-}
-
-/// What broke in a step: a property, or an assertion in a router or the sim.
-#[derive(Debug)]
-enum Broken {
-	Rule(Rule, String),
-	Panic(String),
-}
-
-impl fmt::Display for Broken {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Rule(rule, why) => write!(f, "{rule:?}: {why}"),
-			Self::Panic(message) => write!(f, "a panic: {message}"),
-		}
-	}
-}
-
-/// What the search covered.
-#[expect(dead_code, reason = "search statistics are reported through derived Debug")]
-#[derive(Clone, Copy, Debug)]
-struct Report {
-	states: usize,
-	steps: usize,
-	depth: usize,
-	/// The most messages one change cost.
-	burst: usize,
-}
-
-/// A broken property, and the path the search took to it.
-#[derive(Debug)]
-struct Failure {
-	broken: Broken,
-	path: Vec<Step>,
-}
-
-impl fmt::Display for Failure {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		writeln!(f, "{} after {} steps:", self.broken, self.path.len())?;
-		for step in &self.path {
-			writeln!(f, "\t{step}")?;
-		}
-		Ok(())
 	}
 }
 
@@ -134,7 +80,8 @@ struct Mesh {
 
 /// A searched state: the [`RelaySim`], and what the properties and bounds remember.
 #[derive(Clone)]
-struct World {
+struct World<'a> {
+	search: &'a Search<'a>,
 	sim: RelaySim,
 	changes: u32,
 	flaps: u32,
@@ -147,16 +94,137 @@ struct World {
 	churn: usize,
 }
 
-impl World {
-	fn fingerprint(&self) -> u64 {
-		let mut hasher = DefaultHasher::new();
-		self.sim.fingerprint(&mut hasher);
-		(self.changes, self.flaps, self.next, &self.ended, self.burst, self.churn).hash(&mut hasher);
-		hasher.finish()
+impl World<'_> {
+	fn key(&self) -> impl Eq + Hash + '_ {
+		(
+			self.sim.model_state(),
+			self.changes,
+			self.flaps,
+			self.next,
+			&self.ended,
+			self.burst,
+			self.churn,
+		)
 	}
 
 	fn queued(&self) -> usize {
 		self.sim.ready().iter().map(|(_, count)| count).sum()
+	}
+
+	/// Every reader connected to a live publisher can see and reach its current claim.
+	fn delivered(&self) -> bool {
+		let sim = &self.sim;
+		let reachable = self.search.reach(sim, &[self.search.publisher]);
+		sim.claims(self.search.publisher).iter().all(|((path, id), item)| {
+			reachable
+				.iter()
+				.filter_map(|&n| sim.router(n).map(|r| (n, r)))
+				.all(|(n, r)| {
+					r.shown()
+						.get(&(*id, path.clone()))
+						.is_some_and(|s| s.available && s.item == *item)
+						&& sim.chase(n, *id, path).is_some_and(|(_, reached)| reached)
+				})
+		})
+	}
+
+	/// Trace the selected graph even during churn. Unlike a request, each
+	/// selection is made without knowing which neighbour asked.
+	fn loops(&self) -> bool {
+		(0..self.search.relays).any(|start| {
+			let router = self.sim.router(start).unwrap();
+			router.routes().into_iter().any(|origin| {
+				let mut at = start;
+				for _ in 0..self.search.relays {
+					let Some((next, _)) = self.sim.router(at).unwrap().best(origin) else {
+						return false;
+					};
+					at = next;
+					if at == start {
+						return true;
+					}
+				}
+				false
+			})
+		})
+	}
+
+	fn settled(&self) -> bool {
+		self.search.quiet(&self.sim)
+	}
+}
+
+impl PartialEq for World<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		self.key() == other.key()
+	}
+}
+
+impl Eq for World<'_> {}
+
+impl Hash for World<'_> {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.key().hash(state);
+	}
+}
+
+impl fmt::Debug for World<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			f,
+			"{} queued, {} sent for {} changes",
+			self.queued(),
+			self.burst,
+			self.churn
+		)
+	}
+}
+
+impl Machine for World<'_> {
+	type Event = Step;
+	type Output = (&'static str, String);
+
+	fn step(&mut self, step: Step, out: &mut Vec<Self::Output>) -> Result<(), Disabled> {
+		if let Err(failure) = self.search.apply(self, &step) {
+			out.push(failure);
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		self.search.check(self).map_err(|(rule, why)| {
+			eprintln!("{rule}: {why}");
+			rule
+		})
+	}
+}
+
+impl Explore for World<'_> {
+	fn events(&self, out: &mut Vec<Step>) {
+		self.search.steps(self, out);
+	}
+
+	fn transition(&self, _: &Step, _: &Self, out: &[Self::Output]) -> Result<(), &'static str> {
+		out.first().map_or(Ok(()), |(rule, _)| Err(*rule))
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for World<'_> {
+	type Class = Step;
+
+	fn fairness(&self, event: &Step) -> Option<Step> {
+		match event {
+			Step::Deliver(..) | Step::Flush(_) | Step::Fire(_) => Some(*event),
+			_ => None,
+		}
+	}
+
+	fn strong(_: &Step) -> bool {
+		false
 	}
 }
 
@@ -170,88 +238,41 @@ struct Search<'a> {
 	budget: usize,
 }
 
-fn search(mesh: Mesh, bounds: &Bounds) -> Result<Report, Failure> {
-	let Mesh {
-		mut sim,
-		relays,
-		publisher,
-		links,
-		next,
-	} = mesh;
-	sim.events.clear();
-	sim.auto = false;
-	let budget = 4 * (2 * links.len()) * (relays + bounds.claims.len());
-	let search = Search {
-		bounds,
-		relays,
-		publisher,
-		links,
-		budget,
-	};
-	let root = World {
-		sim,
-		changes: 0,
-		flaps: 0,
-		next,
-		ended: BTreeSet::new(),
-		burst: 0,
-		churn: 1,
-	};
-	search.check(&root).map_err(|broken| Failure {
-		broken,
-		path: Vec::new(),
-	})?;
-	let mut seen = HashSet::from([root.fingerprint()]);
-	let next = search.steps(&root);
-	// Each state is taken, rather than copied, by the last step out of it.
-	let mut stack = vec![(Some(root), None::<Step>, next)];
-	let (mut steps, mut depth, mut burst) = (0, 0, 0);
-	while let Some(at) = stack.len().checked_sub(1) {
-		depth = depth.max(at);
-		let Some(step) = stack[at].2.pop() else {
-			stack.pop();
-			continue;
-		};
-		steps += 1;
-		let last = stack[at].2.is_empty();
-		let state = &mut stack[at].0;
-		let mut world = match last {
-			true => state.take(),
-			false => state.clone(),
+impl<'a> Search<'a> {
+	fn new(mesh: &Mesh, bounds: &'a Bounds) -> Self {
+		Self {
+			bounds,
+			relays: mesh.relays,
+			publisher: mesh.publisher,
+			links: mesh.links.clone(),
+			budget: 4 * (2 * mesh.links.len()) * (mesh.relays + bounds.claims.len()),
 		}
-		.expect("a state with steps left");
-		if let Err(broken) = search.apply(&mut world, &step) {
-			let mut path: Vec<Step> = stack.iter().filter_map(|(_, by, _)| by.clone()).collect();
-			path.push(step);
-			return Err(Failure { broken, path });
-		}
-		burst = burst.max(world.burst / world.churn.max(1));
-		if !seen.insert(world.fingerprint()) {
-			continue;
-		}
-		let next = search.steps(&world);
-		stack.push((Some(world), Some(step), next));
 	}
-	Ok(Report {
-		states: seen.len(),
-		steps,
-		depth,
-		burst,
-	})
-}
 
-impl Search<'_> {
+	fn start(&self, mut mesh: Mesh) -> World<'_> {
+		mesh.sim.events.clear();
+		mesh.sim.auto = false;
+		World {
+			search: self,
+			sim: mesh.sim,
+			changes: 0,
+			flaps: 0,
+			next: mesh.next,
+			ended: BTreeSet::new(),
+			burst: 0,
+			churn: 1,
+		}
+	}
+
 	/// Nothing in flight, nothing waiting to flush, and no debounce running.
 	fn quiet(&self, sim: &RelaySim) -> bool {
 		sim.ready().is_empty() && (0..self.relays).all(|node| !sim.pending(node)) && sim.timers().is_empty()
 	}
 
 	/// Every step enabled in `world`.
-	fn steps(&self, world: &World) -> Vec<Step> {
+	fn steps(&self, world: &World, out: &mut Vec<Step>) {
 		let sim = &world.sim;
-		let mut out: Vec<Step> = (sim.ready().into_iter())
-			.map(|((from, to), _)| Step::Deliver(from, to))
-			.collect();
+		out.extend(sim.ready().into_iter().map(|((from, to), _)| Step::Deliver(from, to)));
 		out.extend((0..self.relays).filter(|&node| sim.pending(node)).map(Step::Flush));
 		out.extend(sim.timers().into_iter().map(Step::Fire));
 		if world.changes < self.bounds.changes {
@@ -270,11 +291,10 @@ impl Search<'_> {
 				}
 			}
 		}
-		out
 	}
 
 	/// Take `step` and check every property, catching a router's or the sim's assertion.
-	fn apply(&self, world: &mut World, step: &Step) -> Result<(), Broken> {
+	fn apply(&self, world: &mut World, step: &Step) -> Result<(), (&'static str, String)> {
 		let quiet = self.quiet(&world.sim);
 		let queued = world.queued();
 		let taken = catch_unwind(AssertUnwindSafe(|| self.take(world, step)));
@@ -282,7 +302,7 @@ impl Search<'_> {
 			let message = (panic.downcast_ref::<String>().cloned())
 				.or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
 				.unwrap_or_default();
-			return Err(Broken::Panic(message));
+			return Err(("Panic", message));
 		}
 		// What this step sent: every queue now, less what was there and stayed.
 		let consumed = usize::from(matches!(step, Step::Deliver(..)));
@@ -300,7 +320,7 @@ impl Search<'_> {
 			match event.kind {
 				Kind::End if event.live => {
 					let why = format!("node {} saw {path} of {id} end", event.node);
-					return Err(Broken::Rule(Rule::NoFalseEnd, why));
+					return Err(("NoFalseEnd", why));
 				}
 				Kind::End => {
 					world.ended.insert((event.node, path, id, event.forgot));
@@ -308,12 +328,12 @@ impl Search<'_> {
 				// Excused once the node forgot it, as `search.rs` excuses the path rule.
 				Kind::Start if world.ended.contains(&(event.node, path.clone(), id, event.forgot)) => {
 					let why = format!("node {} saw {path} of {id} start again", event.node);
-					return Err(Broken::Rule(Rule::NoRevival, why));
+					return Err(("NoRevival", why));
 				}
 				_ => {}
 			}
 		}
-		self.check(world)
+		Ok(())
 	}
 
 	fn take(&self, world: &mut World, step: &Step) {
@@ -338,24 +358,38 @@ impl Search<'_> {
 			}
 			Step::Close(a, b) => {
 				sim.close(a, b);
+				sim.show();
 				world.flaps += 1;
 			}
 		}
 	}
 
-	fn check(&self, world: &World) -> Result<(), Broken> {
+	fn check(&self, world: &World) -> Result<(), (&'static str, String)> {
 		let sim = &world.sim;
-		self.truthful(sim).map_err(|why| Broken::Rule(Rule::Truthful, why))?;
+		self.truthful(sim).map_err(|why| ("Truthful", why))?;
 		if world.burst > self.budget * world.churn {
 			let why = format!(
 				"{} messages for {} changes, over {} each",
 				world.burst, world.churn, self.budget
 			);
-			return Err(Broken::Rule(Rule::Budget, why));
+			return Err(("Budget", why));
+		}
+		// Follow actual named requests, including claims withdrawn upstream but
+		// still visible here. A walk longer than this mesh is a forwarding loop.
+		for node in 0..self.relays {
+			for (id, path) in sim.router(node).unwrap().shown().keys() {
+				if let Some((hops, _)) = sim.chase(node, *id, path)
+					&& hops.len() > self.relays
+				{
+					return Err(("BoundedRequest", format!("{node} -> {hops:?}")));
+				}
+			}
+		}
+		if world.loops() && self.quiet(sim) {
+			return Err(("QuietLoop", "selected next hops form a cycle".into()));
 		}
 		if self.quiet(sim) {
-			self.settled(sim)
-				.map_err(|why| Broken::Rule(Rule::QuietIsSettled, why))?;
+			self.settled(sim).map_err(|why| ("QuietIsSettled", why))?;
 		}
 		Ok(())
 	}
@@ -548,10 +582,20 @@ const ONE: Bounds = Bounds {
 	flaps: 1,
 };
 
-fn run(mesh: Mesh, bounds: &Bounds) -> Report {
-	let report = search(mesh, bounds).unwrap_or_else(|failure| panic!("{failure}"));
+fn run(mesh: Mesh, bounds: &Bounds) {
+	let search = Search::new(&mesh, bounds);
+	verify(search.start(mesh));
+}
+
+fn verify(init: World<'_>) {
+	// No fairness on churn: it can stop at any prefix, even before the first change.
+	let report = kla::checker(init)
+		.live(&[
+			Property::settles("Settles", World::settled),
+			Property::settles("Delivered", World::delivered),
+		])
+		.unwrap();
 	eprintln!("{report:?}");
-	report
 }
 
 /// The triangle from its publisher's first claim, in the merge gate.
@@ -596,4 +640,74 @@ fn every_order_past_any_diamond_link_keeps_the_multicast_rules() {
 #[ignore = "every ordering; run nightly by just test route-sweep"]
 fn every_order_through_a_reopened_link_keeps_the_multicast_rules() {
 	run(triangle(), &Bounds { flaps: 2, ..ONE });
+}
+
+/// Both direct links fail before either reader hears the other one's withdrawal.
+/// The selected routes loop. A request names relay 0 and cannot bounce back.
+#[test]
+fn two_cuts_form_a_transient_loop() {
+	let mut mesh = triangle();
+	settle(&mut mesh.sim);
+	mesh.links = vec![(0, 1), (0, 2)];
+	let bounds = Bounds {
+		changes: 0,
+		flaps: 2,
+		..ONE
+	};
+	let search = Search::new(&mesh, &bounds);
+	let init = search.start(mesh);
+	let trace = kla::checker(init.clone())
+		.find(|s, _| s.loops())
+		.unwrap()
+		.expect("transient loop");
+	assert_eq!(trace.events, [Step::Close(0, 1), Step::Close(0, 2)]);
+	let looped = trace.replay().finish();
+	for node in [1, 2] {
+		assert_eq!(looped.sim.chase(node, 100, &p("x")), Some((vec![3 - node], false)));
+	}
+	// QuietLoop and Settles together require this cycle to clear.
+	verify(init);
+}
+
+/// A smaller mesh can exhaust two changes per path in the ordinary gate.
+/// The far reader sees a real end, then a fresh identity at the same path.
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive schedule search")]
+fn claim_lifetimes_and_progress_witnesses() {
+	let mut sim = RelaySim::new(3, relay::debounce(HOP));
+	sim.client(2);
+	sim.publish(2, 100);
+	sim.link(2, 0, 1, Tie::Peer);
+	sim.link(0, 1, 1, Tie::Peer);
+	sim.claim(2, "x", true);
+	let mesh = Mesh {
+		sim,
+		publisher: 2,
+		relays: 2,
+		links: vec![(0, 1)],
+		next: 101,
+	};
+	let bounds = Bounds { changes: 2, ..ONE };
+	let search = Search::new(&mesh, &bounds);
+	let init = search.start(mesh);
+	assert!(!init.settled() && !init.delivered());
+	let reached = |goal: fn(&World) -> bool| {
+		kla::checker(init.clone())
+			.find(|s, _| goal(s))
+			.unwrap()
+			.expect("reachable")
+			.replay()
+			.finish()
+	};
+	let ready = reached(|s| s.settled() && s.delivered() && s.changes == 0 && s.flaps == 0);
+	assert!(ready.burst > 0 && !ready.sim.router(1).unwrap().copies().is_empty());
+	let waiting = reached(|s| s.sim.timers().contains(&1));
+	assert!(waiting.flaps > 0);
+	reached(|s| {
+		s.ended.contains(&(1, p("x"), 100, 0))
+			&& s.settled()
+			&& s.delivered()
+			&& s.sim.router(1).unwrap().shown().contains_key(&(101, p("x")))
+	});
+	verify(init);
 }

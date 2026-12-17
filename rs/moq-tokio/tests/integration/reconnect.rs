@@ -260,14 +260,14 @@ async fn an_empty_goaway_preserves_configured_fallbacks() {
 /// the first session the server lets stay.
 #[tokio::test]
 async fn a_draining_peer_does_not_exhaust_the_retry_window() {
-	// Each redial waits at least half of its 200ms delay, so the drained sessions alone span
+	// Each redial waits at least a quarter of its 200ms delay, so the drained sessions alone span
 	// more than twice the window. A GOAWAY arriving inside the 200ms health bar is what makes a
 	// session count as drained at once rather than as a healthy session that later migrated.
 	let mut backoff = moq_tokio::Backoff::default();
 	backoff.initial = Some((Duration::from_millis(200)).into());
 	backoff.max = Some((Duration::from_millis(200)).into());
 	backoff.timeout = Some((Duration::from_millis(500)).into());
-	rides_out_a_drain(backoff, 12).await;
+	rides_out_a_drain(backoff, 22).await;
 }
 
 /// A restart's pacing sleep can be longer than the retry window. It must not spend the window,

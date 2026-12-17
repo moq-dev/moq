@@ -234,6 +234,8 @@ pub(crate) struct ExportSource {
 	absorbed_keyframe: bool,
 	skips: u64,
 	markers: u64,
+	/// What the upstream delivery said since the last frame handed out ([`Self::take_heard`]).
+	heard: crate::jitter::Delivered,
 	/// Whether a frame of the group being read went out and the group has not ended since.
 	open: bool,
 	/// Whether any frame was read, including one the transform absorbed or the splice dropped.
@@ -408,6 +410,7 @@ impl ExportSource {
 			video_dimensions: None,
 			absorbed_keyframe: false,
 			skips: 0,
+			heard: Default::default(),
 			markers: 0,
 			open: false,
 			read: false,
@@ -535,6 +538,13 @@ impl ExportSource {
 	/// Gaps and declared ends this source has advanced past.
 	pub fn skips(&self) -> u64 {
 		self.skips
+	}
+
+	/// What the upstream delivery said of the frame last handed out: whether a frame read since
+	/// the one before it opened an upstream group, and whether the upstream skipped media (an
+	/// expired or lost group, not a declared end, a restart, or a move). Taken once per frame.
+	pub(crate) fn take_heard(&mut self) -> crate::jitter::Delivered {
+		std::mem::take(&mut self.heard)
 	}
 
 	/// Whether any frame was read, even one that never came out as an [`Event::Frame`].
@@ -818,6 +828,9 @@ impl ExportSource {
 						}
 						self.open = true;
 						self.read = true;
+						// Past what was delivered of a group, here or by the source this one resumes, so a
+						// group it replays opens nothing.
+						self.heard.opens |= self.delivered != Some(group);
 						let fresh = self.fresh(group);
 						if fresh {
 							self.received.frame(frame.timestamp, frame.payload.len());
@@ -835,6 +848,7 @@ impl ExportSource {
 						self.finish_ends();
 						self.reading = None;
 						self.skips += 1;
+						self.heard.gap = true;
 						self.cuts += u64::from(std::mem::take(&mut self.open));
 						return Poll::Ready(Ok(Some(Event::GroupEnd)));
 					}
@@ -1716,8 +1730,18 @@ mod tests {
 	}
 
 	async fn audio_export() -> (moq_net::track::Producer, ExportSource) {
-		use std::time::Duration;
 		let live = Live::audio(audio(None));
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let export = audio_reader(&live, &track, None).await;
+		(track, export)
+	}
+
+	/// A source of `live`'s audio rendition reading `track`, resuming where `resume` says.
+	async fn audio_reader(live: &Live, track: &moq_net::track::Producer, resume: Option<&Resume>) -> ExportSource {
+		use std::time::Duration;
 		let mut export = ExportSource::for_audio(
 			&live.source().await,
 			live.track.name(),
@@ -1726,10 +1750,9 @@ mod tests {
 		)
 		.unwrap()
 		.unwrap();
-		let track = moq_net::broadcast::Info::new()
-			.produce()
-			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-			.unwrap();
+		if let Some(resume) = resume {
+			export = export.resuming(resume);
+		}
 		let subscribed =
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
@@ -1744,7 +1767,7 @@ mod tests {
 			consumer: Consumer::new(subscribed, HangWire::legacy(crate::container::Kind::Audio)),
 			identity: None,
 		}));
-		(track, export)
+		export
 	}
 
 	/// A gap that loses the rest of a group already begun is a cut; whole groups missing after
@@ -1811,6 +1834,43 @@ mod tests {
 		while !matches!(export.poll_event(&waiter), Poll::Ready(Ok(Some(Event::Cut { .. })))) {}
 		assert_eq!(export.resume().cursor, Some(Cursor::Within { group: 0, taken: 2 }));
 		drop(track);
+	}
+
+	/// A source resuming another within a group drops what that one delivered of it, and the
+	/// first frame it hands out continues the group rather than open one; the next group's first
+	/// opens one.
+	#[tokio::test(start_paused = true)]
+	async fn a_resumed_group_opens_nothing() {
+		use crate::container::Container as _;
+		use crate::container::test_util::raw_frame;
+
+		let live = Live::audio(audio(None));
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		let mut group = Lazy::new(&track);
+		let frames = [0, 20_000].map(|at| raw_frame(at, b"audio", at == 0));
+		wire.write(&mut group.writer(), &frames).unwrap();
+		let waiter = kio::Waiter::noop();
+		let read = |export: &mut ExportSource| {
+			let Poll::Ready(Ok(Some(frame))) = export.poll_read(&waiter) else {
+				panic!("frame ready")
+			};
+			(frame.timestamp.as_micros().unwrap(), export.take_heard().opens)
+		};
+
+		let mut first = audio_reader(&live, &track, None).await;
+		assert_eq!(read(&mut first), (0, true));
+		assert_eq!(first.resume().cursor, Some(Cursor::Within { group: 0, taken: 1 }));
+		let mut second = audio_reader(&live, &track, Some(&first.resume())).await;
+		assert_eq!(read(&mut second), (20_000, false), "the resumed group opened one");
+		group.finish().unwrap();
+		let mut next = Lazy::new(&track);
+		wire.write(&mut next.writer(), &[raw_frame(40_000, b"audio", true)])
+			.unwrap();
+		assert_eq!(read(&mut second), (40_000, true));
 	}
 
 	#[tokio::test(start_paused = true)]

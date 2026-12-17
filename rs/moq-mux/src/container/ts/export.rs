@@ -113,7 +113,8 @@ fn audio_floor(catalog: &Catalog<impl catalog::Catalog>) -> u64 {
 		.filter_map(|(name, config)| {
 			// The catalog is untrusted: no frame outgrows the decoder buffer that holds it.
 			let size = audio_buffer(config, &audio_kind(config, name).ok()?).size?;
-			let frame = (config.bitrate? / 8 * 1024 / u64::from(config.sample_rate.max(1))).min(size as u64);
+			let frame =
+				((config.bitrate? / 8).saturating_mul(1024) / u64::from(config.sample_rate.max(1))).min(size as u64);
 			let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
 			Some(pes.div_ceil(schedule::PAYLOAD as u64))
 		})
@@ -344,6 +345,8 @@ struct Pending {
 	arrived: kio::clock::Instant,
 	/// When it was read.
 	read: kio::clock::Instant,
+	/// What its upstream delivery said of it, for the release clock.
+	delivered: jitter::Delivered,
 }
 
 /// A frame waiting in the jitter buffer, with what it needs from the moment it was read.
@@ -697,6 +700,7 @@ impl Track {
 						cut: self.base.2 + self.source.cuts(),
 						arrived,
 						read: kio::clock::now(),
+						delivered: self.source.take_heard(),
 					};
 					self.steps_back(&mut pending);
 					// A new timeline must reach the reset before tune-in alignment can drop it.
@@ -972,6 +976,7 @@ impl Track {
 			restart,
 			arrived,
 			read,
+			delivered,
 			..
 		} = pending;
 		let video = matches!(self.kind, Kind::Video(_));
@@ -1024,6 +1029,7 @@ impl Track {
 			sync,
 			leading,
 			bytes: frame.payload.len() + self.key.name.len(),
+			delivered,
 			item: Queued {
 				frame,
 				decode,
@@ -1806,13 +1812,19 @@ where
 	/// upcoming splice can go out up to one PCR interval late. A video track that dropped a
 	/// frame resumes at its next keyframe. A source whose clock runs
 	/// further off ours than 13818-1 lets the PCR follow fails the export once it has used half
-	/// the delay, where a brief network stall only drops what it made late. Track subscriptions
-	/// use the delay as their max age, plus one PCR interval for sections with a nonzero delay.
-	/// A live export joins at the edge, and a replay reaches back the whole delay. The export
-	/// skips a stalled group once it falls its subscription's max age behind the
-	/// newest content (see [`Consumer`](crate::container::Consumer)), so a stall shorter than the
-	/// delay loses nothing, while a group whose tail never arrives makes the start of the next one
-	/// late.
+	/// the delay, where a brief network stall only drops what it made late. A feed more than
+	/// 0.1 % off real time, as an importer starved of CPU or a path narrower than the media
+	/// drained oldest first, is no clock: once it leaves the frames the delay behind, what it made
+	/// late drops and the clock re-acquires a delay behind them, as after a pause, once per
+	/// timeline, which a pause does not renew: the export fails if they fall that far behind
+	/// again once a new upstream group arrived, even after the rate settled between, or once a
+	/// track's frames have missed every deadline for ten minutes, as video whose group never
+	/// ends. Track subscriptions use the delay as their max age, plus one PCR interval for
+	/// sections with a nonzero delay. A live export joins at the edge, and a replay reaches back
+	/// the whole delay. The export skips a stalled group once it falls its
+	/// subscription's max age behind the newest content (see
+	/// [`Consumer`](crate::container::Consumer)), so a stall shorter than the delay loses nothing,
+	/// while a group whose tail never arrives makes the start of the next one late.
 	///
 	/// With a multiplex rate, a frame that cannot arrive by its decode time fails the export,
 	/// as does video whose HRD declares a buffer delay past the delay.
@@ -3261,6 +3273,12 @@ where
 	#[cfg(test)]
 	pub(super) fn dropped(&self) -> u64 {
 		self.jitter.dropped()
+	}
+
+	/// Whether the release clock heard of an upstream gap.
+	#[cfg(test)]
+	pub(super) fn gapped(&self) -> bool {
+		self.jitter.gapped()
 	}
 
 	/// Snapshot the access units each elementary stream has written, how long each has been
@@ -5354,8 +5372,10 @@ pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 /// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
 /// group rather than reach back the delay.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
-	// Keep fresh groups ahead of a growing backlog, even on resume. Feeding the release
-	// clock ever later frames can look like source drift and terminate the trunk.
+	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first, a path
+	// narrower than the media feeds the release clock ever later frames; the clock now survives
+	// that at the cost of the pictures the relay expires, and whether oldest first then loses
+	// less is #12300.
 	source.delivery(
 		crate::container::Delay::default().with_min(None).with_max(delay),
 		moq_net::track::Order::Descending,
@@ -6126,6 +6146,7 @@ mod tests {
 					cut: 0,
 					arrived,
 					read: arrived,
+					delivered: Default::default(),
 				};
 				track.steps_back(&mut pending);
 				if pending.restart != track.restart {
@@ -6453,6 +6474,28 @@ mod tests {
 			})
 		);
 		assert_eq!(verbatim_buffer(&kind, &[descriptor(0x0a)]), None);
+	}
+
+	/// A publisher's timestamps can reach the end of the tick range; the clock holds there
+	/// rather than overflowing.
+	#[test]
+	fn the_decode_clock_holds_at_the_end_of_the_tick_range() {
+		assert_eq!(run_clock(&[u64::MAX, u64::MAX], 0, 0), [u64::MAX, u64::MAX]);
+		assert_eq!(run_clock(&[u64::MAX, 0], 0, 0), [u64::MAX, u64::MAX]);
+	}
+
+	/// An untrusted catalog's AAC bitrate can be anything; the audio floor saturates at the
+	/// decoder buffer's frame cap, as any bitrate past it does.
+	#[test]
+	fn an_absurd_aac_bitrate_saturates_the_audio_floor() {
+		let floor = |bitrate| {
+			let mut catalog = crate::catalog::hang::Catalog::<crate::container::ts::catalog::Ext>::default();
+			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.bitrate = Some(bitrate);
+			catalog.audio.renditions.insert("audio".into(), config);
+			super::audio_floor(&catalog)
+		};
+		assert_eq!(floor(u64::MAX), floor(1 << 40));
 	}
 
 	/// Push a decode-order PTS stream (90 kHz) through the decode clock under a catalog
@@ -6956,6 +6999,7 @@ mod tests {
 					sync: true,
 					leading: false,
 					bytes: 0,
+					delivered: Default::default(),
 					item: super::Queued {
 						frame: super::Frame {
 							timestamp: Timestamp::ZERO,

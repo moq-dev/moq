@@ -286,6 +286,7 @@ impl Session {
 					}
 					Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
 					Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
+					Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 				},
 			}
 		}
@@ -956,11 +957,49 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
 pub async fn bind_udp(policy: moq_net::DialPolicy) -> Result<crate::ice::Socket> {
-	let udp = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
+	let udp = UdpSocket::bind(("0.0.0.0", 0)).await?;
+	#[cfg(windows)]
+	ignore_icmp_unreachable(&udp)?;
+	let udp = Arc::new(udp);
 	let locals = advertised_candidates(&[], udp.local_addr()?)?;
 	let mut socket = crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?;
 	socket.policy = policy;
 	Ok(socket)
+}
+
+/// Windows reports an ICMP port unreachable (`WSAECONNRESET`) or TTL expired
+/// (`WSAENETRESET`) on an unconnected UDP socket at its next receive, which would end
+/// the session over one ICE check to a dead or looping candidate. Other platforms
+/// report them only when asked (`IP_RECVERR` on Linux), so there a receive error is
+/// the socket failing.
+#[cfg(windows)]
+fn ignore_icmp_unreachable(udp: &UdpSocket) -> std::io::Result<()> {
+	use std::os::windows::io::AsRawSocket;
+	use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKET_ERROR, WSAIoctl};
+
+	for control in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+		let enabled: u32 = 0;
+		let mut returned = 0u32;
+		// SAFETY: the socket is open for the call, the input buffer is a live BOOL of the
+		// size given, and no output buffer, overlapped, or completion routine is passed.
+		let result = unsafe {
+			WSAIoctl(
+				udp.as_raw_socket() as _,
+				control,
+				(&raw const enabled).cast(),
+				size_of_val(&enabled) as u32,
+				std::ptr::null_mut(),
+				0,
+				&mut returned,
+				std::ptr::null_mut(),
+				None,
+			)
+		};
+		if result == SOCKET_ERROR {
+			return Err(std::io::Error::last_os_error());
+		}
+	}
+	Ok(())
 }
 
 /// The ICE host candidates to advertise for a socket bound at `local`, validated.
@@ -1394,5 +1433,59 @@ mod tests {
 			sender_packet_count: 0,
 			sender_octet_count: 0,
 		}
+	}
+
+	/// A sink for a session that never negotiates media.
+	#[cfg(target_os = "linux")]
+	struct Unused;
+
+	#[cfg(target_os = "linux")]
+	impl MediaSink for Unused {
+		fn on_track(
+			&mut self,
+			_: Mid,
+			_: str0m::media::MediaKind,
+			_: str0m::format::Codec,
+			_: Option<(u32, u32)>,
+		) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn on_discontinuity(&mut self, _: Mid) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn on_frame(&mut self, _: Mid, _: codec::Frame) -> Result<()> {
+			unreachable!("no media was negotiated")
+		}
+
+		fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
+			unreachable!("no media was negotiated")
+		}
+	}
+
+	/// A client session whose socket fails to receive ends with that socket's error,
+	/// not as a lost or closed peer connection.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_failed_socket_ends_the_session_with_its_error() {
+		// Connected to a closed loopback port, its next receive reports the ICMP
+		// port unreachable for its one send as `ECONNREFUSED`.
+		let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		udp.connect(closed).await.unwrap();
+		udp.send(&[0]).await.unwrap();
+		let udp = Arc::new(udp);
+		let local = udp.local_addr().unwrap();
+		let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+		let rtc = rtc_config().build(Instant::now().into_std());
+		let mut session = Session::ingest(rtc, socket, Box::new(Unused), false).unwrap();
+
+		let err = session.run().await.unwrap_err();
+		let Error::Io(io) = &err else {
+			panic!("expected the socket's error, got {err:?}");
+		};
+		assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused, "{io}");
+		assert!(io.raw_os_error().is_some(), "{io}");
 	}
 }

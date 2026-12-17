@@ -996,7 +996,11 @@ class Reader implements ResumeSource {
 		const { source } = copy;
 		// An arrival take can pass the peeked group, so judge the actual group before the
 		// subscriber marks it delivered. A nested front passes the verdict down to its copies.
-		hooks.superseded(copy.sub, (key) => this.#superseded(copy, key) || this.#shell.superseded(key));
+		hooks.superseded(
+			copy.sub,
+			(key) => this.#superseded(copy, key) || this.#shell.superseded(key),
+			this.#shell.skipped,
+		);
 		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
@@ -1674,6 +1678,7 @@ class Reader implements ResumeSource {
 		this.#learnEnd();
 		if (this.#closed) return { kind: "done" };
 		this.#groupsRead = true;
+		if (!ordered && this.#shell.reoffer(this.within.budget)) this.#resumed = true;
 		this.#reopenFolded(delivered);
 		this.#reopen();
 		this.#backfillGaps(delivered);
@@ -1710,15 +1715,16 @@ class Reader implements ResumeSource {
 				// The fill's answer, its track giving the group up, or the budget wakes the read.
 				if (this.#fillOwesBelow(next, first.key, delivered)) return { kind: "idle" };
 			}
-			const recv = this.#take(next, ordered, dispositions, admit);
+			// #first already excluded keys at or above admit. A headless candidate
+			// may be discarded during the take, but nothing above it was cleared.
+			const limit = ordered && first.key !== undefined ? first.key + 1n : admit;
+			const recv = this.#take(next, ordered, dispositions, limit);
 			if (recv.kind === "drop") {
 				const [dropped] = this.#takeDrops(delivered);
 				if (dropped) return dropped;
 				continue;
 			}
 			if (recv.kind === "group") {
-				// The take may pass the offered group, such as one missing its head, for a later one
-				// the window leaves out: judge the group it got.
 				const key = recv.group.start;
 				const deliverable = this.#deliverable(next, key, delivered, ordered);
 				if (!deliverable || !this.#inWindow(key)) {
@@ -1731,7 +1737,16 @@ class Reader implements ResumeSource {
 			}
 			// The lowest buffered group keeps its place while its copy waits on a hole.
 			// A newer copy must not pass it and permanently discard it from sequence order.
-			if (ordered && recv.kind === "idle") return recv;
+			if (ordered) {
+				// A capped take can discard its last headless group and then end or fail.
+				// Reselect after progress before another copy can pass the gap.
+				if (
+					hooks.peekGroup(next.sub, true, this.#newest === undefined ? undefined : this.#newest + 1n) !==
+					first.key
+				)
+					continue;
+				if (recv.kind === "idle") return recv;
+			}
 			break;
 		}
 		// The failed copies holding a group back for a placement, which still report their failure.
@@ -2095,13 +2110,13 @@ class Reader implements ResumeSource {
 			// Within the reader's window, as trySkip clips it.
 			if (held.reason === "skip") {
 				for (const clipped of window.runs(held.start, held.end)) {
-					open = delivered.gaps(clipped.start, clipped.end).next().value;
+					open = delivered.reportGaps(clipped.start, clipped.end).next().value;
 					if (open) break;
 				}
 			} else if (!(held.reason === "drop" && copyFailed(serving))) {
 				// A drop from a copy whose route failed is no verdict, as #queueDrop judges it: another
 				// route may deliver. Mirrors the Rust `route_failed` filter.
-				for (const gap of delivered.gaps(held.start, held.end)) {
+				for (const gap of delivered.reportGaps(held.start, held.end)) {
 					open = runGaps(feeding, gap.start, gap.end)[0];
 					if (open) break;
 				}
@@ -2280,7 +2295,13 @@ class Reader implements ResumeSource {
 					owing.push(copy);
 					break;
 				}
-				const recv = take(copy, ordered, this.#newest === undefined ? undefined : this.#newest + 1n);
+				const recv = take(
+					copy,
+					ordered,
+					this.#newest === undefined ? undefined : this.#newest + 1n,
+					false,
+					ordered ? key + 1n : undefined,
+				);
 				if (recv.kind !== "group") break;
 				if (deliverable) this.#skip(copy, recv.group.start);
 				recv.group.close();
@@ -2626,9 +2647,12 @@ class Reader implements ResumeSource {
 		const cursor = this.#shell.cursor.peek();
 		let unfed = lacking;
 		for (const other of this.#copies) {
-			if (other === copy || !other.replaced || other.fills || !this.#feeds(other)) continue;
-			const fed = { start: max(cursor.start, other.floor ?? 0n), end: copyEnd(other) ?? UNBOUNDED };
-			unfed = unfed.flatMap((run) => runGaps([fed], run.start, run.end));
+			if (other === copy || !other.replaced || other.fills || !this.#feeds(other) || copyFailed(other)) continue;
+			const from = max(start, max(cursor.start, other.floor ?? 0n));
+			const to = min(until, copyEnd(other) ?? until);
+			if (from >= to) continue;
+			const fed = hooks.fedIn(other.sub, from, to);
+			unfed = unfed.flatMap((run) => runGaps(fed, run.start, run.end));
 		}
 		return unfed.length > 0 ? "wait" : "keep";
 	}
@@ -3338,6 +3362,7 @@ class Reader implements ResumeSource {
 		// As the take does, so a late group on a copy that ran out is offered here too. A serving
 		// copy it reopens owes a backfill, which the next take asks.
 		this.#reopen();
+		if (!ordered && this.#shell.reoffer(this.within.budget)) this.#resumed = true;
 		this.#reopenFolded(delivered);
 		const { next } = this.#first(ordered, delivered);
 		if (!next) return undefined;

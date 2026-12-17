@@ -732,13 +732,13 @@ async fn runner_backs_off_and_drains_the_connected_peer() {
 	let _route = node.publish("live/start");
 	let mut runner = Runner::new(&node);
 	let mut dial = runner.next().await;
-	for delay in [1, 2] {
+	let initial = moq_net::reconnect::Backoff::default().initial;
+	for cap in [initial, initial * 2] {
 		let start = kio::clock::now();
 		assert!(dial.send(Err(anyhow::anyhow!("peer offline"))).is_ok());
 		dial = runner.next().await;
 		let elapsed = kio::clock::now().saturating_duration_since(start);
-		let cap = Duration::from_secs(delay);
-		assert!((cap / 2..=cap).contains(&elapsed));
+		assert!((cap / 4..=cap).contains(&elapsed));
 	}
 	let session = answer(dial, &peer).await;
 	routed(&peer.cluster.origin, "live/start").await;
@@ -809,7 +809,9 @@ async fn runner_reconnects_after_the_serving_session_breaks() {
 	let start = kio::clock::now();
 	session.abort(moq_net::Error::Closed);
 	let dial = runner.next().await;
-	assert!(kio::clock::now().saturating_duration_since(start) >= Duration::from_millis(500));
+	let elapsed = kio::clock::now().saturating_duration_since(start);
+	let initial = moq_net::reconnect::Backoff::default().initial;
+	assert!((initial / 4..=initial).contains(&elapsed));
 	let replacement = Node::new();
 	let _session = answer(dial, &replacement).await;
 	routed(&replacement.cluster.origin, "live/recover").await;

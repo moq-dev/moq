@@ -6,10 +6,19 @@ import { Track } from "@moq/net";
 import type MoqPublish from "@moq/publish/element";
 import type MoqWatch from "@moq/watch/element";
 import { Capture } from "./capture";
-import type { Arrival } from "./schema";
+import { type Arrival, RECORD_CHANNELS, SILENCE_RMS } from "./schema";
+import { tap as attachTap, Recorder, type Tap } from "./tap";
 
 /** One timestamped encoder input or output, on the page and media clocks. */
 type Frame = { at: number; timestamp: number; bytes?: number; duration?: number | null };
+
+const params = new URLSearchParams(location.search);
+// Listening: record what the player rendered, through the audio-quality tap, and what the publisher
+// sent, as the PCM each encoder input carried on the media clock.
+const recording = params.get("record") === "true";
+const sent: { timestamp: number; rate: number; channels: Float32Array[] }[] = [];
+const notes: string[] = [];
+const recorder = new Recorder((line) => notes.push(line));
 
 const records = {
 	submitted: [] as Frame[],
@@ -51,6 +60,14 @@ globalThis.AudioEncoder = class extends NativeEncoder {
 	}
 	override encode(data: AudioData): void {
 		records.submitted.push({ at: performance.now(), timestamp: data.timestamp, duration: data.duration });
+		if (recording) {
+			const channels = Array.from({ length: data.numberOfChannels }, (_, planeIndex) => {
+				const plane = new Float32Array(data.numberOfFrames);
+				data.copyTo(plane, { planeIndex, format: "f32-planar" });
+				return plane;
+			});
+			sent.push({ timestamp: data.timestamp, rate: data.sampleRate, channels });
+		}
 		this.#owed.push(data.timestamp);
 		super.encode(data);
 	}
@@ -104,7 +121,6 @@ navigator.mediaDevices.getUserMedia = (constraints) => {
 	return getUserMedia(constraints);
 };
 
-const params = new URLSearchParams(location.search);
 const required = (name: string) => {
 	const value = params.get(name);
 	if (!value) throw new Error(`missing ?${name}`);
@@ -142,11 +158,18 @@ const capture = new Capture({
 const arrivals: Arrival[] = [];
 let attached: AudioNode | undefined;
 let tapped: AudioNode | undefined;
+let listening: Tap | undefined;
 async function attach() {
 	const root = audio.out.root.peek();
 	if (!root || root === attached) return;
 	attached = root;
 	const context = root.context as AudioContext;
+	if (recording) {
+		if (listening) recorder.add(listening.recorded());
+		listening?.close();
+		listening = await attachTap(root, { floor: SILENCE_RMS, record: true });
+		if (audio.out.root.peek() !== root) return;
+	}
 	// A microphone tone that never drops below -30 dBFS makes a loud output quantum the utterance's
 	// audible onset. The threshold clears the comfort noise the player fills a declared silence with
 	// (at most -60 dBFS RMS) and sits below the tone's dips. Map its render timestamp through
@@ -239,8 +262,33 @@ export const measurement = {
 		records.delays.push({ at: performance.now(), delay: watch.sync.out.delay.peek().asMillis() });
 		capture.drain();
 		arrivals.length = 0;
+		sent.length = 0;
+		if (listening) recorder.add(listening.recorded());
+		recorder.drain();
 		const stats = audio.out.stats.peek();
 		baseline = { underruns: stats?.underruns ?? 0, stalls: stats?.stalls ?? 0 };
+	},
+	/**
+	 * What was recorded since the last call: the player's output, interleaved stereo from a render
+	 * frame, and each encoder input as interleaved stereo at its media timestamp, in µs, all base64.
+	 */
+	recorded() {
+		if (listening) recorder.add(listening.recorded());
+		const output = recorder.drain();
+		const rate = audio.out.context.peek()?.sampleRate;
+		const inputs = sent.splice(0, sent.length).map(({ timestamp, rate, channels }) => {
+			const frames = channels[0]?.length ?? 0;
+			const interleaved = new Float32Array(frames * RECORD_CHANNELS);
+			for (let i = 0; i < frames; i++)
+				for (let c = 0; c < RECORD_CHANNELS; c++)
+					interleaved[i * RECORD_CHANNELS + c] = channels[Math.min(c, channels.length - 1)][i];
+			const bytes = new Uint8Array(interleaved.buffer);
+			let binary = "";
+			for (let i = 0; i < bytes.length; i += 0x8000)
+				binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+			return { timestamp, rate, pcm: btoa(binary) };
+		});
+		return { output: output && rate ? { ...output, rate } : undefined, sent: inputs, notes: notes.splice(0) };
 	},
 	result() {
 		arrivals.push(...capture.drain());

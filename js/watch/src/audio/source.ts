@@ -3,6 +3,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
+import type { Origin } from "../sync.ts";
 import { decoderConfigKey } from "./config.ts";
 import { choose } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -70,6 +71,12 @@ export class Source {
 	readonly out: Readonlys<SourceOutput> = this.#out;
 	/** Whether startup still needs a playable rendition. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	#signals = new Effect();
 
@@ -106,14 +113,19 @@ export class Source {
 			const matches = (name: string) => Number(renditions[name].lang?.toLowerCase() === lang);
 			order.sort((a, b) => matches(b) - matches(a));
 		}
-		this.#probe.run(effect, renditions, (candidates) => choose(candidates, target, languages), order);
+		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		this.#probe.run(effect, renditions, (candidates) => choose(candidates, target, languages), order, tag);
 	}
 
 	#runSelected(effect: Effect): void {
 		const target = effect.get(this.in.target);
 
 		const available = effect.get(this.#out.available);
+		const { origin, snapshot } = effect.get(this.#probe.tag);
 		const track = choose(available, target, globalThis.navigator?.languages ?? []);
+		// Even an empty selection belongs to its catalog, so a seek to it moves on.
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 		if (track === undefined) return;
 
 		const config = available[track];

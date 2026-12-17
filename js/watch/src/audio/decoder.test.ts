@@ -390,6 +390,8 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		in: { enabled, name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
 		relativeBroadcast,
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 
 	const delay = new Signal<Delay>(initial);
@@ -821,8 +823,8 @@ function liveMax(subscription: Moq.Track.Subscription | undefined): Duration | n
 }
 
 // A reply written in one burst has its future-dated end as the live edge, so a buffered player
-// joins the whole lookahead further back, where live playback joins at the delay. Both of its
-// subscriptions ask the same join, since they share one upstream request.
+// joins the whole lookahead further back, where live playback joins at the delay. Fixed-delay mode
+// opens only the delivery subscription (skipping the 2 s NetEQ observer); `"auto"` mode opens both.
 for (const buffered of [false, true]) {
 	it(`joins ${buffered ? "a buffered" : "live"} subscription ${buffered ? "delay + lookahead" : "the delay"} behind the live edge`, async () => {
 		const joins: (Duration | null | undefined)[] = [];
@@ -838,7 +840,14 @@ for (const buffered of [false, true]) {
 		const playback = await play(Duration.millis(100), buffered);
 		try {
 			await playback.play();
-			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100), Duration.millis(buffered ? 1100 : 100)]);
+			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100)]);
+			// Switching to `"auto"` opens the arrival-order observer subscription without restarting `read`.
+			playback.delay.set("auto");
+			await waitFor(
+				() => joins.length,
+				(n) => n === 2,
+			);
+			expect(joins).toHaveLength(2);
 		} finally {
 			subscribes.mockRestore();
 			playback.close();
@@ -884,6 +893,20 @@ describe("Decoder across a delay change", () => {
 			trims.mockRestore();
 			subscribes.mockRestore();
 			updates.mockRestore();
+			playback.close();
+		}
+	});
+
+	it("keeps a fixed 100 ms total with audio and video floors above it", async () => {
+		const playback = await play(Duration.millis(100));
+		const video = playback.sync.track({ target: new Signal(Duration.millis(186)) });
+		try {
+			playback.restore({ jitter: 186, delay: 300 });
+			await playback.play();
+			expect(playback.target()).toEqual(Duration.millis(100));
+			expect(playback.sync.out.maxDelay.peek()).toEqual(Duration.millis(100));
+		} finally {
+			video.close();
 			playback.close();
 		}
 	});
@@ -1873,9 +1896,12 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
-	const sync = new Sync({ delay: new Signal<Delay>("auto") });
+	const delay = new Signal<Delay>("auto");
+	const sync = new Sync({ delay });
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
 	let track = defined(
@@ -1895,6 +1921,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	const ring = () => worklets.findLast((worklet) => worklet.ring && insert.mock.contexts.includes(worklet.ring));
 	return {
 		sync,
+		delay,
 		enabled,
 		error: decoder.out.error,
 		// A muted preview observing the same arrivals through its own subscription.
@@ -2098,6 +2125,30 @@ describe("Decoder across a rename or a pause", () => {
 		}
 	});
 
+	it("keeps the learned spread after a minute at a fixed delay and one late burst", async () => {
+		const playback = await livePlayback(1);
+		try {
+			await playback.run(20_000);
+			const warm = playback.sync.out.delay.peek();
+			const ring = playback.ring();
+			playback.delay.set(Duration.millis(100));
+			await playback.run(80_000);
+			expect(playback.sync.out.delay.peek()).toEqual(Duration.millis(100));
+			playback.delay.set("auto");
+			await playback.run(82_000);
+			expect(playback.sync.out.delay.peek()).toEqual(warm);
+			expect(playback.ring()).toBe(ring);
+
+			playback.burst = 40;
+			await playback.run(82_800);
+			playback.burst = 1;
+			await playback.run(85_000);
+			expect(playback.sync.out.delay.peek()).toEqual(warm);
+		} finally {
+			await playback.close();
+		}
+	});
+
 	// A pause stops the rendition and a resume subscribes again on the same path. Restarting its
 	// estimate from the cold-start prior gave the first outage after the resume a tenth of the
 	// histogram, so one late burst held the shared delay near a second.
@@ -2261,6 +2312,8 @@ it("waits for video support before allowing audio-only startup", async () => {
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const video = new VideoDecoder({ source, sync: playback.sync });
@@ -2395,6 +2448,8 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const decoder = new Decoder({ source, sync });
@@ -2461,12 +2516,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 });
 
 // Audio may trail the clock by the stretch, or a buffered player's whole lookahead when that is longer,
-// and a zero stretch turns the time stretch off in either mode. The subscription reaches the
-// estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
-// delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
-// plus that bound, never less than one stretch window, nor, for a buffered player whose join reaches
-// back `delay + lookahead`, less than that join: an output latency shrinks what the ring holds, but
-// never the buffered join's own oldest groups.
+// and a zero stretch turns the time stretch off in either mode. Fixed-delay mode runs only the ordered
+// delivery subscription (no 2 s NetEQ observer), and the device consumes part of the fixed delay.
 for (const [buffered, latency] of [
 	[false, 0],
 	[true, 0],
@@ -2475,9 +2526,9 @@ for (const [buffered, latency] of [
 ] as const) {
 	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone at ${latency} ms output latency`, async () => {
 		outputLatency = latency / 1000;
-		// What the ring holds of the 100 ms delay, and the most a buffered read reaches back: its join.
 		const held = 100 - latency;
-		const hole = (wait: number) => (buffered ? Math.max(held + wait, 1100) : held + wait);
+		const join = 1100;
+		const hole = (wait: number) => (buffered ? Math.max(held + wait, join) : held + wait);
 		// The max delay each subscription last asked for, in the order they opened.
 		const asked = new Map<Moq.Track.Subscriber, Duration | null | undefined>();
 		const subscribe = Moq.Track.Consumer.prototype.subscribe;
@@ -2502,16 +2553,16 @@ for (const [buffered, latency] of [
 			await playback.play(12);
 			const bound = () => worklets.at(-1)?.terms?.bound;
 			expect(bound()).toBe(buffered ? 1000 : 200);
-			const budgets = (hole: number) => [Duration.millis(2100), Duration.millis(hole)];
-			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(200)));
+			// Fixed-delay mode skips the 2 s NetEQ observer, opening only the ordered delivery subscription.
+			expect([...asked.values()]).toEqual([Duration.millis(hole(200))]);
 			playback.stretch.set(Duration.millis(1500));
 			await waitFor(bound, (value) => value === 1500);
 			expect(bound()).toBe(1500);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(1500)));
+			expect([...asked.values()]).toEqual([Duration.millis(hole(1500))]);
 			playback.stretch.set(Duration.ZERO);
 			await waitFor(bound, (value) => value === 0);
 			expect(bound()).toBe(0);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(30)));
+			expect([...asked.values()]).toEqual([Duration.millis(hole(30))]);
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();

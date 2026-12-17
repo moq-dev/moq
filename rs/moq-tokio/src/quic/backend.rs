@@ -1299,7 +1299,9 @@ mod tests {
 		let port = server.local_addr().port();
 		let addr = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
 
+		// Connected, so stray loopback traffic from parallel tests can't reach the peer.
 		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		peer.connect(addr).await.unwrap();
 		let check: &[u8] = &[
 			0x00, 0x01, 0x00, 0x08, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x00, 0x06, 0x00,
 			0x03, b'a', b':', b'b', 0,
@@ -1307,9 +1309,9 @@ mod tests {
 		let query = &check[..20];
 		let query = [&[0x00, 0x01, 0x00, 0x00][..], &query[4..]].concat();
 		let sent: [&[u8]; 3] = [check, &[0x16, 0xfe, 0xfd, 1], &[0x80, 0x00, 0, 1]];
-		peer.send_to(&query, addr).await.unwrap();
+		peer.send(&query).await.unwrap();
 		for datagram in sent {
-			peer.send_to(datagram, addr).await.unwrap();
+			peer.send(datagram).await.unwrap();
 		}
 
 		let mut tls_config = crate::tls::Connect::default();

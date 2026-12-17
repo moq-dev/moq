@@ -573,9 +573,9 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 async fn relay_pool_pressure_folds_every_reported_run() {
 	/// The relay's readers each record this many disjoint dropped runs.
 	const RUNS: u64 = 200;
-	/// The groups that land on the relay at once once its pool shrinks: enough to leave the
-	/// records a debt, few enough that each reader keeps up, since a group evicted before its
-	/// reader took it is a promise no fold settles, and one hold per reader refills it.
+	/// The groups that land on the relay one by one once its pool shrinks: enough to leave the
+	/// records a debt. A reader with a debt gives up a group evicted before it took it, so each
+	/// reader takes each group as it lands.
 	const BURST: u64 = 100;
 	// Wider than every group written, one per second, so only the wall clock makes one stale.
 	let budget = Duration::from_secs(4 * RUNS);
@@ -602,22 +602,22 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 			}
 
 			// The pool shrinks, and a burst of groups accrues the relay's debt: its own groups
-			// and drop set go first, then its readers' records.
+			// and drop set go first, then its readers' records. Each reader takes each group as
+			// it lands, since the relay evicts what a reader leaves behind once it ages.
 			pool.resize(4 * 1024);
-			for key in 2 * RUNS..2 * RUNS + BURST {
-				write(&chain.source, key);
-			}
 			let mut read = [0, 0];
 			let mut ended = [None, None];
-			for (index, reader) in [&mut local, &mut remote].into_iter().enumerate() {
-				while let Ok(group) = kio::clock::timeout(Duration::from_secs(1), reader.recv_group()).await {
-					match group {
-						Ok(Some(_)) => read[index] += 1,
-						Ok(None) => panic!("stale={stale}: reader {index} ended cleanly"),
-						Err(err) => {
-							ended[index] = Some(err);
-							break;
-						}
+			for key in 2 * RUNS..2 * RUNS + BURST {
+				write(&chain.source, key);
+				for (index, reader) in [&mut local, &mut remote].into_iter().enumerate() {
+					if ended[index].is_some() {
+						continue;
+					}
+					match kio::clock::timeout(Duration::from_secs(1), reader.recv_group()).await {
+						Ok(Ok(Some(_))) => read[index] += 1,
+						Ok(Ok(None)) => panic!("stale={stale}: reader {index} ended cleanly"),
+						Ok(Err(err)) => ended[index] = Some(err),
+						Err(_) => {}
 					}
 				}
 			}

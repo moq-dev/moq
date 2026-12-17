@@ -417,10 +417,14 @@ async fn webrtc_feed(mut config: Config) {
 	let running = tokio::spawn(relay.run());
 
 	// Enough sources that a reuseport group's 4-tuple hash spreads them over every member.
+	// Each peer connects to the QUIC port so the kernel drops datagrams from any other
+	// source: parallel tests' QUIC endpoints keep sending to loopback ports their closed
+	// clients freed, and one of those can be the ephemeral port a peer just bound.
 	let mut peers = Vec::new();
 	for i in 0..16u8 {
 		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
-		peer.send_to(&[0x16, 0xfe, 0xfd, i], quic).await.expect("send DTLS");
+		peer.connect(quic).await.expect("connect peer");
+		peer.send(&[0x16, 0xfe, 0xfd, i]).await.expect("send DTLS");
 		peers.push(peer);
 	}
 	let mut seen = std::collections::HashSet::new();
@@ -435,6 +439,12 @@ async fn webrtc_feed(mut config: Config) {
 	.expect("every peer's datagram reached the feed");
 
 	let peer = &peers[0];
+	// A stray short-header QUIC packet from another loopback endpoint must not reach the peer.
+	let stray = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind stray");
+	stray
+		.send_to(&[0x4d; 32], peer.local_addr().expect("peer addr"))
+		.await
+		.expect("send stray");
 	feed.send(&moq_tokio::quic::demux::Transmit {
 		destination: peer.local_addr().expect("peer addr"),
 		ecn: None,
@@ -444,12 +454,12 @@ async fn webrtc_feed(mut config: Config) {
 	})
 	.await
 	.expect("send reply");
-	let mut buf = [0; 16];
+	let mut buf = [0; 1500];
 	let (len, from) = kio::clock::timeout(TIMEOUT, peer.recv_from(&mut buf))
 		.await
 		.expect("reply arrived")
 		.expect("recv reply");
-	assert_eq!(&buf[..len], b"reply");
+	assert_eq!(&buf[..len], b"reply", "{len}-byte datagram from {from}");
 	assert_eq!(from.port(), quic.port());
 
 	stop(trigger, running).await;
@@ -471,6 +481,69 @@ async fn worker_tokio_webrtc_feed() {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = false;
 	webrtc_feed(config).await;
+}
+
+/// The start of an SRT caller's induction: the handshake header, HSv4, a datagram socket,
+/// and handshake type 1, padded to a handshake's length.
+fn srt_induction() -> Vec<u8> {
+	let mut packet = vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0, 0, 0, 0];
+	packet.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+	packet.resize(64, 0);
+	packet
+}
+
+/// An embedder takes both feeds: SRT handshakes on the QUIC port reach the SRT feed and
+/// WebRTC's DTLS its own, and the SRT feed answers from the QUIC port.
+#[tokio::test]
+async fn shared_tokio_srt_feed() {
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.drain_timeout = Some((Duration::ZERO).into());
+	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let quic = relay.quic_addr().expect("quic listener bound");
+	let srt = relay.srt().expect("tokio serves QUIC");
+	assert!(relay.srt().is_none(), "one SRT feed at a time");
+	let webrtc = relay.webrtc().expect("the WebRTC feed is separate");
+	assert_eq!(srt.local_addr(), quic);
+	let trigger = relay.shutdown_trigger().clone();
+	let running = tokio::spawn(relay.run());
+
+	let caller = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind caller");
+	let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+	caller.send_to(&srt_induction(), quic).await.expect("send induction");
+	peer.send_to(&[0x16, 0xfe, 0xfd], quic).await.expect("send DTLS");
+	let datagram = kio::clock::timeout(TIMEOUT, srt.recv())
+		.await
+		.expect("the induction reached the SRT feed")
+		.expect("feed open");
+	assert_eq!(datagram.remote, caller.local_addr().unwrap());
+	assert_eq!(datagram.data[..], srt_induction()[..]);
+	let datagram = kio::clock::timeout(TIMEOUT, webrtc.recv())
+		.await
+		.expect("the DTLS reached the WebRTC feed")
+		.expect("feed open");
+	assert_eq!(datagram.remote, peer.local_addr().unwrap());
+
+	srt.send(&moq_tokio::quic::demux::Transmit {
+		destination: caller.local_addr().expect("caller addr"),
+		ecn: None,
+		contents: b"reply",
+		segment_size: None,
+		src_ip: None,
+	})
+	.await
+	.expect("send reply");
+	let mut buf = [0; 16];
+	let (len, from) = kio::clock::timeout(TIMEOUT, caller.recv_from(&mut buf))
+		.await
+		.expect("reply arrived")
+		.expect("recv reply");
+	assert_eq!(&buf[..len], b"reply");
+	assert_eq!(from.port(), quic.port());
+
+	stop(trigger, running).await;
 }
 
 /// An embedder-owned accept loop joins the relay's own /metrics exposition.

@@ -6702,6 +6702,7 @@ async fn a_start_group_cut_short_goes_out() {
 	let stats = export.stats().release;
 	assert_eq!(stats.dropped, 0, "nothing that went out lost a frame");
 	assert_eq!(stats.gaps, 1, "the cut is counted");
+	assert!(export.gapped(), "the release clock never heard of the cut");
 	assert_eq!(stats.trimmed, 0, "nothing of the cut-off start is trimmed");
 }
 

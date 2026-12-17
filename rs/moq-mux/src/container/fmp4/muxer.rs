@@ -18,7 +18,7 @@ use super::export::{
 	Run, apply_codec_durations, catalog_timescale_audio, catalog_timescale_video, extract_init,
 	infer_missing_durations, timestamp_gap,
 };
-use super::{Error, synthesize_audio_trak, synthesize_video_trak};
+use super::{Error, Parts, synthesize_audio_trak, synthesize_video_trak};
 
 /// The single track id used by a muxer's init segment and fragments.
 ///
@@ -164,42 +164,23 @@ impl Muxer {
 		group: &mut moq_net::group::Consumer,
 		out: &mut Vec<Frame>,
 	) -> Poll<crate::Result<Vec<Frame>>> {
-		use crate::container::Container as _;
-
 		if out.is_empty() {
 			self.latest = None;
 		}
 		while let Some(wire) = ready!(group.poll_read_frame(waiter))? {
-			for mut frame in self.container.decode(wire)? {
-				if let Some(bound) = self.container.end(&frame) {
-					if matches!(self.kind, Kind::Video(_))
-						&& let Some(last) = out.last_mut()
-						&& last.duration.is_none()
-						&& let Some(latest) = self.latest
-					{
-						last.duration = timestamp_gap(latest, bound, self.timescale)?;
+			for decoded in self.decode(wire)? {
+				match decoded {
+					Decoded::Frame(frame) => out.push(frame),
+					Decoded::Marker { latest, bound } => {
+						if matches!(self.kind, Kind::Video(_))
+							&& let Some(last) = out.last_mut()
+							&& last.duration.is_none()
+							&& let Some(latest) = latest
+						{
+							last.duration = timestamp_gap(latest, bound, self.timescale)?;
+						}
 					}
-					continue;
 				}
-				if let Some(transform) = self.transform.as_mut() {
-					let payload = transform.transform(frame.payload.clone(), frame.keyframe)?;
-					// Track mid-stream reconfiguration even on parameter-only frames.
-					if let Some(d) = transform.codec_private()
-						&& self.description.as_ref() != Some(d)
-					{
-						self.description = Some(d.clone());
-					}
-					self.resolve_video_dimensions(&frame.payload)?;
-					let Some(payload) = payload else { continue };
-					frame.payload = payload;
-				} else {
-					self.resolve_video_dimensions(&frame.payload)?;
-				}
-				self.latest = Some(
-					self.latest
-						.map_or(frame.timestamp, |pts| crate::container::later(pts, frame.timestamp)),
-				);
-				out.push(frame);
 			}
 		}
 		// A skipped prefix can hold the last picture in presentation order. Only infer
@@ -223,6 +204,116 @@ impl Muxer {
 			first.keyframe = true;
 		}
 		Poll::Ready(Ok(out))
+	}
+
+	/// Read `group`'s frames into `parts` as each decodes, ready with the parts they complete, then
+	/// with `None` once the group ended. Read each of a segment's groups in turn into one
+	/// [`Parts`], then [`finish`](Parts::finish) it.
+	///
+	/// A frame goes into `parts` as soon as it decodes, so a part goes out as soon as the frame
+	/// after its last arrives. A duration marker times the frame decoded before it, and the
+	/// group's GROUP_END its last frame when that presents last, as [`read`](Self::read) times
+	/// them, while no later frame has timed it. A GROUP_END never times a reordered picture
+	/// decoded before the group's last frame, so timing never depends on when a group is read.
+	///
+	/// To resume a group after a copy of it failed, pass another copy
+	/// [skipped](moq_net::group::Consumer::skip_to) to the failed copy's
+	/// [`index`](moq_net::group::Consumer::index): `parts` keeps what it read.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_read_parts(
+		&mut self,
+		waiter: &kio::Waiter,
+		group: &mut moq_net::group::Consumer,
+		parts: &mut Parts,
+	) -> Poll<crate::Result<Option<Vec<super::Part>>>> {
+		if parts.reading.is_none() {
+			parts.reading = Some(Default::default());
+			self.latest = None;
+		}
+		let mut cut = Vec::new();
+		loop {
+			if !cut.is_empty() {
+				return Poll::Ready(Ok(Some(cut)));
+			}
+			let Some(wire) = ready!(group.poll_read_frame(waiter))? else {
+				let reading = parts.reading.take().expect("read above");
+				if group.index() == reading.decoded
+					&& reading.newest_last
+					&& matches!(self.kind, Kind::Video(_))
+					&& !matches!(self.catalog_container(), CatalogContainer::Cts)
+					&& let Some(end) = crate::container::group_end(group)
+					&& let Some(last) = parts.newest()
+					&& last.duration.is_none()
+				{
+					last.duration = timestamp_gap(last.timestamp, end, self.timescale)?;
+				}
+				return Poll::Ready(Ok(None));
+			};
+			for decoded in self.decode(wire)? {
+				match decoded {
+					Decoded::Frame(mut frame) => {
+						let reading = parts.reading.as_mut().expect("read above");
+						// Ties go to the frame decoded later, as `poll_read` picks the last picture.
+						reading.newest_last = reading
+							.presented
+							.is_none_or(|presented| !crate::container::timestamp_before(frame.timestamp, presented));
+						if reading.newest_last {
+							reading.presented = Some(frame.timestamp);
+						}
+						// A group opens on a keyframe by convention.
+						frame.keyframe |= reading.decoded == 0;
+						reading.decoded += 1;
+						cut.extend(parts.push(frame)?);
+					}
+					Decoded::Marker { latest, bound } => {
+						if matches!(self.kind, Kind::Video(_))
+							&& let Some(latest) = latest
+							&& let Some(last) = parts.newest()
+							&& last.duration.is_none()
+						{
+							last.duration = timestamp_gap(latest, bound, self.timescale)?;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Decode one wire frame of a group: its pictures or packets, through the transform, each
+	/// raising the group's latest presentation time, and its duration markers.
+	fn decode(&mut self, wire: moq_net::frame::Frame) -> crate::Result<Vec<Decoded>> {
+		use crate::container::Container as _;
+
+		let mut out = Vec::new();
+		for mut frame in self.container.decode(wire)? {
+			if let Some(bound) = self.container.end(&frame) {
+				out.push(Decoded::Marker {
+					latest: self.latest,
+					bound,
+				});
+				continue;
+			}
+			if let Some(transform) = self.transform.as_mut() {
+				let payload = transform.transform(frame.payload.clone(), frame.keyframe)?;
+				// Track mid-stream reconfiguration even on parameter-only frames.
+				if let Some(d) = transform.codec_private()
+					&& self.description.as_ref() != Some(d)
+				{
+					self.description = Some(d.clone());
+				}
+				self.resolve_video_dimensions(&frame.payload)?;
+				let Some(payload) = payload else { continue };
+				frame.payload = payload;
+			} else {
+				self.resolve_video_dimensions(&frame.payload)?;
+			}
+			self.latest = Some(
+				self.latest
+					.map_or(frame.timestamp, |pts| crate::container::later(pts, frame.timestamp)),
+			);
+			out.push(Decoded::Frame(frame));
+		}
+		Ok(out)
 	}
 
 	/// The picture size `keyframe` decodes to: from its in-band parameter sets (Annex-B, or
@@ -413,6 +504,35 @@ impl Muxer {
 		Ok(super::encode_fragment(info, &frames)?)
 	}
 
+	/// Cut a segment numbered `segment` into [`Parts`] of `step` of decode time each, fed the
+	/// segment's groups by [`poll_read_parts`](Self::poll_read_parts), or its frames by
+	/// [`Parts::push`]. A part ends on a whole sample, so it runs past `step` by less than its last
+	/// sample: a 5 fps track cuts 600 ms parts on a 500 ms step, and a step shorter than one tick
+	/// of the track's timescale, zero included, cuts a part per sample. Fails when `step` is too
+	/// long to count in ticks.
+	///
+	/// Back to back, the parts are the segment's bytes, numbered in `mfhd` by `segment` and each
+	/// part's index, and timed from their own samples alone, so the same frames cut the same bytes
+	/// whenever they arrive (see [`Parts`]).
+	pub fn parts(&self, segment: u64, step: Duration) -> crate::Result<Parts> {
+		let (depth, reorder) = match &self.kind {
+			Kind::Video(config) => (
+				crate::container::declared::depth(config)?,
+				config.reorder.is_none() && crate::codec::video::max_reorder(config) > 0,
+			),
+			Kind::Audio(_) => (None, false),
+		};
+		Parts::new(
+			self.fragment_info(0),
+			segment,
+			step,
+			self.default_frame,
+			self.opus,
+			depth,
+			reorder,
+		)
+	}
+
 	/// Where a fragment sits: this muxer's single track, at its resolved timescale.
 	fn fragment_info(&self, sequence: u32) -> super::FragmentInfo {
 		super::FragmentInfo {
@@ -427,9 +547,26 @@ impl Muxer {
 	}
 }
 
+/// One wire frame of a group, decoded.
+enum Decoded {
+	/// A picture or packet, in decode order.
+	Frame(Frame),
+	/// A duration marker: the frame decoded before it ends at `bound`, its group's pictures so far
+	/// presenting through `latest`.
+	Marker {
+		latest: Option<Timestamp>,
+		bound: Timestamp,
+	},
+}
+
 /// A single trun accumulates durations from tfdt even across pauses. Reserve
 /// one tick per remaining sample without filling unused presentation time.
-fn cap_segment_end(frames: &mut [Frame], base: u64, end: u64, scale: moq_net::Timescale) -> super::Result<()> {
+pub(super) fn cap_segment_end(
+	frames: &mut [Frame],
+	base: u64,
+	end: u64,
+	scale: moq_net::Timescale,
+) -> super::Result<()> {
 	let count = frames.len();
 	// Rounding can leave fewer ticks than pictures. Overlap the next segment
 	// only by the ticks needed to keep every decode time distinct.

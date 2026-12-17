@@ -1,3 +1,4 @@
+import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
@@ -5,9 +6,9 @@ import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { status } from "./flow.ts";
-import { watchDirect } from "./media.ts";
-
+import { historyWindow, ticksAt, watchDirect } from "./media.ts";
 import { toHang } from "./msf.ts";
+import type { Origin, Sync } from "./sync.ts";
 
 type ReferencedRendition = {
 	track?: string;
@@ -262,6 +263,22 @@ export type BroadcastInput = {
 
 	/** Whether the player can select media after a refusal, independent of playout. @internal */
 	playable: Getter<boolean | undefined>;
+
+	/**
+	 * The clock whose DVR origin the catalog is read at, then followed as playback advances.
+	 * Without one, or in live mode, the catalog is the latest.
+	 *
+	 * @internal Driven by the `Player`.
+	 */
+	sync: Getter<Sync | undefined>;
+
+	/**
+	 * Whether nothing at the DVR origin can start playback under the catalog last read, so the next
+	 * snapshot applies without waiting for playback to reach it.
+	 *
+	 * @internal Driven by the `Player`.
+	 */
+	starved: Getter<boolean>;
 };
 
 /** Constructor options for {@link Broadcast}. */
@@ -307,6 +324,143 @@ export type BroadcastOutput = {
 // into "connecting" or "offline".
 type Progress = Exclude<Status, "connecting" | "offline"> | "absent" | "empty";
 
+// A catalog read: the catalog, and the timeline origin it was read at when that matters.
+type Read = { catalog: Catalog.Root; origin?: Origin };
+type Reads = AsyncGenerator<Read, void, undefined>;
+
+// One catalog encoding, read oldest first from a subscription: each snapshot and when it takes effect.
+type Timeline = (
+	scope: Effect,
+	sub: Moq.Track.Subscriber,
+) => () => Promise<{ value: Catalog.Root; at: Moq.Time.Timestamp } | undefined>;
+
+const hangTimeline: Timeline = (scope, sub) => {
+	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
+		// The snapshot consumer would join live. History reads the window it is handed.
+		track: { subscribe: () => sub },
+		schema: Catalog.RootSchema,
+		priority: Catalog.PRIORITY.catalog,
+	});
+	scope.cleanup(() => consumer.close());
+	return () => consumer.next();
+};
+
+// MSF carries one catalog per group, whose payload holds no time: keep the frame's timestamp.
+const msfTimeline =
+	(name: Path.Valid): Timeline =>
+	(_scope, sub) => {
+		const ordered = sub.ordered();
+		return async () => {
+			for (;;) {
+				const group = await ordered.nextGroup();
+				if (!group) return undefined;
+				try {
+					const frame = await group.readFrame();
+					if (frame) return { value: toHang(Msf.decode(frame.payload), name), at: frame.timestamp };
+				} finally {
+					group.close();
+				}
+			}
+		};
+	};
+
+// Read the catalog in effect at a DVR origin, or the oldest held after it, then each later snapshot
+// once playback reaches its timestamp, as when a new ingest session renamed the tracks. It reads a
+// window of the sync's max delay ahead of the playhead, so a pause parks the read. While nothing at
+// the origin can start the clock (`starved`), as across a gap between sessions or a catalog naming
+// no playable media, the next snapshot applies at once. A catalog track without a timescale has no
+// history to look up, so it reads the `latest`.
+async function* readHistory(
+	scope: Effect,
+	track: Moq.Track.Consumer,
+	props: { sync: Sync; origin: Origin; starved: Getter<boolean>; timeline: Timeline; latest: () => Reads },
+): Reads {
+	const { sync, origin, starved } = props;
+	const signal = scope.abort;
+	const { timescale } = await track.info({ signal });
+	if (signal.aborted) return;
+	if (!timescale) return yield* props.latest();
+	const window = historyWindow(scope, sync, track, {
+		timescale,
+		start: origin.start,
+		priority: Catalog.PRIORITY.catalog,
+	});
+	const next = props.timeline(scope, window.sub);
+
+	// Wait on playback, giving up once nothing at the origin can start it.
+	const paced = async <T>(wait: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+		const controller = new AbortController();
+		const stop = () => controller.abort();
+		signal.addEventListener("abort", stop);
+		const dispose = starved.subscribe((value) => {
+			if (value) stop();
+		});
+		if (starved.peek()) stop();
+		try {
+			return await wait(controller.signal);
+		} finally {
+			dispose();
+			signal.removeEventListener("abort", stop);
+		}
+	};
+
+	let applied = false;
+	for (;;) {
+		const snapshot = await next();
+		if (signal.aborted) return;
+		if (!snapshot) {
+			// A drained window widens once playback nears its end, or probes ahead at once before the
+			// opening applied or while nothing plays.
+			if (applied && !starved.peek()) {
+				if (await paced((wait) => window.next(true, wait))) continue;
+				if (signal.aborted || !starved.peek()) return;
+			}
+			if (await window.next(false)) continue;
+			return;
+		}
+		const at = Duration.micros(snapshot.at.asMicros());
+		window.open(ticksAt(at, timescale));
+		// The opening snapshot names what to subscribe at the origin, so it applies at once, as does one
+		// the clock already skipped past.
+		if (applied) await paced((wait) => sync.waitForWindow(at, wait));
+		if (signal.aborted) return;
+		applied = true;
+		yield { catalog: snapshot.value, origin };
+	}
+}
+
+// Read the newest hang catalog snapshot each time, at `origin` when the timeline has one.
+async function* readLatest(scope: Effect, track: Moq.Track.Consumer, origin?: Origin): Reads {
+	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
+		track,
+		schema: Catalog.RootSchema,
+		priority: Catalog.PRIORITY.catalog,
+	});
+	scope.cleanup(() => consumer.close());
+	for (;;) {
+		const latest = await consumer.latest();
+		if (!latest) return;
+		yield { catalog: latest.value, origin };
+	}
+}
+
+// Read each MSF catalog as it is published, one blob per group, at `origin` when the timeline has one.
+async function* readMsf(scope: Effect, track: Moq.Track.Consumer, name: Path.Valid, origin?: Origin): Reads {
+	const sub = track.subscribe({
+		ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
+			...range,
+			priority: Catalog.PRIORITY.catalog,
+		})),
+	});
+	scope.cleanup(() => sub.close());
+	const ordered = sub.ordered();
+	for (;;) {
+		const update = await Msf.fetch(ordered);
+		if (!update) return;
+		yield { catalog: toHang(update, name), origin };
+	}
+}
+
 /** A catalog source that can wait for announcement before subscribing. */
 export class Broadcast {
 	/** The wired inputs, read-only. */
@@ -320,6 +474,19 @@ export class Broadcast {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
+
+	// The timeline origin `#raw` was read at, and the one `out.catalog` holds, published together.
+	readonly #rawOrigin = new Signal<Origin | undefined>(undefined);
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin whose catalog `out.catalog` holds. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	// Which snapshot `#raw` and `out.catalog` hold, counting every one applied at an origin, so two
+	// snapshots at one origin still tell apart.
+	#applied = 0;
+	readonly #rawSnapshot = new Signal<number | undefined>(undefined);
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot `out.catalog` holds, while it has an origin. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	// One announcement watch per referenced broadcast, shared by callers, so the origin only asks
 	// its relay about the broadcasts a catalog actually references.
@@ -391,6 +558,8 @@ export class Broadcast {
 			catalog: getter(props?.catalog),
 			tail: getter(props?.tail ?? true),
 			playable: getter(props?.playable),
+			sync: getter(props?.sync),
+			starved: getter(props?.starved ?? false),
 		};
 
 		this.#includeIds = this.#signals.computed((effect) => Object.keys(effect.get(this.#raw)?.include ?? {}));
@@ -511,6 +680,8 @@ export class Broadcast {
 		};
 		const catalog = withIncludes(raw, filterCatalog(raw, usable), base, included, usable);
 		effect.set(this.#out.catalog, catalog);
+		effect.set(this.#origin, effect.get(this.#rawOrigin));
+		effect.set(this.#snapshot, effect.get(this.#rawSnapshot));
 		if (failures && remaining.size !== failures.size) this.#failedTracks.set(remaining);
 		// Only remember refusals for references the current catalog still lists.
 		if (applicable !== refusals || (applicable && retained.size !== applicable.paths.size)) {
@@ -712,6 +883,7 @@ export class Broadcast {
 		// set we fall back to the default, keeping legacy names that have no
 		// extension working.
 		const format: CatalogFormat = catalogFormat ?? Catalog.detectFormat(name) ?? Catalog.DEFAULT_FORMAT;
+		const sync = effect.get(this.in.sync);
 
 		if (format === "manual") {
 			if (this.in.direct && effect.get(this.in.direct) && !effect.get(this.out.active)) return;
@@ -734,7 +906,12 @@ export class Broadcast {
 				console.error("rejecting catalog", name, err);
 			}
 			this.#raw.set(accepted, true);
-			effect.cleanup(() => this.#raw.set(undefined, true));
+			// A catalog that does not vary along the timeline holds at every origin.
+			if (sync) effect.run((inner) => this.#place({ ...inner.get(sync.origin) }));
+			effect.cleanup(() => {
+				this.#raw.set(undefined, true);
+				this.#place(undefined);
+			});
 			this.#progress.set(status);
 			return;
 		}
@@ -745,59 +922,81 @@ export class Broadcast {
 
 		this.#progress.set("loading");
 
-		// The hang catalog is reconstructed from snapshots (and future deltas) via @moq/json, which reads
-		// it compressed or not and subscribes itself; MSF stays on its own one-blob-per-group fetch.
-		let fetchNext: () => Promise<Catalog.Root | undefined>;
-		if (format === "hang") {
-			const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
-				track: broadcast.track(Catalog.TRACK),
-				schema: Catalog.RootSchema,
-				priority: Catalog.PRIORITY.catalog,
-			});
-			effect.cleanup(() => consumer.close());
-			fetchNext = async () => (await consumer.latest())?.value;
-		} else {
-			const track = broadcast.track("catalog").subscribe({
-				ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
-					...range,
-					priority: Catalog.PRIORITY.catalog,
-				})),
-			});
-			effect.cleanup(() => track.close());
-			const ordered = track.ordered();
-			fetchNext = async () => {
-				const update = await Msf.fetch(ordered);
-				return update ? toHang(update, name) : undefined;
-			};
-		}
-
 		// The snapshot outlives a clean end of the catalog track, so it clears with this run.
 		effect.cleanup(() => {
 			this.#raw.set(undefined);
+			this.#place(undefined);
 			this.#finished.set(false);
 		});
 
-		effect.spawn(async () => {
+		// The hang catalog is reconstructed from snapshots (and future deltas) via @moq/json, which reads
+		// it compressed or not; MSF stays on its own one-blob-per-group fetch.
+		const track = broadcast.track(format === "hang" ? Catalog.TRACK : "catalog");
+		const latest = (scope: Effect, origin?: Origin) =>
+			format === "hang" ? readLatest(scope, track, origin) : readMsf(scope, track, name, origin);
+		if (!sync) {
+			this.#readCatalog(effect, broadcast, name, format, latest(effect), false);
+			return;
+		}
+		const timeline = format === "hang" ? hangTimeline : msfTimeline(name);
+		// Each seek or mode change reads the catalog again at its origin. The catalog it left stays
+		// until the read at the new origin replaces it.
+		effect.run((scope) => {
+			const origin = scope.get(sync.origin);
+			const dvr = scope.get(sync.mode) === "dvr";
+			scope.cleanup(() => this.#finished.set(false));
+			const reads = dvr
+				? readHistory(scope, track, {
+						sync,
+						origin,
+						starved: this.in.starved,
+						timeline,
+						latest: () => latest(scope, origin),
+					})
+				: latest(scope, origin);
+			this.#readCatalog(scope, broadcast, name, format, reads, true);
+		});
+	}
+
+	// Note the origin the next raw catalog was read at, as a new snapshot.
+	#place(origin: Origin | undefined): void {
+		this.#rawOrigin.set(origin);
+		this.#rawSnapshot.set(origin && ++this.#applied);
+	}
+
+	// Apply each catalog `reads` yields until it ends or `scope` reruns. A read `replaced` by a read at
+	// another origin leaves its catalog to the next one.
+	#readCatalog(
+		scope: Effect,
+		broadcast: Moq.Broadcast.Consumer,
+		name: Path.Valid,
+		format: CatalogFormat,
+		reads: Reads,
+		replaced: boolean,
+	): void {
+		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
 			let finished = false;
 			try {
 				for (;;) {
-					const update = await effect.race([fetchNext()]);
+					const next = (await scope.race([reads.next()]))?.value;
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.
-					if (!update) {
+					if (!next) {
 						finished = received;
 						// A rerun cancelling the read ends it the same way, which says nothing of the publisher.
-						if (!effect.abort.aborted) this.#finished.set(finished);
+						if (!scope.abort.aborted) this.#finished.set(finished);
 						break;
 					}
 					received = true;
+					const update = next.catalog;
 
 					console.debug("received catalog", format, this.in.name.peek(), update);
 
 					this.#raw.set(Catalog.checkResolvable(Catalog.checkRenditions(update), name), true);
+					if (next.origin) this.#place(next.origin);
 					this.#progress.set("live");
 					warnSkipped(name, update);
 				}
@@ -806,7 +1005,7 @@ export class Broadcast {
 				if (
 					this.in.direct?.peek() &&
 					status !== "unsupported" &&
-					!effect.abort.aborted &&
+					!scope.abort.aborted &&
 					NetError.retry(err) !== NetError.Retry.Same
 				) {
 					this.#requestError.set(err instanceof Error ? err : new Error(String(err)));
@@ -815,13 +1014,14 @@ export class Broadcast {
 					console.debug("catalog subscription ended", this.in.name.peek(), err);
 				else console.error("error fetching catalog", this.in.name.peek(), err);
 			} finally {
-				if (!finished) {
+				if (!finished && !(replaced && scope.abort.aborted)) {
 					this.#raw.set(undefined);
+					this.#place(undefined);
 					// An open direct handle can outlive its catalog reader. Do not confuse
 					// that terminal state with the gap before a new reader starts.
 					if (
 						status === "absent" &&
-						!effect.abort.aborted &&
+						!scope.abort.aborted &&
 						this.in.direct?.peek() &&
 						broadcast.closed.peek() === undefined
 					) {

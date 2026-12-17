@@ -334,6 +334,8 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn on_sent(&mut self, now: Instant);
 	/// The peer acknowledged a 1-RTT packet on the path it had not before
 	fn on_acked(&mut self);
+	/// 1-RTT packet `pn` carries a PATH_RESPONSE on the path
+	fn on_response_sent(&mut self, pn: u64);
 	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on
 	/// the path left, if the route counts a probe timeout that decides whether it went silent from it
 	fn unacked_since(&self) -> Option<Instant>;
@@ -378,6 +380,9 @@ impl PathState for () {
 
 	#[inline(always)]
 	fn on_acked(&mut self) {}
+
+	#[inline(always)]
+	fn on_response_sent(&mut self, _: u64) {}
 
 	#[inline(always)]
 	fn unacked_since(&self) -> Option<Instant> {
@@ -923,6 +928,20 @@ impl RttEstimator {
 	// PTO computed as described in RFC9002#6.2.1
 	pub(super) fn pto_base(&self) -> Duration {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+	}
+
+	/// The [`Self::pto_base`] a path validation waits three of (RFC 9000 section 8.2.4)
+	///
+	/// With no RTT sample, it is floored at what RFC 9002's 333 ms `kInitialRtt` gives: the lower
+	/// configured initial RTT is there to hasten a lost first Initial's probe, not to give up on a
+	/// slow new path sooner. A sampled path, such as one a NAT rebinding kept, is trusted.
+	pub(super) fn validation_pto_base(&self) -> Duration {
+		/// The probe timeout RFC 9002's 333 ms initial RTT gives: 333 ms plus four times its half
+		const RFC_INITIAL_PTO: Duration = Duration::from_millis(999);
+		match self.smoothed {
+			Some(_) => self.pto_base(),
+			None => self.pto_base().max(RFC_INITIAL_PTO),
+		}
 	}
 
 	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path

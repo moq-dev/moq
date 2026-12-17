@@ -88,7 +88,10 @@ async fn an_empty_answer_fails_the_lingering_copy(version: &str) {
 		.await
 		.unwrap()
 		.unwrap();
-
+	// The relay's front learns of the failed copy on its own task: until it fails the track,
+	// a request joins it and reads that copy. Time is paused, so this returns once every
+	// task is idle, the front's verdict given.
+	kio::clock::sleep(Duration::from_millis(1)).await;
 	write_group(&new, b"new");
 	let mut subscriber = kio::clock::timeout(TIMEOUT, consumer.track("catalog").unwrap().subscribe(None))
 		.await

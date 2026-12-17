@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use moq_net::Timescale;
+use moq_net::track::Position;
 use serde::{Deserialize, Serialize};
 
 use crate::path::check_id;
@@ -66,6 +67,17 @@ impl Info {
 			.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
 			.transpose()?;
 		Self::new(stored.priority, timescale)
+	}
+
+	/// Where recording resumes after one stored media object of this track.
+	///
+	/// `bytes` is a whole object stored at `<track>/<group>-<frame>` (format v2 or v3) under this
+	/// `.info`; an object written under a different timescale presence gives an unspecified result.
+	/// Returns the exclusive position after its last frame, or `(last group + 1, 0)` when its last
+	/// group's end is declared: an exclusive bound, not the next group's actual start. Fails on an unsupported version, a malformed table,
+	/// or a truncated payload.
+	pub fn object_next(&self, bytes: &[u8]) -> Result<Position> {
+		crate::layout::Object::decode(bytes, self.timescale.is_some())?.next()
 	}
 
 	fn validate(&self) -> Result<()> {
@@ -162,6 +174,123 @@ mod tests {
 	fn unknown_members_are_ignored() {
 		let info = Info::decode(br#"{"version":2,"priority":1,"timescale":90000,"label":{"en":"x"}}"#).unwrap();
 		assert_eq!(info, Info::new(1, scale(90000)).unwrap());
+	}
+
+	mod object_next {
+		use super::*;
+		use crate::layout::{Entry, Frame, Object};
+
+		fn entry(sequence: u64, frames: usize, end: Option<u64>, timed: bool) -> Entry {
+			Entry {
+				sequence,
+				end,
+				frames: (0..frames)
+					.map(|i| Frame {
+						timestamp: timed.then_some(sequence + i as u64),
+						payload: Bytes::from(vec![i as u8; i + 1]),
+					})
+					.collect(),
+			}
+		}
+
+		/// Each shape's resume position, for timed and untimed tracks and both formats.
+		#[test]
+		fn resumes_after_the_last_frame_or_declared_end() {
+			struct Case {
+				frame_start: u64,
+				/// Each entry's `(sequence, frame count, declared end)`.
+				entries: &'static [(u64, usize, Option<u64>)],
+				/// The inline skip runs it stores as v3.
+				skips: Vec<std::ops::Range<u64>>,
+				next: Position,
+			}
+			let case = |frame_start, entries, skips, next| Case {
+				frame_start,
+				entries,
+				skips,
+				next,
+			};
+			let cases = [
+				case(0, &[(4, 2, None)], Vec::new(), Position::new(4, 2)),
+				// A mid-group continuation counts from its first frame index.
+				case(3, &[(4, 2, None)], Vec::new(), Position::new(4, 5)),
+				case(3, &[(4, 2, Some(20))], Vec::new(), Position::group(5)),
+				// End-only.
+				case(3, &[(4, 0, Some(20))], Vec::new(), Position::group(5)),
+				// Multi-group: the last entry counts from 0, whatever the first's start.
+				case(
+					2,
+					&[(4, 1, Some(20)), (9, 3, None)],
+					std::iter::once(5..9).collect(),
+					Position::new(9, 3),
+				),
+				case(
+					0,
+					&[(4, 1, None), (6, 3, Some(30)), (12, 1, Some(40))],
+					std::iter::once(7..12).collect(),
+					Position::group(13),
+				),
+			];
+			for Case {
+				frame_start,
+				entries,
+				skips,
+				next,
+			} in cases
+			{
+				for timed in [false, true] {
+					let info = Info::new(0, if timed { scale(1000) } else { None }).unwrap();
+					let mut object = Object {
+						frame_start,
+						entries: entries
+							.iter()
+							.map(|&(sequence, frames, end)| entry(sequence, frames, end, timed))
+							.collect(),
+						skips: None,
+					};
+					for version in [2, 3] {
+						object.skips = (version == 3).then(|| skips.clone());
+						let bytes = object.encode(version, timed).unwrap();
+						assert_eq!(
+							info.object_next(&bytes).unwrap(),
+							next,
+							"v{version} timed={timed} {entries:?}"
+						);
+					}
+				}
+			}
+		}
+
+		#[test]
+		fn malformed_objects_are_refused() {
+			let info = Info::new(0, None).unwrap();
+			let object = Object {
+				frame_start: 0,
+				entries: vec![entry(1, 2, None, false)],
+				skips: None,
+			};
+			let bytes = object.encode(2, false).unwrap();
+			assert_eq!(info.object_next(&bytes).unwrap(), Position::new(1, 2));
+
+			assert!(info.object_next(&[]).is_err());
+			assert!(
+				info.object_next(&bytes[..bytes.len() - 1]).is_err(),
+				"truncated payload"
+			);
+			assert!(info.object_next(&bytes[..3]).is_err(), "truncated table");
+			let mut extra = bytes.to_vec();
+			extra.push(0);
+			assert!(info.object_next(&extra).is_err(), "trailing bytes");
+			for version in [0, 1, 4] {
+				let mut other = bytes.to_vec();
+				other[0] = version;
+				assert!(
+					matches!(info.object_next(&other), Err(Error::Version(v)) if v == u64::from(version)),
+					"v{version}"
+				);
+			}
+			assert!(matches!(info.object_next(&[2, 0, 0]), Err(Error::Empty)), "empty table");
+		}
 	}
 
 	#[test]

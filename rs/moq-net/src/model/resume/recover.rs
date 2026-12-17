@@ -243,7 +243,7 @@ impl Recover {
 		if let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) {
 			let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 			reader.sync(waiter);
-			self.priority = track::Policy::of(reader.mirrored.ranges.values()).priority;
+			self.priority = reader.mirrored.policy().priority;
 		}
 		loop {
 			let (generation, serving, end, moves, staged, news) = {
