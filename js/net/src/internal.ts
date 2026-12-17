@@ -1149,6 +1149,11 @@ interface Hooks {
 	 * Mirrors the Rust `Demand::asked`; assigned by `track.ts`.
 	 */
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
+	/**
+	 * {@link demandAsked} read without marking the request sent, so its callers keep waiting while a
+	 * relay holds it back. Mirrors the Rust `Producer::peek_asked`; assigned by `track.ts`.
+	 */
+	demandPending: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
 	/**
