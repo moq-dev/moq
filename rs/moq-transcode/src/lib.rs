@@ -13,6 +13,8 @@
 //!   [`Config::linger`] keeps the session encoding across brief gaps in live
 //!   demand. Track-info queries, past-only subscriptions and specific group
 //!   fetches neither start nor extend it.
+//! - A [`decoded::Consumer`] pull handle reads the newest picture of that same
+//!   shared decode, keeping it running without any rung encoding.
 //! - Fetching a specific group fetches that same group from the source and
 //!   transcodes just that group, unless every caller leaves before the
 //!   request is accepted, in which case nothing is encoded. Output groups
@@ -37,6 +39,7 @@
 #![warn(missing_docs)]
 
 pub mod active;
+pub mod decoded;
 pub mod ladder;
 
 mod audio;
@@ -77,9 +80,9 @@ pub async fn run(
 /// the rung finishes its open group unless it stalls after demand ends. [`Config::linger`]
 /// keeps it encoding across gaps. The caller chooses where to announce `output`.
 ///
-/// The split exists so a caller can attach [`active`] before any encoding
-/// starts. [`run`](Self::run) consumes the transcoder, so take the cursors you
-/// want first.
+/// The split exists so a caller can attach [`active`] and [`decoded`] before any
+/// encoding starts. [`run`](Self::run) consumes the transcoder, so take the cursors
+/// and pull handles you want first.
 ///
 /// Dropping this handle or its run future cancels its catalog, including when the future was
 /// never polled, but leaves `output` open: whoever holds it decides when it ends, so a caller
@@ -93,6 +96,18 @@ pub struct Transcoder {
 	// Consumers asking for a rung before (or after) it exists queue here.
 	dynamic: moq_net::broadcast::Requests,
 	active: active::Producer,
+	/// Created by the first [`Self::decoded`], so a transcoder without a pull handle keeps no slot.
+	decoded: std::sync::OnceLock<decoded::Producer>,
+}
+
+/// Ends every [`decoded::Consumer`], releasing the decode and picture the slot holds, which a
+/// decode task still running would otherwise keep.
+impl Drop for Transcoder {
+	fn drop(&mut self) {
+		if let Some(decoded) = self.decoded.get() {
+			decoded.close();
+		}
+	}
 }
 
 impl Transcoder {
@@ -128,6 +143,7 @@ impl Transcoder {
 			derived,
 			dynamic,
 			active: active::Producer::default(),
+			decoded: std::sync::OnceLock::new(),
 		})
 	}
 
@@ -140,6 +156,17 @@ impl Transcoder {
 		self.active.consume()
 	}
 
+	/// A pull handle on the newest decoded video picture, sharing the rungs' decode.
+	///
+	/// Holding it keeps the source subscription and video decoder running even
+	/// with no rung encoding, and even with no video rung configured. It follows
+	/// the ladder across source switches, waits out a source track that finished
+	/// for the next one, and ends once the transcoder does. Opt-in: a transcoder
+	/// never handed one out does no work for it. See [`decoded::Consumer`].
+	pub fn decoded(&self) -> decoded::Consumer {
+		self.decoded.get_or_init(decoded::Producer::default).consume()
+	}
+
 	/// Serve the ladder until the source broadcast ends.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let Self {
@@ -149,7 +176,12 @@ impl Transcoder {
 			derived,
 			dynamic,
 			active,
+			decoded,
 		} = &mut self;
+		let outputs = pipeline::Outputs {
+			active: active.clone(),
+			decoded: decoded.get().cloned(),
+		};
 
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(source.track(hang::Catalog::DEFAULT_NAME)?);
 		let mut video = pipeline::VideoState::Waiting(catalog::Decoders::new(config.decoder()));
@@ -167,6 +199,10 @@ impl Transcoder {
 		// A move onto another source track, waiting on its timescale, with the snapshot that
 		// asked for it. A newer snapshot drops it.
 		let mut moving: Option<Moving> = None;
+		// With no video rung, video serves only the pull handles: it is followed only while one
+		// is open, its failures never stop the audio, and only audio puts the transcoder in service.
+		let audio_only = config.ladder.rungs().is_empty() && !config.audio.is_empty();
+		let previewing = || outputs.decoded.as_ref().is_some_and(decoded::Producer::wanted);
 		// Once the catalog ends, serving rungs drain their source tracks and idle ones stop.
 		while state != State::Draining || !tasks.is_empty() {
 			tokio::select! {
@@ -185,12 +221,12 @@ impl Transcoder {
 						let audio = derived.audio.follow(source, &snapshot.value.audio, config)?;
 						// A pending video timescale must never hold an audio snapshot back.
 						moving = None;
-						let next = if config.ladder.rungs().is_empty() && !config.audio.is_empty() {
+						let next = if audio_only && !previewing() {
 							None
 						} else {
 							match video.follow(&snapshot.value.video).await {
 								Ok(next) => next,
-								Err(err) if audio || state == State::Serving => {
+								Err(err) if audio || state == State::Serving || audio_only => {
 									tracing::warn!(%err, "could not select a video source, keeping audio live");
 									None
 								}
@@ -228,21 +264,30 @@ impl Transcoder {
 					match scale {
 						// Republished just past the snapshot that asked for the move.
 						Ok(scale) => {
-							if let Err(err) = video.adopt(next, scale, source, config, active).await {
-								if state == State::Waiting {
+							if let Err(err) = video.adopt(next, scale, source, config, &outputs).await {
+								if state == State::Waiting && !audio_only {
 									return Err(err);
 								}
 								// Audio is already advertised. Video stays waiting until the next snapshot.
 								tracing::warn!(%err, "could not start the video ladder, keeping audio live");
 								continue;
 							}
-							derived.publish(&mut snapshot, video.rungs())?;
-							state = State::Serving;
+							if !audio_only {
+								derived.publish(&mut snapshot, video.rungs())?;
+								state = State::Serving;
+							}
 						}
 						// Keep serving the ladder that works; the next snapshot tries again.
 						Err(err) => tracing::warn!(%err, "could not resolve the new source's timescale"),
 					}
 				},
+				// A move only the pull handles wanted asks upstream for nothing once they are gone.
+				() = async {
+					match &outputs.decoded {
+						Some(decoded) => decoded.unwanted().await,
+						None => std::future::pending().await,
+					}
+				}, if audio_only && moving.is_some() => moving = None,
 				// A closed source may keep its catalog track open, so the catalog alone may never end.
 				() = source.closed() => {
 					if state == State::Waiting {
@@ -292,6 +337,7 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	mod decoded;
 	mod deinterlace;
 	mod demand;
 	mod export;
@@ -710,7 +756,7 @@ mod tests {
 		let ladder = pipeline::Pipeline::new(
 			source.broadcast.consume(),
 			config,
-			active::Producer::default(),
+			pipeline::Outputs::default(),
 			decoders,
 			name,
 			rendition,

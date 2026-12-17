@@ -71,7 +71,10 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 			broadcast.clone(),
 			"video".into(),
 			config.clone(),
-			moq_video::decode::Config::new(),
+			crate::feed::VideoOptions {
+				decoder: moq_video::decode::Config::new(),
+				latest: None,
+			},
 		),
 		broadcast,
 		scale: hang::container::TIMESCALE,

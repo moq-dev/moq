@@ -83,3 +83,29 @@ pub(crate) fn stand_in(
 	let timestamp = moq_net::Timestamp::new(start, timescale).unwrap();
 	writer.create_group(Frame::new(timestamp, Bytes::new())).unwrap()
 }
+
+/// A feed of a 320x240 avc3 source track named `video`, decoded in software, leaving each picture
+/// through `latest`.
+pub(crate) fn video_feed(
+	source: &moq_net::broadcast::Producer,
+	latest: Option<crate::decoded::Writer>,
+) -> crate::feed::Feed {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	config.coded_width = Some(320);
+	config.coded_height = Some(240);
+	let decoder = crate::Config {
+		decoder: crate::Decoder {
+			backend: moq_video::decode::Backend::Software,
+			..Default::default()
+		},
+		..Default::default()
+	}
+	.decoder();
+	let options = crate::feed::VideoOptions { decoder, latest };
+	crate::feed::Feed::new(source.consume(), "video".into(), config, options)
+}
