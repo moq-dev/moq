@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from splice import AUDIO_LEAD, KEY, KEY_SLACK, NULL, SIZE, WRAP, flags, payload_at, pcr, pid, pusi, stamp, streams
+from splice import AUDIO_LEAD, KEY, KEY_SLACK, flags, stamp, streams
+from tslib import NULL, SIZE, STAMP_WRAP, payload_offset, pid, pusi
+from tslib import pcr as pcr27
 
 DIR = Path(__file__).resolve().parent
 STEP = 16844.5
@@ -31,7 +33,7 @@ def breaks(pkts: list[bytes]) -> dict[int, list[int]]:
     found: dict[int, list[int]] = {}
     for k, p in enumerate(pkts):
         q = pid(p)
-        if q == NULL or payload_at(p) is None:
+        if q == NULL or payload_offset(p) is None:
             continue
         cc = p[3] & 0x0F
         if q in last and cc != (last[q] + 1) & 0x0F:
@@ -40,9 +42,15 @@ def breaks(pkts: list[bytes]) -> dict[int, list[int]]:
     return found
 
 
+def pcr(p: bytes) -> int | None:
+    """The PCR's 90 kHz base."""
+    ticks = pcr27(p)
+    return None if ticks is None else ticks // 300
+
+
 def seconds(a: int, b: int) -> float:
     """b - a on the 90 kHz clock, the shorter way round its wrap."""
-    return ((b - a + WRAP // 2) % WRAP - WRAP // 2) / 90000
+    return ((b - a + STAMP_WRAP // 2) % STAMP_WRAP - STAMP_WRAP // 2) / 90000
 
 
 class Splice(unittest.TestCase):

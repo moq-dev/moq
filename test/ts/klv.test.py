@@ -3,21 +3,13 @@
 
 import unittest
 
-import compliance
 import klv
+import tslib
 
 VIDEO = 0x100
 PMT = 0x1000
 # The picture presents this long after the PCR its PES starts by, in 90 kHz ticks.
 LEAD = 63_000
-
-
-def section(table_id, extension, body):
-    out = bytearray([table_id, 0xB0, 0, extension >> 8, extension & 0xFF, 0xC1, 0, 0]) + body
-    length = len(out) + 4 - 3
-    out[1] |= length >> 8
-    out[2] = length & 0xFF
-    return bytes(out) + compliance.crc32_mpeg(bytes(out)).to_bytes(4, "big")
 
 
 def psi(route, table):
@@ -28,7 +20,7 @@ def picture(counter, pcr):
     """A video packet carrying `pcr` and an unbounded PES presenting LEAD after it."""
     base, ext = pcr // 300, pcr % 300
     field = bytes([7, 0x10]) + (base >> 1).to_bytes(4, "big") + bytes([(base & 1) << 7 | 0x7E | ext >> 8, ext & 0xFF])
-    pes = bytes([0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5]) + klv.clock_field(0x2, (base + LEAD) % klv.PTS_WRAP)
+    pes = bytes([0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5]) + tslib.timestamp_field(0x2, (base + LEAD) % tslib.STAMP_WRAP)
     body = pes + b"\x00" * (184 - len(field) - len(pes))
     return bytes([0x47, 0x40 | VIDEO >> 8, VIDEO & 0xFF, 0x30 | counter & 15]) + field + body
 
@@ -40,10 +32,10 @@ def null():
 def media(pictures=50):
     """A clip of `pictures` 40 ms apart, each followed by enough null slots for its KLV."""
     out = [
-        psi(0, section(0x00, 1, bytes([0, 1, 0xE0 | PMT >> 8, PMT & 0xFF]))),
+        psi(0, tslib.long_section(0x00, 1, bytes([0, 1, 0xE0 | PMT >> 8, PMT & 0xFF]))),
         psi(
             PMT,
-            section(
+            tslib.long_section(
                 0x02,
                 1,
                 bytes([0xE0 | VIDEO >> 8, VIDEO & 0xFF, 0xF0, 0, 0x1B, 0xE0 | VIDEO >> 8, VIDEO & 0xFF, 0xF0, 0]),
@@ -65,9 +57,9 @@ def edit(data, offset, change):
 def restamp(data, delta):
     """`data` with every PCR moved by `delta` 27 MHz ticks."""
     out = bytearray(data)
-    for at in range(0, len(out), klv.SIZE):
-        packet = out[at : at + klv.SIZE]
-        value = klv.pcr(packet)
+    for at in range(0, len(out), tslib.SIZE):
+        packet = out[at : at + tslib.SIZE]
+        value = tslib.pcr(packet)
         if value is None:
             continue
         value += delta
@@ -95,10 +87,10 @@ class Klv(unittest.TestCase):
         self.assertEqual(report["0x111"]["pes"], 50)
 
     def test_only_null_slots_change(self):
-        before, after = klv.packets(media()), klv.packets(self.source)
+        before, after = tslib.packets(media()), tslib.packets(self.source)
         self.assertEqual(len(before), len(after))
         for old, new in zip(before, after):
-            if klv.pid(old) not in (klv.NULL, PMT):
+            if tslib.pid(old) not in (klv.NULL, PMT):
                 self.assertEqual(old, new)
 
     def test_the_streams_and_their_pes(self):
@@ -107,7 +99,7 @@ class Klv(unittest.TestCase):
         self.assertEqual(streams[klv.SYNC_PID], (0x15, klv.METADATA))
         sync = self.pes[klv.SYNC_PID][3].data
         self.assertEqual(sync[3], 0xFC)
-        self.assertEqual(klv.clock_value(sync[9:14]), 27_000_000 // 300 + 3 * 3_600 + LEAD)
+        self.assertEqual(tslib.timestamp(sync[9:14]), 27_000_000 // 300 + 3 * 3_600 + LEAD)
         untimed = self.pes[klv.ASYNC_PID][0].data
         self.assertEqual((untimed[3], untimed[7] >> 6), (0xBD, 0))
 
@@ -116,23 +108,24 @@ class Klv(unittest.TestCase):
         capture = self.source
         for pes in self.pes[klv.SYNC_PID]:
             at = pes.at + 9
-            value = (klv.clock_value(capture[at : at + 5]) + delta) % klv.PTS_WRAP
+            value = (tslib.timestamp(capture[at : at + 5]) + delta) % tslib.STAMP_WRAP
             capture = edit(
                 capture,
                 at,
-                lambda out, at, value=value: out.__setitem__(slice(at, at + 5), klv.clock_field(0x2, value)),
+                lambda out, at, value=value: out.__setitem__(slice(at, at + 5), tslib.timestamp_field(0x2, value)),
             )
         self.assertEqual(klv.grade(self.source, restamp(capture, delta * 300))["shift"], delta)
         # One clock moved apart from the rest.
         at = self.pes[klv.SYNC_PID][7].at + 9
         self.assertFails(
-            "shift", edit(capture, at, lambda out, at: out.__setitem__(slice(at, at + 5), klv.clock_field(0x2, 0)))
+            "shift",
+            edit(capture, at, lambda out, at: out.__setitem__(slice(at, at + 5), tslib.timestamp_field(0x2, 0))),
         )
 
     def test_a_dropped_pes_fails(self):
-        at = self.pes[klv.SYNC_PID][10].at // klv.SIZE * klv.SIZE
+        at = self.pes[klv.SYNC_PID][10].at // tslib.SIZE * tslib.SIZE
         self.assertFails(
-            "missing", edit(self.source, at, lambda out, at: out.__setitem__(slice(at, at + klv.SIZE), null()))
+            "missing", edit(self.source, at, lambda out, at: out.__setitem__(slice(at, at + tslib.SIZE), null()))
         )
 
     def test_a_changed_byte_fails(self):

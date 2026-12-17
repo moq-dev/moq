@@ -132,5 +132,41 @@ class Evidence(unittest.TestCase):
                 self.assertEqual(status, 0 if scale == 1.0 else 1)
 
 
+class Live(unittest.TestCase):
+    def read(self, until_eof):
+        """Packets scan_live counts from a writer that sends 20, falls silent past the 0.2 s window,
+        then sends 20 more and closes, on a simulated clock."""
+        packet = bytes([timing.SYNC, 0x1F, 0xFF, 0x10]) + bytes(timing.PKT - 4)
+        now = [0.0]
+        batches = [io.BytesIO(packet * 20), io.BytesIO(packet * 20)]
+
+        class Writer:
+            def read1(self, n):
+                while batches:
+                    data = batches[0].read1(n)
+                    if data:
+                        if batches[0].tell() == len(batches[0].getbuffer()):
+                            # The batch is spent: the writer stays silent until past the window.
+                            batches.pop(0)
+                            now[0] += 0.4
+                        return data
+                    batches.pop(0)
+                return b""
+
+        stdin = types.SimpleNamespace(buffer=Writer())
+        with (
+            patch.object(sys, "stdin", stdin),
+            patch.object(timing.time, "monotonic", lambda: now[0]),
+            patch.object(timing.select, "select", lambda r, w, x, timeout=None: (r, w, x)),
+        ):
+            return timing.scan_live(0.2, until_eof).packets
+
+    def test_the_window_bounds_a_plain_read(self):
+        self.assertEqual(self.read(False), 20)
+
+    def test_until_eof_reads_through_the_writers_close(self):
+        self.assertEqual(self.read(True), 40)
+
+
 if __name__ == "__main__":
     unittest.main()

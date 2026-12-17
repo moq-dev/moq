@@ -5,14 +5,38 @@
 #   ffmpeg (live, every frame a keyframe) | moq import ts --passthrough -> moq-relay
 #       -> moq export ts --passthrough > /dev/null
 #
+# `--semantic` runs the demultiplexing chain instead, its PMT and SDT revised every 10 s, over
+# lite-07 on jemalloc and then on the system allocator:
+#
+#   ffmpeg (live, every frame a keyframe, with audio) | revise.py | moq import ts -> moq-relay
+#       -> moq export ts > /dev/null
+#
 # Each frame starts a group, so a minute of the run is an hour of a broadcast cutting a group a
 # second. See README.md.
 set -euo pipefail
 
-# Without `--version`, one run over each version: lite-07, then lite-06, which clients still
-# negotiate by default. The second run's build finds the first's output. A usage error (2) or a
+# One run for each version and allocator not picked: without `--version`, lite-07 then lite-06,
+# which clients still negotiate by default, on jemalloc; with `--semantic`, lite-07 on jemalloc
+# then on the system allocator. `--version` and `--allocator` each pick one. A usage error (2) or a
 # signal (128 and up) stops the loop, so neither repeats nor starts the next run.
-if [[ " $* " != *" --version "* ]]; then
+versions=(moq-lite-07 moq-lite-06)
+allocators=(jemalloc)
+prev=
+for arg in "$@"; do
+    case "$prev" in
+        --version) versions=("$arg") ;;
+        --allocator) allocators=("$arg") ;;
+    esac
+    [[ "$arg" == --semantic && " $* " != *" --version "* ]] && versions=(moq-lite-07)
+    [[ "$arg" == --semantic && " $* " != *" --allocator "* ]] && allocators=(jemalloc system)
+    prev="$arg"
+done
+if ((${#versions[@]} * ${#allocators[@]} > 1)); then
+    # A prebuilt binary carries the one allocator it was built with.
+    if ((${#allocators[@]} > 1)) && [[ -n "${RELAY_BIN:-}${MOQ_BIN:-}" ]]; then
+        echo "error: RELAY_BIN and MOQ_BIN carry one allocator; pass --allocator to run on it alone" >&2
+        exit 2
+    fi
     status=0
     child=
     # Each run gets its own process group (`set -m`), so a signal to this shell runs its trap at
@@ -29,17 +53,19 @@ if [[ " $* " != *" --version "* ]]; then
     }
     trap 'stop 130' INT
     trap 'stop 143' TERM
-    for version in moq-lite-07 moq-lite-06; do
-        echo "── $version ──"
-        "${BASH_SOURCE[0]}" "$@" --version "$version" &
-        child=$!
-        code=0
-        wait "$child" || code=$?
-        child=
-        if ((code != 0)); then
-            ((code == 2 || code >= 128)) && exit "$code"
-            status=1
-        fi
+    for version in "${versions[@]}"; do
+        for allocator in "${allocators[@]}"; do
+            echo "── $version on $allocator ──"
+            "${BASH_SOURCE[0]}" "$@" --version "$version" --allocator "$allocator" &
+            child=$!
+            code=0
+            wait "$child" || code=$?
+            child=
+            if ((code != 0)); then
+                ((code == 2 || code >= 128)) && exit "$code"
+                status=1
+            fi
+        done
     done
     exit $status
 fi
@@ -52,8 +78,10 @@ source "$STEADY_DIR/../lib/harness.sh"
 
 RERUN="$(harness_env STEADY_PROFILE RELAY_BIN MOQ_BIN)just test steady$(harness_argv "$@")"
 
-# Always given by now: the loop above passes it.
-VERSION=
+# The one run the matrix above resolved to; the flags below repeat it.
+VERSION="${versions[0]}"
+ALLOCATOR="${allocators[0]}"
+SEMANTIC=""
 
 # Release code with line tables, so a failing run's heap dumps name their stacks.
 PROFILE="${STEADY_PROFILE:-profiling}"
@@ -68,6 +96,11 @@ FPS=60
 INTERVAL=5
 # Live heap bytes each group may leave behind in a process, on average, before the run fails.
 PER_GROUP_ALLOCATED=32
+# Resident bytes each group may add to a process on the system allocator, which has no live heap to
+# report. Measured on the semantic chain; see README.md before changing it.
+PER_GROUP_RSS=256
+# Program clock between the semantic source's PMT and SDT revisions (`--revision-period`).
+REVISION_PERIOD=10
 # Samples each process needs after warm-up for its slope.
 MIN_SAMPLES=10
 # Bytes a second the import must read and the export write in every interval: the media moves
@@ -111,6 +144,23 @@ while [[ $# -gt 0 ]]; do
             VERSION="$2"
             shift 2
             ;;
+        --allocator)
+            [[ $# -ge 2 && ("$2" == jemalloc || "$2" == system) ]] || {
+                echo "error: --allocator takes jemalloc or system" >&2
+                exit 2
+            }
+            ALLOCATOR="$2"
+            shift 2
+            ;;
+        --semantic)
+            SEMANTIC=1
+            shift
+            ;;
+        --revision-period)
+            value "$@"
+            REVISION_PERIOD="$2"
+            shift 2
+            ;;
         *)
             echo "unknown arg: $1" >&2
             exit 2
@@ -143,11 +193,13 @@ done
 harness_begin steady "$RERUN"
 
 # ── build ───────────────────────────────────────────────────────────────────
-# The jemalloc feature answers SIGUSR1 with the exact live heap, which the sampler reads.
+# The jemalloc feature answers SIGUSR1 with the exact live heap, which the sampler reads. The system
+# allocator is what a build without it ships with, and only its resident set says how it holds up.
+FEATURES=()
+[[ "$ALLOCATOR" == jemalloc ]] && FEATURES=(--features "moq-relay/jemalloc,moq-cli/jemalloc")
 if [[ -z "$RELAY" || -z "$MOQ" ]]; then
-    echo "building moq-relay + moq-cli with jemalloc ($PROFILE)..."
-    (cd "$WORKSPACE" && cargo build --locked --profile "$PROFILE" -p moq-relay -p moq-cli \
-        --features moq-relay/jemalloc,moq-cli/jemalloc)
+    echo "building moq-relay + moq-cli with $ALLOCATOR ($PROFILE)..."
+    (cd "$WORKSPACE" && cargo build --locked --profile "$PROFILE" -p moq-relay -p moq-cli ${FEATURES[@]+"${FEATURES[@]}"})
     TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE/Cargo.toml" --no-deps |
         sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
     out="$PROFILE"
@@ -161,11 +213,15 @@ RELAY="$HARNESS_RUN/bin/moq-relay"
 MOQ="$HARNESS_RUN/bin/moq"
 
 # Sampling stays on from the start, at jemalloc's default rate, so a failing run's dumps
-# attribute the growth to the stacks that allocated it (`jeprof --base`).
+# attribute the growth to the stacks that allocated it (`jeprof --base`). The system allocator
+# ignores the variable.
 mkdir "$HARNESS_RUN/heap"
 malloc_conf() {
+    [[ "$ALLOCATOR" == jemalloc ]] || return 0
     printf 'prof:true,prof_active:true,prof_prefix:%s' "$HARNESS_RUN/heap/$1"
 }
+MODE=(--passthrough)
+[[ -n "$SEMANTIC" ]] && MODE=()
 
 # Pin `moq_tokio::jemalloc=info` so an inherited `RUST_LOG=warn` cannot silence the sampler logs.
 STEADY_LOG="${RUST_LOG:-info},moq_tokio::jemalloc=info"
@@ -197,13 +253,13 @@ mkfifo "$SOURCE"
 # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
 export_run() {
     exec env "RUST_LOG=$STEADY_LOG" "MALLOC_CONF=$(malloc_conf export)" "$MOQ" --connect "$URL" --connect-version "$VERSION" \
-        --broadcast "$BROADCAST" export ts --passthrough >/dev/null
+        --broadcast "$BROADCAST" export ts ${MODE[@]+"${MODE[@]}"} >/dev/null
 }
 # Opened read-write, which never blocks on a FIFO, so moq is running before the source opens it.
 # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
 import_run() {
     exec env "RUST_LOG=$STEADY_LOG" "MALLOC_CONF=$(malloc_conf import)" "$MOQ" --connect "$URL" --connect-version "$VERSION" \
-        --broadcast "$BROADCAST" import ts --passthrough <>"$SOURCE"
+        --broadcast "$BROADCAST" import ts ${MODE[@]+"${MODE[@]}"} <>"$SOURCE"
 }
 
 # The export waits on the announce, so it starts first and never misses the start.
@@ -212,18 +268,39 @@ EXPORT_PID="$HARNESS_PID"
 harness_spawn import "$HARNESS_RUN/import.log" import_run
 IMPORT_PID="$HARNESS_PID"
 
-# A live source at FPS frames a second, every one an IDR, so the passthrough cuts a group at
-# each. Tiny frames keep the encoder cheap: the group count is what the run measures.
-harness_spawn source "$HARNESS_RUN/source.log" ffmpeg -hide_banner -loglevel warning -nostdin \
-    -re -f lavfi -i "testsrc2=size=160x120:rate=$FPS" -t $((SECONDS_RUN + 30)) \
-    -c:v libx264 -preset ultrafast -tune zerolatency -x264-params keyint=1:min-keyint=1:scenecut=0 -bf 0 -crf 30 \
-    -f mpegts -y "$SOURCE"
+# A live source at FPS frames a second, every one an IDR, so the import cuts a group at each.
+# Tiny frames keep the encoder cheap: the group count is what the run measures. The semantic chain
+# also carries audio, and revise.py turns its PMT and SDT over every REVISION_PERIOD seconds. Its
+# multiplex is CBR, since the export of a VBR one with a group per frame misses a decode deadline
+# about 24 s in (moq-dev/moq#12391).
+VIDEO=(-re -f lavfi -i "testsrc2=size=160x120:rate=$FPS")
+X264=(-c:v libx264 -preset ultrafast -tune zerolatency -bf 0)
+CODECS=("${X264[@]}" -x264-params keyint=1:min-keyint=1:scenecut=0 -crf 30)
+SEMANTIC_CODECS=("${X264[@]}" -x264-params keyint=1:min-keyint=1:scenecut=0:nal-hrd=cbr
+    -b:v 1200k -maxrate 1200k -bufsize 1200k -c:a aac -b:a 64k -muxrate 2000000)
+# shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+source_run() {
+    if [[ -z "$SEMANTIC" ]]; then
+        exec ffmpeg -hide_banner -loglevel warning -nostdin "${VIDEO[@]}" -t $((SECONDS_RUN + 30)) \
+            "${CODECS[@]}" -f mpegts -y "$SOURCE"
+    fi
+    ffmpeg -hide_banner -loglevel warning -nostdin "${VIDEO[@]}" -re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+        -t $((SECONDS_RUN + 30)) "${SEMANTIC_CODECS[@]}" -metadata service_name=steady00 -f mpegts - |
+        python3 "$STEADY_DIR/revise.py" --period "$REVISION_PERIOD" >"$SOURCE"
+}
+harness_spawn source "$HARNESS_RUN/source.log" source_run
 SOURCE_PID="$HARNESS_PID"
 
 # ── sample and judge ────────────────────────────────────────────────────────
 echo "sampling for ${SECONDS_RUN}s at $FPS groups/s, judging after ${WARMUP}s"
 status=0
-python3 "$STEADY_DIR/../lib/growth.py" sample --out "$HARNESS_RUN/samples.jsonl" \
+SAMPLE=()
+JUDGE=(--max "allocated=$((PER_GROUP_ALLOCATED * FPS))")
+if [[ "$ALLOCATOR" == system ]]; then
+    SAMPLE=(--rss-only)
+    JUDGE=(--max "rss=$((PER_GROUP_RSS * FPS))")
+fi
+python3 "$STEADY_DIR/../lib/growth.py" sample --out "$HARNESS_RUN/samples.jsonl" ${SAMPLE[@]+"${SAMPLE[@]}"} \
     --interval "$INTERVAL" --seconds "$SECONDS_RUN" \
     "import=$IMPORT_PID=$HARNESS_RUN/import.log" \
     "relay=$RELAY_PID=$HARNESS_RUN/relay.log" \
@@ -239,7 +316,7 @@ fi
 
 if ((status == 0)); then
     python3 "$STEADY_DIR/../lib/growth.py" judge "$HARNESS_RUN/samples.jsonl" --warmup "$WARMUP" \
-        --max "allocated=$((PER_GROUP_ALLOCATED * FPS))" \
+        "${JUDGE[@]}" \
         --flow import=rchar --flow export=wchar --min-flow "$MIN_FLOW" \
         --min-samples "$MIN_SAMPLES" --report "$HARNESS_RUN/report.json" || status=$?
 fi
