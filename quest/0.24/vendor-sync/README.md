@@ -1,0 +1,81 @@
+# [M] Vendored code has every upstream fix it needs
+
+## Goal
+
+Once per release cycle, before the breaking cut that requires this epic, every library vendored into moq-dev/moq, plus
+the UniFFI generator forks, is compared against its upstream
+from the last checked commit. Useful fixes and features are ported or planned,
+each library records the newest upstream commit checked, and code vendored
+since the last run gets its own child.
+
+## Plan
+
+Decided 2026-10-30 (maintainer). moq vendors upstream code in-tree rather than
+keeping forks in separate repositories, and cargo-deny cannot see an advisory
+in vendored code, so checking upstream is recurring work. One questline covers
+it, with one child per upstream, so the children run in parallel.
+
+Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
+without MoQ moved to moq-dev/kodecs, and each one's child here moved with it
+(moq-dev/kodecs's `quest/m2/upstream-sync.md` owns V4L2, NVIDIA, VA-API and
+libopus; its `quest/m1/kodecs-rtmp-upstream.md` owns rml). The rule below
+still holds for the rest.
+
+Each child, each run:
+
+- Compare upstream's default branch, plus its security advisories, against the
+  last checked commit its Plan names.
+- Port an XS security or correctness fix with its regression test in the
+  child's PR, or record why it does not apply. Plan anything larger, and any
+  upstream feature worth having, with `/quest-plan` as a follow-up. Skip
+  dependency bumps.
+- Record the newest upstream commit checked where the next run will look: an
+  `Upstream` section in the vendored crate's README (or module doc), or the
+  child's Plan for code outside this repository. When a child completes before
+  re-creation, move its checked heads and next-run decisions into this Plan.
+  Step 2 re-creates completed children from those records too.
+
+This README's own work, once every child has merged:
+
+1. Scan the tree for code vendored since the last run: new crates or modules
+   whose README, Cargo description, or module doc says forked, vendored, or
+   ported from an upstream, any `LICENSE`, `PATENTS`, or `Copyright` notice
+   carried from another project, and any new `git` dependency or flake input
+   pointing at a fork. Each one gets a child in the next run, starting from its
+   vendored commit. Code whose upstream is gone or frozen is listed in the
+   README it lives in and gets no child.
+2. Re-create the questline per [Recurring audits](/quest/README.md): `quest rm`
+   this epic and create a fresh one in the next-cycle holding milestone (such
+   as `0.25/vendor-sync/`, never `quest mv`), whose children each require that
+   milestone's `cycle-cut.md` (such as `/quest/0.25/cycle-cut.md`), so the next
+   run becomes ready once that cut rolls the questline into its additive
+   milestone, once per release cycle. Every child keeps its Goal and carries
+   forward its last checked commit and what this run learned (what to check
+   first, what was ruled out).
+3. Drop a child whose code was deleted or whose upstream stopped mattering,
+   saying why in the PR.
+
+Only `/quest-delete` ends the recurrence.
+
+The 2026-12-16 scan (at `16bdba6c52`) found one tree vendored since the
+2026-11-05 scan: `bench/cc-sim/src/vendor/`, copies of moq-noq-proto 1.3.5's
+BBR3 and quinn-proto 0.11.19's BBRv1 changed only to take a seed. They
+reproduce those pinned releases for the benchmark, so they are frozen and get
+no child. Frozen, with no child: moq-tokio's `quic::web` (from moq-dev/noq)
+and `bench/cc-sim/src/vendor/`.
+
+Out of scope: forks moq no longer consumes (moq-dev/quiche, moq-dev/noq,
+kixelated/cros-codecs, kixelated/openh264-rs, kixelated/fflate, and
+kixelated/goog_cc, now in-tree as kongest's `gcc`), the
+`@kixelated/libavjs-webcodecs-polyfill` npm fork js/hang uses (maintainer,
+2026-10-30: its upstream has not changed since 2025-07), `@moq/libav`,
+which builds pinned upstream libav.js, ffmpeg, and opus releases unmodified,
+and crates.io ports such as `sonora` and `symphonia-codec-aac`, which
+cargo-deny sees.
+
+Public API: none expected; a ported fix that changes one says so. Wire: QUIC
+behavior follows quinn's fixes.
+
+## Related
+
+- [Dependency audit](/quest/0.24/audit-deps.md) - covers crates cargo-deny can see

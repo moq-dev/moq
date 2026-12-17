@@ -139,4 +139,3 @@ Only `/quest-delete` ends the recurrence.
 
 - [0.23](/quest/0.23/README.md) - the cycle's breaking milestone (`<v>`) finishes or defers its work
 - [Performance audit](/quest/0.22.x/audit-perf.md) - `main` is no slower than `release` before the cut
-- [Vendor sync](/quest/0.22.x/vendor-sync/README.md) - vendored code has the upstream fixes it needs before the cut
