@@ -3935,9 +3935,8 @@ struct SubStream {
 	end: Option<lite::SubscribeEnd>,
 	/// The refresh join's wanted group, restated in every SUBSCRIBE_UPDATE.
 	wanted: Option<u64>,
-	/// The Range ID next assigned when a newer wanted group was first seen: the live joins below
-	/// it answer before that request goes out.
-	refresh_before: Option<u64>,
+	/// A newer wanted group held until the live joins out when it was first seen are answered.
+	held: Option<HeldRefresh>,
 	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed`].
 	fed_dirty: bool,
 	/// Until the publisher's first response, what the source must still hold: a SUBSCRIBE
@@ -3946,6 +3945,14 @@ struct SubStream {
 	unanswered: Option<crate::model::broadcast::RequestValidity>,
 	/// Holds the session busy for as long as the subscription is open.
 	_working: crate::session::Working,
+}
+
+/// A refresh request a relay holds back: the wanted group it asks for, and the Range ID next
+/// assigned once the update that saw it was edited, below which every live join answers first.
+#[derive(Clone, Copy)]
+struct HeldRefresh {
+	wanted: u64,
+	before: u64,
 }
 
 impl SubStream {
@@ -4198,8 +4205,6 @@ impl SubStream {
 		}
 	}
 
-	/// Whether the live range `id` is the demand's, which alone says where the live feed is:
-	/// neither a fill's nor a probe.
 	/// Whether a live join with a Range ID below `before` still awaits its SUBSCRIBE_START. A
 	/// refresh asked meanwhile can land its fresh group here ahead of that answer, superseding
 	/// the cached group the joiner is owed first. A join already placed needs no answer.
@@ -4210,6 +4215,8 @@ impl SubStream {
 			})
 	}
 
+	/// Whether the live range `id` is the demand's, which alone says where the live feed is:
+	/// neither a fill's nor a probe.
 	fn feeds(&self, id: u64) -> bool {
 		!self.fill_ids.contains(&id) && !self.probe_ids.contains(&id)
 	}
@@ -5646,7 +5653,7 @@ impl Establish {
 			declared: None,
 			end: None,
 			wanted: None,
-			refresh_before: None,
+			held: None,
 			fed_dirty: true,
 			_working: self.session.work().start(),
 		}
@@ -7754,12 +7761,27 @@ impl ServeLoop {
 						}
 						// A new request waits on the live joins out when it was first seen, so the
 						// joiners read the cached group before the fresh one; later joins don't hold it.
-						let held = match self.largest.and(self.demand.peek_asked(waiter)) {
-							Some(wanted) if active.wanted != Some(wanted) => {
-								let before = *active.refresh_before.get_or_insert(active.live.next());
-								active.joining(before)
+						let newer = self.largest.and_then(|largest| {
+							(self.demand.peek_asked(waiter))
+								.filter(|&wanted| wanted > largest && active.wanted != Some(wanted))
+						});
+						// Each request keeps its own cutoff: a new one, or none, replaces the last.
+						let held = match newer {
+							Some(wanted) => {
+								let held = match active.held {
+									Some(held) if held.wanted == wanted => held,
+									_ => HeldRefresh {
+										wanted,
+										before: active.live.next(),
+									},
+								};
+								active.held = Some(held);
+								active.joining(held.before)
 							}
-							_ => false,
+							None => {
+								active.held = None;
+								false
+							}
 						};
 						// Asking marks the refresh sent, so ask only once an update can go out. Once
 						// known, the edge is re-read only when a refresh is asked.
@@ -7774,7 +7796,7 @@ impl ServeLoop {
 								&& wanted > largest
 							{
 								active.wanted = Some(wanted);
-								active.refresh_before = None;
+								active.held = None;
 								let ranges = active.live.unchanged();
 								if let Err(err) = buffer_update(active, ranges) {
 									return Poll::Ready(ServeEnd::GiveBack(err));

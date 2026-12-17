@@ -3353,9 +3353,10 @@ export class Subscriber {
 		// once it lets the request go.
 		const asked = hooks.demandAsked(track.demand());
 		const pending = hooks.demandPending(track.demand());
-		// The Range ID next assigned when a newer wanted group was first seen: the live joins below
-		// it answer before that request goes out, so later joins don't hold it.
-		let refreshBefore: bigint | undefined;
+		// A newer wanted group held back, and the Range ID next assigned once the update that saw it
+		// was edited: the live joins below it answer before that request goes out, so later joins
+		// don't hold it. Each request keeps its own cutoff.
+		let held: { wanted: bigint; before: bigint } | undefined;
 		const edge = hooks.producerLargest(track);
 		while (entry.stream.kind === "reading") {
 			const largest = edge.peek()?.group;
@@ -3365,13 +3366,13 @@ export class Subscriber {
 					? wanted
 					: undefined;
 			const newer = fresh !== undefined && fresh !== sentWanted ? fresh : undefined;
-			if (newer === undefined) refreshBefore = undefined;
+			if (held !== undefined && held.wanted !== newer) held = undefined;
 			// One already sent, or none: reading it settles a request coalesced into it.
-			if (newer === undefined && wanted !== undefined) asked.peek();
+			if (newer === undefined && wanted !== undefined && largest !== undefined) asked.peek();
 			// A new request waits on the live joins out when it was first seen, so the joiners read the
 			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
 			// marks where those joins end, it counts as due.
-			let refresh = refreshBefore !== undefined && joining(entry, refreshBefore) ? undefined : newer;
+			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
 			const current = hooks.requested(track).peek();
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
@@ -3494,8 +3495,8 @@ export class Subscriber {
 				this.#declareFeed(entry);
 				// The joins this update adds answer before a request seen with them goes out.
 				if (newer !== undefined) {
-					refreshBefore ??= entry.live.next();
-					refresh = joining(entry, refreshBefore) ? undefined : newer;
+					held ??= { wanted: newer, before: entry.live.next() };
+					refresh = joining(entry, held.before) ? undefined : newer;
 				}
 			} else {
 				const budget = maxAge(ranges);
@@ -3546,11 +3547,10 @@ export class Subscriber {
 				console.debug(`subscribe update: id=${id} broadcast=${broadcast} track=${track.name}`);
 			}
 			live = update;
+			// The next pass reads the request as sent, only if it is still this one.
 			if (refresh !== undefined) {
-				// Read only now, so the request counts as sent once it went out.
-				asked.peek();
 				sentWanted = refresh;
-				refreshBefore = undefined;
+				held = undefined;
 			}
 			lastSent = { ...current };
 			sentFills = fillGroups;
