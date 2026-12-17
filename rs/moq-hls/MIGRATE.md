@@ -65,6 +65,9 @@ An unhinted publisher measures that interval over its first second or group, so 
 ### HTTP HLS lists includes without starting their media
 
 `Server` follows the root catalog's includes and lists their renditions from their catalogs, on the root catalog's join interval and clock.
+An included media playlist follows group timing for 20 seconds after its last response.
+It can list groups without any frame entries. Its init URL uses the rendition and publisher run so that inline codec parameters can wait for the init download.
+A hop that needs frame lengths or lacks metadata subscriptions can still request payload and start a lazy encoder.
 Each segment download now keeps its included media track subscribed for 5 seconds after the response finishes or is cancelled.
 Playlist reloads keep the catalog available for 30 seconds or the playlist window, whichever is longer, without extending that media hold.
 Listed rows keep their sequence numbers and track identity across a media subscription restart.

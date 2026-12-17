@@ -99,11 +99,15 @@ struct Init {
 impl Init {
 	fn new(bytes: Bytes) -> Self {
 		// 64 bits: the URL only has to tell apart the inits one rendition name ever carries.
-		let hash = rind::digest::digest(&rind::digest::SHA256, &bytes).as_ref()[..8]
+		let hash = Self::hash(&bytes);
+		Self { bytes, hash }
+	}
+
+	fn hash(bytes: &[u8]) -> String {
+		rind::digest::digest(&rind::digest::SHA256, bytes).as_ref()[..8]
 			.iter()
 			.map(|b| format!("{b:02x}"))
-			.collect();
-		Self { bytes, hash }
+			.collect()
 	}
 }
 
@@ -673,8 +677,9 @@ enum Watcher {
 	#[cfg(feature = "server")]
 	Lazy {
 		_owner: Owner,
-		requests: usize,
-		idle: Option<(kio::clock::Instant, Owner)>,
+		playlists: Activity,
+		segments: Activity,
+		payload: Option<Owner>,
 		media: Box<WatchMedia>,
 	},
 	Stopped,
@@ -719,12 +724,47 @@ impl Drop for Built {
 	}
 }
 
-/// Keeps lazy media demanded for the whole response, including its first encode.
+/// The last response of each kind starts its own hold. A reload cannot renew payload demand.
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct Activity {
+	open: usize,
+	idle: Option<(kio::clock::Instant, Owner)>,
+}
+
+#[cfg(feature = "server")]
+impl Activity {
+	fn active(&self) -> bool {
+		self.open != 0 || self.idle.is_some()
+	}
+}
+
+#[cfg(feature = "server")]
+impl Watcher {
+	fn release_idle(&mut self, rendition: &Rendition) {
+		if let Self::Lazy {
+			playlists,
+			segments,
+			payload,
+			..
+		} = self && !segments.active()
+		{
+			payload.take();
+			if !playlists.active() {
+				*self = Self::Idle;
+				rendition.release();
+			}
+		}
+	}
+}
+
+/// Holds the selected feed through the entire response, including a cold fetch.
 #[cfg(feature = "server")]
 pub(crate) struct Demand {
 	rendition: Arc<Rendition>,
 	/// The last segment listed before this request restarted a parked feed.
 	reload: Option<u64>,
+	segment: bool,
 	/// A successful segment response keeps the media cache warm after EOF or cancellation.
 	prewarm: bool,
 }
@@ -765,45 +805,72 @@ impl Drop for Demand {
 	fn drop(&mut self) {
 		let rendition = &self.rendition;
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
-		let Watcher::Lazy { requests, idle, .. } = &mut *watcher else {
+		let Watcher::Lazy {
+			playlists, segments, ..
+		} = &mut *watcher
+		else {
 			return;
 		};
-		*requests -= 1;
-		if self.prewarm && !rendition.claim.read().retired {
-			// Only segment responses renew this hold. In particular, playlist
-			// reloads during playback must not push its deadline back.
-			let deadline = kio::clock::now().saturating_add(crate::server::MEDIA_HOLD);
+		let segment = self.segment;
+		let activity = if segment { segments } else { playlists };
+		activity.open -= 1;
+		if (!segment || self.prewarm) && !rendition.claim.read().retired {
+			let hold = if segment {
+				crate::server::MEDIA_HOLD
+			} else {
+				crate::server::PLAYLIST_HOLD
+			};
+			let deadline = kio::clock::now().saturating_add(hold);
 			let weak = Arc::downgrade(rendition);
 			let mut sleep = Box::pin(kio::clock::sleep_until(deadline));
 			let owner = rendition.fanout.spawn(move |waiter: &kio::Waiter| {
 				ready!(waiter.poll_future(sleep.as_mut()));
 				if let Some(rendition) = weak.upgrade() {
 					let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
-					if let Watcher::Lazy { requests, idle, .. } = &mut *watcher
-						&& idle.as_ref().is_some_and(|(until, _)| *until == deadline)
+					if let Watcher::Lazy {
+						playlists, segments, ..
+					} = &mut *watcher
 					{
-						idle.take();
-						if *requests == 0 {
-							*watcher = Watcher::Idle;
-							rendition.release();
+						let activity = if segment { segments } else { playlists };
+						if activity.idle.as_ref().is_some_and(|(until, _)| *until == deadline) {
+							activity.idle.take();
+							watcher.release_idle(&rendition);
 						}
 					}
 				}
 				Poll::Ready(())
 			});
-			*idle = Some((deadline, owner));
+			activity.idle = Some((deadline, owner));
 		}
-		if *requests != 0 || idle.is_some() {
-			return;
-		}
-		// Drop the reader and every group it holds synchronously, even if the driver is parked.
-		*watcher = Watcher::Idle;
-		rendition.release();
+		watcher.release_idle(rendition);
 	}
 }
 
 #[cfg(feature = "server")]
 impl Rendition {
+	/// Follow the live edge to fill the cache. The segment itself uses its bounded
+	/// group reads, so even a cold fetch never waits for the live edge to catch up.
+	fn warm_payload(self: &Arc<Self>) -> Owner {
+		let weak = Arc::downgrade(self);
+		let mut warm = Box::pin(async move {
+			let track = kio::wait(|waiter| {
+				let Some(rendition) = weak.upgrade() else {
+					return Poll::Ready(None);
+				};
+				let binding = rendition.poll_media(waiter);
+				rendition.media.poll_track(&binding, waiter)
+			})
+			.await;
+			let Some((_, track)) = track else { return };
+			let Ok(_subscriber) = track.unmetered().subscribe(None).await else {
+				return;
+			};
+			std::future::pending::<()>().await;
+		});
+		self.fanout
+			.spawn(move |waiter: &kio::Waiter| waiter.poll_future(warm.as_mut()))
+	}
+
 	fn release(&self) {
 		self.live.set_open(None);
 		let mut handle = self.media.handle.lock().expect("media lock poisoned");
@@ -1093,7 +1160,10 @@ impl Rendition {
 		}
 		let reload = match &mut *watcher {
 			Watcher::Idle if !self.live.finished() => {
-				let reload = self.live.last().or_else(|| self.previous()?.live.last());
+				let reload = self
+					.live
+					.last()
+					.or_else(|| self.previous().filter(|old| self.continues(old))?.live.last());
 				let weak = Arc::downgrade(self);
 				let owner = self.fanout.spawn(move |waiter: &kio::Waiter| {
 					weak.upgrade()
@@ -1101,21 +1171,35 @@ impl Rendition {
 				});
 				*watcher = Watcher::Lazy {
 					_owner: owner,
-					requests: 1,
-					idle: None,
+					playlists: Activity::default(),
+					segments: Activity::default(),
+					payload: None,
 					media: Box::new(WatchMedia::new(self)),
 				};
 				reload
 			}
-			Watcher::Lazy { requests, .. } => {
-				*requests += 1;
-				None
-			}
+			Watcher::Lazy { .. } => None,
 			_ => return None,
 		};
+		let Watcher::Lazy {
+			playlists,
+			segments,
+			payload,
+			..
+		} = &mut *watcher
+		else {
+			unreachable!("started above")
+		};
+		if segment.is_some() {
+			segments.open += 1;
+			payload.get_or_insert_with(|| self.warm_payload());
+		} else {
+			playlists.open += 1;
+		}
 		Some(Demand {
 			rendition: self.clone(),
 			reload,
+			segment: segment.is_some(),
 			prewarm: false,
 		})
 	}
@@ -1493,9 +1577,9 @@ impl Rendition {
 	/// A denied referenced broadcast propagates the underlying authorization error; it is
 	/// not missing media. The HTTP server answers it with 403 and no-store.
 	///
-	/// The playlist names each init segment by a hash of the bytes, so it is also `None` until
-	/// the init of every listed segment is known. An inline-parameter-set codec (no catalog `description`) only learns
-	/// it from media: await [`init`](Self::init) first.
+	/// A regular playlist names each init by a hash of the bytes, so it waits for each mapped init.
+	/// A lazy include names the init by its immutable rendition and publisher run instead.
+	/// Its first init download can then fetch an inline codec's parameter sets from media.
 	///
 	/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
 	/// appended to every child URL (the init map and each segment), so a stock player that does
@@ -1522,8 +1606,8 @@ impl Rendition {
 		// codec builds it only from that segment.
 		let mapped = snapshot.segments.is_empty() || snapshot.segments.iter().any(|s| s.map.is_none());
 		let init = match mapped {
-			true => match self.built_init(&run) {
-				Some(init) => init.hash.clone(),
+			true => match self.map_key(&run) {
+				Some(key) => key,
 				None => return Ok(None),
 			},
 			false => String::new(),
@@ -1532,8 +1616,8 @@ impl Rendition {
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
-	/// listed and the `EXT-X-MAP` init segment it names is built, so a player never loads a
-	/// map that 404s. `None` when the init cannot be built yet.
+	/// listed and the `EXT-X-MAP` URL is known. A lazy include defers any media
+	/// read for the init until the player downloads it.
 	///
 	/// Waits without bound for the first segment; bounding it is the caller's policy. `query`
 	/// propagates exactly as in [`media_playlist`](Self::media_playlist).
@@ -1702,8 +1786,7 @@ impl Rendition {
 			.iter()
 			.map(|(rendition, row)| {
 				// Cached once built, so this is a read for every row after the first.
-				let map = rendition.built_init(&rendition.run());
-				(Some(map.map_or_else(String::new, |init| init.hash.clone())), row)
+				(Some(rendition.map_key(&rendition.run()).unwrap_or_default()), row)
 			})
 			.chain(window.segments.iter().map(|row| (None, row)));
 		let mut previous = None;
@@ -1849,7 +1932,7 @@ impl Rendition {
 	/// The CMAF init segment served at `init.{hash}.mp4`, built on first request and cached.
 	///
 	/// `None` when it cannot be built yet, or `hash` (a [`Resource::Init`](super::Resource::Init)
-	/// hash) names any other bytes, so a URL never serves an init it does not describe.
+	/// hash) names another init. A lazy include keys its init by the rendition and run.
 	///
 	/// For inline-parameter-set codecs (no catalog `description`), the parameter sets are
 	/// resolved by fetching the newest listed segment's first group. A bound track's retained
@@ -1861,6 +1944,24 @@ impl Rendition {
 
 	/// [`init`](Self::init) and its media binding or, while unresolved, its catalog.
 	pub(crate) async fn init_with_sources(&self, hash: &str) -> Result<Option<(Bytes, Sources)>> {
+		if self.media.lazy {
+			let lineage = self.lineage();
+			for rendition in std::iter::once(self).chain(lineage.iter().map(AsRef::as_ref)) {
+				let run = rendition.run();
+				if rendition.map_key(&run).as_deref() != Some(hash) {
+					continue;
+				}
+				rendition.authorize()?;
+				let mut load = LoadInit::default();
+				let init = kio::wait(|waiter| load.poll(rendition, waiter)).await?;
+				let current = rendition.run();
+				if run.epoch != current.epoch || run.generation != current.generation {
+					return Ok(None);
+				}
+				return Ok(init.map(|init| (init.bytes.clone(), rendition.sources())));
+			}
+			return Ok(None);
+		}
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1884,6 +1985,17 @@ impl Rendition {
 	pub(crate) fn poll_latest_init(&self, waiter: &kio::Waiter, load: &mut LoadInit) -> Poll<Result<Option<Bytes>>> {
 		let init = ready!(load.poll(self, waiter))?;
 		Poll::Ready(Ok(init.map(|init| init.bytes.clone())))
+	}
+
+	/// Lazy playlists cannot read a keyframe to discover an inline init. Name
+	/// it by the immutable rendition and publisher run, even after it is built.
+	fn map_key(&self, run: &Run) -> Option<String> {
+		if self.media.lazy {
+			let key = serde_json::to_vec(&(self.tag.as_ref(), run.generation.as_deref()))
+				.expect("a track tag and generation encode as JSON");
+			return Some(Init::hash(&key));
+		}
+		self.built_init(run).map(|init| init.hash.clone())
 	}
 
 	/// `run`'s init if it is already built, or can be without media: an out-of-band codec
@@ -1914,6 +2026,9 @@ impl Rendition {
 	/// The build never holds the rendition itself, and ends when the rendition drops, so
 	/// one stuck on an open group cannot keep a torn-down export's state alive.
 	pub(crate) fn start_init(self: &Arc<Self>) {
+		if self.media.lazy {
+			return;
+		}
 		let Ok(binding) = self.authorize() else {
 			return;
 		};
@@ -2902,6 +3017,9 @@ impl Playlist {
 					ready!(rendition.poll_playable(waiter));
 					// A failed media track may never supply the keyframe an inline init waits for.
 					rendition.check()?;
+					if rendition.media.lazy {
+						return Poll::Ready(rendition.media_playlist_with_sources(query));
+					}
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
@@ -3669,7 +3787,9 @@ impl WatchMedia {
 							match follow.latest.take() {
 								// The live reader already checked every timestamp needed to place it.
 								// A declared end also gives the last sample's end without a fetch.
-								Some((index::Group::Headers(..), _, _)) if end.is_some() => {
+								Some((index::Group::Headers(..), _, _))
+									if end.is_some() || self.rendition.upgrade().is_some_and(|r| r.media.lazy) =>
+								{
 									return follow.finish(&self.rendition, None, end);
 								}
 								None => return follow.finish(&self.rendition, None, None),
@@ -3696,15 +3816,29 @@ impl WatchMedia {
 						}),
 						// A reader joining mid-group has no keyframe or discontinuity to place.
 						index::Group::Headers(group, _) if group.index() != 0 => None,
-						index::Group::Headers(group, format) => match ready!(group.poll_next_header(waiter))? {
-							Some(header) => match format.first(group.start, header) {
+						index::Group::Headers(group, format) => match ready!(group.poll_next_frame(waiter))? {
+							Some(moq_net::meta::Frame {
+								timestamp,
+								size: Some(size),
+							}) => match format.first(group.start, moq_net::frame::Info { timestamp, size }) {
 								index::Start::Placed(first) => first,
 								index::Start::Check(header) => {
 									self.step = Step::Candidate(group.clone(), *format, header);
 									continue;
 								}
 							},
-							None => None,
+							frame => {
+								// A metadata publisher may only know group boundaries. Missing
+								// frame entries say nothing about the corresponding payload.
+								let Some(index::Reader::Headers(reader, ..)) = &self.groups else {
+									unreachable!()
+								};
+								reader.info().timescale.and_then(|scale| {
+									let start = moq_net::Timestamp::new(group.start, scale).ok()?;
+									let newest = frame.map_or(start, |frame| frame.timestamp);
+									Some(First::Media(start, newest, Reach::default(), None, Some(scale)))
+								})
+							}
 						},
 					};
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
@@ -3715,7 +3849,7 @@ impl WatchMedia {
 					}
 				}
 				Step::Candidate(group, format, header) => {
-					let second = match ready!(group.poll_next_header(waiter)) {
+					let second = match ready!(group.poll_next_frame(waiter)) {
 						Ok(second) => second,
 						Err(err) => {
 							let done = follow.unavailable(&self.rendition, group.clone(), *format, *header, err);

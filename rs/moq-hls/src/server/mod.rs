@@ -32,8 +32,8 @@
 //! `{kind}` is `video` or `audio`, so a video and an audio rendition that share a
 //! name address distinct resources. The two `seg/` forms name the same bytes: HLS
 //! playlists address a segment by its number, the DASH manifest by its
-//! `pts` in milliseconds (`$Time$`). `{hash}` is a hash of the init segment's bytes, so a
-//! reconfigured rendition gets a new init URL. A broadcaster given a generation
+//! `pts` in milliseconds (`$Time$`). `{hash}` identifies the init bytes or, for a lazy
+//! include, the immutable rendition and run. A reconfigure gets a new init URL. A broadcaster given a generation
 //! ([`Broadcaster::set_generation`](crate::export::Broadcaster::set_generation))
 //! prefixes every segment file with it (`seg/{generation}.{tag}.{segment}.m4s`), and
 //! refuses segment URLs carrying any other.
@@ -103,6 +103,9 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// polls well inside the window, so one idle past this has no player left to serve: a live
 /// broadcast stops costing its subscriptions, and an ended one's tail goes.
 const IDLE_GRACE: Duration = Duration::from_secs(30);
+
+/// Keep indexing group timing across media playlist reloads.
+pub(crate) const PLAYLIST_HOLD: Duration = Duration::from_secs(20);
 
 /// Keep the selected media track and its path warm between segment downloads.
 pub(crate) const MEDIA_HOLD: Duration = Duration::from_secs(5);

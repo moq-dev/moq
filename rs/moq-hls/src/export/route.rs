@@ -63,7 +63,7 @@ pub enum Resource {
 		kind: Kind,
 		/// The rendition's name, percent-decoded.
 		rendition: String,
-		/// The hash of the init bytes the URL names.
+		/// The init byte hash, or a lazy include’s rendition and run hash.
 		hash: String,
 	},
 	/// `@{token}/{kind}/{rendition}/seg/{segment}.m4s`: a media segment, answered by

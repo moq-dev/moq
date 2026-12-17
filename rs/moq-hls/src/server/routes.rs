@@ -188,10 +188,8 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 		if let Some(demand) = &demand {
 			let _ = kio::clock::timeout(READY_TIMEOUT, demand.replayed()).await;
 		}
-		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
-		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
-		// the rendition is missing while it is still starting. The wait ends with the client's
-		// connection, which drops the demand with it.
+		// A first group can take longer than READY_TIMEOUT. Keep the metadata
+		// request alive until the first row or the client's cancellation.
 		let response = match rendition.playlist_with_sources(query).await {
 			Ok(Some(playlist)) => m3u8(playlist),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
