@@ -502,11 +502,17 @@ impl Pool {
 	/// evictable is left: every live track's newest group stays, as do consumer [`Pin`]s and
 	/// floors (unbudgeted ones only while they fit the new capacity). A resize to the same
 	/// capacity retries what aged since. Only tracks opened while the pool had a capacity
-	/// or an expiry are reached; the rest pay as they write. Takes track locks: call with
-	/// none held.
+	/// or an expiry are reached; the rest pay as they write. Bounding a pool with no expiry
+	/// wakes the drivers collecting it to start sampling recency. Takes track locks: call with none held.
 	pub fn resize(&self, capacity: impl Into<Option<u64>>) {
 		let capacity = capacity.into().unwrap_or(u64::MAX);
-		self.inner.capacity.store(capacity, Ordering::Relaxed);
+		let unbounded = self.inner.capacity.swap(capacity, Ordering::Relaxed) == u64::MAX;
+		// A driver re-reads the capacity after it registers, so it either sees this bound or
+		// is woken here to arm sampling.
+		if unbounded && capacity != u64::MAX && self.expiry().is_none() {
+			let mut drivers = std::mem::take(&mut self.inner.wall.lock().drivers);
+			drivers.wake();
+		}
 		self.reclaim();
 	}
 
@@ -642,8 +648,8 @@ impl Pool {
 	/// Delayed calls extend retention. Shared pools use the latest supplied instant.
 	///
 	/// `None` means both cache policies are disabled and no read waits on a wall-clock
-	/// deadline. After enabling a capacity
-	/// with [`Self::resize`], call this again to resume periodic clock sampling.
+	/// deadline; enabling a capacity with [`Self::resize`] wakes `waiter` to resume
+	/// periodic clock sampling.
 	///
 	/// It also releases reads parked on a wall-clock deadline (a group's successor
 	/// arriving plus the reader's budget), so the returned deadline includes the earliest
@@ -693,6 +699,11 @@ impl Pool {
 			undriven.wake();
 		}
 		let wall = self.release_due(driver);
+		// A resize that bounded the pool after sampling was decided but before `driver`
+		// registered found no driver to wake: collect again at once to arm sampling.
+		if next.is_none() && self.sweep_interval().is_some() {
+			return Some(now);
+		}
 		next.into_iter().chain(wall).min()
 	}
 

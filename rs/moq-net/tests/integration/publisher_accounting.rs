@@ -65,6 +65,9 @@ enum Step {
 	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
+	/// Have the publisher's pool pay what pressure owes now, as a resize to its own capacity
+	/// does, rather than when a reader's first access settles a debt too small for writes to.
+	Reclaim,
 }
 
 struct Case<'a> {
@@ -185,6 +188,10 @@ impl Publisher {
 						}
 					}
 				}));
+			}
+			Step::Reclaim => {
+				let pool = &self.producer.as_ref().ok_or(moq_net::Error::Closed)?.broadcast().pool;
+				pool.resize(pool.capacity());
 			}
 			Step::Expire => {}
 		}
@@ -752,6 +759,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 			Step::Append(2),
 			Step::Append(3),
 			Step::Append(4),
+			Step::Reclaim,
 		],
 		after: &[Step::Finish],
 		early: &["gap 0..4 not found", "group 4"],
