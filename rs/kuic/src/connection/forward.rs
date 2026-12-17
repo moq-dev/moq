@@ -891,6 +891,11 @@ impl Connection {
 		route!(&self.inner, c => c.app_limited())
 	}
 
+	/// Sit the bandwidth probe out until `until`, as a missed attempt does
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		route!(&mut self.inner, c => c.sit_out_bandwidth_probe(until))
+	}
+
 	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
 		route!(&mut self.inner, c => c.bandwidth_probe_credit(now))

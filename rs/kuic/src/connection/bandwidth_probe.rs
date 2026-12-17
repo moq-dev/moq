@@ -339,6 +339,12 @@ impl<R: Route> Conn<R> {
 		self.paths[R::data_path(self)].app_limited
 	}
 
+	/// Sit the probe out until `until`, as a missed attempt does
+	#[cfg(test)]
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		self.bandwidth_probe.resume = Some(until);
+	}
+
 	/// The bytes the probe may send now, its credit earned up to `now` as it would be
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {

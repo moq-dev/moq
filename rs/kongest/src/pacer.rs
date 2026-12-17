@@ -206,8 +206,8 @@ impl Pacer {
             return None;
         }
 
-        // Wait for the whole burst budget to refill.
-        Some(self.release(self.capacity))
+        // Wait for the shortfall only, as the rate path does.
+        Some(self.release(target))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send` when the congestion
@@ -627,8 +627,8 @@ mod tests {
         }
     }
 
-    /// Asking again before the named release, with the same inputs and nothing sent, never
-    /// moves it, and the release lets the send go. A transport's timer armed for it stays put
+    /// Asking again before the named release, with the same inputs and nothing sent, names the
+    /// same release, and the release lets the send go. A transport's timer armed for it stays put
     /// however often the connection is polled meanwhile.
     #[test]
     fn asking_again_keeps_the_release() {
@@ -664,19 +664,51 @@ mod tests {
             for _ in 0..rng.random_range(1..5) {
                 let wait = release.duration_since(asked).as_nanos() as u64;
                 asked = asked.saturating_add(Duration::from_nanos(rng.random_range(0..wait)));
-                match pacer.delay(rtt, bytes, mtu, asked, rate) {
-                    // The window path names when the whole burst budget refills, but lets a
-                    // send go once its own credit has.
-                    None if rate.pacing_rate.is_none() => break,
-                    at => assert_eq!(
-                        at,
-                        Some(release),
-                        "{rate:?} {rtt:?}: asking at {asked:?} moved the release"
-                    ),
-                }
+                assert_eq!(
+                    pacer.delay(rtt, bytes, mtu, asked, rate),
+                    Some(release),
+                    "{rate:?} {rtt:?}: asking at {asked:?} moved the release"
+                );
             }
             assert_eq!(pacer.delay(rtt, bytes, mtu, release, rate), None);
         }
+    }
+
+    /// A rate change mid-refill keeps what the old rate earned, and the release it names
+    /// is when the new rate earns the rest
+    #[test]
+    fn rate_change_mid_refill() {
+        let mtu = 1200;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, start);
+        // Both rates leave a one-datagram bucket, so a capacity change caps nothing.
+        let slow = paced_metrics(window, 60_000);
+        let fast = paced_metrics(window, 120_000);
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, start, slow), None);
+        assert_eq!(pacer.capacity, u64::from(mtu));
+        pacer.on_transmit(mtu);
+
+        // Half the datagram at 60 kB/s takes 10 ms; the other half at 120 kB/s another 5 ms.
+        let half = start.saturating_add(Duration::from_millis(10));
+        assert_eq!(
+            pacer.delay(rtt, u64::from(mtu), mtu, half, slow),
+            Some(start.saturating_add(Duration::from_millis(20)))
+        );
+        let release = half.saturating_add(Duration::from_millis(5));
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, half, fast), Some(release));
+        assert_eq!(
+            pacer.delay(
+                rtt,
+                u64::from(mtu),
+                mtu,
+                half.saturating_add(Duration::from_millis(2)),
+                fast
+            ),
+            Some(release)
+        );
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, release, fast), None);
     }
 
     /// A sender polled far more often than it earns a byte, as a busy connection's driver is,
@@ -836,19 +868,13 @@ mod tests {
             pacer.on_transmit(mtu);
         }
 
+        // The bucket refills the whole budget in this long, at 5/4 of a window per RTT
         let pace_duration = Duration::from_nanos((TARGET_BURST_INTERVAL.as_nanos() * 4 / 5) as u64);
 
-        let actual_delay = pacer
-            .delay(rtt, mtu as u64, mtu, old_instant, unpaced_metrics(window))
-            .expect("Send must be delayed")
-            .duration_since(old_instant);
-
-        let diff = actual_delay.abs_diff(pace_duration);
-
-        // Allow up to 2ns difference due to rounding
-        assert!(
-            diff < Duration::from_nanos(2),
-            "expected ≈ {pace_duration:?}, got {actual_delay:?} (diff {diff:?})"
+        // The send waits for its own datagram's credit, not for the whole budget
+        assert_eq!(
+            pacer.delay(rtt, mtu as u64, mtu, old_instant, unpaced_metrics(window)),
+            Some(old_instant.saturating_add(pace_duration / packet_capacity as u32)),
         );
         // Refill half of the tokens
         assert_eq!(
