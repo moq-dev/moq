@@ -434,6 +434,9 @@ impl MoqBroadcastProducer {
 		&self,
 		f: impl FnOnce(&mut BroadcastProducer) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
+		// Declared before the lock so it drops after: a reader `f` wakes, such as through a catalog
+		// edit, may resume inline and call back into this broadcast.
+		let _hold = kio::hold();
 		let mut guard = self.state.lock().unwrap();
 		let state = guard.open().ok_or(MoqError::Closed)?;
 		state.driver.check()?;
