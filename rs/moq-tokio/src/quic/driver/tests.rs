@@ -1915,8 +1915,8 @@ async fn probe_follows_set_congestion() {
 	let _guard = subscribe();
 	let endpoint = endpoint();
 	let (conn, server) = connect_self(&endpoint).await;
-	// kuic's default, BBR3, probes for bandwidth.
-	let probe = conn.probe().expect("BBR3 probes");
+	// The default, KBR, probes for bandwidth.
+	let probe = conn.probe().expect("KBR probes");
 	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
 	probe.set_target(target);
 

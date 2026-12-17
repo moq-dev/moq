@@ -175,7 +175,8 @@ pub struct Config {
 	/// a peer that asks.
 	pub receive_timestamps: Option<NonZeroU32>,
 
-	/// How to construct each connection's congestion controller, BBRv3 by default
+	/// How to construct each connection's congestion controller, KBR (BBRv3 with an RTT step-down)
+	/// by default
 	pub congestion: Arc<dyn congestion::Factory + Send + Sync>,
 
 	/// The most paths a connection keeps at once, counting the one the handshake ran on, or `None`
@@ -372,7 +373,7 @@ impl Default for Config {
 			ack_frequency: None,
 			receive_timestamps: None,
 
-			congestion: Arc::new(congestion::bbr3::Config::default()),
+			congestion: Arc::new(congestion::bbr3::Config::kbr()),
 			#[cfg(not(test))]
 			max_paths: None,
 			// The suite runs a second time with both ends negotiating multipath (`just rs
