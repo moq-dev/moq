@@ -14,6 +14,7 @@ pub(super) enum Headers {
 	Legacy,
 	Raw,
 	Loc,
+	Timing,
 }
 
 impl Headers {
@@ -23,12 +24,15 @@ impl Headers {
 				// Only avc1 and hvc1 fix geometry out of band. Other codecs need
 				// every keyframe checked before a segment can use the current init.
 				match &config.codec {
+					_ if rendition.media.lazy => {}
 					VideoCodec::H264(h) if !h.in_band => {}
 					VideoCodec::H265(h) if !h.in_band => {}
 					_ => return None,
 				}
-				config.description.as_ref().filter(|d| !d.is_empty())?;
-				rendition.built_init(&rendition.run())?;
+				if !rendition.media.lazy {
+					config.description.as_ref().filter(|d| !d.is_empty())?;
+					rendition.built_init(&rendition.run())?;
+				}
 				&config.container
 			}
 			Config::Audio(config) => &config.container,
@@ -37,6 +41,7 @@ impl Headers {
 			Container::Legacy => Some(Self::Legacy),
 			Container::Raw => Some(Self::Raw),
 			Container::Loc => Some(Self::Loc),
+			_ if rendition.media.lazy => Some(Self::Timing),
 			// A CMAF frame can hold an entire fragment.
 			_ => None,
 		}
@@ -46,7 +51,7 @@ impl Headers {
 	/// never needs a live probe: only the final group's timing uses it.
 	fn candidate(self, header: frame::Info) -> bool {
 		match self {
-			Self::Raw => false,
+			Self::Raw | Self::Timing => false,
 			// Rescaling can move the timestamp across a QUIC varint width boundary.
 			// The decoder also accepts non-minimal encodings.
 			Self::Legacy => matches!(header.size, 1 | 2 | 4 | 8),
@@ -159,7 +164,7 @@ impl Group {
 	) -> Poll<moq_net::Result<Option<Timestamp>>> {
 		match self {
 			Self::Headers(group, _) => group
-				.poll_next_header(waiter)
+				.poll_next_frame(waiter)
 				.map_ok(|header| header.map(|header| header.timestamp)),
 			Self::Payload(group) => loop {
 				let Some(frame) = ready!(group.poll_read_frame(waiter))? else {

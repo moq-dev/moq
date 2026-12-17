@@ -24,7 +24,7 @@
 //! A playlist can list segments from metadata alone. Only cached media remains available,
 //! so a listed segment missing from the cache answers 404 with `Cache-Control: no-store`.
 //! The server follows a broadcast while requested or held by [`Server::broadcaster`]. Once no
-//! request is served from it for the playlist window plus a grace period, its subscriptions end,
+//! request is served from it for the longer of the playlist window and 30 seconds, its subscriptions end,
 //! live or not, and the next request follows it afresh.
 //! A refused request answers a short plain-text reason, such as `publisher identity not live`
 //! for a URL whose identity no longer serves, on which a player reloads the master.
@@ -32,8 +32,8 @@
 //! `{kind}` is `video` or `audio`, so a video and an audio rendition that share a
 //! name address distinct resources. The two `seg/` forms name the same bytes: HLS
 //! playlists address a segment by its number, the DASH manifest by its
-//! `pts` in milliseconds (`$Time$`). `{hash}` is a hash of the init segment's bytes, so a
-//! reconfigured rendition gets a new init URL. A broadcaster given a generation
+//! `pts` in milliseconds (`$Time$`). `{hash}` identifies the init bytes or, for a lazy
+//! include, the immutable rendition and run. A reconfigure gets a new init URL. A broadcaster given a generation
 //! ([`Broadcaster::set_generation`](crate::export::Broadcaster::set_generation))
 //! prefixes every segment file with it (`seg/{generation}.{tag}.{segment}.m4s`), and
 //! refuses segment URLs carrying any other.
@@ -85,7 +85,6 @@ pub use routes::{READY_TIMEOUT, Request};
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -100,10 +99,16 @@ use crate::export::{self, Broadcaster, Driver};
 /// dynamic route may never do so.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long past the playlist window a broadcast with no request stays followed. Every player
+/// Minimum time a broadcast with no request stays followed. Every player
 /// polls well inside the window, so one idle past this has no player left to serve: a live
 /// broadcast stops costing its subscriptions, and an ended one's tail goes.
 const IDLE_GRACE: Duration = Duration::from_secs(30);
+
+/// Keep indexing group timing across media playlist reloads.
+pub(crate) const PLAYLIST_HOLD: Duration = Duration::from_secs(20);
+
+/// Keep the selected media track and its path warm between segment downloads.
+pub(crate) const MEDIA_HOLD: Duration = Duration::from_secs(5);
 
 /// How a [`Server`] serves.
 #[derive(Clone, Debug, Default)]
@@ -171,8 +176,10 @@ struct Identities {
 	/// Every identity a listed URL still names, the current one included. A replaced
 	/// identity stays until its broadcast closes so its listed URLs still address the same stream.
 	by_id: HashMap<Arc<str>, Broadcaster>,
-	/// When the path was last used: first followed, or since, a lease that served something dropped.
+	/// When the path was first followed, or last used for a playlist or recording.
 	used: Instant,
+	/// A segment download can keep the path alive for its shorter cache hold.
+	warm_until: Instant,
 }
 
 /// Who serves a followed path now, as its follower last saw.
@@ -201,14 +208,23 @@ struct Lease {
 	followed: Weak<Followed>,
 	/// Whether it served something: only then does dropping it count as a use of the path, so a
 	/// refused request never keeps a tail lingering.
-	served: AtomicBool,
+	served: OnceLock<Use>,
+}
+
+enum Use {
+	Playlist,
+	Segment,
 }
 
 impl Drop for Lease {
 	fn drop(&mut self) {
 		if let Some(followed) = self.followed.upgrade() {
-			if self.served.load(Ordering::Relaxed) {
-				followed.touch();
+			if let Some(usage) = self.served.get() {
+				let mut identities = followed.identities.lock().unwrap();
+				match usage {
+					Use::Playlist => identities.used = kio::clock::now(),
+					Use::Segment => identities.warm_until = kio::clock::now().saturating_add(MEDIA_HOLD),
+				}
 			}
 			if let Ok(mut leases) = followed.leases.write() {
 				*leases -= 1;
@@ -244,15 +260,20 @@ impl Visit {
 	/// Count this lookup as a use of its path, which keeps the path followed for a linger after
 	/// its lease drops.
 	fn used(self) -> Broadcaster {
-		self.lease.served.store(true, Ordering::Relaxed);
+		self.lease.served.get_or_init(|| Use::Playlist);
 		self.broadcaster
+	}
+
+	/// A segment keeps the path only for its cache hold, even on a slow response.
+	fn segment(&self) {
+		self.lease.served.get_or_init(|| Use::Segment);
 	}
 
 	/// `response`, counting this lookup as a use of its path only if it succeeded: a refusal, or a
 	/// request abandoned before answering, never keeps a tail lingering.
 	pub(crate) fn answer(&self, response: axum::response::Response) -> axum::response::Response {
 		if response.status().is_success() {
-			self.lease.served.store(true, Ordering::Relaxed);
+			self.lease.served.get_or_init(|| Use::Playlist);
 		}
 		response
 	}
@@ -267,6 +288,7 @@ impl Followed {
 				serving: Serving::Current,
 				by_id,
 				used: kio::clock::now(),
+				warm_until: kio::clock::now(),
 			}),
 			leases: kio::Producer::new(0),
 			task: OnceLock::new(),
@@ -315,13 +337,9 @@ impl Followed {
 		Ok(Some((identity.clone(), serves && !identity.is_closed())))
 	}
 
-	/// Note a use of the path, which keeps it followed for another linger.
-	fn touch(&self) {
-		self.identities.lock().unwrap().used = kio::clock::now();
-	}
-
 	fn idle_deadline(&self, linger: Duration) -> Instant {
-		self.identities.lock().unwrap().used.saturating_add(linger)
+		let identities = self.identities.lock().unwrap();
+		identities.used.saturating_add(linger).max(identities.warm_until)
 	}
 
 	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
@@ -333,7 +351,7 @@ impl Followed {
 			followed: self.clone(),
 			lease: Arc::new(Lease {
 				followed: Arc::downgrade(self),
-				served: AtomicBool::new(false),
+				served: OnceLock::new(),
 			}),
 		}
 	}
@@ -582,7 +600,7 @@ impl Server {
 		}
 		let leased = followed.lease();
 
-		let linger = self.inner.config.export.window + IDLE_GRACE;
+		let linger = self.inner.config.export.window.max(IDLE_GRACE);
 		let follow = Follow {
 			inner: Arc::downgrade(&self.inner),
 			name: name.to_string(),
@@ -1209,7 +1227,7 @@ mod tests {
 
 	/// How long a path stays followed without a request, and a little more.
 	fn linger() -> Duration {
-		crate::export::Config::default().window + IDLE_GRACE + Duration::from_secs(1)
+		IDLE_GRACE + Duration::from_secs(1)
 	}
 
 	/// A live broadcast nobody requests stops being followed after a linger, releasing its

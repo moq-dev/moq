@@ -278,7 +278,7 @@ impl Standby {
 		let evidence = &mut self.evidence;
 		// Whether `group` may still report more, having reported every header it had ready.
 		let mut drain = |group: &mut meta::Group| loop {
-			match group.poll_next_header(waiter) {
+			match group.poll_next_frame(waiter) {
 				Poll::Ready(Ok(Some(_))) => evidence.report(copy, group.start, group.index().saturating_sub(1), now),
 				Poll::Ready(Ok(None) | Err(_)) => return false,
 				Poll::Pending => return true,

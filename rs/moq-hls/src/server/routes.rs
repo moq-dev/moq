@@ -182,12 +182,14 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 }
 
 async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
-	let demand = rendition.demand();
 	if rendition.is_lazy() {
-		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
-		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
-		// the rendition is missing while it is still starting. The wait ends with the client's
-		// connection, which drops the demand with it.
+		let demand = rendition.demand(None);
+		// An idle source may have nothing to replay. Its retained playlist is still servable.
+		if let Some(demand) = &demand {
+			let _ = kio::clock::timeout(READY_TIMEOUT, demand.replayed()).await;
+		}
+		// A first group can take longer than READY_TIMEOUT. Keep the metadata
+		// request alive until the first row or the client's cancellation.
 		let response = match rendition.playlist_with_sources(query).await {
 			Ok(Some(playlist)) => m3u8(playlist),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
@@ -204,22 +206,16 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let (_visit, rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	let demand = rendition.demand();
-	let response = media_result(
+	// The init comes from the catalog or a listed group. Neither needs the live feed.
+	media_result(
 		rendition.init_with_sources(hash).await,
 		server,
 		"init segment not available",
-	);
-	let response = visit.answer(response);
-	if rendition.is_lazy() {
-		demanded(response, demand)
-	} else {
-		response
-	}
+	)
 }
 
 async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<super::Range>) -> Response {
@@ -234,7 +230,7 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	let demand = rendition.demand();
+	let mut demand = rendition.demand(Some(id));
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
 	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
@@ -242,17 +238,21 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 		None => whole(server, &rendition, id).await,
 		Some(range) => ranged(server, &rendition, id, range).await,
 	};
-	let response = match response {
-		Ok(Served::Bytes(response)) => visit.answer(response),
-		Ok(Served::Streaming(stream)) => {
-			let response = visit.answer(stream.response(server));
-			// The path stays followed while the segment streams.
-			return held(response, Some(visit), rendition.is_lazy().then_some(demand));
-		}
-		Err(response) => visit.answer(response),
+	let (response, streaming) = match response {
+		Ok(Served::Bytes(response)) => (response, false),
+		Ok(Served::Streaming(stream)) => (stream.response(server), true),
+		Err(response) => return response,
 	};
-	if rendition.is_lazy() {
-		demanded(response, demand)
+	if !response.status().is_success() {
+		return response;
+	}
+	if let Some(demand) = &mut demand {
+		demand.prewarm();
+	}
+	visit.segment();
+	if streaming || demand.is_some() {
+		// Keep the path followed through the stream or the lazy cache fill.
+		held(response, Some(visit), demand)
 	} else {
 		response
 	}
@@ -433,20 +433,23 @@ fn held(response: Response, visit: Option<Visit>, demand: Option<crate::export::
 		parts,
 		axum::body::Body::new(Demanded {
 			body,
-			_demand: demand,
+			demand,
 			_visit: visit,
 		}),
 	)
 }
 
 /// Retain demand through the HTTP body's lifetime, including backpressure from a slow player.
-fn demanded(response: Response, demand: crate::export::Demand) -> Response {
-	held(response, None, Some(demand))
+fn demanded(response: Response, demand: Option<crate::export::Demand>) -> Response {
+	if demand.is_none() {
+		return response;
+	}
+	held(response, None, demand)
 }
 
 struct Demanded {
 	body: axum::body::Body,
-	_demand: Option<crate::export::Demand>,
+	demand: Option<crate::export::Demand>,
 	_visit: Option<Visit>,
 }
 
@@ -457,7 +460,11 @@ impl http_body::Body for Demanded {
 		mut self: Pin<&mut Self>,
 		cx: &mut Context<'_>,
 	) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
-		Pin::new(&mut self.body).poll_frame(cx)
+		let frame = Pin::new(&mut self.body).poll_frame(cx);
+		if self.body.is_end_stream() || matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+			self.demand.take();
+		}
+		frame
 	}
 	fn is_end_stream(&self) -> bool {
 		self.body.is_end_stream()
@@ -848,7 +855,7 @@ mod tests {
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, &playlist, ".0.m4s").await;
 		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
-		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
+		let half = super::super::IDLE_GRACE / 2;
 
 		for _ in 0..4 {
 			kio::clock::sleep(half).await;

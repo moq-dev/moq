@@ -25,14 +25,21 @@ pub enum Version {
 	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges.
 	Lite07,
 	/// Lite-08, still work in progress: advertised over ALPN as `moq-lite-08-wip` and
-	/// only when a caller names it, so the default version sets leave it out. Its wire
-	/// is lite-07's so far.
+	/// only when a caller names it. Metadata frames carry timestamps without lengths.
 	Lite08,
 }
 
 // Feature predicates list the old versions explicitly, so a future version falls
 // forward to the newest behavior.
 impl Version {
+	pub(crate) fn meta_format(self) -> Option<crate::meta::Format> {
+		match self {
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06 => None,
+			Self::Lite07 => Some(crate::meta::Format::Sizes),
+			_ => Some(crate::meta::Format::Times),
+		}
+	}
+
 	/// Whether SETUP recognizes the Implementation parameter.
 	pub(crate) fn has_implementation(self) -> bool {
 		!matches!(
@@ -365,10 +372,7 @@ impl Version {
 	/// Whether SUBSCRIBE carries a `Meta` byte, and a metadata subscription's FRAMEs their
 	/// header alone. Added in lite-07; an earlier subscription always carries the payload.
 	pub(crate) fn has_meta(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
+		self.meta_format().is_some()
 	}
 
 	/// The timescale the wire carries for a track with `timescale`, or `None` when its

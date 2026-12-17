@@ -509,6 +509,39 @@ impl Producer {
 		}
 	}
 
+	/// After the track's max age past a known successor, a segment containing
+	/// any earlier group cannot be fetched whole. Return the last expired slot.
+	#[cfg(feature = "server")]
+	pub fn expire_before(&self, newest: u64) -> Option<u64> {
+		let mut state = self.state.write().ok()?;
+		if !state.live() {
+			return None;
+		}
+		let mut last = None;
+		while state
+			.rows
+			.front()
+			.is_some_and(|row| row.groups.first().is_none_or(|first| first < newest))
+		{
+			let row = state.rows.pop_front().expect("front above");
+			if !row.stop {
+				state.media_count -= 1;
+				state.media_duration -= row.duration;
+			}
+			state.sequence = row.segment + 1;
+			last = Some(row.segment);
+		}
+		if last.is_some() {
+			state.lost_before = state.produced - state.rows.len() as u64;
+		}
+		last
+	}
+
+	/// The last published slot, including gaps. A fresh live join may replay earlier groups.
+	pub fn last(&self) -> Option<u64> {
+		self.state.read().rows.back().map(|row| row.segment)
+	}
+
 	/// The row of segment `segment` numbered by the track tagged `tag`, or `None` if it
 	/// isn't in the window.
 	pub fn row(&self, tag: &str, segment: u64) -> Option<Row> {
@@ -627,6 +660,20 @@ impl Producer {
 			Poll::Ready(_) => Poll::Ready(()),
 			Poll::Pending => Poll::Pending,
 		}
+	}
+
+	/// An open segment is addressable by part requests, but does not advance a playlist.
+	#[cfg(feature = "server")]
+	pub fn poll_advanced(&self, waiter: &kio::Waiter, last: u64) -> Poll<()> {
+		self.state
+			.poll_ref(waiter, |state| {
+				if !state.live() || state.rows.back().is_some_and(|row| row.segment > last) {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			})
+			.map(|_| ())
 	}
 
 	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists

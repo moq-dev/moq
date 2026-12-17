@@ -1270,7 +1270,7 @@ impl Front {
 	/// track has a payload subscription, so a relay whose only reader of the track is a
 	/// downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
-		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
+		if !self.standby || name.meta.is_some() || !track.wanted || track.ended.is_some() || self.serving_closing {
 			return None;
 		}
 		let serving = self.serving_route()?;

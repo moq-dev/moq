@@ -120,6 +120,7 @@ import {
 	hasRoutes,
 	hasTrackStream,
 	keepsSubscribeOpen,
+	metaFormat,
 	resolvesStart,
 	Version,
 	waitsForSubscriberFin,
@@ -141,8 +142,8 @@ function zigzag(delta: bigint): bigint {
 
 // The track a SUBSCRIBE reads: a metadata subscription reads the copy kept apart for it where the
 // broadcast keeps one, so no payload crosses a hop for it.
-function subscribed(front: broadcast.Consumer, msg: Subscribe): track.Consumer {
-	return msg.meta ? trackMetaOf(msg.track, front) : front.track(msg.track);
+function subscribed(front: broadcast.Consumer, msg: Subscribe, version: Version): track.Consumer {
+	return msg.meta ? trackMetaOf(msg.track, front, metaFormat(version) === "sizes") : front.track(msg.track);
 }
 
 /**
@@ -157,19 +158,22 @@ export function frameHeader(
 	version: StreamVersion,
 	delta: bigint | undefined,
 	inflated: number | undefined,
-	size: number,
+	size: number | undefined,
 	lengthFirst: boolean,
 	implicit: boolean,
 ) {
 	const parts: Uint8Array[] = [];
-	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
+	if (lengthFirst) parts.push(encodeVarint(size === undefined ? 1 : size + 1, version));
 	if (delta !== undefined) {
 		// Lite-07 carries unsigned deltas and places frame 0 at the group's start.
 		if (lengthFirst && (delta < 0n || (implicit && delta !== 0n))) throw new TimestampMismatch();
 		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
-	if (!lengthFirst) parts.push(encodeVarint(size, version));
+	if (!lengthFirst) {
+		if (size === undefined) throw new Error("missing frame length");
+		parts.push(encodeVarint(size, version));
+	}
 	return concat(parts);
 }
 
@@ -1366,7 +1370,7 @@ export class Publisher {
 			return;
 		}
 
-		const consumer = subscribed(front, msg);
+		const consumer = subscribed(front, msg, this.version);
 		// The live joins already placed, which start where they were placed.
 		const absent = legacyStart(this.version, msg.maxDelay);
 		const placed = requestedPlaced(msg, absent);
@@ -3413,7 +3417,14 @@ export class Publisher {
 				}
 
 				const header = options.meta
-					? frameHeader(stream.version, delta, undefined, read.inflated ?? readSize(read), true, implicit)
+					? frameHeader(
+							stream.version,
+							delta,
+							undefined,
+							metaFormat(this.version) === "times" ? undefined : (read.inflated ?? readSize(read)),
+							true,
+							implicit,
+						)
 					: frameHeader(
 							stream.version,
 							delta,
@@ -3435,7 +3446,12 @@ export class Publisher {
 
 			// Lite-07 ends a finished group with GROUP_END, after one frame at least on a stream from
 			// frame 0, since a group starts at its first frame.
-			const end = hasGroupEnd(this.version) && whole && !(implicit && startFrame === 0) ? group.end : undefined;
+			const end =
+				hasGroupEnd(this.version) &&
+				whole &&
+				(!implicit || startFrame !== 0 || (options.meta && metaFormat(this.version) === "times"))
+					? group.end
+					: undefined;
 			if (end !== undefined) {
 				options.ended?.(end);
 				spanEnd = end;

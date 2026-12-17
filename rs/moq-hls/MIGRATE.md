@@ -65,7 +65,12 @@ An unhinted publisher measures that interval over its first second or group, so 
 ### HTTP HLS lists includes without starting their media
 
 `Server` follows the root catalog's includes and lists their renditions from their catalogs, on the root catalog's join interval and clock.
-Include media starts only when requested and stops once responses finish and it idles for the longer of three target durations and the playlist window plus one target duration.
+An included media playlist follows group timing for 20 seconds after its last response.
+It can list groups without any frame entries. Its init URL uses the rendition and publisher run so that inline codec parameters can wait for the init download.
+A hop that needs frame lengths or lacks metadata subscriptions can still request payload and start a lazy encoder.
+Each segment download now keeps its included media track subscribed for 5 seconds after the response finishes or is cancelled.
+Playlist reloads keep the catalog available for 30 seconds or the playlist window, whichever is longer, without extending that media hold.
+Listed rows keep their sequence numbers and track identity across a media subscription restart.
 Their URLs carry both identity tokens:
 `@{token}/include/{id}/{kind}/{rendition}/@{include-token}/...`.
 `export::Route::include` (an `Option<export::Include { id, token }>`) identifies that include; the `Resource`'s `token` still names the parent broadcast's identity.

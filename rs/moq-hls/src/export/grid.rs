@@ -481,6 +481,16 @@ impl Grid {
 		}
 	}
 
+	/// The missing slots between two whole segments, including across a fresh live join.
+	pub fn gaps(&self, before: u64, segment: u64, pts: Timestamp) -> impl Iterator<Item = Slot> {
+		let first = (before + 1).max(segment.saturating_sub(self.max_gaps));
+		(first..segment).map(move |gap| Slot::Gap {
+			segment: gap,
+			pts: self.line(gap),
+			end: self.boundary(gap + 1, segment, pts),
+		})
+	}
+
 	/// Place `group` in `segment`, completing the open segment and the gaps before it when it is a
 	/// later one.
 	fn place(&mut self, group: Group, segment: u64, out: &mut Vec<Slot>) {
@@ -515,14 +525,7 @@ impl Grid {
 			},
 		};
 		if let Some(before) = before {
-			let first = (before + 1).max(segment.saturating_sub(self.max_gaps));
-			for gap in first..segment {
-				out.push(Slot::Gap {
-					segment: gap,
-					pts: self.line(gap),
-					end: self.boundary(gap + 1, segment, group.pts),
-				});
-			}
+			out.extend(self.gaps(before, segment, group.pts));
 		}
 		// Seen first, it starts its segment only if it starts at or before the line, since a group
 		// starting after the line may follow earlier ones of the same segment.

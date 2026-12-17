@@ -517,13 +517,12 @@ impl Fanout {
 	fn cut(&self) {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
 		feed.cut = true;
-		feed.targets.retain(|target| {
-			let Some(rendition) = target.upgrade() else {
-				return false;
-			};
+		// A lazy watcher stamps this feed while holding its lock. Cut outside the feed lock.
+		let targets = feed.targets.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+		drop(feed);
+		for rendition in targets {
 			rendition.cut();
-			true
-		});
+		}
 	}
 
 	/// Fail every window with `err`, so no playlist reads as finished.
