@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- rustls-platform-verifier's config: revocation checks fetch CRLs over cleartext. -->
-    <application android:networkSecurityConfig="@xml/network_security_config">
+    <application>
         <!-- Initializes the platform TLS verifier before the app's own providers
              (default initOrder 0) and Application.onCreate run. -->
         <provider

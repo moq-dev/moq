@@ -52,41 +52,17 @@ if (androidEnabled) {
     apply(plugin = "com.android.library")
 }
 
-// rustls-platform-verifier's Android component: CertificateVerifier, which its Rust half loads
-// over JNI during each handshake, and a network security config that lets revocation checks
-// fetch CRLs over cleartext (without it, Android reports Let's Encrypt certificates revoked).
-// Folded into this AAR rather than depended on, since it is published only to a GitHub-hosted
-// repository consumers would otherwise have to add. Its version must match the Rust crate's,
-// so it comes from the Cargo.lock that built libmoq_ffi.so.
-val rustlsPlatformVerifierVersion =
-    providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.lock")).asText.map {
-        lock ->
-        Regex("name = \"rustls-platform-verifier-android\"\nversion = \"([^\"]+)\"")
-            .find(lock)
-            ?.groupValues
-            ?.get(1) ?: error("rustls-platform-verifier-android not found in Cargo.lock")
-    }
-val rustlsPlatformVerifier =
-    configurations.create("rustlsPlatformVerifier") {
-        isCanBeConsumed = false
-        isTransitive = false
-    }
-
-dependencies {
-    rustlsPlatformVerifier(
-        rustlsPlatformVerifierVersion.map { "org.rustls:rustls-platform-verifier:$it@aar" }
-    )
+// rustls-platform-verifier's Android component: the CertificateVerifier its Rust half loads over
+// JNI during each handshake, and a network security config that lets revocation checks fetch CRLs
+// over cleartext. Upstream publishes it only to its own repository (settings.gradle.kts), and its
+// version must match the crate's, so it comes from the Cargo.lock that built libmoq_ffi.so.
+fun rustlsPlatformVerifierVersion(): String {
+    val lock = providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.lock"))
+    return Regex("name = \"rustls-platform-verifier-android\"\nversion = \"([^\"]+)\"")
+        .find(lock.asText.get())
+        ?.groupValues
+        ?.get(1) ?: error("rustls-platform-verifier-android not found in Cargo.lock")
 }
-
-val rustlsPlatformVerifierDir = layout.buildDirectory.dir("rustls-platform-verifier")
-val extractRustlsPlatformVerifier =
-    tasks.register<Sync>("extractRustlsPlatformVerifier") {
-        from(rustlsPlatformVerifier.elements.map { aar -> aar.map { zipTree(it) } }) {
-            include("classes.jar", "res/**")
-            rename("classes.jar", "rustls-platform-verifier.jar")
-        }
-        into(rustlsPlatformVerifierDir)
-    }
 
 kotlin {
     jvm()
@@ -142,14 +118,8 @@ kotlin {
                 dependsOn(jvmAndAndroidMain)
                 dependencies {
                     implementation("net.java.dev.jna:jna:5.19.1@aar")
-                    // AGP packs a local jar into the AAR's libs/.
                     implementation(
-                        files(
-                                rustlsPlatformVerifierDir.map {
-                                    it.file("rustls-platform-verifier.jar")
-                                }
-                            )
-                            .builtBy(extractRustlsPlatformVerifier)
+                        "org.rustls:rustls-platform-verifier:${rustlsPlatformVerifierVersion()}"
                     )
                 }
             }
@@ -185,16 +155,9 @@ if (androidEnabled) {
         // MoqInitProvider's JNI method and the verifier classes, which only native code calls.
         defaultConfig.consumerProguardFiles("consumer-rules.pro")
         sourceSets.getByName("main").jniLibs.directories.add("src/androidMain/jniLibs")
-        // The verifier's network security config, which the manifest names.
-        sourceSets
-            .getByName("main")
-            .res
-            .directories
-            .add(rustlsPlatformVerifierDir.get().dir("res").asFile.path)
         // sh/kt/package.sh stages the Opus (kodecs-opus) notice here for the AAR's classes.jar.
         sourceSets.getByName("main").resources.directories.add("src/androidMain/resources")
     }
-    tasks.named("preBuild") { dependsOn(extractRustlsPlatformVerifier) }
 }
 
 mavenPublishing {

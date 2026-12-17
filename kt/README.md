@@ -15,10 +15,18 @@ Both publish to the Maven repository at `https://maven.moq.dev`. Releases throug
 
 ```kotlin ignore
 // settings.gradle.kts. A build.gradle.kts with its own `repositories` block
-// overrides this list by default, so add maven.moq.dev to that block instead.
+// overrides this list by default, so add these to that block instead.
 dependencyResolutionManagement {
     repositories {
         maven("https://maven.moq.dev")
+        // Android only: rustls-platform-verifier's Android component, published only here.
+        exclusiveContent {
+            forRepository {
+                maven("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+            }
+            filter { includeModule("org.rustls", "rustls-platform-verifier") }
+        }
+        google()
         mavenCentral()
     }
 }
@@ -32,7 +40,7 @@ dependencies {
 
 The wrapper's POM declares `dev.moq:moq-ffi:[0.4.3,0.5)`, so Gradle resolves the latest `0.4.x` bindings automatically. Pin `dev.moq:moq-ffi` yourself if you need a reproducible bindings version.
 
-On Android, TLS verifies against the device's trust store with no setup: the AAR's manifest registers a `ContentProvider` that hands the application `Context` to the native library at startup. Its manifest also sets `android:networkSecurityConfig` to rustls-platform-verifier's config, which lets revocation checks fetch certificate revocation lists over cleartext. An app with its own config gets a manifest merge conflict; keep yours with `tools:replace="android:networkSecurityConfig"` and permit cleartext to your servers' CRL hosts, or Android reports their certificates revoked.
+On Android, TLS verifies against the device's trust store with no setup: the AAR's manifest registers a `ContentProvider` that hands the application `Context` to the native library at startup. Verification runs through `org.rustls:rustls-platform-verifier`, whose manifest sets `android:networkSecurityConfig` to a config permitting cleartext to the certificate authorities' revocation list hosts, since Android reports a certificate revoked when it cannot fetch the CRL (Let's Encrypt publishes them only over HTTP). An app with its own config gets a manifest merge conflict: keep yours with `tools:replace="android:networkSecurityConfig"` and permit cleartext to your servers' CRL hosts.
 
 ## Quick start
 
