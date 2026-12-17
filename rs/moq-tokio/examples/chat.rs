@@ -78,10 +78,13 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
 	tracing::info!("wrote foobarbaz");
 
-	// Sleep before exiting and closing the broadcast.
+	// No more messages: finish the track so readers see its end rather than an abort.
+	let _finished = track.finish()?;
+
+	// Keep serving the finished track for late readers.
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
-	// End the broadcast. Dropping the route withdraws it; closing ends it for good.
+	// Take the broadcast offline. Dropping the route withdraws it too.
 	route.broadcast().close();
 
 	Ok(())

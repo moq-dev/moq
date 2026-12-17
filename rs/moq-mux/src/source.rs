@@ -348,7 +348,6 @@ impl Source {
 				following: Mutex::new(following),
 				closing: Mutex::default(),
 			})),
-			sibling: *path != self.path,
 		}
 	}
 
@@ -521,8 +520,6 @@ impl Source {
 #[derive(Clone)]
 pub struct Binding {
 	bound: Bound,
-	/// The reference names another broadcast than the catalog's.
-	sibling: bool,
 }
 
 #[derive(Clone)]
@@ -577,13 +574,7 @@ impl Binding {
 	pub fn new(broadcast: moq_net::broadcast::Consumer) -> Self {
 		Self {
 			bound: Bound::Ready(broadcast),
-			sibling: false,
 		}
-	}
-
-	/// Whether the reference names another broadcast than the catalog's.
-	pub(crate) fn sibling(&self) -> bool {
-		self.sibling
 	}
 
 	/// The bound broadcast, once the origin answers.

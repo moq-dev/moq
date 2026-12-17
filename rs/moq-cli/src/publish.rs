@@ -748,6 +748,8 @@ async fn capture(
 ) -> anyhow::Result<()> {
 	drop(gate);
 	let has_video = video.is_some();
+	// Kept to end the content once the devices stop: the encoders finish their own tracks.
+	let mut ending = catalog.clone();
 	// Each enabled medium publishes its own track onto the shared
 	// broadcast + catalog. Both stamp frames on the catalog's
 	// advertised clock, so HLS/DASH wall times match the mapping on
@@ -808,11 +810,13 @@ async fn capture(
 		},
 		None => capture.await,
 	};
-	// A failed capture drops the report unfinished.
-	if let (Ok(()), Some(mut report)) = (&result, report) {
+	// A failed capture drops the report and catalog unfinished.
+	result?;
+	if let Some(mut report) = report {
 		report.finish();
 	}
-	result
+	ending.finish()?;
+	Ok(())
 }
 
 /// Publish the captured audio, reopening the device and its track when the capture fails

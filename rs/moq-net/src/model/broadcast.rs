@@ -671,7 +671,11 @@ impl Producer {
 		}
 	}
 
-	/// End the broadcast for good, whether or not other clones are still alive.
+	/// Take the broadcast offline for good, whether or not other clones are still alive.
+	///
+	/// This ends no content: a broadcast has no finished state. To end it cleanly,
+	/// [finish](track::Producer::finish) each track first, so its readers drain to its end; a
+	/// track still open when its producer drops aborts for its readers instead.
 	///
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
 	/// with [`Error::Closed`]. Tracks already handed out carry on until their producers
@@ -740,7 +744,7 @@ impl Alive {
 		})
 	}
 
-	/// End the broadcast. See [`Producer::close`].
+	/// Take the broadcast offline. See [`Producer::close`].
 	fn close(&self) {
 		{
 			// A rejected route can wake a reader that looks up another track inline.

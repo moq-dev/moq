@@ -594,7 +594,14 @@ export class Producer {
 		return trackOf(name, this);
 	}
 
-	/** End the broadcast for good: serve no new tracks. Idempotent. */
+	/**
+	 * Take the broadcast offline for good: serve no new tracks. Idempotent.
+	 *
+	 * This ends no content: a broadcast has no finished state. To end it cleanly,
+	 * {@link track.Producer.finish | finish} each track first, so its readers drain to its end; a
+	 * track closed without an end aborts for its readers instead. Tracks already handed out carry
+	 * on until their producers close them.
+	 */
 	close(): void {
 		closeState(this.#state);
 	}
