@@ -469,6 +469,31 @@ impl VideoConfig {
 			&& self.display_aspect_height == other.display_aspect_height
 			&& self.interlaced == other.interlaced
 	}
+
+	/// The declared `bitrate`, else the cap a typical encoder sets for this rendition's coded size,
+	/// frame rate (30 when undeclared), and codec ([`typical_bitrate`]). `None` without a coded size.
+	///
+	/// A consumer ranking renditions by bandwidth uses this for one that declares no bitrate, such
+	/// as a transcoder's copy of an ingested source, rather than leaving it unranked.
+	pub fn expected_bitrate(&self) -> Option<u64> {
+		if let Some(bitrate) = self.bitrate {
+			return Some(bitrate);
+		}
+		let pixels = u64::from(self.coded_width?) * u64::from(self.coded_height?);
+		let framerate = self.framerate.filter(|fps| *fps > 0.0).unwrap_or(30.0);
+		Some(typical_bitrate(pixels, framerate, self.codec.kind()))
+	}
+}
+
+/// The cap, in bits per second, a typical encoder sets for `pixels` per picture at `framerate`:
+/// H.264 at 30 fps is `7.2 Mb/s x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mb/s (720p30
+/// is 4 Mb/s and 1080p30 is 6 Mb/s). Frame rate scales it by `(30 + (fps - 30) / 2) / 30`, since
+/// delta frames make it less than linear, and the codec by its efficiency against H.264
+/// ([`VideoCodecKind::bitrate_scale`]). moq-video and `@moq/publish` encode at this cap by default.
+pub fn typical_bitrate(pixels: u64, framerate: f64, codec: VideoCodecKind) -> u64 {
+	let megapixels = pixels as f64 / 1e6;
+	let frames = (30.0 + (framerate - 30.0) / 2.0) / 30.0;
+	(7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * codec.bitrate_scale()) as u64
 }
 
 impl crate::catalog::Entry for VideoConfig {
@@ -515,6 +540,21 @@ mod test {
 	use crate::catalog::{Container, H264};
 
 	use super::*;
+
+	/// The corpus `@moq/hang` also loads, so both languages expect the same bitrate of a rendition.
+	#[test]
+	fn expected_bitrate_matches_the_shared_fixture() {
+		#[derive(serde::Deserialize)]
+		struct Case {
+			name: String,
+			config: VideoConfig,
+			bitrate: Option<u64>,
+		}
+		let cases: Vec<Case> = serde_json::from_str(include_str!("../../../fixtures/expected-bitrate.json")).unwrap();
+		for case in cases {
+			assert_eq!(case.config.expected_bitrate(), case.bitrate, "{}", case.name);
+		}
+	}
 
 	#[test]
 	fn reorder_keeps_zero_distinct_from_absent() {

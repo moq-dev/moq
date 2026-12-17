@@ -94,8 +94,10 @@ function byDimensions(width: number | undefined, height: number | undefined, rot
 
 /**
  * Filter and rank renditions by a maximum bitrate budget.
+ * A rendition's bitrate is the one it declares, else what its coded size typically costs
+ * ({@link Catalog.Video.expectedBitrate}), so a transcoder's unlabelled source still ranks above its rungs.
  * Returns renditions within budget (highest bitrate first for best quality).
- * Over-budget and unknown-bitrate renditions are excluded.
+ * Over-budget renditions, and unsized ones that declare no bitrate, are excluded.
  * If nothing is within budget, falls back to the single lowest-bitrate rendition.
  */
 function byBitrate(target: number): RenditionFilter {
@@ -104,10 +106,12 @@ function byBitrate(target: number): RenditionFilter {
 		const rest: { name: string; bitrate: number }[] = [];
 
 		for (const [name, config] of entries) {
-			if (config.bitrate != null && config.bitrate <= target) {
-				within.push({ name, bitrate: config.bitrate });
-			} else if (config.bitrate != null) {
-				rest.push({ name, bitrate: config.bitrate });
+			const bitrate = Catalog.Video.expectedBitrate(config);
+			if (bitrate === undefined) continue;
+			if (bitrate <= target) {
+				within.push({ name, bitrate });
+			} else {
+				rest.push({ name, bitrate });
 			}
 		}
 

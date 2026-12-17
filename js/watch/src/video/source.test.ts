@@ -654,21 +654,91 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
-	it("skips renditions without a catalog bitrate, and is unset when none has one", async () => {
+	it("prices a rendition without a catalog bitrate by its size, and is unset when none is priced", async () => {
+		const fourK = config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 });
+		const priced = Catalog.Video.expectedBitrate(fourK) ?? 0;
 		const { broadcast, catalog } = mutableBroadcast({
 			"360p": config("avc1.640028", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
-			"4k": config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 }),
+			"4k": fourK,
 		});
 		const source = new Source({ broadcast });
 		try {
-			await waitFor(source.out.ceiling, (value) => value === 1_000_000);
-			expect(source.out.ceiling.peek()).toBe(1_000_000);
+			const ceiling = Math.ceil(priced / 0.8);
+			await waitFor(source.out.ceiling, (value) => value === ceiling);
+			expect(source.out.ceiling.peek()).toBe(ceiling);
 
-			catalog.set({
-				video: { renditions: { "4k": config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 }) } },
-			});
+			catalog.set({ video: { renditions: { unsized: config("avc1.640028") } } });
 			await waitFor(source.out.ceiling, (value) => value === undefined);
 			expect(source.out.ceiling.peek()).toBeUndefined();
+		} finally {
+			source.close();
+		}
+	});
+
+	it("selects a transcoder's unlabelled source over its rungs once the rate reaches its size's cost", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		// 1080p30 H.264 typically costs about 6 Mb/s.
+		const priced = Catalog.Video.expectedBitrate(source1080) ?? 0;
+		expect(priced).toBeGreaterThan(5_900_000);
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				source: source1080,
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
+			}),
+			rate,
+		});
+		try {
+			// The viewer's ceiling funds the source, not just the largest rung.
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			const ceiling = source.out.ceiling.peek() ?? 0;
+			expect(ceiling).toBe(Math.ceil(priced / 0.8));
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+
+			// Short of the source's cost, though past the 720p rung's: the rung, not the source.
+			rate.set(4_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(1_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("steps down a ladder that declares no bitrate at all by its sizes", async () => {
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				"1080p": config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 }),
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360 }),
+			}),
+			rate,
+		});
+		try {
+			rate.set(10_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// 1.6 Mb/s after the margin: only 360p (about 1.4 Mb/s) fits.
+			rate.set(2_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
+
+			rate.set(6_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
 		} finally {
 			source.close();
 		}

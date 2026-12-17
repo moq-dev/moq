@@ -1027,29 +1027,16 @@ type Target = {
 // A probe and the slot it ran for; another slot starts its own ceiling.
 type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 
-// The most this rendition ever sends with `codec`, before a bandwidth grant caps it.
-//
-// One formula with moq-video's default cap: `7.2 Mbps x Mpx / (1 + Mpx / 1.38)` for H.264 at 30 fps,
-// which levels off toward 10 Mbps (720p30 = 4.0, 1080p30 = 6.0, 4K30 = 8.5 Mbps), then the frame rate
-// and the codec's scale. Change them together.
+// The most this rendition ever sends with `codec`, before a bandwidth grant caps it: the cap a typical
+// encoder sets for the picture ({@link Catalog.Video.typicalBitrate}, which moq-video and watchers
+// pricing an unlabelled rendition share), scaled by the knob.
 function ceiling(codec: string, dimensions: { width: number; height: number }, target: Target): number {
 	if (!Number.isFinite(target.framerate) || target.framerate <= 0)
 		throw new Error(`frameRate must be a finite number greater than 0: ${target.framerate}`);
 
 	// NOTE: dimensions already factors in user provided maxPixels.
-	const megapixels = (target.maxPixels ?? dimensions.width * dimensions.height) / 1e6;
-
-	// 30fps is the baseline, applying a multiplier for higher framerates.
-	// Framerate does not cause a multiplicative increase in bitrate because of delta encoding:
-	// 60fps costs 1.5x.
-	const framerateFactor = (30 + (target.framerate - 30) / 2) / 30;
-
-	const bitrate = Math.round(
-		((7_200_000 * megapixels) / (1 + megapixels / 1.38)) *
-			framerateFactor *
-			target.bitrateScale *
-			codecBitrateScale(codec),
-	);
+	const pixels = target.maxPixels ?? dimensions.width * dimensions.height;
+	const bitrate = Math.round(Catalog.Video.typicalBitrate(pixels, target.framerate, codec) * target.bitrateScale);
 	const capped = Math.round(Math.min(bitrate, target.maxBitrate || bitrate));
 
 	// Refuse a bad knob here, before the browser coerces it into an unsigned bitrate.
@@ -1072,19 +1059,6 @@ function black(config: VideoEncoderConfig, timestamp: number): VideoFrame {
 	data.fill(0x10, 0, luma);
 	data.fill(0x80, luma);
 	return new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
-}
-
-// Scale the bitrate for more efficient codecs, relative to H.264.
-// TODO This shouldn't be linear, as the efficiency is very similar at low bitrates.
-function codecBitrateScale(codec: string): number {
-	if (codec.startsWith("avc1")) return 1.0;
-	if (codec.startsWith("hev1")) return 0.7;
-	if (codec.startsWith("vp09")) return 0.8;
-	if (codec.startsWith("av01")) return 0.6;
-	// Worse than H.264 but it's a backup plan.
-	if (codec === "vp8") return 1.1;
-
-	throw new Error(`unknown codec: ${codec}`);
 }
 
 function sourceConstraintPixels(source: Source): number | undefined {

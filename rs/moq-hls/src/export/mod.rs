@@ -1433,12 +1433,11 @@ mod tests {
 		assert!(renditions.get(Kind::Video, "raw").is_some());
 	}
 
-	// A publisher's estimator republishes the catalog every time its measured bitrate or jitter
-	// moves, writing those two fields and nothing else. That must not churn the rendition:
+	// A publisher that edits only a rendition's bitrate or jitter must not churn the rendition:
 	// rebuilding resets the playlist window, the cached init segment and EXT-X-MEDIA-SEQUENCE,
 	// and makes every recording cursor see a Removed followed by an Added.
 	#[tokio::test(start_paused = true)]
-	async fn estimate_only_catalog_update_keeps_the_rendition() {
+	async fn bitrate_only_catalog_update_keeps_the_rendition() {
 		let origin = produce_origin();
 		let _broadcast = origin
 			.route("live", moq_net::origin::RouteOptions::default())
@@ -1457,9 +1456,14 @@ mod tests {
 		assert_eq!(
 			aac_avg_bitrate(&audio_init),
 			128_000,
-			"the descriptor carries the AAC-LC default, never a catalog bitrate an estimate rewrites"
+			"the descriptor carries the AAC-LC default, never a catalog bitrate an edit rewrites"
 		);
-		assert_eq!(video.bandwidth(), 2_000_000, "the catalog carries no video bitrate yet");
+		let config = &catalog.video.renditions["video0"];
+		assert_eq!(
+			Some(video.bandwidth()),
+			config.expected_bitrate(),
+			"the catalog carries no video bitrate yet, so its size prices it"
+		);
 		assert_eq!(audio.bandwidth(), 96_000);
 		assert!(matches!(
 			next_event(&mut cursor).await,
@@ -1470,7 +1474,7 @@ mod tests {
 			Some(renditions::Event::Added(_))
 		));
 
-		// Exactly what a catalog-owned media producer's estimator writes back.
+		// A publisher editing only the advertised bitrate and jitter.
 		let video_config = catalog.video.renditions.get_mut("video0").unwrap();
 		video_config.bitrate = Some(1_800_000);
 		video_config.jitter = Some(Duration::from_millis(33));
@@ -1479,36 +1483,36 @@ mod tests {
 
 		assert!(
 			Arc::ptr_eq(&video, &renditions.get(Kind::Video, "video0").unwrap()),
-			"the video rendition survives an estimate-only update"
+			"the video rendition survives a bitrate-only update"
 		);
 		assert!(
 			Arc::ptr_eq(&audio, &renditions.get(Kind::Audio, "audio0").unwrap()),
-			"the audio rendition survives an estimate-only update"
+			"the audio rendition survives a bitrate-only update"
 		);
 		assert_eq!(
 			video.bandwidth(),
 			1_800_000,
-			"the master playlist advertises the estimate"
+			"the master playlist advertises the declared bitrate"
 		);
 		assert_eq!(audio.bandwidth(), 110_000);
 		assert_eq!(
 			audio.latest_init().await.unwrap().expect("cached AAC init segment"),
 			audio_init,
-			"an estimate update preserves the cached init segment"
+			"a bitrate update preserves the cached init segment"
 		);
 		assert!(next_event(&mut cursor).await.is_none(), "no rendition churn");
 
-		// A bitrate the publisher retracts falls back to the advertised default.
+		// A bitrate the publisher retracts falls back to what its coded size typically costs.
 		catalog.video.renditions.get_mut("video0").unwrap().bitrate = None;
 		renditions.sync(&upstream, &catalog);
-		assert_eq!(video.bandwidth(), 2_000_000);
+		assert_eq!(Some(video.bandwidth()), catalog.video.renditions["video0"].expected_bitrate());
 	}
 
-	// The estimator also measures the framerate and publishes it once it settles, so an
-	// imported source gains one about a second in. Rebuilding for it would churn every recording
-	// cursor mid-stream, and muxing with it would re-time the fMP4 under the same URLs.
+	// A publisher may declare a framerate after its first catalog. Rebuilding for it would churn
+	// every recording cursor mid-stream, and muxing with it would re-time the fMP4 under the same
+	// URLs.
 	#[tokio::test(start_paused = true)]
-	async fn estimated_framerate_keeps_the_rendition() {
+	async fn a_declared_framerate_keeps_the_rendition() {
 		let origin = produce_origin();
 		let _broadcast = origin
 			.route("live", moq_net::origin::RouteOptions::default())
@@ -1529,7 +1533,7 @@ mod tests {
 			renditions.sync(&upstream, &catalog);
 			assert!(
 				Arc::ptr_eq(&video, &renditions.get(Kind::Video, "video0").unwrap()),
-				"the video rendition survives a framerate estimate of {framerate:?}"
+				"the video rendition survives a declared framerate of {framerate:?}"
 			);
 			assert!(next_event(&mut cursor).await.is_none(), "no rendition churn");
 			// Still muxed at the default timescale.
@@ -1767,6 +1771,56 @@ mod tests {
 			let id = format!("id=\"{}/{name}\"", kind.as_str());
 			assert!(!manifest.contains(&id), "{manifest}");
 		}
+	}
+
+	/// A transcoder copies its source rendition into the ladder without a bitrate, beside rungs
+	/// that declare theirs. The master advertises the source at what its picture typically costs,
+	/// so a player ranks the 1080p source above a 720p rung rather than at the flat default below it.
+	#[tokio::test(start_paused = true)]
+	async fn a_source_without_a_bitrate_advertises_what_its_size_costs() {
+		let origin = produce_origin();
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		settle().await;
+		let mut catalog =
+			moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
+		let mut source = video_config();
+		(source.coded_width, source.coded_height) = (Some(1920), Some(1080));
+		let mut rung = video_config();
+		(rung.coded_width, rung.coded_height, rung.bitrate) = (Some(1280), Some(720), Some(2_500_000));
+		let typical = hang::catalog::typical_bitrate(1920 * 1080, 30.0, source.codec.kind());
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.sync.interval = Some(INTERVAL);
+					catalog.video.renditions.insert("source".into(), source);
+					catalog.video.renditions.insert("rung".into(), rung);
+				},
+				None,
+			)
+			.unwrap();
+		let mut tracks = ["source", "rung"].map(|name| Gops {
+			track: broadcast.broadcast().create_track(name, timed()).unwrap(),
+		});
+		for sequence in 0..4 {
+			for track in &mut tracks {
+				track.gop(sequence);
+			}
+		}
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		let master = kio::clock::timeout(Duration::from_secs(5), async {
+			loop {
+				let master = broadcaster.master_playlist(None);
+				if master.contains("/video/source/") && master.contains("/video/rung/") {
+					return master;
+				}
+				kio::clock::sleep(Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.expect("both renditions are advertised");
+		assert!(typical > 2_500_000, "1080p costs more than the 720p rung: {typical}");
+		assert!(master.contains(&format!("BANDWIDTH={typical},RESOLUTION=1920x1080")), "{master}");
+		assert!(master.contains("BANDWIDTH=2500000,RESOLUTION=1280x720"), "{master}");
 	}
 
 	/// A disabled rendition leaves the master playlist but keeps its window and media playlist,
@@ -6108,11 +6162,11 @@ mod tests {
 		assert_eq!(numbers(&followed), numbers(&joined));
 	}
 
-	// A publisher's estimator republishes its framerate and bitrate as they settle, and each edge
-	// builds its renditions at its own moment. Edges on either side of an estimate still name
-	// every init and segment by one URL and serve the same bytes under it.
+	// A publisher may edit its framerate and bitrate in place, and each edge builds its renditions
+	// at its own moment. Edges on either side of an edit still name every init and segment by one
+	// URL and serve the same bytes under it.
 	#[tokio::test(start_paused = true)]
-	async fn edges_mux_alike_across_live_estimates() {
+	async fn edges_mux_alike_across_in_place_edits() {
 		let mut early = Groups::with(&[], &[]);
 		let mut video = video_config();
 		video.framerate = None;
@@ -6130,7 +6184,7 @@ mod tests {
 			early.listed(name, 2).await;
 		}
 
-		// The estimates settle after this edge built its renditions, and before the next one does.
+		// The publisher edits them after this edge built its renditions, and before the next one does.
 		early.catalog.video.renditions.get_mut("video0").unwrap().framerate = Some(30.0);
 		early.catalog.audio.renditions.get_mut("audio0").unwrap().bitrate = Some(110_000);
 		early.sync();

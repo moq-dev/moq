@@ -120,7 +120,7 @@ struct Run {
 
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
 /// [`Muxer`] it builds reads, so a segment URL names the same bytes on every edge, whenever the
-/// edge built the rendition. The publisher's live estimates never reach the bytes.
+/// edge built the rendition. Fields a publisher edits in place never reach the bytes.
 #[allow(
 	clippy::large_enum_variant,
 	reason = "one per rendition, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
@@ -404,7 +404,7 @@ fn normalize_video(config: &VideoConfig) -> VideoConfig {
 	config.label = None;
 	config.enabled = true;
 	config.preference = 0;
-	// Publishers estimate it and republish once it settles. Nothing muxed reads it.
+	// A publisher may edit it in place. Nothing muxed reads it.
 	config.framerate = None;
 	config
 }
@@ -543,7 +543,10 @@ impl From<&AudioConfig> for Metadata {
 impl From<&VideoConfig> for Metadata {
 	fn from(config: &VideoConfig) -> Self {
 		Self {
-			bitrate: config.bitrate,
+			// A sized rendition that declares no bitrate, such as a transcoder's copy of its
+			// source, is advertised at what a typical encoder caps its size at, so it still ranks
+			// above smaller rungs that declare theirs.
+			bitrate: config.expected_bitrate(),
 			framerate: config.framerate,
 			enabled: config.enabled,
 			lang: None,
@@ -760,7 +763,7 @@ impl kio::Task for Idle {
 impl Rendition {
 	/// Whether `config` describes the same media this rendition is already serving, i.e. whether
 	/// it decodes and muxes identically from the same track. Fields the publisher revises
-	/// without touching the media (its bitrate, jitter, and framerate estimates, a label) are
+	/// without touching the media (its bitrate, jitter, framerate, a label) are
 	/// ignored here, and the bitrate and framerate are picked up by [`refresh`](Self::refresh)
 	/// instead.
 	pub(crate) fn matches_video(&self, config: &VideoConfig) -> bool {
@@ -817,17 +820,18 @@ impl Rendition {
 	}
 
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
-	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
+	/// and the DASH `bandwidth`. Video without one estimates it from its coded size
+	/// ([`VideoConfig::expected_bitrate`]); unsized video and audio fall back to a per-kind default.
 	pub fn bandwidth(&self) -> u64 {
 		self.metadata().bitrate.unwrap_or(default_bandwidth(self.kind))
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
 	///
-	/// The publisher's estimator republishes the catalog whenever its measured bitrate moves, so
-	/// this is the common update by far: rebuilding the rendition for it would reset the playlist
-	/// window, the cached init segment, and `EXT-X-MEDIA-SEQUENCE` several times a minute. A
-	/// disable keeps all three too, so a rendition that re-enables resumes where it was.
+	/// A publisher may edit a rendition's bitrate, framerate, or label in place: rebuilding the
+	/// rendition for it would reset the playlist window, the cached init segment, and
+	/// `EXT-X-MEDIA-SEQUENCE`. A disable keeps all three too, so a rendition that re-enables resumes
+	/// where it was.
 	pub(super) fn refresh(&self, metadata: Metadata) {
 		*self.metadata.write().expect("metadata lock poisoned") = metadata;
 	}
@@ -1679,9 +1683,9 @@ impl Rendition {
 
 	/// A muxer for this rendition's normalized config.
 	///
-	/// No catalog estimate reaches it: an estimated framerate would pick the timescale and an
-	/// estimated bitrate the AAC descriptor, so edges that built the rendition before and after
-	/// an estimate would serve different bytes under one URL. Each segment times its last sample
+	/// No field a publisher edits in place reaches it: a framerate would pick the timescale and a
+	/// bitrate the AAC descriptor, so edges that built the rendition before and after an edit
+	/// would serve different bytes under one URL. Each segment times its last sample
 	/// from its own row instead.
 	pub(crate) fn muxer(&self) -> Result<Muxer> {
 		Ok(match &self.config {

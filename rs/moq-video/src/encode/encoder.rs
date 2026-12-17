@@ -40,14 +40,6 @@ impl Codec {
 			Self::H265 => "h265",
 		}
 	}
-
-	/// What this codec needs against H.264 for the same picture, which scales the default cap.
-	fn bitrate_scale(self) -> f64 {
-		match self {
-			Self::H264 => 1.0,
-			Self::H265 => 0.7,
-		}
-	}
 }
 
 impl std::fmt::Display for Codec {
@@ -604,7 +596,8 @@ impl Config {
 	/// The default is `7.2 Mbps x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mbps, for
 	/// H.264 at 30 fps: 720p30 is 4 Mbps and 1080p30 is 6 Mbps. Frame rate scales it by
 	/// `(30 + (fps - 30) / 2) / 30`, since delta frames make it less than linear, and the codec by
-	/// its efficiency against H.264 (H.265 is 0.7). The JS publisher derives the same default.
+	/// its efficiency against H.264 (H.265 is 0.7): [`hang::catalog::typical_bitrate`], which the JS
+	/// publisher derives too.
 	pub fn resolved_bitrate(&self) -> moq_net::bandwidth::Rate {
 		self.bitrate
 			.unwrap_or_else(|| default_bitrate(self.size(), self.framerate, self.codec))
@@ -613,10 +606,11 @@ impl Config {
 
 /// The cap an unconfigured encode resolves to; see [`Config::resolved_bitrate`].
 pub(crate) fn default_bitrate(size: Size, framerate: FrameRate, codec: Codec) -> moq_net::bandwidth::Rate {
-	let megapixels = size.pixels() as f64 / 1e6;
-	let frames = (30.0 + (framerate.as_f64() - 30.0) / 2.0) / 30.0;
-	let bps = 7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * codec.bitrate_scale();
-	moq_net::bandwidth::Rate::from_bps(bps as u64)
+	let kind = match codec {
+		Codec::H264 => hang::catalog::VideoCodecKind::H264,
+		Codec::H265 => hang::catalog::VideoCodecKind::H265,
+	};
+	moq_net::bandwidth::Rate::from_bps(hang::catalog::typical_bitrate(size.pixels(), framerate.as_f64(), kind))
 }
 
 /// Video encoder. Build one with [`Encoder::new`], submit raw [`Frame`]s via

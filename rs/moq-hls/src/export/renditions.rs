@@ -776,9 +776,8 @@ impl Producer {
 	/// re-enables keeps its media sequence and history.
 	///
 	/// "Reconfigured" means the media itself changed (see [`Rendition::matches_video`]). A
-	/// rendition whose entry only carries a revised estimate is kept as-is and just takes the
-	/// new advertised bitrate, since the publisher republishes the catalog every time its
-	/// measured bitrate, jitter, or framerate moves.
+	/// rendition whose entry only edits its bitrate, jitter, or framerate is kept as-is and just
+	/// takes the new advertised bitrate.
 	///
 	/// Renditions join the set only once the catalog's `sync.interval` is known: declared, which a
 	/// publisher measures over its first second or group when it knows no GOP, or filled in by the

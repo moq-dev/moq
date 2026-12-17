@@ -163,7 +163,8 @@ export class Source {
 		const target = effect.get(this.in.target);
 		// An unlimited rate picks the best rendition bandwidth could ever buy.
 		const best = choose(effect.get(this.#out.catalog), available, target, Number.POSITIVE_INFINITY);
-		const bitrate = best === undefined ? undefined : available[best].bitrate;
+		// Priced as selection prices it, so the ceiling reaches a source that declares no bitrate.
+		const bitrate = best === undefined ? undefined : Catalog.Video.expectedBitrate(available[best]);
 		if (bitrate === undefined) return;
 		// Only the rate's discounted share counts, so it must reach the bitrate over the margin.
 		const ceiling = steers(available, target) ? Math.ceil(bitrate / MARGIN) : bitrate;

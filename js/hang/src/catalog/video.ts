@@ -306,6 +306,41 @@ export function ranked(renditions: Record<string, VideoConfig>): [string, VideoC
 	return Object.entries(renditions).sort(compareRanked);
 }
 
+/**
+ * The cap, in bits per second, a typical encoder sets for `pixels` per picture at `framerate`: H.264
+ * at 30 fps is `7.2 Mb/s x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mb/s (720p30 is 4 Mb/s
+ * and 1080p30 is 6 Mb/s). Frame rate scales it by `(30 + (fps - 30) / 2) / 30`, since delta frames
+ * make it less than linear, and the codec by its efficiency against H.264 (an unknown codec counts as
+ * H.264). `@moq/publish` and moq-video encode at this cap by default.
+ */
+export function typicalBitrate(pixels: number, framerate: number, codec: string): number {
+	const megapixels = pixels / 1e6;
+	const frames = (30 + (framerate - 30) / 2) / 30;
+	return Math.trunc(((7_200_000 * megapixels) / (1 + megapixels / 1.38)) * frames * bitrateScale(codec));
+}
+
+// What a codec needs against H.264 for the same picture, by the family prefix rs/hang parses.
+function bitrateScale(codec: string): number {
+	if (codec.startsWith("hvc1.") || codec.startsWith("hev1.")) return 0.7;
+	if (codec.startsWith("vp09.")) return 0.8;
+	if (codec.startsWith("av01.")) return 0.6;
+	if (codec === "vp8") return 1.1;
+	return 1.0;
+}
+
+/**
+ * The declared `bitrate`, else the cap a typical encoder sets for the rendition's coded size, frame
+ * rate (30 when undeclared), and codec ({@link typicalBitrate}); undefined without a coded size. A
+ * consumer ranking renditions by bandwidth uses this for one that declares no bitrate, such as a
+ * transcoder's copy of an ingested source, rather than leaving it unranked.
+ */
+export function expectedBitrate(config: VideoConfig): number | undefined {
+	if (config.bitrate !== undefined) return config.bitrate;
+	if (!config.codedWidth || !config.codedHeight) return undefined;
+	const framerate = config.framerate && config.framerate > 0 ? config.framerate : 30;
+	return typicalBitrate(config.codedWidth * config.codedHeight, framerate, config.codec);
+}
+
 /** Coded pixel count. A missing side is zero, so an unknown picture ranks below a known one. */
 function pictureArea(config: VideoConfig): number {
 	return (config.codedWidth ?? 0) * (config.codedHeight ?? 0);
