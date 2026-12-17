@@ -12,15 +12,17 @@ Tracked in [moq-dev/moq#10334](https://github.com/moq-dev/moq/issues/10334).
 
 The encoder names the MFT it opened in its `opened encoder` log and in
 `Applied::controls`, and `quality_under_a_cap` prints it. An MFT whose
-`IsModifiable(AVEncCommonBufferSize)` is not `S_OK` keeps the buffer it opened
-with through a retune, which `Applied` reports and `quality_under_a_cap` bounds
+`IsModifiable(AVEncCommonBufferSize)` is not `S_OK` keeps the buffer its
+stream started with through a retune, which `Applied` reports and `quality_under_a_cap` bounds
 a cut by (an AFK override of the non-goal in
 [moq-dev/moq#12262](https://github.com/moq-dev/moq/pull/12262), pending
 maintainer review). With that, `quality_under_a_cap` passes on NVIDIA's H.264
 and HEVC MFTs, which the `windows` host enumerates first.
 
 What remains is Intel's Quick Sync H.264 MFT, measured on the `windows` host
-(Intel Graphics, 2026-12-16) at 640x360p30:
+(Intel Graphics driver 32.0.101.9033 beside an RTX 5060 Ti on 32.0.16.2114,
+2026-12-16) at 640x360p30, reproducible with `quality_under_a_cap`'s scenes on
+an encoder whose `Config::adapter_luid` names the Intel adapter:
 
 - It encodes when NVIDIA's MFT fails to activate (as with `0x8000FFFF` when
   moq-dev/moq#10334 was filed, see

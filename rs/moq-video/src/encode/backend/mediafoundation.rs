@@ -22,7 +22,8 @@
 //! than the cap. A ceiling, where [`Config::qp`] sets one and the MFT supports
 //! it, bounds how coarse a frame the cap squeezes can get. An MFT that keeps
 //! its buffer through a retune (NVIDIA's accepts a new size mid-stream and
-//! ignores it) holds a lowered cap plus the buffer it opened with, and says so.
+//! ignores it) holds a lowered cap plus the buffer the stream started with,
+//! and says so.
 //! Microsoft's own H.265
 //! MFT, for one, runs CBR when asked for a mode it lacks, so what the MFT lists
 //! decides, not whether setting the mode succeeds.
@@ -334,14 +335,10 @@ impl MediaFoundation {
 			false => vec![Knob::Peak, Knob::Mean],
 		};
 		knobs.retain(|knob| *knob != Knob::Peak || self.rate.mode == Mode::Capped);
-		// Mid-stream, only where the MFT said at open that the buffer can
-		// change: one that cannot keeps the buffer it opened with.
-		let resize = match self.rate.buffer {
-			Buffer::Own => false,
-			Buffer::Follows => true,
-			Buffer::Kept => from.is_none(),
-		};
-		if resize {
+		// Mid-stream, only where the MFT says the buffer can change now: one
+		// that cannot keeps the buffer it started with, which `Buffer::Kept`
+		// reports when the MFT said so at open.
+		if self.rate.buffer != Buffer::Own && (from.is_none() || self.modifiable(&CODECAPI_AVEncCommonBufferSize)) {
 			knobs.push(Knob::Buffer);
 		}
 		for (done, knob) in knobs.iter().enumerate() {
@@ -357,6 +354,12 @@ impl MediaFoundation {
 			}
 		}
 		Ok(())
+	}
+
+	/// Whether the MFT accepts `api` in its current state. Only `S_OK` says so,
+	/// as with [`supports`].
+	fn modifiable(&self, api: &GUID) -> bool {
+		unsafe { self.codec_api.IsModifiable(api) == S_OK }
 	}
 
 	/// Set one rate control to what holds the stream to `bitrate`.
@@ -925,10 +928,10 @@ enum Buffer {
 	Own,
 	/// [`BUFFER_FRAMES`] of the bitrate, resized with it.
 	Follows,
-	/// [`BUFFER_FRAMES`] of the bitrate the stream opened at, kept through a
-	/// retune: the MFT says the size cannot change mid-stream (NVIDIA's
-	/// accepts a new one and ignores it). Only `S_OK` from `IsModifiable`
-	/// says it can, as with [`supports`].
+	/// [`BUFFER_FRAMES`] of the bitrate the stream started at, kept through
+	/// a retune: the MFT says the size cannot change (NVIDIA's accepts a new
+	/// one mid-stream and ignores it). Only `S_OK` from `IsModifiable` says it
+	/// can, as with [`supports`].
 	Kept,
 }
 
@@ -1057,7 +1060,7 @@ impl std::fmt::Display for Rate {
 		}
 		match self.buffer {
 			Buffer::Follows => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
-			Buffer::Kept => write!(f, ", {BUFFER_FRAMES}-frame buffer at the opening bitrate"),
+			Buffer::Kept => write!(f, ", {BUFFER_FRAMES}-frame buffer at the starting bitrate"),
 			Buffer::Own => f.write_str(", the MFT's own buffer"),
 		}
 	}

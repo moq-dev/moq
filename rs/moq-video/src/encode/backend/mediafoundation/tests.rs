@@ -195,6 +195,11 @@ fn quality_under_a_cap() {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
 			..config.clone()
 		};
+		// The encoders measured settle the rate control the probe read.
+		let opened = crate::encode::Encoder::new(&at(2_000_000)).expect("an MFT enumerates, so one opens");
+		let controls = opened.applied().controls;
+		assert!(controls.ends_with(&format!("; {rate}")), "{codec:?}: {controls}");
+		drop(opened);
 		// What the buffer lets past `cap` in a second, for a stream opened at
 		// `opened`.
 		let buffer = |cap: u64, opened: u64| match rate.buffer {
