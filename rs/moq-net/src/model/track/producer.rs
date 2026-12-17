@@ -31,6 +31,9 @@ impl Writer<'_> {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
+		if state.meta {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
 		// A request not yet accepted has no timescale to place the frame by.
 		let timestamp = state
 			.info
@@ -545,7 +548,7 @@ impl Producer {
 	/// This includes first frames committed through [`Self::append_frame`]. Rewinds are
 	/// reported once per publication. Release builds keep no such history.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, false)?;
 		frame.timestamp = timestamp;
 		#[cfg(debug_assertions)]
 		let reuse = self.state.read().reuse.get().cloned();
@@ -559,10 +562,22 @@ impl Producer {
 		Ok(group)
 	}
 
+	/// Append a group to a [metadata copy](broadcast::Producer::serve_meta) with its first
+	/// frame's header. The timestamp and plain byte length must match the payload frame.
+	/// Write subsequent headers with [`group::Producer::write_header`].
+	pub fn append_header(&self, header: frame::Info) -> Result<group::Producer> {
+		let (mut group, timestamp) = self.append_first(header.timestamp, header.size, true)?;
+		if let Err(err) = group.write_header(frame::Info { timestamp, ..header }) {
+			group.abort();
+			return Err(err);
+		}
+		Ok(group)
+	}
+
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.size)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, false)?;
 		// It ends the group itself when it refuses the frame.
 		let frame = group.create_frame(frame::Info { timestamp, ..frame })?;
 		#[cfg(debug_assertions)]
@@ -571,11 +586,14 @@ impl Producer {
 	}
 
 	/// Validate the first frame and reserve its group with one track lock.
-	fn append_first(&self, timestamp: Timestamp, size: u64) -> Result<(group::Producer, Timestamp)> {
+	fn append_first(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<(group::Producer, Timestamp)> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
+		if state.meta != meta {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
 		let timestamp = self.info.rescale(timestamp)?;
 		let group = self.append_locked(state, timestamp.value(), Some(timestamp))?;
 		Ok((group, timestamp))

@@ -22,6 +22,7 @@ export {
 	type Range,
 	type Refresh,
 	type RefreshOptions,
+	Request,
 	Requests,
 	rescale,
 	rescaleIn,

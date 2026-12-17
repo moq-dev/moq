@@ -543,17 +543,15 @@ function subscriptionDefaults(subscription: Subscription = Subscription.default(
 }
 
 /**
- * A request for a track the peer wants, delivered to the publishing wire layer.
+ * A request for a track, delivered to the publisher by its broadcast.
  *
  * Created internally by the broadcast when a subscription (or info lookup) needs a track
  * served; answer it with {@link accept} or {@link reject}.
- *
- * @internal
  */
 export class Request {
 	/** The requested track name. */
 	readonly name: string;
-	/** Whether it asks for the track's metadata copy, each frame's header alone, rather than its payload. @internal */
+	/** Whether it asks for the track's metadata copy, each frame's header alone, rather than its payload. */
 	readonly meta: boolean;
 
 	#producer: Producer;
@@ -3650,6 +3648,19 @@ export class Producer {
 	}
 
 	/**
+	 * Append a group to a metadata copy, writing its first header without any payload.
+	 * The timestamp and plain byte length must match the corresponding payload frame.
+	 */
+	appendHeader(info: FrameInfo): GroupProducer {
+		this.#checkFirst(info.size, true);
+		const group = this.#appendAt(this.#keyOf(info.timestamp), true);
+		return opened(group, () => {
+			group.writeHeader(info);
+			return group;
+		});
+	}
+
+	/**
 	 * {@link appendGroup} with its first frame streamed: the group exists once this returns, and
 	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `append_frame`.
 	 */
@@ -3661,8 +3672,8 @@ export class Producer {
 
 	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
 	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
-	#checkFirst(size: number): void {
-		if (this.#meta) throw new Error("a metadata group holds no payload");
+	#checkFirst(size: number, meta = false): void {
+		if (this.#meta !== meta) throw new Error("frame does not match the track subscription mode");
 		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 	}
 

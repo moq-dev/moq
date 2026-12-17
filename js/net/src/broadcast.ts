@@ -523,6 +523,25 @@ export class Producer {
 		return this.#state.closed;
 	}
 
+	/**
+	 * Serve metadata subscriptions separately for the lifetime of this broadcast.
+	 * Call before sharing it. Answer each metadata {@link track.Request} with the
+	 * exact frame timestamps and plain sizes using {@link track.Producer.appendHeader}.
+	 * Without this call, metadata readers take headers from the payload track.
+	 */
+	serveMeta(): void {
+		this.#state.meta = true;
+	}
+
+	/**
+	 * The next on-demand track request, or `undefined` when the broadcast closes.
+	 * Start pulling before sharing the broadcast and keep pulling until it closes.
+	 * Accept or reject each request, including metadata copies after {@link serveMeta}.
+	 */
+	requestedTrack(): Promise<track.Request | undefined> {
+		return requested(this.#state);
+	}
+
 	/** A read handle for this broadcast, named by the path the origin created it at. */
 	consume(): Consumer {
 		return makeConsumer({ state: this.#state, path: this.#path });

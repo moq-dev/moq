@@ -93,6 +93,7 @@ async fn hop(
 
 /// A publisher, a relay, and an end reader, joined by two hops.
 struct Chain {
+	broadcast: crate::origin::Route,
 	track: crate::track::Producer,
 	/// The broadcast as the end reader resolves it, through the relay.
 	remote: crate::broadcast::Consumer,
@@ -128,12 +129,12 @@ async fn chain_with(upstream: &str, downstream: &str, info: crate::track::Info) 
 		.expect("broadcast resolves")
 		.unwrap();
 	Chain {
+		broadcast,
 		track,
 		remote,
 		upstream: upstream_bill,
 		downstream: downstream_bill,
 		_keep: vec![
-			Box::new(broadcast),
 			Box::new(publisher),
 			Box::new(relay),
 			Box::new(end),
@@ -506,4 +507,50 @@ async fn dropping_a_metadata_reader_closes_its_subscriptions() {
 		0,
 		"the publisher still serves the relay"
 	);
+}
+
+/// A publisher can serve exact headers without producing the payload. An older
+/// hop instead asks for payload, even when the end reader wants only headers.
+#[kio::test]
+async fn publishers_can_serve_metadata_separately() {
+	for (upstream, downstream, separate) in [
+		("moq-lite-07", "moq-lite-07", true),
+		("moq-lite-06", "moq-lite-07", false),
+		("moq-lite-07", "moq-lite-06", false),
+	] {
+		let chain = chain(upstream, downstream).await;
+		let publisher = chain.broadcast.broadcast();
+		publisher.serve_meta();
+		let mut requests = publisher.requests();
+		let subscribe = meta(&chain.remote, None);
+		if separate {
+			let serve = async {
+				let request = requests.requested_track().await.unwrap();
+				assert!(request.meta());
+				let track = request.accept(timed());
+				let header = |ms, size| crate::frame::Info {
+					timestamp: Timestamp::from_millis(ms).unwrap(),
+					size,
+				};
+				let mut group = track.append_header(header(0, BIG as u64)).unwrap();
+				group.write_header(header(1, 0)).unwrap();
+				group.finish().unwrap();
+				track
+			};
+			let (mut reader, headers) = futures::join!(subscribe, serve);
+			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+			assert_eq!(sent(&chain.upstream), (0, 0));
+			assert!(chain.track.subscription().is_none());
+			let mut payload = chain.remote.track("video").unwrap().subscribe(None).await.unwrap();
+			write_group(&chain.track, 0);
+			let mut group = payload.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), BIG);
+			drop(headers);
+		} else {
+			write_group(&chain.track, 0);
+			let mut reader = subscribe.await;
+			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 0)]));
+			assert!(chain.track.subscription().is_some());
+		}
+	}
 }

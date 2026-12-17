@@ -42,7 +42,7 @@ impl Group {
 		self.writer
 			.as_mut()
 			.expect("group writer is available between frames")
-			.write_header(header)
+			.write_object_header(header)
 	}
 
 	/// The relay state of the group, readable while a frame holds the writer.

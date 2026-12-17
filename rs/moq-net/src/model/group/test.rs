@@ -212,7 +212,7 @@ fn metadata_headers_keep_their_object_fields() {
 		.unwrap();
 	for (id, size) in [(0, 5), (7, 3)] {
 		group
-			.write_header(frame::Header {
+			.write_object_header(frame::Header {
 				info: frame::Info {
 					size,
 					timestamp: Timestamp::unscaled(0),

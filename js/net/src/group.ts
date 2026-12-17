@@ -888,6 +888,12 @@ export class Producer {
 		this.#append(frame, commits);
 	}
 
+	/** Write the next frame's timestamp and exact plain byte length to a metadata copy. */
+	writeHeader(info: FrameInfo): void {
+		if (!Number.isSafeInteger(info.size) || info.size < 0) throw new RangeError("invalid frame size");
+		this.#writeHeader(info.timestamp, info.size);
+	}
+
 	// Write the header of a frame of `size` plain bytes into a metadata copy: no payload, so it
 	// costs the cache only its slot.
 	#writeHeader(timestamp: Timestamp, size: number) {

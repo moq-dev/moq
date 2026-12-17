@@ -273,31 +273,35 @@ test.each(VIA)("a payload reader and a metadata reader each get their own via th
 test("a payload lookup never gets the metadata copy", async () => {
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();
-	hooks.serveMeta(consumer);
-	// A handler is open, so each lookup queues a request rather than failing.
-	const pulled = wireOf(broadcast).requested();
-	const meta = trackMetaOf("video", consumer).subscribe();
+	broadcast.serveMeta();
+	const pulled = broadcast.requestedTrack();
+	const meta = consumer.meta("video").subscribe();
 	const metaRequest = defined(await pulled);
 	expect(metaRequest.meta).toBe(true);
 	const metaTrack = metaRequest.accept({ timescale: Timescale.MILLI });
-	// The payload lookup asks afresh, and an application track answers that request alone.
 	const payload = consumer.track("video").subscribe();
-	const payloadTrack = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const request = defined(await broadcast.requestedTrack());
+	expect(request.meta).toBe(false);
+	const payloadTrack = request.accept({ timescale: Timescale.MILLI });
 
-	// Each copy's groups are its own: payload frames for the payload reader, headers for the other.
-	const written = hooks.createEmpty(payloadTrack, 0n);
-	written.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) });
+	const first = { timestamp: Timestamp.fromMillis(0), size: 5 };
+	const second = { timestamp: Timestamp.fromMillis(1), size: 0 };
+	expect(() => payloadTrack.appendHeader(first)).toThrow();
+	const written = payloadTrack.appendGroup({ payload: new Uint8Array(5), timestamp: first.timestamp });
+	expect(() => written.writeHeader(second)).toThrow();
+	written.writeFrame({ payload: new Uint8Array(), timestamp: second.timestamp });
 	written.finish();
-	const header = hooks.createEmpty(metaTrack, 0n);
-	expect(() => header.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) })).toThrow();
-	hooks.writeGroupHeader(header, Timestamp.fromMillis(0), 7);
+	const header = metaTrack.appendHeader(first);
+	expect(() => header.writeFrame({ payload: new Uint8Array(5), timestamp: first.timestamp })).toThrow();
+	header.writeHeader(second);
 	header.finish();
 
 	const paid = defined(await payload.recvGroup());
 	expect(defined(await paid.readFrame()).payload.byteLength).toBe(5);
 	const headed = defined(await meta.recvGroup());
-	const read = defined(await hooks.readGroupFrame(headed, false, 0, true));
-	expect([read.frame.payload.byteLength, read.inflated]).toEqual([0, 7]);
+	expect((await headed.nextHeader())?.size).toBe(5);
+	expect((await headed.nextHeader())?.size).toBe(0);
+	expect(await headed.nextHeader()).toBeUndefined();
 	payload.close();
 	meta.close();
 	broadcast.close();

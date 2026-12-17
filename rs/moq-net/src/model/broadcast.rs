@@ -394,12 +394,17 @@ impl Producer {
 		hook();
 	}
 
-	/// Serve metadata lookups ([`Consumer::track_meta`]) from a metadata copy apart from the
-	/// payload one, which this broadcast's [`Requests`] handler fills with frame headers
-	/// alone. Only a handler that can do so sets it: a lite-07 session, asking upstream with
-	/// a metadata subscription, or an origin front, splicing each copy from its routes.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn serve_meta(&self) {
+	/// Serve [metadata subscriptions](crate::meta) separately for the lifetime of this broadcast.
+	///
+	/// Call before sharing the broadcast. The [request handler](Self::requests) then receives a
+	/// separate [metadata request](track::Request::meta) for each name, even for a track created
+	/// with [`Self::create_track`]. Serve it with [`track::Producer::append_header`] and
+	/// [`group::Producer::write_header`](crate::group::Producer::write_header), matching the
+	/// payload track's info, timestamps, plain sizes and group boundaries exactly.
+	///
+	/// By default metadata readers take headers from the payload track. A hop that cannot
+	/// carry the mode still asks for payload, even when only metadata readers are downstream.
+	pub fn serve_meta(&self) {
 		self.state.lock().meta = true;
 	}
 

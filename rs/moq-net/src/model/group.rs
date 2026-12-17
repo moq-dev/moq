@@ -2760,11 +2760,17 @@ impl Producer {
 		self.write_stored(frame.timestamp, Stored::Payload(frame.payload))
 	}
 
-	/// Write the `header` of a frame of `header.info.size` plain bytes into a metadata copy
-	/// (see [`Self::new_meta`]), as a metadata subscription delivers it: no payload, and no
-	/// frame or byte billed. Its object fields are kept for a relay to forward.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn write_header(&mut self, header: frame::Header) -> Result<()> {
+	/// Write the next frame's timestamp and exact plain byte length into a metadata copy.
+	/// A payload group refuses this with [`StreamError::NotSupported`].
+	pub fn write_header(&mut self, header: frame::Info) -> Result<()> {
+		if header.size > MAX_CACHE_BYTES {
+			return Err(Error::Stream(StreamError::FrameTooLarge));
+		}
+		self.write_object_header(header.into())
+	}
+
+	/// Keep a received header's object fields for a relay to forward.
+	pub(crate) fn write_object_header(&mut self, header: frame::Header) -> Result<()> {
 		if !self.handle.alive.meta {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
