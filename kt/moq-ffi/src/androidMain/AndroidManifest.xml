@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Initializes the platform TLS verifier before the app's own providers
+             (default initOrder 0) and Application.onCreate run. -->
+        <provider
+            android:name="dev.moq.ffi.MoqInitProvider"
+            android:authorities="${applicationId}.moq-ffi-init"
+            android:exported="false"
+            android:initOrder="100" />
+    </application>
+</manifest>

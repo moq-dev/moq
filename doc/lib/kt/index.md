@@ -48,10 +48,18 @@ track consumer's. Both video encoders and decoders pick a codec with one `Backen
 
 ```kotlin ignore
 // settings.gradle.kts. A build.gradle.kts with its own `repositories` block
-// overrides this list by default, so add maven.moq.dev to that block instead.
+// overrides this list by default, so add these to that block instead.
 dependencyResolutionManagement {
     repositories {
         maven("https://maven.moq.dev")
+        // Android only: rustls-platform-verifier's Android component, published only here.
+        exclusiveContent {
+            forRepository {
+                maven("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+            }
+            filter { includeModule("org.rustls", "rustls-platform-verifier") }
+        }
+        google()
         mavenCentral()
     }
 }
@@ -62,6 +70,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 }
 ```
+
+On Android, rustls-platform-verifier's manifest sets the app's network security config so certificate revocation checks can reach their authorities' plain-HTTP revocation lists. See [Android TLS](https://github.com/moq-dev/moq/blob/main/kt/README.md#android-tls) to keep your own config.
 
 ```kotlin
 import dev.moq.*

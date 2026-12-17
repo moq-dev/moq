@@ -134,7 +134,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The tag's own Kotlin sources, staged with this ref's tooling.
+      # The tag's own Kotlin sources, staged with this ref's tooling. Its Cargo.lock
+      # (a root file, which cone-mode sparse checkouts always include) pins the
+      # rustls-platform-verifier Android component its native libs were built with.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.source.outputs.tag != ''
         with:
@@ -148,6 +150,7 @@ jobs:
         run: |
           rm -rf kt
           mv .source/kt kt
+          mv .source/Cargo.lock Cargo.lock
           rm -rf .source
 
       - uses: ./.github/actions/just

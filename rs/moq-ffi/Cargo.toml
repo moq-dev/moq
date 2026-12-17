@@ -56,7 +56,7 @@ uniffi = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# `JNI_OnLoad` finds the app Context for moq-tokio's platform verifier.
+# `MoqInitProvider` hands the app Context to moq-tokio's platform verifier over JNI.
 jni = { workspace = true }
 
 [dev-dependencies]

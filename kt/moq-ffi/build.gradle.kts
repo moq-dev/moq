@@ -9,7 +9,7 @@
 //   commonMain                       (empty today; reserved for future K/N targets)
 //   └─ jvmAndAndroidMain             UniFFI-generated kotlin (uses JNA)
 //      ├─ jvmMain                    JVM-specific: native libs as JAR resources
-//      └─ androidMain                Android-specific: native libs in jniLibs
+//      └─ androidMain                Android-specific: native libs in jniLibs, TLS init provider
 //
 // Native libraries + bindings are populated by `sh/kt/package.sh`:
 //   src/jvmMain/resources/<os>-<arch>/<libname>          (JNA classpath layout)
@@ -50,6 +50,18 @@ val androidEnabled = providers.gradleProperty("android.enabled").orNull == "true
 
 if (androidEnabled) {
     apply(plugin = "com.android.library")
+}
+
+// rustls-platform-verifier's Android component: the CertificateVerifier its Rust half loads over
+// JNI during each handshake, and a network security config that lets revocation checks fetch CRLs
+// over cleartext. Upstream publishes it only to its own repository (settings.gradle.kts), and its
+// version must match the crate's, so it comes from the Cargo.lock that built libmoq_ffi.so.
+fun rustlsPlatformVerifierVersion(): String {
+    val lock = providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.lock"))
+    return Regex("name = \"rustls-platform-verifier-android\"\r?\nversion = \"([^\"]+)\"")
+        .find(lock.asText.get())
+        ?.groupValues
+        ?.get(1) ?: error("rustls-platform-verifier-android not found in Cargo.lock")
 }
 
 kotlin {
@@ -106,6 +118,9 @@ kotlin {
                 dependsOn(jvmAndAndroidMain)
                 dependencies {
                     implementation("net.java.dev.jna:jna:5.19.1@aar")
+                    implementation(
+                        "org.rustls:rustls-platform-verifier:${rustlsPlatformVerifierVersion()}"
+                    )
                 }
             }
             getByName("androidUnitTest") {
@@ -137,6 +152,8 @@ if (androidEnabled) {
                 withSourcesJar()
             }
         }
+        // MoqInitProvider's JNI method and the verifier classes, which only native code calls.
+        defaultConfig.consumerProguardFiles("consumer-rules.pro")
         sourceSets.getByName("main").jniLibs.directories.add("src/androidMain/jniLibs")
         // sh/kt/package.sh stages the Opus (kodecs-opus) notice here for the AAR's classes.jar.
         sourceSets.getByName("main").resources.directories.add("src/androidMain/resources")

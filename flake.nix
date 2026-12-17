@@ -658,7 +658,11 @@
               packages = [
                 (rust-stable.override {
                   extensions = [ "clippy" ];
-                  targets = [ "aarch64-linux-android" ];
+                  # x86_64 for emulators.
+                  targets = [
+                    "aarch64-linux-android"
+                    "x86_64-linux-android"
+                  ];
                 })
                 pkgs.cargo-ndk
               ];

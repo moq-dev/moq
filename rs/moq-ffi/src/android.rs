@@ -1,53 +1,36 @@
 //! Android JNI bootstrap.
 //!
-//! Auto-initializes moq-tokio's platform TLS verifier when the JVM loads this
-//! library, so Android apps verify against the OS trust store without any
-//! Kotlin/Java setup. Best-effort: if the application `Context` can't be found
-//! (e.g. loaded too early, or in a non-app process), moq-tokio falls back to
-//! the bundled Mozilla roots.
+//! `dev.moq.ffi.MoqInitProvider`, a manifest `ContentProvider` in the
+//! `dev.moq:moq-ffi` AAR, calls this at app startup with the application
+//! `Context`, so moq-tokio's TLS verifies against the OS trust store without
+//! any app setup. The `.so` is loaded through JNA, which runs no `JNI_OnLoad`,
+//! hence the explicit call. Until it succeeds, moq-tokio falls back to the
+//! bundled Mozilla roots.
 
-use std::ffi::c_void;
+use jni::EnvUnowned;
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::JObject;
 
-use jni::sys::{self, JNI_VERSION_1_6, jint};
-use jni::{Env, JavaVM, jni_sig, jni_str};
+#[derive(Debug, thiserror::Error)]
+enum InitError {
+	#[error(transparent)]
+	Jni(#[from] jni::errors::Error),
+	#[error(transparent)]
+	Tls(#[from] moq_tokio::tls::Error),
+}
 
-/// Called by the JVM on `System.loadLibrary("moq_ffi")`. The name is fixed by
-/// the JNI spec; rustc exempts `no_mangle` items from its snake_case lint.
+/// `MoqInitProvider.initAndroidTls(Context)`. Repeat calls keep the first
+/// `Context`. A failure surfaces as a Java exception: the one the JNI call
+/// raised, or a `RuntimeException` carrying the Rust error.
 #[unsafe(no_mangle)]
-pub extern "system" fn JNI_OnLoad(vm: *mut sys::JavaVM, _reserved: *mut c_void) -> jint {
-	// SAFETY: per the JNI spec the JVM hands `JNI_OnLoad` a valid `JavaVM` pointer.
-	let vm = unsafe { JavaVM::from_raw(vm) };
-	if let Err(err) = init_platform_tls(&vm) {
-		tracing::warn!(%err, "could not auto-initialize the Android platform TLS verifier; using bundled roots");
-	}
-	JNI_VERSION_1_6
-}
-
-/// Attach the loader thread and run the init. A Java exception thrown inside the
-/// callback is caught and cleared by `attach_current_thread`, so it can't surface
-/// as a `System.loadLibrary` failure or leak into the next JNI call; the
-/// bundled-roots fallback already covers the init failure.
-fn init_platform_tls(vm: &JavaVM) -> Result<(), Box<dyn std::error::Error>> {
-	vm.attach_current_thread(discover_context_and_init)
-}
-
-/// Reflectively fetch the application `Context` and hand it to moq-tokio.
-fn discover_context_and_init(env: &mut Env) -> Result<(), Box<dyn std::error::Error>> {
-	// The app Context isn't passed to native code, so fetch it from
-	// android.app.ActivityThread.currentApplication() (a long-stable internal API).
-	let app = env
-		.call_static_method(
-			jni_str!("android/app/ActivityThread"),
-			jni_str!("currentApplication"),
-			jni_sig!("()Landroid/app/Application;"),
-			&[],
-		)?
-		.l()?;
-
-	if app.is_null() {
-		return Err("ActivityThread.currentApplication() returned null".into());
-	}
-
-	moq_tokio::tls::init_android(env, app)?;
-	Ok(())
+pub extern "system" fn Java_dev_moq_ffi_MoqInitProvider_initAndroidTls<'local>(
+	mut env: EnvUnowned<'local>,
+	_this: JObject<'local>,
+	context: JObject<'local>,
+) {
+	env.with_env(|env| -> Result<(), InitError> {
+		moq_tokio::tls::init_android(env, context)?;
+		Ok(())
+	})
+	.resolve::<ThrowRuntimeExAndDefault>()
 }

@@ -1262,10 +1262,10 @@ static ANDROID_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 ///
 /// On Android the OS trust store is only reachable through the JVM, so the
 /// platform verifier needs a JNI handle to the application `Context` before it
-/// can be used. Call this once at startup (e.g. from `JNI_OnLoad`) with an
-/// attached [`jni::Env`] for the calling thread and the application `Context`.
-/// The `moq-ffi` bindings call it automatically, so most consumers never touch
-/// this directly.
+/// can be used. Call this at startup with an attached [`jni::Env`] for the
+/// calling thread and the application `Context`; later calls keep the first
+/// `Context`. The `moq-ffi` AAR calls it from a manifest `ContentProvider`, so
+/// most consumers never touch this directly.
 ///
 /// Until it succeeds, clients fall back to the bundled Mozilla roots, so a
 /// missing or failed init degrades to webpki verification rather than failing.
