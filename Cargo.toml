@@ -121,7 +121,7 @@ kodecs-nvenc = "0.4.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.5"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
-kodecs-rtmp = "0.3.0"
+kodecs-rtmp = "0.4.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
 kodecs-srt = "0.4.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so

@@ -3677,9 +3677,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be8be07e79073652ac377546b2b94ded2d3f8928195f187713e7a0289a3016dd"
+checksum = "872ab362a1eb2e218d244789c0e5dbd1d82674bdb98b0d3e7ebc0e9a3a5dbd85"
 dependencies = [
  "byteorder",
  "bytes",

@@ -626,10 +626,13 @@ impl<S: Stream> Client<S> {
 					{
 						return Err(crate::Error::Session(format!("rtmp play failed by remote: {code}")));
 					}
-					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
-						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
-					{
+					// The remote's clean end of the stream it plays out, after its final media:
+					// `NetStream.Play.Complete` arrives as `PlaybackFinished`.
+					ClientSessionEvent::PlaybackFinished => {
+						tracing::debug!("rtmp play completed by remote");
+						return Ok(true);
+					}
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. } if code == "NetStream.Play.Stop" => {
 						tracing::debug!(%code, "rtmp play completed by remote");
 						return Ok(true);
 					}
@@ -896,6 +899,7 @@ fn event_kind(event: &ClientSessionEvent) -> &'static str {
 		ClientSessionEvent::PlaybackRequestAccepted => "PlaybackRequestAccepted",
 		ClientSessionEvent::PublishRequestAccepted => "PublishRequestAccepted",
 		ClientSessionEvent::PlaybackRequestRejected { .. } => "PlaybackRequestRejected",
+		ClientSessionEvent::PlaybackFinished => "PlaybackFinished",
 		ClientSessionEvent::PublishRequestRejected { .. } => "PublishRequestRejected",
 		ClientSessionEvent::StreamMetadataReceived { .. } => "StreamMetadataReceived",
 		ClientSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
@@ -1210,6 +1214,27 @@ mod tests {
 			assert_eq!(result.ok(), clean.then_some(true));
 			drop(publisher);
 		}
+	}
+
+	/// `NetStream.Play.Complete`, raised as `PlaybackFinished`, ends a pull cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn pull_completes_on_playback_finished() {
+		let (stream, _peer) = tokio::io::duplex(1024);
+		let session = ClientSession::new(ClientSessionConfig::new());
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session,
+			work: VecDeque::new(),
+			app: "live".into(),
+			metadata: crate::metadata::Dropped::new("status"),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+		let finished = ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackFinished);
+		let result = client.pull_results([finished], &mut publisher).await;
+		assert_eq!(result.ok(), Some(true));
+		drop(publisher);
 	}
 
 	use crate::server::{Export, Import, Request, Server};

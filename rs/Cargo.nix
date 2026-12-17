@@ -15826,9 +15826,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.3.1";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "1p8n62d2i8772dvihpqr524kybgd9nwv4ikm6yn54dh7g5zf12xy";
+        sha256 = "11dxblx9l3mwgqz0v2xrpms2dn6ivgjw12a74j6j2bpbl5ib6al7";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
