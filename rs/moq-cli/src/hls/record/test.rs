@@ -468,6 +468,22 @@ fn a_discontinuity_restates_the_program_date_time() {
 	assert!(!text.split("2.m4s\n").nth(1).unwrap().contains("PROGRAM-DATE-TIME"));
 }
 
+/// A publisher's wall clock is hostile input: one at the end of `Wall`'s range derives no next
+/// time rather than panicking, and the next entry states its own.
+#[test]
+fn a_wall_clock_at_its_limit_never_panics() {
+	let last = kio::clock::Wall::UNIX_EPOCH + Duration::from_nanos(u64::MAX - 1_000_000_000);
+	let mut playlist = Playlist::new(2);
+	for segment in 0..2 {
+		playlist.push(Entry {
+			program_date_time: Some(last),
+			..entry(segment, 0)
+		});
+	}
+	let text = &playlist.pending;
+	assert_eq!(text.matches("PROGRAM-DATE-TIME").count(), 2, "{text}");
+}
+
 /// An entry whose media starts off its grid line by another amount than the one before
 /// restates its wall clock, also when appended.
 #[test]

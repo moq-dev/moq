@@ -259,6 +259,7 @@ impl std::ops::DerefMut for Writing {
 }
 
 /// How the live path ended, which decides how the output track ends.
+#[derive(Clone, Copy)]
 enum Ended {
 	/// The source track finished: finish this one too, once nothing else can add a group.
 	Finished,
@@ -284,13 +285,14 @@ pub(crate) fn serve<M: Media>(
 	let info = hang::container::track_info(M::PRIORITY).with_timescale(rung.scale);
 	let producer = request.accept(info);
 	async move {
-		let (finished, mut finishing) = tokio::sync::watch::channel(false);
+		// How the live path ended, once it has.
+		let (ended, mut finishing) = tokio::sync::watch::channel(None);
 
 		let live = async {
 			// Released as the live path ends, so it holds admission open no longer than that.
 			let claims = claims;
 			let result = live(&rung, &producer, &claims).await;
-			let _ = finished.send(true);
+			let _ = ended.send(Some(*result.as_ref().unwrap_or(&Ended::Unfinished)));
 			result
 		};
 		let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
@@ -567,9 +569,9 @@ async fn live<M: Media>(
 /// The fetch path: serve fills of specific (past) groups, each one group at a time.
 ///
 /// Fill tasks run under a local [`JoinSet`](tokio::task::JoinSet) rather than
-/// detached. Retirement, or the live path ending after the source catalog did, takes
-/// whatever the handler already had queued, refuses later fills until the live path, which
-/// claims through a clone, has ended too, then closes admission by dropping the handler,
+/// detached. Retirement, the source track finishing, or the live path ending after the source
+/// catalog did, takes whatever the handler already had queued, refuses later fills until the
+/// live path, which claims through a clone, has ended too, then closes admission by dropping the handler,
 /// and drains those fetches before the track ends. Until then each fill keeps pace with its readers,
 /// even once the catalog has ended, since the live path may still be serving. Other
 /// teardown aborts them, so no source subscription or encoder session survives a failed
@@ -581,7 +583,7 @@ async fn live<M: Media>(
 async fn fetches<M: Media>(
 	rung: &Rung<M>,
 	dynamic: moq_net::track::Requests,
-	finishing: &mut tokio::sync::watch::Receiver<bool>,
+	finishing: &mut tokio::sync::watch::Receiver<Option<Ended>>,
 ) -> Result<(), Error> {
 	let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
 	// Fires as admission closes, so the fills serve what they owe without waiting on readers.
@@ -600,7 +602,7 @@ async fn fetches<M: Media>(
 				retired = true;
 				break;
 			},
-			_ = finishing.wait_for(|finished| *finished) => break,
+			_ = finishing.wait_for(Option::is_some) => break,
 			fill = dynamic.requested_fill() => match fill {
 				Ok(Some(fill)) => fill,
 				// The output track ended; nothing more to serve.
@@ -612,7 +614,10 @@ async fn fetches<M: Media>(
 	}
 
 	// A rung ending with its source catalog has its live path done, so it drains what it owes.
-	if retired || rung.ending.is_fired() {
+	// So does one whose source track finished: a publisher may finish its media before its
+	// catalog, and the track then finishes cleanly, so a fill it accepted must still land.
+	let finished = matches!(*finishing.borrow(), Some(Ended::Finished));
+	if retired || finished || rung.ending.is_fired() {
 		drainer.send_replace(true);
 		// A consumer that asked for a group before retirement is already waiting on
 		// it, whether or not this loop had reached it yet: the fill queues on the
@@ -648,7 +653,7 @@ async fn fetches<M: Media>(
 			loop {
 				tokio::select! {
 					biased;
-					_ = finishing.wait_for(|finished| *finished) => break,
+					_ = finishing.wait_for(Option::is_some) => break,
 					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
 						Ok(Some(fill)) => fill.refuse_groups(

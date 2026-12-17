@@ -329,6 +329,25 @@ struct Tally {
 /// A video frame waiting on a decode clock, with the codec config it was read under.
 type Held = (Pending, Option<Bytes>);
 
+/// What a track checks of the frames its inferred decode clock gives out after a return
+/// mid-group.
+///
+/// Leaving flushes the clock, settling a DTS for every frame it held before the rest of the group
+/// showed how far it reorders, so a frame read on after the return can be given a DTS past its
+/// PTS. The first such frame cuts the rest of the group, counted as a cut group is. The check runs
+/// on the DTS the clock actually gives out, so no prediction of the clock's settling can miss one.
+/// The next keyframe drains the group before it, so the cut is settled by then, and a cut arms
+/// recovery there: its leading pictures may reference what the cut dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Returned {
+	/// Nothing to check.
+	Settled,
+	/// Each frame must decode no later than it presents, until a keyframe.
+	Following,
+	/// A frame did not: the rest of its group drops, until a keyframe, across returns too.
+	Cut,
+}
+
 /// A frame read from its source.
 struct Pending {
 	frame: Frame,
@@ -426,6 +445,8 @@ struct Track {
 	declared: Option<DeclaredClock<Option<Held>>>,
 	/// The source group that clock runs for.
 	declared_group: Option<u64>,
+	/// What the inferred clock's frames are checked for after a return mid-group.
+	returned: Returned,
 	/// Loss counter at the last read, excluding declared ends.
 	recovery_gap: Option<u64>,
 	/// Leading pictures below the recovery keyframe have unavailable references, and whether
@@ -506,6 +527,7 @@ impl Track {
 			clock: DecodeClock::default(),
 			declared: None,
 			declared_group: None,
+			returned: Returned::Settled,
 			recovery_gap: None,
 			leading_floor: None,
 			held: None,
@@ -542,15 +564,23 @@ impl Track {
 			self.declared = self.declared.take().map(DeclaredClock::restart);
 			self.keyframe = None;
 			self.leading_floor = None;
+			self.returned = Returned::Settled;
 		}
 		let Kind::Video(stream_type) = self.kind else {
 			return self.push(name, pending, None, None, jitter);
 		};
-		// A declared endpoint increments both counters; only delivery loss arms recovery.
+		// The group a return read on in ends here, so whether it was cut is settled first.
+		let mut cut = false;
+		if pending.frame.keyframe && self.returned != Returned::Settled {
+			self.release(name, jitter, true)?;
+			cut = std::mem::replace(&mut self.returned, Returned::Settled) == Returned::Cut;
+		}
+		// A declared endpoint increments both counters; only delivery loss arms recovery, as does
+		// a cut, whose skip the frames it dropped were read under.
 		let gap = pending.skip.saturating_sub(pending.restart);
-		let recover = self.recovery_gap.replace(gap).is_none_or(|previous| previous != gap);
+		let recover = self.recovery_gap.replace(gap).is_none_or(|previous| previous != gap) || cut;
 		if pending.frame.keyframe {
-			let ahead = self.held == Some(pending.cut);
+			let ahead = self.held == Some(pending.cut) || cut;
 			self.leading_floor = recover.then_some((pending.frame.timestamp, ahead));
 		}
 		let leading = self
@@ -722,8 +752,9 @@ impl Track {
 				Poll::Ready(Some(Event::Cut { observed })) => {
 					self.latest = self.latest.max(observed);
 					self.settle = input.waiting_for_header;
+					// The source may return to read on in the group it cut, as a departure would.
 					if !input.waiting_for_header {
-						self.release(name, input.jitter, true)?;
+						self.depart(name, input.jitter)?;
 					}
 				}
 				Poll::Ready(Some(Event::GroupEnd)) => self.settle = true,
@@ -740,9 +771,13 @@ impl Track {
 				}
 			}
 		}
-		// Nothing more can come in below the frames still held for their DTS.
+		// Nothing more can come in below the frames still held for their DTS. A lost source may
+		// still return mid-group.
 		if self.read == Read::Ended && !input.waiting_for_header {
-			self.release(name, input.jitter, true)?;
+			match lost {
+				Some(_) => self.depart(name, input.jitter)?,
+				None => self.release(name, input.jitter, true)?,
+			}
 		}
 		Ok(lost)
 	}
@@ -938,12 +973,43 @@ impl Track {
 			let Some(((mut pending, description), dts)) = self.clock.pop(lookahead, delay, settle) else {
 				break;
 			};
+			if !self.returns(&pending, dts) {
+				jitter.lose(&self.key, true);
+				continue;
+			}
 			if self.read == Read::Live {
 				pending.arrived = pending.arrived.max(self.latest);
 			}
 			self.push(name, pending, Some(dts.into()), description, jitter)?;
 		}
 		Ok(())
+	}
+
+	/// Flush what the clocks hold as the source stops or cuts, perhaps mid-group, to return later. The flush
+	/// settles the inferred clock's held frames before the rest of the group shows how far it
+	/// reorders, so each DTS it gives out is checked from here on ([`Returned`]).
+	fn depart(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>) -> Result<()> {
+		// Only video reads through the inferred clock.
+		if matches!(self.kind, Kind::Video(_)) && self.declared.is_none() && self.returned == Returned::Settled {
+			self.returned = Returned::Following;
+		}
+		self.release(name, jitter, true)
+	}
+
+	/// Whether a frame the inferred clock gave `dts` goes out, as [`Returned`] decides after a
+	/// return mid-group.
+	fn returns(&mut self, pending: &Pending, dts: u64) -> bool {
+		match self.returned {
+			Returned::Settled => true,
+			Returned::Following if dts <= to_ticks(pending.frame.timestamp) => true,
+			Returned::Following => {
+				self.base.1 += 1;
+				self.base.2 += 1;
+				self.returned = Returned::Cut;
+				false
+			}
+			Returned::Cut => false,
+		}
 	}
 
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
@@ -2540,7 +2606,7 @@ where
 		for (name, track) in &mut self.program.tracks {
 			if track.read == Read::Live {
 				if !self.jitter.is_committed() {
-					track.release(name, &mut self.jitter, true)?;
+					track.depart(name, &mut self.jitter)?;
 				}
 				track.source.stop();
 				track.read = Read::Ended;
@@ -2838,14 +2904,15 @@ where
 				match track.read {
 					// A language or PID can stop matching while its source keeps publishing.
 					// Drop demand now and let only already buffered frames drain.
+					// Either may be selected or listed again and read on mid-group ([`Track::depart`]).
 					Read::Live | Read::Stale | Read::Withdrawn if !track.cataloged && excluded.contains(name) => {
-						track.release(name, &mut self.jitter, true)?;
+						track.depart(name, &mut self.jitter)?;
 						track.source.stop();
 						track.read = Read::Unselected;
 					}
 					Read::Withdrawn if track.cataloged => track.read = Read::Live,
 					Read::Live if !track.cataloged && !track.listed => {
-						track.release(name, &mut self.jitter, true)?;
+						track.depart(name, &mut self.jitter)?;
 						track.read = Read::Withdrawn;
 					}
 					_ => {}
@@ -3573,7 +3640,7 @@ where
 			si.track.clear();
 		}
 		for (name, track) in &mut self.program.tracks {
-			track.release(name, &mut self.jitter, true)?;
+			track.depart(name, &mut self.jitter)?;
 			track.read = Read::Stale;
 		}
 		Ok(())

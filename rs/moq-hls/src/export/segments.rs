@@ -849,7 +849,7 @@ pub struct Consumer {
 	/// The reset epoch and next append position; errors leave it unchanged.
 	position: (u64, u64),
 	/// The append position the window had reached when the cursor opened, until it first peeks or
-	/// yields media. A row listed before it whose media the source no longer serves is skipped
+	/// yields any row. A row listed before it whose media the source no longer serves is skipped
 	/// rather than refused: a cursor opened mid-broadcast lists rows older than the source keeps,
 	/// and has omitted nothing by starting after them. Rows listed later are never skipped.
 	listed: Option<u64>,
@@ -979,14 +979,13 @@ impl Consumer {
 			let bytes = ready!(bytes);
 			let row = self.fetch.take().expect("fetching above").row().clone();
 			match bytes? {
-				// `next` yields this row, never skipping past it.
-				Some(bytes) => {
-					self.listed = None;
-					break (row, bytes);
-				}
+				Some(bytes) => break (row, bytes),
 				None => ready!(self.poll_skip(waiter, row.segment))?,
 			}
 		};
+		// `next` yields this row, never skipping past it, and every row after it is one it would
+		// omit, a gap included.
+		self.listed = None;
 		Poll::Ready(Ok(Some(Info {
 			segment: row.segment,
 			bytes,
@@ -1007,8 +1006,8 @@ impl Consumer {
 	///
 	/// Gaps keep their segment numbers and carry no media. Across a long pause the cursor
 	/// skips gaps that have left the playlist, retaining media independently of those gaps.
-	/// Until the first segment with media, it also skips rows already listed when the cursor
-	/// opened whose media the source no longer serves.
+	/// Until it first yields a segment, gap or media, it also skips rows already listed when the
+	/// cursor opened whose media the source no longer serves.
 	///
 	/// A reset or lost media row fails with [`RecordingLagged`](crate::Error::RecordingLagged).
 	/// Unavailable media fails with [`SegmentUnavailable`](crate::Error::SegmentUnavailable).
@@ -1037,13 +1036,12 @@ impl Consumer {
 			// A failure leaves the position for a retry to fetch the row afresh.
 			let row = self.fetch.take().expect("fetching above").row().clone();
 			match media? {
-				Some(media) => {
-					self.listed = None;
-					break (row, Some(media));
-				}
+				Some(media) => break (row, Some(media)),
 				None => ready!(self.poll_skip(waiter, row.segment))?,
 			}
 		};
+		// Any row yielded, a gap included, commits the cursor: skipping a later one would omit it.
+		self.listed = None;
 		self.position.1 += 1;
 		Poll::Ready(Ok(Some(Segment {
 			segment: row.segment,

@@ -82,3 +82,7 @@ Public API: none beyond query handling in the server. Wire: none.
 ## Hosts
 
 - macos - Safari playback and `mediastreamvalidator`
+
+## Required
+
+- [Cross-edge segment URLs](/quest/0.22.0/media-pipeline-rereview-fixes.md) - parts and preload hints share the segment URL, which must name the same bytes on every edge

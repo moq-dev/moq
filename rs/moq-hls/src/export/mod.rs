@@ -5034,6 +5034,40 @@ mod tests {
 		));
 	}
 
+	// Yielding a gap commits the cursor as yielding media does: a later row whose media is gone is
+	// a loss it would omit, even one listed before it opened, so it fails rather than skip it.
+	#[tokio::test(start_paused = true)]
+	async fn a_cursor_never_skips_media_after_a_gap() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		// Segments 0 and 3 lose their media before the cursor opens, and group 0 overruns slots 1
+		// and 2. Each group fails only once the watch read it, so its segment is still listed.
+		let first = video0.open(0);
+		let lost = video0.open(6_000);
+		video0.at(8_000);
+		video0.at(10_000);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		first.abort();
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		lost.abort();
+		video0.finish();
+		let snapshot = test.finished("video0").await;
+		assert_eq!(gaps(&snapshot), [1, 2]);
+
+		let mut cursor = test.rendition("video0").segments();
+		let mut next = async || cursor.next().await.map(|s| s.map(|s| (s.segment, s.media.is_some())));
+		assert_eq!(
+			next().await.unwrap(),
+			Some((1, false)),
+			"segment 0's media was gone when it opened"
+		);
+		assert_eq!(next().await.unwrap(), Some((2, false)));
+		assert!(matches!(
+			next().await,
+			Err(crate::Error::SegmentUnavailable { segment: 3 })
+		));
+	}
+
 	// A publisher dropping a listed group it must fetch again, before the read or while a cursor
 	// already waits on it, with the broadcast still live, is a missing row: one listed before the
 	// cursor opened is skipped rather than failing the recording, whatever error the drop names.
