@@ -2005,9 +2005,10 @@ export class Producer implements Table {
 	 * A claim through the result is announced at each exact path at or beneath its prefix. What a
 	 * peer announces through the result is filed at its own prefix when that is one of the exact
 	 * paths, since it may be a broadcast that serves nothing deeper, and otherwise at each exact
-	 * path beneath it. A plain listing for a reader limited to a deeper exact path, such as
-	 * `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
-	 * served; a covering listing shows the claim.
+	 * path beneath it, as is a moq-lite-07 claim shown beneath the prefix it was made at, each such
+	 * filing serving only its own path. A plain listing for a reader limited to a deeper exact
+	 * path, such as `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its
+	 * request is served; a covering listing shows the claim.
 	 *
 	 * The limit stays local: a peer of any version is told each filing as a claim on the prefix it
 	 * is filed at, and on moq-lite-07 how far beneath the claim's own prefix it lies. A request it
@@ -2249,18 +2250,35 @@ export class Producer implements Table {
 		server.onChange = (path) => this.#state.refresh(path);
 		server.onReject = (path, err) => this.#state.refuse(path, server, err);
 		if (publishes) server.publishes = (path) => this.#state.publishes(path, server.route.identity);
-		const filed = this.#scope.filed(prefix, originated);
+		// With exact paths, a claim made here, or a peer's shown beneath the prefix it was made at,
+		// is filed at every exact path it covers, as Rust's `filed_exact` spreads it.
+		const spreads = (route: WireRoute) => originated || (route.above ?? 0n) > 0n;
+		let filed = this.#scope.filed(prefix, spreads(route));
 		if (filed.length === 0) throw new Error("prefix is outside the origin scope");
-		// A claim from a handle limited to exact paths carries the limit. Made here, or filed at an
-		// exact path beneath its prefix, each filing serves only its own path (Rust's `alone`).
+		// A claim from a handle limited to exact paths carries the limit. Made here, or shown beneath
+		// the prefix it was made at, each filing serves only its own path (Rust's
+		// `serves_only_its_prefix`), as the current route's Above says.
 		const exact = this.#scope.exact && this.#scope;
 		const file = () => {
 			for (const [at, below] of filed) {
 				const route = server.route;
 				const lowered = below === 0n ? route : { ...route, above: (route.above ?? 0n) + below };
-				const alone = exact && (originated || below > 0n) ? at : undefined;
+				const alone = exact && (originated || (lowered.above ?? 0n) > 0n) ? at : undefined;
 				this.#state.file(at, server, lowered, originated, exact ? { only: exact, alone } : undefined);
 			}
+		};
+		// A peer's claim whose Above crosses zero spreads over the exact paths beneath, or stops
+		// spreading: the filings it leaves are withdrawn before the rest are filed again.
+		const refile = (next: WireRoute) => {
+			if (!exact || spreads(next) === spreads(server.route)) return;
+			const refiled = this.#scope.filed(prefix, spreads(next));
+			const kept = new Set(refiled.map(([at]) => at));
+			for (const [at] of filed) {
+				if (kept.has(at) || !inserted) continue;
+				this.#state.file(at, server, undefined, originated);
+				this.#state.refreshPrefix(at);
+			}
+			filed = refiled;
 		};
 		const refresh = () => {
 			for (const [at] of filed) this.#state.refreshPrefix(at);
@@ -2323,6 +2341,7 @@ export class Producer implements Table {
 			const previous = server.route;
 			const restart = previous.identity !== next.identity;
 			if (inserted && restart) this.#state.restart(server);
+			refile(next);
 			server.route = next;
 			if (!inserted) return;
 			if (restart || (previous.epoch ?? 0n) !== (next.epoch ?? 0n)) receive(server);

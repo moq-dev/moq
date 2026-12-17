@@ -5226,3 +5226,46 @@ test("an identity's exact copy at a deeper filing does not hide its plain copy b
 	lower.close();
 	origin.close();
 });
+
+// Mirrors the Rust `a_claim_on_an_exact_origin_is_filed_at_its_exact_paths` and
+// `a_change_of_above_moves_what_an_exact_filing_serves`: a peer's claim at exact `room` shown
+// beneath where it was made is filed at the nested exact `room/a/b` too, each filing serving only
+// its own path, and a change of its Above in the same run moves that both ways. A reader limited
+// to `room/a/b` is shown the claim at `room` only while that filing serves it, and its request is
+// served throughout.
+test("a change of Above moves what a peer's exact claim serves", async () => {
+	const runs: [bigint, bigint][] = [
+		[1n, 0n],
+		[0n, 1n],
+	];
+	for (const [start, then] of runs) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const answer = new BroadcastProducer();
+		const route = WireRoute.normalize({ identity: Identity.random(), above: start });
+		const handle = wireOf(exact).receive(Path.from("room"), route);
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(answer.consume());
+		})();
+		const deeper = origin.scopeExact(Path.empty(), [Path.from("room/a/b")]);
+		const covering = await announcedView(deeper, Path.empty(), { covering: true });
+		const plain = await announcedView(deeper, Path.empty());
+		const shown = (view: typeof plain) => [...view.peek().keys()].map(String).sort();
+		const expected = (above: bigint) => ({
+			above,
+			covering: above > 0n ? ["room/a/b"] : ["room"],
+			plain: above > 0n ? ["room/a/b"] : [],
+		});
+		await settle();
+		expect({ above: start, covering: shown(covering), plain: shown(plain) }).toEqual(expected(start));
+		wireOf(handle).update({ ...route, above: then });
+		await settle();
+		expect({ above: then, covering: shown(covering), plain: shown(plain) }).toEqual(expected(then));
+		expect(await routed(origin.consume(), Path.from("room/a/b"))).toBeDefined();
+		await covering.close();
+		await plain.close();
+		handle.close();
+		answer.close();
+		origin.close();
+	}
+});
