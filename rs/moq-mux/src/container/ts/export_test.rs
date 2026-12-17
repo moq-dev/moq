@@ -6619,62 +6619,172 @@ async fn zero_delay_keeps_arrival_order() {
 #[tokio::test(start_paused = true)]
 async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
 	for delay in [Duration::ZERO, Duration::from_millis(100)] {
-		untimed_keyframe_held_for_reordering(delay).await;
+		untimed_keyframe_held_for_reordering(delay, false).await;
 	}
 }
 
-async fn untimed_keyframe_held_for_reordering(delay: Duration) {
+/// The same beside a Baseline rendition of the same pictures, which reorders nothing and so
+/// knows each DTS as it is read: its pictures wait for the held keyframe too, rather than
+/// carrying the clock past it and past the audio waiting on it.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_plain_video_waits_for_an_untimed_keyframe_held_for_reordering() {
+	untimed_keyframe_held_for_reordering(Duration::ZERO, true).await;
+}
+
+/// Video that stalls with its untimed keyframe still held for reordering, beside audio that
+/// keeps every frame at one presentation time, so its span never releases the hold: the audio
+/// waits in the jitter buffer, charged against its track's byte budget, and is read no further
+/// once that is spent.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_behind_stalled_untimed_video_keeps_its_byte_budget() {
+	let mut rig = untimed_high().await;
+	let mut export = rig.export(Duration::ZERO).await;
+	let mut out = Vec::new();
+	// The keyframe and two pictures after it, short of the five that settle it.
+	const PICTURES: u64 = 3;
+	for tick in 0..PICTURES {
+		rig.at(tick * VIDEO_US).await;
+		untimed_picture(&mut rig, tick);
+		out.extend(poll_frames(&mut export));
+	}
+	// Twice the budget, each frame near the largest ADTS frame, all presented with the keyframe.
+	const PAYLOAD: usize = 8_000;
+	let budget = crate::jitter::MAX_BYTES;
+	for index in 0..2 * budget / PAYLOAD {
+		rig.audio
+			.write(Frame {
+				timestamp: Timestamp::from_micros(rig.offset + VIDEO_US).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(vec![index as u8; PAYLOAD]),
+				keyframe: (index as u64).is_multiple_of(AUDIO_GROUP),
+			})
+			.unwrap();
+		if index % 64 == 0 {
+			out.extend(poll_frames(&mut export));
+		}
+	}
+	out.extend(poll_frames(&mut export));
+
+	let held = export.buffered() - PICTURES as usize;
+	// Each frame costs its payload and a little more, so the budget holds a few less than it
+	// fits payloads.
+	assert!(held * PAYLOAD <= budget + PAYLOAD, "{held} frames held past the budget");
+	assert!(
+		held * (PAYLOAD + 1_024) >= budget,
+		"{held} frames held, short of the budget"
+	);
+	assert_decodes_after_the_clock(&out);
+}
+
+/// The rig's video as 720p H.264 High at level 3.1 that declares no reordering or timing, a
+/// minute in, so the first pictures can decode the reordering ahead of their presentation.
+async fn untimed_high() -> Interleave {
 	let mut rig = Interleave::new().await;
-	// A minute in, so the first pictures can decode the reordering ahead of their presentation.
 	rig.offset = 60_000_000;
-	let config = |catalog: &mut crate::catalog::Producer| {
-		let mut snapshot = catalog.modify(None).unwrap();
-		let video = snapshot.video.renditions.values_mut().next().unwrap();
-		video.codec = H264 {
-			profile: 0x64,
-			constraints: 0,
+	let mut snapshot = rig._catalog.modify(None).unwrap();
+	let video = snapshot.video.renditions.values_mut().next().unwrap();
+	video.codec = H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: false,
+	}
+	.into();
+	video.coded_width = Some(1280);
+	video.coded_height = Some(720);
+	drop(snapshot);
+	rig
+}
+
+/// I P B B ... in decode order, a GOP of 15, each presented a frame after it arrives.
+const UNTIMED_ORDER: [u64; 15] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 13];
+
+/// Write the untimed High rendition's picture of `tick`, in decode order.
+fn untimed_picture(rig: &mut Interleave, tick: u64) {
+	let (gop, index) = (tick / GOP, tick % GOP);
+	let keyframe = index == 0;
+	let slice = if keyframe {
+		vec![0x65u8; 3_000]
+	} else {
+		vec![0x41u8; 400]
+	};
+	rig.video
+		.write(Frame {
+			timestamp: Timestamp::from_micros(rig.offset + (gop * GOP + UNTIMED_ORDER[index as usize] + 1) * VIDEO_US)
+				.unwrap(),
+			decode: None,
+			duration: None,
+			payload: length_prefixed(&[&slice]),
+			keyframe,
+		})
+		.unwrap();
+}
+
+async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool) {
+	let mut rig = untimed_high().await;
+	// A Baseline rendition beside it, presenting the same pictures in order.
+	let mut baseline = plain.then(|| {
+		let track = rig
+			._broadcast
+			.create_track(
+				rig._broadcast.unique_name(".avc1"),
+				hang::container::track_info(hang::catalog::PRIORITY.video),
+			)
+			.unwrap();
+		let mut cfg = VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
 			level: 0x1f,
 			in_band: false,
-		}
-		.into();
-		video.coded_width = Some(1280);
-		video.coded_height = Some(720);
-	};
-	config(&mut rig._catalog);
+		});
+		cfg.container = Container::Legacy;
+		cfg.description =
+			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+		rig._catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.insert(track.name().to_string(), cfg);
+		Producer::new(track, HangWire::legacy(crate::container::Kind::Video))
+	});
 	let mut export = rig.export(delay).await;
-	// I P B B ... in decode order, a GOP of 15, each presented a frame after it arrives.
-	const ORDER: [u64; 15] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 13];
 	let mut out = Vec::new();
 	for tick in 0..TICKS / 2 {
 		rig.at(tick * VIDEO_US).await;
-		let (gop, index) = (tick / GOP, tick % GOP);
-		let keyframe = index == 0;
-		let slice = if keyframe {
-			vec![0x65u8; 3_000]
-		} else {
-			vec![0x41u8; 400]
-		};
-		rig.video
-			.write(Frame {
-				timestamp: Timestamp::from_micros(rig.offset + (gop * GOP + ORDER[index as usize] + 1) * VIDEO_US)
-					.unwrap(),
-				decode: None,
-				duration: None,
-				payload: length_prefixed(&[&slice]),
-				keyframe,
-			})
-			.unwrap();
+		untimed_picture(&mut rig, tick);
+		if let Some(baseline) = &mut baseline {
+			let keyframe = tick.is_multiple_of(GOP);
+			let slice = if keyframe { [0x65u8; 400] } else { [0x41u8; 400] };
+			baseline
+				.write(Frame {
+					timestamp: Timestamp::from_micros(rig.offset + (tick + 1) * VIDEO_US).unwrap(),
+					decode: None,
+					duration: None,
+					payload: length_prefixed(&[&slice]),
+					keyframe,
+				})
+				.unwrap();
+		}
 		out.extend(poll_frames(&mut export));
 		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
 	}
 	rig.finish();
+	if let Some(baseline) = &mut baseline {
+		baseline.finish_in_place().unwrap();
+	}
 	out.extend(drain_frames(&mut export).await);
 
 	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
 	let video = video_pes_timing(&bytes);
-	assert_eq!(video.len() as u64, TICKS / 2, "{delay:?}");
-	for pair in video.windows(2) {
-		assert!(pair[0].1 < pair[1].1, "{video:?}");
+	let renditions = 1 + u64::from(plain);
+	assert_eq!(video.len() as u64, renditions * TICKS / 2, "{delay:?}");
+	// The renditions interleave, each in its own decode order.
+	if !plain {
+		for pair in video.windows(2) {
+			assert!(pair[0].1 < pair[1].1, "{video:?}");
+		}
 	}
 	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
 	// The audio from the first keyframe's presentation on.
