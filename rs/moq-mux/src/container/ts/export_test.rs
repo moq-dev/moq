@@ -6669,6 +6669,51 @@ async fn zero_delay_audio_waits_across_a_clean_group_end_of_untimed_video() {
 	.await;
 }
 
+/// The untimed 720p High video with a catalog `reorder` (zero, in presentation order, or two):
+/// each group decodes on the clock that declares, which knows every DTS once the group's first
+/// pictures past the depth are read. When the video then stalls, still live, the audio read beside
+/// it at zero delay goes out as it arrives rather than waiting behind the video for the hold's span.
+/// The rig writes audio up to a frame after its time, so at zero delay some of it goes out late
+/// whatever the hold does: only what is held is judged.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_beside_stalled_declared_video_is_not_held() {
+	for reorder in [0, 2] {
+		let mut rig = untimed_high().await;
+		rig._catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.values_mut()
+			.next()
+			.unwrap()
+			.reorder = Some(reorder);
+		let mut export = rig.export(Duration::ZERO).await;
+		let mut out = Vec::new();
+		const PICTURES: u64 = 6;
+		for tick in 0..PICTURES {
+			rig.at(tick * VIDEO_US).await;
+			let mut frame = untimed_frame(rig.offset, tick);
+			if reorder == 0 {
+				frame.timestamp = Timestamp::from_micros(rig.offset + (tick + 1) * VIDEO_US).unwrap();
+			}
+			rig.video.write(frame).unwrap();
+			out.extend(poll_frames(&mut export));
+			rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+		}
+		// A second of audio on time while the video sends nothing more.
+		let stall = PICTURES * VIDEO_US;
+		for at in (stall..=stall + 1_000_000).step_by(AUDIO_US as usize) {
+			rig.at(at).await;
+			rig.audio_until(at, &mut export, &mut out);
+		}
+		out.extend(poll_frames(&mut export));
+		// The pictures the stalled clock still holds, and the audio frame just read.
+		let held = export.buffered();
+		assert!(held <= 4, "reorder {reorder}: {held} frames held behind video whose DTS is declared");
+	}
+}
+
 /// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
 #[derive(Default)]
 struct Untimed {

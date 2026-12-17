@@ -263,7 +263,7 @@ impl Registered {
 
 		let mut catalog = encoder.catalog();
 		// A resampler holds input past the frame it completes, so its frames trail by more than their
-		// own duration: measure the delay rather than state the encoder's zero.
+		// own duration: declare no delay rather than the encoder's zero.
 		if resampler.is_some() {
 			catalog.delay = None;
 		}

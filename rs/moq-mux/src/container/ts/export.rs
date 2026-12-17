@@ -3745,8 +3745,9 @@ where
 	/// delivering it late. Such video holds the rest from its first keyframe on, across the gap
 	/// between a group whose end settled its clock and the next. Several such clocks wait on each
 	/// other alike, so a shallow one does not carry the PCR past a deeper one's first picture.
-	/// Video that stalls holds the rest back at most [`MAX_REORDER`], the longest any decode clock
-	/// holds a frame. The active program keeps its hold while a replacement is prepared, and
+	/// Video that stalls holds the rest back only until what is queued behind it spans
+	/// [`MAX_REORDER`] of media time, the longest any decode clock holds a frame: a shorter burst
+	/// read while the video and everything else pause waits for the video to resume. The active program keeps its hold while a replacement is prepared, and
 	/// a committed switch keeps arrival order, as the old program is no longer read.
 	fn hold_for_video(&mut self) -> &mut jitter::Buffer<TrackKey, Queued> {
 		// The hold is the active engine's: a replacement being prepared leaves it to the program
@@ -3759,6 +3760,9 @@ where
 				.filter(|track| {
 					matches!(track.kind, Kind::Video(_))
 						&& track.read == Read::Live
+						// A group on the clock its catalog `reorder` declares has every DTS known
+						// as it is read, so nothing waits behind it.
+						&& track.declared.is_none()
 						&& matches!(track.timing.bound(), Bound::Pictures(_))
 						// Started on this timeline, so a clean group end that settled its clock
 						// still holds the rest behind the next keyframe's DTS.

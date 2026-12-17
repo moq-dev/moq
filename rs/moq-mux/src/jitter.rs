@@ -1248,8 +1248,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// tracks whose next frames may decode before them, until those push frames decoding no earlier; all of
 	/// a generation they have yet to push to. Held frames go out in neither order nor a shed
 	/// ([`Self::shed`]), and their track reads on while its budget lasts ([`Self::full`]). A
-	/// track whose queue spans more than `span` releases its front anyway, so one that stalls
-	/// holds the others back only so far. Without `keys`, frames go out in order.
+	/// track whose queue spans more than `span` of decode time releases its front anyway, so one
+	/// that stalls holds the others back only so far while they keep reading. The bound is in media
+	/// time, not wall time: a shorter queue waits for the held track however long it pauses. Without `keys`, frames go out in order.
 	pub fn hold_behind(&mut self, keys: Vec<K>, span: Duration) {
 		self.hold = (!keys.is_empty()).then_some(Hold { keys, span });
 	}
