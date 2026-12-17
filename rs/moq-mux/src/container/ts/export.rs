@@ -6594,7 +6594,7 @@ mod tests {
 			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
 			config.bitrate = Some(bitrate);
 			catalog.audio.renditions.insert("audio".into(), config);
-			super::audio_floor(&catalog)
+			super::AudioFloor::new(0, &catalog).rate(|_| 0)
 		};
 		assert_eq!(floor(u64::MAX), floor(1 << 40));
 	}
