@@ -687,7 +687,10 @@ mod tests {
             Some(start.saturating_add(Duration::from_millis(20)))
         );
         let release = half.saturating_add(Duration::from_millis(5));
-        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, half, fast), Some(release));
+        assert_eq!(
+            pacer.delay(rtt, u64::from(mtu), mtu, half, fast),
+            Some(release)
+        );
         assert_eq!(
             pacer.delay(
                 rtt,
