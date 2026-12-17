@@ -7,7 +7,7 @@
 ## Plan
 
 Decided 2026-12-15 (maintainer, `/quest-import` of [moq-dev/moq#11985](https://github.com/moq-dev/moq/issues/11985)):
-- ✅ Split `#11985` into two parallel quests: (1) static Hang catalogs + eager hinted `sync.interval` in `moq-mux` and `@moq/publish` (this quest), and (2) explicit opt-in fallback `Duration` on `moq_hls::export::Config` when `sync.interval` is absent ([Opt-in sync.interval fallback in moq-hls](/quest/0.22.x/hls-fallback-interval.md)) (rejected: keeping live jitter/delay catalog republishes; closing HLS fallback; keeping current behavior).
+- ✅ Split `#11985` into two parallel quests: (1) static Hang catalogs + eager hinted `sync.interval` in `moq-mux` and `@moq/publish` (this quest), and (2) explicit opt-in fallback `Duration` on `moq_hls::export::Config` when `sync.interval` is absent (shipped in [moq-dev/moq#12279](https://github.com/moq-dev/moq/pull/12279)) (rejected: keeping live jitter/delay catalog republishes; closing HLS fallback; keeping current behavior).
 
 Verified state on `main`:
 - `rs/moq-mux/src/catalog/producer.rs:108-162` maintains `ESTIMATE_WINDOW`, `Throttle`, and `Msf::{hints, declared}` solely because Hang still live-republishes measured `jitter`/`bitrate`/`delay`/`framerate` while MSF already froze hinted values in `#7161`.
@@ -36,5 +36,4 @@ Public API: additive/deprecation-only in `moq-mux` (deprecating `container::Prod
 
 ## Related
 
-- [Opt-in sync.interval fallback in moq-hls](/quest/0.22.x/hls-fallback-interval.md) - sibling quest from [#11985](https://github.com/moq-dev/moq/issues/11985) (owns closing the issue)
 - [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - removes `0.22.x` deprecations in `0.23`

@@ -965,3 +965,106 @@ async fn included_resources_name_both_catalog_and_referenced_media() {
 	get(init).await;
 	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
 }
+
+/// A root listing only includes numbers them on its fallback grid, and keeps that grid once its
+/// catalog lists its own media and declares another interval.
+#[tokio::test(start_paused = true)]
+async fn an_include_pins_the_fallback_grid() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.sync.interval = None;
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let mut parent = publish(&origin, "room/live", &root, &value);
+	let ladder = Identity::random();
+	let _child = publish(&origin, "room/ladder", &ladder, &catalog());
+	let mut config = super::Config::default();
+	config
+		.export
+		.set_fallback_interval(Some(Duration::from_secs(4)))
+		.unwrap();
+	let server = Server::new(origin.consume(), config);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&ladder).to_string(),
+	};
+	let lookup = async || {
+		let crate::export::include::Lookup::Found(rendition) = broadcaster
+			.include(&at, crate::export::Kind::Video, "same")
+			.await
+			.unwrap()
+		else {
+			panic!("the include lists its rendition");
+		};
+		rendition
+	};
+	let included = lookup().await;
+	assert_eq!(included.target_duration(), 8, "4s segments");
+
+	// The root now lists its own media and declares a 2s interval.
+	parent
+		.catalog
+		.update(&parent_catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	frames(&parent.video, 0);
+	master(&server, &format!("@{}/video/same/", crate::export::token(&root)), true).await;
+	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
+	assert_eq!(own.target_duration(), 8, "still 4s segments");
+	let kept = lookup().await;
+	assert!(
+		std::sync::Arc::ptr_eq(&included, &kept),
+		"the include was rebuilt on another grid"
+	);
+}
+
+/// An include that has listed nothing yet leaves the fallback unpinned, so the interval the root
+/// declares along with its own media still takes over, for the include as well.
+#[tokio::test(start_paused = true)]
+async fn a_pending_include_leaves_the_fallback_unpinned() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.sync.interval = None;
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let mut parent = publish(&origin, "room/live", &root, &value);
+	let ladder = Identity::random();
+	// Announced, but its catalog has not answered yet.
+	let mut child = announce(&origin, "room/ladder", &ladder);
+	let mut config = super::Config::default();
+	config
+		.export
+		.set_fallback_interval(Some(Duration::from_secs(4)))
+		.unwrap();
+	let server = Server::new(origin.consume(), config);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	// The include's catalog is wanted only once the root watcher synced the first root catalog.
+	let mut demand = child.catalog.demand();
+	while !demand.wanted_changed().await.unwrap() {}
+
+	// The root lists its own media and declares a 2s interval before the include answers.
+	parent
+		.catalog
+		.update(&parent_catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	frames(&parent.video, 0);
+	master(&server, &format!("@{}/video/same/", crate::export::token(&root)), true).await;
+	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
+	assert_eq!(own.target_duration(), 4, "2s segments");
+
+	child.catalog.update(&catalog(), Timestamp::ZERO).unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&ladder).to_string(),
+	};
+	let crate::export::include::Lookup::Found(included) = broadcaster
+		.include(&at, crate::export::Kind::Video, "same")
+		.await
+		.unwrap()
+	else {
+		panic!("the include lists its rendition");
+	};
+	assert_eq!(included.target_duration(), 4, "2s segments");
+}

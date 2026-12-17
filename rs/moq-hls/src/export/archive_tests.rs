@@ -106,6 +106,11 @@ struct Recording {
 
 impl Recording {
 	async fn new() -> Self {
+		Self::with_catalog(catalog()).await
+	}
+
+	/// Record a source publishing `source` as its catalog.
+	async fn with_catalog(source: hang::Catalog) -> Self {
 		let counting = Counting::default();
 		let store = Store::new(counting.clone(), "rec");
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -115,7 +120,7 @@ impl Recording {
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(track, json);
-		catalog.update(&self::catalog(), Timestamp::ZERO).unwrap();
+		catalog.update(&source, Timestamp::ZERO).unwrap();
 
 		let mut sources = HashMap::new();
 		for name in ["360p", "1080p", "audio"] {
@@ -228,12 +233,23 @@ struct Replay {
 	broadcaster: Broadcaster,
 	/// Keeps the served broadcast's origin open.
 	_origin: moq_net::origin::Producer,
+	/// Keeps the served broadcast announced.
+	_route: moq_net::origin::Route,
 	consumer: tokio::task::JoinHandle<moq_archive::Result<()>>,
 	driver: tokio::task::JoinHandle<moq_net::Error>,
 }
 
 impl Replay {
 	async fn open(store: &Store<Counting>, cache: u64) -> Self {
+		let replay = Self::serve(store, cache, Config::default()).await;
+		kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+			.await
+			.expect("a rendition becomes playable or fails");
+		replay
+	}
+
+	/// Serve `store` back, exporting it with `config` without waiting for a rendition.
+	async fn serve(store: &Store<Counting>, cache: u64, config: Config) -> Self {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
@@ -244,14 +260,12 @@ impl Replay {
 		let consumer = tokio::spawn(consumer.run());
 		broadcast.announce().unwrap();
 
-		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, Config::default());
-		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
-			.await
-			.expect("a rendition becomes playable or fails");
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, config);
 
 		Self {
 			broadcaster,
 			_origin: origin,
+			_route: broadcast,
 			consumer,
 			driver,
 		}
@@ -498,4 +512,91 @@ async fn a_durable_recording_lists_the_window() {
 	// Eight 2s segments cover the window.
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:4\n"), "{playlist}");
 	assert!(!playlist.contains(&format!("seg/{tag}.3.m4s\n")), "{playlist}");
+}
+
+/// A finished three-segment recording whose catalog declares `interval`, if any.
+async fn recorded(interval: Option<Duration>) -> Store<Counting> {
+	let mut source = catalog();
+	source.sync.interval = interval;
+	let mut recording = Recording::with_catalog(source).await;
+	for segment in 0..3 {
+		add_segment(&mut recording, segment);
+	}
+	recording.finish().await
+}
+
+/// An export numbering segments on `interval` while the catalog declares none.
+fn fallback(interval: Duration) -> Config {
+	let mut config = Config::default();
+	config.set_fallback_interval(Some(interval)).unwrap();
+	config
+}
+
+/// Without a fallback, a recording whose catalog never declared a join interval lists nothing,
+/// since no grid numbers its segments.
+#[tokio::test(start_paused = true)]
+async fn a_recording_without_an_interval_lists_nothing_by_default() {
+	let store = recorded(None).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, Config::default()).await;
+	let ended = kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.renditions().next())
+		.await
+		.expect("the finished catalog ends the cursor");
+	assert!(matches!(ended, Ok(None)), "nothing was added before the catalog ended");
+	assert!(replay.broadcaster.rendition(Kind::Video, "1080p").is_none());
+	assert!(replay.broadcaster.rendition(Kind::Audio, "audio").is_none());
+	assert!(!replay.broadcaster.master_playlist(None).contains("media.m3u8"));
+}
+
+/// A fallback interval exports a recording whose catalog never declared one: a recorder reads
+/// every rendition, and each lists the whole recording on the fallback grid.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_interval_exports_a_recording_without_one() {
+	let store = recorded(None).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::from_secs(2))).await;
+
+	let mut cursor = replay.broadcaster.renditions();
+	let mut added = Vec::new();
+	while let Some(event) = kio::clock::timeout(Duration::from_secs(5), cursor.next())
+		.await
+		.expect("the rendition set settles")
+		.unwrap()
+	{
+		if let renditions::Event::Added(rendition) = event {
+			assert_eq!(rendition.interval(), Duration::from_secs(2), "{}", rendition.name);
+			added.push(rendition.name.clone());
+		}
+	}
+	added.sort();
+	assert_eq!(added, ["1080p", "360p", "audio"]);
+
+	for (kind, name) in [(Kind::Video, "1080p"), (Kind::Video, "360p"), (Kind::Audio, "audio")] {
+		let tag = replay.rendition(kind, name).tag().to_string();
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+			.await;
+		for segment in 0..3 {
+			assert!(
+				playlist.contains(&format!("seg/{tag}.{segment}.m4s\n")),
+				"{name}: {playlist}"
+			);
+		}
+		let media = replay.rendition(kind, name).listed_segment(2).await.unwrap().unwrap();
+		assert_eq!(&media[4..8], b"moof");
+	} // Every rendition has indexed the whole recording by now.
+	let master = replay.broadcaster.master_playlist(None);
+	assert!(master.contains("video/1080p/media.m3u8") && master.contains("audio/audio/media.m3u8"));
+}
+
+/// A catalog that declares its join interval keeps it over the fallback.
+#[tokio::test(start_paused = true)]
+async fn a_declared_interval_wins_over_the_fallback() {
+	let store = recorded(Some(Duration::from_secs(2))).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::from_secs(4))).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	assert_eq!(
+		replay.rendition(Kind::Video, "1080p").interval(),
+		Duration::from_secs(2)
+	);
 }
