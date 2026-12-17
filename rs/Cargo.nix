@@ -21889,6 +21889,10 @@ rec {
             packageId = "moq-json";
           }
           {
+            name = "moq-msf";
+            packageId = "moq-msf";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
           }

@@ -27,8 +27,8 @@ pub(super) async fn rung<M: Media>(mut rung: Rung<M>, mut producer: track::Produ
 				// Drain even a long group so upstream can make progress under its cache budget.
 				while group.next_frame().await?.is_some() {}
 				match group.end() {
-					Some(end)  =>  drop(output.finish_at(end)?),
-					None  =>  drop(output.finish()?),
+					Some(end) => drop(output.finish_at(end)?),
+					None => drop(output.finish()?),
 				}
 			}
 			// A bounded range ending does not declare an end for the whole track.
@@ -76,8 +76,8 @@ pub(super) async fn catalog(output: broadcast::Consumer, request: track::Request
 				target.write_timestamp(frame.timestamp)?;
 			}
 			match group.end() {
-				Some(end)  =>  drop(target.finish_at(end)?),
-				None  =>  drop(target.finish()?),
+				Some(end) => drop(target.finish_at(end)?),
+				None => drop(target.finish()?),
 			}
 		}
 		producer.finish_at(source.finished().await?)?;
