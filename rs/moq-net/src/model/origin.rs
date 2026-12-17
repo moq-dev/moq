@@ -2239,8 +2239,9 @@ struct TableCursor {
 	/// the cursor's scope nor an entry's paths, prefix or exclusions change once made, so a
 	/// route change asks each entry once, however long both lists are. An entry that leaves
 	/// is dropped from it; one that leaves unnamed stays until the map holds [`SHARES_KEPT`]
-	/// ids, when it is replaced by an empty one.
-	shared: std::cell::RefCell<HashMap<u64, bool>>,
+	/// ids, when it is replaced by an empty one. Only reached under the origin's lock, so its
+	/// own lock is never contended; it lets [`Self::visible`] stay `&self` inside ranking closures.
+	shared: std::sync::Mutex<HashMap<u64, bool>>,
 	/// For a cursor reading through a mount: the mount, which must be able to name what
 	/// it presents.
 	mount: Option<Mount>,
@@ -2327,11 +2328,11 @@ impl TableCursor {
 		if entry.exact.is_whole() {
 			return true;
 		}
-		if let Some(&shares) = self.shared.borrow().get(&entry.id) {
+		let mut shared = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(&shares) = shared.get(&entry.id) {
 			return shares;
 		}
 		let shares = self.serves_any(entry);
-		let mut shared = self.shared.borrow_mut();
 		if shared.len() >= SHARES_KEPT {
 			*shared = HashMap::new();
 		}
@@ -8849,7 +8850,7 @@ impl OriginState {
 				&& changed_entry.is_some_and(|changed| !cursor.visible(changed));
 			// The entry that left is asked about once more just above, and never again.
 			if let Some(left) = left {
-				cursor.shared.get_mut().remove(&left);
+				cursor.shared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&left);
 			}
 			if unseen {
 				continue;

@@ -12984,7 +12984,7 @@ async fn scope_exact_claim_that_leaves_is_forgotten_by_each_listing() {
 		.lock()
 		.cursors
 		.values()
-		.map(|cursor| cursor.shared.borrow().len())
+		.map(|cursor| cursor.shared.lock().unwrap().len())
 		.collect();
 	assert!(kept.iter().all(|&kept| kept <= 1), "{kept:?}");
 }
