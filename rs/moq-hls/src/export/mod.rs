@@ -67,7 +67,11 @@ pub(crate) fn span(pts: moq_net::Timestamp) -> Duration {
 }
 
 pub use driver::Driver;
+#[cfg(all(test, feature = "server"))]
+pub(crate) use grid::RULES;
 pub(crate) use playlist::render_media;
+#[cfg(feature = "server")]
+pub(crate) use rendition::Cutting;
 #[cfg(feature = "server")]
 pub(crate) use rendition::Demand;
 pub use rendition::{Kind, Rendition};
@@ -436,6 +440,16 @@ impl Broadcaster {
 	/// publisher measures over its first second or group.
 	pub fn renditions(&self) -> renditions::Consumer {
 		self.renditions.subscribe()
+	}
+
+	/// The rendition `kind` and `name` name, once the catalog lists it, or `None` once a catalog
+	/// declaring its join interval lacks it, or the catalog closed without it. One an emptied
+	/// catalog dropped waits for the ended tail to serve it. Bounding the wait is the caller's
+	/// policy.
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
+	pub(crate) fn poll_found(&self, waiter: &kio::Waiter, kind: Kind, name: &str) -> Poll<Option<Arc<Rendition>>> {
+		self.renditions.poll_found(waiter, kind, name)
 	}
 
 	/// Ready once at least one rendition has a playable media playlist or a settled failure.
@@ -866,8 +880,11 @@ impl kio::Task for WatchCatalog {
 
 #[cfg(test)]
 mod tests {
+	#[path = "../../../tests/fixtures/avc.rs"]
+	mod avc;
 	mod cursor;
 	mod metadata;
+	mod parts;
 	mod stalled;
 
 	use moq_net::frame::Frame;
@@ -1045,20 +1062,19 @@ mod tests {
 	}
 
 	/// The `trun` sample durations of a fragment.
-	fn sample_durations(fragment: &bytes::Bytes) -> Vec<Option<u32>> {
+	/// Each sample's duration, across every part of a segment.
+	fn sample_durations(segment: &bytes::Bytes) -> Vec<Option<u32>> {
 		use mp4_atom::DecodeMaybe;
 
-		let mut cursor = std::io::Cursor::new(fragment.as_ref());
+		let mut cursor = std::io::Cursor::new(segment.as_ref());
+		let mut durations = Vec::new();
 		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
 			if let mp4_atom::Any::Moof(moof) = atom {
-				return moof.traf[0].trun[0]
-					.samples
-					.iter()
-					.map(|entry| entry.duration)
-					.collect();
+				durations.extend(moof.traf[0].trun[0].samples.iter().map(|entry| entry.duration));
 			}
 		}
-		panic!("no moof in fragment");
+		assert!(!durations.is_empty(), "no moof in segment");
+		durations
 	}
 
 	/// A source over an empty published broadcast, for the `sync` reconciliation tests.
@@ -2640,7 +2656,9 @@ mod tests {
 		let pending = rendition.start_segment(&by_number).unwrap().expect("listed");
 		let shared = rendition.segment(&by_time).await.unwrap().expect("segment 1");
 		assert_eq!(shared, alone);
-		assert_eq!(pending.await.unwrap().expect("segment 1"), alone);
+		let mut pending = pending;
+		let whole = kio::wait(|waiter| pending.poll_whole(waiter)).await;
+		assert_eq!(whole.unwrap().expect("segment 1"), alone);
 		assert_eq!(bytes() - before, once, "two overlapping requests fetched twice");
 
 		drop((media, catalog, broadcast));
@@ -3072,8 +3090,6 @@ mod tests {
 	}
 
 	async fn untimed_export_serves_and_records_every_group(version: &str) {
-		use mp4_atom::DecodeMaybe;
-
 		let origin = produce_origin();
 		let relay = produce_origin();
 		let _sessions = relay_publisher(&origin, &relay, version).await;
@@ -3147,11 +3163,7 @@ mod tests {
 				rendition.listed_segment_at(number * 2000).await.unwrap().unwrap(),
 				fragment
 			);
-			let mut bytes = std::io::Cursor::new(fragment.as_ref());
-			let Some(mp4_atom::Any::Moof(moof)) = mp4_atom::Any::decode_maybe(&mut bytes).unwrap() else {
-				panic!("expected a CMAF fragment");
-			};
-			assert_eq!(moof.traf[0].trun[0].samples.len(), count);
+			assert_eq!(sample_durations(&fragment).len(), count);
 		}
 		assert!(preserved.next().await.unwrap().is_none());
 	}
@@ -4888,7 +4900,7 @@ mod tests {
 
 	// A CANCELLED reset cutting a listed group mid-read, as a relay's idle upstream cancel does,
 	// ends only that delivery: the group is fetched again and its segment served whole, rather
-	// than skipped as lost.
+	// than skipped as lost, reading on past the frames the cut copy gave.
 	#[tokio::test(start_paused = true)]
 	async fn a_group_cancelled_mid_read_is_fetched_again() {
 		let test = Groups::with(&["video0"], &[]);
@@ -4902,12 +4914,8 @@ mod tests {
 		test.finished("video0").await;
 		video0.track.evict(evicted.start);
 		let mut cursor = test.rendition("video0").segments();
-		let next = tokio::spawn(async move {
-			cursor
-				.next()
-				.await
-				.map(|segment| segment.map(|s| (s.segment, s.media.is_some())))
-		});
+		let next =
+			tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| (s.segment, s.media))) });
 
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
@@ -4943,8 +4951,10 @@ mod tests {
 		write(&mut group, 0, true);
 		write(&mut group, 1_000, false);
 		group.finish().unwrap();
-		let got = next.await.unwrap();
-		assert!(matches!(got, Ok(Some((0, true)))), "{got:?}");
+		let Ok(Some((0, Some(media)))) = next.await.unwrap() else {
+			panic!("segment 0 is served whole");
+		};
+		assert_eq!(sample_durations(&media).len(), 2, "each frame once");
 	}
 
 	// A group whose GROUP_END reaches the next line completes its segment at once, so a pause after

@@ -315,6 +315,32 @@ impl Producer {
 		}
 	}
 
+	/// The rendition `kind` and `name` name, once the catalog lists it, or `None` once a catalog
+	/// declaring its join interval, which lists every rendition it names, lacks it, or the set
+	/// closed without it. A rendition an emptied catalog dropped waits for the set to close, whose
+	/// ended tail serves it again.
+	#[cfg(feature = "server")]
+	pub(crate) fn poll_found(&self, waiter: &kio::Waiter, kind: Kind, name: &str) -> Poll<Option<Arc<Rendition>>> {
+		let key = (kind, name.to_string());
+		match self.state.poll_ref(waiter, |state| match state.listed().0.get(&key) {
+			Some(rendition) => Poll::Ready(Some(rendition.clone())),
+			None if state
+				.emptied
+				.as_ref()
+				.is_some_and(|(emptied, _)| emptied.contains_key(&key)) =>
+			{
+				Poll::Pending
+			}
+			None if state.sync.is_some_and(|sync| sync.interval.is_some()) => Poll::Ready(None),
+			None => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(rendition)) => Poll::Ready(rendition),
+			// Read through the closed state's guard: `get` would lock it again.
+			Poll::Ready(Err(state)) => Poll::Ready(state.listed().0.get(&key).cloned()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
 	/// Snapshot video by name and audio in catalog quality order (for the master playlist).
 	pub fn snapshot(&self) -> Vec<Arc<Rendition>> {
 		let current = self.state.read();

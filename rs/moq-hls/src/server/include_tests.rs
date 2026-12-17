@@ -769,7 +769,9 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
 		assert_eq!(ids, expected);
 	}
-	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
+	// A segment URL of this build's rules, since another's answers 404 before anything is looked up.
+	let segment = format!("seg/r{}-abcd.0.m4s", crate::export::RULES);
+	for resource in ["media.m3u8", "init.abcd.mp4", &segment] {
 		assert_eq!(
 			request(
 				&denied,

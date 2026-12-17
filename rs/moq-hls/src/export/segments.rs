@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::Rendition;
-use super::rendition::{Fetch, LoadInit};
+use super::rendition::{Cutting, Fetch, LoadInit};
 use crate::Result;
 
 /// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`, or `t{pts}` in
@@ -95,6 +95,33 @@ struct State {
 	resets: u64,
 	/// Total rows appended, so a cursor can detect eviction even before its first read.
 	produced: u64,
+	/// The segment still collecting groups, when its parts may be served before it is listed.
+	open: Option<Open>,
+}
+
+/// A segment still collecting groups, whose parts may be served before the window lists it: the
+/// grid placed its first group at or before its line, so every group it will hold is known, and
+/// this identity will list it unless it is cut short or its media goes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Open {
+	/// The [tag](tag) it is open under.
+	pub tag: Arc<str>,
+	/// Its number on the grid.
+	pub segment: u64,
+	/// Its groups so far, by start.
+	pub groups: super::grid::Groups,
+}
+
+/// What became of an [`Open`] segment, as [`Producer::poll_open`] finds it.
+pub(crate) enum Opened {
+	/// Still open, holding more groups than asked about.
+	Groups(super::grid::Groups),
+	/// Listed under the tag it was open under.
+	Listed(Row),
+	/// Listed only cut short, under another tag (see [`cut`]).
+	Cut(Row),
+	/// Never listed: the window reset, ended, or moved past it.
+	Gone,
 }
 
 /// Whether a window still lists new rows, and if not, why. Each later phase is final.
@@ -121,10 +148,11 @@ pub(crate) fn evicts(window: Duration, len: usize, rest: Duration) -> bool {
 	len > MAX_SEGMENTS || (len >= 2 && rest >= window)
 }
 
-/// The URI tag naming the segments one config muxes from a track: a hash of the track name
-/// and the normalized `config`, so every edge derives the same one and it never contains a URI
-/// separator. A reconfigured rendition keeps its record track but muxes it differently, so its
-/// segments get new URLs rather than new bytes under the old ones.
+/// The URI tag naming the segments one config muxes from a track: the grid's
+/// [rules](super::grid::RULES), then a hash of the track name and the normalized `config`, so
+/// every edge derives the same one and it never contains a URI separator. A reconfigured rendition
+/// keeps its record track but muxes it differently, so its segments get new URLs rather than new
+/// bytes under the old ones.
 pub(crate) fn tag(track: &str, config: &[u8]) -> String {
 	let mut hash = rind::digest::Context::new(&rind::digest::SHA256);
 	hash.update(track.as_bytes());
@@ -132,7 +160,19 @@ pub(crate) fn tag(track: &str, config: &[u8]) -> String {
 	hash.update(config);
 	let hash = hash.finish();
 	// 32 bits: the tag only has to tell apart the configs one rendition name ever carries.
-	hash.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect()
+	let hash: String = hash.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect();
+	format!("r{}-{hash}", super::grid::RULES)
+}
+
+/// Whether `tag` names segments cut by this build's [rules](super::grid::RULES). Another rules'
+/// tag, an older one without the prefix included, never names a segment here.
+#[cfg(feature = "server")]
+pub(crate) fn current(tag: &str) -> bool {
+	let rules = tag
+		.strip_prefix('r')
+		.and_then(|rest| rest.split_once('-'))
+		.map(|(rules, _)| rules);
+	rules.and_then(|rules| rules.parse::<u32>().ok()) == Some(super::grid::RULES)
 }
 
 /// The tag of a segment under `tag` cut short after its group starting at `last`, ending at
@@ -177,6 +217,9 @@ pub(crate) struct Row {
 	/// Where its last group's content ends, when known: its GROUP_END, else the next group's or a
 	/// marker's pts. It times its last sample when neither its codec nor a duration marker does.
 	pub content: Option<Duration>,
+	/// The tag a [cut](cut) row was open under before it was cut short, whose parts cut before
+	/// the cut stay servable under it.
+	pub original: Option<Arc<str>>,
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
@@ -233,6 +276,32 @@ impl State {
 		self.media_count = 0;
 		self.media_duration = Duration::ZERO;
 		self.resets += 1;
+		self.open = None;
+	}
+
+	/// The row listing segment `segment`, opened under `tag`, if one does.
+	fn opened(&self, tag: &str, segment: u64) -> Option<Opened> {
+		self.rows.iter().find_map(|row| {
+			if row.segment != segment {
+				return None;
+			}
+			if &*row.tag == tag {
+				return Some(Opened::Listed(row.clone()));
+			}
+			(row.original.as_deref() == Some(tag)).then(|| Opened::Cut(row.clone()))
+		})
+	}
+
+	/// Whether segment `at` of `tag` is open, or listed cut short after opening under it.
+	fn serves_open(&self, tag: &str, at: At) -> bool {
+		let At::Sequence(segment) = at else {
+			return false;
+		};
+		let open = self
+			.open
+			.as_ref()
+			.is_some_and(|open| &*open.tag == tag && open.segment == segment);
+		open || matches!(self.opened(tag, segment), Some(Opened::Cut(_)))
 	}
 
 	/// Skip expired gaps, but refuse a reset or any lost media.
@@ -295,6 +364,7 @@ impl Producer {
 				phase: Phase::Live,
 				resets: 0,
 				produced: 0,
+				open: None,
 			}),
 		}
 	}
@@ -372,6 +442,7 @@ impl Producer {
 			&& state.live()
 		{
 			state.phase = Phase::Ended;
+			state.open = None;
 		}
 	}
 
@@ -383,6 +454,7 @@ impl Producer {
 			&& matches!(state.phase, Phase::Live | Phase::Ended)
 		{
 			state.phase = Phase::Failed(err);
+			state.open = None;
 		}
 	}
 
@@ -394,6 +466,7 @@ impl Producer {
 			&& matches!(state.phase, Phase::Live | Phase::Ended)
 		{
 			state.phase = Phase::Cut;
+			state.open = None;
 		}
 		self.close();
 	}
@@ -445,6 +518,71 @@ impl Producer {
 			.iter()
 			.find(|row| row.segment == segment && &*row.tag == tag)
 			.cloned()
+	}
+
+	/// Set the segment still open, or `None` when none may be served before it is listed. A window
+	/// that no longer lists rows holds none.
+	pub fn set_open(&self, open: Option<Open>) {
+		let Ok(mut state) = self.state.write() else {
+			return;
+		};
+		if !state.live() || state.open == open {
+			return;
+		}
+		state.open = open;
+	}
+
+	/// The open segment's number, if any.
+	#[cfg(test)]
+	pub fn open_segment(&self) -> Option<u64> {
+		self.state.read().open.as_ref().map(|open| open.segment)
+	}
+
+	/// Segment `segment` of the track tagged `tag`, while it is open.
+	pub fn open(&self, tag: &str, segment: u64) -> Option<Open> {
+		let state = self.state.read();
+		state
+			.open
+			.as_ref()
+			.filter(|open| &*open.tag == tag && open.segment == segment)
+			.cloned()
+	}
+
+	/// The row listing a segment opened under `tag` but listed cut short under another, numbered
+	/// `segment`; see [`Opened::Cut`].
+	pub fn cut_row(&self, tag: &str, segment: u64) -> Option<Row> {
+		match self.state.read().opened(tag, segment) {
+			Some(Opened::Cut(row)) => Some(row),
+			_ => None,
+		}
+	}
+
+	/// Poll until segment `segment` of the track tagged `tag`, open with `held` groups read,
+	/// holds more, is listed, or goes; see [`Opened`].
+	pub fn poll_open(&self, waiter: &kio::Waiter, tag: &str, segment: u64, held: usize) -> Poll<Opened> {
+		let opened = |state: &State| {
+			if let Some(opened) = state.opened(tag, segment) {
+				return Poll::Ready(opened);
+			}
+			match &state.open {
+				Some(open) if &*open.tag == tag && open.segment == segment => match open.groups.len() > held {
+					true => Poll::Ready(Opened::Groups(open.groups.clone())),
+					false => Poll::Pending,
+				},
+				_ => Poll::Ready(Opened::Gone),
+			}
+		};
+		match self.state.poll_ref(waiter, |state| opened(state)) {
+			Poll::Ready(Ok(opened)) => Poll::Ready(opened),
+			// Closed, nothing more is listed or placed.
+			Poll::Ready(Err(state)) => Poll::Ready(match opened(&state) {
+				Poll::Ready(Opened::Groups(groups)) => Opened::Groups(groups),
+				Poll::Ready(Opened::Listed(row)) => Opened::Listed(row),
+				Poll::Ready(Opened::Cut(row)) => Opened::Cut(row),
+				_ => Opened::Gone,
+			}),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// The number of the segment whose media starts exactly at `time` milliseconds (DASH `$Time$`
@@ -500,7 +638,10 @@ impl Producer {
 			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
 		};
 		match self.state.poll_ref(waiter, |state| {
-			match !state.live() || state.rows.iter().any(|row| &*row.tag == tag && reached(row)) {
+			match !state.live()
+				|| state.serves_open(tag, at)
+				|| state.rows.iter().any(|row| &*row.tag == tag && reached(row))
+			{
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
@@ -533,15 +674,23 @@ impl Producer {
 		self.state.read().holds(tag, at)
 	}
 
-	/// Poll until the window lists segment `at` of the track tagged `tag`.
+	/// Whether segment `at` of the record track tagged `tag` is listed, open, or listed cut short
+	/// after it opened under that tag: whether this window serves any of it.
+	pub fn serves(&self, tag: &str, at: At) -> bool {
+		let state = self.state.read();
+		state.holds(tag, at) || state.serves_open(tag, at)
+	}
+
+	/// Poll until the window [serves](Self::serves) segment `at` of the track tagged `tag`.
 	#[cfg(feature = "server")]
 	pub fn poll_holds(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
-		match self.state.poll_ref(waiter, |state| match state.holds(tag, at) {
+		let serves = |state: &State| state.holds(tag, at) || state.serves_open(tag, at);
+		match self.state.poll_ref(waiter, |state| match serves(state) {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		}) {
 			Poll::Ready(Ok(())) => Poll::Ready(()),
-			Poll::Ready(Err(state)) if state.holds(tag, at) => Poll::Ready(()),
+			Poll::Ready(Err(state)) if serves(&state) => Poll::Ready(()),
 			_ => Poll::Pending,
 		}
 	}
@@ -580,12 +729,80 @@ impl Producer {
 	}
 }
 
+pub use moq_mux::container::fmp4::Part;
+
+/// The parts of one segment, in order, as [`Rendition::parts`] cuts them.
+///
+/// Every reader of a segment shares one cut: whichever polls drives it, and each reads every part
+/// from the first.
+pub struct Parts {
+	cut: Arc<super::rendition::Cut>,
+	/// The next part to read.
+	next: usize,
+	/// Whether the window listed the segment when the cursor opened.
+	#[cfg(feature = "server")]
+	listed: bool,
+}
+
+impl Parts {
+	pub(crate) fn new(cut: Arc<super::rendition::Cut>, listed: bool) -> Self {
+		#[cfg(not(feature = "server"))]
+		let _ = listed;
+		Self {
+			cut,
+			next: 0,
+			#[cfg(feature = "server")]
+			listed,
+		}
+	}
+
+	/// The identity whose segment this is.
+	pub(crate) fn owner(&self) -> &Arc<Rendition> {
+		self.cut.owner()
+	}
+
+	/// Whether the window listed the segment when the cursor opened, so it will end whole unless
+	/// its media is gone, rather than still open.
+	#[cfg(feature = "server")]
+	pub(crate) fn listed(&self) -> bool {
+		self.listed
+	}
+
+	/// The next part, or how the segment ended.
+	pub(crate) fn poll_cut(&mut self, waiter: &kio::Waiter) -> Poll<Result<Cutting>> {
+		let cutting = ready!(self.cut.poll_part(waiter, self.next))?;
+		if let Cutting::Part(_) = cutting {
+			self.next += 1;
+		}
+		Poll::Ready(Ok(cutting))
+	}
+
+	/// The next part, or `None` once every part was read, so the segment is whole. Fails with
+	/// [`SegmentUnavailable`](crate::Error::SegmentUnavailable) once no more of it will be served.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Part>>> {
+		Poll::Ready(match ready!(self.poll_cut(waiter))? {
+			Cutting::Part(part) => Ok(Some(part)),
+			Cutting::Whole(_) => Ok(None),
+			Cutting::Unavailable => Err(crate::Error::SegmentUnavailable {
+				segment: self.cut.segment(),
+			}),
+		})
+	}
+
+	/// The rest of the segment, its parts back to back, once every part is cut, or `None` when no
+	/// more of it will be served. Every reader shares one copy of the segment.
+	pub(crate) fn poll_whole(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
+		self.cut.poll_whole(waiter, self.next)
+	}
+}
+
 /// A segment without its media, reported by [`Consumer::peek`].
 pub struct Info {
 	/// The segment number, as [`Segment::segment`].
 	pub segment: u64,
-	/// The bytes its groups carry on the wire; 0 for a gap. Its fragment is a little larger,
-	/// adding ~12-16 bytes per frame plus a small fixed header, so treat this as a lower bound.
+	/// The bytes its groups carry on the wire; 0 for a gap. Its media is a little larger, adding
+	/// ~12-16 bytes per frame plus a small header per part, so treat this as a lower bound.
 	pub bytes: usize,
 	/// Presentation duration.
 	pub duration: Duration,
@@ -599,9 +816,9 @@ pub struct Info {
 pub struct Segment {
 	/// The segment number (its URI is `seg/{tag}.{segment}.m4s`).
 	pub segment: u64,
-	/// The transmuxed CMAF fragment (`moof`+`mdat`), fetched on demand by [`Consumer::next`],
-	/// or `None` for a gap: the rendition has no media for this span (`EXT-X-GAP`), but the
-	/// segment keeps its number.
+	/// The transmuxed CMAF media, fetched on demand by [`Consumer::next`]: one `moof`+`mdat`
+	/// fragment per [part](Part), back to back. `None` for a gap: the rendition has no media for
+	/// this span (`EXT-X-GAP`), but the segment keeps its number.
 	pub media: Option<Bytes>,
 	/// Presentation duration.
 	pub duration: Duration,
@@ -925,6 +1142,7 @@ mod tests {
 			stop: false,
 			complete: true,
 			content: None,
+			original: None,
 		}
 	}
 
@@ -1198,9 +1416,24 @@ mod tests {
 		assert_ne!(tag("video.hls", b"a"), tag("video.hls", b"b"));
 		// The separator keeps a name's tail from passing for a config's head.
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
-		assert_eq!(tag("video.hls", b"").len(), 8);
+		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "93317179");
-		assert!(tag("a.b/c", b"").chars().all(|c| c.is_ascii_hexdigit()));
+		assert_eq!(tag("video.hls", b"a"), "r6-93317179");
+		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
+	}
+
+	/// A tag leads with the rules that cut its segments, so another rules' tag is refused at once
+	/// while one of these rules still waits to be indexed.
+	#[test]
+	#[cfg(feature = "server")]
+	fn a_tag_names_its_rules() {
+		let current = tag("video.hls", b"");
+		assert!(current.starts_with(&format!("r{}-", super::super::grid::RULES)));
+		assert!(super::current(&current));
+		assert!(super::current(&cut(&current, Some(3), Duration::from_secs(1))));
+		let older = format!("r{}-{}", super::super::grid::RULES - 1, &current[3..]);
+		for other in [&older, "0123abcd", "r-0123abcd", "rx-0123abcd", ""] {
+			assert!(!super::current(other), "{other}");
+		}
 	}
 }

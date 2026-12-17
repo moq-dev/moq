@@ -4,12 +4,12 @@
 
 Exhaustively check `moq-hls` export's segment grid placement, rendition playlist window and recorder cursor state, and lead-priority task driver (`rs/moq-hls/src/export/{grid,segments,renditions,driver}.rs`) with `kla` and `kla::live` in `cargo nextest`, proving multi-edge segment agreement, monotonic discontinuities and cursor delivery across reconfigures and cuts, and clean driver drain without stranded tasks.
 
-Non-goals: DASH MPD export (`rs/moq-hls/src/export/mpd.rs`, scheduled for deletion in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)), LL-HLS byte-range part cutting ([ll-hls/parts](/quest/0.22.x/ll-hls/parts.md) extends these invariants when parts land), CMAF box byte layout (tested by muxer/conformance suites), or standalone `.tla` specs.
+Non-goals: DASH MPD export (`rs/moq-hls/src/export/mpd.rs`, scheduled for deletion in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)), LL-HLS byte-range part cutting (`moq_mux` `Parts`, cut since `grid::RULES` 6), CMAF box byte layout (tested by muxer/conformance suites), or standalone `.tla` specs.
 
 ## Plan
 
 Decided 2026-12-11 (maintainer, `/quest-plan`):
-- ✅ Run `moq-hls` export `kla` proofs now on `kla 0.4.0` (`Machine` + `kla::live`), ahead of [ll-hls/parts](/quest/0.22.x/ll-hls/parts.md), so LL-HLS part cutting builds on proved grid and window invariants (rejected: gating `moq-hls` proofs behind `ll-hls/parts` or `kla::history`).
+- ✅ Run `moq-hls` export `kla` proofs now on `kla 0.4.0` (`Machine` + `kla::live`), ahead of ll-hls/parts, so LL-HLS part cutting builds on proved grid and window invariants (rejected: gating `moq-hls` proofs behind `ll-hls/parts` or `kla::history`).
 
 Scope:
 
@@ -28,5 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Cut HLS segments into byte-range parts](/quest/0.22.x/ll-hls/parts.md) - extends `grid::RULES` and open-segment placement atop these proved invariants
 - [Delete MPEG-DASH MPD export from moq-hls](/quest/0.23/delete-hls-dash.md) - removes DASH MPD so these proofs target HLS only
