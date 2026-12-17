@@ -3,7 +3,8 @@
 //! An fMP4 source may carry its sequence header only in `av1C`'s `configOBUs` and the first
 //! keyframe. Every group the import publishes is joined on its own, so each sync sample without a
 //! header gets the one held: the `av1C`'s, then the latest in band, since a new one starts a new
-//! coded sequence.
+//! coded sequence. A sync sample whose header cannot be read or held may start a new sequence, so
+//! it ends the held header's use until a later sample carries one again.
 
 use bytes::{Bytes, BytesMut};
 
@@ -12,6 +13,10 @@ use crate::codec::av1::{Lead, find_sequence_header, lead};
 /// The most bytes a sync sample holds back to find its first picture OBU; one whose leading OBUs
 /// run longer publishes as it is, as does one [`lead`] cannot read.
 const MAX_LEAD: usize = 64 * 1024;
+
+/// The largest sample a header is added to. moq-net refuses a frame past 32 MiB, its container
+/// prefix included, so a sample that fits only as it came publishes as it came.
+const MAX_RESTORED: usize = 32 * 1024 * 1024 - 1024;
 
 /// An AV1 track's held sequence header.
 pub(super) struct Av1 {
@@ -57,13 +62,18 @@ impl Av1 {
 				}
 				Lead::Carries(range) => {
 					let header = &held[range];
-					if whole(header) {
-						self.held = Some(Bytes::copy_from_slice(header));
-					}
+					self.held = whole(header).then(|| Bytes::copy_from_slice(header));
 					break None;
 				}
-				Lead::Lacks(at) => break self.held.clone().map(|header| (at, header)),
-				Lead::Short(_) | Lead::Unreadable => break None,
+				Lead::Lacks(at) => {
+					let fits = |header: &Bytes| len.checked_add(header.len()).is_some_and(|len| len <= MAX_RESTORED);
+					break self.held.clone().filter(fits).map(|header| (at, header));
+				}
+				// Whatever header this sample carries, the held one may no longer be current.
+				Lead::Short(_) | Lead::Unreadable => {
+					self.held = None;
+					break None;
+				}
 			}
 		};
 		Some(Staged {
@@ -81,7 +91,9 @@ fn whole(obu: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use super::Av1;
+	use bytes::BytesMut;
+
+	use super::{Av1, MAX_RESTORED};
 
 	/// An av1C whose sequence header declares more bytes than it holds restores nothing.
 	#[test]
@@ -90,5 +102,26 @@ mod tests {
 		assert_eq!(Av1::new(header).held.as_deref(), Some(header));
 		assert_eq!(Av1::new(&[0x0a, 0x7f, 0x00]).held, None);
 		assert_eq!(Av1::new(&header[..header.len() - 1]).held, None);
+	}
+
+	/// A sync sample whose lead cannot be read ends the held header's use, and a sample that would
+	/// outgrow a frame with it publishes as it came.
+	#[test]
+	fn a_header_is_added_only_while_current_and_fitting() {
+		let key = crate::codec::av1::fixtures::RESIZED_KEY;
+		let headerless = [&key[..2], &key[15..]].concat();
+		let stage = |av1: &mut Av1, sample: &[u8], len: usize| {
+			av1.stage(&mut BytesMut::new(), &mut &sample[..], len)
+				.expect("staged")
+				.header
+		};
+
+		let mut av1 = Av1::new(&key[2..15]);
+		assert!(stage(&mut av1, &headerless, MAX_RESTORED - 13).is_some());
+		assert!(stage(&mut av1, &headerless, MAX_RESTORED - 12).is_none());
+		assert!(stage(&mut av1, &[0x80], 1).is_none());
+		assert!(stage(&mut av1, &headerless, headerless.len()).is_none());
+		assert!(stage(&mut av1, key, key.len()).is_none());
+		assert!(stage(&mut av1, &headerless, headerless.len()).is_some());
 	}
 }
