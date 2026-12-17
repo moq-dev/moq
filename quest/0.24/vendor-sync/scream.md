@@ -19,7 +19,8 @@ draft-ietf-ccwg-rfc8298bis-screamv2-03 and the reference's `master` at
 [`eef9e367`](https://github.com/EricssonResearch/scream/commit/eef9e3672347a2f8bcdbfe2015cf42f4a20fe825).
 Resume from both, comparing `code/ScreamV2Tx.cpp` and the draft separately.
 
-Settled 2026-12-14 (afk, /quest-afk): the reference uses different tuning
+Settled 2026-12-14 (afk, /quest-afk): the reference already had jitter
+filtering at the previous baseline, so it is not new. It uses different tuning
 than the draft (a 30 ms sampling cap and 200 RTTs after congestion versus
 25 ms and 100); keep the draft's constants. Draft -03 counts delay backoff as
 congestion and matches the two-datagram minimum. Keep taking `scl_t` after the

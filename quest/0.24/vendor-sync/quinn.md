@@ -26,7 +26,11 @@ quinn `main` through
 and the BBR3 reference heads (Google's Linux BBRv3, draft-ietf-ccwg-bbr, and
 QUICHE's BBR3), all recorded in `rs/kuic/README.md`'s `Upstream` section with
 every disposition. Start there, recheck the BBR3 references with quinn#2481,
-and record the new heads and any divergence in the same place.
+and record the new heads and any divergence in the same place. Also diff the
+still-open [quinn#2942](https://github.com/quinn-rs/quinn/pull/2942) (chunked
+`SentPackets`), which kuic ported as `connection::slots` without recording a
+head; it stood at `711a7b96` on 2026-12-16. Record its checked head next to
+quinn#2481.
 
 Learned: a fix missing from the ledger is often already held, since the fork
 reworked the same code, so check the fork's code before porting. A fix to

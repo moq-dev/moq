@@ -14,8 +14,8 @@ cycle cut.
 
 Lives in the holding milestone because it requires the whole breaking
 milestone (`0.23`), which therefore cannot hold it. It also directly requires
-the per-cycle performance audit and vendor sync in `0.22.x`, the checks the
-cut needs that break nothing (decided 2026-12-12, maintainer, /quest-run: no
+the per-cycle performance audit in `0.22.x` (this cycle's vendor sync already
+finished), the checks the cut needs that break nothing (decided 2026-12-12, maintainer, /quest-run: no
 separate `cut-gate/` epic). The on-demand patch cut is
 [0.22.0/release/cut.md](/quest/0.22.0/release/cut.md); [Releases](/RELEASE.md#releases)
 describes both kinds.

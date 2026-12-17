@@ -18,8 +18,9 @@ it, with one child per upstream, so the children run in parallel.
 Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
 without MoQ moved to moq-dev/kodecs, and each one's child here moved with it
 (moq-dev/kodecs's `quest/m2/upstream-sync.md` owns V4L2, NVIDIA, VA-API and
-libopus; its `quest/m1/kodecs-rtmp-upstream.md` owns rml). The rule below
-still holds for the rest.
+libopus's C build; its `quest/m1/kodecs-rtmp-upstream.md` owns rml). The
+rule below still holds for the rest, including @moq/publish's TypeScript
+libopus ports.
 
 Each child, each run:
 
@@ -57,21 +58,22 @@ This README's own work, once every child has merged:
 
 Only `/quest-delete` ends the recurrence.
 
-The 2026-12-16 scan (at `16bdba6c52`) found one tree vendored since the
-2026-11-05 scan: `bench/cc-sim/src/vendor/`, copies of moq-noq-proto 1.3.5's
-BBR3 and quinn-proto 0.11.19's BBRv1 changed only to take a seed. They
-reproduce those pinned releases for the benchmark, so they are frozen and get
-no child. Frozen, with no child: moq-tokio's `quic::web` (from moq-dev/noq)
-and `bench/cc-sim/src/vendor/`.
+The 2026-12-16 scan (at `16bdba6c52`) found two ports added since the
+2026-11-05 scan. @moq/publish's voice gate ports libopus 1.6.1
+(`js/publish/src/audio/analysis.ts`, `mlp.ts` and `vad.ts`), now the libopus
+child. `bench/cc-sim/src/vendor/` copies moq-noq-proto 1.3.5's BBR3 and
+quinn-proto 0.11.19's BBRv1, changed to take a seed and report their estimates.
+They reproduce those pinned releases for the benchmark, so they are frozen and
+get no child. Frozen, with no child: moq-tokio's `quic::web` (from
+moq-dev/noq), `bench/cc-sim/src/vendor/`, and `test/audio-quality`'s probe and
+analyzer, adapted from a bug reporter's one-off scripts.
 
 Out of scope: forks moq no longer consumes (moq-dev/quiche, moq-dev/noq,
 kixelated/cros-codecs, kixelated/openh264-rs, kixelated/fflate, and
 kixelated/goog_cc, now in-tree as kongest's `gcc`), the
 `@kixelated/libavjs-webcodecs-polyfill` npm fork js/hang uses (maintainer,
 2026-10-30: its upstream has not changed since 2025-07), `@moq/libav`,
-which builds pinned upstream libav.js, ffmpeg, and opus releases unmodified,
-and crates.io ports such as `sonora` and `symphonia-codec-aac`, which
-cargo-deny sees.
+which builds pinned upstream libav.js, ffmpeg, and opus releases unmodified.
 
 Public API: none expected; a ported fix that changes one says so. Wire: QUIC
 behavior follows quinn's fixes.
