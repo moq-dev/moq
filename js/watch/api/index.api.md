@@ -15,6 +15,8 @@ import { Path } from "@moq/net";
 import { Readonlys } from "@moq/signals";
 import { Root } from "@moq/hang/catalog";
 import { TextConfig } from "@moq/hang/catalog";
+import { ThumbnailBox } from "@moq/hang/catalog";
+import { ThumbnailConfig } from "@moq/hang/catalog";
 import { VideoConfig } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
 
@@ -273,6 +275,27 @@ export namespace Text {
 	};
 	export type SourceProps = Inputs<Text.SourceInput>;
 	export function renderable(config: TextConfig): boolean;
+}
+
+export namespace Thumbnail {
+	export class Source {
+		constructor(props?: Thumbnail.SourceProps);
+		close(): void;
+		readonly in: Readonlys<Thumbnail.SourceInput>;
+		readonly out: Readonlys<Thumbnail.SourceOutput>;
+	}
+	export type SourceInput = {
+		box: Getter<ThumbnailBox | undefined>;
+		broadcast: Getter<Broadcast | undefined>;
+		enabled: Getter<boolean>;
+		supported: Getter<(mime: string) => boolean>;
+	};
+	export type SourceOutput = {
+		image: Getter<Blob | undefined>;
+		selected: Getter<[string, ThumbnailConfig] | undefined>;
+	};
+	export type SourceProps = Inputs<Thumbnail.SourceInput>;
+	export function decodable(mime: string): boolean;
 }
 
 export namespace Video {

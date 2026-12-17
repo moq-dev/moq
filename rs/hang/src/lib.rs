@@ -6,6 +6,7 @@
 //!
 //! - **Catalog**: A JSON track containing codec info and track metadata, updated live as tracks change.
 //! - **Tracks**: Audio or video, supporting one or more renditions.
+//! - **Thumbnails**: Optional still images, read on demand with [thumbnail::Consumer].
 //!
 //! Each track specifies a container format:
 //! - **Legacy**: A timestamp followed by the codec payload.
@@ -32,6 +33,9 @@ pub mod catalog;
 
 /// The container is the contents of each media track.
 pub mod container;
+
+/// Reading a broadcast's latest thumbnail still on demand.
+pub mod thumbnail;
 
 pub use catalog::Catalog;
 pub use error::*;

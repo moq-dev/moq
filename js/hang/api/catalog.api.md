@@ -671,7 +671,16 @@ export const TextSchema: ZodMiniObject<{
 	}>, Record<string, unknown>>>;
 }, $strip>;
 
+export const Thumbnail: {
+	select: (renditions: Record<string, ThumbnailConfig> | undefined, box: ThumbnailBox | undefined, supported: (mime: string) => boolean) => [string, ThumbnailConfig] | undefined;
+};
+
 export type Thumbnail = infer<typeof ThumbnailSchema>;
+
+export type ThumbnailBox = {
+	height?: number;
+	width?: number;
+};
 
 export type ThumbnailConfig = infer<typeof ThumbnailConfigSchema>;
 

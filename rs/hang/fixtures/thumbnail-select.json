@@ -1,0 +1,295 @@
+[
+	{
+		"name": "no thumbnail section",
+		"thumbnail": null,
+		"width": 320,
+		"height": 180,
+		"supported": ["image/png", "image/jpeg"],
+		"selected": null
+	},
+	{
+		"name": "an empty section",
+		"thumbnail": {
+			"renditions": {}
+		},
+		"supported": ["image/png", "image/jpeg"],
+		"selected": null
+	},
+	{
+		"name": "no box takes the smallest",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"large": {
+					"mime": "image/jpeg",
+					"width": 1280,
+					"height": 720
+				},
+				"medium": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
+		"supported": ["image/jpeg"],
+		"selected": "small"
+	},
+	{
+		"name": "the smallest covering the box",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"large": {
+					"mime": "image/jpeg",
+					"width": 1280,
+					"height": 720
+				},
+				"medium": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
+		"width": 400,
+		"height": 225,
+		"supported": ["image/jpeg"],
+		"selected": "medium"
+	},
+	{
+		"name": "an exact fit covers",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"medium": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
+		"width": 160,
+		"height": 90,
+		"supported": ["image/jpeg"],
+		"selected": "small"
+	},
+	{
+		"name": "one given side",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"portrait": {
+					"mime": "image/jpeg",
+					"width": 360,
+					"height": 640
+				},
+				"medium": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
+		"height": 300,
+		"supported": ["image/jpeg"],
+		"selected": "medium"
+	},
+	{
+		"name": "both sides must cover",
+		"thumbnail": {
+			"renditions": {
+				"portrait": {
+					"mime": "image/jpeg",
+					"width": 360,
+					"height": 640
+				},
+				"large": {
+					"mime": "image/jpeg",
+					"width": 1280,
+					"height": 720
+				}
+			}
+		},
+		"width": 400,
+		"height": 225,
+		"supported": ["image/jpeg"],
+		"selected": "large"
+	},
+	{
+		"name": "a box larger than every image takes the largest",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"medium": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
+		"width": 1920,
+		"height": 1080,
+		"supported": ["image/jpeg"],
+		"selected": "medium"
+	},
+	{
+		"name": "an undecodable format is skipped even when it fits best",
+		"thumbnail": {
+			"renditions": {
+				"avif": {
+					"mime": "image/avif",
+					"width": 320,
+					"height": 180
+				},
+				"png": {
+					"mime": "image/png",
+					"width": 1280,
+					"height": 720
+				}
+			}
+		},
+		"width": 320,
+		"height": 180,
+		"supported": ["image/png", "image/jpeg"],
+		"selected": "png"
+	},
+	{
+		"name": "nothing decodable",
+		"thumbnail": {
+			"renditions": {
+				"avif": {
+					"mime": "image/avif",
+					"width": 320,
+					"height": 180
+				}
+			}
+		},
+		"supported": ["image/png", "image/jpeg"],
+		"selected": null
+	},
+	{
+		"name": "equal areas keep name order",
+		"thumbnail": {
+			"renditions": {
+				"b": {
+					"mime": "image/png",
+					"width": 320,
+					"height": 180
+				},
+				"a": {
+					"mime": "image/jpeg",
+					"width": 180,
+					"height": 320
+				}
+			}
+		},
+		"supported": ["image/png", "image/jpeg"],
+		"selected": "a"
+	},
+	{
+		"name": "equal covering areas keep name order",
+		"thumbnail": {
+			"renditions": {
+				"b": {
+					"mime": "image/png",
+					"width": 320,
+					"height": 320
+				},
+				"a": {
+					"mime": "image/jpeg",
+					"width": 320,
+					"height": 320
+				},
+				"c": {
+					"mime": "image/jpeg",
+					"width": 640,
+					"height": 640
+				}
+			}
+		},
+		"width": 300,
+		"supported": ["image/png", "image/jpeg"],
+		"selected": "a"
+	},
+	{
+		"name": "areas past a double's exact range still compare exactly",
+		"thumbnail": {
+			"renditions": {
+				"a": {
+					"mime": "image/png",
+					"width": 2147483648,
+					"height": 2147483648
+				},
+				"b": {
+					"mime": "image/png",
+					"width": 2147483649,
+					"height": 2147483647
+				}
+			}
+		},
+		"supported": ["image/png"],
+		"selected": "b"
+	},
+	{
+		"name": "the largest of areas past a double's exact range when none covers",
+		"thumbnail": {
+			"renditions": {
+				"a": {
+					"mime": "image/png",
+					"width": 2147483649,
+					"height": 2147483647
+				},
+				"b": {
+					"mime": "image/png",
+					"width": 2147483648,
+					"height": 2147483648
+				}
+			}
+		},
+		"width": 4294967295,
+		"supported": ["image/png"],
+		"selected": "b"
+	},
+	{
+		"name": "an empty box is no box",
+		"thumbnail": {
+			"renditions": {
+				"small": {
+					"mime": "image/jpeg",
+					"width": 160,
+					"height": 90
+				},
+				"large": {
+					"mime": "image/jpeg",
+					"width": 1280,
+					"height": 720
+				}
+			}
+		},
+		"width": null,
+		"height": null,
+		"supported": ["image/jpeg"],
+		"selected": "small"
+	}
+]

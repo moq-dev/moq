@@ -9,6 +9,7 @@
 
 import type * as z from "zod/mini";
 import * as audio from "./audio.ts";
+import * as thumbnail from "./thumbnail.ts";
 import * as video from "./video.ts";
 
 /** AAC codec constraints and AudioSpecificConfig parsing. */
@@ -46,7 +47,12 @@ export * from "./priority.ts";
 export * from "./root.ts";
 export * from "./stats.ts";
 export * from "./text.ts";
-export * from "./thumbnail.ts";
+/** Choosing the still to show. */
+export const Thumbnail = { select: thumbnail.select };
+/** The catalog's still image section. */
+export type Thumbnail = z.infer<typeof thumbnail.ThumbnailSchema>;
+export type { Box as ThumbnailBox, ThumbnailConfig } from "./thumbnail.ts";
+export { ThumbnailConfigSchema, ThumbnailSchema } from "./thumbnail.ts";
 export * from "./timeline.ts";
 export * from "./track.ts";
 export type { Color, Projection, VideoConfig } from "./video.ts";
