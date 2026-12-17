@@ -521,6 +521,7 @@ impl Agent {
 			src,
 			dst_ip,
 			signed,
+			copy,
 		} = packet;
 		let data = data.as_slice();
 		// ICE can learn peer-reflexive candidates from incoming connectivity checks.
@@ -566,7 +567,7 @@ impl Agent {
 			},
 			_ => true,
 		};
-		if ours {
+		if ours && !copy {
 			self.socket.received(data.len());
 		}
 		if learn && let (Some(route), Some(ip)) = (&mut self.socket.sender.route, dst_ip) {
