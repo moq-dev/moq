@@ -39,6 +39,7 @@ import {
 	type Context,
 	Converter,
 	type DeclarationReflection,
+	IntrinsicType,
 	type ParameterReflection,
 	ProjectReflection,
 	ReferenceReflection,
@@ -49,6 +50,7 @@ import {
 	type SignatureReflection,
 	type SomeType,
 	type TypeParameterReflection,
+	UnionType,
 } from "typedoc";
 import { bundleDeclarations } from "./bundled.ts";
 
@@ -172,6 +174,19 @@ async function reports(
 			if (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) constants.add(reflection);
 			const written = (declaration as { type?: TypeNode }).type;
 			if (!written) return;
+			// A member of a written type literal, whose written type TypeDoc's `convertProperty` already
+			// converted as this would, except that it drops an optional member's `undefined`, which
+			// `exactOptionalPropertyTypes` tells apart: restore that rather than converting again,
+			// which would convert every nested member again too, doubling the work per level.
+			if (
+				context.convertingTypeNode &&
+				declaration.kind === ts.SyntaxKind.PropertySignature &&
+				literal(written) &&
+				reflection.type
+			) {
+				if (reflection.flags.isOptional) reflection.type = restoreUndefined(reflection.type, written);
+				return;
+			}
 			reflection.type = context.converter.convertType(
 				context.withScope(reflection),
 				literal(written) ? written : context.checker.getTypeOfSymbolAtLocation(symbol, declaration),
@@ -379,6 +394,10 @@ const ts: {
 		ImportType: number;
 		TypeAliasDeclaration: number;
 		ComputedPropertyName: number;
+		PropertySignature: number;
+		ParenthesizedType: number;
+		UnionType: number;
+		UndefinedKeyword: number;
 	};
 	forEachChild<T>(node: TypeNode, visit: (child: TypeNode) => T | undefined): T | undefined;
 } = createRequire(import.meta.resolve("typedoc"))("typescript");
@@ -407,6 +426,27 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 		return file;
 	};
 	return host;
+}
+
+// The type TypeDoc converted from `written`, with the `undefined` members of its top-level union,
+// which TypeDoc removes from an optional member's type, put back.
+function restoreUndefined(type: SomeType, written: TypeNode): SomeType {
+	// TypeDoc converts a parenthesized type as the type inside.
+	const unwrap = (at: TypeNode) => {
+		let node = at as TypeNode & { type?: TypeNode; types?: TypeNode[] };
+		while (node.kind === ts.SyntaxKind.ParenthesizedType && node.type) node = node.type;
+		return node;
+	};
+	const node = unwrap(written);
+	if (node.kind !== ts.SyntaxKind.UnionType || !node.types) return type;
+	const removed = node.types.filter((member) => unwrap(member).kind === ts.SyntaxKind.UndefinedKeyword).length;
+	if (removed === 0) return type;
+	const missing = Array.from({ length: removed }, () => new IntrinsicType("undefined"));
+	// With one other member left, TypeDoc replaced the union with that member.
+	if (node.types.length - removed === 1) return new UnionType([type, ...missing]);
+	if (type.type !== "union") throw new Error("TypeDoc converted a written union as another type");
+	type.types.push(...missing);
+	return type;
 }
 
 // Whether a written type names no value with `typeof`, and TypeDoc can convert it as written.
