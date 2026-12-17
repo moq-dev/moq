@@ -6849,9 +6849,16 @@ struct Untimed {
 /// Video that stalls with its untimed keyframe still held for reordering, beside continuous audio
 /// and a sparse Baseline rendition with one picture queued early and the next seconds later: once
 /// the audio outlasts the hold's span, what is queued goes in decode order across the tracks, so
-/// the audio never carries the PCR past the Baseline picture still waiting.
+/// the audio never carries the PCR past the Baseline picture still waiting. Padded to a multiplex
+/// rate too, where a zero delay sheds nothing that waits.
 #[tokio::test(start_paused = true)]
 async fn zero_delay_stall_escape_keeps_decode_order_across_tracks() {
+	for rate in [None, Some(20_000_000)] {
+		zero_delay_stall_escape(rate).await;
+	}
+}
+
+async fn zero_delay_stall_escape(rate: Option<u64>) {
 	let mut rig = untimed_high().await;
 	let track = rig
 		._broadcast
@@ -6877,6 +6884,9 @@ async fn zero_delay_stall_escape_keeps_decode_order_across_tracks() {
 		.insert(track.name().to_string(), cfg);
 	let mut baseline = Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 	let mut export = rig.export(Duration::ZERO).await;
+	if let Some(rate) = rate {
+		export = export.with_mux_rate(rate).unwrap();
+	}
 	let mut out = Vec::new();
 	let offset = rig.offset;
 	let picture = |tick: u64, keyframe: bool| Frame {
@@ -6908,7 +6918,12 @@ async fn zero_delay_stall_escape_keeps_decode_order_across_tracks() {
 		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
 	}
 	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
-	assert!(!video_pes_timing(&bytes).is_empty(), "the Baseline picture went out");
+	assert!(
+		!video_pes_timing(&bytes).is_empty(),
+		"{rate:?}: the Baseline picture went out"
+	);
+	// What has not gone out still waits within the hold's span behind the stalled video.
+	assert_eq!(export.dropped(), 0, "{rate:?}: nothing waiting is shed");
 	assert_decodes_after_the_clock(&out);
 }
 

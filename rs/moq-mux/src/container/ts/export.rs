@@ -4873,11 +4873,17 @@ where
 	///
 	/// It is behind by how long the jitter buffer's front has been overdue since a read last
 	/// caught up: a frame held back while the output keeps up (for the program's tables, or a
-	/// generation still going out) is no lag of the sink's.
+	/// generation still going out) is no lag of the sink's. At zero delay it sheds nothing, as
+	/// passthrough doesn't: there is no budget to fall behind, and frames wait on purpose behind
+	/// held video ([`Self::hold_for_video`]).
 	/// Returns whether it shed.
 	fn shed(&mut self) -> bool {
 		// Once every source has ended, the tail goes out late if it must.
-		if self.program.mux_rate.is_none() || self.held.is_some() || self.program.schedule.ended() {
+		if self.program.delay.is_zero()
+			|| self.program.mux_rate.is_none()
+			|| self.held.is_some()
+			|| self.program.schedule.ended()
+		{
 			return false;
 		}
 		let Some(caught_up) = self.caught_up else {

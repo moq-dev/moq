@@ -1265,8 +1265,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 
 	/// Hold every track's frames that decode after the last frame of any other track in `keys`,
 	/// tracks whose next frames may decode before them, until those push frames decoding no earlier; all of
-	/// a generation they have yet to push to. Held frames go out in neither order nor a shed
-	/// ([`Self::shed`]), and their track reads on while its budget lasts ([`Self::full`]). Once
+	/// a generation they have yet to push to. Held frames wait while their track reads on
+	/// within its budget ([`Self::full`]). Once
 	/// any track's queue spans more than `span` of decode time, every front goes anyway, in decode
 	/// order across the tracks, so one that stalls holds the others back only so far while they
 	/// keep reading, and none passes an earlier frame queued on a sparser track. The bound is in media
@@ -2396,24 +2396,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// next sync frame, queued or still to come, as if the frames had dropped as late.
 	pub fn shed(&mut self, before: Instant) {
 		self.shed = self.shed.max(Some(before));
-		// A frame the hold keeps back is not late: it waits on purpose ([`Self::hold_behind`]).
-		let escaped = self.escaped();
-		let held: Vec<Vec<bool>> = (self.tracks.iter())
-			.map(|(key, track)| {
-				(track.queue.iter())
-					.map(|(generation, decode, ..)| !escaped && self.held_back(key, *generation, *decode))
-					.collect()
-			})
-			.collect();
-		for (track, held) in self.tracks.values_mut().zip(held) {
+		for track in self.tracks.values_mut() {
 			let mut lost = 0;
 			let mut admit = Admit::Flowing;
 			let bytes = &mut track.bytes;
-			let mut held = held.into_iter();
 			track.queue.retain(|(_, _, deadline, _, cost, place)| {
-				let held = held.next().expect("one per frame");
 				let keep = match admit {
-					_ if *deadline < before && !held => {
+					_ if *deadline < before => {
 						admit = Admit::Waiting;
 						false
 					}
