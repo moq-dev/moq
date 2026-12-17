@@ -21,8 +21,8 @@ SOURCES = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
 # to it checks every package.
 SHARED = ("js/common",)
 # Packages whose dist/ sh/js/install.py already materializes via root postinstall under
-# .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs).
-# Rebuilding them outside that lock would delete dist/ while parallel lanes run install.py.
+# .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs), so
+# rebuilding them here would only repeat that work.
 INSTALL_BUILT = frozenset({"@moq/libav"})
 # The doc site, whose build also renders the API reference of the packages its reference workspace declares.
 SITE = "moq-doc"
