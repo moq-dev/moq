@@ -13,7 +13,7 @@ use crate::catalog::Stream;
 use crate::container::ExportSource;
 use crate::container::Frame;
 use crate::container::consumer::Event;
-use crate::container::decode::{Bound, DecodeClock, Settle};
+use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::mkv::Error;
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
@@ -90,8 +90,6 @@ struct MkvTrack {
 	restart: u64,
 	/// How the inferred clock bounds the reordering, read once the codec config is known.
 	reorder: Option<Bound>,
-	/// The inferred clock released a frame to the jitter buffer.
-	released: bool,
 	source: ExportSource,
 	pending: Option<crate::jitter::Arrival<Frame>>,
 	// When the source was subscribed: nothing it delivers reached the export before then.
@@ -134,7 +132,6 @@ impl MkvTrack {
 			config,
 			restart: 0,
 			reorder: None,
-			released: false,
 			source,
 			pending: None,
 			subscribed: kio::clock::now(),
@@ -281,7 +278,6 @@ impl MkvTrack {
 			}
 			arrival.decode = moq_net::Timestamp::from_scale(dts, 90_000)?.try_into()?;
 			jitter.push(name.to_owned(), arrival)?;
-			self.released = true;
 		}
 		Ok(())
 	}
@@ -550,21 +546,6 @@ impl<S: Stream> Export<S> {
 
 	/// Read each track within its jitter window, preserving ingress timing before buffering.
 	fn fill(&mut self, waiter: &kio::Waiter) -> Result<()> {
-		// The clock starts only once video a picture count holds its first frame for has
-		// released it, as long as that hold, which can outlast two delays, lasts.
-		let held = (self.tracks.iter())
-			.filter(|(_, track)| {
-				track.kind == TrackKind::Video
-					&& track.read == Read::Live
-					&& track.declared.is_none()
-					&& matches!(track.reorder, Some(Bound::Pictures(_)))
-					&& !track.released
-					&& track.clock.front().is_some()
-			})
-			.map(|(name, _)| name.clone())
-			.collect();
-		let span = Duration::from_nanos(crate::container::decode::MAX_REORDER * 1_000_000_000 / 90_000);
-		self.jitter.await_held(held, span);
 		let mut lost = Vec::new();
 		for (name, track) in &mut self.tracks {
 			loop {
@@ -673,7 +654,25 @@ impl<S: Stream> Export<S> {
 		if self.settle_spares()? || continued {
 			return self.fill(waiter);
 		}
+		self.await_held();
 		Ok(())
+	}
+
+	/// The clock is acquired only once video whose decode clock counts pictures has released the
+	/// first frame it holds, waiting up to [`MAX_REORDER_SPAN`], as that hold can outlast two
+	/// delays ([`crate::jitter::Engine::await_held`]). Set after what was read reached the clocks,
+	/// before the jitter buffer is polled.
+	fn await_held(&mut self) {
+		let held = (self.tracks.iter())
+			.filter(|(_, track)| {
+				track.kind == TrackKind::Video
+					&& track.read == Read::Live
+					&& track.declared.is_none()
+					&& track.reorder.is_some_and(|bound| track.clock.holds_first(bound))
+			})
+			.map(|(name, _)| name.clone())
+			.collect();
+		self.jitter.await_held(held, MAX_REORDER_SPAN);
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Self::fill`] ended.

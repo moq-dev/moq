@@ -8,6 +8,9 @@ use kio::clock::Instant;
 /// The largest supported reorder span in 90 kHz ticks.
 pub(crate) const MAX_REORDER: u64 = 2 * 90_000;
 
+/// [`MAX_REORDER`] as a duration: the longest any decode clock holds a frame.
+pub(crate) const MAX_REORDER_SPAN: Duration = Duration::from_nanos(MAX_REORDER * 1_000_000_000 / 90_000);
+
 /// The most frames any supported codec reorders: H.264's and H.265's 16-picture DPB.
 const MAX_REORDER_FRAMES: usize = 16;
 
@@ -214,6 +217,14 @@ impl<T> DecodeClock<T> {
 			true => Settle::Front,
 			false => Settle::Due,
 		}
+	}
+
+	/// Whether `bound` counts pictures and the clock still holds the first frame of its timeline,
+	/// having given out no DTS yet: that frame goes out only once enough pictures follow it, which
+	/// can take longer than the export's delay, so an acquisition waits for it
+	/// ([`crate::jitter::Engine::await_held`]).
+	pub(crate) fn holds_first(&self, bound: Bound) -> bool {
+		matches!(bound, Bound::Pictures(_)) && self.last.is_none() && !self.held.is_empty()
 	}
 
 	/// The frame held longest, the next in decode order.

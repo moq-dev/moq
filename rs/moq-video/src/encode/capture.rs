@@ -340,8 +340,10 @@ pub fn publish_capture<E: CatalogExt>(
 		observed: 0,
 	};
 	let driver = Driver {
-		owned: Owned::Tracks(tracks),
-		gate: Some(catalog.reserve()),
+		owned: Owned::Tracks {
+			tracks,
+			_gate: Box::new(catalog.reserve()),
+		},
 		catalog,
 		options,
 		state,
@@ -419,10 +421,7 @@ impl Publication {
 /// Dropping it, or its [`run`](Self::run) future, stops the capture, which also
 /// abandons a camera open or permission prompt still in flight.
 pub struct Driver<E: CatalogExt = ()> {
-	owned: Owned,
-	/// Holds the catalog's first publish from [`publish_capture`] until the probe registers every
-	/// rendition, so those renditions, and any other track reserved meanwhile, open it together.
-	gate: Option<moq_mux::catalog::Reserved<E>>,
+	owned: Owned<E>,
 	catalog: moq_mux::catalog::Producer<E>,
 	options: Capture,
 	state: kio::Producer<Published>,
@@ -431,21 +430,27 @@ pub struct Driver<E: CatalogExt = ()> {
 /// What a [`Driver`] owns of its tracks, one phase at a time, held in the driver so a
 /// dropped [`run`](Driver::run) future still cancels them. Each phase holds one per rendition, in
 /// ladder order.
-enum Owned {
+enum Owned<E: CatalogExt> {
 	/// Registered, until the probe knows their renditions.
-	Tracks(Vec<moq_net::track::Producer>),
+	Tracks {
+		tracks: Vec<moq_net::track::Producer>,
+		/// Holds the catalog's first publish from [`publish_capture`] until the probe registers
+		/// every rendition, so those renditions, and any other track reserved meanwhile, open it
+		/// together. Leaving this phase, by registering, failing, or cancelling, releases it.
+		_gate: Box<moq_mux::catalog::Reserved<E>>,
+	},
 	/// Probed, and wrapped in the producers that encode and publish them.
 	Producers(Vec<Producer>),
 	/// Ended or cancelled, so nothing is left to end.
 	Done,
 }
 
-impl Owned {
+impl<E: CatalogExt> Owned<E> {
 	/// End the tracks cleanly, best effort: they are usually already going away.
 	async fn finish(self) {
 		let ended: Vec<Result<(), Error>> = match self {
 			// The caller is done with the tracks, so the finished handles go with them.
-			Self::Tracks(tracks) => tracks
+			Self::Tracks { tracks, .. } => tracks
 				.into_iter()
 				.map(|track| track.finish().map(drop).map_err(Error::from))
 				.collect(),
@@ -547,7 +552,7 @@ impl<E: CatalogExt> Driver<E> {
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
 		// to drop, and success drops ours so they never outlive the producers'.
-		let Owned::Tracks(tracks) = &self.owned else {
+		let Owned::Tracks { tracks, .. } = &self.owned else {
 			unreachable!("a driver runs once")
 		};
 		let mut producers: Vec<Producer> = Vec::with_capacity(tracks.len());
@@ -563,9 +568,9 @@ impl<E: CatalogExt> Driver<E> {
 				lower,
 			)?);
 		}
+		// Every rendition is registered: leaving the registered phase releases the catalog before
+		// waiting for a viewer.
 		self.owned = Owned::Producers(producers);
-		// Every rendition is registered: release the catalog before waiting for a viewer.
-		self.gate = None;
 		let Owned::Producers(producers) = &mut self.owned else {
 			unreachable!("just set")
 		};

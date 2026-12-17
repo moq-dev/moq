@@ -1708,3 +1708,77 @@ async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
 	}
 	assert_eq!(blocks, order.len());
 }
+
+/// Untimed High video beside audio, behind a 100 ms delay, whose opening keyframe is read just as
+/// the acquisition the audio began reaches its two-delay deadline: the export sees the decode clock
+/// holding that keyframe before it ends the acquisition, so it waits for the keyframe's release
+/// rather than anchoring on the audio and judging every picture late.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_read_at_the_acquisition_deadline_keeps_every_frame() {
+	use crate::container::test_util::{Live, PPS, SPS, raw_frame, video_frame};
+	use hang::catalog::{AAC, AudioConfig, Container};
+	use std::time::Duration;
+	let frame = 40_000;
+	let delay = Duration::from_millis(100);
+	let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+	config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+	config.container = Container::Legacy;
+	let mut live = Live::audio(config);
+	let mut video = live.add_track(".avc1", |catalog, name| {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		});
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.container = Container::Legacy;
+		config.description =
+			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
+	});
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	// The header declares both tracks from the catalog alone.
+	export.next().await.unwrap().unwrap();
+	let mut blocks = 0;
+	let mut count = |chunk: Bytes| {
+		let mut cursor = Cursor::new(chunk);
+		blocks += WebmIterator::new(&mut cursor, &[])
+			.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+			.count();
+	};
+	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+	// The video starts two delays, five frames, into the audio.
+	let lead = 2 * delay.as_micros() as u64 / frame;
+	let pictures: Vec<u64> = (0..4u64)
+		.flat_map(|group| pyramid.map(|i| 1_000_000 + (lead + group * 9 + i) * frame))
+		.collect();
+	let ticks = lead + pictures.len() as u64;
+	for tick in 0..ticks {
+		if tick > 0 {
+			tokio::time::advance(Duration::from_micros(frame)).await;
+		}
+		live.track
+			.write(raw_frame(1_000_000 + tick * frame, b"audio", true))
+			.unwrap();
+		if let Some(index) = tick.checked_sub(lead) {
+			let index = index as usize;
+			video
+				.write(video_frame(pictures[index], index.is_multiple_of(9)))
+				.unwrap();
+		}
+		tokio::task::yield_now().await;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			count(chunk.unwrap().unwrap());
+		}
+	}
+	live.track.finish_in_place().unwrap();
+	let _finished = video.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		count(chunk);
+	}
+	assert_eq!(blocks, ticks as usize + pictures.len());
+}

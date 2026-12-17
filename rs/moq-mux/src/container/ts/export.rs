@@ -48,7 +48,7 @@ use crate::codec::video::{CatalogTiming, Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
-use crate::container::decode::{Bound, DecodeClock, MAX_REORDER, Settle};
+use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
 
@@ -1852,8 +1852,9 @@ where
 	/// clock rather than a delay later still.
 	///
 	/// The clock is acquired before anything goes out: frames are held until every expected
-	/// track has delivered (two delays at most) and a track starts a new group, or for a delay
-	/// at most once all have. The track sent latest against its release time sets the clock,
+	/// track has delivered (two delays at most, or up to 2 s while video whose decode clock
+	/// counts pictures still holds its first frame) and a track starts a new group, or for a
+	/// delay at most once all have. The track sent latest against its release time sets the clock,
 	/// so a joiner runs at the delay from its first output and every frame has the whole delay
 	/// to arrive in. A source that sends its video its send-ahead
 	/// early, as a TS mux does, is trailed by the delay; one that sends every track at its
@@ -1986,6 +1987,7 @@ where
 					break;
 				}
 				self.stop_old(waiter)?;
+				self.with_pending(|next| next.await_held());
 				let ready = match self.jitter.poll_pending(waiter) {
 					Poll::Ready(Ok(ready)) => ready,
 					Poll::Ready(Err(err)) => {
@@ -3741,10 +3743,11 @@ where
 	/// between a group whose end settled its clock and the next. Several such clocks wait on each
 	/// other alike, so a shallow one does not carry the PCR past a deeper one's first picture.
 	/// Video that stalls holds the rest back only until what is queued behind it spans
-	/// [`MAX_REORDER`] of media time, the longest any decode clock holds a frame: a shorter burst
+	/// [`MAX_REORDER_SPAN`] of media time, the longest any decode clock holds a frame: a shorter burst
 	/// read while the video and everything else pause waits for the video to resume. The active program keeps its hold while a replacement is prepared, and
 	/// a committed switch keeps arrival order, as the old program is no longer read.
 	fn hold_for_video(&mut self) -> &mut jitter::Buffer<TrackKey, Queued> {
+		self.await_held();
 		// The hold is the active engine's: a replacement being prepared leaves it to the program
 		// still feeding it ([`Self::with_pending`]).
 		if self.program.id != self.active_program {
@@ -3767,23 +3770,29 @@ where
 				.collect(),
 			false => Vec::new(),
 		};
-		let span = Duration::from_nanos(MAX_REORDER * 1_000_000_000 / 90_000);
-		self.jitter.hold_behind(keys, span);
-		// At any delay, the clock starts only once video a picture count holds its first frame
-		// for has released it, as long as that hold, which can outlast two delays, lasts.
+		self.jitter.hold_behind(keys, MAX_REORDER_SPAN);
+		&mut self.jitter
+	}
+
+	/// At any delay, an acquisition of this program's engine waits, up to [`MAX_REORDER_SPAN`], for
+	/// video whose decode clock counts pictures and still holds its first frame
+	/// ([`jitter::Engine::await_held`]): that hold can outlast two delays. Called after each read and
+	/// before the engine is polled, the active program's on the active engine and a replacement's on
+	/// its own, so neither anchors on the other's clocks.
+	fn await_held(&mut self) {
 		let held = (self.program.tracks.values())
 			.filter(|track| {
 				matches!(track.kind, Kind::Video(_))
 					&& track.read == Read::Live
 					&& track.declared.is_none()
-					&& matches!(track.timing.bound(), Bound::Pictures(_))
-					&& track.released.is_none()
-					&& track.clock.front().is_some()
+					&& track.clock.holds_first(track.timing.bound())
 			})
 			.map(|track| track.key.clone())
 			.collect();
-		self.jitter.await_held(held, span);
-		&mut self.jitter
+		match self.program.id == self.active_program {
+			true => self.jitter.await_held(held, MAX_REORDER_SPAN),
+			false => self.jitter.await_pending_held(held, MAX_REORDER_SPAN),
+		}
 	}
 
 	/// Discard what has not gone out and restart the program clock. Every rendition

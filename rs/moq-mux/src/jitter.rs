@@ -125,6 +125,15 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		})));
 	}
 
+	/// [`Engine::await_held`] for the acquiring replacement's own engine, leaving the active
+	/// engine's wait to the program still feeding it. Nothing once the replacement is committed
+	/// (its engine is then the active one) or rejected.
+	pub fn await_pending_held(&mut self, keys: Vec<K>, span: Duration) {
+		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() {
+			pending.engine.await_held(keys, span);
+		}
+	}
+
 	pub fn expect_pending(&mut self, keys: impl IntoIterator<Item = K>, expect: impl IntoIterator<Item = K>) {
 		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() {
 			pending.keys = keys.into_iter().collect();
@@ -564,7 +573,9 @@ pub(crate) enum Push {
 /// order, so it is dropped and counted.
 ///
 /// The clock is acquired before anything goes out: frames are held until every expected
-/// track has delivered (two delays at most) and a track starts a new group, or for a delay
+/// track has delivered (two delays at most, or the longer of those and the span
+/// [`Engine::await_held`] gives while a decode clock holds a track's first frame) and a track
+/// starts a new group, or for a delay
 /// at most once all have. Each track's freshest frame, the one that arrived least behind its
 /// decode time, shows how far ahead of its decode time the source sends it; the clock is
 /// anchored on the track sent latest, so its freshest frame is due a delay after it arrived
@@ -722,7 +733,7 @@ pub(crate) struct Engine<K, T> {
 	failed: Option<Error>,
 	/// The tracks every other frame waits behind ([`Self::hold_behind`]).
 	hold: Option<Hold<K>>,
-	/// The tracks an acquisition waits for past two delays ([`Self::await_held`]).
+	/// The tracks an acquisition waits for past two delays, up to their span ([`Self::await_held`]).
 	awaited: Option<Hold<K>>,
 }
 
@@ -1259,9 +1270,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	}
 
 	/// Tracks whose decode clock still holds their first frame, so they may be the latest sent by
-	/// as long as the clock holds it: an acquisition waits to hear from them too, past its two
-	/// delays and up to `span` after it began, rather than anchoring on the other tracks and
-	/// judging the held frame late once its clock releases it. Without `keys`, it waits two delays.
+	/// as long as the clock holds it: while one is unheard, an acquisition waits the longer of two
+	/// delays and `span` after it began, rather than anchoring on the other tracks and judging the
+	/// held frame late once its clock releases it. Without `keys`, it waits two delays. Set it
+	/// after each read, before polling, so it names what the clocks hold as the engine judges.
 	pub fn await_held(&mut self, keys: Vec<K>, span: Duration) {
 		self.awaited = (!keys.is_empty()).then_some(Hold { keys, span });
 	}
@@ -2242,7 +2254,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	}
 
 	/// When `acquire` ends: a track not yet heard from may be the one sent latest, so until
-	/// every expected track has delivered it waits, two delays at most.
+	/// every expected track has delivered it waits, two delays at most, or the longer of those
+	/// and the awaited span while a track whose clock holds its first frame is unheard
+	/// ([`Self::await_held`]).
 	///
 	/// One opened on a late frame waits for the backlog a stall would release behind it, whose
 	/// fresher frames land back on the clock: it ends as the first frame it holds that is on

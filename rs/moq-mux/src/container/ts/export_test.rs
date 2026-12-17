@@ -6732,6 +6732,89 @@ async fn a_short_delay_waits_for_an_untimed_keyframe_beside_baseline_video() {
 	.await;
 }
 
+/// The same as a follow switches to it: the replacement acquires its clock on its own engine,
+/// which waits for the held keyframe too, rather than anchoring on the Baseline video and then
+/// judging every untimed picture late.
+#[tokio::test(start_paused = true)]
+async fn a_short_delay_follow_waits_for_an_untimed_keyframe_beside_baseline_video() {
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let (old, mut old_catalog) = publish_live::<()>(&origin, route());
+	let mut old_audio = aac_rendition(&mut old.broadcast().clone(), &mut old_catalog, "a.aac");
+	let mut export = open_export(
+		crate::source::resolved(&origin, "live").await,
+		Duration::from_millis(50),
+	)
+	.await
+	.unwrap();
+	let start = kio::clock::now();
+	let at = |ms: u64| kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms)));
+	let mut out = Vec::new();
+	for ms in (0..400).step_by(20) {
+		at(ms).await;
+		write_aac(&mut old_audio, ms);
+		out.extend(poll_frames(&mut export));
+	}
+
+	// The replacement: untimed 720p High, and a Baseline rendition of the same pictures.
+	let (new, mut new_catalog) = publish_live::<()>(&origin, route());
+	let mut high = h264_rendition(&mut new.broadcast().clone(), &mut new_catalog, "high.avc1");
+	let mut baseline = h264_rendition(&mut new.broadcast().clone(), &mut new_catalog, "base.avc1");
+	{
+		let mut snapshot = new_catalog.modify(None).unwrap();
+		let video = snapshot.video.renditions.get_mut("high.avc1").unwrap();
+		video.codec = H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		}
+		.into();
+		video.coded_width = Some(1280);
+		video.coded_height = Some(720);
+	}
+	let replacement = origin.consume().request("live", None).await.unwrap();
+	let stream = crate::catalog::Consumer::new(&replacement, Default::default())
+		.await
+		.unwrap();
+	let mut export = export.follow(replacement, stream).unwrap();
+	let resumed = 400;
+	let offset = (60_000 + resumed) * 1_000;
+	const PICTURES: u64 = 2 * GOP;
+	for tick in 0..PICTURES {
+		at(resumed + tick * VIDEO_US / 1_000).await;
+		high.write(untimed_frame(offset, tick)).unwrap();
+		let keyframe = tick.is_multiple_of(GOP);
+		let slice = if keyframe { [0x65u8; 400] } else { [0x41u8; 400] };
+		baseline
+			.write(Frame {
+				timestamp: Timestamp::from_micros(offset + (tick + 1) * VIDEO_US).unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[&slice]),
+				keyframe,
+			})
+			.unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = high.finish().unwrap();
+	let _finished = baseline.finish().unwrap();
+	new_catalog.finish().unwrap();
+	let (rest, end) = drain_to_end(&mut export).await;
+	out.extend(rest);
+	end.unwrap();
+
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let video = video_pes_timing(&bytes);
+	assert_eq!(
+		video.len() as u64,
+		2 * PICTURES,
+		"every picture of both renditions went out, {} dropped",
+		export.dropped()
+	);
+	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
+}
+
 /// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
 #[derive(Default)]
 struct Untimed {
