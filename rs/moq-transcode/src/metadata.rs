@@ -6,11 +6,14 @@ use crate::Error;
 use crate::rung::{Media, Rung, until_wanted};
 use moq_net::{broadcast, track};
 
-pub(super) async fn rung<M: Media>(mut rung: Rung<M>, mut producer: track::Producer) -> Result<(), Error> {
+pub(super) async fn rung<M: Media>(mut rung: Rung<M>, producer: track::Producer) -> Result<(), Error> {
 	let demand = producer.demand();
 	let mut changes = producer.clone();
 	let mirror = async {
-		let Some(subscription) = changes.subscription_changed().await? else {
+		let Some(subscription) = (tokio::select! {
+			change = changes.subscription_changed() => change?,
+			() = rung.ending.fired() => return Ok(()),
+		}) else {
 			return Ok(());
 		};
 		let mut source = rung
@@ -32,7 +35,10 @@ pub(super) async fn rung<M: Media>(mut rung: Rung<M>, mut producer: track::Produ
 				}
 			}
 			// A bounded range ending does not declare an end for the whole track.
-			producer.finish_at(source.finished().await?)?;
+			source.finished().await?;
+			// As for payload, finish at a group boundary. The source's last
+			// frame index is not necessarily a frame index on this rung.
+			drop(producer.finish()?);
 			Ok(())
 		};
 		tokio::pin!(copy);
@@ -50,7 +56,6 @@ pub(super) async fn rung<M: Media>(mut rung: Rung<M>, mut producer: track::Produ
 		result = mirror => result,
 		_ = until_wanted(&demand, false) => Ok(()),
 		() = rung.retire.fired() => Ok(()),
-		() = rung.ending.fired() => Ok(()),
 		() = rung.broadcast.closed() => Ok(()),
 	}
 }

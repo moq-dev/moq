@@ -179,7 +179,7 @@ impl Transcoder {
 					if state == State::Draining {
 						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 					} else if request.meta() && matches!(request.name(), hang::Catalog::DEFAULT_NAME | moq_msf::DEFAULT_NAME) {
-						tasks.spawn(metadata::catalog(output.consume(),request));
+						tasks.spawn(metadata::catalog(output.consume(), request));
 					} else if let Some(rung) = video.rung(request.name()) {
 						tasks.spawn(rung::serve(rung, request));
 					} else if let Some(task) = derived.audio.serve(source, request, config.effective_linger()) {
@@ -1158,9 +1158,13 @@ mod tests {
 		// A viewer who came and went leaves its rung idle.
 		drop(subscribe(&consumer, "video/60p").await);
 		let mut rung = subscribe(&consumer, "video/120p").await;
+		let mut timing = consumer.meta("video/120p").unwrap().subscribe(None).await.unwrap();
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 		let group = media_group(&source._track, Open::Append, frames(0, 1));
 		let mut output = rung.recv_group().await.unwrap().expect("the rung's first group");
+
+		let mut boundary = timing.recv_group().await.unwrap().unwrap();
+		assert_eq!(boundary.start, output.start);
 
 		// The source ends its catalog while its media is still mid-group.
 		source.catalog.finish().unwrap();
@@ -1177,6 +1181,8 @@ mod tests {
 			rung.recv_group().await.expect("the rung was cut off").is_none(),
 			"the rung finishes with its source"
 		);
+		assert!(boundary.next_frame().await.unwrap().is_none());
+		assert!(timing.recv_group().await.unwrap().is_none());
 		let wait = std::time::Duration::from_secs(10);
 		kio::clock::timeout(wait, transcoder)
 			.await
