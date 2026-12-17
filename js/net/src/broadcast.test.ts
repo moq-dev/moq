@@ -861,7 +861,9 @@ test("a returning reader renews its metadata writer once, keeping completed grou
 	writer.close();
 	const renewal = defined(await handler.requestedTrack());
 	expect(renewal.meta).toBeTrue();
+	const replacement = renewal.requests();
 	const renewed = renewal.accept({ timescale: Timescale.MILLI });
+	replacement.createHeader({ timestamp: Timestamp.fromMillis(5), size: 1 }).finish();
 	writer.close();
 	expect(() => history.createHeader({ timestamp: Timestamp.fromMillis(0), size: 1 })).toThrow();
 	expect(() => writer.appendHeader({ timestamp: Timestamp.fromMillis(30), size: 5 })).toThrow();
@@ -871,4 +873,47 @@ test("a returning reader renews its metadata writer once, keeping completed grou
 	renewed.close();
 	await expect(next.recvGroup()).rejects.toBeInstanceOf(Error);
 	broadcast.close();
+});
+
+test("a pending historical fill passes to a renewing handler", async () => {
+	const broadcast = new BroadcastProducer();
+	using handler = broadcast.requests();
+	const track = broadcast.track("history");
+	const viewer = track.subscribe();
+	const request = defined(await handler.requestedTrack());
+	const initial = request.requests();
+	const writer = request.accept({ timescale: Timescale.MILLI, maxAge: null });
+	initial.createGroup(textFrame("edge", Timestamp.fromMillis(20))).finish();
+	const read = track.fetchGroup(10n);
+	await yieldNow();
+	writer.close();
+	const renewal = defined(await handler.requestedTrack());
+	const history = renewal.requests();
+	const next = renewal.accept({ timescale: Timescale.MILLI, maxAge: null });
+	const fill = defined(await history.requestedFill());
+	expect(fill.start).toBe(10n);
+	const group = defined(fill.accept(10n));
+	group.writeFrame(textFrame("earlier", Timestamp.fromMillis(10)));
+	group.finish();
+	fill.close();
+	expect(frameText(await (await read).readFrame())).toBe("earlier");
+	viewer.close();
+	next.close();
+	broadcast.close();
+});
+
+test("a wire failure reaches accepted and staged readers with its original cause", async () => {
+	for (const staged of [true, false]) {
+		const consumer = new TestConsumer();
+		const reader = consumer.track("media").subscribe();
+		const request = defined(await wireOf(consumer).requested());
+		if (staged) hooks.stageRequest(request, {}).commit();
+		else request.accept();
+		request.reject(new Error("late public answer"));
+		expect(reader.closed.peek()).toBeUndefined();
+		const cause = new Error("subscription refused");
+		hooks.failRequest(request, cause);
+		expect(await reader.closed).toBe(cause);
+		consumer.close();
+	}
 });

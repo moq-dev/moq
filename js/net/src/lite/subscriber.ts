@@ -1566,7 +1566,7 @@ export class Subscriber {
 			const e = state.revoked ?? (left.signal.aborted ? left.signal.reason : await sessionCause(this.#quic, err));
 			state.cancel.abort(e);
 			valid?.removeEventListener("abort", retire);
-			request.reject(e);
+			hooks.failRequest(request, e);
 			this.#subscribes.delete(id);
 			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${request.name} error=${reason(e)}`);
 			// Close the streams open now, since a write blocked on flow control may never let

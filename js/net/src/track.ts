@@ -557,6 +557,9 @@ export class Request {
 	#producer: Producer;
 	#pending: Set<Request>;
 	#renew?: () => boolean;
+	#handlers = new Set<Requests>();
+	// Count a handler across renewal, so outgoing handlers never settle unclaimed history.
+	#bridge?: Requests;
 	#lookups?: TrackRequestOptions["lookups"];
 
 	private constructor(options: TrackRequestOptions) {
@@ -565,11 +568,13 @@ export class Request {
 		this.#producer = options.producer;
 		this.#pending = options.pending;
 		this.#renew = options.renew;
+		if (this.#renew && hooks.acceptedInfo(this.#producer)) this.#bridge = this.#producer.requests();
 		this.#lookups = options.lookups;
 		this.#pending.add(this);
 	}
 
 	static {
+		hooks.failRequest = (request, err) => request.#fail(err);
 		hooks.makeRequest = (options) => new Request(options);
 		hooks.claimRequest = (request, application) => {
 			hooks.onTrackIdle(request.#producer);
@@ -579,6 +584,12 @@ export class Request {
 		hooks.keepRequest = (request) => {
 			if (request.#lookups) request.#lookups.opened = false;
 		};
+	}
+
+	/** Open fill service before accepting, keeping unresolved history and queued fills across renewal. */
+	requests(): Requests {
+		if (!this.#pending.has(this)) throw new Error("track request already answered");
+		return hooks.requestFills(this.#producer, this.#handlers);
 	}
 
 	/** Watch the subscribers and info lookups waiting for this request. */
@@ -613,11 +624,14 @@ export class Request {
 			commit: () => {
 				try {
 					if (!hooks.acceptedInfo(producer)) producer.accept(info);
-					return this.#renew ? hooks.serveTrack(producer, this.#renew) : producer;
+					return this.#renew ? hooks.serveTrack(producer, this.#renew, this.#handlers) : producer;
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
-					hooks.abortTrack(producer, err instanceof Error ? err : new Error(String(err)));
+					this.#fail(err instanceof Error ? err : new Error(String(err)));
 					throw err;
+				} finally {
+					this.#bridge?.close();
+					this.#bridge = undefined;
 				}
 			},
 		};
@@ -625,7 +639,15 @@ export class Request {
 
 	/** Reject the request with the error its subscribers receive. */
 	reject(err: Error): void {
-		if (this.#pending.delete(this)) hooks.abortTrack(this.#producer, err);
+		if (this.#pending.has(this)) this.#fail(err);
+	}
+
+	#fail(err: Error): void {
+		this.#pending.delete(this);
+		hooks.abortTrack(this.#producer, err);
+		this.#bridge?.close();
+		this.#bridge = undefined;
+		for (const handler of this.#handlers) handler.close();
 	}
 }
 
@@ -2292,7 +2314,8 @@ export class Producer {
 		hooks.onTrackIdle = (producer, withdraw) => {
 			producer.#withdrawQueued = withdraw;
 		};
-		hooks.serveTrack = (producer, renew) => producer.#serve(renew);
+		hooks.serveTrack = (producer, renew, handlers) => producer.#serve(renew, handlers);
+		hooks.requestFills = (producer, handlers) => requestsOf(producer.#fills, handlers);
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.abortTrack = (producer, error) => producer.#close(error);
 		hooks.trackReleased = (producer) => producer.#state.closed;
@@ -4245,25 +4268,28 @@ export class Producer {
 
 	// Readers and completed groups belong to the logical track. Each acceptance owns
 	// one writer, so a stale close (even a method saved before renewal) cannot retire its successor.
-	#serve(renew: () => boolean): Producer {
+	#serve(renew: () => boolean, handlers: Set<Requests>): Producer {
 		let released = false;
-		const handlers = new Set<Requests>();
 		const close = () => {
 			if (released) return;
 			released = true;
+			const open = this.#state.closed.peek() === undefined;
+			const wanted = this.#state.end.peek() === undefined && this.#wanted.peek();
+			// Enqueue before the last old handler closes. The new request holds
+			// the history open until its publisher can take over its fills.
+			const renewing = open && wanted && !this.#renewed && this.#broadcastClosed?.peek() !== null && renew();
 			for (const handler of handlers) handler.close();
-			handlers.clear();
-			if (this.#state.closed.peek() !== undefined) return;
-			if (this.#state.end.peek() !== undefined || !this.#wanted.peek()) {
+			if (!open) return;
+			if (!wanted) {
 				this.#close(undefined);
 				return;
 			}
-			if (!this.#renewed && this.#broadcastClosed?.peek() !== null) {
+			if (renewing) {
 				this.#renewed = true;
 				for (const { group } of this.#cache) {
 					if (group.closed.peek() === undefined) hooks.abortGroup(group, new StreamError(StreamCode.Old));
 				}
-				if (renew()) return;
+				return;
 			}
 			this.close();
 		};

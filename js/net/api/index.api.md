@@ -914,6 +914,7 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		reject(err: Error): void;
+		requests(): Track.Requests;
 		get subscription(): Readonly<Track.Subscription> | undefined;
 	}
 	export class Requests {

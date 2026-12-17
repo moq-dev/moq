@@ -62,10 +62,9 @@ class BroadcastState {
 	// `hooks.serveMeta`. Otherwise a metadata reader takes the payload copy's headers.
 	meta = false;
 	lookups = new WeakMap<track.Producer, Lookups>();
-	// Whether something answers on-demand track requests: a wire layer's consumed broadcast, or a
-	// publisher that has started pulling them. The counterpart of a live Rust `broadcast::Requests`;
-	// without one, a track nobody publishes is `NotFound` rather than a request nobody will answer.
+	// Wire owners serve for the broadcast's lifetime. Application handlers have their own lifetime.
 	served = false;
+	// Number of open application request handles.
 	handlers = 0;
 	// Live consumer handles sharing this state (see {@link Consumer.clone}).
 	consumers = 0;
@@ -624,7 +623,7 @@ export class Producer {
 			const producer = request.accept(info);
 			hooks.keepRequest(request);
 			this.#state.requests.delete(name);
-			adopt(this.#state, producer, track.authoredInfo(info));
+			adopt(this.#state, producer, hooks.acceptedInfo(producer) ?? track.authoredInfo(info));
 			return producer;
 		}
 
@@ -636,7 +635,7 @@ export class Producer {
 		}
 
 		const producer = createProducer(this.#state, name).accept(info);
-		adopt(this.#state, producer, track.authoredInfo(info));
+		adopt(this.#state, producer, hooks.acceptedInfo(producer) ?? track.authoredInfo(info));
 		return producer;
 	}
 

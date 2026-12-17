@@ -897,15 +897,15 @@ export class Subscriber {
 				if (ready !== false) break;
 				// Demand returning before we commit is not abandonment, matching the serving loop.
 				if (!isAbandoned(request.demand())) continue;
-				request.reject(new Error("subscribe abandoned before it was authorized"));
+				hooks.failRequest(request, new Error("subscribe abandoned before it was authorized"));
 				return;
 			}
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (this.#denied(broadcast)) {
-			request.reject(refused);
+			hooks.failRequest(request, refused);
 			return;
 		}
 
@@ -921,11 +921,11 @@ export class Subscriber {
 			// The allocator cancels its own wait.
 			requestId = await this.#session.nextRequestId(valid);
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (requestId === undefined) {
-			request.reject(await this.#closedSession());
+			hooks.failRequest(request, await this.#closedSession());
 			return;
 		}
 
@@ -982,7 +982,7 @@ export class Subscriber {
 			// Local abandonment must commit without yielding after the demand check.
 			const e = err === abandoned ? abandoned : await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(known.producer, known.edge, e);
-			else request.reject(e);
+			else hooks.failRequest(request, e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
@@ -1246,7 +1246,7 @@ export class Subscriber {
 		} catch (cause) {
 			const err = await sessionCause(this.#quic, cause);
 			stream?.abort(err);
-			request.reject(err);
+			hooks.failRequest(request, err);
 		} finally {
 			stop.abort();
 			revoked?.();
