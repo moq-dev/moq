@@ -175,7 +175,12 @@ class NoticesTest(unittest.TestCase):
         released = ("tree of moq-ffi-v0.22.3", "moq-ffi", ["aarch64-apple-ios"], ["--features=openh264"])
         self.assertEqual(calls, [released])
         self.assertEqual(notices.parse(output.read_text()), {MIT: {"a"}, "Copyright B\n": {"b"}})
-        self.assertEqual(self.run_main("collect", f"--output={output}", f"aarch64-apple-ios={self.dir}"), 1)
+        # Only a release from before libraries staged notices may lack them, and a staged
+        # file must hold some.
+        for ref in ([], ["--ref=moq-ffi-v0.23.0"]):
+            self.assertEqual(self.run_main("collect", *ref, f"--output={output}", f"aarch64-apple-ios={self.dir}"), 1)
+        (staged / "THIRD-PARTY-NOTICES").write_text("")
+        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}"), 1)
 
     @unittest.skipUnless(shutil.which("cargo"), "cargo resolves the linked crates")
     def test_relay_carries_required_texts(self):
@@ -186,6 +191,17 @@ class NoticesTest(unittest.TestCase):
         # futures-channel's and rustls-webpki's source headers, usage's vendored MIT
         # text, our quinn fork's own, and sonora's WebRTC BSD.
         for needle in ("Dmitry Vyukov", "Daniel McCarney", "Jeff Dickey", "The quinn Developers", "WebRTC project"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+
+    @unittest.skipUnless(shutil.which("cargo"), "cargo resolves the linked crates")
+    def test_openh264_carries_all_three_attributions(self):
+        output = self.dir / "notices"
+        args = ["generate", "--crate=moq-ffi", "--target=aarch64-unknown-linux-gnu", "--features=openh264"]
+        self.assertEqual(self.run_main(*args, f"--output={output}"), 0)
+        text = output.read_text(encoding="utf-8")
+        # The Rust wrapper's, the C library's, and the AArch64 assembly's header.
+        for needle in ("Ralf Biedert", "Cisco Systems", "ARM Ltd."):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
 

@@ -79,6 +79,11 @@ armv7. The Nix cache at
 source. Nix asks before trusting it; `--accept-flake-config` says yes for one
 command.
 
+Every archive and package carries a `THIRD-PARTY-NOTICES` file with the
+license text of the code it links. A bare Linux executable has its own beside
+it on the release (`<name>.THIRD-PARTY-NOTICES.txt`), which must travel with it
+when you redistribute the executable.
+
 Every archive, binary, and package attached to a `moq` or `moq-relay` release
 carries a build provenance attestation; older releases have none.
 `SHA256SUMS` comes from the same release, so it only catches a corrupt

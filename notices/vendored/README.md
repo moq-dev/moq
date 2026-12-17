@@ -19,7 +19,8 @@ commit the crate's `.cargo_vcs_info.json` names, unless noted otherwise.
 The upstream repositories of these crates hold no license text, so each file is
 the license their manifest declares, with the copyright of their manifest's
 `authors`. openh264's README confirms it ("Wrapper code is BSD-2, Ralf
-Biedert"); dispatch and hex-slice name no holder anywhere else:
+Biedert"); dispatch and hex-slice name no holder anywhere else, so their files
+say the holder is the manifest's author:
 
 | Directory | Crates | License | Repository |
 | --- | --- | --- | --- |
@@ -34,4 +35,5 @@ versions it was copied from:
 | Directory | Crate | Source file |
 | --- | --- | --- |
 | `futures-channel` | futures-channel 0.3.34 | `src/mpsc/queue.rs` (BSD-2-Clause, Dmitry Vyukov) |
+| `openh264-sys2` | openh264-sys2 0.9.10 | `upstream/codec/common/arm64/arm_aarch64_common.h` (BSD-2-Clause, ARM Ltd.), which its AArch64 assembly includes |
 | `rustls-webpki` | rustls-webpki 0.103.17 | `src/subject_name/mod.rs` (ISC, Rafael Fernández López) and `src/crl/mod.rs` (ISC, Daniel McCarney) |

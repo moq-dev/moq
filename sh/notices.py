@@ -8,8 +8,8 @@ build links, and fails when one has no license text:
   generate  the crates `cargo tree` resolves for a crate, targets, and features
   dirs      the crates a Nix build links, from a JSON list of their sources
   collect   the union of the notices staged beside each target's prebuilt moq-ffi
-            library, for a package bundling several; a library released before
-            it staged any gets them generated from its release tag (--ref)
+            library, for a package bundling several; a library of a release from
+            before they were staged gets them generated from its tag (--ref)
   check     every artifact with all features on every target, so a pull request
             learns of a crate without license text before a release does
 
@@ -79,8 +79,14 @@ VENDORED = {
 # with VENDORED, keep a version while a release `collect --ref` regenerates links it.
 SUPPLEMENTS = {
     "futures-channel": ("futures-channel", {"0.3.34"}),
+    "openh264-sys2": ("openh264-sys2", {"0.9.10"}),
     "rustls-webpki": ("rustls-webpki", {"0.103.17"}),
 }
+
+# TODO(migration): the moq-ffi releases whose libraries were staged without notices,
+# which `collect --ref` regenerates from the tag, as `cargo build-ffi` built each: with
+# openh264. Every later release stages them, so a missing file there fails.
+UNSTAGED_RELEASES = {f"moq-ffi-v0.22.{patch}" for patch in range(5)}
 
 # Licenses whose text names no copyright holder, so one copy covers a crate that ships
 # none and may be used under it alone.
@@ -341,7 +347,7 @@ def main() -> int:
     dirs.add_argument("--manifest", type=Path, required=True)
     dirs.add_argument("--output", type=Path, required=True)
     collect = commands.add_parser("collect", help="the union of the notices staged with prebuilt moq-ffi libraries")
-    collect.add_argument("--ref", help="the moq-ffi release tag to generate from for a library staged without notices")
+    collect.add_argument("--ref", help="the libraries' moq-ffi release tag, to regenerate an old one's notices")
     collect.add_argument("--output", type=Path, required=True)
     collect.add_argument("slices", nargs="+", metavar="TARGET=DIR", help="a target and its library's directory")
     commands.add_parser("check", help="every artifact's every possible build has license text")
@@ -360,14 +366,13 @@ def main() -> int:
                     staged = Path(directory) / "THIRD-PARTY-NOTICES"
                     if staged.is_file():
                         part = parse(staged.read_text(encoding="utf-8"))
-                    elif args.ref:
-                        # TODO(migration): moq-ffi 0.22.4 and earlier staged no notices; drop this
-                        # and --ref once packagers no longer restage them. Each was built by
-                        # `cargo build-ffi`, which enables openh264.
+                        if not part:
+                            raise MissingText(f"{staged} holds no notices")
+                    elif args.ref in UNSTAGED_RELEASES:
                         root = root or checkout(args.ref, Path(scratch))
                         part = texts(cargo_crates(root, "moq-ffi", [target], ["--features=openh264"]))
                     else:
-                        raise MissingText(f"{staged} is missing, and no --ref names the release to generate it from")
+                        raise MissingText(f"{staged} is missing, and {args.ref} is no release staged without notices")
                     for text, names in part.items():
                         found[text] |= names
             write(args.output, render("moq-ffi", found))
