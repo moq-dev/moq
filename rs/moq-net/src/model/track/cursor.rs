@@ -762,6 +762,9 @@ pub(super) struct Cursor {
 	/// Read in key order, whatever the subscription's: behind an [`Ordered`], or a front's copy
 	/// its key-order reader reads. Its fills then serve the oldest first.
 	pub(super) key_order: bool,
+	/// Feeds an ordered reader that holds no gap yet, so its first drop scan folds only what it
+	/// may miss: such a reader takes a skip only to retract a gap it holds.
+	pub(super) fresh_order: bool,
 	/// The heads a bounded window asked for, once it first finds a group missing one.
 	pub(super) heads: Option<Box<Heads>>,
 	/// The group read that last parked, answered again without the walk until something
@@ -1185,6 +1188,7 @@ impl DropScan {
 		state: &TrackState,
 		within: &Within<'_>,
 		withdrawable: bool,
+		fresh_order: bool,
 	) -> Option<(ops::Range<u64>, Hole)> {
 		let (span, window) = (&within.span, within.window);
 		// Rescan the span only after the window moves other than by growing, or what settles a
@@ -1240,6 +1244,7 @@ impl DropScan {
 			}
 		} else {
 			let scan = (span.clone(), within.revision, self.drift.clone());
+			let first = self.scanned.is_none();
 			let grown = match &self.scanned {
 				_ if rescan => None,
 				Some((old_span, _, old_drift)) if old_span == span => {
@@ -1268,7 +1273,17 @@ impl DropScan {
 							record.pending.remove(run);
 						}
 					}
-					fold_changed(record, &self.drift, span.clone());
+					// What a fresh ordered reader may miss is all it is owed on its first scan, not
+					// every skip a time start reaching back to the oldest group spans.
+					let missable = window.missable_groups().filter(|_| first && fresh_order);
+					match (missable, span.end.checked_sub(1)) {
+						(Some(missable), Some(last)) => {
+							for run in missable.within(span.start, last) {
+								fold_changed(record, &self.drift, *run.start()..run.end().saturating_add(1));
+							}
+						}
+						_ => fold_changed(record, &self.drift, span.clone()),
+					}
 				}
 			}
 		}
@@ -1461,6 +1476,7 @@ impl Cursor {
 			routed_out: None,
 			withdrawn: None,
 			key_order: false,
+			fresh_order: false,
 			heads: None,
 			idle: None,
 			ordered_seen: None,
@@ -1521,7 +1537,7 @@ impl Cursor {
 		let next = match drops.track.poll(waiter, |state| {
 			drops
 				.scan
-				.next(record, state, &within, withdrawable)
+				.next(record, state, &within, withdrawable, self.fresh_order)
 				.map_or(Poll::Pending, Poll::Ready)
 		}) {
 			Poll::Ready(Ok(range)) => Poll::Ready(range),
@@ -1542,6 +1558,10 @@ impl Cursor {
 		let state = self.state.read();
 		let from = self.late;
 		self.late = state.data.next_arrival;
+		// Nothing lies below key 0, so there is nothing to walk.
+		if below == 0 {
+			return Vec::new();
+		}
 		state
 			.arrivals_from(from)
 			.map(|entry| entry.key)
@@ -1811,6 +1831,11 @@ impl Cursor {
 		let budget = window.budget().clamped(state.max_age_bound());
 		let mut unproven = RangeSet::new();
 		let mut accounted = |gap: ops::Range<u64>| {
+			// Skips and final drops settle every reader, so a gap they cover whole needs no walk
+			// of its verdicts one by one.
+			if state.gone_cover(gap.clone()) {
+				return true;
+			}
 			let mut left = RangeSet::new();
 			left.insert(gap.clone());
 			for run in self.record.written_off.overlapping(&gap) {

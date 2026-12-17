@@ -96,6 +96,9 @@ pub(super) struct Reader {
 	/// last checked against it, so a poll rechecks those runs only after one may be gone.
 	/// `None` until the serving copy is first checked.
 	pub(super) received_checked: Option<u64>,
+	/// Whether a copy fed this reader's drops in key order yet: until then it holds no gap from
+	/// any copy, so the first copy's first scan may fold only what it may miss.
+	pub(super) fed: bool,
 	/// The [`Skips`] revision a drop poll last folded in.
 	pub(super) skips_seen: u64,
 	/// The local bounds and the window's groups a drop poll last folded [`Skips`] in under: a
@@ -1826,19 +1829,22 @@ impl Reader {
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.collect_drops(probe, waiter);
+		self.collect_drops(key_order, probe, waiter);
 		self.next_drop(record, key_order, waiter)
 	}
 
 	/// Queue what the serving copy gave up since the last look, judging its live edge first
-	/// only when `probe`.
+	/// only when `probe`, for a key-order reader when `key_order`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn collect_drops(&mut self, probe: bool, waiter: &kio::Waiter) {
+	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
 		let mut given_up = Vec::new();
 		let mut superseded = Vec::new();
 		let ready = matches!(self.poll_serving(waiter), Poll::Ready(Some(_)));
 		// The serving copy's subscription, borrowed apart from the received runs it checks.
 		if let Some(Sub::Ready(sub)) = self.copies.last_mut().filter(|_| ready).map(|copy| &mut copy.sub) {
+			if key_order && !std::mem::replace(&mut self.fed, true) {
+				sub.feed_fresh_order();
+			}
 			// A received stale run queued here that a new upstream subscription superseded since
 			// is unknown again: the copy no longer holds it, and that subscription may deliver it. Checked
 			// only once the copy let a stale run go, never on every poll: each poll reports one

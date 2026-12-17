@@ -9840,6 +9840,59 @@ fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 	}
 }
 
+/// A front's key-order reader that returned a gap before handing out any group still read
+/// past it, as a plain reader does: once it widens back, a group landing below the gap is
+/// reported old rather than lost.
+#[test]
+fn a_front_reports_a_late_arrival_below_a_gap_it_returned() {
+	let since = |time: u64| {
+		Subscription::default()
+			.with_ranges([crate::track::Range {
+				start: crate::track::Start::Time(time),
+				end: None,
+				..Default::default()
+			}])
+			.with_max(None)
+	};
+	let waiter = kio::Waiter::noop();
+	let read = |sub: &mut track::Ordered| -> Vec<String> {
+		let mut items = Vec::new();
+		while let Poll::Ready(Ok(Some(item))) = sub.poll_next_item(&waiter) {
+			items.push(match item {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+			});
+		}
+		items
+	};
+	let run = |routed: bool| -> Vec<Vec<String>> {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		// Held, so the publisher may still create a key below its newest group.
+		let _requests = a.requests();
+		routes.serve(a.consume());
+		// Group 4 ends whole at 5, so a read from time 5 starts at the dropped group 5.
+		let mut group = a.create_empty(group::Info { start: 4 }).unwrap();
+		group.write_frame(Frame::new(ts(4), b"x".as_ref())).unwrap();
+		group.finish_at(5).unwrap();
+		a.drop_groups(5..6);
+		let consumer = match routed {
+			true => logical.consume(),
+			false => a.consume(),
+		};
+		let mut sub = consumer.subscribe(since(5)).now_or_never().unwrap().unwrap().ordered();
+		let first = read(&mut sub);
+		sub.update(since(0)).unwrap();
+		let widened = read(&mut sub);
+		write(&a, 3);
+		vec![first, widened, read(&mut sub)]
+	};
+	let plain = run(false);
+	assert_eq!(plain, [vec!["gap 5..6 (not found)"], vec![], vec!["gap 3..4 (old)"]]);
+	assert_eq!(run(true), plain, "a front reads as its copy does");
+}
+
 /// The widest budget and the policy a reader's mirrored ranges keep counted match what a walk
 /// over the ranges computes, across inserts, retunes, removals, and clears.
 #[test]

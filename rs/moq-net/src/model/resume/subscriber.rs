@@ -196,6 +196,11 @@ impl Subscriber {
 		Ok(group)
 	}
 
+	/// One past the newest group handed out, 0 before any.
+	pub(in super::super) fn next_key(&self) -> u64 {
+		self.reader().newest.map_or(0, |newest| newest.saturating_add(1))
+	}
+
 	/// The keys that landed on any copy since the last call, below `below`; see
 	/// [`track::Subscriber::note_late`].
 	pub(in super::super) fn late(&mut self, below: u64) -> Vec<u64> {

@@ -90,6 +90,9 @@ pub(super) struct Logical {
 	pub(super) dropping: bool,
 	/// Whether an [`Ordered`] reads it, which passes every key below the group it hands out.
 	pub(super) key_order: bool,
+	/// The end of the newest gap an [`Ordered`] read returned, which it read past as a plain
+	/// cursor's next key does. Unlike the delivered floor, a drop reported to it moves nothing.
+	pub(super) passed: u64,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -782,7 +785,10 @@ impl Subscriber {
 				cursor.skip_ordered(end);
 				cursor.record.delivered.forget_below(end);
 			}
-			Inner::Resume(..) => self.skip_ordered(end),
+			Inner::Resume(_, logical) => {
+				logical.passed = logical.passed.max(end);
+				self.skip_ordered(end);
+			}
 		}
 	}
 
@@ -1085,7 +1091,9 @@ impl Subscriber {
 	pub(super) fn note_late(&mut self) {
 		let mut late = match &mut self.inner {
 			Inner::Plain(cursor) => cursor.late(cursor.next_key),
-			Inner::Resume(resume, logical) => resume.late(logical.record.delivered.floor()),
+			// Past the newest gap returned and group handed out, as a plain cursor's next key
+			// is: a drop reported settles its keys but reads past nothing.
+			Inner::Resume(resume, logical) => resume.late(logical.passed.max(resume.next_key())),
 		};
 		// A copy's window can be wider than this reader's ranges and bounds, so a late key they
 		// leave out is no gap of this reader's, as the plain path's window already clips it.
@@ -1166,6 +1174,14 @@ impl Subscriber {
 		self.poll_group(true, waiter)
 	}
 
+	/// Feed a front's ordered reader that holds no gap yet; see [`Cursor::fresh_order`]. Only a
+	/// drop scan not yet run takes it.
+	pub(in super::super) fn feed_fresh_order(&mut self) {
+		if let Inner::Plain(cursor) = &mut self.inner {
+			cursor.fresh_order = true;
+		}
+	}
+
 	/// Read this track's groups in key order instead of arrival order.
 	///
 	/// Consumes the subscriber, so one handle carries exactly one cursor: an
@@ -1177,6 +1193,7 @@ impl Subscriber {
 			Inner::Plain(cursor) => {
 				cursor.withdrawn = Some(RangeSet::new());
 				cursor.key_order = true;
+				cursor.fresh_order = true;
 				cursor.count_admitted();
 			}
 			Inner::Resume(_, logical) => logical.key_order = true,

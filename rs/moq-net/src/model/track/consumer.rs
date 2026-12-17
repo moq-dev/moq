@@ -1348,6 +1348,7 @@ impl Subscribing {
 						record: Record::default(),
 						dropping: false,
 						key_order: false,
+						passed: 0,
 					},
 				)
 			}
