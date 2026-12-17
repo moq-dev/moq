@@ -257,7 +257,9 @@ export class Renderer {
 		const target = this.#signals.computed((effect) => {
 			// Captions with nowhere to render hold nothing.
 			if (!effect.get(this.in.enabled) || !effect.get(this.in.container)) return undefined;
-			const delay = effect.get(this.source.out.config)?.delay;
+			const config = effect.get(this.source.out.config);
+			if (!config || !renderable(config)) return undefined;
+			const delay = config.delay;
 			return delay !== undefined ? Duration.millis(delay) : undefined;
 		});
 		this.#clock = this.sync.track({ target });

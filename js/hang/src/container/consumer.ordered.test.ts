@@ -3,7 +3,8 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Time, Track } from "@moq/net";
+import { type Group, Time, Track } from "@moq/net";
+import { Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
 import { u53 } from "../catalog/integers.ts";
 import { within } from "../subscription.test-util.ts";
@@ -128,6 +129,36 @@ test("a group that lands within the reader's wait fills its hole", async () => {
 		expect(t.read()).toEqual(["frame 0", "frame 20", "frame 40"]);
 	} finally {
 		await t.close();
+	}
+});
+
+test.each(["observer", "consumer"])("closing the %s releases a stalled observed group", async (which) => {
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
+	const sub = track.subscribe(within(Duration.secs(2)));
+	const observer = new Signal<Track.Subscriber | undefined>(sub);
+	const recv = sub.recvGroup.bind(sub);
+	let observed: Group.Consumer | undefined;
+	sub.recvGroup = async () => {
+		const group = await recv();
+		observed = group;
+		return group;
+	};
+	const consumer = new Consumer(track.subscribe(), { format: new Format("audio"), observer });
+	const group = hooks.createEmpty(track, 0n);
+	try {
+		await flush();
+		expect(observed).toBeDefined();
+		expect(observed?.closed.peek()).toBeUndefined();
+		if (which === "observer") observer.set(undefined);
+		else consumer.close();
+		await flush();
+		expect(observed?.closed.peek()).toBeNull();
+		expect(sub.closed.peek()).toBeUndefined();
+	} finally {
+		consumer.close();
+		sub.close();
+		group.finish();
+		track.close();
 	}
 });
 

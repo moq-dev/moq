@@ -65,8 +65,8 @@ export type SyncInput = {
 	 * Within this, audio that falls behind the clock, as after a stall, speeds up until it is back on
 	 * it; past it, audio skips onto the clock, as video does. Audio that leads the clock by more than
 	 * this, as a rise in the delay leaves it, waits for it in silence. A buffered player already keeps its
-	 * whole lookahead, so audio skips only past the larger of the two. This sizes nothing else: the
-	 * audio subscription reaches 2 s past the delay whatever it is set to.
+	 * whole lookahead, so audio skips only past the larger of the two. In auto mode, a separate
+	 * subscription observes arrivals up to 2 s past the delay. A fixed delay needs only delivery.
 	 *
 	 * Zero turns the time stretch off: received audio plays unaltered, late audio is skipped, an
 	 * underrun is silence, and drift against the publisher's clock is corrected by a small skip or
@@ -276,10 +276,9 @@ export class Clock {
 		this.out.reference.set(reference);
 		this.owner = part;
 
-		// The playhead now sits at `timestamp - cap`, plus however long this frame waited between
-		// ingress and here. "instant" has no cap, so every newer frame would pass over whatever is
-		// still decoding; it presents frames as they exist instead.
-		if (this.in.delay.peek() !== "instant") {
+		// A small correction to the reference can make queued frames late without
+		// skipping them. Only discard media passed over by a jump beyond the delay.
+		if (this.in.delay.peek() !== "instant" && current - reference > delay) {
 			const floor = wall() - reference - delay;
 			if (this.floor === undefined || floor > this.floor) this.floor = floor;
 			if (part.floor === undefined || floor > part.floor) part.floor = floor;
@@ -331,10 +330,11 @@ export class Clock {
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
-		// passed over; moving forward is a skip.
+		// passed over; moving forward beyond the delay is a skip.
 		this.floor = earliest.floor;
-		if (current !== undefined && reference < current && this.in.delay.peek() !== "instant") {
-			this.floor = wall() - reference - this.out.delay.peek().asMillis();
+		const delay = this.out.delay.peek().asMillis();
+		if (current !== undefined && current - reference > delay && this.in.delay.peek() !== "instant") {
+			this.floor = wall() - reference - delay;
 		}
 	}
 

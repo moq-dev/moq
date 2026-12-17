@@ -11,7 +11,7 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far past the shared delay audio is still waited on and observed: the
+/// How far past the shared delay auto playback observes late audio: the
 /// arrival estimate's 2 s ceiling, so every frame late enough to move the
 /// target is measured. `--stretch` does not size it.
 pub(super) const REACH: Duration = Duration::from_secs(2);
@@ -61,8 +61,8 @@ pub struct Args {
 	/// The first video picture appears immediately while the buffer fills. Paced playback
 	/// then trails the live edge by this delay. `auto` measures how unevenly audio and
 	/// video arrive and follows the larger target, giving bursty streams a buffer deep
-	/// enough to play through bursts. A duration fixes the delay instead, and doubles as the
-	/// staleness budget, since nothing older than the playhead is worth presenting. The
+	/// enough to play through bursts. A duration fixes the delay and sets the video
+	/// staleness budget. Audio also waits for the configured stretch window. The
 	/// speaker holds the delay, with a 50ms floor under it, so a smaller value than that
 	/// does not reach the picture either.
 	#[usage(long, default = "auto")]
@@ -120,11 +120,13 @@ impl Args {
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped, while
-	/// the shared delay is still the configured one: the delay plus [`REACH`].
-	/// A shared delay past it grows the budget by the excess.
+	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
+	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
 	pub(super) fn max_delay(&self) -> Duration {
-		self.fixed_delay().unwrap_or_default() + REACH
+		match self.delay {
+			Delay::Auto => REACH,
+			Delay::Fixed(delay) => delay.saturating_add(self.stretch()),
+		}
 	}
 
 	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
@@ -227,17 +229,21 @@ mod tests {
 		}
 	}
 
-	/// A fixed delay is the playout offset, and audio's staleness budget reaches
-	/// the estimator's ceiling past it, whatever the stretch.
+	/// A fixed delay skips the estimator's 2 s reach,
+	/// sizing audio's staleness budget to `delay + stretch`.
 	#[test]
 	fn a_fixed_delay_sets_the_staleness_budget() {
 		let args = parse(&["--delay", "500ms"]);
 		assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
-		assert_eq!(args.max_delay(), Duration::from_millis(2500));
+		assert_eq!(args.max_delay(), Duration::from_millis(700));
 
-		for stretch in ["0", "200ms", "5s"] {
+		for (stretch, expected) in [
+			("0", Duration::from_millis(500)),
+			("200ms", Duration::from_millis(700)),
+			("5s", Duration::from_millis(5500)),
+		] {
 			let args = parse(&["--delay", "500ms", "--stretch", stretch]);
-			assert_eq!(args.max_delay(), Duration::from_millis(2500), "{stretch}");
+			assert_eq!(args.max_delay(), expected, "{stretch}");
 		}
 	}
 

@@ -72,7 +72,7 @@ drop is not the receiver's own doing. The live join's max drops groups
 before any container sees them, at the relay and in the receiver's own transport
 subscriber, so a subscription cut to the target hides every frame later than
 the target: the estimate creeps up one bucket at a time while the frames it
-should have measured go unplayed. Both implementations subscribe with the delay
+should have measured go unplayed. In automatic mode both implementations subscribe with the delay
 plus the estimate's own 2 s ceiling, whatever the player's `stretch` setting:
 `moq play` through its age budget, and the browser through the audio
 subscription it observes arrivals on, beside the narrower ordered one it plays. So any lateness the estimator can measure is
@@ -592,7 +592,8 @@ if that interval closed at the switch, judged by the outgoing track's join: a sw
 and would otherwise drop the outage's one observation.
 
 A subscription the viewer stops and starts again on the same path, as a pause or
-a hidden tab does, continues the same way. The stop says nothing about the path,
+a hidden tab does, continues the same way. So does the arrival observer when
+returning from a fixed delay to auto. The stop says nothing about the path,
 as a [declared silence](#declared-silence) says nothing about it. Starting over
 would give the first outage after the resume a tenth of the histogram, so one
 late flush would hold the target near its own lateness for a half-life. A
@@ -756,7 +757,15 @@ In the browser this is the numeric `delay` setting; natively it is
 `estimate` defaults to `true`, which runs the estimator instead and never goes
 below that `min`. The two spell the same thing the same way on purpose. It is
 distinct from `delay.max`, which is the live-edge skip budget and not a buffer.
-The same `min` is where a cold join starts.
+The same `min` is where a cold join starts. When driving a native shared clock,
+use the same duration for its fallback and for every active track's target.
+Leave the audio control's catalog offset unset for a fixed total.
+
+Fixed playback skips the extra 2 s observation budget. The browser uses one
+ordered subscription and waits only for audio it can still play within the
+stretch window or buffered lookahead. Switching to auto starts a separate
+arrival observer without restarting delivery or the codec. Native playback
+also limits the extra wait to the stretch window.
 
 ## Constants
 
@@ -921,7 +930,8 @@ At each hop boundary a player decides on five inputs, in frames:
   window still cycle.
 - `bound`: how far audio may trail the clock: the player's `stretch` setting
   (200 ms by default), or for a buffered player the larger of it and the
-  lookahead. It sizes nothing else.
+  lookahead. Fixed playback uses it to bound how long to wait for late audio.
+  The auto observer has its own 2 s reach.
 - `read`: what the device reads at once, the device period natively and the
   render quantum in the browser.
 

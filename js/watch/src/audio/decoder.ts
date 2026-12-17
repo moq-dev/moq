@@ -138,7 +138,8 @@ type Attempt = {
 	failure: Signal<Error | undefined>;
 	path: Moq.Path.Valid;
 	key: Key;
-	// The same track read in key order, which decides every hole.
+	// A live observer can come and go while the ordered delivery subscription stays open.
+	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	read: Moq.Track.Subscriber;
 	refill?: Container.ConsumerProps["refill"];
 };
@@ -387,7 +388,7 @@ export class Decoder {
 		});
 	}
 
-	// The subscription reaches the estimator's 2 s ceiling past the delay, whatever the stretch, since a
+	// The auto observer reaches the estimator's 2 s ceiling past the delay, whatever the stretch, since a
 	// group the relay expires is never observed: a subscription cut to the target would leave the
 	// estimate rising one bucket at a time. The container consumer reads it only to observe every
 	// arrival, and drops aged media at the same max delay.
@@ -399,7 +400,6 @@ export class Decoder {
 	#runSubscribeMaxDelay(effect: Effect): void {
 		const budget = this.#budget(effect);
 		const delay = budget.delay;
-		const max = maxDelay(budget);
 		const warmup = Duration.millis(effect.get(this.source.out.config)?.warmup ?? 0).min(DELAY_MAX);
 		const ring = effect.get(this.#ring);
 		if (ring) effect.get(ring.output);
@@ -411,11 +411,13 @@ export class Decoder {
 		// latency short of the delay): a reply that fits the lookahead is never cut. Live keeps the
 		// ring's hole wait.
 		const join = budget.maxDelay;
+		const floor = join.saturatingSub(delay).isZero() ? Duration.ZERO : join;
+		const readMax = holeWait(held, bound(budget)).max(floor);
+		const max = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
 		this.#delay.set({ min: join, max });
 		this.#subscribeMinDelay.set(join.add(warmup));
 		this.#subscribeMaxDelay.set(max.add(warmup));
-		const floor = join.saturatingSub(delay).isZero() ? Duration.ZERO : join;
-		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(floor).add(warmup));
+		this.#readMaxDelay.set(readMax.add(warmup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
@@ -661,19 +663,6 @@ export class Decoder {
 			const props = { broadcast: active, track: Catalog.track(playback, track), priority: this.in.priority };
 			const history = dvr ? await subscribeDvr(run, this.sync, props) : undefined;
 			if (run.abort.aborted) return;
-			const sub =
-				history?.sub ??
-				subscribeMedia(run, {
-					...props,
-					delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({
-						min,
-						max,
-					})),
-					order,
-				});
-			// A second subscription to the same track, read in key order, delivers the audio; `sub`
-			// only feeds the arrival estimate. Both share one upstream request, at the wider budget,
-			// and ask the same order, since a newest-first one at the same priority would win upstream.
 			const read =
 				history?.sub ??
 				subscribeMedia(run, {
@@ -681,16 +670,36 @@ export class Decoder {
 					delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
 					order,
 				});
-			if (!sub || !read) {
+			if (!read) {
 				this.#retire();
 				return;
 			}
+			// In `"auto"` mode, a second subscription at the wider NetEQ budget observes late arrivals
+			// while `read` delivers in key order. In fixed-delay mode NetEQ is off, so `read` alone
+			// serves the track without pulling up to 2 s of stale audio ahead of video, and toggling
+			// `"auto"` <-> numeric keeps `read`, the codec, and the ring uninterrupted.
+			const observer = new Signal<Moq.Track.Subscriber | undefined>(undefined);
+			if (!history)
+				run.run((obs) => {
+					if (obs.get(this.sync.in.delay) !== "auto") return;
+					const sub = subscribeMedia(obs, {
+						...props,
+						delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({
+							min,
+							max,
+						})),
+						order,
+					});
+					if (!sub) return;
+					obs.set(observer, sub);
+				});
 
 			const attempt: Attempt = {
 				config,
 				failure,
 				path: active.path,
 				key: rendition,
+				observer: history ? undefined : observer,
 				read,
 				refill: history && { ...history.refill, priming: this.sync.now() === undefined },
 				effect: run,
@@ -701,7 +710,7 @@ export class Decoder {
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
-			await this.#decodeTrack(attempt, sub);
+			await this.#decodeTrack(attempt);
 		});
 		run.run((inner) => {
 			const error = inner.get(failure);
@@ -744,7 +753,7 @@ export class Decoder {
 		attempt.active.set(true);
 	}
 
-	async #decodeTrack(attempt: Attempt, sub: Moq.Track.Subscriber): Promise<void> {
+	async #decodeTrack(attempt: Attempt): Promise<void> {
 		const { config, effect, terminal, key, failure } = attempt;
 		let format: Container.Format;
 		let header: Uint8Array | undefined = config.description ? Catalog.Hex.toBytes(config.description) : undefined;
@@ -774,7 +783,7 @@ export class Decoder {
 		const description = decoderDescription(config.codec, header);
 		// Where the PCM written so far ends, in microseconds.
 		let written: number | undefined;
-		const { consumer, read } = this.#consume(effect, sub, format, attempt);
+		const { consumer, read } = this.#consume(effect, format, attempt);
 		await Browser.Libav.polyfill(hosted.url);
 		if (effect.abort.aborted) return;
 
@@ -985,13 +994,12 @@ export class Decoder {
 		});
 	}
 
-	// Reads `ordered` in key order, playing each gap it reports as the hole, and observes every arrival
-	// on `sub`. A rename is not a cold start: the path's arrivals are what they were, so the estimate
+	// Reads in key order, playing each gap it reports as a hole. A live auto observer measures
+	// every arrival. A rename is not a cold start: the path's arrivals are what they were, so the estimate
 	// continues from whatever read it before. Another path's arrivals have nothing to do with what
 	// this one learned.
 	#consume(
 		effect: Effect,
-		sub: Moq.Track.Subscriber,
 		format: Container.Format,
 		attempt: Attempt,
 	): { consumer: Container.Consumer; read: Signal<Queued> } {
@@ -999,13 +1007,13 @@ export class Decoder {
 		const phase = this.#phase.peek();
 		const outgoing = phase.kind === "failed" ? undefined : phase.consumer;
 		const continues = outgoing?.path === path;
-		const consumer = new Container.Consumer(sub, {
+		const consumer = new Container.Consumer(attempt.read, {
 			format,
 			delay: this.#delay,
 			refill: attempt.refill,
 			warmup: Duration.millis(config.warmup ?? 0).min(DELAY_MAX),
 			predecessor: continues ? outgoing.consumer : this.#track.predecessor(path),
-			ordered: attempt.refill ? undefined : attempt.read.ordered(),
+			observer: attempt.observer,
 		});
 		effect.cleanup(() => consumer.close());
 		const read = new Signal<Queued>({ newest: undefined, buffered: [] });

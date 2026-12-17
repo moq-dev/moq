@@ -215,6 +215,7 @@ describe("replay against the shared clock", () => {
 
 	for (const [name, lateness] of [
 		["evenly paced", () => 30],
+		["evenly paced after an opening series of bursts", (i: number) => 30 + (i < 250 ? (4 - (i % 5)) * 20 : 0)],
 		["flushed five frames at a time", (i: number) => 30 + (4 - (i % 5)) * 20],
 	] as const) {
 		it(`plays ${name} frames on the clock at auto`, async () => {
