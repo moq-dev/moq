@@ -325,6 +325,8 @@ pub struct Release {
 	pub drift: Option<f64>,
 	/// How many measurements found the source's clock further off ours than the 30 ppm an
 	/// MPEG-TS system clock may be (ISO/IEC 13818-1 2.4.2.1), which the output cannot follow.
+	/// A rate past 0.1 % is a feed not keeping up with its media or a backlog, not a clock, and
+	/// is not counted.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub out_of_tolerance: u64,
 }

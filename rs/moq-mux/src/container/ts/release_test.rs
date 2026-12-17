@@ -623,7 +623,7 @@ async fn opening_packets_keep_their_spacing_across_pcr_wrap() {
 			duration: None,
 			keyframe: false,
 		};
-		clock.push(frame, Instant::now(), false).unwrap();
+		clock.push(frame, Instant::now(), false, Default::default()).unwrap();
 	}
 	let before = clock.next(false).unwrap().unwrap().frame.timestamp;
 	let after = clock.next(false).unwrap().unwrap().frame.timestamp;
@@ -1045,6 +1045,7 @@ async fn a_group_never_delivered_leaves_its_time_out() {
 	);
 	assert_eq!(release.dropped(), 0, "nothing arrived late");
 	assert_eq!(release.stats().gaps, 1, "the source skipped once");
+	assert!(release.gapped(), "the release clock never heard of the skip");
 }
 
 /// A group cut short loses the objects after the cut alone.

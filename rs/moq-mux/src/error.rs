@@ -154,10 +154,12 @@ pub enum Error {
 	#[error("{0}")]
 	Reorder(#[from] crate::container::ReorderError),
 
-	/// An export's source clock runs further off the output's than the output may follow.
-	#[error("the source's clock runs {ppm:+.1} ppm off ours, past the {limit:.0} ppm the output's may follow")]
+	/// An export's source media runs further off the output's clock than the output may follow:
+	/// a source clock out of tolerance, or a feed far off real time that keeps falling behind or
+	/// runs ahead.
+	#[error("the source's media runs {ppm:+.1} ppm off our clock, past the {limit:.0} ppm the output may follow")]
 	Drift {
-		/// How far off the source's clock runs, in parts per million.
+		/// How far off the source's media runs, in parts per million.
 		ppm: f64,
 		/// The most the output's clock follows, in parts per million.
 		limit: f64,
