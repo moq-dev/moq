@@ -1,4 +1,4 @@
-//! Hardware H.264 decode via the V4L2 stateful M2M decoder (Linux).
+//! Hardware H.264, H.265 and AV1 decode via the V4L2 stateful M2M decoder (Linux).
 //!
 //! The mirror of the encode backend, on the same device abstraction and usually
 //! on a sibling node of the same driver: a Raspberry Pi decodes on
@@ -17,7 +17,8 @@
 //! buffering the trait already allows for. The same event later means the stream
 //! changed size, and the CAPTURE queue is torn down and renegotiated.
 //!
-//! Only H.264, and only stateful. A Raspberry Pi 4's separate HEVC block and
+//! H.265 and AV1 open only on a driver that takes them statefully, which today means a Jetson
+//! through `libnvv4l2`. Only stateful: a Raspberry Pi 4's separate HEVC block and
 //! Rockchip's `rkvdec` are *stateless* V4L2 decoders: they take per-slice
 //! parameters through the media request API and expect userspace to have parsed
 //! the bitstream, which is a different interface rather than another format
@@ -47,11 +48,20 @@ use crate::{Error, Frame, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
-/// Which node decodes: one that takes H.264 in and gives raw 4:2:0 back.
-const ROLE: Role = Role {
-	input: &[v4l2::H264],
-	output: v4l2::RAW,
-};
+/// Which node decodes `codec`: one that takes it in, under either name, and gives raw 4:2:0
+/// back, or `None` for a codec no stateful driver here takes.
+fn role(codec: Codec) -> Option<Role> {
+	let input: &'static [u32] = match codec {
+		Codec::H264 => &[v4l2::H264],
+		Codec::H265 => &[v4l2::HEVC, v4l2::H265],
+		Codec::Av1 => &[v4l2::AV1, v4l2::AV10],
+		_ => return None,
+	};
+	Some(Role {
+		input,
+		output: v4l2::RAW,
+	})
+}
 
 /// `libnvv4l2`'s control saying whether each OUTPUT buffer holds a whole picture
 /// (`V4L2_CID_MPEG_BASE + 515` in `v4l2_nv_extensions.h`).
@@ -153,11 +163,21 @@ struct Pictures {
 impl V4l2 {
 	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = stream.codec;
-		if codec != Codec::H264 {
-			return Err(Error::UnsupportedCodec(format!("{NAME} decodes H.264 only")));
-		}
+		let Some(role) = role(codec) else {
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} decodes H.264, H.265 and AV1 only"
+			)));
+		};
 
-		let device = v4l2::open(&ROLE, config.device.video())?;
+		let device = v4l2::open(&role, config.device.video())?;
+		// The name this node takes the codec under, which `open` checked it offers.
+		let offered = device.formats(Dir::Output)?;
+		let input = role
+			.input
+			.iter()
+			.copied()
+			.find(|code| offered.contains(code))
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("the V4L2 decoder stopped offering {codec:?}")))?;
 		// Before the first access unit, so the announcement of the stream's size
 		// cannot be missed.
 		device.subscribe_source_change()?;
@@ -165,7 +185,7 @@ impl V4l2 {
 		let coded = device.set_format(
 			Dir::Output,
 			&Request {
-				pixelformat: v4l2::H264,
+				pixelformat: input,
 				// The driver reads the real dimensions out of the bitstream. This is
 				// only a hint for how large a coded buffer to allocate, which the
 				// explicit `sizeimage` overrides anyway.
@@ -174,9 +194,10 @@ impl V4l2 {
 				color: None,
 			},
 		)?;
-		if coded.pixelformat != v4l2::H264 {
+		if coded.pixelformat != input {
 			return Err(Error::codec(anyhow::anyhow!(
-				"V4L2 decoder answered an H264 request with {}",
+				"V4L2 decoder answered a {} request with {}",
+				v4l2::name(input),
 				v4l2::name(coded.pixelformat)
 			)));
 		}
@@ -194,7 +215,8 @@ impl V4l2 {
 		tracing::info!(
 			decoder = NAME,
 			device = %device.path().display(),
-			"opened H.264 decoder"
+			codec = v4l2::name(input),
+			"opened decoder"
 		);
 
 		Ok(Box::new(Self {
