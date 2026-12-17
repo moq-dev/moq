@@ -12,6 +12,11 @@ rust-version.workspace = true
 keywords = ["rtmp", "moq", "media", "live", "flv"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
+[features]
+# Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz` module. Off
+# by default.
+_fuzz = ["kio/sim", "moq-mux/_fuzz", "moq-net/async"]
+
 # Pure library: the RTMP <-> MoQ gateway. The CLI lives in `moq-cli` (the `rtmp`
 # subcommand); a relay can also embed `moq_rtmp::Server` against its own origin.
 [dependencies]
@@ -41,6 +46,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["sim"] }
+# The fuzz module's heap bound, which its tests replay.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # The RTMPS test borrows moq-tokio's self-signed cert generation to build a
 # `rustls::ServerConfig`.
 moq-tokio = { path = "../moq-tokio" }
@@ -48,6 +55,11 @@ rind-rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

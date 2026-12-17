@@ -21115,6 +21115,11 @@ rec {
             features = [ "sim" ];
           }
           {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "moq-tokio";
             packageId = "moq-tokio";
           }
@@ -21136,7 +21141,14 @@ rec {
             packageId = "workspace-hack";
           }
         ];
-
+        features = {
+          "_fuzz" = [
+            "kio/sim"
+            "moq-mux/_fuzz"
+            "moq-net/async"
+          ];
+        };
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-rtsp" = rec {
         crateName = "moq-rtsp";

@@ -352,6 +352,10 @@ json-properties: audio-properties
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
 
+# Fuzz js/hang's binary parsers from a fresh replayable seed.
+hang-fuzz:
+    bash ../sh/local.sh bash hang-fuzz.sh
+
 # Model-check every TLA+ config under the given paths (default: all): open findings must still break.
 tla *paths:
     bash ../sh/tla.sh {{ paths }}

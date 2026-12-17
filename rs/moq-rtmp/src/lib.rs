@@ -70,6 +70,8 @@ use std::time::Duration;
 mod dial;
 mod error;
 mod flv;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 mod metadata;
 mod receive;
 mod server;

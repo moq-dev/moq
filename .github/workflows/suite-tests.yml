@@ -32,6 +32,7 @@ jobs:
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
+        # `test hang-fuzz` fuzzes js/hang's binary parsers from a fresh seed; PRs run a fixed 2,000 cases.
         # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
         # It also runs the anycast and multicast routers' ignored sweeps.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
@@ -63,6 +64,8 @@ jobs:
           - recipe: test json-properties
             shell: .#default
           - recipe: test resume-model
+            shell: .#default
+          - recipe: test hang-fuzz
             shell: .#default
           - recipe: test route-sweep
             shell: .#rs
