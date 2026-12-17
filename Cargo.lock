@@ -4935,6 +4935,7 @@ dependencies = [
  "kio",
  "moq-audio",
  "moq-json",
+ "moq-msf",
  "moq-mux",
  "moq-net",
  "moq-tokio",

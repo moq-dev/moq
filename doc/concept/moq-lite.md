@@ -309,14 +309,22 @@ moq-transport carry one per subscription: the highest priority among its ranges,
 newest first if any range at that priority asks for it.
 
 A **metadata subscription** (`broadcast.meta(name)` in Rust and TypeScript) takes
-the same knobs and delivers a track's groups with each frame's timestamp and
-declared size, without the payload, to watch a track's progress cheaply. It is a
-subscription of its own beside any payload subscription, and never switches mode.
-On moq-lite 07 each relay hop forwards it as a metadata subscription, so no
-payload crosses a hop for it. Over an older version or moq-transport it rides the
-track's one payload subscription and drops the payload, so a track is never
-downloaded twice. A reader that wants the payload after all subscribes to the
-track from the group it reached and skips the frames it already saw.
+the same range and priority settings as a payload subscription. It lets an index
+or standby watch group progress without downloading payloads. Subscribe to the
+payload separately when you need it.
+
+On opt-in moq-lite 08, each group reports its start and, when available, its
+exclusive end. A publisher can include timestamps for a prefix of the group's
+frames. A transcoder that cannot predict output frame boundaries can report just
+the group. Never use the metadata frame count to infer the payload frame count.
+Read frames with `next_frame()` in Rust or `nextFrame()` in TypeScript. An
+absent size means the length is unknown, while zero means an empty payload.
+
+On moq-lite 07, metadata includes the exact plain size of each frame. When a
+reader requires lengths and the upstream only offers timing, the relay gets the
+lengths from the payload copy. Older versions and moq-transport also share the
+payload subscription and discard the bytes for metadata readers. These paths
+can wake a lazy encoder.
 
 A live join is a range starting a lag behind the live edge: the playout buffer
 the subscriber holds. It starts at the group containing the live edge minus the

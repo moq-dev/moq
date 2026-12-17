@@ -141,7 +141,7 @@ pub(crate) const IDLE_LINGER: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Key {
 	pub name: Arc<str>,
-	pub meta: bool,
+	pub meta: Option<crate::meta::Format>,
 }
 
 impl Key {
@@ -149,7 +149,7 @@ impl Key {
 	pub fn payload(name: impl Into<Arc<str>>) -> Self {
 		Self {
 			name: name.into(),
-			meta: false,
+			meta: None,
 		}
 	}
 }
@@ -168,7 +168,7 @@ impl From<Arc<str>> for Key {
 
 impl std::fmt::Display for Key {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self.meta {
+		match self.meta.is_some() {
 			true => write!(f, "{} (metadata)", self.name),
 			false => self.name.fmt(f),
 		}
@@ -949,7 +949,7 @@ pub(crate) struct State<B> {
 	reuse: OnceLock<Arc<reuse::Check>>,
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.
-	meta: bool,
+	meta: Option<crate::meta::Format>,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,

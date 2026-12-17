@@ -37,6 +37,7 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["async"] }
 moq-audio = { workspace = true }
 moq-json = { workspace = true }
+moq-msf = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
 moq-video = { workspace = true }

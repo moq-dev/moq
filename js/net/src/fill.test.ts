@@ -84,6 +84,9 @@ function resumed(first: bigint, maxAge: Duration | null = null): { broadcast: Br
 
 // The writes a stub fill track never takes.
 const unwritable = {
+	createHeader: () => {
+		throw new Error("unwritable");
+	},
 	createGroup: () => {
 		throw new Error("unwritable");
 	},

@@ -775,3 +775,32 @@ async fn undecodable_video_keeps_audio_live() {
 	let mut group = output.track().await.fetch_group(0, None).await.unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());
 }
+
+/// Audio is repacketized. An index can follow group timing, but no source
+/// frame number is a promise about which Opus packet will have that number.
+#[tokio::test(start_paused = true)]
+async fn metadata_reports_audio_boundaries_without_packets() {
+	let (input, _catalog, track) = source();
+	let mut output = Output::new(input.consume(), config());
+	let rung = output.track().await;
+	let mut reader = output
+		.broadcast
+		.meta(rung.name())
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap()
+		.ordered();
+	for start in [0, 20_000] {
+		let mut group = track.append_group(pcm(start, 480)).unwrap();
+		group.write_frame(pcm(start + 10_000, 480)).unwrap();
+		group.finish_at(start + 20_000).unwrap();
+		let mut timing = reader.next_group().await.unwrap().unwrap();
+		assert_eq!(timing.start, start);
+		assert!(timing.next_frame().await.unwrap().is_none());
+		assert_eq!(timing.end(), Some(start + 20_000));
+	}
+	drop(reader);
+	let mut demand = track.demand();
+	while demand.wanted_changed().await.unwrap() {}
+}
