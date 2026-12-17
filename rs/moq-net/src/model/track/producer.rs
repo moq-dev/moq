@@ -2583,6 +2583,11 @@ impl TrackWeak {
 		})
 	}
 
+	/// Arm `waiter` for the next change to the readers' aggregate demand.
+	pub(in super::super) fn watch_subscription(&self, waiter: &kio::Waiter) {
+		self.state.subscriptions().0.lock().watch(waiter);
+	}
+
 	/// The readers' aggregate demand and contribution count, or `None` without one.
 	pub(in super::super) fn subscription(&self) -> Option<(Subscription, usize)> {
 		let (subs, bound) = self.state.subscriptions();
