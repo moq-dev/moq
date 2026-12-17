@@ -24,7 +24,44 @@ pub(crate) struct Pacer {
     /// The transport checks a datagram while the previous packet is still being built,
     /// so one packet can leave beyond the burst budget.
     debt: u64,
-    prev: Instant,
+    refill: Refill,
+}
+
+/// A refill at one speed since `since`, which credits whole bytes and carries the fraction of
+/// the next.
+///
+/// The release instant it names is measured from `since`, not from when the pacer is asked,
+/// so asking again before it, with the same inputs and nothing sent, names the same instant.
+#[derive(Debug, Clone, Copy)]
+struct Refill {
+    since: Instant,
+    /// `None` until the pacer is first asked, which credits the time since at its speed
+    speed: Option<Speed>,
+    /// Bytes earned since `since`, including any a full bucket could not hold
+    credited: u64,
+}
+
+/// `bytes` earned every `nanos` nanoseconds, both nonzero
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Speed {
+    bytes: u128,
+    nanos: u128,
+}
+
+impl Speed {
+    /// Whole bytes earned in `elapsed`
+    fn earned(self, elapsed: Duration) -> u64 {
+        u64::try_from(elapsed.as_nanos().saturating_mul(self.bytes) / self.nanos)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The time `bytes` take to earn, rounded up so the wait earns them all
+    fn until(self, bytes: u64) -> Duration {
+        let nanos = u128::from(bytes)
+            .saturating_mul(self.nanos)
+            .div_ceil(self.bytes);
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
 }
 
 /// Inputs a window-derived [`Pacer::capacity`] was calculated from
@@ -45,7 +82,11 @@ impl Pacer {
             last_window_inputs: Some(WindowInputs { window, mtu }),
             tokens: capacity,
             debt: 0,
-            prev: now,
+            refill: Refill {
+                since: now,
+                speed: None,
+                credited: 0,
+            },
         }
     }
 
@@ -56,14 +97,49 @@ impl Pacer {
     }
 
     /// Repays overshoot before adding earned credit to the burst budget.
-    fn refill(&mut self, earned: u64) {
+    fn credit(&mut self, earned: u64) {
         (self.tokens, self.debt) = bucket::refill(self.capacity, self.tokens, self.debt, earned);
+    }
+
+    /// Credit what the refill earned by `now`, then go on at `speed`.
+    ///
+    /// A new speed starts a new refill at `now`, as does a full bucket, which earns nothing
+    /// however long it sits; both drop less than a byte.
+    fn earn(&mut self, now: Instant, speed: Speed) {
+        let refill = &mut self.refill;
+        let total = refill
+            .speed
+            .unwrap_or(speed)
+            .earned(now.saturating_duration_since(refill.since));
+        let earned = total.saturating_sub(refill.credited);
+        refill.credited = refill.credited.max(total);
+        self.credit(earned);
+        if self.tokens == self.capacity || self.refill.speed != Some(speed) {
+            self.refill = Refill {
+                since: now,
+                speed: Some(speed),
+                credited: 0,
+            };
+        }
+    }
+
+    /// When the bucket holds `level` bytes, debt repaid, measured from the refill's start
+    fn release(&self, level: u64) -> Instant {
+        let Refill {
+            since,
+            speed,
+            credited,
+        } = self.refill;
+        let speed = speed.expect("the pacer earned at a speed");
+        let short = level.saturating_sub(self.tokens).saturating_add(self.debt);
+        since.saturating_add(speed.until(credited.saturating_add(short)))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
     ///
-    /// If we can send a packet right away, this returns `None`. Otherwise, returns `Some(d)`,
-    /// where `d` is the time before this function should be called again.
+    /// If we can send a packet right away, this returns `None`. Otherwise, returns the instant
+    /// to ask again, which asking again sooner leaves unchanged while the inputs hold and
+    /// nothing is sent.
     ///
     /// The 5/4 ratio used here comes from the suggestion that N = 1.25 in the draft IETF RFC for
     /// QUIC.
@@ -112,40 +188,26 @@ impl Pacer {
             return None;
         }
 
-        let window = window as u32;
-
-        let time_elapsed = now.saturating_duration_since(self.prev);
-
         if smoothed_rtt.as_nanos() == 0 {
             return None;
         }
 
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = (window as f64 * 1.25 * elapsed_rtts).round() as u64;
-        self.refill(new_tokens);
-
-        // In the unlikely event that we're getting polled faster than tokens are generated, ensure
-        // that `elapsed_rtts` can grow until we make progress.
-        if new_tokens > 0 {
-            self.prev = now;
-        }
+        // 5/4 of a window per RTT
+        self.earn(
+            now,
+            Speed {
+                bytes: 5 * u128::from(window),
+                nanos: 4 * smoothed_rtt.as_nanos(),
+            },
+        );
 
         // if we can already send a packet, there is no need for delay
         if self.debt == 0 && self.tokens >= target {
             return None;
         }
 
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((self.capacity - self.tokens + self.debt) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        // At least a nanosecond: a refill too fast to measure would truncate to zero and re-arm
-        // the timer at `now` forever.
-        let delay = ((unscaled_delay / 5) * 4).max(Duration::from_nanos(1));
-        Some(now.saturating_add(delay))
+        // Wait for the whole burst budget to refill.
+        Some(self.release(self.capacity))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send` when the congestion
@@ -174,17 +236,13 @@ impl Pacer {
         // Invalidate the window path's cache: its inputs no longer describe `capacity`.
         self.last_window_inputs = None;
 
-        let time_elapsed = now.saturating_duration_since(self.prev);
-        let new_tokens = u64::try_from(u128::from(rate) * time_elapsed.as_nanos() / 1_000_000_000)
-            .unwrap_or(u64::MAX);
-
-        // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
-        // pay for a single byte is carried over rather than discarded. Without this, a slow
-        // rate polled frequently would never accumulate anything.
-        if new_tokens > 0 {
-            self.refill(new_tokens);
-            self.prev = now;
-        }
+        self.earn(
+            now,
+            Speed {
+                bytes: u128::from(rate),
+                nanos: 1_000_000_000,
+            },
+        );
 
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
@@ -195,13 +253,7 @@ impl Pacer {
 
         // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
         // the same interval on every poll and never retire, stalling the connection.
-        // Round up, so the wait always earns the whole shortfall. At a high rate it can be under
-        // a nanosecond, and truncating that to zero would re-arm the timer at `now` forever.
-        let deficit = target.saturating_sub(self.tokens) + self.debt;
-        let nanos = (u128::from(deficit) * 1_000_000_000).div_ceil(u128::from(rate));
-        Some(now.saturating_add(Duration::from_nanos(
-            u64::try_from(nanos).unwrap_or(u64::MAX),
-        )))
+        Some(self.release(target))
     }
 }
 
@@ -573,6 +625,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Asking again before the named release, with the same inputs and nothing sent, never
+    /// moves it, and the release lets the send go. A transport's timer armed for it stays put
+    /// however often the connection is polled meanwhile.
+    #[test]
+    fn asking_again_keeps_the_release() {
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = rand_pcg::Pcg32::seed_from_u64(7);
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            let mtu = 1200;
+            let rtt = Duration::from_nanos(rng.random_range(1_000..200_000_000));
+            let window = rng.random_range(u64::from(mtu)..50_000_000);
+            let rate = match rng.random_bool(0.5) {
+                true => paced_metrics(window, rng.random_range(1..10_000_000_000)),
+                false => unpaced_metrics(window),
+            };
+            let bytes = rng.random_range(1..=4 * u64::from(mtu));
+            let mut pacer = Pacer::new(rtt, window, mtu, start);
+            let mut now = start;
+            let mut release = None;
+            for _ in 0..rng.random_range(1..50) {
+                now = now.saturating_add(Duration::from_nanos(rng.random_range(0..100_000)));
+                match pacer.delay(rtt, bytes, mtu, now, rate) {
+                    None => pacer.on_transmit(mtu),
+                    Some(at) => {
+                        release = Some(at);
+                        break;
+                    }
+                }
+            }
+            let Some(release) = release else { continue };
+
+            let mut asked = now;
+            for _ in 0..rng.random_range(1..5) {
+                let wait = release.duration_since(asked).as_nanos() as u64;
+                asked = asked.saturating_add(Duration::from_nanos(rng.random_range(0..wait)));
+                match pacer.delay(rtt, bytes, mtu, asked, rate) {
+                    // The window path names when the whole burst budget refills, but lets a
+                    // send go once its own credit has.
+                    None if rate.pacing_rate.is_none() => break,
+                    at => assert_eq!(
+                        at,
+                        Some(release),
+                        "{rate:?} {rtt:?}: asking at {asked:?} moved the release"
+                    ),
+                }
+            }
+            assert_eq!(pacer.delay(rtt, bytes, mtu, release, rate), None);
+        }
+    }
+
+    /// A sender polled far more often than it earns a byte, as a busy connection's driver is,
+    /// still sends at the controller's rate: each refill carries the fraction of a byte it
+    /// did not credit.
+    #[test]
+    fn frequent_polls_keep_the_rate() {
+        let mtu = 1200;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        // 64 kB/s: a byte every 15.6 µs, polled every 10 µs.
+        let rate = 64_000;
+        let metrics = paced_metrics(window, rate);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, start);
+        let mut sent = 0;
+        let mut now = start;
+        let end = start.saturating_add(Duration::from_secs(10));
+        while now < end {
+            if pacer
+                .delay(rtt, u64::from(mtu), mtu, now, metrics)
+                .is_none()
+            {
+                pacer.on_transmit(mtu);
+                sent += u64::from(mtu);
+            }
+            now = now.saturating_add(Duration::from_micros(10));
+        }
+        let expected = rate * 10;
+        let slack = rate_capacity(rate, mtu) + u64::from(mtu);
+        assert!(
+            sent + slack >= expected,
+            "sent {sent} bytes, expected {expected}"
+        );
     }
 
     #[test]
