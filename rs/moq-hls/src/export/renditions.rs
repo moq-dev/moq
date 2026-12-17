@@ -717,7 +717,8 @@ impl Producer {
 	/// measured bitrate, jitter, or framerate moves.
 	///
 	/// Renditions join the set only once the catalog declares `sync.interval`, which a
-	/// publisher measures over its first second or group when it knows no GOP: without that grid
+	/// publisher measures over its first second or group when it knows no GOP, or the root watcher
+	/// fills in [`Config::fallback_interval`](super::Config::fallback_interval): without that grid
 	/// nothing numbers their segments, so none is listed or reported as [`Event::Added`]. The
 	/// interval is fixed for a broadcast identity; should it change anyway, every rendition is
 	/// rebuilt on the new grid.

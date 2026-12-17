@@ -393,3 +393,50 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	tail.assert_cached_only(&app).await;
 	drop((catalog, catalog_broadcast, media));
 }
+
+/// A fallback interval serves a catalog that declares no join interval yet over HTTP, and keeps
+/// that grid once the publisher declares the interval it measured, so no listed segment is
+/// renumbered.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_grid_outlives_a_later_declared_interval() {
+	let pair = Pair::connect().await;
+	let mut publisher = Publisher::measured(&pair.publisher, "live");
+	let mut config = moq_hls::export::Config::default();
+	config.fallback_interval = Some(Duration::from_secs(4));
+	let server = moq_hls::Server::new(pair.subscriber.consume(), config.into());
+	let app = server.router();
+
+	// Listed before any media measures an interval: on the fallback grid.
+	let listed = rendition(&server, "live").await;
+	assert_eq!(listed.target_duration(), 8, "4s segments");
+
+	// Two-second GOPs: the catalog declares a 2s interval once the first one closes.
+	publisher.write(0, 13, 1);
+	assert_eq!(publisher.catalog.snapshot().sync.interval, Some(Duration::from_secs(2)));
+	let media = media_uri(&app, "live").await;
+	let deadline = kio::clock::now().saturating_add(TIMEOUT);
+	let playlist = loop {
+		let playlist = get(&app, &media).await;
+		let body = String::from_utf8(playlist.body().to_vec()).unwrap();
+		if body.contains(".2.m4s\n") {
+			break body;
+		}
+		assert!(kio::clock::now() < deadline, "segment 2 was never listed: {body}");
+		kio::clock::sleep(Duration::from_millis(50)).await;
+	};
+	assert!(playlist.contains("#EXT-X-TARGETDURATION:8\n"), "{playlist}");
+	for n in 0..3 {
+		assert_eq!(
+			get(&app, &media.replace("media.m3u8", &segment(&playlist, n)))
+				.await
+				.status(),
+			StatusCode::OK
+		);
+	}
+	let current = server.broadcaster("live").await.expect("announced");
+	let kept = current.rendition(moq_hls::export::Kind::Video, TRACK).expect("listed");
+	assert!(
+		std::sync::Arc::ptr_eq(&listed, &kept),
+		"the rendition was rebuilt on another grid"
+	);
+}

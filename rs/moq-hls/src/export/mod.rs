@@ -10,7 +10,8 @@
 //! final sample without a declared end. A successor can bound an unavailable group,
 //! but a failed final group fails the rendition instead of publishing an end list.
 //! These probes and the live index are unmetered. A segment request fetches and transmuxes
-//! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`.
+//! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`, or
+//! [`Config::fallback_interval`] while it declares none.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
 //! `grid` module), so every edge and every rendition agree on segment numbers without
@@ -176,12 +177,22 @@ pub struct Config {
 	/// A durable archive gets the same window: a live playlist stays bounded however much its store
 	/// retains.
 	pub window: Duration,
+
+	/// The join interval to number segments on while the catalog declares no `sync.interval`.
+	///
+	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
+	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
+	/// where no other edge has to agree. A catalog that declares an interval up front keeps it; once
+	/// a broadcaster exports on this one instead, it keeps this grid for its life, whatever the
+	/// catalog declares later, so no player's segment numbering shifts. Zero fails the export.
+	pub fallback_interval: Option<Duration>,
 }
 
 impl Default for Config {
 	fn default() -> Self {
 		Self {
 			window: Duration::from_secs(16),
+			fallback_interval: None,
 		}
 	}
 }
@@ -342,17 +353,34 @@ impl Broadcaster {
 			.identity
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
-		let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
 		let renditions = renditions::Producer::new(config.window, spawner.clone());
-		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
-		// standing catalog subscription stops when nobody's serving from this broadcaster.
-		let watcher = spawner.lead(WatchCatalog::new(
-			source,
-			broadcast.clone(),
-			renditions.clone(),
-			Role::Root(include.clone().map(Box::new)),
-			catalog,
-		));
+		let grid = match config.fallback_interval {
+			None => Ok(Grid::Declared),
+			Some(Duration::ZERO) => Err(crate::Error::Mux(hang::Error::Zero("fallback sync interval").into())),
+			Some(interval) => Ok(Grid::Fallback(interval)),
+		};
+		let (include, watcher) = match grid {
+			Err(err) => {
+				renditions.finish(Err(err));
+				(None, None)
+			}
+			Ok(grid) => {
+				let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
+				// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
+				// standing catalog subscription stops when nobody's serving from this broadcaster.
+				let watcher = spawner.lead(WatchCatalog::new(
+					source,
+					broadcast.clone(),
+					renditions.clone(),
+					Role::Root {
+						include: include.clone().map(Box::new),
+						grid,
+					},
+					catalog,
+				));
+				(include, Some(watcher))
+			}
+		};
 		Self {
 			broadcast,
 			token,
@@ -360,7 +388,7 @@ impl Broadcaster {
 			_guard: Arc::new(Guard {
 				renditions: renditions.clone(),
 				include: include.clone(),
-				watcher: Mutex::new(Some(watcher)),
+				watcher: Mutex::new(watcher),
 			}),
 			renditions,
 			include,
@@ -709,11 +737,64 @@ impl Broadcaster {
 
 /// What a catalog watcher reconciles besides its own rendition set.
 enum Role {
-	/// A root broadcast, following its catalog's includes when an HTTP server serves it.
-	Root(Option<Box<include::Producer>>),
+	/// A root broadcast, following its catalog's includes when an HTTP server serves it, and
+	/// choosing the grid its renditions and includes segment on.
+	Root {
+		include: Option<Box<include::Producer>>,
+		grid: Grid,
+	},
 	/// A broadcast included in a root broadcast. Its renditions take the root catalog's
 	/// `sync`, so they share the root's timeline and grid whatever the include declares.
 	Include(kio::Consumer<hang::catalog::Timeline>),
+}
+
+/// The join interval a root broadcast numbers its segments on (see [`Config::fallback_interval`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grid {
+	/// The catalog's declared `sync.interval`, if any.
+	Declared,
+	/// The catalog's declared interval, or this one while it declares none.
+	Fallback(Duration),
+	/// This one for good, once a catalog was resolved onto it. `declared` is the catalog's latest,
+	/// so a differing one is reported once rather than on every republish.
+	Pinned {
+		interval: Duration,
+		declared: Option<Duration>,
+	},
+}
+
+impl Grid {
+	/// The interval to number segments on for a catalog declaring `declared`.
+	fn resolve(&mut self, declared: Option<Duration>) -> Option<Duration> {
+		match *self {
+			Self::Declared => declared,
+			Self::Fallback(_) if declared.is_some() => declared,
+			Self::Fallback(interval) => {
+				*self = Self::Pinned {
+					interval,
+					declared: None,
+				};
+				Some(interval)
+			}
+			Self::Pinned {
+				interval,
+				declared: previous,
+			} => {
+				if let Some(declared) = declared
+					&& declared != interval
+					&& previous != Some(declared)
+				{
+					tracing::warn!(
+						?declared,
+						fallback = ?interval,
+						"keeping the fallback sync interval renditions were numbered on"
+					);
+				}
+				*self = Self::Pinned { interval, declared };
+				Some(interval)
+			}
+		}
+	}
 }
 
 /// Follows a broadcast's catalog into its rendition set, as a driver task.
@@ -799,9 +880,13 @@ impl WatchCatalog {
 
 	/// Reconcile the renditions with `catalog`.
 	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
-		match &self.role {
-			Role::Root(Some(include)) => include.sync(&self.source, &catalog),
-			Role::Root(None) => {}
+		match &mut self.role {
+			Role::Root { include, grid } => {
+				catalog.sync.interval = grid.resolve(catalog.sync.interval);
+				if let Some(include) = include {
+					include.sync(&self.source, &catalog);
+				}
+			}
 			Role::Include(root) => catalog.sync = *root.read(),
 		}
 		self.renditions.sync(&self.source, &catalog);
@@ -817,7 +902,11 @@ impl WatchCatalog {
 		// The root catalog lists the includes: once it fails, stop following and advertising
 		// them too. A clean end freezes the final catalog, which keeps its entries, as the own
 		// renditions keep their final set.
-		if failed && let Role::Root(Some(include)) = &self.role {
+		if failed
+			&& let Role::Root {
+				include: Some(include), ..
+			} = &self.role
+		{
 			include.clear();
 		}
 	}
