@@ -72,7 +72,7 @@ use moq_net::Timestamp;
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Size};
+use crate::{Error, Frame, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -537,11 +537,24 @@ impl Backend for V4l2 {
 
 		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
 		let key = key(frame.timestamp)?;
-		let i420 = frame.surface.to_i420()?;
+		// A frame the Jetson decoded or scaled is already in NVMM, which the VIC copies into the
+		// encoder's buffer without the CPU. Anything else is written from I420.
+		let source = match &frame.surface {
+			Surface::DmaBuf(buffer) if self.device.jetson() => v4l2::nvmm(buffer).map(Source::Nvmm),
+			_ => None,
+		};
+		let source = match source {
+			Some(source) => source,
+			None => Source::Cpu(frame.surface.to_i420()?),
+		};
 		// Also reclaims finished input buffers, so the codec is drained even when
 		// the caller never asks for output.
 		let index = self.free_buffer()?;
-		if let Err(err) = self.planes.write(&mut self.raw, index, &i420) {
+		let written = match &source {
+			Source::Nvmm(nvmm) => v4l2::write_nvmm(&self.raw, index, nvmm),
+			Source::Cpu(i420) => self.planes.write(&mut self.raw, index, i420),
+		};
+		if let Err(err) = written {
 			self.raw.reclaim(index);
 			return Err(err);
 		}
@@ -673,6 +686,14 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 /// [unscaled](Timestamp::unscaled) timestamp, which has no time to carry.
 fn key(timestamp: Timestamp) -> Result<Duration, moq_net::TimeOverflow> {
 	Ok(Duration::from_micros(timestamp.as_micros()? as u64))
+}
+
+/// Where a frame's pixels come into the encoder from.
+enum Source<'a> {
+	/// A Jetson surface, copied in by the VIC.
+	Nvmm(&'a crate::v4l2::NvmmSurface),
+	/// CPU pixels, written in row by row.
+	Cpu(std::borrow::Cow<'a, crate::I420>),
 }
 
 /// Which frame each coded buffer answers, and what to do with one that answers
@@ -1671,6 +1692,141 @@ mod tests {
 					"{codec:?}: picture {index} plane {plane} is off by {error} on average"
 				);
 			}
+		}
+	}
+
+	/// On a Jetson, a transcode keeps its frames in NVMM from the decoder through the VIC's
+	/// scaling into the encoder, and the pictures that come out the far end are the ones that
+	/// went in. Skips without `/dev/v4l2-nvenc`.
+	#[test]
+	fn a_jetson_transcodes_without_the_cpu() {
+		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
+		use crate::{I420, Output, Surface};
+
+		if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+			return;
+		}
+		const FRAMES: u64 = 6;
+		let (size, scaled) = (crate::Size::new(320, 240), crate::Size::new(160, 120));
+
+		let (w, h) = (size.width as usize, size.height as usize);
+		let mut rgba = vec![255u8; w * h * 4];
+		for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+			let (x, y) = (index % w, index / w);
+			pixel[..3].copy_from_slice(&[
+				(x * 255 / w) as u8,
+				(y * 255 / h) as u8,
+				((x + y) * 255 / (w + h)) as u8,
+			]);
+		}
+		let source = I420::from_rgba_inferred(&rgba, size).unwrap();
+
+		let encoder = |size: crate::Size| {
+			V4l2::open(&Config {
+				codec: Codec::H264,
+				backend: crate::encode::Backend::Named(NAME.into()),
+				..config(size.width, size.height, 30)
+			})
+			.expect("open the encoder")
+		};
+		let decoder = |output: Output| {
+			let config = crate::decode::Config {
+				backend: crate::decode::Backend::Named(NAME.into()),
+				output,
+				..crate::decode::Config::new()
+			};
+			decode::open(&DecodeCodec::H264.into(), &config).expect("open the decoder")
+		};
+		let close = |picture: &I420, expected: &I420, what: &str| {
+			assert_eq!(
+				(picture.width(), picture.height()),
+				(expected.width(), expected.height()),
+				"{what}"
+			);
+			for (plane, (a, b)) in [
+				(picture.y(), expected.y()),
+				(picture.u(), expected.u()),
+				(picture.v(), expected.v()),
+			]
+			.into_iter()
+			.enumerate()
+			{
+				let error = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum::<u64>() / a.len() as u64;
+				assert!(error < 8, "{what}: plane {plane} is off by {error} on average");
+			}
+		};
+
+		// The source stream, from CPU frames.
+		let mut first = encoder(size);
+		let mut units = Vec::new();
+		for index in 0..FRAMES {
+			let frame = Frame::new(micros(index * 33_333), Surface::rgba(&rgba, size).unwrap());
+			first.encode(&frame, index == 0).expect("encode the source");
+			units.extend(first.receive_all().expect("receive"));
+		}
+		units.extend(first.flush_all().expect("flush"));
+
+		// Decoded into NVMM, scaled on the VIC, encoded from NVMM.
+		let mut native = decoder(Output::Native);
+		let mut second = encoder(scaled);
+		let mut transcoded = Vec::new();
+		let mut pictures = Vec::new();
+		for unit in units {
+			pictures.extend(
+				native
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode"),
+			);
+		}
+		pictures.extend(native.flush_all().expect("decoder flush"));
+		assert_eq!(pictures.len() as u64, FRAMES, "pictures went missing");
+		for (index, picture) in pictures.into_iter().enumerate() {
+			let Surface::DmaBuf(buffer) = &picture.surface else {
+				panic!("picture {index} left NVMM for the CPU");
+			};
+			assert!(v4l2::nvmm(buffer).is_some(), "picture {index} is not a Jetson surface");
+			// What a consumer off the Jetson's engines imports.
+			buffer.export().expect("export the NVMM DMA-BUF");
+			// What a consumer without the Jetson's engines gets, read back through the mapping.
+			close(
+				&picture.surface.to_i420().unwrap(),
+				&source,
+				"a decoded picture read back",
+			);
+
+			let small = picture
+				.resize(scaled, &crate::resize::Config::default())
+				.expect("resize");
+			let Surface::DmaBuf(buffer) = &small.surface else {
+				panic!("picture {index} was scaled on the CPU");
+			};
+			assert!(
+				v4l2::nvmm(buffer).is_some(),
+				"scaled picture {index} is not a Jetson surface"
+			);
+			second.encode(&small, index == 0).expect("encode from NVMM");
+			transcoded.extend(second.receive_all().expect("receive"));
+		}
+		transcoded.extend(second.flush_all().expect("flush"));
+		assert_eq!(transcoded.len() as u64, FRAMES, "transcoded access units went missing");
+
+		// The far end, read on the CPU, against the source scaled on the CPU.
+		let expected = source.resize(scaled).unwrap();
+		let mut cpu = decoder(Output::Cpu);
+		let mut decoded = Vec::new();
+		for unit in transcoded {
+			decoded.extend(
+				cpu.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode the transcode"),
+			);
+		}
+		decoded.extend(cpu.flush_all().expect("decoder flush"));
+		assert_eq!(decoded.len() as u64, FRAMES, "transcoded pictures went missing");
+		for picture in &decoded {
+			let Surface::I420(i420) = &picture.surface else {
+				panic!("Output::Cpu handed out a GPU surface");
+			};
+			close(i420, &expected, "a transcoded picture");
 		}
 	}
 }

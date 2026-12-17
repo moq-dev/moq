@@ -6,7 +6,9 @@
 //! the same opt-in `v4l2` feature.
 //!
 //! Access units go in on the OUTPUT queue in decode order and pictures come back
-//! on CAPTURE as CPU [`Surface::I420`](crate::Surface). The driver copies each
+//! on CAPTURE as CPU [`Surface::I420`](crate::Surface), except a Jetson's under
+//! [`Output::Native`]: those stay in NVMM as [`Surface::DmaBuf`](crate::Surface),
+//! which the VIC scales and the Jetson's encoder takes without the CPU. The driver copies each
 //! input buffer's timestamp onto the picture it produced, so presentation times
 //! survive decoder delay without any bookkeeping here.
 //!
@@ -44,7 +46,7 @@ use moq_net::Timestamp;
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
 use crate::v4l2::{self, Dequeue, Device, Dir, Format, Linear, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Size, Surface};
+use crate::{Error, Frame, Output, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -130,6 +132,8 @@ pub(crate) struct V4l2 {
 	submitted: Submitted,
 	/// Pictures copied out of the driver, waiting for `receive`.
 	ready: VecDeque<Frame>,
+	/// Whether a Jetson's pictures go out as NVMM DMA-BUFs rather than I420.
+	native: bool,
 }
 
 /// Where the decoder stands, with what each stage needs.
@@ -225,6 +229,8 @@ impl V4l2 {
 			phase: Phase::Sizing { since: None },
 			submitted: Submitted::default(),
 			ready: VecDeque::new(),
+			// The renderer has no import for the Jetson's surfaces, so it takes I420.
+			native: config.output == Output::Native,
 		}))
 	}
 
@@ -307,7 +313,7 @@ impl V4l2 {
 			.visible(Dir::Capture)
 			.unwrap_or_else(|| Rect::whole(format.size));
 		let planes = Planes::new(&format, visible)?;
-		let linear = Linear::new(&self.device, &format, visible)?.map(Box::new);
+		let linear = Linear::new(&self.device, visible, self.native)?.map(Box::new);
 
 		// The driver needs a minimum of its own to hold reference frames; anything
 		// below it decodes wrong or not at all.
@@ -420,7 +426,7 @@ impl V4l2 {
 				}
 				_ => Some(match &mut pictures.linear {
 					Some(linear) => linear.read(&pictures.queue, &buffer),
-					None => pictures.planes.read(&pictures.queue, &buffer),
+					None => pictures.planes.read(&pictures.queue, &buffer).map(Surface::I420),
 				}),
 			};
 			// Back to the driver before anything can fail, a bad read included: a
@@ -432,7 +438,7 @@ impl V4l2 {
 			if let Some(decoded) = decoded {
 				pictures.seen = true;
 				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
-				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded)));
+				self.ready.push_back(Frame::new(timestamp, decoded));
 			}
 			// `libnvv4l2` ends a drain with an empty picture rather than `V4L2_BUF_FLAG_LAST`.
 			if buffer.last() || (buffer.written(0) == 0 && self.device.jetson()) {
