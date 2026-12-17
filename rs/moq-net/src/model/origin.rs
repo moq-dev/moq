@@ -1791,7 +1791,8 @@ struct RouteEntry {
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
 	exact: Exact,
 	/// Whether, with exact paths, the claim is filed at every one it covers beneath this entry,
-	/// so the entry serves only its own path: filed beneath its prefix, or made here.
+	/// so the entry serves only its own path: filed beneath its prefix, made here, or a peer's
+	/// shown beneath the prefix it was made at ([`Producer::forward_alone`]).
 	alone: bool,
 	hops: Hops,
 	cost: Cost,
@@ -2108,6 +2109,62 @@ pub(super) struct ServeState {
 	publishing: bool,
 }
 
+/// Whether `entry`, filed at or above the absolute `from`, serves a path at or beneath `from` that
+/// a reader of `allowed`, limited to `exact` and outside its `holes`, may ask for: always, unless
+/// its producer is limited to exact paths. A filing that serves only its own path
+/// ([`RouteEntry::authorizes`]) counts only that one.
+///
+/// Both lists are sorted, so this looks up the shorter run of paths in the longer one, or for a
+/// reader without exact paths, the run beneath each of its prefixes: it never walks the claim's
+/// paths past the first one the reader may ask for and the producer serves.
+fn serves_from(entry: &RouteEntry, from: &Path, allowed: &Prefixes, exact: &Exact, holes: &[Path]) -> bool {
+	let Some(only) = entry.exact.paths() else {
+		return true;
+	};
+	let from = from.as_str();
+	// A path the claim serves and the reader may ask for: in its scope, outside its holes.
+	let serves = |path: &Path| {
+		allowed.matches(path.as_str()) && !holes.iter().any(|hole| path.has_prefix(hole)) && entry.authorizes(path)
+	};
+	// A filing that serves only its own path needs only that one looked up.
+	if entry.serves_only_its_prefix() {
+		return entry.prefix.as_str() == from
+			&& Exact::holds(only, from)
+			&& exact.paths().is_none_or(|mine| Exact::holds(mine, from))
+			&& serves(&entry.prefix);
+	}
+	let Some(mine) = exact.paths() else {
+		// The claim's paths at or beneath both a prefix of the scope and `from`: each of the
+		// claim's paths looked up in the scope, or each prefix of the scope's run of the
+		// claim's paths, whichever is fewer.
+		let run = || Exact::within(only, from);
+		if run().take(allowed.len() + 1).count() <= allowed.len() {
+			return run().any(serves);
+		}
+		return allowed.iter().any(|member| {
+			let at = match (member.matches(from), Exact::under(member.as_str(), from)) {
+				(true, _) => from,
+				(false, true) => member.as_str(),
+				(false, false) => return false,
+			};
+			Exact::within(only, at).any(serves)
+		});
+	};
+	if let Ok(index) = only.binary_search_by(|path| path.as_str().cmp(from))
+		&& Exact::holds(mine, from)
+		&& serves(&only[index])
+	{
+		return true;
+	}
+	let (theirs, ours) = (Exact::run(only, from), Exact::run(mine, from));
+	let (walk, look) = match theirs.len() <= ours.len() {
+		true => (theirs, ours),
+		false => (ours, theirs),
+	};
+	walk.iter()
+		.any(|path| Exact::holds(look, path.as_str()) && serves(path))
+}
+
 /// Key of a remotely-served front: the absolute path and the requester's
 /// [`Horizon::effective`] horizon. Requesters excluding a peer some covering
 /// route passes through get a front of their own, so its failover never adopts
@@ -2137,12 +2194,6 @@ struct Horizon {
 	max_hops: Option<NonZeroUsize>,
 	/// Which origin nodes' routes this reader sees ([`Consumer::with_node`]).
 	node: NodeFilter,
-	/// Hide the filings of a claim made through a handle limited to exact paths
-	/// ([`Producer::scope_exact`]) that serve only their own path ([`RouteEntry::alone`]): the
-	/// lite-07 route layer this reader feeds cannot carry that limit, so it would tell a peer
-	/// paths beneath them the filing does not serve. A route announced at its own exact path,
-	/// as a peer's broadcast through such a handle is, stays: it is told as a broadcast is.
-	whole: bool,
 }
 
 /// Which origin nodes' routes a reader sees: a request naming a node resolves only
@@ -2182,7 +2233,6 @@ impl Horizon {
 			&& entry.visible_to(self.exclude)
 			&& self.max_hops.is_none_or(|max| entry.hops.len() < max.get())
 			&& self.node.admits(entry.node)
-			&& !(self.whole && entry.alone)
 	}
 
 	/// Whether routes arriving on `link` may be observed through this horizon.
@@ -2385,11 +2435,7 @@ impl TableCursor {
 	/// ask for: at or beneath the root for an entry above it, else at or beneath the entry.
 	/// A claim whose exact paths all lie outside the scope or in its holes serves nothing a
 	/// request here reaches, and a filing that serves only its own path
-	/// ([`RouteEntry::authorizes`]) counts only that one.
-	///
-	/// Both lists are sorted, so this looks up the shorter run of paths in the longer one, or
-	/// for a cursor without exact paths, the run beneath each of its prefixes: it never walks
-	/// the claim's paths past the first one the cursor may ask for and the producer serves.
+	/// ([`RouteEntry::authorizes`]) counts only that one (see [`serves_from`]).
 	fn shares(&self, entry: &RouteEntry) -> bool {
 		if entry.exact.is_whole() {
 			return true;
@@ -2408,56 +2454,11 @@ impl TableCursor {
 
 	/// [`Self::shares`], worked out.
 	fn serves_any(&self, entry: &RouteEntry) -> bool {
-		let Some(only) = entry.exact.paths() else {
-			return true;
-		};
 		let from = match self.root.has_prefix(&entry.prefix) {
-			true => self.root.as_str(),
-			false => entry.prefix.as_str(),
+			true => &self.root,
+			false => &entry.prefix,
 		};
-		// A path the claim serves and this cursor may ask for: in its scope, outside its holes.
-		let serves = |path: &Path| {
-			self.allowed.matches(path.as_str())
-				&& !self.holes.iter().any(|hole| path.has_prefix(hole))
-				&& entry.authorizes(path)
-		};
-		// A filing that serves only its own path needs only that one looked up.
-		if entry.serves_only_its_prefix() {
-			return entry.prefix.as_str() == from
-				&& Exact::holds(only, from)
-				&& self.exact.paths().is_none_or(|mine| Exact::holds(mine, from))
-				&& serves(&entry.prefix);
-		}
-		let Some(mine) = self.exact.paths() else {
-			// The claim's paths at or beneath both a prefix of the scope and `from`: each of the
-			// claim's paths looked up in the scope, or each prefix of the scope's run of the
-			// claim's paths, whichever is fewer.
-			let run = || Exact::within(only, from);
-			if run().take(self.allowed.len() + 1).count() <= self.allowed.len() {
-				return run().any(serves);
-			}
-			return self.allowed.iter().any(|member| {
-				let at = match (member.matches(from), Exact::under(member.as_str(), from)) {
-					(true, _) => from,
-					(false, true) => member.as_str(),
-					(false, false) => return false,
-				};
-				Exact::within(only, at).any(serves)
-			});
-		};
-		if let Ok(index) = only.binary_search_by(|path| path.as_str().cmp(from))
-			&& Exact::holds(mine, from)
-			&& serves(&only[index])
-		{
-			return true;
-		}
-		let (theirs, ours) = (Exact::run(only, from), Exact::run(mine, from));
-		let (walk, look) = match theirs.len() <= ours.len() {
-			true => (theirs, ours),
-			false => (ours, theirs),
-		};
-		walk.iter()
-			.any(|path| Exact::holds(look, path.as_str()) && serves(path))
+		serves_from(entry, from, &self.allowed, &self.exact, &self.holes)
 	}
 
 	/// Deliver a changed winner at this presented prefix, reporting a route left with
@@ -3429,7 +3430,7 @@ impl Producer {
 			// Limited to the broadcast's own path, the only one it serves, so a request beneath
 			// falls through to a broader route, as for a claim from this handle.
 			exact: self.scope.exact.only(&full),
-			spread: false,
+			alone: false,
 			local: true,
 			link: self.link,
 			priority: Priority::default(),
@@ -3632,28 +3633,18 @@ impl Producer {
 	/// authoritative and are refused when the scope does not cover them.
 	pub fn claim(&self, prefix: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Claim, Error> {
 		let advertised = !options.hidden;
-		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options, None)
+		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options, false)
 	}
 
-	/// Land a peer's route with its wire metadata.
+	/// Land a peer's route with its wire metadata. With exact paths, one shown beneath the prefix
+	/// its claim was made at ([`Lane::above`]) serves only the path it is filed at
+	/// ([`RouteEntry::alone`]), since such a claim is filed at every exact path it covers (see
+	/// [`Self::filed_exact`]).
 	#[cfg(any(feature = "async", test))]
 	pub(crate) fn forward(
 		&self,
 		prefix: impl TryInto<Path, Error: Into<Error>>,
-		info: RouteInfo,
-	) -> Result<Claim, Error> {
-		self.forward_filed(prefix, info, None)
-	}
-
-	/// [`Self::forward`], filed at exactly `filed` when given: what [`Self::filed_exact`] named for
-	/// the prefix under a session's limit, so that narrower limit is kept. A filing beneath the prefix through exact paths serves
-	/// only its own path ([`RouteEntry::alone`]).
-	#[cfg(any(feature = "async", test))]
-	pub(crate) fn forward_filed(
-		&self,
-		prefix: impl TryInto<Path, Error: Into<Error>>,
 		mut info: RouteInfo,
-		filed: Option<Vec<(Path, u8)>>,
 	) -> Result<Claim, Error> {
 		// A handle that names no identity serves one of its own.
 		let identity = info.identity.get_or_insert_with(Identity::random).clone();
@@ -3663,7 +3654,8 @@ impl Producer {
 			auth: info.auth.clone(),
 			identity: Some((identity, info.epoch)),
 		};
-		self.serving_route(prefix, info, None, true, options, filed)
+		let alone = info.lane.above > 0;
+		self.serving_route(prefix, info, None, true, options, alone)
 	}
 
 	fn serving_route(
@@ -3673,16 +3665,10 @@ impl Producer {
 		publisher: Option<Producer>,
 		advertised: bool,
 		options: RouteOptions,
-		filed: Option<Vec<(Path, u8)>>,
+		alone: bool,
 	) -> Result<Claim, Error> {
 		let mut announcing = Announcing::new(self, prefix, publisher.is_some())?;
-		// Where a narrower `covers` than this handle's own put it (see `Self::filed_exact`).
-		if let Some(filed) = filed {
-			if filed.is_empty() {
-				return Err(Error::Stream(crate::StreamError::Unauthorized));
-			}
-			announcing.prefixes = filed;
-		}
+		announcing.alone |= alone;
 		// A handle's priority ranks the link a session lands its routes through, never a claim
 		// created here: that would outrank the jobs answering it, which an exact route never
 		// takes, and keep winning their paths.
@@ -3765,17 +3751,17 @@ impl Producer {
 	/// A claim through the result is announced at each exact path at or beneath its prefix. What
 	/// a peer announces through the result is filed at its own prefix when that is one of the
 	/// exact paths, since it may be a broadcast that serves nothing deeper, and otherwise at each
-	/// exact path beneath it. A plain listing for a reader limited to a deeper exact path, such
-	/// as `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
-	/// served. A covering listing rooted at or above `room` shows the claim; one rooted at
-	/// `room/a`, which the reader may not ask for, shows nothing either.
+	/// exact path beneath it, as is a moq-lite-07 claim shown beneath the prefix it was made at.
+	/// A plain listing for a reader limited to a deeper exact path, such as `room/a/b` beneath a
+	/// peer's claim on `room`, then shows nothing, though its request is served. A covering
+	/// listing rooted at or above `room` shows the claim; one rooted at `room/a`, which the reader
+	/// may not ask for, shows nothing either.
 	///
-	/// A moq-lite-07 peer is not told a claim made through the result for now, nor where what a
-	/// peer of any version announces through it is filed beneath its own prefix: it would read
-	/// the claim as serving every path beneath, and the claim cannot carry the limit yet. Its
-	/// moq-lite-06 and moq-transport peers are. A broadcast published through the result, and
-	/// what a peer announces through it at one of its exact paths, are told on every version, as
-	/// a broadcast is.
+	/// The limit stays local: a peer of any version is told each such filing as a claim on the
+	/// prefix it is filed at, where it may serve that path, and on moq-lite-07 how far beneath the
+	/// claim's own prefix it lies. A request it sends beneath an exact path is refused here, or
+	/// answered by another route covering it, as beneath a claim from an
+	/// [`exclude`](Self::exclude)d producer.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {
@@ -3930,10 +3916,16 @@ impl Producer {
 
 	/// Where this producer's exact paths file a peer's claim at the absolute `path`, each place
 	/// one that `covers` admits with how many segments beneath `path` it lies (see
-	/// [`Exact::filed`]), or `None` when no exact path limits it.
+	/// [`Exact::filed`]), or `None` when no exact path limits it. With `spread`, for a claim
+	/// shown beneath the prefix it was made at, at every exact path at or beneath `path`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn filed_exact(&self, path: &Path, covers: impl Fn(&Path) -> bool) -> Option<Vec<(Path, u8)>> {
-		(self.scope.exact).filed(path, false, covers, |at| self.publishable(at))
+	pub(crate) fn filed_exact(
+		&self,
+		path: &Path,
+		spread: bool,
+		covers: impl Fn(&Path) -> bool,
+	) -> Option<Vec<(Path, u8)>> {
+		(self.scope.exact).filed(path, spread, covers, |at| self.publishable(at))
 	}
 
 	/// Converts a relative path to an absolute path.
@@ -3959,8 +3951,9 @@ struct Announcing {
 	hidden: Arc<[Path]>,
 	/// The exact paths the producer is limited to.
 	exact: Exact,
-	/// Whether a claim is filed at every exact path it covers: one made here, not a peer's.
-	spread: bool,
+	/// Whether, with exact paths, each filing serves only its own path: a claim made here, filed
+	/// at every exact path it covers, or a peer's filed beneath the prefix it was made at.
+	alone: bool,
 	local: bool,
 	/// The link the producer's routes arrive on.
 	link: Link,
@@ -3997,7 +3990,7 @@ impl Announcing {
 			excluded: producer.scope.excluded.clone(),
 			hidden: producer.scope.hidden.clone(),
 			exact: producer.scope.exact.clone(),
-			spread,
+			alone: spread,
 			local: false,
 			link: producer.link,
 			priority: producer.priority,
@@ -4037,7 +4030,7 @@ impl Announcing {
 				excluded: self.excluded.clone(),
 				hidden: self.hidden.clone(),
 				exact: self.exact.clone(),
-				alone: !self.exact.is_whole() && (self.spread || *below > 0),
+				alone: !self.exact.is_whole() && (self.alone || *below > 0),
 				hops: route.hops.clone(),
 				cost: route.cost,
 				auth: route.auth.clone(),
@@ -10418,7 +10411,6 @@ impl Consumer {
 				node: NodeFilter::Own,
 				upstream,
 				local,
-				whole: true,
 				..Horizon::default()
 			},
 			hidden: Hidden {
@@ -10545,6 +10537,30 @@ impl Consumer {
 			&& !self.scope.excluded.iter().any(overlaps)
 			&& self.scope.exact.is_whole()
 			&& !self.scope.mounts.iter().any(|mount| overlaps(&mount.at))
+	}
+
+	/// Whether a claim of `identity` the route node shows at the absolute `path` serves a path at
+	/// or beneath it that this handle may ask for, as a covering listing judges each route it
+	/// shows: only one through a handle limited to exact paths
+	/// ([`Producer::scope_exact`]) may serve none, such as a filing that serves only its own path,
+	/// shown beneath it. A claim the origin no longer holds there is not judged here.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn serves(&self, path: &Path, identity: &Identity) -> bool {
+		let holes: Vec<Path> = (self.scope.excluded.iter().cloned())
+			.chain(self.scope.mounts.iter().map(|mount| mount.at.clone()))
+			.collect();
+		let state = self.shared.lock();
+		let mut held = false;
+		for entry in state.routes.covering(path) {
+			if entry.identity != *identity || !entry.live() {
+				continue;
+			}
+			if serves_from(entry, path, &self.scope.allowed, &self.scope.exact, &holes) {
+				return true;
+			}
+			held = true;
+		}
+		!held
 	}
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,

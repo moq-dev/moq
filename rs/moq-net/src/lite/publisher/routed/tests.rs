@@ -889,11 +889,11 @@ fn presented(consumer: origin::Consumer, prefix: &str) -> Vec<(String, u64)> {
 	shown
 }
 
-/// A claim through a handle limited to exact paths is not told to a lite-07 peer, which would read
-/// it as serving every path beneath them: the route layer cannot carry the limit yet. A broadcast
-/// through the same handle serves only its own path, so it is told as any other.
+/// A claim through a handle limited to exact paths is told to a lite-07 peer at each exact path it
+/// is filed at, as many segments above it as it lies beneath the claim's prefix, so the peer ranks
+/// each as the claim it is.
 #[test]
-fn a_claim_through_exact_paths_is_not_told_on_lite07() {
+fn a_claim_through_exact_paths_is_told_at_each_on_lite07() {
 	for early in [false, true] {
 		let origin = Hop::new(1).unwrap().produce();
 		if early {
@@ -902,12 +902,21 @@ fn a_claim_through_exact_paths_is_not_told_on_lite07() {
 		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
 		let _claim = exact.claim("room", origin::RouteOptions::default()).unwrap();
 		origin.route_node();
-		for prefix in ["", "room", "room/a", "room/a/b", "room/b"] {
-			assert!(
-				presented(origin.consume(), prefix).is_empty(),
-				"early {early}: {prefix}"
-			);
-		}
+		let told = [("room".to_string(), 0), ("room/a/b".to_string(), 2)];
+		assert_eq!(presented(origin.consume(), ""), told, "early {early}");
+		assert_eq!(presented(origin.consume(), "room"), told, "early {early}");
+		// Asked for the prefix between them, only the deeper filing: the one at `room` serves only
+		// `room`, so it is not shown at `room/a`.
+		assert_eq!(
+			presented(origin.consume(), "room/a"),
+			[("room/a/b".to_string(), 2)],
+			"early {early}"
+		);
+		// A peer limited to exact `room/a/b` is shown only the filing there.
+		let deeper = || origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
+		assert_eq!(presented(deeper(), ""), [("room/a/b".to_string(), 2)], "early {early}");
+		// The broadcast takes `room`, and ranks ahead of the claim of the same prefix filed
+		// deeper, as any claim does there.
 		let _room = exact.route("room", origin::RouteOptions::default()).unwrap();
 		origin.route_node();
 		assert_eq!(
@@ -918,9 +927,36 @@ fn a_claim_through_exact_paths_is_not_told_on_lite07() {
 	}
 }
 
+/// A peer's claim shown beneath where it was made, as a relay limited to nested exact paths files
+/// it at each, serves only the path of each filing, so a peer limited to the deeper path is told
+/// it only there.
+#[test]
+fn a_forwarded_claim_at_nested_exact_paths_is_told_only_where_it_serves() {
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room/a"), path("room/a/b")]).unwrap();
+	let identity = Identity::random();
+	let info = |above| {
+		let lane = origin::Lane {
+			above,
+			..Default::default()
+		};
+		origin::RouteInfo::new()
+			.with_identity(identity.clone(), 0)
+			.with_lane(lane)
+	};
+	let _a = exact.forward("room/a", info(1)).unwrap();
+	let _b = exact.forward("room/a/b", info(2)).unwrap();
+	origin.route_node();
+	assert_eq!(
+		presented(origin.consume(), ""),
+		[("room/a".to_string(), 1), ("room/a/b".to_string(), 2)]
+	);
+	let deeper = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
+	assert_eq!(presented(deeper, ""), [("room/a/b".to_string(), 2)]);
+}
+
 /// A route announced at its own exact path through such a handle, as a peer's broadcast relayed
-/// through it is, is told to a lite-07 peer as a broadcast is: only claims made through it are held
-/// back.
+/// through it is, is told to a lite-07 peer there, as a broadcast is.
 #[test]
 fn an_announcement_at_its_exact_path_is_told_on_lite07() {
 	for early in [false, true] {

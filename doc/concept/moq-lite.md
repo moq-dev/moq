@@ -222,9 +222,10 @@ beneath them, so a route through it serves only those paths. The limit belongs t
 that handle, not to the wire: a session through it still asks its peer about,
 and grants, the prefixes naming those paths, and the handle drops whatever else
 lies beneath them. Where a claim through the handle is announced is in the API docs
-of `scope_exact` and `scopeExact`. For now a moq-lite-07 peer is not told a claim
-that serves only some exact paths beneath where it is announced: it would read the
-claim as serving every path beneath, and the claim cannot carry the limit yet.
+of `scope_exact` and `scopeExact`. Peers on every version are told it there as a
+claim on that prefix, since the wire carries no exact limit: a request they send
+beneath an exact path is refused by the handle, or answered by another route
+covering it.
 A broadcast published through the handle likewise leaves the paths beneath it
 to a broader claim, on that origin and for its moq-lite-06 and moq-transport
 peers. A moq-lite-07 peer is shown the broadcast as a route covering them and

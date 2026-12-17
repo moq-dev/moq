@@ -61,36 +61,11 @@ struct WireClaim {
 	claim: Claim,
 	/// The node whose claim it is, once a floor closed the batch that started it.
 	origin: Option<NodeName>,
-	/// The absolute paths the node holds it at (see [`filing`]): none when the session may
-	/// carry nothing beneath it, or when the origin holds it [`Direct`].
+	/// The absolute paths the node holds it at (see [`Routed::filing`]): none when the
+	/// session may carry nothing beneath it.
 	filed: Vec<Path>,
-	/// Where the origin holds it instead of the node, when its filings serve only their own path.
-	direct: Option<Direct>,
 	/// The bytes of its path, charged to the session's budget while it lives.
 	_bytes: crate::session::Slot,
-}
-
-/// A claim the origin's exact paths file only strictly beneath the claim's own path, where each
-/// filing serves only that path. The route node cannot carry that limit, so it would tell other
-/// moq-lite-07 peers a claim serving every path beneath each filing. Held in the origin directly
-/// instead, as what a moq-lite-06 or moq-transport peer announces is, its filings are `alone`
-/// there, so the hold-back on the cursors feeding the node keeps it from every moq-lite-07 peer
-/// while local readers, and moq-lite-06 and moq-transport peers, still read it.
-struct Direct {
-	/// Where the origin files it, absolute, with how many segments beneath the claim each lies.
-	filed: Vec<(Path, u8)>,
-	route: AnnouncedRoute<u64>,
-}
-
-/// What the node should hear of the claims it holds.
-type Changes = Vec<(node::Broadcast, Change)>;
-
-/// Where a peer's claim is held (see [`filing`]).
-enum Filing {
-	/// On the node, at these absolute paths: none when the session may carry nothing beneath it.
-	Node(Vec<Path>),
-	/// In the origin alone, at these absolute exact paths strictly beneath the claim's own.
-	Direct(Vec<(Path, u8)>),
 }
 
 /// A change to the claim with an Announce ID, waiting for the floor that closes its batch.
@@ -194,16 +169,6 @@ pub(in crate::lite) struct Routed {
 	stream: Arc<node::Stream>,
 	/// How the origin's node names itself.
 	me: NodeName,
-	/// The session's link as the node prices it, which a [`Direct`] claim is adopted over.
-	port: relay::Port,
-	/// The origin forwards, so a claim adopted here names this relay in its chain.
-	forwards: bool,
-	/// The hop and node a [`Direct`] claim's requests reach the peer through.
-	via: crate::Hop,
-	peer_node: crate::NodeId,
-	/// The peer sent a GOAWAY, or went stale: what the origin holds [`Direct`] ranks last.
-	goaway: bool,
-	stale: bool,
 	/// The peer forwards and is trusted with the whole tree: it sends routes.
 	routing: bool,
 	/// The permit the session filed under. The node holds the peer's claims only where
@@ -280,8 +245,6 @@ pub(in crate::lite) struct Routed {
 	served: HashMap<ServedKey, ServedClaim>,
 	/// Served claims whose request queue woke since the last pass.
 	ready: kio::Queue<ServedKey>,
-	/// The Announce IDs of [`Direct`] claims whose request queue woke since the last pass.
-	direct: kio::Queue<u64>,
 	/// Why the last error closes the session, when the route layer said.
 	cause: Option<RouteClose>,
 }
@@ -405,7 +368,7 @@ impl Routed {
 			view_local: answering.is_some_and(|origin| origin.local_view()),
 			role,
 		};
-		let stream = (node.connect(subscriber.peer_setup.tag(), port.clone()))
+		let stream = (node.connect(subscriber.peer_setup.tag(), port))
 			// Said here, since the peer is told only that it broke the protocol.
 			.inspect_err(|err| tracing::warn!(%err, peer = ?routing, "the route layer refused the session"))
 			.map_err(|err| {
@@ -418,12 +381,6 @@ impl Routed {
 		let permit = permit.into();
 		Ok(Self {
 			me: node.me(),
-			port,
-			forwards,
-			via: subscriber.via(None),
-			peer_node: subscriber.peer_node,
-			goaway: false,
-			stale: false,
 			stream: Arc::new(stream),
 			routing: routing.is_some(),
 			regions: permit.granted.paths().collect(),
@@ -463,7 +420,6 @@ impl Routed {
 			held: Vec::new(),
 			served: HashMap::new(),
 			ready: Default::default(),
-			direct: Default::default(),
 			cause: None,
 		})
 	}
@@ -482,14 +438,6 @@ impl Routed {
 	/// The session's key on the node.
 	pub(in crate::lite) fn stream(&self) -> Arc<node::Stream> {
 		self.stream.clone()
-	}
-
-	/// Price the session's link at `cost` before the peer answers anything (see
-	/// [`node::Stream::price`]), for the node and for [`Direct`] claims alike.
-	pub(in crate::lite) fn price(&mut self, cost: u64) -> Result<(), route::Error> {
-		self.stream.price(cost)?;
-		self.port.cost = cost;
-		Ok(())
 	}
 
 	/// Apply one burst of demand, holding each snapshot until its initial set is in.
@@ -656,10 +604,6 @@ impl Routed {
 	pub(in crate::lite) fn finish(&mut self) {
 		self.finished = true;
 		self.orphan();
-		// Nothing serves what the origin holds directly any more.
-		for wire in self.claims.values_mut() {
-			wire.direct = None;
-		}
 		self.stream.finished();
 	}
 
@@ -913,7 +857,6 @@ impl Routed {
 					claim,
 					origin: None,
 					filed: Vec::new(),
-					direct: None,
 					_bytes: bytes,
 				};
 				if let Some(relative) = &wire.relative {
@@ -936,13 +879,6 @@ impl Routed {
 					true => Change::Lost,
 					false => Change::Ended,
 				};
-				if let Some(direct) = &wire.direct {
-					let gone = match lost {
-						true => node::Gone::Lost,
-						false => node::Gone::Ended,
-					};
-					release(direct.route.dynamic.clone(), gone);
-				}
 				let broadcast = wire.path.map(|path| (path, wire.identity.clone()));
 				if self.routing {
 					if let Some((_, claims)) = wire
@@ -1027,124 +963,21 @@ impl Routed {
 			return Ok(());
 		}
 		// A claim at no path this node can hold reaches no reader here.
-		if broadcast.is_none() {
+		let Some((path, identity)) = broadcast else {
 			return Ok(());
-		}
-		let (changes, refusal) = self.file(id, true);
+		};
+		let filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
 		// Counted once per claim: as it starts, or as a change takes it out of scope.
-		if let Some((kind, held)) = refusal
-			&& (fresh || held)
-		{
-			self.origin.stats().refuse_route(kind);
+		if filing.is_empty() && (fresh || !wire.filed.is_empty()) {
+			self.origin.stats().refuse_route(RouteRefusal::Scope);
 		}
+		let changes = refile(wire, &identity, filing, true);
 		match changes.is_empty() {
 			true => Ok(()),
 			false => self
 				.stream
 				.recv(Msg::Announce { changes })
 				.map_err(|err| refused(err, &mut self.cause)),
-		}
-	}
-
-	/// File the claim with Announce ID `id` where [`filing`] says: on the node, or in the origin
-	/// [`Direct`]. Returns what the node should hear, as [`refile`] does with `changed`, and why
-	/// the claim is held nowhere, if it is not, with whether it was held before.
-	fn file(&mut self, id: u64, changed: bool) -> (Changes, Option<(RouteRefusal, bool)>) {
-		let wire = self.claims.get_mut(&id).expect("a live claim");
-		let Some(path) = wire.path.clone() else {
-			return (Vec::new(), None);
-		};
-		let held = !wire.filed.is_empty() || wire.direct.is_some();
-		let identity = wire.identity.clone();
-		let (filing, direct) = match filing(&self.origin, &self.root, &self.scope, &path) {
-			Filing::Node(filing) => (filing, None),
-			Filing::Direct(filed) => (Vec::new(), Some(filed)),
-		};
-		let changes = refile(wire, &identity, filing, changed);
-		let refused = match direct {
-			Some(filed) => self.direct(id, &path, filed, changed).err(),
-			None => {
-				wire.direct = None;
-				wire.filed.is_empty().then_some(RouteRefusal::Scope)
-			}
-		};
-		(changes, refused.map(|kind| (kind, held)))
-	}
-
-	/// Hold the claim with Announce ID `id`, at the absolute `path`, in the origin at `filed`,
-	/// adopted over the session's link as the node would adopt it, or update how it is held.
-	/// Fails with why it cannot be held, letting go of what was.
-	fn direct(&mut self, id: u64, path: &Path, filed: Vec<(Path, u8)>, changed: bool) -> Result<(), RouteRefusal> {
-		let wire = self.claims.get_mut(&id).expect("a live claim");
-		if !changed && wire.direct.as_ref().is_some_and(|direct| direct.filed == filed) {
-			return Ok(());
-		}
-		let route = (wire.claim.adopted(self.me.relay, self.forwards, &self.port))
-			.ok_or(RouteRefusal::Looped)
-			.and_then(|claim| {
-				let mut hops = crate::Hops::new();
-				for relay in claim.chain.iter().filter(|relay| **relay != self.me.relay) {
-					hops.push((*relay).into()).map_err(|_| RouteRefusal::Looped)?;
-				}
-				if hops.len() > self.origin.max_hops().get() {
-					return Err(RouteRefusal::Looped);
-				}
-				// Outside the route layer, as a moq-lite-06 route is: ranked by the session.
-				let lane = crate::origin::Lane {
-					above: u8::try_from(claim.item.above).unwrap_or(u8::MAX),
-					..Default::default()
-				};
-				Ok(crate::origin::RouteInfo::new()
-					.with_identity(wire.identity.clone(), claim.item.epoch)
-					.with_hops(hops)
-					.with_cost(claim.cost)
-					.with_via(self.via)
-					.with_peer_node(self.peer_node)
-					.with_lane(lane)
-					.with_draining(claim.draining || self.goaway || self.stale)
-					.with_available(!claim.unavailable)
-					.with_marked(claim.marked))
-			});
-		let route = match route {
-			Ok(route) => route,
-			Err(kind) => {
-				wire.direct = None;
-				return Err(kind);
-			}
-		};
-		if let Some(direct) = &mut wire.direct
-			&& direct.filed == filed
-			&& direct.route.route.epoch == route.epoch
-		{
-			direct.route.update(route);
-			return Ok(());
-		}
-		let relative = path
-			.strip_prefix(&self.root)
-			.expect("a claim's path lies beneath the root");
-		// A new epoch or filing replaces the old route, attached before it goes.
-		match self.origin.forward_filed(&relative, route.clone(), Some(filed.clone())) {
-			Ok(dynamic) => {
-				let wake = crate::util::QueueWake::new(id, self.direct.clone());
-				let entry = AnnouncedRoute::new(route, dynamic, wake);
-				entry.waker.wake_by_ref();
-				wire.direct = Some(Direct { filed, route: entry });
-				Ok(())
-			}
-			Err(_) => {
-				wire.direct = None;
-				Err(RouteRefusal::Scope)
-			}
-		}
-	}
-
-	/// Rank what the origin holds [`Direct`] last while the peer drains or is stale.
-	fn drain_direct(&mut self) {
-		let draining = self.goaway || self.stale;
-		for wire in self.claims.values_mut() {
-			if let Some(direct) = &mut wire.direct {
-				direct.route.drain(draining || wire.claim.draining);
-			}
 		}
 	}
 
@@ -1181,16 +1014,12 @@ impl Routed {
 	/// The peer sent a GOAWAY: what it gave ranks below everything else. Idempotent.
 	pub(in crate::lite) fn goaway(&mut self) {
 		self.stream.goaway();
-		self.goaway = true;
-		self.drain_direct();
 	}
 
 	/// The peer went unheard for twice its PING interval, or was heard again: what
 	/// it gave ranks below everything else while it is stale.
 	pub(in crate::lite) fn stale(&mut self, stale: bool) {
 		self.stream.stale(stale);
-		self.stale = stale;
-		self.drain_direct();
 	}
 
 	pub(super) fn whole(&self) -> bool {
@@ -1232,6 +1061,10 @@ impl Routed {
 		let mut delta = crate::auth::Delta::default();
 		delta.intersect(&change.limit, &self.allowed);
 		self.scope.apply(&delta);
+		// A peer that finished answers nothing more: what it gave stays let go.
+		if self.finished {
+			return Ok(());
+		}
 		let regions = route::Moved::scopes(&Path::empty(), &delta);
 		let moved: BTreeSet<u64> = regions
 			.iter()
@@ -1240,7 +1073,11 @@ impl Routed {
 			.collect();
 		let mut changes = Vec::new();
 		for id in moved {
-			changes.extend(self.file(id, false).0);
+			let wire = self.claims.get_mut(&id).expect("indexed claims are held");
+			let Some(path) = wire.path.clone() else { continue };
+			let filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
+			let identity = wire.identity.clone();
+			changes.extend(refile(wire, &identity, filing, false));
 		}
 		for change in changes {
 			let changes = vec![change];
@@ -1454,12 +1291,6 @@ impl Routed {
 			};
 			super::mint_sources(subscriber, &mut entry.route, entry.named);
 		}
-		// Requests through a claim the origin holds directly let the peer select.
-		while let Poll::Ready(Ok(id)) = self.direct.poll_pop(waiter) {
-			if let Some(direct) = self.claims.get_mut(&id).and_then(|wire| wire.direct.as_mut()) {
-				super::mint_sources(subscriber, &mut direct.route, None);
-			}
-		}
 	}
 }
 
@@ -1477,51 +1308,58 @@ fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
 	Error::ProtocolViolation
 }
 
-/// Where the peer's claim at the absolute `path` is held, as the origin files a producer's
-/// claim: on the node there when `scope`, the permit's limit within the origin's, covers it,
-/// and otherwise at each of their prefixes beneath it, so a route through the session serves
-/// the whole subtree it is filed at. An origin limited to exact paths files it on the node
-/// there only when `path` is one of them, since the peer's route may be a broadcast that
-/// serves nothing deeper, and otherwise [`Filing::Direct`] at each exact path beneath it,
-/// where it serves only that path. Nowhere when the origin would refuse it (an excluded
-/// subtree or a mount) or the session may carry nothing beneath it.
-fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::auth::Members, path: &Path) -> Filing {
+/// Where the node files the peer's `claim` at the absolute `path`, as the origin files a
+/// producer's claim: there when `scope`, the permit's limit within the origin's, covers it, and
+/// otherwise at each of their prefixes beneath it, so a route through the session serves
+/// the whole subtree it is filed at. An origin limited to exact paths files it at each exact
+/// path beneath it, and at `path` itself when that is one: only there when the claim is shown at
+/// the prefix it was made at, since it may be a broadcast that serves nothing deeper. A filing
+/// beneath where the claim was made serves only its own path, as
+/// [`forward`](crate::origin::Producer::forward) files what the node hands back. None when the
+/// origin would refuse it (an excluded subtree or a mount) or the session may carry nothing
+/// beneath it.
+fn filing(
+	origin: &crate::origin::Producer,
+	root: &Path,
+	scope: &crate::auth::Members,
+	path: &Path,
+	claim: &Claim,
+) -> Vec<Path> {
 	let Some(relative) = path.strip_prefix(root) else {
-		return Filing::Node(Vec::new());
+		return Vec::new();
 	};
 	if !origin.publishable(path) {
-		return Filing::Node(Vec::new());
+		return Vec::new();
 	}
 	let covers = |at: &Path| at.strip_prefix(root).is_some_and(|at| scope.matches(at.as_str()));
-	if let Some(filed) = origin.filed_exact(path, covers) {
-		// Filed at its own path or nowhere; otherwise only beneath it.
-		return match filed.first() {
-			Some((_, below)) if *below > 0 => Filing::Direct(filed),
-			_ => Filing::Node(filed.into_iter().map(|(at, _)| at).collect()),
-		};
+	if let Some(filed) = origin.filed_exact(path, claim.item.above > 0, covers) {
+		return filed.into_iter().map(|(at, _)| at).collect();
 	}
 	if scope.matches(relative.as_str()) {
-		return Filing::Node(vec![path.clone()]);
+		return vec![path.clone()];
 	}
 	let Ok(prefix) = crate::Prefix::try_from(relative.as_str()) else {
-		return Filing::Node(Vec::new());
+		return Vec::new();
 	};
-	Filing::Node(
-		scope
-			.beneath(&prefix)
-			.filter_map(|p| Path::new(p.as_str()).ok())
-			.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
-			.filter_map(|p| root.join(&p).ok())
-			.filter(|p| origin.publishable(p))
-			.collect(),
-	)
+	scope
+		.beneath(&prefix)
+		.filter_map(|p| Path::new(p.as_str()).ok())
+		.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
+		.filter_map(|p| root.join(&p).ok())
+		.filter(|p| origin.publishable(p))
+		.collect()
 }
 
 /// File `wire`, a claim of `identity`, at `filing` instead of where it is: what the node
 /// should hear, each place it holds live, as many segments above it as it lies beneath the
 /// claim's path, then each it leaves lost. With `changed`, the claim itself changed, so
 /// every place it stays is told again.
-fn refile(wire: &mut WireClaim, identity: &Identity, filing: Vec<Path>, changed: bool) -> Changes {
+fn refile(
+	wire: &mut WireClaim,
+	identity: &Identity,
+	filing: Vec<Path>,
+	changed: bool,
+) -> Vec<(node::Broadcast, Change)> {
 	let depth = wire.path.as_ref().map_or(0, |path| path.parts().count());
 	let mut changes = Vec::new();
 	for path in &filing {

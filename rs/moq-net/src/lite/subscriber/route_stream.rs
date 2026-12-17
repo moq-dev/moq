@@ -352,7 +352,7 @@ impl Running {
 		if let Reading::Setup { priced } = &mut self.reading {
 			if !*priced && let Poll::Ready(link_cost) = subscriber.poll_link_cost(waiter) {
 				// As `Routed::new` prices it.
-				self.routed.price(link_cost.max(1)).map_err(|err| {
+				self.routed.stream().price(link_cost.max(1)).map_err(|err| {
 					subscriber.origin.stats().route_closed(crate::route::close(err));
 					Error::ProtocolViolation
 				})?;

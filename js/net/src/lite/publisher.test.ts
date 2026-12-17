@@ -6166,39 +6166,54 @@ test("a lite-07 answer beneath a broadcast from an exact scope shows the broader
 	}
 });
 
-// A claim from an exact scope is not shown to a lite-07 peer, which would read it as serving every
-// path beneath its exact paths: the claim carries no limit to tell it otherwise. A broadcast from
-// the same scope serves only its own path, so it is shown as any other. Mirrors the Rust
-// `a_claim_through_exact_paths_is_not_told_on_lite07`.
-test("a lite-07 answer shows no claim from an exact scope", async () => {
-	for (const [root, asked, broadcast] of [
-		["", "", ["room"]],
-		["", "room", ["room"]],
-		["", "room/a", []],
-		["", "room/a/b", []],
+// A claim from an exact scope is shown to a lite-07 peer at each exact path it is filed at, as
+// many segments above it as it lies beneath the claim's prefix, and only where it serves a path the
+// peer may ask for. Mirrors the Rust `a_claim_through_exact_paths_is_told_at_each_on_lite07`.
+test("a lite-07 answer shows a claim from an exact scope at each of its paths", async () => {
+	for (const [root, asked, told] of [
+		["", "", ["room above 0", "room/a/b above 2"]],
+		["", "room", ["room above 0", "room/a/b above 2"]],
+		["", "room/a", ["room/a/b above 2"]],
+		["", "room/a/b", ["room/a/b above 2"]],
 		["", "room/b", []],
-		["room/a", "", []],
-		["room/a/b", "", []],
+		// No more above than the path is beneath the handle's root.
+		["room/a", "", ["b above 1"]],
+		["room/a/b", "", [" above 0"]],
 	] as const) {
 		const origin = new OriginProducer();
 		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
 		const claim = exact.claim(Path.from("room"));
 		const served = origin.scope(Path.from(root), Path.Prefixes.all());
 		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
-		let room: ReturnType<typeof exact.route> | undefined;
 		try {
 			await ok();
-			expect([root, asked, await next()]).toEqual([root, asked, { status: "synced", prefix: 0n }]);
-			room = exact.route(Path.from("room"));
-			for (const suffix of broadcast) {
-				expect(await next()).toMatchObject({ status: "start", suffix, identity: room.identity });
+			const starts: string[] = [];
+			for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+				if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
 			}
+			expect([root, asked, starts.sort()]).toEqual([root, asked, [...told]]);
 		} finally {
-			room?.close();
 			claim.close();
 			close();
 			origin.close();
 		}
+	}
+});
+
+// A peer answered through a scope limited to exact `room/y` is shown nothing of a claim through
+// exact `room`, which serves nothing it may ask for. Mirrors the Rust `disjoint` on lite-07.
+test("a lite-07 answer shows no claim from a disjoint exact scope", async () => {
+	const origin = new OriginProducer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room")]).claim(Path.empty());
+	const answered = origin.scopeExact(Path.empty(), [Path.from("room/y")]);
+	const { next, ok, close } = routedAnswer(answered);
+	try {
+		await ok();
+		expect(await next()).toEqual({ status: "synced", prefix: 0n });
+	} finally {
+		claim.close();
+		close();
+		origin.close();
 	}
 });
 
