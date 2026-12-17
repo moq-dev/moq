@@ -83,3 +83,6 @@ pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;
 pub use version::Version;
+
+#[cfg(all(test, feature = "async"))]
+pub(crate) use publisher::accounting_model::scheduled;

@@ -3405,68 +3405,7 @@ async fn lite07_a_finished_track_answers_a_live_range_and_its_withheld_drops() {
 	);
 }
 
-/// An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START,
-/// names no wider a max age than the narrowest the subscription asked when it was given up:
-/// a widening since never judged it.
-#[kio::test]
-async fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
-	for (resolved, asked, retuned) in [
-		(true, Some(100), 1000),
-		(false, Some(100), 1000),
-		(true, None, 100),
-		(false, None, 100),
-	] {
-		let mut track = track_producer("test");
-		track.received();
-		track.await_edge();
-		track.request_start(Some(0)).unwrap();
-		let live = |max: Option<u64>| lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: Some(Duration::ZERO),
-				max: max.map(Duration::from_millis),
-			}),
-			..lite::Range::OPEN
-		};
-		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(asked)]);
-		write_group(&mut track, 0, 0);
-		track.give_up(1..2, crate::track::Hole::superseded());
-		// Resolved, the drop waits for the first START, which the unknown edge holds back;
-		// unresolved, it waits for delivery to resolve.
-		if resolved {
-			track.start_resolved(0).unwrap();
-		}
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		assert_eq!(starts(&responses(&mut writer, &log).await), [], "no range is answered");
-
-		run.update(lite::SubscribeUpdate {
-			wanted_group: None,
-			priority: 0,
-			max_delay: None,
-			ranges: lite::Applied::Edit {
-				retired: Vec::new(),
-				added: Vec::new(),
-				retuned: vec![(0, live(Some(retuned)))],
-			},
-			order: Order::Descending,
-		});
-		if !resolved {
-			track.start_resolved(0).unwrap();
-		}
-		track.finish_at(track::Position::group(2)).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		let answered = responses(&mut writer, &log).await;
-		let drop = answered.iter().find_map(|msg| match msg {
-			lite::SubscribeResponse::Old(old) if old.groups == (1..2) => Some(Some(old.max_age)),
-			lite::SubscribeResponse::Drop(drop) if drop.groups == (1..2) => Some(None),
-			_ => None,
-		});
-		assert_eq!(
-			drop,
-			Some(asked.map(Duration::from_millis)),
-			"resolved {resolved}: {answered:?}"
-		);
-	}
-}
+mod shed_model;
 
 /// A track that ends before its first group answers every range with its SUBSCRIBE_END at
 /// group 0, so none is left waiting on a start no group will resolve.

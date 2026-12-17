@@ -108,8 +108,11 @@ export type WireReply = { grant: WireGrant } | { refused: Error; undecided: bool
  * @internal
  */
 export interface AuthWire {
-	/** Open a stream and present the token on it. */
-	present(token: Uint8Array): Promise<Stream>;
+	/**
+	 * Open a stream and present the token on it, or undefined once `signal` aborts first: a
+	 * withdrawal leaves the line, or resets a stream still writing the token.
+	 */
+	present(token: Uint8Array, signal: AbortSignal): Promise<Stream | undefined>;
 	/** The next reply on a presented token's stream, or undefined once the acceptor finished it. */
 	read(stream: Stream): Promise<WireReply | undefined>;
 	/** The token the peer presents on a stream it opened. */
@@ -144,6 +147,8 @@ class Presented {
 
 	#grant?: Grant;
 	stream?: Stream;
+	/** Abandons opening the stream or writing the token once the presentation is no longer wanted. */
+	opening?: AbortController;
 	/** Wakes a retry backoff early once the presentation is no longer wanted. */
 	retry?: AbortController;
 	withdrawn = false;
@@ -917,10 +922,11 @@ export class AuthSession {
 		if (!presented || presented.withdrawn) return;
 		presented.withdrawn = true;
 		this.#grant(presented, undefined);
-		// The stream's loop notices and ends the presentation; one still opening checks on
-		// arrival, and one waiting to retry wakes. One without a stream to come (carried only by
-		// requests) ends here.
+		// The stream's loop notices and ends the presentation; one still opening or writing its
+		// token gives up, and one waiting to retry wakes. One without a stream to come (carried
+		// only by requests) ends here.
 		if (presented.stream) presented.stream.abort(cancel());
+		else if (presented.opening) presented.opening.abort();
 		else if (presented.retry) presented.retry.abort();
 		else if (!this.#wire) {
 			presented.ended = true;
@@ -1059,6 +1065,7 @@ export class AuthSession {
 			// Losing the session takes away the grant without revoking a peer's answer.
 			if (presented.owner?.scope === this) presented.owner.end(presented.owner.inband ? null : err);
 			this.#answer(presented, true);
+			presented.opening?.abort();
 			presented.retry?.abort();
 			this.#delete(presented);
 		}
@@ -1090,7 +1097,11 @@ export class AuthSession {
 			// a grant on this stream, or a reply to an earlier one that this retry follows.
 			let answered = replied;
 			try {
-				const stream = await wire.present(presented.token);
+				presented.opening = new AbortController();
+				const stream = await wire.present(presented.token, presented.opening.signal).finally(() => {
+					presented.opening = undefined;
+				});
+				if (!stream) throw cancel();
 				presented.stream = stream;
 				if (presented.withdrawn || presented.ended) throw cancel();
 

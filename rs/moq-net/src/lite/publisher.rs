@@ -32,7 +32,7 @@ use super::{Version, error::protocol_violation};
 use crate::coding::{Recv as Received, ResetKind};
 
 #[cfg(test)]
-mod accounting_model;
+pub(super) mod accounting_model;
 pub(super) mod routed;
 #[cfg(feature = "_fuzz")]
 pub use routed::{GrantBench, RequestBench};
