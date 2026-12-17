@@ -42,7 +42,7 @@ use moq_net::Timestamp;
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
-use crate::v4l2::{self, Dequeue, Device, Dir, Format, Planes, Queue, Rect, Request, Role};
+use crate::v4l2::{self, Dequeue, Device, Dir, Format, Linear, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
@@ -52,6 +52,10 @@ const ROLE: Role = Role {
 	input: &[v4l2::H264],
 	output: v4l2::RAW,
 };
+
+/// `libnvv4l2`'s control saying whether each OUTPUT buffer holds a whole picture
+/// (`V4L2_CID_MPEG_BASE + 515` in `v4l2_nv_extensions.h`).
+const V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT: u32 = 0x0099_0900 + 515;
 
 /// Access units the driver may hold at once.
 const CODED_BUFFERS: u32 = 4;
@@ -94,6 +98,14 @@ const SOURCE_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 /// stream, so it is bounded rather than waited out.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long a Jetson decode call waits for a picture when it has produced none; see
+/// [`V4l2::await_picture`].
+const PICTURE_WAIT: Duration = Duration::from_millis(20);
+
+/// How long a Jetson waits for the first picture after negotiating, which also starts the
+/// decoder's engines and the VIC.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(250);
+
 /// How long each wait inside those loops parks for.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -132,6 +144,10 @@ fn failed() -> Error {
 struct Pictures {
 	queue: Queue,
 	planes: Planes,
+	/// Whether a picture has come back since the queue was negotiated.
+	seen: bool,
+	/// The reader for a Jetson's block-linear pictures, which `planes` cannot address.
+	linear: Option<Box<Linear>>,
 }
 
 impl V4l2 {
@@ -165,6 +181,11 @@ impl V4l2 {
 			)));
 		}
 
+		if device.jetson() {
+			// Every buffer holds one whole access unit, so the decoder need not wait for the next
+			// one's start code to know a picture is complete.
+			device.set_control(V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT, 0)?;
+		}
 		let mut coded = Queue::alloc(&device, Dir::Output, coded, CODED_BUFFERS)?;
 		// Started immediately, unlike the encoder's: a stateful decoder has to be
 		// consuming before it can parse a stream and report its size.
@@ -192,6 +213,9 @@ impl V4l2 {
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		let index = loop {
 			self.reclaim_coded()?;
+			// A decoder whose CAPTURE queue is full stops taking input, so the pictures go
+			// out while the wait for an input buffer lasts.
+			self.drain()?;
 			if let Some(index) = self.coded.take_free() {
 				break index;
 			}
@@ -261,6 +285,7 @@ impl V4l2 {
 			.visible(Dir::Capture)
 			.unwrap_or_else(|| Rect::whole(format.size));
 		let planes = Planes::new(&format, visible)?;
+		let linear = Linear::new(&self.device, &format, visible)?.map(Box::new);
 
 		// The driver needs a minimum of its own to hold reference frames; anything
 		// below it decodes wrong or not at all.
@@ -286,7 +311,12 @@ impl V4l2 {
 		}
 		queue.stream_on(&self.device)?;
 
-		self.phase = Phase::Decoding(Pictures { queue, planes });
+		self.phase = Phase::Decoding(Pictures {
+			queue,
+			planes,
+			seen: false,
+			linear,
+		});
 		Ok(())
 	}
 
@@ -366,7 +396,10 @@ impl V4l2 {
 					);
 					None
 				}
-				_ => Some(pictures.planes.read(&pictures.queue, &buffer)),
+				_ => Some(match &mut pictures.linear {
+					Some(linear) => linear.read(&pictures.queue, &buffer),
+					None => pictures.planes.read(&pictures.queue, &buffer),
+				}),
 			};
 			// Back to the driver before anything can fail, a bad read included: a
 			// picture buffer left out of the pool is one the decoder never gets to
@@ -375,13 +408,36 @@ impl V4l2 {
 			let decoded = decoded.transpose()?;
 
 			if let Some(decoded) = decoded {
+				pictures.seen = true;
 				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
 				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded)));
 			}
-			if buffer.last() {
+			// `libnvv4l2` ends a drain with an empty picture rather than `V4L2_BUF_FLAG_LAST`.
+			if buffer.last() || (buffer.written(0) == 0 && self.device.jetson()) {
 				return Ok(true);
 			}
 		}
+	}
+
+	/// Wait a little for a picture when the call has produced none.
+	///
+	/// A Jetson decodes on its own thread and hands a picture back a few milliseconds after the
+	/// access unit that made it, so a caller that feeds faster than that would otherwise run
+	/// further behind with every call. Bounded, so a decoder holding pictures for reordering costs
+	/// at most [`PICTURE_WAIT`] a call.
+	fn await_picture(&mut self) -> Result<(), Error> {
+		let wait = match &self.phase {
+			Phase::Decoding(pictures) if !pictures.seen => FIRST_PICTURE_WAIT,
+			_ => PICTURE_WAIT,
+		};
+		let deadline = Instant::now().saturating_add(wait);
+		while self.ready.is_empty() && matches!(self.phase, Phase::Decoding(_)) && Instant::now() < deadline {
+			self.device.wait(POLL_INTERVAL);
+			if self.drain()? {
+				break;
+			}
+		}
+		Ok(())
 	}
 
 	/// Queue the pictures still in the CAPTURE queue when a sequence ends.
@@ -487,6 +543,9 @@ impl V4l2 {
 	/// End the stream and drain it, leaving the decoder ready for the next
 	/// stream's keyframe or [`Phase::Failed`].
 	fn drain_stream(&mut self) -> Result<(), Error> {
+		if self.device.jetson() {
+			return self.drain_jetson();
+		}
 		loop {
 			// Refused, no drain began, so the decoder carries on as it was.
 			self.device.decoder_cmd(V4L2_DEC_CMD_STOP)?;
@@ -513,6 +572,47 @@ impl V4l2 {
 				return Ok(());
 			}
 		}
+	}
+}
+
+impl V4l2 {
+	/// Drain a Jetson, which takes no `V4L2_DEC_CMD_STOP`: an empty access unit ends the stream,
+	/// and the decoder answers with an empty picture once every picture before it is out. It then
+	/// takes nothing more until both queues restart.
+	fn drain_jetson(&mut self) -> Result<(), Error> {
+		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
+		let index = loop {
+			self.reclaim_coded()?;
+			self.drain()?;
+			if let Some(index) = self.coded.take_free() {
+				break index;
+			}
+			if Instant::now() >= deadline {
+				return Err(Error::codec(anyhow::anyhow!(
+					"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
+				)));
+			}
+			self.device.wait(POLL_INTERVAL);
+		};
+		self.coded.queue(&self.device, index, &[0], Duration::ZERO)?;
+
+		let mut deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
+		loop {
+			let before = self.ready.len();
+			if self.drain()? {
+				break;
+			}
+			if self.reclaim_coded()? > 0 || self.ready.len() > before {
+				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
+			} else if Instant::now() >= deadline {
+				self.reset()?;
+				return Err(Error::codec(anyhow::anyhow!(
+					"V4L2 decoder did not finish its drain within {DRAIN_TIMEOUT:?}"
+				)));
+			}
+			self.device.wait(POLL_INTERVAL);
+		}
+		self.reset()
 	}
 }
 
@@ -556,6 +656,9 @@ impl Backend for V4l2 {
 		}
 
 		self.drain()?;
+		if self.device.jetson() {
+			self.await_picture()?;
+		}
 		Ok(())
 	}
 

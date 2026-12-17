@@ -560,6 +560,16 @@ fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
 
+/// A Jetson's decoder is reached only through `libnvv4l2`, so a host that has its node opens it,
+/// rather than the suite here passing without it.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+#[test]
+fn a_jetson_opens_its_decoder() {
+	if std::path::Path::new("/dev/v4l2-nvdec").exists() {
+		open("v4l2").expect("the Jetson decoder would not open");
+	}
+}
+
 /// Every available backend decoding the same streams has to reach the same
 /// samples: 8-bit H.264 decode is normatively exact, so two conforming decoders
 /// cannot legitimately disagree. This needs no reference and no encoder, only a

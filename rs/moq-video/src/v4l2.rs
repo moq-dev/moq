@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -33,19 +33,22 @@ use kodecs_v4l::sys::{
 	V4L2_CAP_VIDEO_M2M_MPLANE, V4L2_CTRL_FLAG_DISABLED, V4L2_EVENT_SOURCE_CHANGE, V4L2_SEL_TGT_COMPOSE, timeval,
 	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer,
 	v4l2_capability, v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG, v4l2_colorspace_V4L2_COLORSPACE_BT2020,
-	v4l2_colorspace_V4L2_COLORSPACE_REC709, v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M, v4l2_control, v4l2_decoder_cmd,
-	v4l2_encoder_cmd, v4l2_event, v4l2_event_subscription, v4l2_field_V4L2_FIELD_NONE, v4l2_fmtdesc, v4l2_format,
-	v4l2_memory_V4L2_MEMORY_MMAP, v4l2_plane, v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE,
-	v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE, v4l2_queryctrl, v4l2_requestbuffers, v4l2_selection,
-	v4l2_streamparm, v4l2_xfer_func_V4L2_XFER_FUNC_709, v4l2_xfer_func_V4L2_XFER_FUNC_SMPTE2084,
-	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
-	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
+	v4l2_colorspace_V4L2_COLORSPACE_REC709, v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M, v4l2_control, v4l2_crop,
+	v4l2_decoder_cmd, v4l2_encoder_cmd, v4l2_event, v4l2_event_subscription, v4l2_exportbuffer, v4l2_ext_control,
+	v4l2_ext_controls, v4l2_field_V4L2_FIELD_NONE, v4l2_fmtdesc, v4l2_format, v4l2_memory_V4L2_MEMORY_MMAP, v4l2_plane,
+	v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE, v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE, v4l2_queryctrl,
+	v4l2_requestbuffers, v4l2_selection, v4l2_streamparm, v4l2_xfer_func_V4L2_XFER_FUNC_709,
+	v4l2_xfer_func_V4L2_XFER_FUNC_SMPTE2084, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601,
+	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
 };
 use kodecs_v4l::v4l2::vidioc;
 
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::I420;
 use crate::{Color, Error, Size};
+
+mod nv;
+mod nvbuf;
 
 /// A V4L2 fourcc, which is its four ASCII bytes little-endian.
 ///
@@ -97,7 +100,11 @@ unsafe impl Arg for v4l2_buffer {}
 unsafe impl Arg for v4l2_capability {}
 unsafe impl Arg for v4l2_decoder_cmd {}
 unsafe impl Arg for v4l2_encoder_cmd {}
+unsafe impl Arg for v4l2_crop {}
 unsafe impl Arg for v4l2_event {}
+unsafe impl Arg for v4l2_exportbuffer {}
+unsafe impl Arg for v4l2_ext_control {}
+unsafe impl Arg for v4l2_ext_controls {}
 unsafe impl Arg for v4l2_event_subscription {}
 unsafe impl Arg for v4l2_fmtdesc {}
 unsafe impl Arg for v4l2_format {}
@@ -192,10 +199,18 @@ pub(crate) fn open(role: &Role, named: Option<&Path>) -> Result<Device, Error> {
 
 	let mut nodes = kodecs_v4l::context::enum_devices();
 	nodes.sort_by_key(kodecs_v4l::context::Node::index);
+	// A Jetson's codec nodes are named, not numbered, and only `libnvv4l2` reaches them, so they
+	// are tried first where it loads and never where it does not.
+	let jetson = match nv::lib() {
+		Some(_) => nv::NODES.iter().map(Path::new).filter(|path| path.exists()).collect(),
+		None => Vec::new(),
+	};
+	let paths = jetson
+		.into_iter()
+		.chain(nodes.iter().map(kodecs_v4l::context::Node::path));
 
 	let mut refused = Vec::new();
-	for node in nodes {
-		let path = node.path();
+	for path in paths {
 		match Device::open(path).and_then(|device| device.check(role).map(|()| device)) {
 			Ok(device) => return Ok(device),
 			// Most nodes on a box are cameras or metadata nodes, so a miss is the
@@ -227,8 +242,16 @@ pub(crate) fn name(code: u32) -> String {
 
 /// An open V4L2 M2M device node.
 pub(crate) struct Device {
-	file: File,
+	node: Node,
 	path: PathBuf,
+}
+
+/// How a node's calls reach its driver.
+enum Node {
+	/// A kernel driver, through syscalls on the file.
+	Kernel(File),
+	/// A Jetson codec, through `libnvv4l2`, which the kernel never sees.
+	Jetson(nv::Fd),
 }
 
 impl Device {
@@ -237,15 +260,25 @@ impl Device {
 		// Non-blocking, so a `VIDIOC_DQBUF` with nothing ready returns `EAGAIN`
 		// instead of parking the caller's thread. Waiting is explicit, through
 		// `wait`, and always bounded.
-		let file = std::fs::OpenOptions::new()
-			.read(true)
-			.write(true)
-			.custom_flags(libc::O_NONBLOCK)
-			.open(path)
-			.map_err(|err| Error::codec(anyhow::anyhow!("{}: open: {err}", path.display())))?;
+		let jetson = nv::NODES.iter().any(|node| Path::new(node) == path);
+		let node = match (jetson, nv::lib()) {
+			(true, Some(lib)) => nv::Fd::open(lib, path, libc::O_RDWR | libc::O_NONBLOCK).map(Node::Jetson),
+			// Without the library the node is a stand-in for `/dev/null`, which answers no ioctl.
+			(true, None) => Err(std::io::Error::new(
+				std::io::ErrorKind::Unsupported,
+				"libnvv4l2 is not loaded",
+			)),
+			(false, _) => std::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(path)
+				.map(Node::Kernel),
+		}
+		.map_err(|err| Error::codec(anyhow::anyhow!("{}: open: {err}", path.display())))?;
 
 		let device = Self {
-			file,
+			node,
 			path: path.to_path_buf(),
 		};
 
@@ -282,6 +315,11 @@ impl Device {
 		Ok(())
 	}
 
+	/// Whether `libnvv4l2` drives this node, whose decoded pictures are block-linear.
+	pub(crate) fn jetson(&self) -> bool {
+		matches!(self.node, Node::Jetson(_))
+	}
+
 	/// The node path, for logs.
 	pub(crate) fn path(&self) -> &Path {
 		&self.path
@@ -293,9 +331,76 @@ impl Device {
 	///
 	/// `arg` must be the struct type `request` was defined for.
 	unsafe fn ioctl<T>(&self, request: vidioc::_IOC_TYPE, arg: &mut T) -> std::io::Result<()> {
+		let arg = (arg as *mut T).cast();
 		// SAFETY: the caller guarantees `arg` matches `request`, and the pointer
-		// stays valid for the call, which is the only thing the kernel needs.
-		unsafe { kodecs_v4l::v4l2::ioctl(self.file.as_raw_fd(), request, (arg as *mut T).cast()) }
+		// stays valid for the call, which is the only thing the driver needs.
+		match &self.node {
+			Node::Kernel(file) => unsafe { kodecs_v4l::v4l2::ioctl(file.as_raw_fd(), request, arg) },
+			#[allow(clippy::unnecessary_cast, reason = "`_IOC_TYPE` is `c_int` on musl")]
+			Node::Jetson(fd) => unsafe { fd.ioctl(request as std::ffi::c_ulong, arg) },
+		}
+	}
+
+	/// Map `len` bytes of plane `plane` of buffer `index` on `dir`, which `QUERYBUF` reported at
+	/// `offset`.
+	///
+	/// A Jetson node's buffers are not mapped through the node: `libnvv4l2` exports each plane as
+	/// a DMA-BUF, and that descriptor is what maps, at the same offset.
+	///
+	/// # Safety
+	///
+	/// `offset` and `len` must be what `VIDIOC_QUERYBUF` reported for that plane.
+	unsafe fn mmap(&self, dir: Dir, index: u32, plane: u32, len: usize, offset: u32) -> std::io::Result<Mapping> {
+		let dmabuf = match &self.node {
+			Node::Kernel(_) => None,
+			Node::Jetson(_) => {
+				let mut export = v4l2_exportbuffer::zeroed();
+				export.type_ = dir.buf_type();
+				export.index = index;
+				export.plane = plane;
+				export.flags = (libc::O_CLOEXEC | libc::O_RDWR) as u32;
+				// SAFETY: `VIDIOC_EXPBUF` takes a `v4l2_exportbuffer`.
+				unsafe { self.ioctl(vidioc::VIDIOC_EXPBUF, &mut export) }?;
+				// The descriptor is the library's own, the same one on every export of the plane,
+				// so it is borrowed for as long as the buffers live and never closed here.
+				Some(export.fd)
+			}
+		};
+		let fd = match (&dmabuf, &self.node) {
+			(Some(dmabuf), _) => *dmabuf,
+			(None, Node::Kernel(file)) => file.as_raw_fd(),
+			(None, Node::Jetson(_)) => unreachable!("a Jetson plane maps through its DMA-BUF"),
+		};
+		let prot = libc::PROT_READ | libc::PROT_WRITE;
+		// SAFETY: the caller's contract, against the descriptor that owns the plane.
+		let ptr = unsafe {
+			kodecs_v4l::v4l2::mmap(
+				std::ptr::null_mut(),
+				len,
+				prot,
+				libc::MAP_SHARED,
+				fd,
+				offset as libc::off_t,
+			)
+		}?;
+		let ptr =
+			NonNull::new(ptr.cast::<u8>()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+		Ok(Mapping { ptr, len, dmabuf })
+	}
+
+	/// Set control `id` through `VIDIOC_S_EXT_CTRLS`, the only way `libnvv4l2` takes one: it
+	/// refuses `VIDIOC_S_CTRL`, though it answers `VIDIOC_G_CTRL`.
+	fn set_ext_control(&self, id: u32, value: i32) -> std::io::Result<()> {
+		let mut control = v4l2_ext_control::zeroed();
+		control.id = id;
+		control.__bindgen_anon_1.value = value;
+		let mut controls = v4l2_ext_controls::zeroed();
+		controls.__bindgen_anon_1.ctrl_class = id & 0xffff_0000;
+		controls.count = 1;
+		controls.controls = &mut control;
+		// SAFETY: `VIDIOC_S_EXT_CTRLS` takes a `v4l2_ext_controls`, whose one control lives for
+		// the call.
+		unsafe { self.ioctl(vidioc::VIDIOC_S_EXT_CTRLS, &mut controls) }
 	}
 
 	/// Wrap an ioctl failure with the node and the operation that failed.
@@ -446,12 +551,23 @@ impl Device {
 		selection.type_ = dir.buf_type();
 		selection.target = V4L2_SEL_TGT_COMPOSE;
 		// SAFETY: `VIDIOC_G_SELECTION` takes a `v4l2_selection`.
-		unsafe { self.ioctl(vidioc::VIDIOC_G_SELECTION, &mut selection) }.ok()?;
+		let r = match unsafe { self.ioctl(vidioc::VIDIOC_G_SELECTION, &mut selection) } {
+			Ok(()) => selection.r,
+			// `libnvv4l2` reports the visible rectangle only through the older `G_CROP`.
+			Err(_) if matches!(self.node, Node::Jetson(_)) => {
+				let mut crop = v4l2_crop::zeroed();
+				crop.type_ = dir.buf_type();
+				// SAFETY: `VIDIOC_G_CROP` takes a `v4l2_crop`.
+				unsafe { self.ioctl(vidioc::VIDIOC_G_CROP, &mut crop) }.ok()?;
+				crop.c
+			}
+			Err(_) => return None,
+		};
 
 		let rect = Rect {
-			left: selection.r.left.max(0) as u32,
-			top: selection.r.top.max(0) as u32,
-			size: Size::new(selection.r.width, selection.r.height),
+			left: r.left.max(0) as u32,
+			top: r.top.max(0) as u32,
+			size: Size::new(r.width, r.height),
 		};
 		match rect.size.width == 0 || rect.size.height == 0 {
 			true => None,
@@ -545,6 +661,11 @@ impl Device {
 
 	/// Set a codec control, failing if the driver rejects it.
 	pub(crate) fn set_control(&self, id: u32, value: i32) -> Result<(), Error> {
+		if let Node::Jetson(_) = self.node {
+			return self
+				.set_ext_control(id, value)
+				.map_err(|err| self.err(format_args!("S_EXT_CTRLS {id:#x} = {value}"), err));
+		}
 		let mut control = v4l2_control { id, value };
 		// SAFETY: `VIDIOC_S_CTRL` takes a `v4l2_control`.
 		unsafe { self.ioctl(vidioc::VIDIOC_S_CTRL, &mut control) }
@@ -631,8 +752,22 @@ impl Device {
 	/// speed until its own deadline instead of parking. So the wait is finished
 	/// by sleeping, which is what the caller asked for either way.
 	pub(crate) fn wait(&self, timeout: Duration) {
+		let file = match &self.node {
+			Node::Kernel(file) => file,
+			// `libnvv4l2` keeps its queues in userspace, and the descriptor under them is the
+			// placeholder node, which polls ready at once. So the wait is a short sleep, which costs
+			// a loop when nothing is ready yet rather than a spin.
+			Node::Jetson(_) => {
+				#[expect(
+					clippy::disallowed_methods,
+					reason = "the device thread runs outside any runtime, so it blocks on the host clock"
+				)]
+				std::thread::sleep(timeout.min(JETSON_WAIT));
+				return;
+			}
+		};
 		let mut event = libc::pollfd {
-			fd: self.file.as_raw_fd(),
+			fd: file.as_raw_fd(),
 			events: libc::POLLIN | libc::POLLOUT | libc::POLLPRI,
 			revents: 0,
 		};
@@ -650,10 +785,28 @@ impl Device {
 	}
 }
 
+impl Drop for Device {
+	fn drop(&mut self) {
+		// `libnvv4l2`'s close joins its codec thread, which waits for as long as a queue streams, so
+		// a node dropped with its queues running would never close. Stopping one that never
+		// started fails harmlessly.
+		if self.jetson() {
+			for dir in [Dir::Output, Dir::Capture] {
+				let _ = self.stream(dir, false);
+			}
+		}
+	}
+}
+
+/// The longest [`Device::wait`] parks on a Jetson node, which cannot be polled.
+const JETSON_WAIT: Duration = Duration::from_millis(2);
+
 /// One mmap'd plane of one buffer.
 struct Mapping {
 	ptr: NonNull<u8>,
 	len: usize,
+	/// The DMA-BUF a Jetson plane is mapped through, which `libnvv4l2` owns.
+	dmabuf: Option<RawFd>,
 }
 
 // SAFETY: a mapping is only reached through `&Queue` / `&mut Queue`, and a queue
@@ -705,29 +858,17 @@ impl Queue {
 				.map_err(|err| device.err(format_args!("QUERYBUF {index}"), err))?;
 
 			let mut mappings = Vec::with_capacity(format.planes.len());
-			for plane in &planes[..format.planes.len()] {
+			for (number, plane) in planes[..format.planes.len()].iter().enumerate() {
 				let len = plane.length as usize;
 				// SAFETY: the offset is the cookie `QUERYBUF` just handed back for
 				// this plane, on an mmap queue, so `m` holds `mem_offset`. The length
 				// is the one it reported alongside.
-				let ptr = unsafe {
-					kodecs_v4l::v4l2::mmap(
-						std::ptr::null_mut(),
-						len,
-						libc::PROT_READ | libc::PROT_WRITE,
-						libc::MAP_SHARED,
-						device.file.as_raw_fd(),
-						plane.m.mem_offset as libc::off_t,
-					)
-				}
-				.map_err(|err| device.err(format_args!("mmap buffer {index}"), err))?;
-
-				let ptr = NonNull::new(ptr.cast::<u8>())
-					.ok_or_else(|| device.err("mmap", std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
+				let mapping = unsafe { device.mmap(dir, index, number as u32, len, plane.m.mem_offset) }
+					.map_err(|err| device.err(format_args!("mmap buffer {index}"), err))?;
 				// SAFETY: `mmap` just returned this region for `len` bytes and
 				// nothing else has a pointer into it yet.
-				unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, len) };
-				mappings.push(Mapping { ptr, len });
+				unsafe { std::ptr::write_bytes(mapping.ptr.as_ptr(), 0, len) };
+				mappings.push(mapping);
 			}
 			buffers.push(mappings);
 		}
@@ -767,6 +908,11 @@ impl Queue {
 
 	/// One plane of a dequeued buffer from where its payload starts, which a
 	/// driver that puts a header on the plane reports through `data_offset`.
+	/// The DMA-BUF a Jetson node's plane maps through, which is how the hardware names it.
+	fn dmabuf(&self, index: u32, plane: usize) -> Option<RawFd> {
+		self.buffers.get(index as usize)?.get(plane)?.dmabuf
+	}
+
 	pub(crate) fn payload(&self, buffer: &Dequeued, plane: usize) -> &[u8] {
 		let mapping = self.plane(buffer.index, plane);
 		&mapping[(buffer.data_offset[plane] as usize).min(mapping.len())..]
@@ -843,6 +989,9 @@ impl Queue {
 			return match err.kind() {
 				// Nothing ready, which on a non-blocking fd is the answer rather than
 				// a failure.
+				// `libnvv4l2` answers a dequeue past the last buffer this way too, with
+				// `V4L2_BUF_FLAG_LAST` left in the flags; the kernel leaves them zeroed.
+				std::io::ErrorKind::WouldBlock if buffer.flags & V4L2_BUF_FLAG_LAST != 0 => Ok(Dequeue::Ended),
 				std::io::ErrorKind::WouldBlock => Ok(Dequeue::Empty),
 				// `EPIPE`, which is what the kernel answers a dequeue past the buffer
 				// flagged `V4L2_BUF_FLAG_LAST` with. Not an error: it says the drain
@@ -1240,6 +1389,64 @@ impl Planes {
 		}
 
 		I420::new(self.size, data)
+	}
+}
+
+/// Reads a Jetson decoder's pictures, which are block-linear: the CPU cannot address the tiles,
+/// so each picture is first copied into a pitch-linear NV12 surface by the VIC through
+/// `NvBufSurfTransform`, and the visible rectangle read out of that.
+pub(crate) struct Linear {
+	converter: nvbuf::Converter,
+	visible: Rect,
+}
+
+impl Linear {
+	/// A reader for `format`'s pictures on `device`, or `None` for a node whose pictures the CPU
+	/// reads in place.
+	pub(crate) fn new(device: &Device, format: &Format, visible: Rect) -> Result<Option<Self>, Error> {
+		if !device.jetson() {
+			return Ok(None);
+		}
+		let lib = nvbuf::lib().ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"{}: block-linear pictures need libnvbufsurface and libnvbufsurftransform",
+				device.path().display()
+			))
+		})?;
+		let converter = nvbuf::Converter::new(lib, format.size).map_err(|err| device.err("NvBufSurfaceCreate", err))?;
+		Ok(Some(Self { converter, visible }))
+	}
+
+	/// Read the visible picture out of `buffer`.
+	pub(crate) fn read(&mut self, queue: &Queue, buffer: &Dequeued) -> Result<I420, Error> {
+		let fd = queue
+			.dmabuf(buffer.index, 0)
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("a Jetson picture with no DMA-BUF")))?;
+		let pitch = self
+			.converter
+			.convert(fd)
+			.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}")))?;
+		let Rect { left, top, size } = self.visible;
+		let (left, top) = (left as usize & !1, top as usize & !1);
+		let (width, height) = (size.width as usize, size.height as usize);
+		let (chroma_width, chroma_rows) = (width / 2, height / 2);
+
+		let mut data = vec![0u8; I420::len(size)?];
+		let (luma, chroma) = data.split_at_mut(width * height);
+		let (u, v) = chroma.split_at_mut(chroma_width * chroma_rows);
+		let y = Component {
+			plane: 0,
+			offset: top * pitch.y_stride + left,
+			stride: pitch.y_stride,
+		};
+		let uv = Component {
+			plane: 1,
+			offset: top / 2 * pitch.uv_stride + left,
+			stride: pitch.uv_stride,
+		};
+		gather(luma, pitch.y, y, width, height)?;
+		deinterleave(u, v, pitch.uv, uv, chroma_width, chroma_rows)?;
+		I420::new(size, data)
 	}
 }
 
