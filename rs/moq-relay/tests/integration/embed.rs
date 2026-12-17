@@ -417,10 +417,14 @@ async fn webrtc_feed(mut config: Config) {
 	let running = tokio::spawn(relay.run());
 
 	// Enough sources that a reuseport group's 4-tuple hash spreads them over every member.
+	// Each peer connects to the QUIC port so the kernel drops datagrams from any other
+	// source: parallel tests' QUIC endpoints keep sending to loopback ports their closed
+	// clients freed, and one of those can be the ephemeral port a peer just bound.
 	let mut peers = Vec::new();
 	for i in 0..16u8 {
 		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
-		peer.send_to(&[0x16, 0xfe, 0xfd, i], quic).await.expect("send DTLS");
+		peer.connect(quic).await.expect("connect peer");
+		peer.send(&[0x16, 0xfe, 0xfd, i]).await.expect("send DTLS");
 		peers.push(peer);
 	}
 	let mut seen = std::collections::HashSet::new();
@@ -435,6 +439,12 @@ async fn webrtc_feed(mut config: Config) {
 	.expect("every peer's datagram reached the feed");
 
 	let peer = &peers[0];
+	// A stray short-header QUIC packet from another loopback endpoint must not reach the peer.
+	let stray = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind stray");
+	stray
+		.send_to(&[0x4d; 32], peer.local_addr().expect("peer addr"))
+		.await
+		.expect("send stray");
 	feed.send(&moq_tokio::quic::demux::Transmit {
 		destination: peer.local_addr().expect("peer addr"),
 		ecn: None,
@@ -444,12 +454,12 @@ async fn webrtc_feed(mut config: Config) {
 	})
 	.await
 	.expect("send reply");
-	let mut buf = [0; 16];
+	let mut buf = [0; 1500];
 	let (len, from) = kio::clock::timeout(TIMEOUT, peer.recv_from(&mut buf))
 		.await
 		.expect("reply arrived")
 		.expect("recv reply");
-	assert_eq!(&buf[..len], b"reply");
+	assert_eq!(&buf[..len], b"reply", "{len}-byte datagram from {from}");
 	assert_eq!(from.port(), quic.port());
 
 	stop(trigger, running).await;
