@@ -20,7 +20,10 @@ class NoticesTest(unittest.TestCase):
     def run_notices(self, *args, root=ROOT):
         return subprocess.run(
             # On PATH: Windows' CreateProcess finds System32's WSL bash.exe first.
-            [shutil.which("bash"), root / "sh/notices.sh", *args], capture_output=True, encoding="utf-8", check=False
+            [shutil.which("bash"), root / "sh/notices.sh", *args],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
         )
 
     def generate(self, *args, root=ROOT):
