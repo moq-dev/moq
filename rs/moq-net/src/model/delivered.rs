@@ -337,6 +337,16 @@ impl Delivered {
 		}
 	}
 
+	/// Count every key below `floor` as handed out and judged, as an ordered read handing out
+	/// `floor` passes them: it never goes back, so no range added later owes one again.
+	pub fn pass_below(&mut self, floor: u64) {
+		if floor == 0 {
+			return;
+		}
+		self.forget_below(floor);
+		self.unjudged.remove(0..floor);
+	}
+
 	/// Count every key below `floor` as handed out.
 	pub fn forget_below(&mut self, floor: u64) {
 		let Some(below) = floor.checked_sub(1) else {

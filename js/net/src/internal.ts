@@ -1213,6 +1213,8 @@ interface Hooks {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/** Create group `key` as a fill brings it: fetched, so it sets no live edge. Assigned by `track.ts`. */
+	createFetched: (producer: Producer, key: bigint) => GroupProducer;
 	/**
 	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
 	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither

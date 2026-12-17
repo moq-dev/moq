@@ -4690,6 +4690,14 @@ impl Handle {
 		Some(self.consumer(state))
 	}
 
+	/// Create a consumer that counts as a reader only while it lives: unlike [`Self::consume`],
+	/// it marks the group held only once [`Consumer::hold`] says it was handed out, so a cursor
+	/// that parks and drops it first leaves the group owed to the cursors that admit it.
+	pub(crate) fn peek(&self) -> Consumer {
+		let state = self.state.consume();
+		self.consumer(state)
+	}
+
 	/// Mark the group held by a reader that already counts, so its readers all leaving means
 	/// nobody is owed the rest.
 	fn hold(&self) {
@@ -5830,6 +5838,11 @@ impl Consumer {
 	/// Whether expiry can still discard content or unblock a group that may grow.
 	fn expiry_pending(&self) -> bool {
 		self.cursor.expiry_pending()
+	}
+
+	/// Mark the group held, as [`Handle::consume`] does, once a [`Handle::peek`] is handed out.
+	pub(crate) fn hold(&self) {
+		self.cursor.state.read().held.store(true, Ordering::Relaxed);
 	}
 
 	/// Mark the group as still being read, so a slow batch drain does not expire it.

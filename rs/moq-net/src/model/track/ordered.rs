@@ -324,6 +324,9 @@ impl Ordered {
 						};
 						let below = span.start..span.end.min(key);
 						let item = self.take_gap(at, below, resume);
+						// The cursor hands out nothing below a group it handed out in key order, so
+						// any group read while one is held lies below it and goes out first.
+						debug_assert!(self.held.is_none(), "a group is held past {key}");
 						self.held = Some(Box::new(group));
 						Poll::Ready(Ok(Some(item)))
 					}
@@ -366,6 +369,8 @@ impl Ordered {
 			// finishing, whose end may rule a range out, so whatever changes after the judgment
 			// wakes it. A closed track skips the run, draining what it holds before its abort.
 			let mut failed = None;
+			// What the run came to short of a group: it parked, or the read ended.
+			let mut run = None;
 			if !self.inner.is_closed() {
 				let _ = group.poll_closed(waiter);
 				match self.inner.poll_group_in(scan, |_, lower| lower.key() < key, waiter) {
@@ -373,7 +378,8 @@ impl Ordered {
 						self.held = Some(group);
 						return Poll::Pending;
 					}
-					Poll::Pending | Poll::Ready(Ok(None)) => {}
+					Poll::Pending => run = Some(Poll::Pending),
+					Poll::Ready(Ok(None)) => run = Some(Poll::Ready(Ok(None))),
 					Poll::Ready(Ok(Some(lower))) => {
 						self.held = Some(group);
 						self.inner.settle(lower.start);
@@ -383,6 +389,11 @@ impl Ordered {
 					// cover goes out first, and the next read runs into the failure again.
 					Poll::Ready(Err(err)) => failed = Some(err),
 				}
+			}
+			// Registered before the judgment: a closed track's read may end waiting for the ranges
+			// to widen, and nothing else wakes it.
+			if self.inner.is_closed() {
+				let _ = self.inner.preferences().poll_ref(waiter, |_| Poll::<()>::Pending);
 			}
 			match self.inner.held(key, group.end()) {
 				Held::Keep => return Poll::Ready(Ok(Some(*group))),
@@ -394,8 +405,36 @@ impl Ordered {
 					return failed.map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 				}
 				// A range moved off it with nothing in range above waits for the range to widen
-				// again, and the read waits or ends as it does for capped ranges.
-				Held::Wait => self.held = Some(group),
+				// again, and the read waits or ends as it does for capped ranges, taking no group past
+				// it: the run, capped at it, saw the read park or end. A closed track skipped the run,
+				// so it runs capped now: a group below goes first, and a group past it, refused, stays
+				// unread while the read ends as the track did, keeping this one for a widening.
+				Held::Wait => {
+					self.held = Some(group);
+					if let Some(err) = failed {
+						return Poll::Ready(Err(err));
+					}
+					if let Some(run) = run {
+						return run;
+					}
+					let mut refused = false;
+					let read = self.inner.poll_group_in(
+						scan,
+						|_, lower| {
+							refused = lower.key() >= key;
+							!refused
+						},
+						waiter,
+					);
+					return match read {
+						Poll::Ready(Ok(Some(lower))) => {
+							self.inner.settle(lower.start);
+							Poll::Ready(Ok(Some(lower)))
+						}
+						Poll::Pending if refused => self.inner.poll_closed_end(),
+						read => read,
+					};
+				}
 				Held::Pass => {}
 				// Kept, so the ranges changing again judges it afresh.
 				Held::Refused(err) => {

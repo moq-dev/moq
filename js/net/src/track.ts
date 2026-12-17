@@ -2294,6 +2294,7 @@ export class Producer {
 		hooks.hasScopedDrops = (producer) => scopedDrops(producer).length > 0;
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
+		hooks.createFetched = (producer, key) => producer.#createGroup(key, 0, { fetched: true });
 		hooks.createGroup = (producer, frame) => producer.#create(frame);
 		hooks.appendEmpty = (producer, start) => producer.#appendAt(producer.#keyOf(start));
 		hooks.supersedeStale = (producer) => {
@@ -5126,7 +5127,7 @@ export class Subscriber {
 	// expecting what is past its budget, so only the gaps within it cost memory.
 	#handOut(key: bigint, ordered: boolean): void {
 		const floor = this.#delivered.runEnd(0n) ?? 0n;
-		if (ordered) this.#delivered.forgetBelow(key);
+		if (ordered) this.#delivered.passBelow(key);
 		this.#delivered.add(key);
 		if (this.#skipped.size) {
 			this.#skipped.set(ordered ? 0n : key, key + 1n);
@@ -7655,7 +7656,9 @@ export class Subscriber {
 	}
 
 	/**
-	 * Receive every group on this track exactly once, as it becomes available.
+	 * Receive every group on this track once, as it becomes available. Once holds while the ranges
+	 * hold the group throughout: ranges {@link update} replaced off a group may forget it, so ranges
+	 * holding it again may hand it out again, as a new subscription would.
 	 *
 	 * Groups may arrive out of order or with gaps due to network conditions; unlike
 	 * {@link Ordered.nextGroup}, one that arrives after a newer group was already returned
@@ -7667,7 +7670,7 @@ export class Subscriber {
 	 * read whose {@link Subscription.ranges} all end, once every group in them was handed out,
 	 * dropped, skipped as stale, or will never arrive, while the track goes on, as in Rust;
 	 * later reads return `undefined` immediately too, and widening the ranges with {@link update}
-	 * reads on without replaying groups already returned.
+	 * reads on without replaying groups returned while the ranges held them throughout.
 	 * A group a live range reached whose presentation time is further behind the live edge than
 	 * that range's {@link Live.max} is skipped. The default subscription's zero takes the live edge.
 	 * Widening the budget retries up to 4,096 runs of groups skipped as stale, even after eviction.
@@ -8400,6 +8403,9 @@ export class Subscriber {
 					// What lies above the group, or above the run when it ends before it, waits.
 					const resume = lowest.span.end <= key ? lowest.span.end : key + 1n;
 					const below = { start: lowest.span.start, end: min(lowest.span.end, key) };
+					// The cursor hands out nothing below a group it handed out in key order, so any group
+					// read while one is held lies below it and goes out first.
+					if (items.held) throw new Error(`a group is held past ${key}`);
 					items.held = read.group;
 					return this.#takeGap(items, lowest.index, below, resume);
 				}
@@ -8458,6 +8464,8 @@ export class Subscriber {
 			// the run meets waits for the judgment: a group the ranges cover goes out first, and the
 			// next read runs into it again. Mirrors the Rust `Ordered::read`.
 			let failed: Recv | undefined;
+			// What the run came to short of a group: it parked, or the read ended.
+			let run: Recv | undefined;
 			if (this.#state.closed.peek() === undefined) {
 				const read = this.#tryNextGroup(held.start);
 				if (read.kind === "group") {
@@ -8466,6 +8474,7 @@ export class Subscriber {
 					return read;
 				}
 				if (read.kind === "error") failed = read;
+				else run = read;
 			}
 			// Settled, so a range the groups or an upstream answer placed since counts where it placed.
 			// A refusal fails every read until the ranges change, this one included, keeping the group
@@ -8488,13 +8497,24 @@ export class Subscriber {
 				return failed ?? { kind: "idle" };
 			}
 			// The bounds moved off it. With nothing the placed ranges cover above, it waits for them to
-			// widen again, still polling the cursor so the read sees the track or itself end; otherwise the
-			// read passes it. Mirrors the Rust `Subscriber::held`.
+			// widen again, the read waiting or ending as the run capped at it saw, so it takes no group
+			// past it; otherwise the read passes it. A closed track skipped the run, so it runs capped
+			// now: a group below goes first, and a group past it, refused, stays buffered while the read
+			// ends as the track did, keeping this one for a widening. Mirrors the Rust `Ordered::read`
+			// and `Subscriber::held`.
 			if (this.#placedIn(held.start, UNBOUNDED).length === 0) {
-				const read = failed ?? this.#tryNextGroup();
-				// A clean end keeps it, as the buffer keeps a group past the cap, for a raise to read.
-				if (read.kind === "error") held.close();
-				else items.held = held;
+				let read = failed ?? run ?? this.#tryNextGroup(held.start);
+				if (read.kind === "group") {
+					items.held = held;
+					this.#settled(read.group.start, read.group.start + 1n);
+					return read;
+				}
+				if (read.kind === "idle" && run === undefined) {
+					const closed = this.#state.closed.peek();
+					read = closed instanceof Error ? { kind: "error", error: closed } : this.#done();
+				}
+				// Either end keeps it, as the buffer keeps a group past the cap, for a widening to read.
+				items.held = held;
 				return read.kind === "done" || read.kind === "error" ? read : { kind: "idle" };
 			}
 			held.close();
@@ -8595,7 +8615,7 @@ export class Subscriber {
 			}
 		}
 		const floor = this.#delivered.runEnd(0n) ?? 0n;
-		this.#delivered.forgetBelow(end);
+		this.#delivered.passBelow(end);
 		const forgot = this.#delivered.runEnd(0n) ?? 0n;
 		if (forgot > floor) this.#stoppedReading(floor, forgot);
 		if (!this.#resume) this.#nextKey = max(this.#nextKey, end);
@@ -8613,7 +8633,7 @@ export class Subscriber {
 		// below its end is handed out after it, whether it lands late here or on a resumed
 		// reader's copy, and a fill no longer owes it there.
 		const floor = this.#delivered.runEnd(0n) ?? 0n;
-		this.#delivered.forgetBelow(given.end);
+		this.#delivered.passBelow(given.end);
 		const forgot = this.#delivered.runEnd(0n) ?? 0n;
 		if (forgot > floor) this.#stoppedReading(floor, forgot);
 		if (!this.#resume) this.#nextKey = max(this.#nextKey, given.end);
@@ -8968,15 +8988,15 @@ export class Subscriber {
 		for (let index = 0; ; ) {
 			const group = groups[index];
 			if (!group || (cursor.end !== undefined && group.start >= cursor.end)) break;
-			// Refused: it stays next, unjudged, so nothing behind it is passed either, not even as
-			// stale or headless.
-			if (admit !== undefined && group.start >= admit) return { kind: "idle" };
 			// Out of range for now, but kept until the cursor passes it: an anchor still
 			// resolving, or an update widening the ranges, may take it in.
 			if (!this.#window.contains(group.start)) {
 				index++;
 				continue;
 			}
+			// Refused: it stays next, unjudged, so nothing behind it is passed either, not even as
+			// stale or headless. Judged after the ranges, as the Rust peek is.
+			if (admit !== undefined && group.start >= admit) return { kind: "idle" };
 			// Let go once past the max age with nothing to judge it, as #tryRecvGroup does: the cursor
 			// stays put, so the key reads as a miss a fill asks upstream. Letting it go already took
 			// its mirror out of this buffer in place, so the walk stays at `index`.
