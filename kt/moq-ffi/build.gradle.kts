@@ -58,7 +58,7 @@ if (androidEnabled) {
 // version must match the crate's, so it comes from the Cargo.lock that built libmoq_ffi.so.
 fun rustlsPlatformVerifierVersion(): String {
     val lock = providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.lock"))
-    return Regex("name = \"rustls-platform-verifier-android\"\nversion = \"([^\"]+)\"")
+    return Regex("name = \"rustls-platform-verifier-android\"\r?\nversion = \"([^\"]+)\"")
         .find(lock.asText.get())
         ?.groupValues
         ?.get(1) ?: error("rustls-platform-verifier-android not found in Cargo.lock")

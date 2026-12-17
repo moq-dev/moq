@@ -22,9 +22,10 @@ internal class MoqInitProvider : ContentProvider() {
             // UniFFI loads the library through JNA's dlopen, which binds no JNI methods.
             System.loadLibrary("moq_ffi")
             initAndroidTls(app)
-        } catch (e: UnsatisfiedLinkError) {
+        } catch (e: LinkageError) {
+            // No native library, or a class the init needs is missing.
             Log.w(TAG, "moq_ffi unavailable; TLS uses bundled roots", e)
-        } catch (e: RuntimeException) {
+        } catch (e: Exception) {
             Log.w(TAG, "platform TLS verifier init failed; TLS uses bundled roots", e)
         }
         return true
