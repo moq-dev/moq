@@ -23,6 +23,12 @@ contents:
     file_info:
       mode: 0755
 
+  # Binary redistributions must carry the notices of the third-party code it links.
+  - src: notices/moq-cli.txt
+    dst: /usr/share/doc/moq/THIRD-PARTY-NOTICES
+    file_info:
+      mode: 0644
+
 overrides:
   deb:
     replaces:

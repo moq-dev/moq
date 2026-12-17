@@ -74,7 +74,7 @@ class QueryTests(unittest.TestCase):
         for script in (
             "large-files.sh",
             "migrate.sh",
-            "opus-license.sh",
+            "notices.py",
             "text.sh",
         ):
             path = self.repo / "sh" / script

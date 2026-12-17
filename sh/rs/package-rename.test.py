@@ -44,7 +44,8 @@ class PackageRenameTest(unittest.TestCase):
                         metadata = subprocess.check_output([*rpm_query, "-qp", flag, rpm], text=True)
                         self.assertIn(expected, metadata.splitlines())
                     payload = subprocess.check_output([*rpm_query, "-qpl", rpm], text=True)
-                    self.assertEqual(payload.splitlines(), [f"/usr/bin/{name}"])
+                    notices = f"/usr/share/doc/{name}/THIRD-PARTY-NOTICES"
+                    self.assertEqual(sorted(payload.splitlines()), [f"/usr/bin/{name}", notices])
 
                     def field(config, key):
                         return subprocess.check_output(
@@ -73,12 +74,13 @@ class PackageRenameTest(unittest.TestCase):
                             ],
                             check=True,
                         )
-                        files = [p for p in destination.rglob("*") if p.is_file()]
+                        files = sorted(p for p in destination.rglob("*") if p.is_file())
                         if config == "transition":
                             self.assertEqual(files, [])
                         else:
-                            self.assertEqual(files, [destination / "usr/bin" / name])
+                            self.assertEqual(files, [destination / "usr/bin" / name, destination / notices[1:]])
                             self.assertEqual(files[0].read_bytes(), binary.read_bytes())
+                            self.assertEqual(files[1].read_bytes(), (ROOT / f"notices/{old}.txt").read_bytes())
 
 
 if __name__ == "__main__":

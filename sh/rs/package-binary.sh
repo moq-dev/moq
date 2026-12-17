@@ -153,6 +153,9 @@ if [[ -f "$CRATE_DIR/README.md" ]]; then
 fi
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
+# Binary redistributions must carry the notices of the third-party code it links;
+# sh/notices.py generates one per published crate.
+cp "$WORKSPACE_DIR/notices/$CRATE.txt" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 
 mkdir -p "$OUTPUT_DIR"
 if [[ "$BARE" == true ]]; then

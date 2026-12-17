@@ -96,6 +96,9 @@ trap 'rm -rf "$STAGING"' EXIT
 cp "$BIN_FILE" "$STAGING/$BIN.exe"
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$STAGING/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$STAGING/"
+# Binary redistributions must carry the notices of the third-party code it links;
+# sh/notices.py generates one per published crate.
+cp "$WORKSPACE_DIR/notices/$CRATE.txt" "$STAGING/THIRD-PARTY-NOTICES"
 if [[ -f "$CRATE_DIR/README.md" ]]; then
     cp "$CRATE_DIR/README.md" "$STAGING/"
 fi

@@ -30,7 +30,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#11999](https://github.com/moq-dev/moq/issues/11999)
-
-## Related
-
-- [Native artifacts ship every linked dependency's license notice](/quest/0.22.0/third-party-notices.md) - supersedes hand-kept per-crate license copies once generated notices land

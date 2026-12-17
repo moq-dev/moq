@@ -81,11 +81,11 @@ rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 
-# The native libs link Opus (kodecs-opus), whose BSD notice binary
-# redistributions must carry: ship it in the JAR's and the AAR's META-INF.
+# Binary redistributions must carry the notices of the third-party code the native
+# libs link: ship them in the JAR's and the AAR's META-INF.
 for dir in jvmMain androidMain; do
     mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
-    cp "$KT_DIR/../LICENSE-OPUS" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/LICENSE-OPUS"
+    cp "$KT_DIR/../notices/moq-ffi.txt" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/THIRD-PARTY-NOTICES"
 done
 
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2

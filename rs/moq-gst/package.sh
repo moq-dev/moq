@@ -142,12 +142,15 @@ case "$PACKAGER" in
 esac
 
 mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 
 echo ">> Running nfpm ($PACKAGER)..."
 export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR
-export LICENSE_OPUS="$WORKSPACE_DIR/LICENSE-OPUS"
-"$WORKSPACE_DIR/sh/rs/package-nfpm.sh" \
-    "$WORKSPACE_DIR/packaging/moq-gst/nfpm.yaml" "$PACKAGER" "$OUTPUT_DIR/"
+# nfpm.yaml's paths are relative to the workspace root.
+(
+    cd "$WORKSPACE_DIR"
+    sh/rs/package-nfpm.sh packaging/moq-gst/nfpm.yaml "$PACKAGER" "$OUTPUT_DIR/"
+)
 
 echo ">> Done. Artifacts in: $OUTPUT_DIR"
 ls -1 "$OUTPUT_DIR"
