@@ -5059,3 +5059,173 @@ async fn truncated_cc_data_keeps_media_flowing() {
 		assert_eq!(frames, 3, "passthrough {passthrough}");
 	}
 }
+
+/// An unwrapped AV1 track whose av1C carries `config_obus`.
+fn av1_init(config_obus: &[u8]) -> bytes::Bytes {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
+	config.coded_width = Some(640);
+	config.coded_height = Some(480);
+	let mut trak = super::synthesize_video_trak(1, 90_000, &config, None).unwrap();
+	let [mp4_atom::Codec::Av01(av01)] = trak.mdia.minf.stbl.stsd.codecs.as_mut_slice() else {
+		panic!("an av01 sample entry");
+	};
+	av01.av1c.config_obus = config_obus.to_vec();
+	let trex = mp4_atom::Trex {
+		track_id: 1,
+		default_sample_description_index: 1,
+		..Default::default()
+	};
+	super::encode_init(None, vec![trak], vec![trex]).unwrap()
+}
+
+/// AV1 temporal units cut from [`RESIZED_KEY`](crate::codec::av1::fixtures::RESIZED_KEY) and
+/// [`MODELLED_KEY`](crate::codec::av1::fixtures::MODELLED_KEY): a temporal delimiter, then each
+/// encode's sequence header and key frame.
+struct Av1Units {
+	delimiter: &'static [u8],
+	headers: [&'static [u8]; 2],
+	frames: [&'static [u8]; 2],
+}
+
+const AV1_UNITS: Av1Units = {
+	use crate::codec::av1::fixtures::{MODELLED_KEY, RESIZED_KEY};
+	let (delimiter, resized) = RESIZED_KEY.split_at(2);
+	let (resized_header, resized_frame) = resized.split_at(13);
+	let (modelled_header, modelled_frame) = MODELLED_KEY.split_at(2).1.split_at(34);
+	Av1Units {
+		delimiter,
+		headers: [resized_header, modelled_header],
+		frames: [resized_frame, modelled_frame],
+	}
+};
+
+/// Each AV1 sample, `(sync, payload)`, a fragment per sync sample, imported in reads of `read`
+/// bytes; returns every frame published, `(keyframe, payload)`.
+async fn av1_import(config_obus: &[u8], samples: &[(bool, Vec<u8>)], read: usize) -> Vec<(bool, bytes::Bytes)> {
+	const NON_SYNC: u32 = 0x0001_0000;
+	const TICK: u64 = 3000;
+	let mut input = av1_init(config_obus).to_vec();
+	let mut fragment = Vec::new();
+	for (index, (sync, payload)) in samples.iter().enumerate() {
+		fragment.push((0, if *sync { 0 } else { NON_SYNC }, payload.as_slice()));
+		if samples.get(index + 1).is_none_or(|(sync, _)| *sync) {
+			let dts = (index + 1 - fragment.len()) as u64 * TICK;
+			input.extend(payload_fragment(dts, TICK, &fragment));
+			fragment.clear();
+		}
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	for chunk in input.chunks(read) {
+		importer.decode(chunk).unwrap();
+	}
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().expect("a video rendition");
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video));
+	let mut frames = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		frames.push((frame.keyframe, frame.payload));
+	}
+	frames
+}
+
+/// A source sending its sequence header once, in the av1C, the first keyframe, or both, publishes
+/// every group with exactly one leading header, after any temporal delimiter. A new header in band
+/// starts a coded sequence that later groups get instead.
+#[tokio::test(start_paused = true)]
+async fn av1_groups_each_lead_with_a_sequence_header() {
+	let Av1Units {
+		delimiter,
+		headers: [first, second],
+		frames: [frame, other],
+	} = AV1_UNITS;
+	let unit = |parts: &[&[u8]]| parts.concat();
+	let samples = [
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[delimiter, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[frame])),
+		(true, unit(&[delimiter, second, other])),
+		(true, unit(&[delimiter, other])),
+	];
+	let expected = [
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[first, frame])),
+		(true, unit(&[delimiter, second, other])),
+		(true, unit(&[delimiter, second, other])),
+	];
+	// The av1C holds the header, or leaves it to the first keyframe.
+	for config_obus in [first, &[][..]] {
+		let published = av1_import(config_obus, &samples, usize::MAX).await;
+		let published: Vec<_> = published
+			.into_iter()
+			.map(|(key, payload)| (key, payload.to_vec()))
+			.collect();
+		assert_eq!(published, expected, "config OBUs {config_obus:02x?}");
+	}
+
+	// With the av1C's header, a first keyframe without one gets it too.
+	let mut samples = samples;
+	samples[0].1 = unit(&[delimiter, frame]);
+	let published = av1_import(first, &samples, usize::MAX).await;
+	assert_eq!(
+		published[0],
+		(true, bytes::Bytes::from(unit(&[delimiter, first, frame])))
+	);
+}
+
+/// A source repeating its sequence header on every keyframe imports as it is.
+#[tokio::test(start_paused = true)]
+async fn av1_keyframes_carrying_a_header_publish_unchanged() {
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let keyframe = [delimiter, header, frame].concat();
+	let delta = [delimiter, frame].concat();
+	let samples = [
+		(true, keyframe.clone()),
+		(false, delta.clone()),
+		(true, keyframe.clone()),
+		(false, delta),
+		(true, keyframe),
+	];
+	let published = av1_import(header, &samples, usize::MAX).await;
+	let published: Vec<_> = published
+		.into_iter()
+		.map(|(key, payload)| (key, payload.to_vec()))
+		.collect();
+	assert_eq!(published, samples);
+}
+
+/// A sample whose leading OBUs arrive across reads publishes as it does whole.
+#[tokio::test(start_paused = true)]
+async fn av1_samples_split_across_reads_restore_the_same_header() {
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let samples = [
+		(true, [delimiter, header, frame].concat()),
+		(false, [delimiter, frame].concat()),
+		(true, [delimiter, frame].concat()),
+		(true, frame.to_vec()),
+	];
+	let whole = av1_import(&[], &samples, usize::MAX).await;
+	for read in [1, 2, 3, 7] {
+		assert_eq!(av1_import(&[], &samples, read).await, whole, "reads of {read}");
+	}
+}

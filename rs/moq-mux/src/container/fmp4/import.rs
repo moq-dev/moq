@@ -156,6 +156,9 @@ struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
 
 	/// The CEA-608 captions in an H.264 or H.265 track's SEI.
 	captions: Option<Box<Captioned>>,
+
+	/// An unwrapped AV1 track's sequence header, restored to each sync sample without one.
+	av1: Option<super::av1::Av1>,
 }
 
 /// Where a track's samples are published.
@@ -761,6 +764,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				Kind::Video => Captioned::new(trak, &self.catalog),
 				_ => None,
 			};
+			// A passthrough fragment keeps its init segment's av1C, which the decoder reads.
+			let av1 = match (&output, super::config::sample_entry(trak)?) {
+				(Output::Video(_), mp4_atom::Codec::Av01(av01)) => Some(super::av1::Av1::new(&av01.av1c.config_obus)),
+				_ => None,
+			};
 
 			self.tracks.insert(
 				track_id,
@@ -777,6 +785,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					span: None,
 					output,
 					captions,
+					av1,
 				},
 			);
 		}
@@ -1146,6 +1155,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				run,
 				placement,
 				fragment,
+				lead: BytesMut::new(),
 				writer: None,
 			});
 		}
@@ -1206,17 +1216,42 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							}
 						}
 						output => {
+							let mut bytes = &data[..count];
 							if pending.writer.is_none() {
-								if *sample_index == 0 {
-									pending.placement.new_segment = track.segment != Some(self.segment);
-								}
-								let (sample, opened) = open_sample(output, pending, *sample_index, track.timescale)?;
-								pending.writer = Some(sample);
-								if opened {
-									track.segment = Some(self.segment);
+								let sample = &pending.run.samples[*sample_index];
+								let staged = match &mut track.av1 {
+									Some(av1) if sample.sync => {
+										av1.stage(&mut pending.lead, &mut bytes, sample.range.len())
+									}
+									_ => Some(super::av1::Staged {
+										lead: Bytes::new(),
+										header: None,
+									}),
+								};
+								// An AV1 sync sample opens once its leading OBUs have arrived.
+								if let Some(staged) = staged {
+									if *sample_index == 0 {
+										pending.placement.new_segment = track.segment != Some(self.segment);
+									}
+									let (mut writer, opened) =
+										open_sample(output, pending, *sample_index, track.timescale, staged.added())?;
+									match &staged.header {
+										Some((at, header)) => {
+											writer.write(&staged.lead[..*at])?;
+											writer.write(header)?;
+											writer.write(&staged.lead[*at..])?;
+										}
+										None => writer.write(&staged.lead)?,
+									}
+									pending.writer = Some(writer);
+									if opened {
+										track.segment = Some(self.segment);
+									}
 								}
 							}
-							pending.writer.as_mut().expect("opened writer").write(&data[..count])?;
+							if let Some(writer) = &mut pending.writer {
+								writer.write(bytes)?;
+							}
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
@@ -1305,6 +1340,8 @@ struct PendingTrack {
 	run: Run,
 	placement: Placement,
 	fragment: Option<PendingFragment>,
+	/// The leading bytes of an AV1 sync sample, held until they show where its header goes.
+	lead: BytesMut,
 	writer: Option<Streamed>,
 }
 
@@ -1781,6 +1818,7 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 	pending: &PendingTrack,
 	index: usize,
 	timescale: moq_net::Timescale,
+	added: usize,
 ) -> Result<(Streamed, bool)> {
 	let kind = if matches!(output, Output::Video(_)) {
 		Kind::Video
@@ -1814,7 +1852,8 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 			payload: bytes::Bytes::new(),
 			keyframe,
 		};
-		let streamed = producer.open(frame, sample.range.len())?;
+		// A restored sequence header lengthens the sample.
+		let streamed = producer.open(frame, sample.range.len() + added)?;
 		Ok((streamed, keyframe))
 	}, _ => unreachable!("passthrough tracks write whole fragments"))
 }
