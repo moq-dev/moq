@@ -183,6 +183,11 @@ pub struct Config {
 }
 
 impl Config {
+	/// The interval [`set_fallback_interval`](Self::set_fallback_interval) set, if any.
+	pub fn fallback_interval(&self) -> Option<Duration> {
+		self.fallback_interval
+	}
+
 	/// Number segments on `interval` while the catalog declares no `sync.interval`.
 	///
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge

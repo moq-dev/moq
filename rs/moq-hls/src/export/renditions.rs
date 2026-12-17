@@ -717,12 +717,13 @@ impl Producer {
 	/// new advertised bitrate, since the publisher republishes the catalog every time its
 	/// measured bitrate, jitter, or framerate moves.
 	///
-	/// Renditions join the set only once the catalog declares `sync.interval`, which a
-	/// publisher measures over its first second or group when it knows no GOP, or the root watcher
-	/// fills in [`Config::set_fallback_interval`](super::Config::set_fallback_interval): without that grid
-	/// nothing numbers their segments, so none is listed or reported as [`Event::Added`]. The
-	/// interval is fixed for a broadcast identity; should it change anyway, every rendition is
-	/// rebuilt on the new grid.
+	/// Renditions join the set only once the catalog's `sync.interval` is known: declared, which a
+	/// publisher measures over its first second or group when it knows no GOP, or filled in by the
+	/// root watcher from [`Config::set_fallback_interval`](super::Config::set_fallback_interval).
+	/// Without that grid nothing numbers their segments, so none is listed or reported as
+	/// [`Event::Added`]. The interval is fixed for a broadcast identity; should the one passed here
+	/// change anyway, every rendition is rebuilt on the new grid (a root watcher with a fallback
+	/// keeps passing the grid it pinned instead). Returns whether it numbered a new rendition.
 	///
 	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
 	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
@@ -767,7 +768,6 @@ impl Producer {
 		}
 	}
 
-	/// Returns whether it numbered a new rendition on the catalog's interval.
 	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
 		let clock = catalog.sync.clock;
 		let interval = catalog.sync.interval;
