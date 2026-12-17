@@ -34,10 +34,10 @@ impl Staged {
 }
 
 impl Av1 {
-	/// Hold the sequence header in an `av1C`'s `configOBUs`, if there is one.
+	/// Hold the sequence header in an `av1C`'s `configOBUs`, if there is a whole one.
 	pub fn new(config_obus: &[u8]) -> Self {
 		Self {
-			held: find_sequence_header(config_obus).filter(|header| sized(header)),
+			held: find_sequence_header(config_obus).filter(|header| whole(header)),
 		}
 	}
 
@@ -57,7 +57,7 @@ impl Av1 {
 				}
 				Lead::Carries(range) => {
 					let header = &held[range];
-					if sized(header) {
+					if whole(header) {
 						self.held = Some(Bytes::copy_from_slice(header));
 					}
 					break None;
@@ -73,7 +73,22 @@ impl Av1 {
 	}
 }
 
-/// Whether an OBU states its size, so others can follow it.
-fn sized(obu: &[u8]) -> bool {
-	obu.first().is_some_and(|header| header & 0x02 != 0)
+/// Whether `obu` is one sequence header that states its size and holds every byte it declares, so
+/// it can go ahead of a sample's other OBUs.
+fn whole(obu: &[u8]) -> bool {
+	obu.first().is_some_and(|header| header & 0x02 != 0) && lead(obu, obu.len()) == Lead::Carries(0..obu.len())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Av1;
+
+	/// An av1C whose sequence header declares more bytes than it holds restores nothing.
+	#[test]
+	fn a_truncated_config_header_is_not_held() {
+		let header = &crate::codec::av1::fixtures::RESIZED_KEY[2..15];
+		assert_eq!(Av1::new(header).held.as_deref(), Some(header));
+		assert_eq!(Av1::new(&[0x0a, 0x7f, 0x00]).held, None);
+		assert_eq!(Av1::new(&header[..header.len() - 1]).held, None);
+	}
 }
