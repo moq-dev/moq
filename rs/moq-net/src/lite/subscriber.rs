@@ -5667,10 +5667,6 @@ struct Pipelined {
 	state: PipelinedState,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum PipelinedState {
 	Opening(Establish),
 	Open(SubStream),
