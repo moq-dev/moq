@@ -23,7 +23,8 @@ async function measure(config: Case) {
 
 // The benchmark launches Chromium with precise heap reporting and exposed GC.
 function heap() {
-	(globalThis as unknown as { gc(): void }).gc();
+	if (!globalThis.gc) throw new Error("launch Chromium with --js-flags=--expose-gc");
+	globalThis.gc();
 	return (performance as Performance & { memory: { usedJSHeapSize: number } }).memory.usedJSHeapSize;
 }
 
@@ -105,5 +106,8 @@ async function burst({ shape, prefixes, readers, sampleHeap, spacing }: Case) {
 }
 
 console.debug = () => {};
-Object.assign(globalThis, { measure });
-export type Measure = typeof measure;
+declare global {
+	/** The entry watches.ts drives, set once this page loads. */
+	var measureWatches: typeof measure | undefined;
+}
+globalThis.measureWatches = measure;

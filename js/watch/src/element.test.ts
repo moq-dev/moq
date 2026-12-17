@@ -1,15 +1,11 @@
-import { expect, mock, test } from "bun:test";
+import { afterAll, expect, mock, test } from "bun:test";
+import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 
 // Stand-ins for the only DOM globals the module body touches: the base class and the registry it
 // writes to. No element is constructed here, so nothing else is reached.
-const registry = new Map<string, CustomElementConstructor>();
-globalThis.HTMLElement = class {} as unknown as typeof HTMLElement;
-globalThis.customElements = {
-	define: (name: string, ctor: CustomElementConstructor) => {
-		registry.set(name, ctor);
-	},
-	get: (name: string) => registry.get(name),
-} as unknown as CustomElementRegistry;
+const registry = new Registry();
+const globals = stubGlobals({ HTMLElement: FakeElement, customElements: registry });
+afterAll(() => globals[Symbol.dispose]());
 
 // The audio worklet is inlined by a bundler plugin, which the test runner has no equivalent for.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:worklet" }));

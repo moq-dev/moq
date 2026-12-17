@@ -5,6 +5,7 @@ import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
 import { Order } from "../order.ts";
+import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.
@@ -97,7 +98,7 @@ function fakeSource(sampleRate: number | undefined = 48_000) {
 		kind: "audio",
 		getSettings: () => ({ deviceId: "", groupId: "", sampleRate }),
 		getConstraints: () => ({}),
-	} as unknown as MediaStreamTrack;
+	};
 }
 
 // Regression: when the current run of Capture's track path is torn down while `audioWorklet.addModule` is still
@@ -220,13 +221,16 @@ test("feeds every rendition off one decoded source", async () => {
 	const samples = new ReadableStream<AudioData>({
 		start(controller) {
 			push = (value) =>
-				controller.enqueue({
-					timestamp: value * 1000,
-					numberOfFrames: 4,
-					numberOfChannels: 1,
-					copyTo: (dest: Float32Array) => dest.fill(value),
-					close: () => {},
-				} as unknown as AudioData);
+				controller.enqueue(
+					new FakeAudioData({
+						format: "f32-planar",
+						sampleRate: 48_000,
+						numberOfChannels: 1,
+						numberOfFrames: 4,
+						timestamp: value * 1000,
+						data: new Float32Array(4).fill(value),
+					}),
+				);
 		},
 	});
 
@@ -575,8 +579,8 @@ function installFailableAudioEncoder() {
 			this.state = "configured";
 		}
 		// The input passes through unencoded with no priming, so the priming probe measures none.
-		encode(data: FakeAudioData): void {
-			this.#output({ timestamp: data.timestamp, samples: data.samples } as unknown as EncodedAudioChunk);
+		encode(data: AudioData): void {
+			this.#output(new FakeEncodedAudioChunk({ timestamp: data.timestamp, samples: samplesOf(data) }));
 		}
 		async flush(): Promise<void> {
 			// The throwaway priming probe is not a live capture encoder.
@@ -591,24 +595,6 @@ function installFailableAudioEncoder() {
 		}
 	}
 
-	class FakeAudioData {
-		readonly timestamp: number;
-		readonly sampleRate: number;
-		readonly numberOfFrames: number;
-		// The first channel.
-		readonly samples: Float32Array;
-		constructor(init: AudioDataInit) {
-			this.timestamp = init.timestamp;
-			this.sampleRate = init.sampleRate;
-			this.numberOfFrames = init.numberOfFrames;
-			this.samples = (init.data as Float32Array).slice(0, init.numberOfFrames);
-		}
-		copyTo(dest: Float32Array): void {
-			dest.set(this.samples);
-		}
-		close(): void {}
-	}
-
 	class FakeAudioDecoder {
 		state: CodecState = "unconfigured";
 		#output: AudioDecoderInit["output"];
@@ -620,16 +606,17 @@ function installFailableAudioEncoder() {
 			this.state = "configured";
 			this.#rate = config.sampleRate;
 		}
-		decode(chunk: { timestamp: number; samples: Float32Array }): void {
+		decode(chunk: EncodedAudioChunk): void {
+			const samples = samplesOf(chunk);
 			const data = new FakeAudioData({
 				format: "f32-planar",
 				sampleRate: this.#rate,
 				numberOfChannels: 1,
-				numberOfFrames: chunk.samples.length,
+				numberOfFrames: samples.length,
 				timestamp: chunk.timestamp,
-				data: Float32Array.from(chunk.samples),
+				data: Float32Array.from(samples),
 			});
-			this.#output(data as unknown as AudioData);
+			this.#output(data);
 		}
 		async flush(): Promise<void> {}
 		close(): void {

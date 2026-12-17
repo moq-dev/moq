@@ -136,6 +136,7 @@ ci-select $BASE="":
 # Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
+    bun js/common/no-double-cast.ts
     sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
