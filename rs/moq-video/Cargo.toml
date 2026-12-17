@@ -95,7 +95,7 @@ vaapi = ["dep:kodecs-vaapi"]
 # automatic backend selection falls through to the next
 # encoder or decoder; `Kind::Named("openh264")` sidesteps it on a board whose
 # driver misbehaves.
-v4l2 = ["dep:kodecs-v4l"]
+v4l2 = ["dep:kodecs-v4l", "dep:libloading"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
 # converts a frame to RGBA and hands back a texture the caller presents, and the
 # export that hands a drawn texture to an encoder. wgpu loads Vulkan / Metal / D3D
