@@ -49,7 +49,8 @@ render() {
     # Clarifications name this repository's texts under /MOQ_ROOT/, as cargo-about reads a
     # relative path from the crate's own directory.
     sed "s|/MOQ_ROOT/|$(native "$ROOT")/|" "$ROOT/about.toml" >"$dir/about.toml"
-    if ! cargo-about generate --locked --config "$dir/about.toml" \
+    # --fail: a crate whose license cargo-about cannot determine fails, not just warns.
+    if ! cargo-about generate --locked --fail --config "$dir/about.toml" \
         --manifest-path "$workspace/rs/$crate/Cargo.toml" "$@" \
         --output-file "$dir/notices" "$ROOT/notices/about.hbs" 2>"$dir/log"; then
         cat "$dir/log" >&2

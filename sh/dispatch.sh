@@ -267,7 +267,7 @@ carla_bridge_scope() {
 module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
 module go '^(sdk/|\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
-    tools='cargo go uniffi-bindgen-go' compiles=check fix
+    tools='cargo cargo-about go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
 # rumdl, configured in .rumdl.toml.

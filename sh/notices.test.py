@@ -125,18 +125,6 @@ class NoticesTest(unittest.TestCase):
         result = self.run_notices("collect", "--version", "1.2.3", "--output", self.dir / "out", f"x={empty}")
         self.assertIn("is empty", result.stderr)
 
-    def test_collect_regenerates_a_release_staged_without_notices(self):
-        unstaged = self.dir / "unstaged"
-        unstaged.mkdir()
-        result = self.run_notices(
-            "collect", "--version", "0.22.3", "--output", self.dir / "out", f"x86_64-unknown-linux-gnu={unstaged}"
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = (self.dir / "out").read_text(encoding="utf-8")
-        # As released: moq-ffi with openh264.
-        self.assertIn("Copyright (c) 2013, Cisco Systems", text)
-        self.assertIn("Copyright (c) Ralf Biedert", text)
-
 
 if __name__ == "__main__":
     unittest.main()

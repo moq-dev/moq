@@ -73,10 +73,10 @@ let
     ) (lib.filterAttrs (_: crate: crate.src.rev or null != null) generated.internal.crates)
   );
 
-  # The THIRD-PARTY-NOTICES of the crates a root links, from cargo-about over
-  # the workspace with every feature on, as crate2nix resolves its features.
+  # The THIRD-PARTY-NOTICES of the crates a root links with its features, from
+  # cargo-about over the workspace.
   notices =
-    crate:
+    crate: features:
     pkgs.runCommand "${key crate}-notices"
       {
         nativeBuildInputs = [
@@ -100,7 +100,8 @@ let
           sed -e '/^\[source\.crates-io\]$/,/^$/d' -e 's|vendored-sources|vendored-git|' \
             -e 's|^directory = "cargo-vendor-dir"$|directory = "${gitVendor}"|' ${gitVendor}/.cargo/config.toml
         } >"$CARGO_HOME/config.toml"
-        bash source/sh/notices.sh generate --crate ${crate.crateName} --all-features \
+        bash source/sh/notices.sh generate --crate ${crate.crateName} \
+          --features ${lib.escapeShellArg (lib.concatStringsSep "," features)} \
           --target ${rustTarget} --output $out
       '';
 
@@ -222,6 +223,7 @@ let
   profile =
     {
       root,
+      features,
       rustflags,
       rootAttrs,
       host,
@@ -304,7 +306,7 @@ let
       }
       // lib.optionalAttrs isRoot (
         let
-          rootNotices = notices crate;
+          rootNotices = notices crate features;
         in
         {
           # Named like the package, not buildRustCrate's rust_<crate>.
@@ -374,7 +376,12 @@ in
             p: crate:
             hideProcMacroDeps crate (
               profile {
-                inherit root rustflags rootAttrs;
+                inherit
+                  root
+                  features
+                  rustflags
+                  rootAttrs
+                  ;
                 host = p.moqHost or false;
               } crate
             );

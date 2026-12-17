@@ -401,6 +401,8 @@
           uniffi-bindgen-go
           # `just go audit`, nightly.
           pkgs.govulncheck
+          # sh/go/stage.sh stages the library's THIRD-PARTY-NOTICES, as a release does.
+          pkgs.cargo-about
         ];
 
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
