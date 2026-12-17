@@ -308,10 +308,11 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# Each native artifact's generated THIRD-PARTY-NOTICES against the crates it links:
-# the lockfile and manifests pick them, and a crate's nested license file vendors code.
-module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|sh/notices\.py|LICENSE-APACHE)$|^rs/.*/(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|PATENTS)[^/]*$' \
-    tools='cargo python3' fix
+# Every crate a native artifact can link has license text, so its package step can
+# generate THIRD-PARTY-NOTICES: the lockfile and manifests pick the crates, and a
+# workspace crate's license file (any case) may add a text of its own.
+module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|sh/notices\.py|LICENSE-(MIT|APACHE))$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
+    tools='cargo python3'
 # deny.toml alone can only move its bans, which `rs lint` runs on every Rust
 # diff, so it runs those rather than the Rust build.
 module deny '^deny\.toml$' \
@@ -594,7 +595,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:notices) run sh/notices.py --check ;;
+        check:notices) run sh/notices.py check ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables) run python3 sh/coverage-tables.py ;;
@@ -624,7 +625,6 @@ step() {
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
-        fix:notices) run sh/notices.py ;;
         fix:js) run just js fix-changed "$js_list" ;;
         fix:biome)
             files biome

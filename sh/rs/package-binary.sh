@@ -2,18 +2,19 @@
 set -euo pipefail
 
 # Build and package a workspace binary for release.
-# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH] [--bare]
-#   [--target TARGET] [--version VERSION] [--output DIR]
+# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH] [--features LIST]
+#   [--bare] [--target TARGET] [--version VERSION] [--output DIR]
 #
 # --bin overrides the binary/command name when it differs from the crate (e.g.
 # the `moq-cli` crate ships its binary as `moq`); it defaults to the crate name.
 #
 # Builds via `nix build .#<bin>` against the flake-pinned toolchain unless
-# --binary supplies an existing build. Produces
+# --binary supplies an existing build, whose Cargo features --features names. Produces
 # <output>/<crate>-v<version>-<target>.tar.gz, named after the release tag so
 # a URL rewritten from one tag to the next still resolves; the layout matches
 # the Homebrew tap templates in .github/homebrew/Formula/. With --bare, also
-# produces an extensionless executable beside the archive.
+# produces an extensionless executable beside the archive, and its
+# <name>.THIRD-PARTY-NOTICES.txt.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RS_DIR="$(cd "$SCRIPT_DIR/../../rs" && pwd)"
@@ -22,6 +23,7 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 CRATE=""
 BIN=""
 BINARY=""
+FEATURES=""
 BARE=false
 TARGET=""
 VERSION=""
@@ -29,7 +31,7 @@ OUTPUT_DIR="dist"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --crate | --bin | --binary | --target | --version | --output)
+        --crate | --bin | --binary | --features | --target | --version | --output)
             if [[ $# -lt 2 ]]; then
                 echo "Error: $1 requires a value" >&2
                 exit 1
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
                 --crate) CRATE="$2" ;;
                 --bin) BIN="$2" ;;
                 --binary) BINARY="$2" ;;
+                --features) FEATURES="$2" ;;
                 --target) TARGET="$2" ;;
                 --version) VERSION="$2" ;;
                 --output) OUTPUT_DIR="$2" ;;
@@ -49,7 +52,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h | --help)
-            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--bare] [--target TARGET] [--version VERSION] [--output DIR]"
+            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--features LIST] [--bare] [--target TARGET] [--version VERSION] [--output DIR]"
             exit 0
             ;;
         *)
@@ -153,9 +156,14 @@ if [[ -f "$CRATE_DIR/README.md" ]]; then
 fi
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
-# Binary redistributions must carry the notices of the third-party code it links;
-# sh/notices.py generates one per published crate.
-cp "$WORKSPACE_DIR/notices/$CRATE.txt" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+# Binary redistributions must carry the notices of the third-party code they link:
+# the nix package's own, or those of the prebuilt binary's crates.
+if [[ -n "${RESULT_LINK:-}" ]]; then
+    cp "$RESULT_LINK/share/doc/$CRATE/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+else
+    python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate "$CRATE" --target "$TARGET" --features "$FEATURES" \
+        --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+fi
 
 mkdir -p "$OUTPUT_DIR"
 if [[ "$BARE" == true ]]; then
@@ -165,6 +173,7 @@ if [[ "$BARE" == true ]]; then
         exit 1
     fi
     cp "$PACKAGE_DIR/bin/$BIN" "$BARE_FILE"
+    cp "$PACKAGE_DIR/THIRD-PARTY-NOTICES" "$BARE_FILE.THIRD-PARTY-NOTICES.txt"
 fi
 
 ARCHIVE="$OUTPUT_DIR/$NAME.tar.gz"
@@ -173,5 +182,6 @@ tar -C "$BUILD_TMP" -czvf "$ARCHIVE" "$NAME"
 echo ""
 if [[ "$BARE" == true ]]; then
     echo "Created: $BARE_FILE"
+    echo "Created: $BARE_FILE.THIRD-PARTY-NOTICES.txt"
 fi
 echo "Created: $ARCHIVE"

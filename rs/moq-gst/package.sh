@@ -142,15 +142,16 @@ case "$PACKAGER" in
 esac
 
 mkdir -p "$OUTPUT_DIR"
-OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+# Binary redistributions must carry the notices of the third-party code the plugin links.
+NOTICES_PATH="$(mktemp)"
+trap 'rm -f "$NOTICES_PATH"' EXIT
+python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate moq-gst --target "$RUST_TARGET" --output "$NOTICES_PATH"
 
 echo ">> Running nfpm ($PACKAGER)..."
-export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR
-# nfpm.yaml's paths are relative to the workspace root.
-(
-    cd "$WORKSPACE_DIR"
-    sh/rs/package-nfpm.sh packaging/moq-gst/nfpm.yaml "$PACKAGER" "$OUTPUT_DIR/"
-)
+export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR NOTICES_PATH
+"$WORKSPACE_DIR/sh/rs/package-nfpm.sh" \
+    "$WORKSPACE_DIR/packaging/moq-gst/nfpm.yaml" "$PACKAGER" "$OUTPUT_DIR/"
 
 echo ">> Done. Artifacts in: $OUTPUT_DIR"
 ls -1 "$OUTPUT_DIR"

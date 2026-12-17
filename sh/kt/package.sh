@@ -81,13 +81,6 @@ rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 
-# Binary redistributions must carry the notices of the third-party code the native
-# libs link: ship them in the JAR's and the AAR's META-INF.
-for dir in jvmMain androidMain; do
-    mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
-    cp "$KT_DIR/../notices/moq-ffi.txt" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/THIRD-PARTY-NOTICES"
-done
-
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2
 # (default on macOS), which has no associative arrays.
 
@@ -102,6 +95,7 @@ ANDROID_ABIS=(
 )
 
 HAVE_ANDROID_LIBS=false
+ANDROID_SLICES=()
 for entry in "${ANDROID_ABIS[@]}"; do
     target="${entry%%:*}"
     abi="${entry##*:}"
@@ -127,6 +121,7 @@ for entry in "${ANDROID_ABIS[@]}"; do
     cp "$src" "$dest/"
     echo "  android $abi <- $target"
     HAVE_ANDROID_LIBS=true
+    ANDROID_SLICES+=("$target=$LIB_DIR/$target")
 done
 
 # --- JVM desktop resources (JNA classpath layout) ---
@@ -137,6 +132,7 @@ JVM_LIBS=(
     "aarch64-apple-darwin:darwin-aarch64:libmoq_ffi.dylib"
     "x86_64-pc-windows-msvc:win32-x86-64:moq_ffi.dll"
 )
+JVM_SLICES=()
 for entry in "${JVM_LIBS[@]}"; do
     target="${entry%%:*}"
     rest="${entry#*:}"
@@ -148,10 +144,28 @@ for entry in "${JVM_LIBS[@]}"; do
         mkdir -p "$dest"
         cp "$src" "$dest/"
         echo "  jvm $dir <- $target"
+        JVM_SLICES+=("$target=$LIB_DIR/$target")
     else
         echo "  jvm $dir: skipped, $src missing"
     fi
 done
+
+# Binary redistributions must carry the notices of the third-party code the native
+# libs link: the JAR and the AAR each ship those of their own libraries, under a
+# path of their own so a fat JAR merging several META-INF directories keeps them.
+notices() {
+    local dir="$KT_DIR/moq-ffi/src/$1/resources/META-INF/moq-ffi"
+    shift
+    mkdir -p "$dir"
+    python3 "$KT_DIR/../sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+        --output "$dir/THIRD-PARTY-NOTICES" "$@"
+}
+if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then
+    notices androidMain "${ANDROID_SLICES[@]}"
+fi
+if [[ ${#JVM_SLICES[@]} -gt 0 ]]; then
+    notices jvmMain "${JVM_SLICES[@]}"
+fi
 
 # --- Uniffi-generated Kotlin source ---
 GENERATED_KT="$BINDINGS_DIR/uniffi/moq/moq.kt"

@@ -85,9 +85,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/just
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      # pyproject.toml's license-files ships it in the wheel.
+      - name: Generate third-party notices
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: just rs notices generate --crate moq-ffi --features openh264 --target "$TARGET" --output THIRD-PARTY-NOTICES
 
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1

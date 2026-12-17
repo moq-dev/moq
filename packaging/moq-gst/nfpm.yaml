@@ -11,7 +11,7 @@
 #                   deb amd64:  /usr/lib/x86_64-linux-gnu/gstreamer-1.0
 #                   deb arm64:  /usr/lib/aarch64-linux-gnu/gstreamer-1.0
 #                   rpm any:    /usr/lib64/gstreamer-1.0
-# Run from the workspace root, which the notices path is relative to.
+#   NOTICES_PATH . the THIRD-PARTY-NOTICES of the plugin's build
 
 name: ${PKG_NAME}
 arch: ${ARCH}
@@ -33,7 +33,7 @@ contents:
     dst: ${PLUGIN_DIR}/libgstmoq.so
     file_info:
       mode: 0644
-  - src: notices/moq-gst.txt
+  - src: ${NOTICES_PATH}
     dst: /usr/share/doc/${PKG_NAME}/THIRD-PARTY-NOTICES
     file_info:
       mode: 0644

@@ -109,11 +109,13 @@ jobs:
         env:
           VERSION: ${{ steps.parse.outputs.version }}
           TARGET: ${{ matrix.target }}
+          FEATURES: ${{ inputs.linux-features }}
         run: |
           just rs package-binary \
             --crate "$CRATE" \
             --bin "$BIN" \
             --binary "target/${TARGET}/release/${BIN}" \
+            --features "$FEATURES" \
             --bare \
             --version "$VERSION" \
             --target "$TARGET" \
@@ -127,6 +129,7 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.deb }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
+          NOTICES_PATH: dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.THIRD-PARTY-NOTICES.txt
         run: |
           just rs package-nfpm "packaging/$CRATE/nfpm.yaml" deb dist/
           if [[ -f "packaging/$CRATE/transition.yaml" ]]; then
@@ -140,6 +143,7 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.rpm }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
+          NOTICES_PATH: dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.THIRD-PARTY-NOTICES.txt
         run: just rs package-nfpm "packaging/$CRATE/nfpm.yaml" rpm dist/
 
       - name: Upload artifacts

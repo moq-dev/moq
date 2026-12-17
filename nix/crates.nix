@@ -21,6 +21,76 @@ let
     || lib.hasSuffix ".toml" path
     || lib.hasSuffix ".ptx" path;
 
+  # What sh/notices.py reads of a workspace crate: its manifests and license
+  # files, so a code edit leaves its notices, and the root built on them, alone.
+  noticeSources =
+    path: type:
+    type == "directory"
+    || baseNameOf path == "Cargo.toml"
+    ||
+      builtins.match "(licen[cs]e|copying|copyright|unlicense|notice|patents)([-._].*)?" (
+        lib.toLower (baseNameOf path)
+      ) != null;
+
+  noticesTool = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../sh/notices.py
+      ../notices
+      ../LICENSE-MIT
+      ../LICENSE-APACHE
+    ];
+  };
+
+  # The THIRD-PARTY-NOTICES of the crates a root links: its dependencies and
+  # theirs, without proc macros or build dependencies, which ship nothing (as
+  # `cargo tree --edges=normal,no-proc-macro` lists them for sh/notices.py).
+  notices =
+    crate:
+    let
+      linked = builtins.genericClosure {
+        startSet = [
+          {
+            key = key crate;
+            drv = crate;
+          }
+        ];
+        operator =
+          { drv, ... }:
+          map (d: {
+            key = key d;
+            drv = d;
+          }) (lib.filter (d: !(lib.elem "proc-macro" (d.crateType or [ ]))) (drv.dependencies or [ ]));
+      };
+      entry =
+        { drv, ... }:
+        let
+          local = lib.isPath drv.src || drv.src ? origSrc;
+        in
+        {
+          name = drv.crateName;
+          inherit (drv) version;
+          inherit local;
+          src =
+            if local then
+              "${lib.cleanSourceWith {
+                src = drv.src.origSrc or drv.src;
+                filter = noticeSources;
+              }}"
+            else
+              "${drv.src}";
+        };
+    in
+    pkgs.runCommand "${key crate}-notices"
+      {
+        nativeBuildInputs = [ pkgs.buildPackages.python3 ];
+        manifest = builtins.toJSON (map entry linked);
+        passAsFile = [ "manifest" ];
+      }
+      ''
+        python3 ${noticesTool}/sh/notices.py dirs --crate ${crate.crateName} --manifest "$manifestPath" --output $out
+      '';
+
   buildRustCrate = pkgs.buildRustCrate.override {
     rustc = rustToolchain;
     cargo = rustToolchain;
@@ -220,6 +290,9 @@ let
         type = lib.filter (t: t == "lib" || t == "rlib") crate.type;
       }
       // lib.optionalAttrs isRoot (
+        let
+          rootNotices = notices crate;
+        in
         {
           # Named like the package, not buildRustCrate's rust_<crate>.
           pname = crate.crateName;
@@ -232,6 +305,15 @@ let
           '';
         }
         // rootAttrs
+        // {
+          # Binary redistributions must carry the notices of the third-party
+          # code they link.
+          postInstall = ''
+            install -Dm644 ${rootNotices} "$out/share/doc/${crate.crateName}/THIRD-PARTY-NOTICES"
+          ''
+          + rootAttrs.postInstall or "";
+          passthru = (crate.passthru or { }) // (rootAttrs.passthru or { }) // { notices = rootNotices; };
+        }
       )
     );
 

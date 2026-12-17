@@ -11,8 +11,9 @@ dynamic = ["version"]
 description = "Raw UniFFI bindings for the Media over QUIC Rust crates. Most callers want the ergonomic `moq` wrapper instead."
 readme = "py/moq-ffi/README.md"
 license = "MIT OR Apache-2.0"
-# Binary redistributions must carry the notices of the third-party code the wheel links.
-license-files = ["LICENSE-MIT", "LICENSE-APACHE", "notices/moq-ffi.txt"]
+# Binary redistributions must carry the notices of the third-party code the wheel links,
+# which release-py-ffi.yml generates for each wheel's target before building it.
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES"]
 requires-python = ">=3.11"
 authors = [{ name = "Luke Curley", email = "kixelated@gmail.com" }]
 keywords = ["quic", "http3", "webtransport", "media", "live", "streaming"]

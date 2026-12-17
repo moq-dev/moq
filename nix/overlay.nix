@@ -23,12 +23,6 @@ let
     ln -s ${final.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
   '';
 
-  # Binary redistributions must carry the notices of the third-party code each
-  # package links, which sh/notices.py generates per published crate.
-  notices = pkg: file: ''
-    install -Dm644 ${file} "$out/share/doc/${pkg}/THIRD-PARTY-NOTICES"
-  '';
-
   # The native libraries an external linker must pass alongside libmoq.a.
   # rs/libmoq/native-libs/ is the single source: rs/libmoq/CMakeLists.txt reads
   # it for in-tree consumers, and libmoq below substitutes it into the moq.pc
@@ -74,7 +68,7 @@ in
     root = "moq-relay";
     features = [ "jemalloc" ];
     rustflags = framePointers;
-    rootAttrs.postInstall = caBundle + notices "moq-relay" ../notices/moq-relay.txt;
+    rootAttrs.postInstall = caBundle;
   };
 
   moq-cli = crates.build {
@@ -82,7 +76,7 @@ in
     features = [ "jemalloc" ];
     rustflags = framePointers;
     rootAttrs = {
-      postInstall = caBundle + notices "moq" ../notices/moq-cli.txt;
+      postInstall = caBundle;
       # The crate is `moq-cli`, but its `[[bin]]` ships as `moq`.
       meta.mainProgram = "moq";
     };
@@ -98,7 +92,6 @@ in
       "openh264"
     ];
     rustflags = framePointers;
-    rootAttrs.postInstall = notices "moq-boy" ../notices/moq-boy.txt;
   };
 
   # Lay out the artifact tree the way release tarballs and downstream
@@ -119,7 +112,7 @@ in
       # keeps build.rs's OUT_DIR, where it writes the header.
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
-      ${notices "libmoq" ../notices/libmoq.txt}
+      install -Dm644 ${libmoqCrate.notices} $out/share/doc/libmoq/THIRD-PARTY-NOTICES
 
       # Rendered here rather than by build.rs: the template's paths are relative
       # to the .pc, which only holds once libmoq.a sits beside pkgconfig/.
@@ -170,7 +163,7 @@ in
       mkdir -p $out/lib/gstreamer-1.0
       cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
-      ${notices "moq-gst" ../notices/moq-gst.txt}
+      install -Dm644 ${moqGstCrate.notices} $out/share/doc/moq-gst/THIRD-PARTY-NOTICES
       runHook postInstall
     '';
 

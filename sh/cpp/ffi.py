@@ -4,7 +4,6 @@
 import argparse
 import gzip
 import hashlib
-import io
 import json
 import pathlib
 import re
@@ -17,6 +16,7 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_SH = pathlib.Path(__file__).resolve().parents[1] / "gh" / "release.sh"
+NOTICES = pathlib.Path(__file__).resolve().parents[1] / "notices.py"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
     "aarch64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
@@ -48,8 +48,12 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
-    # Binary redistributions must carry the notices of the third-party code the library links.
-    shutil.copyfile(ROOT / "notices/moq-ffi.txt", output / "THIRD-PARTY-NOTICES")
+    # Binary redistributions must carry the notices of the third-party code the library
+    # links, which rs/moq-ffi/build.sh stages beside it.
+    notices = library / "THIRD-PARTY-NOTICES"
+    if not notices.is_file():
+        raise ValueError(f"missing native library notices: {notices}")
+    shutil.copyfile(notices, output / "THIRD-PARTY-NOTICES")
     (output / "manifest.json").write_text(
         json.dumps(
             {
@@ -196,24 +200,19 @@ def publish(release, directory, prev_tag):
 
 def notices(directory, output):
     """Write the third-party notices of the native input in `directory` to `output`."""
-    shipped = directory / "THIRD-PARTY-NOTICES"
-    if shipped.is_file():
-        shutil.copyfile(shipped, output)
-        return
-    # TODO(migration): delete once cpp/moq/FFI_VERSION pins a release whose archive ships
-    # its notices: older ones (0.22.3 and before) get them generated from their own tag.
-    tag = f"moq-ffi-v{version(json.loads((directory / 'manifest.json').read_text())['version'])}"
+    manifest = json.loads((directory / "manifest.json").read_text())
     subprocess.run(
-        ["git", "-C", ROOT, "fetch", "--quiet", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}"], check=True
+        [
+            sys.executable,
+            NOTICES,
+            "collect",
+            "--crate=moq-ffi",
+            f"--ref=moq-ffi-v{version(manifest['version'])}",
+            f"--output={output}",
+            f"{manifest['target']}={directory}",
+        ],
+        check=True,
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        source = subprocess.run(["git", "-C", ROOT, "archive", tag], check=True, capture_output=True).stdout
-        with tarfile.open(fileobj=io.BytesIO(source)) as tar:
-            tar.extractall(tmp, filter="data")
-        subprocess.run(
-            [sys.executable, ROOT / "sh/notices.py", "--root", tmp, "--crate", "moq-ffi", "--output", output],
-            check=True,
-        )
 
 
 def main():

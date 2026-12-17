@@ -127,11 +127,13 @@ class Inputs(unittest.TestCase):
     def test_notices_come_from_the_native_input(self):
         directory = self.root / "input"
         directory.mkdir()
-        (directory / "THIRD-PARTY-NOTICES").write_text("the archive's own notices\n")
-        with patch.object(ffi.subprocess, "run") as command:
-            ffi.notices(directory, self.root / "out")
-        command.assert_not_called()
-        self.assertEqual((self.root / "out").read_text(), "the archive's own notices\n")
+        (directory / "manifest.json").write_text(json.dumps({"version": "1.2.3", "target": "x86_64-unknown-linux-gnu"}))
+        rule = "=" * 80
+        staged = f"Third-party notices\n\n{rule}\nsome-crate\n{rule}\n\nCopyright (c) Someone\n"
+        (directory / "THIRD-PARTY-NOTICES").write_text(staged)
+        # The archive's own notices: no moq-ffi-v1.2.3 tag exists to generate from.
+        ffi.notices(directory, self.root / "out")
+        self.assertIn(f"{rule}\nsome-crate\n{rule}\n\nCopyright (c) Someone\n", (self.root / "out").read_text())
 
     def test_same_run_extract_checks_sidecar_and_manifest(self):
         directory = self.root / "input"

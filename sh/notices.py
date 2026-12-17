@@ -1,35 +1,44 @@
 #!/usr/bin/env python3
-"""Generate notices/<crate>.txt, the THIRD-PARTY-NOTICES each native artifact ships.
+"""Generate the THIRD-PARTY-NOTICES a native artifact ships, from the crates it links.
 
 MIT, BSD, and ISC require a binary redistribution to carry each crate's copyright and
-license text. Each file holds the license and notice files of every crate `cargo tree`
-links into that workspace crate with any feature on any target, so one file covers
-every possible build of the artifact. Our own crates' license files are left out where
-they match LICENSE-MIT or LICENSE-APACHE, which ship beside it; a different one, such
-as a fork's or vendored code's, is kept. Identical texts appear once.
+license text, so every package step generates the notices of exactly the crates its
+build links, and fails when one has no license text:
 
-A linked crate published without license files fails the run, unless notices/vendored/
-holds that version's upstream text (VENDORED) or a license it may be used under names
-no copyright holder (CANONICAL), whose text is then included once.
+  generate  the crates `cargo tree` resolves for a crate, targets, and features
+            (--ref reads a release tag's tree instead, for a prebuilt input of it)
+  dirs      the crates a Nix build links, from a JSON list of their sources
+  merge     the union of several notices, for a package shipping several targets
+  collect   the union of the notices staged beside each target's prebuilt library,
+            generating them from --ref for a library staged before it shipped any
+  check     every artifact with all features on every target, so a pull request
+            learns of a crate without license text before a release does
 
-Usage: sh/notices.py [--check]
-       sh/notices.py --root DIR --crate CRATE --output FILE
-
-The second form writes one crate's notices for another checkout of this workspace, such
-as a release tag whose prebuilt library a package ships.
+Each crate contributes its primary license text (a LICENSE, COPYING, or COPYRIGHT file
+at its root, or its manifest's license-file), plus supplemental notices: NOTICE and
+PATENTS files, license files of code it vendors in subdirectories, and SUPPLEMENTS.
+A crate without primary text fails, unless VENDORED holds that version's upstream text
+or its flat `A OR B` expression offers a license naming no copyright holder
+(CANONICAL), whose one copy then covers it. Our own crates' license text matches
+LICENSE-MIT or LICENSE-APACHE, which the header names, so only their other texts
+(such as a fork's) are included.
 """
 
 import argparse
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "notices"
+DATA = ROOT / "notices"
 
 # The workspace crates published as native artifacts, and what ships each.
 ARTIFACTS = {
@@ -41,83 +50,104 @@ ARTIFACTS = {
     "moq-boy": "moq-boy, the emulator broadcaster",
 }
 
-# Crate versions published without their license files, mapped to the notices/vendored/
-# directory holding the upstream text; its README.md records where each came from.
-# Bound to the version, so a bump rechecks whether the new release ships its own.
+# Crates published without their primary license text: the notices/vendored/ directory
+# holding the upstream text, and the versions it was verified against (its README.md
+# records where each came from). A version not listed fails until someone checks it.
 VENDORED = {
-    "block2 0.5.1": "objc2",
-    "block2 0.6.2": "objc2",
-    "cookie-factory 0.3.3": "cookie-factory",
-    "dispatch 0.2.0": "dispatch",
-    "ebml-iterable-specification 0.4.0": "ebml-iterable",
-    "hex-slice 0.1.4": "hex-slice",
-    "keyed_priority_queue 0.4.2": "keyed_priority_queue",
-    "objc-sys 0.3.5": "objc2",
-    "objc2 0.5.2": "objc2",
-    "objc2 0.6.5": "objc2",
-    "objc2-app-kit 0.2.2": "objc2",
-    "objc2-encode 4.1.0": "objc2",
-    "objc2-foundation 0.2.2": "objc2",
-    "objc2-foundation 0.3.2": "objc2",
-    "objc2-ui-kit 0.2.2": "objc2",
-    "openh264 0.9.10": "openh264",
-    "sonora-aec3 0.3.0": "sonora",
+    "block2": ("objc2", {"0.5.1", "0.6.2"}),
+    "cookie-factory": ("cookie-factory", {"0.3.3"}),
+    "dispatch": ("dispatch", {"0.2.0"}),
+    "ebml-iterable-specification": ("ebml-iterable", {"0.4.0"}),
+    "hex-slice": ("hex-slice", {"0.1.4"}),
+    "keyed_priority_queue": ("keyed_priority_queue", {"0.4.2"}),
+    "objc-sys": ("objc2", {"0.3.5"}),
+    "objc2": ("objc2", {"0.5.2", "0.6.5"}),
+    "objc2-app-kit": ("objc2", {"0.2.2"}),
+    "objc2-encode": ("objc2", {"4.1.0"}),
+    "objc2-foundation": ("objc2", {"0.2.2", "0.3.2"}),
+    "objc2-ui-kit": ("objc2", {"0.2.2", "0.3.2"}),
+    "openh264": ("openh264", {"0.9.10"}),
+    "openh264-sys2": ("openh264", {"0.9.10"}),
+    "sonora-aec3": ("sonora", {"0.3.0"}),
+    "usage-argv": ("usage", {"7.4.1", "7.5.0"}),
+    "usage-config": ("usage", {"7.4.1", "7.5.0"}),
+    "usage-rs": ("usage", {"7.4.1", "7.5.0"}),
+}
+
+# Source files carrying their own license, beyond the crate's: the notices/supplements/
+# directory holding that header's text, and the versions it was verified against.
+SUPPLEMENTS = {
+    "futures-channel": ("futures-channel", {"0.3.34"}),
+    "rustls-webpki": ("rustls-webpki", {"0.103.17"}),
 }
 
 # Licenses whose text names no copyright holder, so one copy covers a crate that ships
 # none and may be used under it alone.
 CANONICAL = {
     "Apache-2.0": ROOT / "LICENSE-APACHE",
-    "MPL-2.0": OUT / "MPL-2.0.txt",
+    "MPL-2.0": DATA / "MPL-2.0.txt",
 }
 
-# LICENSE, LICENSE-MIT, LICENSE.libva, COPYING.txt, NOTICE, PATENTS, ... but not
-# copying.rs or licensee.rs, which are source.
-LICENSE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|patents)([-._][^/]*)?$", re.IGNORECASE)
+PRIMARY = re.compile(r"^(licen[cs]e|copying|copyright|unlicense)([-._][^/]*)?$", re.IGNORECASE)
+SUPPLEMENTAL = re.compile(r"^(notice|patents)([-._][^/]*)?$", re.IGNORECASE)
+# copying.rs and licensee.rs are source, not license text.
 SOURCE = {".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".py", ".toml", ".json", ".yml", ".yaml", ".sh", ".js", ".ts"}
 # Fixtures and examples ship nothing, and may hold other projects' license files.
 SKIP_DIRS = {".git", "target", "tests", "test", "testdata", "test_data", "benches", "examples", "fuzz"}
 RULE = "=" * 80
+SECTION = re.compile(rf"\n{RULE}\n(.+)\n{RULE}\n\n")
 
 
-# The Cargo workspace whose crates are read: this checkout, or --root's.
-workspace_root = ROOT
+@dataclass
+class Crate:
+    name: str
+    version: str
+    license: str
+    directory: Path
+    local: bool
+    license_file: str | None = None
 
 
-def cargo(*args: str) -> str:
-    return subprocess.run(["cargo", *args], cwd=workspace_root, check=True, capture_output=True, text=True).stdout
+class MissingText(Exception):
+    pass
 
 
-def linked(crate: str) -> set[tuple[str, str]]:
-    """The (name, version) of every crate `crate` links with any feature on any target."""
-    out = cargo(
-        "tree",
-        "--locked",
-        f"--package={crate}",
-        "--all-features",
-        "--target=all",
-        # Build dependencies and proc macros run at build time and ship nothing.
-        "--edges=normal,no-proc-macro",
-        "--prefix=none",
-        "--format={p}",
-    )
-    found = set()
-    for line in out.splitlines():
-        name, version = line.split()[:2]
-        found.add((name, version.removeprefix("v")))
-    return found
+def run(*args, cwd: Path = ROOT) -> str:
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, encoding="utf-8").stdout
 
 
-def license_files(directory: Path) -> list[Path]:
-    files = []
+def read(path: Path) -> str:
+    text = path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in text.strip("\n").split("\n")) + "\n"
+
+
+def write(path: Path, text: str) -> None:
+    # Bytes, so Windows writes neither its code page nor CRLF.
+    path.write_bytes(text.encode("utf-8"))
+
+
+def words(text: str) -> str:
+    return " ".join(text.split())
+
+
+def is_text(name: str, pattern: re.Pattern) -> bool:
+    return bool(pattern.match(name)) and Path(name).suffix.lower() not in SOURCE
+
+
+def license_files(directory: Path) -> tuple[list[Path], list[Path]]:
+    """The crate's primary license files, and its supplemental notices."""
+    primary, supplemental = [], []
     for parent, dirs, names in os.walk(directory):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        files += [
-            Path(parent) / name
-            for name in sorted(names)
-            if LICENSE_NAME.match(name) and Path(name).suffix.lower() not in SOURCE
-        ]
-    return files
+        # A nested package is another crate, with its own notices.
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(parent) / d / "Cargo.toml").is_file())
+        top = Path(parent) == directory
+        for name in sorted(names):
+            path = Path(parent) / name
+            if top and is_text(name, PRIMARY):
+                primary.append(path)
+            elif is_text(name, PRIMARY) or is_text(name, SUPPLEMENTAL):
+                supplemental.append(path)
+    return primary, supplemental
 
 
 def canonical_choice(expression: str) -> str | None:
@@ -126,15 +156,6 @@ def canonical_choice(expression: str) -> str | None:
         return None
     choices = [c.strip() for c in re.split(r"\s+OR\s+|/", expression)]
     return next((c for c in choices if c in CANONICAL), None)
-
-
-def read(path: Path) -> str:
-    text = path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    return "\n".join(line.rstrip() for line in text.strip("\n").split("\n")) + "\n"
-
-
-def words(text: str) -> str:
-    return " ".join(text.split())
 
 
 def canonical_apache(text: str) -> bool:
@@ -154,106 +175,236 @@ def canonical_apache(text: str) -> bool:
     return not filled and terms == canonical[canonical.index(start) : canonical.index(end)]
 
 
-def notices(crate: str, packages: dict, workspace: set[str], used: set[str]) -> tuple[str, list[str]]:
-    ours = {words(read(ROOT / "LICENSE-MIT")), words(read(ROOT / "LICENSE-APACHE"))}
-    texts: dict[str, set[str]] = defaultdict(set)
-    canonical: dict[str, set[str]] = defaultdict(set)
-    missing = []
-    for name, version in sorted(linked(crate)):
-        for package in packages[(name, version)]:
-            directory = Path(package["manifest_path"]).parent
-            files = license_files(directory)
-            if package.get("license_file"):
-                files.append(directory / package["license_file"])
-            key = f"{name} {version}"
-            if not files and key in VENDORED:
-                used.add(key)
-                files = license_files(OUT / "vendored" / VENDORED[key])
-            found = [read(path) for path in dict.fromkeys(files)]
-            if package["id"] in workspace:
-                found = [text for text in found if words(text) not in ours and not canonical_apache(text)]
-                if not found:
-                    continue
-            if not found:
-                license = canonical_choice(package["license"] or "")
-                if license is None:
-                    missing.append(f"{key} ({package['license']})")
-                else:
-                    canonical[license].add(name)
-                continue
-            for text in found:
-                if canonical_apache(text):
-                    canonical["Apache-2.0"].add(name)
-                else:
-                    texts[text].add(name)
+def verified(table: dict, crate: Crate, kind: str) -> Path | None:
+    """The data directory `table` holds for the crate, after checking its version."""
+    if crate.name not in table:
+        return None
+    directory, versions = table[crate.name]
+    if crate.version not in versions:
+        raise MissingText(
+            f"{crate.name} {crate.version} is not one of the versions its {kind} text in "
+            f"notices/{kind}/{directory}/ was checked against; check it and add the version in sh/notices.py"
+        )
+    return DATA / kind / directory
 
+
+def texts(crates: list[Crate]) -> dict[str, set[str]]:
+    """Each distinct notice text, with the crates that ship it."""
+    ours = {words(read(ROOT / "LICENSE-MIT")), words(read(ROOT / "LICENSE-APACHE"))}
+    found: dict[str, set[str]] = defaultdict(set)
+    missing = []
+    for crate in crates:
+        primary, supplemental = license_files(crate.directory)
+        if crate.license_file:
+            primary.append(crate.directory / crate.license_file)
+        try:
+            if not primary and (vendored := verified(VENDORED, crate, "vendored")):
+                primary = sorted(vendored.iterdir())
+            if supplement := verified(SUPPLEMENTS, crate, "supplements"):
+                supplemental += sorted(supplement.iterdir())
+        except MissingText as error:
+            missing.append(str(error))
+            continue
+        bodies = [read(path) for path in dict.fromkeys(primary)]
+        if crate.local:
+            bodies = [body for body in bodies if words(body) not in ours and not canonical_apache(body)]
+        elif not bodies:
+            license = canonical_choice(crate.license)
+            if license is None:
+                missing.append(
+                    f"{crate.name} {crate.version} ({crate.license}) was published without license text; "
+                    "add its upstream text under notices/vendored/ and to VENDORED in sh/notices.py"
+                )
+                continue
+            bodies = [read(CANONICAL[license])]
+        for body in bodies + [read(path) for path in dict.fromkeys(supplemental)]:
+            found[read(CANONICAL["Apache-2.0"]) if canonical_apache(body) else body].add(crate.name)
+    if missing:
+        raise MissingText("\n".join(missing))
+    return found
+
+
+def render(artifact: str, found: dict[str, set[str]]) -> str:
     out = [
-        f"Third-party notices for {ARTIFACTS[crate]}.\n"
-        "Generated by sh/notices.py from the crates any of its builds may link; do not edit.\n\n"
-        "It is licensed under MIT or Apache-2.0 (LICENSE-MIT, LICENSE-APACHE) and includes\n"
-        "the code below, each section naming the crates that ship that text.\n"
+        f"Third-party notices for {ARTIFACTS.get(artifact, artifact)}.\n"
+        "Generated by sh/notices.py from the crates it links; do not edit.\n\n"
+        "Its own code is licensed under MIT or Apache-2.0 (https://github.com/moq-dev/moq);\n"
+        "it includes the code below, each section naming the crates that ship that text.\n"
     ]
-    sections = [(sorted(names), text) for text, names in texts.items()]
-    sections += [(sorted(names), read(CANONICAL[license])) for license, names in canonical.items()]
-    for names, text in sorted(sections):
+    for names, text in sorted((sorted(names), text) for text, names in found.items()):
         out.append(f"\n{RULE}\n{', '.join(names)}\n{RULE}\n\n{text}")
-    return "".join(out), missing
+    return "".join(out)
+
+
+def parse(text: str) -> dict[str, set[str]]:
+    """The sections of rendered notices, as render() takes them."""
+    parts = SECTION.split(text)
+    found: dict[str, set[str]] = defaultdict(set)
+    for names, body in zip(parts[1::2], parts[2::2], strict=True):
+        found[body.rstrip("\n") + "\n"].update(names.split(", "))
+    return found
+
+
+def cargo_crates(root: Path, crate: str, targets: list[str], features: list[str]) -> list[Crate]:
+    """The crates `crate` links for the targets and Cargo feature flags."""
+    tree = run(
+        "cargo",
+        "tree",
+        "--locked",
+        f"--package={crate}",
+        *[f"--target={target}" for target in targets],
+        *features,
+        # Build dependencies and proc macros run at build time and ship nothing.
+        "--edges=normal,no-proc-macro",
+        "--prefix=none",
+        "--format={p}",
+        cwd=root,
+    )
+    linked = {tuple(line.split()[:2]) for line in tree.splitlines()}
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version=1", "--all-features", cwd=root))
+    workspace = set(metadata["workspace_members"])
+    return [
+        Crate(
+            name=package["name"],
+            version=package["version"],
+            license=package["license"] or "",
+            directory=Path(package["manifest_path"]).parent,
+            local=package["id"] in workspace,
+            license_file=package.get("license_file"),
+        )
+        for package in metadata["packages"]
+        if (package["name"], f"v{package['version']}") in linked
+    ]
+
+
+def checkout(ref: str, into: Path) -> Path:
+    """Extract the tree of `ref`, fetching it from origin when it is a tag this clone lacks."""
+    if subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "--quiet", ref], capture_output=True).returncode:
+        tag = f"refs/tags/{ref}"
+        run("git", "-C", ROOT, "fetch", "--quiet", "--depth=1", "--no-tags", "origin", f"{tag}:{tag}")
+    archive = subprocess.run(["git", "-C", ROOT, "archive", ref], check=True, capture_output=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(into, filter="data")
+    return into
+
+
+def package_dir(source: Path, name: str) -> tuple[Path, dict]:
+    """The directory of package `name` in a source tree, as cargo finds it in a git checkout."""
+    # Only Nix builds read sources this way; Ubuntu 22.04's Python 3.10 runs the rest.
+    import tomllib
+
+    for parent, dirs, names in os.walk(source):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        if "Cargo.toml" in names:
+            manifest = tomllib.loads((Path(parent) / "Cargo.toml").read_text(encoding="utf-8"))
+            if manifest.get("package", {}).get("name") == name:
+                return Path(parent), manifest["package"]
+    # A workspace crate's source holds only its license files.
+    return source, {}
+
+
+def dir_crates(manifest: Path, scratch: Path) -> list[Crate]:
+    """The crates a JSON list names: each {name, version, src, local}, src a directory or .tar.gz."""
+    crates = []
+    for entry in json.loads(manifest.read_text(encoding="utf-8")):
+        source = Path(entry["src"])
+        if source.is_file():
+            with tarfile.open(source) as tar:
+                tar.extractall(scratch / source.name, filter="data")
+            (source,) = (scratch / source.name).iterdir()
+        source, package = package_dir(source, entry["name"])
+        license = package.get("license", "")
+        crates.append(
+            Crate(
+                name=entry["name"],
+                version=entry["version"],
+                license=license if isinstance(license, str) else "",
+                directory=source,
+                local=entry["local"],
+                license_file=package.get("license-file") if isinstance(package.get("license-file"), str) else None,
+            )
+        )
+    return crates
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--check", action="store_true", help="fail when a committed file is stale")
-    parser.add_argument("--root", type=Path, help="the workspace to read instead of this checkout")
-    parser.add_argument("--crate", choices=ARTIFACTS, help="write only this crate's notices, to --output")
-    parser.add_argument("--output", type=Path, help="where --crate's notices go")
+    commands = parser.add_subparsers(dest="command", required=True)
+    generate = commands.add_parser("generate", help="notices of a crate's cargo build")
+    generate.add_argument("--crate", required=True)
+    generate.add_argument("--target", action="append", required=True, help="a target the artifact ships; repeatable")
+    generate.add_argument("--features", help="Cargo features the build enables")
+    generate.add_argument("--no-default-features", action="store_true")
+    generate.add_argument("--ref", help="read this release tag's tree instead of the checkout")
+    generate.add_argument("--output", type=Path, required=True)
+    dirs = commands.add_parser("dirs", help="notices of the crates a JSON list names")
+    dirs.add_argument("--crate", required=True)
+    dirs.add_argument("--manifest", type=Path, required=True)
+    dirs.add_argument("--output", type=Path, required=True)
+    merge = commands.add_parser("merge", help="the union of notices")
+    merge.add_argument("--crate", required=True)
+    merge.add_argument("--output", type=Path, required=True)
+    merge.add_argument("inputs", type=Path, nargs="+")
+    collect = commands.add_parser("collect", help="the union of the notices staged with prebuilt libraries")
+    collect.add_argument("--crate", required=True)
+    collect.add_argument("--features", help="Cargo features the libraries were built with")
+    collect.add_argument("--ref", help="the release tag to generate from for a library staged without notices")
+    collect.add_argument("--output", type=Path, required=True)
+    collect.add_argument("slices", nargs="+", metavar="TARGET=DIR", help="a target and its library's directory")
+    commands.add_parser("check", help="every artifact's every possible build has license text")
     args = parser.parse_args()
-    if bool(args.crate) != bool(args.output) or (args.crate and args.check) or (args.root and not args.crate):
-        parser.error("--crate and --output go together, with an optional --root, and without --check")
 
-    global workspace_root
-    workspace_root = (args.root or ROOT).resolve()
-    metadata = json.loads(cargo("metadata", "--locked", "--format-version=1", "--all-features"))
-    packages: dict[tuple[str, str], list] = defaultdict(list)
-    for package in metadata["packages"]:
-        packages[(package["name"], package["version"])].append(package)
-    workspace = set(metadata["workspace_members"])
-
-    used: set[str] = set()
-    if args.crate:
-        text, missing = notices(args.crate, packages, workspace, used)
-        for entry in missing:
-            print(f"error: {args.crate} links {entry}, published without a license file", file=sys.stderr)
-        if missing:
-            return 1
-        args.output.write_text(text)
-        return 0
-
-    failed = False
-    for crate in ARTIFACTS:
-        text, missing = notices(crate, packages, workspace, used)
-        for entry in missing:
-            print(
-                f"error: {crate} links {entry}, published without a license file; "
-                "add its upstream text under notices/vendored/ and to VENDORED in sh/notices.py",
-                file=sys.stderr,
+    try:
+        if args.command == "generate":
+            features = ([f"--features={args.features}"] if args.features else []) + (
+                ["--no-default-features"] if args.no_default_features else []
             )
-            failed = True
-        path = OUT / f"{crate}.txt"
-        if args.check:
-            if not path.exists() or path.read_text() != text:
-                print(f"error: {path.relative_to(ROOT)} is stale; run sh/notices.py", file=sys.stderr)
-                failed = True
-        elif not missing:
-            path.write_text(text)
-
-    for key in sorted(VENDORED.keys() - used):
-        print(f"error: no artifact links {key} without its license files; drop it from VENDORED", file=sys.stderr)
-        failed = True
-    for directory in sorted((OUT / "vendored").iterdir()):
-        if directory.is_dir() and directory.name not in VENDORED.values():
-            print(f"error: VENDORED in sh/notices.py names no crate for {directory}", file=sys.stderr)
-            failed = True
-    return 1 if failed else 0
+            with tempfile.TemporaryDirectory() as scratch:
+                root = checkout(args.ref, Path(scratch)) if args.ref else ROOT
+                found = texts(cargo_crates(root, args.crate, args.target, features))
+            write(args.output, render(args.crate, found))
+        elif args.command == "collect":
+            features = [f"--features={args.features}"] if args.features else []
+            found = defaultdict(set)
+            with tempfile.TemporaryDirectory() as scratch:
+                root = None
+                for target, _, directory in (s.partition("=") for s in args.slices):
+                    staged = Path(directory) / "THIRD-PARTY-NOTICES"
+                    if staged.is_file():
+                        part = parse(staged.read_text(encoding="utf-8"))
+                    elif args.ref:
+                        # TODO(migration): moq-ffi 0.22.4 and earlier staged no notices; drop this
+                        # and --ref once packagers no longer restage them.
+                        root = root or checkout(args.ref, Path(scratch))
+                        part = texts(cargo_crates(root, args.crate, [target], features))
+                    else:
+                        raise MissingText(f"{staged} is missing, and no --ref names the release to generate it from")
+                    for text, names in part.items():
+                        found[text] |= names
+            write(args.output, render(args.crate, found))
+        elif args.command == "dirs":
+            with tempfile.TemporaryDirectory() as scratch:
+                found = texts(dir_crates(args.manifest, Path(scratch)))
+            write(args.output, render(args.crate, found))
+        elif args.command == "merge":
+            found: dict[str, set[str]] = defaultdict(set)
+            for path in args.inputs:
+                for text, names in parse(path.read_text(encoding="utf-8")).items():
+                    found[text] |= names
+            write(args.output, render(args.crate, found))
+        else:
+            for crate in ARTIFACTS:
+                texts(cargo_crates(ROOT, crate, ["all"], ["--all-features"]))
+            stale = [(DATA / "vendored", {d for d, _ in VENDORED.values()})]
+            stale.append((DATA / "supplements", {d for d, _ in SUPPLEMENTS.values()}))
+            for directory, named in stale:
+                for entry in sorted(directory.iterdir()):
+                    if entry.is_dir() and entry.name not in named:
+                        raise MissingText(f"sh/notices.py names no crate for {entry}")
+    except MissingText as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

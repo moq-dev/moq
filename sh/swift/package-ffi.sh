@@ -159,9 +159,13 @@ env ${xcode_sdk_env[@]+"${xcode_sdk_env[@]}"} xcodebuild -create-xcframework \
 # --- Zip and checksum the XCFramework ---
 XCF_ZIP="$OUTPUT_DIR/MoqFFI.xcframework.zip"
 rm -f "$XCF_ZIP"
-# The third-party notices ride beside the framework, since the zip is a release
-# asset of its own; SwiftPM ignores files next to the .xcframework.
-cp "$WORKSPACE_DIR/notices/moq-ffi.txt" "$STAGING/THIRD-PARTY-NOTICES"
+# The third-party notices of the three slices ride beside the framework, since the zip
+# is a release asset of its own; SwiftPM ignores files next to the .xcframework.
+python3 "$WORKSPACE_DIR/sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+    --output "$STAGING/THIRD-PARTY-NOTICES" \
+    "aarch64-apple-ios=$LIB_DIR/aarch64-apple-ios" \
+    "aarch64-apple-ios-sim=$LIB_DIR/aarch64-apple-ios-sim" \
+    "aarch64-apple-darwin=$LIB_DIR/aarch64-apple-darwin"
 (cd "$STAGING" && zip -r -q "$XCF_ZIP" "$(basename "$XCF")" THIRD-PARTY-NOTICES)
 
 # Move/copy to absolute path before computing checksum (swift requires
@@ -177,8 +181,9 @@ mkdir -p "$PKG_STAGE/Sources/MoqFFI"
 cp "$BINDINGS_DIR/moq.swift" "$PKG_STAGE/Sources/MoqFFI/Generated.swift"
 
 # Dual-license files lifted from the workspace root, plus the notices of the
-# third-party code moq-ffi links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE notices/moq-ffi.txt:THIRD-PARTY-NOTICES; do
+# third-party code the framework links, which binary redistributions must carry.
+cp "$STAGING/THIRD-PARTY-NOTICES" "$PKG_STAGE/THIRD-PARTY-NOTICES"
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE; do
     src="$WORKSPACE_DIR/${license%%:*}"
     [[ -f "$src" ]] || {
         echo "Error: missing $src" >&2

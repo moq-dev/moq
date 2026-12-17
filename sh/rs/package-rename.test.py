@@ -18,10 +18,13 @@ class PackageRenameTest(unittest.TestCase):
             binary = scratch / "binary"
             binary.write_text("#!/bin/sh\necho packaged\n")
             binary.chmod(0o755)
+            notices_file = scratch / "notices"
+            notices_file.write_text("Third-party notices\n")
             for name in ("moq",):
                 with self.subTest(name=name):
                     old = f"{name}-cli"
                     env = dict(os.environ, VERSION="99.0.0", ARCH="amd64", BINARY_PATH=str(binary))
+                    env["NOTICES_PATH"] = str(notices_file)
                     outputs = {}
                     for config, packager in (("nfpm", "deb"), ("transition", "deb"), ("nfpm", "rpm")):
                         output = scratch / f"{name}-{config}.{packager}"
@@ -80,7 +83,7 @@ class PackageRenameTest(unittest.TestCase):
                         else:
                             self.assertEqual(files, [destination / "usr/bin" / name, destination / notices[1:]])
                             self.assertEqual(files[0].read_bytes(), binary.read_bytes())
-                            self.assertEqual(files[1].read_bytes(), (ROOT / f"notices/{old}.txt").read_bytes())
+                            self.assertEqual(files[1].read_bytes(), notices_file.read_bytes())
 
 
 if __name__ == "__main__":

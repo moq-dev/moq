@@ -684,6 +684,11 @@ package-windows *args:
 package-nfpm *args:
     sh/rs/package-nfpm.sh "$@"
 
+# Generate the THIRD-PARTY-NOTICES a native artifact ships (sh/notices.py --help).
+[positional-arguments]
+notices *args:
+    python3 sh/notices.py "$@"
+
 # Build and package the moq-ffi native libraries, or only its bindings.
 [positional-arguments]
 package-ffi *args:

@@ -132,10 +132,16 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
 done
 
 # The workspace's dual license, plus the notices of the third-party code libmoq
-# links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE notices/libmoq.txt:THIRD-PARTY-NOTICES; do
-    cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
+# links, which binary redistributions must carry: nix installs its build's.
+for license in LICENSE-MIT LICENSE-APACHE; do
+    cp "$WORKSPACE_DIR/$license" "$PACKAGE_DIR/$license"
 done
+if [[ "$TARGET" == *"-windows-"* ]]; then
+    python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate libmoq --features openh264 --target "$TARGET" \
+        --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+else
+    cp "$RESULT_LINK/share/doc/libmoq/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+fi
 
 # Create archive
 cd "$OUTPUT_DIR"

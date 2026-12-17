@@ -126,6 +126,9 @@ rm -rf "$STAGE_LIBS" "$STAGE_BINDINGS" "$STAGE_FFI" "$STAGE_WRAPPER"
 mkdir -p "$STAGE_LIBS" "$STAGE_BINDINGS"
 
 cp "$STATICLIB" "$STAGE_LIBS/"
+# The notices of what the library links, as rs/moq-ffi/build.sh stages a release's.
+python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate moq-ffi --features openh264 --target "$HOST_TARGET" \
+    --output "$STAGE_LIBS/THIRD-PARTY-NOTICES"
 
 echo "go stage: generating bindings..." >&2
 uniffi-bindgen-go --library "$CDYLIB" --out-dir "$STAGE_BINDINGS" >&2

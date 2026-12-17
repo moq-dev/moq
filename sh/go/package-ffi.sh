@@ -105,9 +105,9 @@ for f in "$SOURCE_DIR"/moq/*.go; do
     cp "$f" "$PKG_STAGE/moq/"
 done
 
-# Dual-license files lifted from the workspace root, plus the notices of the
-# third-party code moq-ffi links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE notices/moq-ffi.txt:THIRD-PARTY-NOTICES; do
+# Dual-license files lifted from the workspace root. The third-party notices follow
+# the libraries staged below.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE; do
     src="$WORKSPACE_DIR/${license%%:*}"
     [[ -f "$src" ]] || {
         echo "Error: missing $src" >&2
@@ -197,6 +197,7 @@ GO_LIBS=(
     "x86_64-pc-windows-msvc:windows_amd64:moq_ffi.lib"
 )
 STAGED_ANY=false
+SLICES=()
 for entry in "${GO_LIBS[@]}"; do
     target="${entry%%:*}"
     rest="${entry#*:}"
@@ -212,6 +213,7 @@ for entry in "${GO_LIBS[@]}"; do
         size=$(wc -c <"$dest/$libname")
         echo "  go lib $goarch <- $target ($((size / 1024 / 1024)) MiB)"
         STAGED_ANY=true
+        SLICES+=("$target=$LIB_DIR/$target")
     else
         echo "  go lib $goarch: skipped, $src missing"
     fi
@@ -221,6 +223,11 @@ if [[ "$STAGED_ANY" != true ]]; then
     echo "Error: no per-target libs were staged; check --lib-dir layout" >&2
     exit 1
 fi
+
+# Binary redistributions must carry the notices of the third-party code the staged
+# libraries link: those rs/moq-ffi/build.sh staged beside each.
+python3 "$WORKSPACE_DIR/sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+    --output "$PKG_STAGE/THIRD-PARTY-NOTICES" "${SLICES[@]}"
 
 # --- 4. Minimal consumer-facing README rewrite ---
 # The full developer README lives in the monorepo; the published module

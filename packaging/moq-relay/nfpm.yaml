@@ -1,11 +1,11 @@
 # nfpm config for the moq-relay package.
 # Produces both .deb and .rpm from one definition.
-# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH.
+# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH, NOTICES_PATH.
 #
 # Usage:
-#   VERSION=1.2.3 ARCH=amd64 BINARY_PATH=target/release/moq-relay \
+#   VERSION=1.2.3 ARCH=amd64 BINARY_PATH=target/release/moq-relay NOTICES_PATH=THIRD-PARTY-NOTICES \
 #     nfpm pkg --packager deb --target dist/
-#   VERSION=1.2.3 ARCH=x86_64 BINARY_PATH=target/release/moq-relay \
+#   VERSION=1.2.3 ARCH=x86_64 BINARY_PATH=target/release/moq-relay NOTICES_PATH=THIRD-PARTY-NOTICES \
 #     nfpm pkg --packager rpm --target dist/
 
 name: moq-relay
@@ -30,7 +30,7 @@ contents:
       mode: 0755
 
   # Binary redistributions must carry the notices of the third-party code it links.
-  - src: notices/moq-relay.txt
+  - src: ${NOTICES_PATH}
     dst: /usr/share/doc/moq-relay/THIRD-PARTY-NOTICES
     file_info:
       mode: 0644

@@ -573,7 +573,7 @@ run = "python3 sh/notices.test.py"
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "notices/moq-cli.txt"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
 run = "python3 sh/rs/package-rename.test.py"
 
 [tests.tooling-gradle]

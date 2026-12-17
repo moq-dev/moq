@@ -101,7 +101,7 @@ cp "$SCRIPT_DIR/README.md" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
 # Binary redistributions must carry the notices of the third-party code the plugin links.
-cp "$WORKSPACE_DIR/notices/moq-gst.txt" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+cp "$RESULT_LINK/share/doc/moq-gst/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 
 "$SCRIPT_DIR/scrub.sh" "$PACKAGE_DIR/lib/gstreamer-1.0/$LIB_FILE"
 "$SCRIPT_DIR/smoke.sh" "$PACKAGE_DIR/lib/gstreamer-1.0"
