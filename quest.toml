@@ -492,6 +492,12 @@ tags = ["tooling"]
 paths = ["sh/gh/dependabot.test.py", "sh/gh/dependabot.py"]
 run = "python3 sh/gh/dependabot.test.py"
 
+[tests.tooling-py-package]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/py/package.test.py", "sh/py/package.py", "py/moq-rs/pyproject.toml"]
+run = "python3 sh/py/package.test.py"
+
 [tests.tooling-install-formula]
 tier = "pr"
 tags = ["tooling"]
