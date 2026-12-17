@@ -547,7 +547,7 @@ struct Pinned {
 }
 
 /// What an [`Open`] does next, `P` until its track answers.
-enum Lookup<P> {
+pub(crate) enum Lookup<P> {
 	/// Waiting for the track to answer on the broadcast it was opened on.
 	Opening {
 		broadcast: moq_net::broadcast::Consumer,
@@ -630,21 +630,6 @@ impl Binding {
 		})
 	}
 
-	/// [`open`](Self::open) without `'static` on the opener closure, for crate-internal async
-	/// callers whose output type may not be `'static`.
-	#[cfg(feature = "async")]
-	pub(crate) async fn open_scoped<P, T, E>(
-		&self,
-		mut open: impl FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P>,
-	) -> crate::Result<(moq_net::broadcast::Consumer, T)>
-	where
-		P: kio::Task<Output = Result<T, E>>,
-		E: Into<crate::Error>,
-	{
-		let mut lookup = None;
-		kio::wait(|waiter| self.poll_open(&mut lookup, &mut open, waiter)).await
-	}
-
 	/// Subscribe to track `name` of the bound broadcast, answered with the broadcast and the
 	/// subscriber once SUBSCRIBE_OK arrives, as [`open`](Self::open) does.
 	pub fn subscribe(
@@ -714,8 +699,9 @@ impl Binding {
 		false
 	}
 
-	/// Drive one open step on this binding, shared by [`Open::poll_ok`] and [`Self::open_scoped`].
-	fn poll_open<P, T, E>(
+	/// Drive one open step on this binding, for [`Open::poll_ok`] and crate-internal tasks whose
+	/// opener or output may not be `'static`.
+	pub(crate) fn poll_open<P, T, E>(
 		&self,
 		lookup: &mut Option<Lookup<P>>,
 		open: &mut (impl FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P> + ?Sized),
