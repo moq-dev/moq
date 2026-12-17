@@ -910,7 +910,7 @@ export class Subscriber {
 		}
 
 		// An info lookup alone reads no groups, so it asks for the track's status rather than subscribing.
-		if (!known && (bounded(request.subscription.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
+		if (!known && (bounded(request.subscription?.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
 			await this.#runHistory(broadcast, request, valid);
 			return;
 		}
@@ -1724,7 +1724,7 @@ export class Subscriber {
 
 		this.#aliases.resubscribe({ broadcast, name: request.name });
 		// A live join already placed starts at its group, as a time start would.
-		const held = wireHeld(request.subscription);
+		const held = wireHeld(request.subscription ?? {});
 		const ranges = placedAsTimes(held.ranges, held.placed);
 		const bounds = wireSpan(ranges);
 		const start = wireStart(ranges);
@@ -1735,7 +1735,7 @@ export class Subscriber {
 			// Read now, since a subscriber can join while the stream opened. Updates follow it.
 			subscriberPriority: toWire(request.priority),
 			// Fixed for the subscription's life: no REQUEST_UPDATE parameter carries it.
-			groupOrder: rangesPolicy(request.subscription.ranges ?? []).order,
+			groupOrder: rangesPolicy(request.subscription?.ranges ?? []).order,
 			// A known start is absolute, except group 0, which joins live with no filter. A Next
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.

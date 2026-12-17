@@ -276,13 +276,14 @@ test("a payload lookup never gets the metadata copy", async () => {
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();
 	broadcast.serveMeta();
-	const pulled = broadcast.requestedTrack();
+	using requests = broadcast.requests();
+	const pulled = requests.requestedTrack();
 	const meta = consumer.meta("video").subscribe();
 	const metaRequest = defined(await pulled);
 	expect(metaRequest.meta).toBe(true);
 	const metaTrack = metaRequest.accept({ timescale: Timescale.MILLI });
 	const payload = consumer.track("video").subscribe();
-	const request = defined(await broadcast.requestedTrack());
+	const request = defined(await requests.requestedTrack());
 	expect(request.meta).toBe(false);
 	const payloadTrack = request.accept({ timescale: Timescale.MILLI });
 
@@ -520,7 +521,8 @@ test.each(VIA)("lite-08 carries timestamps without lengths through a %s", async 
 	const chained = await chain(Version.DRAFT_08, Version.DRAFT_08, via);
 	try {
 		chained.broadcast.serveTimestamps();
-		const pending = chained.broadcast.requestedTrack();
+		using handler = chained.broadcast.requests();
+		const pending = handler.requestedTrack();
 		const reader = chained.remote.meta("video").subscribe();
 		const request = defined(await clock.drive(timeout(TIMEOUT, pending)));
 		expect(request.meta).toBe(true);
