@@ -173,6 +173,8 @@ impl Machine for State {
 						d.timeout = later();
 					}
 					Action::Wait(deadline) => out.push(Effect::Wait(deadline)),
+					// Nothing arrives in the model, so the deadline decides.
+					Action::Expired => d.expire(),
 					Action::Failed(err) => {
 						self.reported = Some(err.clone());
 						out.push(Effect::Error(err));

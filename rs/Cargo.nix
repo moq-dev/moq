@@ -22873,6 +22873,15 @@ rec {
               "v4"
             ];
           }
+          {
+            name = "windows-sys";
+            packageId = "windows-sys 0.101.0";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_System_IO"
+              "Win32_Networking_WinSock"
+            ];
+          }
         ];
         devDependencies = [
           {

@@ -5067,6 +5067,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
+ "windows-sys 0.101.0",
  "workspace-hack",
 ]
 
