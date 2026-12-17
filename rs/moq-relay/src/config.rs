@@ -967,6 +967,41 @@ mod tests {
 		}
 	}
 
+	// The backslash is what a quoting renderer would escape, so a substring scrub would miss it.
+	const MALFORMED_URL: &str = r"https://user:fixture-pass@example:bad/?jwt=fixture\x";
+
+	/// A malformed URL refused from a flag, the env, or a file names its key and reason
+	/// but none of the URL's secrets.
+	fn assert_malformed_url_hidden(err: anyhow::Error, key: &str) {
+		let err = format!("{err:#}");
+		assert!(!err.contains("fixture"), "leaked: {err}");
+		assert!(err.contains("invalid port number") && err.contains(key), "{err}");
+	}
+
+	#[test]
+	fn malformed_url_flag_and_env_hide_secrets() {
+		if !test_env::Env::default().set("MOQ_AUTH_URL", MALFORMED_URL).isolate() {
+			return;
+		}
+		let err = Config::parse(["moq-relay"]).expect_err("a malformed env URL must not boot");
+		assert_malformed_url_hidden(err, "--auth-url");
+		let err =
+			Config::parse(["moq-relay", "--auth-url", MALFORMED_URL]).expect_err("a malformed flag must not boot");
+		assert_malformed_url_hidden(err, "--auth-url");
+	}
+
+	#[test]
+	fn malformed_url_file_hides_secrets() {
+		if !test_env::Env::without(&["MOQ_AUTH_URL"]).isolate() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("relay.toml");
+		std::fs::write(&path, format!("[auth]\nurl = '{MALFORMED_URL}'\n")).unwrap();
+		let err = Config::parse(["moq-relay", path.to_str().unwrap()]).expect_err("a malformed file URL must not boot");
+		assert_malformed_url_hidden(err, "auth.url");
+	}
+
 	/// A released `--server-*` spelling stops the relay and names its replacement.
 	///
 	/// Booting anyway is the failure this replaced: those flags land on hidden
