@@ -716,6 +716,28 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
+	it("never trades a larger picture for a smaller one that costs more as the rate rises", async () => {
+		// An unlabelled 1080p AV1 source prices below the 720p H.264 rung beside it.
+		const av1 = config("av01.0.08M.08", { codedWidth: 1920, codedHeight: 1080 });
+		const h264 = config("avc1.64001f", { codedWidth: 1280, codedHeight: 720 });
+		const sourcePrice = Catalog.Video.expectedBitrate(av1) ?? 0;
+		const rungPrice = Catalog.Video.expectedBitrate(h264) ?? 0;
+		expect(sourcePrice).toBeLessThan(rungPrice);
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({ broadcast: mockBroadcast({ source: av1, "720p": h264 }), rate });
+		try {
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(sourcePrice / 0.8));
+			for (const price of [sourcePrice, rungPrice, 10 * rungPrice]) {
+				rate.set(Math.ceil(price / 0.8));
+				await waitFor(source.out.track, (value) => value === "source");
+				expect(source.out.track.peek()).toBe("source");
+			}
+		} finally {
+			source.close();
+		}
+	});
+
 	it("steps down a ladder that declares no bitrate at all by its sizes", async () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({

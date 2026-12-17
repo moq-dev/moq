@@ -24,7 +24,8 @@ export type Target = {
 	height?: number;
 
 	// Maximum desired bitrate in bits per second, a cap rather than a hint: selection picks the
-	// best rendition within it, and `0` picks the lowest rendition with a known bitrate.
+	// best rendition within it, and `0` picks the lowest-priced rendition. A rendition's price is its
+	// declared bitrate, else what its coded size typically costs (`Catalog.Video.expectedBitrate`).
 	// Omit it to select from the `rate` input instead.
 	bitrate?: number;
 };
@@ -58,7 +59,8 @@ export type SourceOutput = {
 
 	/**
 	 * The receive rate, in bits per second, at which selection settles on the best rendition
-	 * the target allows, or undefined when no candidate has a catalog bitrate. A player claims it
+	 * the target allows, priced as selection prices it (a declared bitrate, else what its coded size
+	 * typically costs), or undefined when that rendition has neither. A player claims it
 	 * as its viewer ceiling, so a grant that reaches it makes that rendition selectable.
 	 *
 	 * @internal Feeds the player's viewer claim.

@@ -95,31 +95,31 @@ function byDimensions(width: number | undefined, height: number | undefined, rot
 /**
  * Filter and rank renditions by a maximum bitrate budget.
  * A rendition's bitrate is the one it declares, else what its coded size typically costs
- * ({@link Catalog.Video.expectedBitrate}), so a transcoder's unlabelled source still ranks above its rungs.
- * Returns renditions within budget (highest bitrate first for best quality).
+ * ({@link Catalog.Video.expectedBitrate}), so a transcoder's unlabelled source is still priced.
+ * Returns renditions within budget, best first as {@link Catalog.Video.ranked} orders them (largest
+ * picture, then highest bitrate), so a wider budget never trades a larger picture for a smaller one
+ * that costs more, such as an AV1 source for an H.264 rung.
  * Over-budget renditions, and unsized ones that declare no bitrate, are excluded.
  * If nothing is within budget, falls back to the single lowest-bitrate rendition.
  */
 function byBitrate(target: number): RenditionFilter {
 	return (entries) => {
-		const within: { name: string; bitrate: number }[] = [];
+		const within: [string, Catalog.VideoConfig][] = [];
 		const rest: { name: string; bitrate: number }[] = [];
 
 		for (const [name, config] of entries) {
 			const bitrate = Catalog.Video.expectedBitrate(config);
 			if (bitrate === undefined) continue;
 			if (bitrate <= target) {
-				within.push({ name, bitrate });
+				within.push([name, config]);
 			} else {
 				rest.push({ name, bitrate });
 			}
 		}
 
 		// Best quality within budget
-		within.sort((a, b) => b.bitrate - a.bitrate);
-
 		if (within.length > 0) {
-			return within.map((e) => e.name);
+			return Catalog.Video.ranked(Object.fromEntries(within)).map(([name]) => name);
 		}
 
 		// Degrade to lowest over-budget bitrate.

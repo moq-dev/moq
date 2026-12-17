@@ -479,7 +479,9 @@ impl VideoConfig {
 		if let Some(bitrate) = self.bitrate {
 			return Some(bitrate);
 		}
-		let pixels = u64::from(self.coded_width?) * u64::from(self.coded_height?);
+		// A zero side is no size, as `@moq/hang` reads it.
+		let side = |side: Option<u32>| side.filter(|side| *side > 0).map(u64::from);
+		let pixels = side(self.coded_width)? * side(self.coded_height)?;
 		let framerate = self.framerate.filter(|fps| *fps > 0.0).unwrap_or(30.0);
 		Some(typical_bitrate(pixels, framerate, self.codec.kind()))
 	}
@@ -554,6 +556,10 @@ mod test {
 		for case in cases {
 			assert_eq!(case.config.expected_bitrate(), case.bitrate, "{}", case.name);
 		}
+		// A catalog refuses a zero side, but a config built in code can carry one.
+		let mut zero = VideoConfig::new(VideoCodec::VP8);
+		(zero.coded_width, zero.coded_height) = (Some(0), Some(720));
+		assert_eq!(zero.expected_bitrate(), None);
 	}
 
 	#[test]
