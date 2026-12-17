@@ -192,7 +192,25 @@ mod publisher_ranked {
 	use moq_net::fuzz::RankedDrain;
 	use swole::bench;
 
-	use super::BACKLOG;
+	use super::{BACKLOG, LIVE};
+
+	#[bench(args = LIVE, setup = RankedDrain::ranges, items = |_: u64| 1)]
+	fn pick(mut run: RankedDrain) -> RankedDrain {
+		run.drain();
+		run
+	}
+
+	#[bench(args = LIVE, setup = RankedDrain::gaps, items = |_: u64| 1)]
+	fn gaps(mut run: RankedDrain) -> RankedDrain {
+		run.drain();
+		run
+	}
+
+	#[bench(args = LIVE, setup = RankedDrain::edited, items = |_: u64| 1)]
+	fn edited(mut run: RankedDrain) -> RankedDrain {
+		run.drain();
+		run
+	}
 
 	#[bench(args = BACKLOG, setup = RankedDrain::new, items = |backlog: u64| backlog - 2)]
 	fn drain(mut run: RankedDrain) -> RankedDrain {

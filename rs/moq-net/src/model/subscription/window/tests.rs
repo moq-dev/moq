@@ -998,3 +998,34 @@ fn a_placement_leaves_unrelated_waiters_asleep() {
 	window.settle(None, &keys);
 	assert_eq!(window.take_changes(), Some(BTreeSet::new()));
 }
+
+/// Compare the widest covering budget against a scan, including duplicate
+/// intervals and aligned blocks at both ends of the key space.
+#[cfg(feature = "async")]
+#[test]
+fn ranked_budgets_follow_overlaps_and_removals() {
+	let mut layer = Ranked::default();
+	let max = u64::MAX;
+	let runs = [
+		(0..=max, Duration::ZERO),
+		(3..=max - 2, Duration::from_secs(1)),
+		(4..=15, Duration::from_secs(2)),
+		(7..=23, Duration::from_secs(3)),
+		(7..=23, Duration::from_secs(3)),
+		(9..=12, Duration::MAX),
+	];
+	for (run, budget) in &runs {
+		layer.change(run.clone(), *budget, 1);
+	}
+	for (n, (run, budget)) in runs.iter().enumerate() {
+		for key in (0..32).chain(max - 4..=max) {
+			let expected = runs[n..]
+				.iter()
+				.filter_map(|(run, budget)| run.contains(&key).then_some(*budget))
+				.max();
+			assert_eq!(layer.at(key), expected);
+		}
+		layer.change(run.clone(), *budget, -1);
+	}
+	assert!(layer.history.is_empty() && layer.blocks.is_empty());
+}

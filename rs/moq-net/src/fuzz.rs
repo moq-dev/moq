@@ -345,6 +345,21 @@ impl RankedDrain {
 		Self(crate::model::track::RankedBench::new(backlog))
 	}
 
+	/// One group ready among `count` ranges at two priorities.
+	pub fn ranges(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::ranges(count, false))
+	}
+
+	/// Only the lower priority has groups, in every gap of the higher priority.
+	pub fn gaps(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::ranges(count, true))
+	}
+
+	/// A descending backlog after adding empty ranges above it.
+	pub fn edited(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::edited(count))
+	}
+
 	/// Hand out every stale group by rank.
 	pub fn drain(&mut self) {
 		self.0.drain()

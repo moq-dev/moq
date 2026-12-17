@@ -234,3 +234,55 @@ fn gaps_are_the_keys_outside_the_stale_runs_in_order() {
 		}
 	}
 }
+
+/// A layer may have gaps full of another policy's groups. Retuning one range
+/// moves its unread group without changing the placement of its neighbors.
+#[test]
+fn ranked_picks_cross_gaps_and_follow_retunes() {
+	for order in [Order::Ascending, Order::Descending] {
+		let producer = track_producer("test", Info::timed());
+		producer.starts_at_keys();
+		let single = |key| Range::from(Start::Time(key)).with_end(key).with_order(order);
+		let ranges = (0..8).map(|key| single(key).with_priority((key % 2) as i8));
+		let mut subscriber = producer.subscribe(Subscription::default().with_ranges(ranges));
+		for key in [0, 2, 3, 4, 5, 6] {
+			write_group(&producer, key);
+		}
+		let ascending = order == Order::Ascending;
+		assert_eq!(ranked(&mut subscriber), Some(if ascending { 3 } else { 5 }));
+		subscriber
+			.edit(Edit {
+				retire: vec![4],
+				add: vec![(4, single(4).with_priority(2))],
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(ranked(&mut subscriber), Some(4));
+		assert_eq!(ranked(&mut subscriber), Some(if ascending { 5 } else { 3 }));
+		for key in if ascending { [0, 2, 6] } else { [6, 2, 0] } {
+			assert_eq!(ranked(&mut subscriber), Some(key));
+		}
+		assert_eq!(ranked(&mut subscriber), None);
+	}
+}
+
+#[test]
+fn ranked_drain_remembers_gaps_in_a_higher_priority() {
+	let producer = track_producer("test", Info::timed());
+	producer.starts_at_keys();
+	let ranges = (0..128).map(|key| {
+		Range::from(Start::Time(key))
+			.with_end(key)
+			.with_priority((key % 2) as i8)
+	});
+	let mut subscriber = producer.subscribe(Subscription::default().with_ranges(ranges));
+	for key in (0..128).step_by(2) {
+		write_group(&producer, key);
+	}
+	cursor::JUDGED.set(0);
+	for key in (0..=126).rev().step_by(2) {
+		assert_eq!(ranked(&mut subscriber), Some(key));
+	}
+	// Each group is rejected once at the higher priority and taken once at the lower.
+	assert_eq!(cursor::JUDGED.get(), 128);
+}

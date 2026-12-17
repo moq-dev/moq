@@ -11,7 +11,7 @@ use std::{
 	time::Duration,
 };
 
-use super::{Cover, Range, Start, widest};
+use super::{Cover, Policy, Range, Start, widest};
 
 /// One range resolved to groups: from `start` up to the exclusive `end`, `None` while it
 /// stays open.
@@ -449,6 +449,65 @@ impl Default for Joining {
 	}
 }
 
+/// Ranges sharing a delivery order and priority. History has no freshness
+/// limit. For finite budgets, decompose each interval into aligned power-of-two
+/// blocks: at most two per size, and only one of each size can contain a key.
+/// Thus finding the widest budget never walks overlapping ranges or max ages.
+#[derive(Debug, Default)]
+pub(in crate::model) struct Ranked {
+	history: Cover,
+	blocks: BTreeMap<u32, BTreeMap<u64, BTreeMap<Duration, usize>>>,
+}
+
+impl Ranked {
+	fn change(&mut self, run: ops::RangeInclusive<u64>, budget: Duration, delta: i64) {
+		if budget == Duration::MAX {
+			self.history.add(run, delta);
+			return;
+		}
+		// The exclusive end of an open range needs one more bit.
+		let mut start = u128::from(*run.start());
+		let end = u128::from(*run.end()) + 1;
+		while start < end {
+			let shift = start.trailing_zeros().min((end - start).ilog2());
+			let base = start as u64;
+			let level = self.blocks.entry(shift).or_default();
+			let budgets = level.entry(base).or_default();
+			let count = budgets.entry(budget).or_default();
+			if delta > 0 {
+				*count += 1;
+			} else {
+				*count -= 1;
+				if *count == 0 {
+					budgets.remove(&budget);
+				}
+				if budgets.is_empty() {
+					level.remove(&base);
+				}
+				if level.is_empty() {
+					self.blocks.remove(&shift);
+				}
+			}
+			start += 1u128 << shift;
+		}
+	}
+
+	/// The widest budget covering this group, if the policy reads it.
+	#[cfg(feature = "async")]
+	pub fn at(&self, key: u64) -> Option<Duration> {
+		if self.history.contains(key) {
+			return Some(Duration::MAX);
+		}
+		self.blocks
+			.iter()
+			.filter_map(|(&shift, level)| {
+				let base = key & u64::MAX.checked_shl(shift).unwrap_or(0);
+				Some(*level.get(&base)?.last_key_value()?.0)
+			})
+			.max()
+	}
+}
+
 /// A subscriber's [`Range`]s resolved to the group starts it reads, each by the key its
 /// caller gave it, so an edit resolves only the ranges it adds and leaves every other where
 /// it resolved.
@@ -463,6 +522,9 @@ pub(in crate::model) struct Window {
 	/// The groups the spans read, or may come to read once a lookup answers, by the budget of
 	/// their ranges: see [`Span::layer`].
 	layers: BTreeMap<Duration, Cover>,
+	/// Readable groups by rank and freshness budget. Unlike layers, these include
+	/// provisional joins and exclude time starts waiting on a lookup.
+	ranked: BTreeMap<Policy, Ranked>,
 	/// Each non-empty range placed, by key.
 	spans: crate::util::ById<Span>,
 	/// The ranges waiting on a first group, by key: a live join with nothing to reach back
@@ -587,6 +649,7 @@ impl Window {
 			budgets: BTreeMap::new(),
 			histories: 0,
 			layers: BTreeMap::new(),
+			ranked: BTreeMap::new(),
 			spans: Default::default(),
 			pending: BTreeSet::new(),
 			looking: BTreeSet::new(),
@@ -660,12 +723,13 @@ impl Window {
 		}
 		for &(key, range) in added {
 			if retuned.contains(&key) {
-				let old = self.ranges.insert(key, range).expect("a retuned range");
+				let old = self.ranges[&key];
 				self.uncount_budget(&old);
 				self.count_budget(&range);
 				// Its groups take the new budget where it stands.
-				if let Some(span) = self.spans.remove(&key) {
-					self.uncount(key, &span);
+				let span = self.unplace(key);
+				self.ranges.insert(key, range);
+				if let Some(span) = span {
 					self.count(
 						key,
 						Span {
@@ -673,6 +737,8 @@ impl Window {
 							..span
 						},
 					);
+				} else if self.pending.contains(&key) || self.reaching.contains(&key) {
+					self.provisional(key, 1);
 				}
 				continue;
 			}
@@ -758,9 +824,28 @@ impl Window {
 		self.ranges.get(&key)
 	}
 
+	/// Highest priority first, newest before oldest on a tie.
+	#[cfg(feature = "async")]
+	pub fn ranked(&self) -> impl Iterator<Item = (&Policy, &Ranked)> {
+		self.ranked.iter().rev()
+	}
+
+	fn provisional(&mut self, key: u64, delta: i64) {
+		self.rank(key, 0..=self.ranges[&key].end.unwrap_or(u64::MAX), delta);
+	}
+
+	fn rank(&mut self, key: u64, run: ops::RangeInclusive<u64>, delta: i64) {
+		let range = self.ranges[&key];
+		let layer = self.ranked.entry(range.policy()).or_default();
+		layer.change(run, range.budget(), delta);
+		if layer.history.is_empty() && layer.blocks.is_empty() {
+			self.ranked.remove(&range.policy());
+		}
+	}
+
 	/// Each range with the groups it reads, as [`Self::coverage`] counts them: a placed span's
 	/// run, or every group up to its end for a range not placed yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg(all(test, feature = "async"))]
 	pub fn reads(&self) -> impl Iterator<Item = (&Range, ops::RangeInclusive<u64>)> + '_ {
 		let placed = (self.spans.iter()).filter_map(|(id, span)| Some((self.ranges.get(id)?, span.groups.clone()?)));
 		let unplaced = (self.pending.iter().chain(&self.reaching)).filter_map(|id| {
@@ -860,19 +945,29 @@ impl Window {
 
 	/// Take out the range keyed `key`, if any.
 	fn retire(&mut self, key: u64) {
-		let Some(range) = self.ranges.remove(&key) else {
+		let Some(&range) = self.ranges.get(&key) else {
 			return;
 		};
 		self.uncount_budget(&range);
 		if let Some(changed) = &mut self.changed {
 			changed.remove(&key);
 		}
+		self.unplace(key);
+		self.ranges.remove(&key);
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
 		self.joining.remove(&key);
-		if let Some(span) = self.spans.remove(&key) {
-			self.uncount(key, &span);
+	}
+
+	/// Remove the old placement before replacing its range or policy.
+	fn unplace(&mut self, key: u64) -> Option<Span> {
+		let span = self.spans.remove(&key);
+		if let Some(span) = &span {
+			self.uncount(key, span);
+		} else if self.pending.contains(&key) || self.reaching.contains(&key) {
+			self.provisional(key, -1);
 		}
+		span
 	}
 
 	/// Whether nothing is left to resolve as groups arrive.
@@ -962,6 +1057,7 @@ impl Window {
 		if !self.reaching.is_empty() {
 			let placed = self.spans.len();
 			for key in std::mem::take(&mut self.reaching) {
+				self.provisional(key, -1);
 				self.place_range(key, latest, holdings);
 			}
 			moved = self.spans.len() > placed;
@@ -1360,6 +1456,7 @@ impl Window {
 		self.groups = Cover::default();
 		self.missable = Cover::default();
 		self.layers.clear();
+		self.ranked.clear();
 		self.named.clear();
 		self.unnamed = 0;
 		self.reached_back.clear();
@@ -1393,6 +1490,7 @@ impl Window {
 			// A hop whose copies place the join waits on them, as one with no group yet does.
 			Start::Live { .. } if holdings.defers() => {
 				self.pending.insert(key);
+				self.provisional(key, 1);
 				return;
 			}
 			// Placed already, where a copy resolved it: one left with no start reached back.
@@ -1411,6 +1509,7 @@ impl Window {
 					(Join::Oldest, _) => (None, false),
 					(Join::Empty | Join::Unknown, _) => {
 						self.reaching.insert(key);
+						self.provisional(key, 1);
 						return;
 					}
 				}
@@ -1434,6 +1533,7 @@ impl Window {
 					// everything meanwhile.
 					(None, None) => {
 						self.pending.insert(key);
+						self.provisional(key, 1);
 						return;
 					}
 					// The latest group holds the live edge. One made before any group then starts at
@@ -1447,6 +1547,7 @@ impl Window {
 						// it resolves.
 						Join::Empty | Join::Unknown => {
 							self.reaching.insert(key);
+							self.provisional(key, 1);
 							return;
 						}
 					},
@@ -1462,6 +1563,7 @@ impl Window {
 			Placed::At(start, floored) => (start, floored),
 			Placed::Pending => {
 				self.pending.insert(key);
+				self.provisional(key, 1);
 				return;
 			}
 			// With a history handler the lookup alone places the start, even on an empty track.
@@ -1499,6 +1601,7 @@ impl Window {
 		span.layer = span.budgeted();
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), 1);
+			self.rank(key, run.clone(), 1);
 		}
 		if let Some(run) = &span.layer {
 			self.layers.entry(span.budget).or_default().add(run.clone(), 1);
@@ -1528,6 +1631,7 @@ impl Window {
 	fn uncount(&mut self, key: u64, span: &Span) {
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), -1);
+			self.rank(key, run.clone(), -1);
 		}
 		if let Some(run) = &span.layer {
 			let layer = self.layers.get_mut(&span.budget).expect("a counted layer");

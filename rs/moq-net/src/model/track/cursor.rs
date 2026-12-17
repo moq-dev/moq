@@ -1374,7 +1374,7 @@ pub(super) struct Filter {
 	/// budget. Scanned in the cache in the subscription's order, so each cached group in
 	/// them is visited once.
 	pub(super) owed: RangeInclusiveSet<u64>,
-	/// What a ranked read found stale of what it holds unread, forgotten as it is owed anew.
+	/// What a ranked read ruled out per policy, forgotten as it is owed anew.
 	pub(super) proven: Proven,
 	/// The keys the arrival walk just took in, until [`Cursor::owe_arrivals`] owes them.
 	/// Empty between reads, and kept at up to [`ARRIVED_KEPT`] keys of capacity so a wake
@@ -1740,7 +1740,7 @@ impl Cursor {
 	/// reads resolve against the new ranges.
 	pub(super) fn window_moved(&mut self) {
 		self.record.delivered.reopen(self.filter.window.held());
-		// What a retired range proved would otherwise outlive it under a budget another shares.
+		// Range edits can change both coverage and the widest budget at each key.
 		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
@@ -1991,18 +1991,17 @@ impl Cursor {
 		// The arrival walk reads the window from the floor.
 		let admitted = Admitted::new(&self.filter.window, self.floor(), self.end_key);
 		let moved = self.filter.admitted_at.and_then(|_| {
-			let cached = {
+			let gained = {
 				let state = self.state.read();
-				state
-					.data
-					.lookup
-					.first_key_value()
-					.map(|(first, _)| *first)
-					.zip(state.data.lookup.last_key_value().map(|(last, _)| *last))
-			};
-			let gained = match cached {
-				Some((first, last)) => admitted.gained(&self.filter.admitted, first, last)?,
-				None => admitted.gained(&self.filter.admitted, 1, 0)?,
+				let cache = &state.data.lookup;
+				let mut gained = match (cache.first_key_value(), cache.last_key_value()) {
+					(Some((&first, _)), Some((&last, _))) => admitted.gained(&self.filter.admitted, first, last)?,
+					_ => admitted.gained(&self.filter.admitted, 1, 0)?,
+				};
+				// Empty gains would cost a cache probe on every ranked pick. Later
+				// arrivals are owed independently by owe_arrivals.
+				gained.retain(|run| cache.range(run.clone()).next().is_some());
+				gained
 			};
 			let owed = self
 				.filter
@@ -2126,11 +2125,11 @@ impl Cursor {
 
 	/// The group this arrival read holds unread, owed and cached, answered by a fill, or a head
 	/// answered, that ranks highest by the policy it would go out at now, with where it came
-	/// from and its rank. Within one range's run its groups rank in that range's order, so the
-	/// first one there the range still wants ranks highest among them; the best of those, one
-	/// per range, is the best of all. `None` when no range wants any it holds.
+	/// from and its rank. Ranges sharing a policy agree on order. A group fresh under
+	/// any of them is fresh under the widest budget covering it, so the first policy
+	/// with a fresh group wins. `None` when no range wants any group held.
 	///
-	/// Each range passes over what an earlier read proved stale under its budget (see
+	/// Each policy passes over groups it already rejected, including gaps in its coverage (see
 	/// [`Proven`]), so a backlog one range finds stale and another still wants costs each group
 	/// one look as it drains, not one per read.
 	#[cfg(feature = "async")]
@@ -2146,6 +2145,7 @@ impl Cursor {
 			&state,
 			Basis {
 				changed: changes.count,
+				bound: drift.bound,
 				servable: drift.edge.servable.clone(),
 				floor: state.data.upstream.live_floor,
 				owed,
@@ -2154,18 +2154,44 @@ impl Cursor {
 			},
 			changes,
 		);
-		let best = self.rank_unread(&state, drift, |budget, run, ascending, wants| {
-			self.first_fresh(&state, owed, run, ascending, proven.under(budget), wants)
+		let mut judge = Judge::new(&state, &drift.edge);
+		let best = self.filter.window.ranked().find_map(|(&policy, layer)| {
+			let ascending = policy.order == Order::Ascending;
+			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
+				layer
+					.at(key)
+					.is_some_and(|budget| !judge.is_stale(key, clamp_max_delay(budget, drift.bound)))
+			})?;
+			Some((
+				key,
+				taken,
+				(policy.priority, crate::priority::in_group(key, 0, policy.order)),
+			))
 		});
-		proven.settle();
 		// Every verdict passed over must still stand: judged afresh, the pick is the same. Only on
 		// the unit tests' frozen or simulated clock: on a live one a group can age, or a writer
 		// abort or start one, between the two scans.
 		#[cfg(test)]
 		{
-			let afresh = self.rank_unread(&state, drift, |_, run, ascending, wants| {
-				self.first_unread(&state, owed, run, ascending, wants)
-			});
+			let mut judge = Judge::new(&state, &drift.edge);
+			let afresh = self
+				.filter
+				.window
+				.reads()
+				.filter_map(|(range, run)| {
+					let policy = range.policy();
+					let budget = clamp_max_delay(range.budget(), drift.bound);
+					let (key, taken) =
+						self.first_unread(&state, owed, run, policy.order == Order::Ascending, |key| {
+							!judge.is_stale(key, budget)
+						})?;
+					Some((
+						key,
+						taken,
+						(policy.priority, crate::priority::in_group(key, 0, policy.order)),
+					))
+				})
+				.max_by_key(|(_, _, rank)| *rank);
 			debug_assert_eq!(
 				afresh.map(|(key, _, rank)| (key, rank)),
 				best.map(|(key, _, rank)| (key, rank)),
@@ -2181,46 +2207,18 @@ impl Cursor {
 		Some((consumer, taken, rank))
 	}
 
-	/// The best of what `first` finds unread in each range's run, ascending or not, that the
-	/// range wants under its budget, with where it came from and its rank.
-	#[cfg(feature = "async")]
-	fn rank_unread(
-		&self,
-		state: &TrackState,
-		drift: &Drift,
-		mut first: impl FnMut(Duration, ops::RangeInclusive<u64>, bool, &mut dyn FnMut(u64) -> bool) -> Option<(u64, Taken)>,
-	) -> Option<(u64, Taken, Rank)> {
-		let mut best: Option<(u64, Taken, Rank)> = None;
-		let mut judge = Judge::new(state, &drift.edge);
-		for (range, run) in self.filter.window.reads() {
-			let policy = range.policy();
-			let budget = clamp_max_delay(range.budget(), drift.bound);
-			let mut wants = |key: u64| !judge.is_stale(key, budget);
-			let ascending = policy.order == Order::Ascending;
-			let Some((key, taken)) = first(budget, run, ascending, &mut wants) else {
-				continue;
-			};
-			let rank = (policy.priority, crate::priority::in_group(key, 0, policy.order));
-			if best.is_none_or(|(_, _, best)| rank > best) {
-				best = Some((key, taken, rank));
-			}
-		}
-		best
-	}
-
-	/// [`Self::first_unread`], passing over the runs of `stale` and adding to them what it
-	/// passes, up to the furthest key it or they found stale: a group landing past that later
-	/// falls outside them rather than splitting one, and a scan finding nothing stale adds nothing.
+	/// Remember rejected groups per policy until the window moves or the
+	/// cursor owes them anew. This includes groups in other policies' gaps.
 	#[cfg(feature = "async")]
 	fn first_fresh(
 		&self,
 		state: &TrackState,
 		owed: bool,
-		run: ops::RangeInclusive<u64>,
 		ascending: bool,
 		stale: &mut RangeInclusiveSet<u64>,
 		mut wants: impl FnMut(u64) -> bool,
 	) -> Option<(u64, Taken)> {
+		let run = 0..=u64::MAX;
 		let mut refused = None;
 		let mut wants = |key: u64| {
 			#[cfg(test)]

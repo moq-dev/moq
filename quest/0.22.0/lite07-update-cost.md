@@ -8,7 +8,3 @@ Measure the end-to-end cost of a one-range edit or retune after the demand, rank
 
 - Re-run the Rust `publisher_update` sweep with `swole sim` against [the publisher steering fix](https://github.com/moq-dev/moq/pull/11523). Compare disjoint and overlapping ranges across both group counts, including the relay edit.
 - Attribute any remaining slope with `swole inspect`, including the previously unattributed walk over cover runs. Fix remaining publisher walks and report instructions per update at the largest subscription.
-
-## Required
-
-- [Bound the ranked pick per read across a lite-07 subscription's ranges](/quest/0.22.0/lite07-ranked-pick-cost.md) - avoid rescanning the cursor on each read

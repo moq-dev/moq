@@ -3050,6 +3050,73 @@ impl RankedBench {
 		bench
 	}
 
+	/// Alternating priorities with two groups or a backlog in the lower priority.
+	pub(crate) fn ranges(count: u64, backlog: bool) -> Self {
+		let producer = Producer::new(Arc::new(crate::broadcast::Info::default()), "bench", Info::timed());
+		producer.starts_at_keys();
+		let ranges = (0..count).map(|key| {
+			Range::from(Start::Time(key))
+				.with_end(key)
+				.with_priority((key % 2) as i8)
+		});
+		let subscriber = producer.subscribe(Subscription::default().with_ranges(ranges));
+		let (end, step) = if backlog { (count, 2) } else { (2, 1) };
+		for start in (0..end).step_by(step) {
+			let mut group = producer.create_empty(crate::group::Info { start }).unwrap();
+			if backlog {
+				// Give the edge a timestamp so finding it does not walk empty groups.
+				let at = crate::Timestamp::from_millis(start).unwrap();
+				group.write_frame(crate::frame::Frame::new(at, &b"x"[..])).unwrap();
+			}
+			group.finish().unwrap();
+		}
+		let mut bench = Self {
+			_producer: producer,
+			subscriber,
+			stale: 1,
+		};
+		// Settle the initial walk before timing the next pick.
+		bench.read();
+		bench
+	}
+
+	/// Admit empty ranges between the winning backlog and a cached upper key.
+	pub(crate) fn edited(count: u64) -> Self {
+		let producer = Producer::new(Arc::new(crate::broadcast::Info::default()), "bench", Info::timed());
+		producer.starts_at_keys();
+		let subscriber =
+			producer.subscribe(Subscription::default().with_ranges([Range::ALL.with_end(3).with_priority(1)]));
+		for start in [0, 1, 2, 3, 4 + 2 * count] {
+			let at = crate::Timestamp::from_millis(start).unwrap();
+			producer
+				.append_group(crate::frame::Frame::new(at, &b"x"[..]))
+				.unwrap()
+				.finish()
+				.unwrap();
+		}
+		let mut bench = Self {
+			_producer: producer,
+			subscriber,
+			stale: 1,
+		};
+		bench.read();
+		let add = (1..=count)
+			.map(|id| {
+				let key = 2 + 2 * id;
+				(id, Range::from(Start::Time(key)).with_end(key))
+			})
+			.collect();
+		bench
+			.subscriber
+			.edit(Edit {
+				add,
+				..Default::default()
+			})
+			.unwrap();
+		bench.read();
+		bench
+	}
+
 	/// Hand out the whole stale backlog.
 	pub(crate) fn drain(&mut self) {
 		for _ in 0..self.stale {
