@@ -145,8 +145,7 @@ struct Media {
 
 struct Handle {
 	binding: Arc<moq_mux::Binding>,
-	/// The query pinning the track instance. Even an info query creates publisher demand, so a
-	/// lazy rendition holds it only while serving media.
+	/// The track instance that supplied the listed rows, even after its subscription ends.
 	capture: Capture,
 }
 
@@ -163,10 +162,17 @@ enum Capture {
 		/// track still see its failure.
 		failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
 	},
-	/// The query and the broadcast it answered on, pinning that track instance.
+	/// Keep the answered query while following the track.
 	Ready {
 		broadcast: moq_net::broadcast::Consumer,
 		resolving: moq_net::track::Resolving,
+	},
+	/// The settled broadcast, track name and addressing, without the query's demand.
+	#[cfg(feature = "server")]
+	Retained {
+		broadcast: moq_net::broadcast::Consumer,
+		track: moq_net::track::Consumer,
+		info: moq_net::track::Info,
 	},
 }
 
@@ -240,6 +246,8 @@ impl Handle {
 					};
 				}
 				Capture::Ready { .. } => return Poll::Ready(()),
+				#[cfg(feature = "server")]
+				Capture::Retained { .. } => return Poll::Ready(()),
 			}
 		}
 	}
@@ -299,6 +307,8 @@ impl Media {
 		// query on a provisional binding still ends the rendition when its broadcast closes.
 		let closed = match &handle.capture {
 			Capture::Ready { broadcast, .. } => broadcast.poll_closed(waiter).is_ready(),
+			#[cfg(feature = "server")]
+			Capture::Retained { broadcast, .. } => broadcast.poll_closed(waiter).is_ready(),
 			_ => {
 				matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)))
 					&& handle.binding.poll_closed(waiter).is_ready()
@@ -370,8 +380,26 @@ impl Media {
 		ready!(handle.poll_capture(&self.track, waiter));
 		Poll::Ready(match &handle.capture {
 			Capture::Ready { broadcast, resolving } => Some((broadcast.clone(), resolving.track())),
+			#[cfg(feature = "server")]
+			Capture::Retained { broadcast, track, .. } => Some((broadcast.clone(), track.clone())),
 			_ => None,
 		})
+	}
+
+	/// Reuse the settled track's immutable info. A fresh query on an idle route may
+	/// itself need a round trip and would be cancelled on every pending poll.
+	fn poll_info(
+		&self,
+		track: &moq_net::track::Consumer,
+		waiter: &kio::Waiter,
+	) -> Poll<moq_net::Result<moq_net::track::Info>> {
+		#[cfg(feature = "server")]
+		if self.lazy
+			&& let Capture::Retained { info, .. } = &self.handle.lock().expect("media lock poisoned").capture
+		{
+			return Poll::Ready(Ok(info.clone()));
+		}
+		track.info().into_inner().poll_ok(waiter)
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
@@ -379,7 +407,7 @@ impl Media {
 		let Some((broadcast, track)) = ready!(self.poll_track_or_refusal(binding, waiter))? else {
 			return Poll::Ready(Ok(None));
 		};
-		let timed = match ready!(track.info().into_inner().poll_ok(waiter)) {
+		let timed = match ready!(self.poll_info(&track, waiter)) {
 			Ok(info) => info.timescale.is_some(),
 			Err(err) if is_unservable(&err, &broadcast) => return Poll::Ready(Ok(None)),
 			Err(err) => return Poll::Ready(Err(err.into())),
@@ -597,7 +625,7 @@ pub struct Rendition {
 	/// What every rendition of the broadcast shares: discontinuity counts and the run.
 	fanout: renditions::Fanout,
 	/// Follows the media track's groups into [`live`](Self::live); ends when the rendition drops.
-	watcher: Mutex<Watcher>,
+	watcher: kio::Shared<Watcher>,
 	/// Which segments this identity lists. A channel so the media watcher wakes once a
 	/// [`retire`](Self::retire) leaves no segment pending.
 	claim: kio::Producer<Claim>,
@@ -632,12 +660,19 @@ type Fetched = BoxFuture<'static, Result<Option<Bytes>>>;
 type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 
 #[derive(Default)]
-struct Watcher {
-	media: Option<Owner>,
-	idle: Option<Owner>,
+enum Watcher {
+	#[default]
+	Idle,
+	Eager {
+		_owner: Owner,
+	},
 	#[cfg(feature = "server")]
-	requests: usize,
-	stopped: bool,
+	Lazy {
+		_owner: Owner,
+		requests: usize,
+		media: Box<WatchMedia>,
+	},
+	Stopped,
 }
 
 /// Admits one init build at a time; the others wait for it.
@@ -681,83 +716,61 @@ impl Drop for Built {
 
 /// Keeps lazy media demanded for the whole response, including its first encode.
 #[cfg(feature = "server")]
-pub(crate) struct Demand(Option<Arc<Rendition>>);
+pub(crate) struct Demand(Arc<Rendition>);
 
 #[cfg(feature = "server")]
 impl Drop for Demand {
 	fn drop(&mut self) {
-		let Some(rendition) = self.0.take() else { return };
-		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
-		watcher.requests -= 1;
-		if watcher.requests != 0 || watcher.stopped {
+		let rendition = &self.0;
+		let mut watcher = rendition.watcher.lock();
+		let Watcher::Lazy { requests, .. } = &mut *watcher else {
+			return;
+		};
+		*requests -= 1;
+		if *requests != 0 {
 			return;
 		}
-		// RFC 8216 6.3.4 permits a reload after one target duration (half when unchanged).
-		// Three target durations allow that reload and two more intervals of request latency.
-		// Release also forgets the listed rows, so never before a live window would have evicted
-		// every row the last response listed: the playlist window plus one target duration, since
-		// eviction happens only as a later segment is listed. Start at completion, so an encode or
-		// slow fetch never expires mid-request.
-		let target = Duration::from_secs(rendition.target_duration());
-		let duration = target
-			.saturating_mul(3)
-			.max(rendition.fanout.window().saturating_add(target));
-		watcher.idle = Some(rendition.fanout.spawn(Idle {
-			rendition: Arc::downgrade(&rendition),
-			duration,
-			sleep: None,
-		}));
+		// Drop the reader and every group it holds synchronously, even if the driver is parked.
+		*watcher = Watcher::Idle;
+		rendition.release();
 	}
 }
 
-/// Releases a lazy rendition's media once it went `duration` without a request.
 #[cfg(feature = "server")]
-struct Idle {
-	rendition: Weak<Rendition>,
-	duration: Duration,
-	/// Started on the first poll.
-	sleep: Option<kio::clock::Sleep>,
-}
+impl Rendition {
+	fn release(&self) {
+		let mut handle = self.media.handle.lock().expect("media lock poisoned");
+		match &handle.capture {
+			Capture::Ready { broadcast, resolving } => {
+				handle.capture = match resolving.poll_ok(&kio::Waiter::noop()) {
+					Poll::Ready(Ok(info)) => Capture::Retained {
+						broadcast: broadcast.clone(),
+						// An idle origin can retire its route. Rejoin the same name on the
+						// settled broadcast, never the path. After End only the old copy drains.
+						track: broadcast.track(&self.media.track).unwrap_or_else(|_| resolving.track()),
+						info,
+					},
+					_ => Capture::Idle,
+				};
+			}
+			Capture::Capturing { .. } => handle.capture = Capture::Idle,
+			_ => {}
+		}
+		drop(handle);
+		if self.claim.read().retired {
+			self.live.cut();
+		}
+	}
 
-#[cfg(feature = "server")]
-impl kio::Task for Idle {
-	type Output = ();
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		let duration = self.duration;
-		let sleep = self.sleep.get_or_insert_with(|| kio::clock::sleep(duration));
-		std::task::ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-		let Some(rendition) = self.rendition.upgrade() else {
+	/// Run on the export driver, after catalog changes, with the same lock as last-response drop.
+	fn poll_lazy(self: &Arc<Self>, waiter: &kio::Waiter) -> Poll<()> {
+		let mut watcher = self.watcher.lock();
+		let Watcher::Lazy { media, .. } = &mut *watcher else {
 			return Poll::Ready(());
 		};
-		let mut claim = rendition.claim();
-		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
-		// A finished window keeps listing what it listed, inherited predecessor rows included,
-		// and keeps its track pin: reads of its retained groups go through it, since a closed
-		// sibling refuses any later lookup. Its finished watcher stays too, so no request follows
-		// the ended track again.
-		if watcher.requests != 0 || rendition.live.finished() {
-			return Poll::Ready(());
-		}
-		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
-		watcher.media.take();
-		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
-		// it had open when the last player left.
-		claim.start = claim.next;
-		claim.pending = false;
-		claim.unplaced = None;
-		claim.seen = None;
-		claim.size = None;
-		claim.resized = None;
-		if claim.retired {
-			// A replacement waits for this window to close before reading its own track.
-			// Stopping the watcher must finish that handover too.
-			rendition.live.cut();
-		} else {
-			rendition.live.clear();
-			claim.covered = None;
-			rendition.previous.lock().expect("previous lock poisoned").take();
-		}
+		ready!(kio::Task::poll(&mut **media, waiter));
+		*watcher = Watcher::Stopped;
+		self.release();
 		Poll::Ready(())
 	}
 }
@@ -912,7 +925,7 @@ impl Rendition {
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
-			watcher: Mutex::default(),
+			watcher: kio::Shared::default(),
 			claim: kio::Producer::default(),
 			previous: Mutex::new(None),
 			media: Arc::new(media),
@@ -956,7 +969,7 @@ impl Rendition {
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
-			watcher: Mutex::default(),
+			watcher: kio::Shared::default(),
 			claim: kio::Producer::default(),
 			previous: Mutex::new(None),
 			media: Arc::new(media),
@@ -970,7 +983,7 @@ impl Rendition {
 	/// Start following this rendition's media track onto the grid.
 	pub(crate) fn watch(self: &Arc<Self>) {
 		let watcher = self.fanout.spawn(WatchMedia::new(self));
-		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
+		*self.watcher.lock() = Watcher::Eager { _owner: watcher };
 	}
 
 	#[cfg(feature = "server")]
@@ -979,17 +992,49 @@ impl Rendition {
 	}
 
 	#[cfg(feature = "server")]
-	pub(crate) fn demand(self: &Arc<Self>) -> Demand {
-		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
+	pub(crate) fn demand(self: &Arc<Self>) -> Option<Demand> {
 		if !self.media.lazy {
-			return Demand(None);
+			return None;
 		}
-		watcher.idle.take();
-		watcher.requests += 1;
-		if watcher.media.is_none() && !watcher.stopped {
-			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+		let mut watcher = self.watcher.lock();
+		match &mut *watcher {
+			Watcher::Idle if !self.live.finished() => {
+				let weak = Arc::downgrade(self);
+				let owner = self.fanout.spawn(move |waiter: &kio::Waiter| {
+					weak.upgrade()
+						.map_or(Poll::Ready(()), |rendition| rendition.poll_lazy(waiter))
+				});
+				*watcher = Watcher::Lazy {
+					_owner: owner,
+					requests: 1,
+					media: Box::new(WatchMedia::new(self)),
+				};
+			}
+			Watcher::Lazy { requests, .. } => *requests += 1,
+			_ => return None,
 		}
-		Demand(Some(self.clone()))
+		Some(Demand(self.clone()))
+	}
+
+	/// Let a fresh join drain available groups before a reload can return the retained rows
+	/// and cancel the join. A parked route needs its first group to arrive asynchronously.
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
+	pub(crate) fn poll_replayed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.watcher
+			.poll(waiter, |watcher| {
+				let Watcher::Lazy { media, .. } = &**watcher else {
+					return Poll::Ready(());
+				};
+				let Some(follow) = &media.follow else {
+					return Poll::Pending;
+				};
+				if follow.latest.is_none() && self.live.last().is_some() {
+					return Poll::Pending;
+				}
+				Poll::Ready(())
+			})
+			.map(drop)
 	}
 
 	/// Take over from a retired predecessor (see [`retire`](Self::retire)): keep its target
@@ -1028,6 +1073,7 @@ impl Rendition {
 	/// It keeps the groups it read before the catalog update, except a [`handover`](Self::handover):
 	/// the media and the catalog are separate tracks, so the successor's first group can arrive first.
 	pub(crate) fn retire(self: &Arc<Self>, successor: Option<&VideoConfig>) -> Handoff {
+		let watcher = self.watcher.read();
 		let (next, pending) = {
 			let mut claim = self.claim();
 			claim.retired = true;
@@ -1042,6 +1088,11 @@ impl Rendition {
 					claim.next = open.unwrap_or(claim.next);
 					claim.pending = false;
 				}
+			}
+			if self.media.lazy && matches!(*watcher, Watcher::Idle) {
+				// No reader remains to close this window for the successor.
+				claim.pending = false;
+				self.live.cut();
 			}
 			(claim.next, claim.pending)
 		};
@@ -1274,10 +1325,11 @@ impl Rendition {
 	/// End the window at the segments listed now, because another publisher run replaced this
 	/// one, and stop following its media: what the replaced run lists later is never listed.
 	pub(crate) fn cut(&self) {
-		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
-		watcher.stopped = true;
-		watcher.idle.take();
-		watcher.media.take();
+		*self.watcher.lock() = Watcher::Stopped;
+		#[cfg(feature = "server")]
+		if self.media.lazy {
+			self.release();
+		}
 		self.live.cut();
 	}
 
@@ -1489,12 +1541,12 @@ impl Rendition {
 		sources
 	}
 
-	/// Whether a track query pins this rendition's media identity.
+	/// Whether this rendition retains its media identity.
 	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn pinned(&self) -> bool {
 		matches!(
 			self.media.handle.lock().expect("media lock poisoned").capture,
-			Capture::Capturing { .. } | Capture::Ready { .. }
+			Capture::Ready { .. } | Capture::Retained { .. }
 		)
 	}
 
@@ -1958,7 +2010,7 @@ enum Fetching {
 		/// every group (its real successor lives in the next group), audible on audio segments
 		/// that span many groups.
 		frames: Vec<moq_mux::container::Frame>,
-		/// One subscription to the row's span, its groups delivered oldest first.
+		/// Read the row's groups oldest first.
 		span: Span,
 		/// The groups still to read, by start.
 		groups: std::iter::Peekable<std::vec::IntoIter<u64>>,
@@ -2094,11 +2146,21 @@ impl Fetch {
 					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter))? else {
 						return Poll::Ready(Ok(false));
 					};
-					// One request for the whole row, rather than a round trip per group.
+					// A row without media needs no lookup.
 					let (Some(first), Some(last)) = (row.groups.first(), row.groups.last()) else {
 						return Poll::Ready(Ok(false));
 					};
-					let span = source.span(first, last);
+					// A bounded subscription reaching the newest group still starts a lazy
+					// encoder. Fetch timed groups by key, even at the live edge.
+					let span = if rendition.media.lazy && source.timed {
+						Span::Fetch {
+							track: source.track.clone(),
+							pending: None,
+							budget: kio::coop::Budget::new(32),
+						}
+					} else {
+						source.span(first, last)
+					};
 					#[cfg(feature = "_bench")]
 					crate::bench::RANGES.with(|n| {
 						let (ranges, groups) = n.get();
@@ -2542,6 +2604,8 @@ struct Follow {
 	broken: bool,
 	/// The last group a predecessor on the same track read: only later ones are this identity's.
 	after: Option<u64>,
+	/// Last slot already listed before this live join. Rebuild the open slot from the replay.
+	resume: Option<u64>,
 	grid: grid::Grid,
 	/// The newest group, its first frame's pts, and what that frame reached, read again for its
 	/// content's end if the track ends after it, and the gap from the group before it.
@@ -2572,6 +2636,11 @@ impl Follow {
 			probe: None,
 			broken: false,
 			after: None,
+			resume: if rendition.media.lazy {
+				rendition.live.last()
+			} else {
+				None
+			},
 			grid: grid::Grid::new(rendition.segment, segments::MAX_SEGMENTS),
 			latest: None,
 			ending: None,
@@ -2736,7 +2805,7 @@ impl Follow {
 				claim.covered = None;
 				continue;
 			};
-			if segment < claim.start {
+			if segment < claim.start || self.resume.is_some_and(|last| segment <= last) {
 				continue;
 			}
 			let (slot, last) = match slot {
@@ -2771,19 +2840,24 @@ impl Follow {
 			};
 			if !*whole {
 				// The first segment listed holds only this identity's groups, and every group of its slot.
-				let own = match &slot {
-					grid::Slot::Media { groups, whole, .. } => {
-						*whole && after.is_none_or(|after| groups.first().is_some_and(|first| first > after))
-					}
-					_ => false,
+				let pts = match &slot {
+					grid::Slot::Media {
+						groups,
+						whole: true,
+						pts,
+						..
+					} if after.is_none_or(|after| groups.first().is_some_and(|first| first > after)) => *pts,
+					_ if last => return Some(Ok(())),
+					_ => continue,
 				};
-				if !own {
-					if last {
-						return Some(Ok(()));
-					}
-					continue;
-				}
 				*whole = true;
+				if let Some(before) = self.resume.take() {
+					// The replay may start after the old edge, or a retired track may have
+					// left an unfinished slot. Never renumber the rows still in the window.
+					for gap in grid.gaps(before, segment, pts) {
+						rendition.push(row(&rendition, gap, false, &mut claim.covered));
+					}
+				}
 			}
 			claim.next = segment + 1;
 			let mut row = row(&rendition, slot, *broken, &mut claim.covered);
@@ -2848,7 +2922,11 @@ impl WatchMedia {
 					// decode under another init. It then starts where the predecessor finally stopped,
 					// and on the same track past the last group the predecessor read, which another
 					// config may have muxed.
-					let previous = self.rendition.upgrade().and_then(|rendition| rendition.previous());
+					let previous = self
+						.rendition
+						.upgrade()
+						.filter(|_| follow.resume.is_none())
+						.and_then(|rendition| rendition.previous());
 					follow.broken = previous.is_some();
 					self.step = match previous {
 						Some(previous) => Step::Previous(previous),
@@ -2867,6 +2945,9 @@ impl WatchMedia {
 						claim.start = claim.start.max(next);
 						claim.next = claim.next.max(next);
 						claim.covered = covered;
+						if rendition.media.lazy {
+							follow.resume = previous.live.last();
+						}
 						if rendition.continues(previous) {
 							follow.after = boundary;
 						}
@@ -2886,7 +2967,7 @@ impl WatchMedia {
 					let Some((broadcast, track)) = ready!(media.poll_track_or_refusal(binding, waiter))? else {
 						return Poll::Ready(Ok(()));
 					};
-					let info = ready!(track.info().into_inner().poll_ok(waiter))?;
+					let info = ready!(media.poll_info(&track, waiter))?;
 					let Some(rendition) = self.rendition.upgrade() else {
 						return Poll::Ready(Ok(()));
 					};
@@ -3464,12 +3545,17 @@ impl InitRead {
 	}
 }
 
-/// A subscription to a row's span of groups, read oldest first.
+/// A row's groups, fetched by key or subscribed as a single span.
 #[allow(
 	clippy::large_enum_variant,
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
+	Fetch {
+		track: moq_net::track::Consumer,
+		pending: Option<moq_net::track::Fetching>,
+		budget: kio::coop::Budget,
+	},
 	Subscribing {
 		pending: moq_net::track::Subscribing,
 	},
@@ -3493,6 +3579,16 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
+		if let Self::Fetch { track, pending, budget } = self {
+			ready!(budget.poll_yield(waiter));
+			let fetch = pending.get_or_insert_with(|| track.fetch_group(sequence, None).into_inner());
+			let result = ready!(kio::Task::poll(fetch, waiter));
+			*pending = None;
+			return Poll::Ready(match result {
+				Ok(group) => Ok(Ok(group)),
+				Err(err) => unservable(err),
+			});
+		}
 		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {

@@ -436,6 +436,11 @@ impl Producer {
 		}
 	}
 
+	/// The last published slot, including gaps. A fresh live join may replay earlier groups.
+	pub fn last(&self) -> Option<u64> {
+		self.state.read().rows.back().map(|row| row.segment)
+	}
+
 	/// The row of segment `segment` numbered by the track tagged `tag`, or `None` if it
 	/// isn't in the window.
 	pub fn row(&self, tag: &str, segment: u64) -> Option<Row> {
