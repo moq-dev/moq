@@ -416,6 +416,9 @@ impl Producer {
 	/// [`group::Producer::write_header`](crate::group::Producer::write_header), matching the
 	/// payload track's info, timestamps, plain sizes and group boundaries exactly.
 	///
+	/// A payload request can be just an info lookup. Accept it to publish the track info,
+	/// then wait for a subscription or a fill before producing payload.
+	///
 	/// By default metadata readers take headers from the payload track. A hop that cannot
 	/// carry the mode still asks for payload, even when only metadata readers are downstream.
 	pub fn serve_meta(&self) {

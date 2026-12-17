@@ -890,7 +890,7 @@ export class Producer {
 
 	/** Write the next frame's timestamp and exact plain byte length to a metadata copy. */
 	writeHeader(info: FrameInfo): void {
-		if (!Number.isSafeInteger(info.size) || info.size < 0) throw new RangeError("invalid frame size");
+		checkHeaderSize(info.size);
 		this.#writeHeader(info.timestamp, info.size);
 	}
 
@@ -2425,4 +2425,9 @@ export class Consumer {
 		if (this.#state.closed.peek() === undefined) this.#state.closed.set(abort ?? null);
 		this.#refresh();
 	}
+}
+
+/** The same per-frame cache bound as the Rust publisher. @internal */
+export function checkHeaderSize(size: number): void {
+	if (!Number.isSafeInteger(size) || size < 0 || size > 32 * 1024 * 1024) throw new RangeError("invalid frame size");
 }
