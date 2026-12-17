@@ -555,3 +555,42 @@ test.each([0, 1, 2])("publisher accounting: drops alone place an open subscripti
 	};
 	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end"]]);
 });
+
+// A fill handler drops the history below an open track's first drop: the reader learns the gap
+// below it before any group or end, whether the drop came before the read started or after.
+test.each([0, 1, 2])("publisher accounting: a dropping handler fills below an open drop (%i links)", async (links) => {
+	const c: Case = {
+		name: "drop above dropped history",
+		before: [{ dropGroups: [1, 2] }, "drop"],
+		after: ["finish"],
+		early: ["gap 0..2 not found"],
+		ordered: ["gap 0..2 not found", "end"],
+	};
+	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end"]]);
+});
+
+// The same drop made once the reader already waits, with no finish: the gap still reaches it.
+test.each([0, 1, 2])("publisher accounting: a later open drop fills below it (%i links)", async (links) => {
+	const c: Case = {
+		name: "later drop above dropped history",
+		before: ["drop"],
+		after: [{ dropGroups: [1, 2] }],
+		early: [],
+		ordered: ["gap 0..2 not found", "hang"],
+	};
+	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["hang"]]);
+});
+
+// The same drop with its handle released and no fill handler: nobody answers key 0, so a bounded
+// read through it waits for the append that produces it rather than ending past it.
+test("publisher accounting: a released open drop leaves the keys below it owed", async () => {
+	const c: Case = {
+		name: "released drop above owed history",
+		until: 0,
+		before: [{ dropGroups: [1, 2] }, "release"],
+		after: [{ append: 0 }],
+		early: [],
+		ordered: ["group 0", "end"],
+	};
+	expect(await read(c, 0, false)).toEqual([c.early, c.ordered, ["end", "group 0"]]);
+});

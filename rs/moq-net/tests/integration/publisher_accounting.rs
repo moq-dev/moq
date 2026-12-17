@@ -374,7 +374,7 @@ async fn check(case: Case<'_>) {
 		let read = case.join.as_ref().map_or(case.ordered, |join| join.arrived);
 		let mut groups: Vec<String> = read
 			.iter()
-			.filter(|item| item.starts_with("group") || **item == "end")
+			.filter(|item| item.starts_with("group") || **item == "end" || **item == "hang")
 			.map(|item| item.to_string())
 			.collect();
 		groups.sort();
@@ -622,6 +622,41 @@ async fn a_dropping_handler_reports_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A fill handler drops the history below an open track's first drop: the reader learns the gap
+/// below it before any group or end.
+#[kio::test]
+async fn a_dropping_handler_fills_below_an_open_drop() {
+	check(Case {
+		name: "drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::DropGroups(1, 2), Step::Drop],
+		after: &[Step::Finish],
+		early: &["gap 0..2 not found"],
+		ordered: &["gap 0..2 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// The same drop made once the reader already waits, with no finish: the gap still reaches it.
+#[kio::test]
+async fn a_later_open_drop_fills_below_it() {
+	check(Case {
+		name: "later drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Drop],
+		after: &[Step::DropGroups(1, 2)],
+		early: &[],
+		ordered: &["gap 0..2 not found", "hang"],
 		join: None,
 	})
 	.await;

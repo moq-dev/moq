@@ -1164,6 +1164,10 @@ let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint
 // evicted, or was given up and since forgotten is accounted. Mirrors the Rust `TrackState::unfed`.
 let awaitedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
 let fillEdge: (producer: Producer) => bigint | undefined;
+// One past the highest group the track's own publisher dropped above its newest one, which
+// bounds the history a fill may answer as a produced group would. None on a received copy, whose
+// drops leave its edge alone.
+let ownDroppedEdge: (producer: Producer) => bigint | undefined;
 let scopedDrops: (producer: Producer) => readonly Run[];
 let sourceStart: (producer: Producer) => bigint | "pending" | undefined;
 // The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
@@ -2115,6 +2119,7 @@ export class Producer {
 			!producer.#wire && producer.#state.info.peek()?.ietf !== undefined
 				? producer.#state.largest.peek()?.group
 				: undefined;
+		ownDroppedEdge = (producer) => producer.#ownDroppedEnd(producer.#received);
 		scopedDrops = (producer) => producer.#wire?.dropped ?? [];
 		hooks.receiveTrack = (producer, starts = {}) => {
 			// A new feed's answer says afresh where the live feed is.
@@ -5999,7 +6004,7 @@ export class Subscriber {
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
 			const fetches = this.#wireFetch && own && fills.serving;
-			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
+			const edge = fetches ? end : min(end, this.#fillHorizon(producer));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -6217,6 +6222,16 @@ export class Subscriber {
 		return UNBOUNDED;
 	}
 
+	// One past the history a fill may answer for this reader: its received edge, raised past the
+	// newest group an IETF source reported and past a drop the track's own publisher made above its
+	// newest group. Only fills judge from it: a reader's exhaustion (see #accounts) still waits on
+	// the keys below that drop while nobody answers them. Mirrors the Rust `newest` bound of
+	// `Misses::judge`.
+	#fillHorizon(producer: Producer): bigint {
+		const edge = max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n);
+		return max(edge, ownDroppedEdge(producer) ?? edge);
+	}
+
 	// Take what changed since the last probe as unjudged again: every key once the terms it
 	// was judged under change, else the drop runs changed or forgotten, the groups the timeline
 	// lost or gained with the gaps they bound, and what the received edge rose over, which
@@ -6224,7 +6239,7 @@ export class Subscriber {
 	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage): void {
 		const state = this.#state;
 		const at = this.#judgedAt;
-		const edge = max(state.received.peek(), (fillEdge(producer) ?? -1n) + 1n);
+		const edge = this.#fillHorizon(producer);
 		const opened = fills.opened.peek();
 		const removed = at && state.drops.removedSince(at.drops);
 		if (
