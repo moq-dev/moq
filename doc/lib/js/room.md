@@ -56,8 +56,8 @@ does that under `anon/meet/{room}`.
 
 `room.out.remotes` maps each identity to a `Remote`, whose `out.camera` and
 `out.screen` are its live members. Each member exposes its `Watch.Player` as
-`member.player` and starts muted. Display video with
-`member.canvas.set(canvas)` and unmute with `member.muted.set(false)`;
+`member.player` and starts unmuted. Display video with
+`member.canvas.set(canvas)` and silence it with `member.muted.set(true)`;
 `member.player` reports the playing timestamps and receive stats. `Chat` adds a text chat track with a
 short retained history.
 
