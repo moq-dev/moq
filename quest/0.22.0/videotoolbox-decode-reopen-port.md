@@ -11,15 +11,11 @@ Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11634](https://g
 
 Guidance:
 
-- Cherry-pick or adapt the fix from [Reopen VideoToolbox decoder after session invalidation](/quest/0.22.0/videotoolbox-decode-reopen.md) onto `release` (note `release` predates `main`'s `Reorder` buffer in `rs/moq-video/src/decode/backend/videotoolbox.rs` unless an intervening cut brings it over).
+- Cherry-pick or adapt the fix from [moq-dev/moq#12190](https://github.com/moq-dev/moq/pull/12190) onto `release` (note `release` predates `main`'s `Reorder` buffer in `rs/moq-video/src/decode/backend/videotoolbox.rs` unless an intervening cut brings it over).
 - Run `just gate` and `just api-diff --deny` locally and dispatch `platform.yml` on the backport branch (per [RELEASE.md](/RELEASE.md) for macOS/iOS changes) before landing through `release`'s merge queue.
 - Once the backport merges into `release`, delete this quest in a deletion-only PR into `main`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Reopen VideoToolbox decoder after session invalidation](/quest/0.22.0/videotoolbox-decode-reopen.md) - lands and verifies the fix on `main` first
 
 ## Closes
 

@@ -14,6 +14,9 @@
 //! - request NV12 output and hand the `CVPixelBuffer` back as-is, so a decoded
 //!   frame stays GPU-resident. It is downloaded to I420 only when a consumer
 //!   asks, via the same path the capture surfaces use.
+//! - reopen the session when the system invalidates it (as iOS does to a
+//!   backgrounded app's hardware decoder) or the decoder malfunctions, resuming
+//!   at the next keyframe.
 //!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
 //! higher-level crate we trust. Decoding is synchronous, with neither the async
@@ -42,7 +45,7 @@ use objc2_core_video::{
 use objc2_video_toolbox::{
 	VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
 	kVTCouldNotFindVideoDecoderErr, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-	kVTVideoDecoderUnsupportedDataFormatErr,
+	kVTInvalidSessionErr, kVTVideoDecoderMalfunctionErr, kVTVideoDecoderUnsupportedDataFormatErr,
 };
 
 use super::reorder::{self, Reorder};
@@ -117,6 +120,35 @@ struct Sink {
 	failed: Option<i32>,
 }
 
+/// What one access unit's submission left behind.
+enum Submitted {
+	/// The session decoded it, into this picture or into none (a dropped one).
+	Decoded(Option<PixelBuffer>),
+	/// The system invalidated the session, as iOS does to a hardware decoder
+	/// while its app is in the background, or the decoder malfunctioned. Either
+	/// way the session decodes nothing more.
+	Lost,
+}
+
+/// Whether a VideoToolbox status means the session is gone for good.
+fn lost(status: i32) -> bool {
+	status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
+}
+
+/// Where the decoder stands after the system took a session away.
+#[derive(Clone, Copy)]
+enum Recovery {
+	/// Every access unit since the last keyframe reached the same session.
+	Continuous,
+	/// The session was lost. A new one holds no reference pictures, so delta
+	/// access units are skipped until a keyframe restarts decoding.
+	AwaitKeyframe,
+	/// Decoding restarted at the keyframe at this time. Leading pictures before
+	/// it reference the GOP the lost session held, so they are skipped until
+	/// the next keyframe, as the consumer does after a delivery gap.
+	Leading(Timestamp),
+}
+
 /// A live decompression session and what it was built from.
 struct Session {
 	session: CFRetained<VTDecompressionSession>,
@@ -158,6 +190,7 @@ pub(crate) struct VideoToolbox {
 	reorder: Reorder<super::Picture>,
 	/// Pictures in presentation order, waiting for `receive`.
 	ready: VecDeque<super::Picture>,
+	recovery: Recovery,
 }
 
 impl Drop for VideoToolbox {
@@ -198,10 +231,12 @@ impl VideoToolbox {
 			sink: Box::default(),
 			reorder: Reorder::default(),
 			ready: VecDeque::new(),
+			recovery: Recovery::Continuous,
 		};
 		if let Some(parameter_sets) = &stream.parameter_sets {
 			let split = Split::new(codec, parameter_sets.clone())?;
-			backend.ensure_session(split.vps, split.sps, split.pps)?;
+			backend.remember(split.vps, split.sps, split.pps);
+			backend.ensure_session()?;
 		}
 		Ok(backend)
 	}
@@ -219,10 +254,8 @@ impl VideoToolbox {
 		}
 	}
 
-	/// (Re)build the decompression session when the parameter sets first appear
-	/// or change, leaving none while the set is still incomplete, and take the
-	/// new sequence's reorder depth from its SPS.
-	fn ensure_session(&mut self, vps: Option<Bytes>, sps: Option<Bytes>, pps: Option<Bytes>) -> Result<(), Error> {
+	/// Keep the parameter sets an access unit carries, replacing earlier ones.
+	fn remember(&mut self, vps: Option<Bytes>, sps: Option<Bytes>, pps: Option<Bytes>) {
 		if let Some(vps) = vps {
 			self.vps = Some(vps);
 		}
@@ -232,6 +265,12 @@ impl VideoToolbox {
 		if let Some(pps) = pps {
 			self.pps = Some(pps);
 		}
+	}
+
+	/// (Re)build the decompression session when the parameter sets first appear
+	/// or change, or after the last one was lost, leaving none while the set is
+	/// still incomplete, and take the new sequence's reorder depth from its SPS.
+	fn ensure_session(&mut self) -> Result<(), Error> {
 		let Some(params) = self.param_sets() else {
 			return Ok(());
 		};
@@ -306,28 +345,28 @@ impl VideoToolbox {
 		self.reorder.set_depth(depth);
 		Ok(())
 	}
+}
 
-	/// Take what the callback left in the sink: the one picture the last call
-	/// emitted, if any, failing on a callback error or on a picture of another
+impl Sink {
+	/// Take what the callback left: the status of a failed callback, and the one
+	/// picture the last call emitted, if any, failing on a picture of another
 	/// access unit than the one submitted at `time`.
-	fn take_picture(&mut self, time: CMTime) -> Result<Option<PixelBuffer>, Error> {
-		let failed = self.sink.failed.take();
-		let count = self.sink.frames.len();
-		let picture = self.sink.frames.pop();
-		self.sink.frames.clear();
-		if let Some(status) = failed {
-			return Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox decode callback failed: decode status {status}"
-			)));
-		}
+	fn take(&mut self, time: CMTime) -> (Option<i32>, Result<Option<PixelBuffer>, Error>) {
+		let failed = self.failed.take();
+		let count = self.frames.len();
+		let picture = self.frames.pop();
+		self.frames.clear();
 		if count > 1 {
-			return Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox emitted {count} pictures for one access unit"
-			)));
+			return (
+				failed,
+				Err(Error::codec(anyhow::anyhow!(
+					"VideoToolbox emitted {count} pictures for one access unit"
+				))),
+			);
 		}
 		// CMTime is packed, so its fields are copied out before comparing.
 		let want = (time.value, time.timescale);
-		match picture {
+		let picture = match picture {
 			Some((pts, _)) if (pts.value, pts.timescale) != want => {
 				let got = (pts.value, pts.timescale);
 				Err(Error::codec(anyhow::anyhow!(
@@ -335,20 +374,63 @@ impl VideoToolbox {
 				)))
 			}
 			picture => Ok(picture.map(|(_, picture)| picture)),
+		};
+		(failed, picture)
+	}
+
+	/// What the submission at `time`, which returned `status`, left behind.
+	fn collect(&mut self, status: i32, time: CMTime) -> Result<Submitted, Error> {
+		// Taken before the status check so a failed call leaves nothing behind.
+		let (failed, picture) = self.take(time);
+		if lost(status) || failed.is_some_and(lost) {
+			return Ok(Submitted::Lost);
 		}
+		if status != 0 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"VTDecompressionSessionDecodeFrame failed: {status}"
+			)));
+		}
+		if let Some(status) = failed {
+			return Err(Error::codec(anyhow::anyhow!(
+				"VideoToolbox decode callback failed: decode status {status}"
+			)));
+		}
+		picture.map(Submitted::Decoded)
 	}
 }
 
+/// Decode one access unit on `live`, returning the call's status. The output
+/// callback writes into the sink meanwhile, so no borrow of it may be held
+/// across this: collect it with [`Sink::collect`] afterwards.
+fn submit(live: &Session, avcc: &[u8], time: CMTime) -> Result<i32, Error> {
+	let buffer = make_sample_buffer(avcc, &live.format, time)?;
+	// With neither flag set, the callback for this sample runs before this
+	// returns, so whatever lands in the sink is this access unit's picture.
+	Ok(unsafe {
+		live.session
+			.decode_frame(&buffer, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
+	})
+}
+
 impl Backend for VideoToolbox {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// Video is timed: pictures are reordered by time, which an unscaled one lacks.
 		let time = presentation_time(timestamp)?;
 
 		// Split the Annex-B access unit, pull out any parameter sets, and gather
 		// the slices into length-prefixed (4-byte) form.
 		let Split { vps, sps, pps, avcc } = Split::new(self.codec, access_unit)?;
+		self.remember(vps, sps, pps);
 
-		self.ensure_session(vps, sps, pps)?;
+		// Since a lost session, only a keyframe restarts decoding, and only
+		// pictures from it on belong to the restarted GOP.
+		match self.recovery {
+			Recovery::AwaitKeyframe if !keyframe => return Ok(()),
+			Recovery::Leading(floor) if !keyframe && timestamp < floor => return Ok(()),
+			_ => {}
+		}
+
+		self.ensure_session()?;
 		// No parameter sets yet (e.g. a delta frame before the first keyframe).
 		let Some(live) = &self.session else {
 			return Ok(());
@@ -358,22 +440,43 @@ impl Backend for VideoToolbox {
 			return Ok(());
 		}
 
-		let buffer = make_sample_buffer(&avcc, &live.format, time)?;
-		// With neither flag set, the callback for this sample runs before this
-		// returns, so whatever lands in the sink is this access unit's picture.
-		let status = unsafe {
-			live.session
-				.decode_frame(&buffer, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
+		let status = submit(live, &avcc, time)?;
+		let picture = match self.sink.collect(status, time)? {
+			Submitted::Decoded(picture) => picture,
+			Submitted::Lost => {
+				tracing::info!(decoder = NAME, "VideoToolbox session lost; reopening it at a keyframe");
+				// The pictures already decoded come out now, ahead of the restart.
+				self.session = None;
+				self.reorder.drain(&mut self.ready);
+				self.recovery = Recovery::AwaitKeyframe;
+				if !keyframe {
+					return Ok(());
+				}
+				self.ensure_session()?;
+				let live = self
+					.session
+					.as_ref()
+					.ok_or_else(|| Error::codec(anyhow::anyhow!("VideoToolbox lost a session it cannot rebuild")))?;
+				let status = submit(live, &avcc, time)?;
+				match self.sink.collect(status, time)? {
+					Submitted::Decoded(picture) => picture,
+					Submitted::Lost => {
+						self.session = None;
+						return Err(Error::codec(anyhow::anyhow!(
+							"VideoToolbox lost a newly opened decoder session"
+						)));
+					}
+				}
+			}
 		};
-		// Taken before the status check so a failed call leaves nothing behind.
-		let picture = self.take_picture(time);
-		if status != 0 {
-			return Err(Error::codec(anyhow::anyhow!(
-				"VTDecompressionSessionDecodeFrame failed: {status}"
-			)));
+		if keyframe {
+			self.recovery = match self.recovery {
+				Recovery::AwaitKeyframe => Recovery::Leading(timestamp),
+				Recovery::Continuous | Recovery::Leading(_) => Recovery::Continuous,
+			};
 		}
 		// None for a picture VideoToolbox dropped.
-		if let Some(picture) = picture? {
+		if let Some(picture) = picture {
 			let frame = Frame::new(timestamp, Surface::PixelBuffer(picture));
 			self.reorder.push(timestamp, frame.into(), &mut self.ready);
 		}
@@ -385,8 +488,10 @@ impl Backend for VideoToolbox {
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
-		// The next access unit rebuilds the session from the parameter sets kept.
+		// The next access unit rebuilds the session from the parameter sets kept,
+		// and the stream that follows starts afresh.
 		self.session = None;
+		self.recovery = Recovery::Continuous;
 		self.reorder.drain(&mut self.ready);
 		Ok(())
 	}
@@ -611,109 +716,4 @@ fn nal_kind(nal: &[u8], codec: Codec) -> NalKind {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A track whose description carries its parameter sets gets its session at
-	/// open, which is where VideoToolbox answers whether it has a decoder for the
-	/// stream, and its first keyframe reuses that session.
-	#[test]
-	fn a_description_builds_the_session_at_open() {
-		// x264's High profile SPS and PPS for a 64x64 picture.
-		const SPS: &[u8] = &[
-			0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
-			0x00, 0x08, 0x3c, 0x48, 0x96, 0x58,
-		];
-		const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
-		let parameter_sets = moq_mux::codec::annexb::build_prefix(&[Bytes::from_static(SPS), Bytes::from_static(PPS)]);
-		let stream = Stream {
-			parameter_sets: Some(parameter_sets.clone()),
-			..Codec::H264.into()
-		};
-
-		let mut backend = VideoToolbox::new(&stream).unwrap();
-		let opened: *const VTDecompressionSession = &*backend.session.as_ref().expect("no session at open").session;
-
-		let split = Split::new(Codec::H264, parameter_sets).unwrap();
-		backend.ensure_session(split.vps, split.sps, split.pps).unwrap();
-		let session: *const VTDecompressionSession = &*backend.session.as_ref().expect("no session").session;
-		assert!(
-			ptr::eq(opened, session),
-			"the keyframe's parameter sets rebuilt the session"
-		);
-	}
-
-	/// Opening says whether VideoToolbox chose hardware, so a software fallback shows in logs.
-	#[test]
-	#[tracing_test::traced_test]
-	fn open_logs_whether_hardware_was_chosen() {
-		const SPS: &[u8] = &[
-			0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
-			0x00, 0x08, 0x3c, 0x48, 0x96, 0x58,
-		];
-		const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
-		let stream = Stream {
-			parameter_sets: Some(moq_mux::codec::annexb::build_prefix(&[
-				Bytes::from_static(SPS),
-				Bytes::from_static(PPS),
-			])),
-			..Codec::H264.into()
-		};
-		VideoToolbox::new(&stream).unwrap();
-		assert!(logs_contain("opened video decoder"));
-		assert!(
-			logs_contain("hardware=Some("),
-			"the session did not report hardware use"
-		);
-	}
-
-	/// Pictures of a stream with B-frames come out in presentation order, each
-	/// with its own access unit's timestamp, including those still held for
-	/// reordering when the stream ends.
-	#[test]
-	fn b_frames_come_out_in_presentation_order() {
-		let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
-		crate::decode::conformance::check_presentation_order(NAME, &mut backend);
-	}
-
-	/// A stream whose SPS rules reordering out, by picture order count type 2
-	/// (x264's Baseline) or by a VUI depth of 0 (the VA-API encoder's Main),
-	/// returns each picture from the call that decoded it.
-	#[test]
-	fn a_stream_without_reordering_comes_out_as_it_decodes() {
-		let fixtures: [(&str, &[u8]); 2] = [
-			(
-				"seq_64x64_pattern_5f.h264",
-				include_bytes!("../test_data/seq_64x64_pattern_5f.h264"),
-			),
-			(
-				"main_poc0_64x64_pattern_5f.h264",
-				include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264"),
-			),
-		];
-		for (name, stream) in fixtures {
-			let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
-			for (index, unit) in crate::decode::conformance::split(stream).into_iter().enumerate() {
-				let decoded = backend
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.unwrap_or_else(|e| panic!("{name} failed to decode: {e}"));
-				assert_eq!(
-					decoded.iter().map(|frame| frame.timestamp).collect::<Vec<_>>(),
-					[unit.timestamp],
-					"{name}: access unit {index} did not come out as it decoded"
-				);
-			}
-		}
-	}
-
-	/// An unscaled timestamp has no time to order a picture by, so it is
-	/// refused before VideoToolbox sees the access unit.
-	#[test]
-	fn an_unscaled_timestamp_is_refused() {
-		let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
-		let unit =
-			crate::decode::conformance::split(include_bytes!("../test_data/seq_64x64_pattern_5f.h264")).remove(0);
-		assert!(backend.decode(unit.payload, Timestamp::unscaled(0), true).is_err());
-		assert!(backend.session.is_none());
-	}
-}
+mod test;
