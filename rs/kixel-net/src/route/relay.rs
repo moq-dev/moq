@@ -611,7 +611,7 @@ pub enum Msg<I, A> {
 /// A message [`Router::queued`] has for a neighbour, with what a sender that coalesces
 /// it needs to know of the state the messages queued ahead of it leave the neighbour in.
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 pub(super) struct Queued<I, A> {
 	pub msg: Msg<I, A>,
 	/// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`]
@@ -622,7 +622,7 @@ pub(super) struct Queued<I, A> {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 pub(super) enum Clear {
 	None,
 	Routes,
@@ -642,7 +642,7 @@ impl<I, A> Queued<I, A> {
 /// Keep single edits and fresh snapshots inline. All neighbours getting the
 /// same revision share its per-claim flags.
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 pub(super) enum Held {
 	Uniform(bool),
 	Each(Arc<[bool]>),
@@ -672,7 +672,7 @@ pub enum Role {
 
 /// One side's configuration of a link.
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 pub struct Port {
 	/// Strictly positive to a forwarding node, so extending a route never leaves it as
 	/// cheap.
@@ -713,7 +713,7 @@ pub const fn debounce(hop: Duration) -> Duration {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 struct Peer<I, A> {
 	port: Port,
 	/// How this node numbers the session in the hops of the routes it learns there.
@@ -818,7 +818,7 @@ impl<I, A> Peer<I, A> {
 
 /// What one neighbour offers for one forwarding node, and its copy of that node's claims.
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 struct Heard<I, A> {
 	offer: Offer,
 	/// The neighbour named a closed session on this path, which ends the route until it
@@ -830,7 +830,7 @@ struct Heard<I, A> {
 
 /// A forwarding node's claims as this node knows them, complete as of `floor`.
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Hash))]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 struct Known<I, A> {
 	floor: Rev,
 	items: Claims<I, A>,
@@ -3666,6 +3666,11 @@ fn well_built<I: Ord, A>(changes: &[(Broadcast<I>, Change<A>)]) -> bool {
 
 #[cfg(test)]
 impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
+	/// Whether the simulation has reader events to collect.
+	pub fn has_events(&self) -> bool {
+		self.reader.has_events()
+	}
+
 	/// How many routes, claims, hops, and neighbours this node has visited.
 	pub fn work_done(&self) -> usize {
 		self.work.get()
@@ -3754,10 +3759,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		heard.chain(known).collect()
 	}
 
-	/// Hash what decides this node's future as of its clock, leaving out the indexes,
-	/// which follow from the rest, and the work counter. Its output and reader events
+	/// What decides this node's future as of its clock, leaving out the indexes,
+	/// which follow from the rest, and the work counter. Its reader events
 	/// must already be taken.
-	pub fn fingerprint(&self, hasher: &mut impl std::hash::Hasher)
+	pub fn model_state(&self) -> impl Eq + std::hash::Hash + '_
 	where
 		N: std::hash::Hash,
 		I: std::hash::Hash,
@@ -3807,8 +3812,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			out,
 			log: _,
 			work: _,
-			history: _,
-			forgets: _,
+			history,
+			forgets,
 			checked: _,
 		} = self;
 		// A deadline counts by how far off it is; one due counts as zero.
@@ -3821,13 +3826,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			.collect();
 		// Only the order the loose floors go in matters, not the count behind it.
 		let loose: Vec<&(Id, Id)> = loose.by_age.values().collect();
-		let state = (
+		(
 			(me, forwards, debounce, sessions, peers, routing, fresh, heard, unnamed),
 			(dead, closed, loose, draining, stale, best, marks, known, revs),
 			(sources, ended, dirty, waiting, since, gone, reader.shown(), out),
 			withdrawn,
-		);
-		std::hash::Hash::hash(&state, hasher);
+			history,
+			forgets,
+		)
 	}
 
 	/// Rebuild every index from what it indexes, and compare.

@@ -15693,6 +15693,10 @@ rec {
             ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "serde_json";
             packageId = "serde_json";
           }

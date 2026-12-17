@@ -39,6 +39,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
+kla = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
