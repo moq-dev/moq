@@ -333,10 +333,6 @@ impl Producer {
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
@@ -375,8 +371,9 @@ impl Producer {
 		}
 	}
 
-	/// Record the catalog's end before closing its change stream. A failed catalog fails every
-	/// rendition, so none reads as finished.
+	/// Record the set's end before closing its change stream. A failure, such as the catalog's
+	/// [`CatalogFailed`](crate::Error::CatalogFailed), fails every rendition, so none reads as
+	/// finished.
 	///
 	/// The first end wins. The set stays locked while the windows fail, so a racing
 	/// [`cut`](Self::cut) lands wholly before (and the failure is dropped) or after (and the
@@ -389,9 +386,7 @@ impl Producer {
 			return;
 		}
 		if let Err(err) = &result {
-			self.fanout.fail(crate::Error::CatalogFailed {
-				source: Box::new(err.clone()),
-			});
+			self.fanout.fail(err.clone());
 		}
 		state.finished = Some(result);
 		// No catalog follows to declare an interval, so nothing measures one from the held media.
@@ -1110,7 +1105,9 @@ mod tests {
 		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
-		producer.finish(Err(crate::Error::NoVariants));
+		producer.finish(Err(crate::Error::CatalogFailed {
+			source: Box::new(crate::Error::NoVariants),
+		}));
 		assert!(matches!(
 			cursor.next().await,
 			Err(crate::Error::CatalogFailed { source }) if matches!(*source, crate::Error::NoVariants)

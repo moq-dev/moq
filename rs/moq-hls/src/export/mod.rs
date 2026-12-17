@@ -182,9 +182,10 @@ pub struct Config {
 	///
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
 	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
-	/// where no other edge has to agree. A catalog that declares an interval up front keeps it; once
-	/// a broadcaster exports on this one instead, it keeps this grid for its life, whatever the
-	/// catalog declares later, so no player's segment numbering shifts. Zero fails the export.
+	/// where no other edge has to agree. A catalog that declares an interval before any rendition is
+	/// numbered keeps it; once a broadcaster numbers a rendition or include on this one, it keeps
+	/// this grid for its life, whatever the catalog declares later, so no player's segment
+	/// numbering shifts. Zero fails the export with [`InvalidFallbackInterval`](crate::Error::InvalidFallbackInterval).
 	pub fallback_interval: Option<Duration>,
 }
 
@@ -356,11 +357,12 @@ impl Broadcaster {
 		let renditions = renditions::Producer::new(config.window, spawner.clone());
 		let grid = match config.fallback_interval {
 			None => Ok(Grid::Declared),
-			Some(Duration::ZERO) => Err(crate::Error::Mux(hang::Error::Zero("fallback sync interval").into())),
+			Some(Duration::ZERO) => Err(crate::Error::InvalidFallbackInterval),
 			Some(interval) => Ok(Grid::Fallback(interval)),
 		};
 		let (include, watcher) = match grid {
 			Err(err) => {
+				tracing::error!(%err, "refusing to export");
 				renditions.finish(Err(err));
 				(None, None)
 			}
@@ -452,7 +454,8 @@ impl Broadcaster {
 
 	/// Look up a rendition by kind and name. Video and audio are separate axes, so a
 	/// video and an audio rendition may share a name without colliding. A rendition is found
-	/// only once the catalog declares its join interval.
+	/// only once the catalog declares its join interval, or [`Config::fallback_interval`] numbers
+	/// it while the catalog declares none.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
 	}
@@ -461,7 +464,8 @@ impl Broadcaster {
 	/// whole broadcast. It replays the current renditions, then yields changes, and returns
 	/// `Ok(None)` when the catalog finishes cleanly or another publisher takes over.
 	/// A rendition is added once the catalog declares its join interval, which an unhinted
-	/// publisher measures over its first second or group.
+	/// publisher measures over its first second or group, or right away on
+	/// [`Config::fallback_interval`] while the catalog declares none.
 	pub fn renditions(&self) -> renditions::Consumer {
 		self.renditions.subscribe()
 	}
@@ -753,46 +757,41 @@ enum Role {
 enum Grid {
 	/// The catalog's declared `sync.interval`, if any.
 	Declared,
-	/// The catalog's declared interval, or this one while it declares none.
+	/// The catalog's declared interval, or this one while it declares none and nothing was
+	/// numbered on it yet.
 	Fallback(Duration),
-	/// This one for good, once a catalog was resolved onto it. `declared` is the catalog's latest,
-	/// so a differing one is reported once rather than on every republish.
-	Pinned {
-		interval: Duration,
-		declared: Option<Duration>,
-	},
+	/// This one for good, since a rendition or include was numbered on it. `warned` once a
+	/// catalog declared another, so a republish does not repeat the warning.
+	Pinned { interval: Duration, warned: bool },
 }
 
 impl Grid {
 	/// The interval to number segments on for a catalog declaring `declared`.
 	fn resolve(&mut self, declared: Option<Duration>) -> Option<Duration> {
-		match *self {
+		match self {
 			Self::Declared => declared,
-			Self::Fallback(_) if declared.is_some() => declared,
-			Self::Fallback(interval) => {
-				*self = Self::Pinned {
-					interval,
-					declared: None,
-				};
-				Some(interval)
-			}
-			Self::Pinned {
-				interval,
-				declared: previous,
-			} => {
-				if let Some(declared) = declared
-					&& declared != interval
-					&& previous != Some(declared)
-				{
+			Self::Fallback(interval) => declared.or(Some(*interval)),
+			Self::Pinned { interval, warned } => {
+				if !*warned && declared.is_some_and(|declared| declared != *interval) {
+					*warned = true;
 					tracing::warn!(
 						?declared,
 						fallback = ?interval,
-						"keeping the fallback sync interval renditions were numbered on"
+						"keeping the fallback sync interval segments were numbered on"
 					);
 				}
-				*self = Self::Pinned { interval, declared };
-				Some(interval)
+				Some(*interval)
 			}
+		}
+	}
+
+	/// Keep the fallback for good once a catalog declaring `declared` was numbered on it.
+	fn pin(&mut self, declared: Option<Duration>) {
+		if let (Self::Fallback(interval), None) = (*self, declared) {
+			*self = Self::Pinned {
+				interval,
+				warned: false,
+			};
 		}
 	}
 }
@@ -880,9 +879,10 @@ impl WatchCatalog {
 
 	/// Reconcile the renditions with `catalog`.
 	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
+		let declared = catalog.sync.interval;
 		match &mut self.role {
 			Role::Root { include, grid } => {
-				catalog.sync.interval = grid.resolve(catalog.sync.interval);
+				catalog.sync.interval = grid.resolve(declared);
 				if let Some(include) = include {
 					include.sync(&self.source, &catalog);
 				}
@@ -890,6 +890,12 @@ impl WatchCatalog {
 			Role::Include(root) => catalog.sync = *root.read(),
 		}
 		self.renditions.sync(&self.source, &catalog);
+		// A metadata-only catalog numbers nothing, so a later declaration can still take over.
+		if let Role::Root { include, grid } = &mut self.role
+			&& (!self.renditions.is_empty() || include.is_some() && !catalog.include.is_empty())
+		{
+			grid.pin(declared);
+		}
 		if let (Role::Include(_), Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
 			*latest = Some(catalog);
 		}
@@ -898,7 +904,8 @@ impl WatchCatalog {
 	/// Record the catalog's end in the renditions.
 	fn finish(&self, result: crate::Result<()>) {
 		let failed = result.is_err();
-		self.renditions.finish(result);
+		self.renditions
+			.finish(result.map_err(|err| crate::Error::CatalogFailed { source: Box::new(err) }));
 		// The root catalog lists the includes: once it fails, stop following and advertising
 		// them too. A clean end freezes the final catalog, which keeps its entries, as the own
 		// renditions keep their final set.
@@ -1257,6 +1264,51 @@ mod tests {
 		assert_eq!(added, 2);
 		assert_eq!(renditions.get(Kind::Video, "video0").unwrap().interval(), INTERVAL);
 
+		drop(broadcast);
+	}
+
+	/// A catalog listing no media numbers nothing on the fallback grid, so the interval a later
+	/// catalog declares along with its media still takes over.
+	#[tokio::test(start_paused = true)]
+	async fn a_metadata_only_catalog_leaves_the_fallback_unpinned() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		let track = broadcast
+			.broadcast()
+			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+			.unwrap();
+		let _video = broadcast.broadcast().create_track("video0", timed()).unwrap();
+		let mut catalog =
+			moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(track, Default::default());
+		let mut value = moq_mux::catalog::hang::Catalog::default();
+		catalog.update(&value, moq_net::Timestamp::ZERO).unwrap();
+		settle().await;
+		let config = Config {
+			fallback_interval: Some(Duration::from_secs(4)),
+			..Config::default()
+		};
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, config);
+		// The paused clock only advances once the watcher has read the first catalog.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		value.sync.interval = Some(INTERVAL);
+		value.video.renditions.insert("video0".into(), video_config());
+		catalog
+			.update(&value, moq_net::Timestamp::from_secs(1).unwrap())
+			.unwrap();
+		let rendition = kio::clock::timeout(Duration::from_secs(5), async {
+			loop {
+				if let Some(rendition) = broadcaster.rendition(Kind::Video, "video0") {
+					return rendition;
+				}
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the rendition is listed");
+		assert_eq!(rendition.interval(), INTERVAL);
 		drop(broadcast);
 	}
 
@@ -4630,9 +4682,11 @@ mod tests {
 		let test = Groups::new();
 		let rendition = test.rendition("video0");
 		let mut segments = rendition.segments();
-		test.renditions.finish(Err(crate::Error::Moq(moq_net::Error::Stream(
-			moq_net::StreamError::Unroutable,
-		))));
+		test.renditions.finish(Err(crate::Error::CatalogFailed {
+			source: Box::new(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Unroutable,
+			))),
+		}));
 		// Wrapped, so a recorder can tell the final failure from a retryable fetch error.
 		for _ in 0..2 {
 			let Err(err) = segments.next().await else {

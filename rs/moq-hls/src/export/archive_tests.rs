@@ -539,7 +539,10 @@ fn fallback(interval: Duration) -> Config {
 async fn a_recording_without_an_interval_lists_nothing_by_default() {
 	let store = recorded(None).await;
 	let replay = Replay::serve(&store, 64 * 1024 * 1024, Config::default()).await;
-	kio::clock::sleep(Duration::from_secs(10)).await;
+	let ended = kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.renditions().next())
+		.await
+		.expect("the finished catalog ends the cursor");
+	assert!(matches!(ended, Ok(None)), "nothing was added before the catalog ended");
 	assert!(replay.broadcaster.rendition(Kind::Video, "1080p").is_none());
 	assert!(replay.broadcaster.rendition(Kind::Audio, "audio").is_none());
 	assert!(!replay.broadcaster.master_playlist(None).contains("media.m3u8"));
@@ -599,18 +602,15 @@ async fn a_declared_interval_wins_over_the_fallback() {
 	);
 }
 
-/// A zero fallback fails the export rather than numbering segments on no grid.
+/// A zero fallback fails the export up front, even for a catalog that declares its own interval,
+/// rather than numbering segments on no grid.
 #[tokio::test(start_paused = true)]
 async fn a_zero_fallback_interval_fails_the_export() {
-	let store = recorded(None).await;
+	let store = recorded(Some(Duration::from_secs(2))).await;
 	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::ZERO)).await;
 	let ended = replay.broadcaster.renditions().next().await;
 	assert!(
-		matches!(
-			&ended,
-			Err(crate::Error::CatalogFailed { source })
-				if matches!(**source, crate::Error::Mux(moq_mux::Error::Hang(hang::Error::Zero(_))))
-		),
+		matches!(&ended, Err(crate::Error::InvalidFallbackInterval)),
 		"{:?}",
 		ended.map(|_| ())
 	);

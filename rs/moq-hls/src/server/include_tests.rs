@@ -963,3 +963,58 @@ async fn included_resources_name_both_catalog_and_referenced_media() {
 	get(init).await;
 	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
 }
+
+/// A root listing only includes numbers them on its fallback grid, and keeps that grid once its
+/// catalog lists its own media and declares another interval.
+#[tokio::test(start_paused = true)]
+async fn an_include_pins_the_fallback_grid() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.sync.interval = None;
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let mut parent = publish(&origin, "room/live", &root, &value);
+	let ladder = Identity::random();
+	let _child = publish(&origin, "room/ladder", &ladder, &catalog());
+	let config = super::Config {
+		export: crate::export::Config {
+			fallback_interval: Some(Duration::from_secs(4)),
+			..Default::default()
+		},
+		..Default::default()
+	};
+	let server = Server::new(origin.consume(), config);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&ladder).to_string(),
+	};
+	let lookup = async || {
+		let crate::export::include::Lookup::Found(rendition) = broadcaster
+			.include(&at, crate::export::Kind::Video, "same")
+			.await
+			.unwrap()
+		else {
+			panic!("the include lists its rendition");
+		};
+		rendition
+	};
+	let included = lookup().await;
+	assert_eq!(included.target_duration(), 8, "4s segments");
+
+	// The root now lists its own media and declares a 2s interval.
+	parent
+		.catalog
+		.update(&parent_catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	frames(&parent.video, 0);
+	master(&server, &format!("@{}/video/same/", crate::export::token(&root)), true).await;
+	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
+	assert_eq!(own.target_duration(), 8, "still 4s segments");
+	let kept = lookup().await;
+	assert!(
+		std::sync::Arc::ptr_eq(&included, &kept),
+		"the include was rebuilt on another grid"
+	);
+}
