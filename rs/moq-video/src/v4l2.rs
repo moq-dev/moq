@@ -29,10 +29,11 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use kodecs_v4l::sys::{
-	V4L2_BUF_FLAG_ERROR, V4L2_BUF_FLAG_LAST, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_M2M,
-	V4L2_CAP_VIDEO_M2M_MPLANE, V4L2_CTRL_FLAG_DISABLED, V4L2_EVENT_SOURCE_CHANGE, V4L2_SEL_TGT_COMPOSE, timeval,
-	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer,
-	v4l2_capability, v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG, v4l2_colorspace_V4L2_COLORSPACE_BT2020,
+	V4L2_BUF_FLAG_ERROR, V4L2_BUF_FLAG_LAST, V4L2_BUF_FLAG_TIMESTAMP_COPY, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING,
+	V4L2_CAP_VIDEO_M2M, V4L2_CAP_VIDEO_M2M_MPLANE, V4L2_CTRL_FLAG_DISABLED, V4L2_EVENT_SOURCE_CHANGE,
+	V4L2_SEL_TGT_COMPOSE, timeval, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer, v4l2_capability,
+	v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG, v4l2_colorspace_V4L2_COLORSPACE_BT2020,
 	v4l2_colorspace_V4L2_COLORSPACE_REC709, v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M, v4l2_control, v4l2_crop,
 	v4l2_decoder_cmd, v4l2_encoder_cmd, v4l2_event, v4l2_event_subscription, v4l2_exportbuffer, v4l2_ext_control,
 	v4l2_ext_controls, v4l2_field_V4L2_FIELD_NONE, v4l2_fmtdesc, v4l2_format, v4l2_memory_V4L2_MEMORY_MMAP, v4l2_plane,
@@ -472,10 +473,13 @@ impl Device {
 			pix.height = request.size.height;
 			pix.pixelformat = request.pixelformat;
 			pix.field = v4l2_field_V4L2_FIELD_NONE;
-			// The driver raises this for a format whose planes live in separate
-			// buffers; asking for one plane is right for every contiguous format and
-			// harmless for the rest.
-			pix.num_planes = 1;
+			// A format whose planes live in separate buffers names how many; every
+			// contiguous format is one. `libnvv4l2` refuses a count that does not match.
+			pix.num_planes = match request.pixelformat {
+				NV12M => 2,
+				YUV420M => 3,
+				_ => 1,
+			};
 			// Zero is how V4L2 asks the driver to size a plane itself. Left as
 			// `G_FMT` reported them, these would be the stride and buffer size of
 			// whatever format the queue held before this call, which is the wrong
@@ -514,7 +518,8 @@ impl Device {
 		}
 
 		// SAFETY: `VIDIOC_S_FMT` takes a `v4l2_format`.
-		unsafe { self.ioctl(vidioc::VIDIOC_S_FMT, &mut format) }.map_err(|err| self.err("S_FMT", err))?;
+		unsafe { self.ioctl(vidioc::VIDIOC_S_FMT, &mut format) }
+			.map_err(|err| self.err(format_args!("S_FMT {dir:?}"), err))?;
 		self.read_format(&format)
 	}
 
@@ -964,6 +969,11 @@ impl Queue {
 		buffer.m.planes = planes.as_mut_ptr();
 		buffer.timestamp.tv_sec = timestamp.as_secs() as _;
 		buffer.timestamp.tv_usec = timestamp.subsec_micros() as _;
+		// `libnvv4l2` stamps what it hands back off its own clock at the configured rate
+		// unless asked to carry the timestamp across, which the kernel's M2M drivers always do.
+		if device.jetson() && self.dir == Dir::Output {
+			buffer.flags |= V4L2_BUF_FLAG_TIMESTAMP_COPY;
+		}
 
 		// SAFETY: `VIDIOC_QBUF` takes a `v4l2_buffer`, whose plane array is the one
 		// above, valid for the call and long enough for `buffer.length`.
