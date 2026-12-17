@@ -21,9 +21,9 @@ default branch, plus its security advisories, for the files the headers list:
 far as its activity probability needs), the DTX activity decision in
 `src/opus_encoder.c`, and `silk/VAD.c` with `silk/ana_filt_bank_1.c`,
 `silk/sigm_Q15.c` and `silk/lin2log.c`. A fix elsewhere in the encoder does
-not apply. moq-dev/kodecs's `quest/m2/upstream-sync.md` tracks the same
-upstream for kodecs-opus's C build, so start from the head it last checked
-when that is newer.
+not apply. moq-dev/kodecs's `quest/m2/upstream-sync.md` checks the same
+upstream for kodecs-opus; use its findings as a reference only, since they do
+not show a fix reached these TypeScript ports.
 
 ## Required
 
