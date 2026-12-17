@@ -1011,6 +1011,8 @@ export interface ResumeSource {
 
 /** Inputs for creating a package-internal track request. */
 export interface TrackRequestOptions {
+	/** Requeue this logical track if the serving application returns it while wanted. */
+	renew?: () => boolean;
 	/** The requested track name. */
 	name: string;
 	/** The producer that will serve the request. */
@@ -1351,6 +1353,12 @@ interface Hooks {
 	) => void;
 	/** Mint a track {@link Request}; assigned by `track.ts`. */
 	makeRequest: (options: TrackRequestOptions) => Request;
+	/** Detach cancellation and assign a queued request to its handler. */
+	claimRequest: (request: Request, application: boolean) => void;
+	/** Withdraw a never-claimed request when its last reader leaves. */
+	onTrackIdle: (producer: Producer, withdraw?: () => void) => void;
+	/** A scoped producer for a public request handler. */
+	serveTrack: (producer: Producer, renew: () => boolean) => Producer;
 	/**
 	 * Take a request's producer without resolving its subscribers, so content written before
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.

@@ -2717,8 +2717,8 @@ impl Drop for Staged {
 /// [`reject`](Self::reject) to fail them. Dropping it without either rejects with
 /// [`Error::Dropped`].
 ///
-/// Concurrent requests for one name are coalesced, so exactly one of these exists per
-/// name at a time.
+/// Concurrent requests for the same name and copy coalesce. With separate metadata
+/// serving, a name can have one payload and one metadata request at once.
 pub struct Request {
 	pub(super) name: Arc<str>,
 	// The parent broadcast's info, threaded into the [`Producer`] on accept.
