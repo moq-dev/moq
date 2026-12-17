@@ -135,7 +135,6 @@ import {
 	hasGroupEnd,
 	hasIdentity,
 	hasLengthFirst,
-	hasMeta,
 	hasOrder,
 	hasProbeRtt,
 	hasRanges,
@@ -148,6 +147,7 @@ import {
 	hasTrackStream,
 	hasTracks,
 	keepsSubscribeOpen,
+	metaFormat,
 	resolvesStart,
 	updateSupported,
 	Version,
@@ -1467,7 +1467,7 @@ export class Subscriber {
 		consumer: broadcast.Consumer,
 	) {
 		const id = this.#subscribeNext++;
-		if (wireRanges(request.subscription.ranges ?? [{}]).length === 0) {
+		if (wireRanges(request.subscription?.ranges ?? [{}]).length === 0) {
 			request.reject(new Error(EMPTY_RANGE));
 			return;
 		}
@@ -1523,7 +1523,7 @@ export class Subscriber {
 		state: SubscribeSetup,
 	) {
 		const { valid } = consumed;
-		const { ranges, placed } = wireHeld(request.subscription);
+		const { ranges, placed } = wireHeld(request.subscription ?? {});
 		const msg = this.#subscribeMessage(id, broadcast, consumed, request, rangesPolicy(ranges), ranges, placed);
 
 		console.debug(`subscribe start: id=${id} broadcast=${broadcast} track=${request.name}`);
@@ -4272,7 +4272,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 	constructor(subscriber: Subscriber, path: Path.Valid, consumed: Consumed, state?: never) {
 		super(state);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
-		if (hasMeta(subscriber.version)) hooks.serveMeta(this);
+		const format = metaFormat(subscriber.version);
+		if (format) hooks.serveMeta(this, format);
 		const baseFetchGroup = wireOf(this).fetchGroup;
 		overrideBroadcastWire(this, {
 			// Only lite-07 keeps a name's stream and datagram tracks apart.

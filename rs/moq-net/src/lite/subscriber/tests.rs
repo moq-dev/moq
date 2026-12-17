@@ -58,7 +58,9 @@ fn a_paused_metadata_frame_drains_to_its_group_end() {
 	}
 	assert!(matches!(ingest.phase, IngestPhase::Admit { .. }), "paused to admit");
 	assert!(
-		ingest.try_drain_end(&mut reader, false, true).is_some(),
+		ingest
+			.try_drain_end(&mut reader, false, Some(crate::meta::Format::Sizes))
+			.is_some(),
 		"the GROUP_END was lost"
 	);
 }

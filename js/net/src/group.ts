@@ -225,9 +225,9 @@ class Landed implements Frame {
 class Header implements Frame {
 	readonly payload = EMPTY;
 	readonly timestamp: Timestamp;
-	readonly size: number;
+	readonly size: number | undefined;
 	readonly created: Instant;
-	constructor(timestamp: Timestamp, size: number, created: Instant) {
+	constructor(timestamp: Timestamp, size: number | undefined, created: Instant) {
 		this.timestamp = timestamp;
 		this.size = size;
 		this.created = created;
@@ -429,7 +429,7 @@ export class Producer {
 	#appended = 0;
 	#starts = new Queue<number>();
 	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
-	#meta = false;
+	#meta?: "sizes" | "times";
 
 	constructor(start: bigint) {
 		if (checkKey(start) >= RESERVED) throw new RangeError(`group start out of range: ${start}`);
@@ -552,11 +552,11 @@ export class Producer {
 			state.total.set(start);
 		};
 		hooks.writeGroupFrame = (group, frame, inflated) => group.#writeFrame(frame, inflated);
-		hooks.metaGroup = (group) => {
+		hooks.metaGroup = (group, format = "sizes") => {
 			const state = group.#state;
 			if (state.total.peek() !== 0 || state.closed.peek() !== undefined || state.compressed !== undefined)
 				throw new Error("group already started");
-			group.#meta = true;
+			group.#meta = format;
 		};
 		hooks.groupMeta = (group) => group.#meta;
 		hooks.keyGroup = (group) => {
@@ -888,10 +888,22 @@ export class Producer {
 		this.#append(frame, commits);
 	}
 
+	/** Write the next frame's timestamp and exact plain byte length to a metadata copy. */
+	writeHeader(info: FrameInfo): void {
+		checkHeaderSize(info.size);
+		this.#writeHeader(info.timestamp, info.size);
+	}
+
+	/** Write the next timestamp into a metadata copy without sizes. */
+	writeTimestamp(timestamp: Timestamp): void {
+		this.#writeHeader(timestamp, undefined);
+	}
+
 	// Write the header of a frame of `size` plain bytes into a metadata copy: no payload, so it
 	// costs the cache only its slot.
-	#writeHeader(timestamp: Timestamp, size: number) {
-		if (!this.#meta) throw new Error("a payload group takes no header alone");
+	#writeHeader(timestamp: Timestamp, size: number | undefined) {
+		if (this.#meta !== (size === undefined ? "times" : "sizes"))
+			throw new Error("header does not match the group subscription mode");
 		const frame = this.#rescale({ payload: EMPTY, timestamp });
 		const commits = this.#admit(frame);
 		this.#append(new Header(frame.timestamp, size, now()), commits);
@@ -2050,11 +2062,12 @@ export class Consumer {
 		}
 		if (mode === "finish") {
 			// Keep only the plain headers. The replacement repeats the prefix, so skip it.
-			const keep = ({ timestamp, size }: FrameInfo) => {
+			const keep = ({ timestamp, size }: { timestamp: Timestamp; size: number | undefined }) => {
 				this.#headers ??= new Queue();
 				this.#headers.push({
 					index: index++,
 					frame: { timestamp, payload: EMPTY },
+					timestampsOnly: size === undefined,
 					inflated: size,
 				});
 			};
@@ -2164,7 +2177,12 @@ export class Consumer {
 		this.#delivered = index + 1;
 		this.#refresh();
 		this.#state.charge?.touch();
-		return { index, frame, inflated: buffered instanceof Header ? buffered.size : slice?.inflated };
+		return {
+			index,
+			frame,
+			timestampsOnly: buffered instanceof Header && buffered.size === undefined,
+			inflated: buffered instanceof Header ? buffered.size : slice?.inflated,
+		};
 	}
 
 	/** True once no further frames can be read: this handle or the group has closed, and every buffered frame is read. */
@@ -2407,4 +2425,9 @@ export class Consumer {
 		if (this.#state.closed.peek() === undefined) this.#state.closed.set(abort ?? null);
 		this.#refresh();
 	}
+}
+
+/** The same per-frame cache bound as the Rust publisher. @internal */
+export function checkHeaderSize(size: number): void {
+	if (!Number.isSafeInteger(size) || size < 0 || size > 32 * 1024 * 1024) throw new RangeError("invalid frame size");
 }

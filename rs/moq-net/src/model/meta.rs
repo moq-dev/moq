@@ -1,10 +1,9 @@
 //! Metadata subscriptions: a track's group and frame progress without its payload.
 //!
 //! A metadata subscription is a subscription of its own beside any payload subscription to
-//! the same track, with its mode fixed for its life. Where the hop carries the mode (moq-lite-07),
-//! it travels upstream as a metadata subscription and no payload crosses that hop for it. Over
-//! an older version, which cannot carry the mode, it rides the track's payload subscription and
-//! drops the payload, so it never downloads the payload twice.
+//! the same track, with its mode fixed for its life. Lite-08 carries timestamps alone.
+//! Lite-07 also carries exact plain lengths. Where the upstream cannot supply the
+//! requested metadata, the reader shares the payload copy and drops its bytes.
 //!
 //! A reader that wants the payload after all opens a payload subscription from the group it
 //! reached and skips to its first missing frame ([`group::Consumer::skip_to`]): nothing changes
@@ -14,6 +13,23 @@ use std::ops::Deref;
 use std::task::{Poll, ready};
 
 use crate::{Result, broadcast, frame, group, track};
+
+/// What a metadata copy can supply. A size-bearing reader cannot use a copy
+/// that carries only timestamps, even when both readers share a relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Format {
+	Sizes,
+	Times,
+}
+
+/// One metadata frame. An absent size means the publisher sent only its timestamp.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+	/// The frame timestamp in the track's timescale.
+	pub timestamp: crate::Timestamp,
+	/// The exact plain byte length when available. An empty payload has size `Some(0)`.
+	pub size: Option<u64>,
+}
 
 /// A lazy handle to a track's metadata, from [`broadcast::Consumer::meta`].
 ///
@@ -274,16 +290,36 @@ impl Group {
 		}
 	}
 
-	/// The next frame's header: its timestamp and declared plain size, without its payload.
-	///
-	/// Returns `None` once the group ends. A real empty frame reads as size 0.
+	/// The next frame's timing and its plain size when available, or `None` at the group end.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
+	pub fn poll_next_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Frame>>> {
 		self.inner.poll_next_header(waiter).map_ok(|header| {
-			header.map(|header| frame::Info {
-				size: header.inflated.unwrap_or(header.info.size),
+			header.map(|header| Frame {
+				size: self
+					.inner
+					.has_sizes()
+					.then_some(header.inflated.unwrap_or(header.info.size)),
 				timestamp: header.info.timestamp,
 			})
+		})
+	}
+
+	/// The next frame's timestamp and exact plain size, or `None` at the group end.
+	/// A copy without sizes returns [`crate::StreamError::NotSupported`]. Use
+	/// [`Self::poll_next_frame`] to read either kind.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
+		self.poll_next_frame(waiter).map(|frame| {
+			frame?
+				.map(|frame| {
+					Ok(frame::Info {
+						timestamp: frame.timestamp,
+						size: frame
+							.size
+							.ok_or(crate::Error::Stream(crate::StreamError::NotSupported))?,
+					})
+				})
+				.transpose()
 		})
 	}
 }

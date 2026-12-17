@@ -113,6 +113,15 @@ impl Info {
 type BroadcastState = crate::util::SendCell<BroadcastData>;
 type SharedBroadcast = kio::Shared<BroadcastState>;
 
+/// Which metadata requests a broadcast can answer apart from payload.
+#[derive(Clone, Copy, Default)]
+enum Metadata {
+	#[default]
+	Shared,
+	Separate(crate::meta::Format),
+	Routed,
+}
+
 #[derive(Default)]
 struct BroadcastData {
 	#[cfg(debug_assertions)]
@@ -161,7 +170,7 @@ struct BroadcastData {
 	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
 	// [`Consumer::track_meta`].
-	meta: bool,
+	meta: Metadata,
 }
 
 /// A front serves only logical tracks. Keep one queue of the right type, so each
@@ -240,7 +249,7 @@ impl BroadcastState {
 			return Some(live);
 		}
 		#[cfg(debug_assertions)]
-		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
+		if !self.relayed && self.datagram_source.is_none() && weak.key().meta.is_none() {
 			self.reuse.attach(&weak);
 		}
 		for cached in self.demands.values_mut() {
@@ -280,7 +289,7 @@ impl BroadcastState {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
 			.values()
-			.filter(|track| !track.key().meta && track.is_finished())
+			.filter(|track| track.key().meta.is_none() && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
 		self.listing.close(|name| finished.contains(name));
@@ -306,10 +315,15 @@ impl BroadcastState {
 
 	/// The entry a lookup of `name` reads: the metadata copy only where the handler serves
 	/// one apart, and the payload copy otherwise, whose headers a metadata reader takes.
-	fn key(&self, name: Arc<str>, meta: bool) -> track::Key {
+	fn key(&self, name: Arc<str>, meta: Option<crate::meta::Format>) -> track::Key {
 		track::Key {
 			name,
-			meta: meta && self.meta,
+			meta: match (self.meta, meta) {
+				(Metadata::Routed, _) => meta,
+				(Metadata::Separate(crate::meta::Format::Times), Some(crate::meta::Format::Sizes)) => None,
+				(Metadata::Separate(format), Some(_)) => Some(format),
+				_ => None,
+			},
 		}
 	}
 }
@@ -367,7 +381,7 @@ impl Producer {
 		{
 			let mut state = broadcast.state.lock();
 			state.requests = Backend::Routed(Queue::default());
-			state.meta = true;
+			state.meta = Metadata::Routed;
 		}
 		broadcast
 	}
@@ -394,13 +408,36 @@ impl Producer {
 		hook();
 	}
 
-	/// Serve metadata lookups ([`Consumer::track_meta`]) from a metadata copy apart from the
-	/// payload one, which this broadcast's [`Requests`] handler fills with frame headers
-	/// alone. Only a handler that can do so sets it: a lite-07 session, asking upstream with
-	/// a metadata subscription, or an origin front, splicing each copy from its routes.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn serve_meta(&self) {
-		self.state.lock().meta = true;
+	/// Serve [metadata subscriptions](crate::meta) separately for the lifetime of this broadcast.
+	///
+	/// Call before sharing the broadcast. The [request handler](Self::requests) then receives a
+	/// separate [metadata request](track::Request::meta) for each name, even for a track created
+	/// with [`Self::create_track`]. Serve it with [`track::Producer::append_header`] and
+	/// [`group::Producer::write_header`](crate::group::Producer::write_header), matching the
+	/// payload track's info, timestamps, plain sizes and group boundaries exactly.
+	///
+	/// A payload request can be just an info lookup. Accept it to publish the track info,
+	/// then wait for a subscription or a fill before producing payload.
+	///
+	/// By default metadata readers take headers from the payload track. A hop that cannot
+	/// carry the mode still asks for payload, even when only metadata readers are downstream.
+	pub fn serve_meta(&self) {
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Sizes);
+	}
+
+	/// Serve [metadata subscriptions](crate::meta) with frame timestamps alone.
+	/// Like [`Self::serve_meta`], but write [`track::Producer::append_metadata`] and
+	/// [`crate::group::Producer::write_timestamp`]. Readers requiring the exact byte
+	/// lengths take the payload track instead.
+	pub fn serve_timestamps(&self) {
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Times);
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn serve_format(&self, format: Option<crate::meta::Format>) {
+		if let Some(format) = format {
+			self.state.lock().meta = Metadata::Separate(format);
+		}
 	}
 
 	/// Answer track requests only while `validity` holds, ending the broadcast once it
@@ -1320,7 +1357,7 @@ impl Consumer {
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, false)
+		self.lookup(name, None)
 	}
 
 	/// Get a lazy handle to a track's metadata: its groups and each frame's header, without
@@ -1335,10 +1372,14 @@ impl Consumer {
 	/// broadcast's handler serves one apart, as a lite-07 session does with a metadata
 	/// subscription upstream, and otherwise the payload copy, whose headers the reader takes.
 	pub(crate) fn track_meta(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, true)
+		self.track_meta_as(name, crate::meta::Format::Times)
 	}
 
-	fn lookup(&self, name: &str, meta: bool) -> Result<track::Consumer, Error> {
+	pub(crate) fn track_meta_as(&self, name: &str, format: crate::meta::Format) -> Result<track::Consumer, Error> {
+		self.lookup(name, Some(format))
+	}
+
+	fn lookup(&self, name: &str, meta: Option<crate::meta::Format>) -> Result<track::Consumer, Error> {
 		let (key, current) = {
 			let mut state = self.state.lock();
 			// An ended broadcast serves nothing new, not even a track it still has:
@@ -1360,7 +1401,7 @@ impl Consumer {
 		// subscriptions, fetches, and groups are attributed to the same broadcast. A payload
 		// lookup is also attributed to the track on the session reading it; a metadata one
 		// sends no payload, so it counts toward the broadcast alone.
-		let stats = match meta {
+		let stats = match meta.is_some() {
 			true => self.stats.metadata(),
 			false => self.stats.track(name),
 		};

@@ -186,7 +186,7 @@ impl Prefetch {
 		raw: bool,
 	) -> Result<Option<Inflate>> {
 		let sized = state.sized();
-		self.reset(sized && (raw || state.meta));
+		self.reset(sized && (raw || state.meta.is_some()));
 		let end = index.saturating_add(budget.min(Self::CAP));
 		// Below the stored slices, a plain read takes the inflated copy's frames as they are.
 		if index < state.held()
@@ -205,7 +205,7 @@ impl Prefetch {
 			.enumerate()
 			.take_while(|(at, entry)| {
 				inflated = inflated.saturating_add(entry.inflated);
-				*at == 0 || raw || state.meta || inflated <= MAX_CACHE_BYTES
+				*at == 0 || raw || state.meta.is_some() || inflated <= MAX_CACHE_BYTES
 			})
 			.count();
 		// Taken before any slot is written, so a refusal leaves the batch empty.
@@ -215,7 +215,7 @@ impl Prefetch {
 		};
 		let mut end = 0;
 		for entry in state.entries(index, index + count) {
-			end = self.push(entry, sized && (raw || state.meta));
+			end = self.push(entry, sized && (raw || state.meta.is_some()));
 		}
 		// The batch is the reader's whatever the group sheds, so it counts as taken.
 		state.pace.took(end);

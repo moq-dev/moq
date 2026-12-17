@@ -5,7 +5,7 @@ use super::*;
 impl TrackState {
 	fn spawn_routed(
 		broadcast: Arc<broadcast::Info>,
-		meta: bool,
+		meta: Option<crate::meta::Format>,
 		routes: resume::Consumer,
 	) -> kio::Producer<RoutedState> {
 		let cache = cache::Track::routed(broadcast.pool.clone());
