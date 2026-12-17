@@ -12,6 +12,8 @@ export * as Clock from "@moq/clock";
 export * as Hang from "@moq/hang";
 // Re-exported from @moq/hang so watch consumers can name the decoders' buffered output.
 export type { BufferedRange, BufferedRanges } from "@moq/hang/container";
+/** Re-export of {@link https://www.npmjs.com/package/@moq/msf | @moq/msf}, the catalog format accepted by {@link toHang}. */
+export * as Msf from "@moq/msf";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/net | @moq/net}, the transport. */
 export * as Net from "@moq/net";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/signals | @moq/signals}, the reactive primitives used throughout this package. */

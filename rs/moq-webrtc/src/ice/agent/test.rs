@@ -357,3 +357,80 @@ async fn dial_policy_guards_immediate_and_queued_sends() {
 		std::io::ErrorKind::WouldBlock
 	);
 }
+
+/// A socket whose next receive fails: connected to a closed loopback port, it hears
+/// the ICMP port unreachable for its one send as `ECONNREFUSED` (Linux reports it only
+/// on a connected socket, and doesn't rate limit it on loopback).
+#[cfg(target_os = "linux")]
+async fn refused() -> Arc<UdpSocket> {
+	let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	socket.connect(closed).await.unwrap();
+	socket.send(&[0]).await.unwrap();
+	Arc::new(socket)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_socket_ends_the_agent_with_its_error() {
+	let udp = refused().await;
+	let local = udp.local_addr().unwrap();
+	let socket = Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+	let mut agent = Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap();
+
+	let err = loop {
+		match agent.next().await {
+			Ok(_) => continue,
+			Err(err) => break err,
+		}
+	};
+	let Error::Socket(SocketError(io)) = &err else {
+		panic!("expected the socket's error, got {err:?}");
+	};
+	assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused, "{io}");
+	assert!(io.raw_os_error().is_some(), "{io}");
+	// The reason sticks.
+	let again = agent.next().await;
+	assert!(matches!(again, Err(Error::Socket(_))), "{again:?}");
+}
+
+/// A socket error queued behind a full inbox is the cause even once the establishment
+/// deadline has passed: the agent reads what arrived before judging the deadline.
+#[tokio::test]
+async fn a_queued_socket_error_wins_over_the_establishment_deadline() {
+	let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+	let local = udp.local_addr().unwrap();
+	let (tx, packets) = tokio::sync::mpsc::channel(crate::ice::INBOX);
+	let (failed, failure) = tokio::sync::oneshot::channel();
+	let inbound = crate::ice::Inbound {
+		packets,
+		route: None,
+		failure: Some(failure),
+	};
+	let socket = Socket::new(udp, vec![local], inbound).unwrap();
+	let mut agent = Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap();
+	agent.driver.phase = Phase::Establishing {
+		started: Instant::now().checked_sub(ESTABLISH_TIMEOUT).unwrap(),
+		closing: false,
+		answered: None,
+	};
+
+	// A full queue of noise, so the error sits behind every slot.
+	for _ in 0..crate::ice::INBOX {
+		tx.try_send(Packet::new(vec![0xff; 4], "127.0.0.1:9".parse().unwrap()))
+			.unwrap();
+	}
+	failed.send(std::io::Error::from_raw_os_error(111)).unwrap();
+	drop(tx);
+
+	let err = loop {
+		match agent.next().await {
+			Ok(_) => continue,
+			Err(err) => break err,
+		}
+	};
+	let Error::Socket(SocketError(io)) = &err else {
+		panic!("expected the socket's error, got {err:?}");
+	};
+	assert_eq!(io.raw_os_error(), Some(111));
+}

@@ -815,3 +815,38 @@ Signal-only failures in run `49036477014` (not release blockers; separated by [t
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
 - 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restored the pinned runner from a public fork](https://github.com/moq-dev/moq/pull/11646).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).
+
+Triaged 2026-12-16 (agent, unattended `/quest-start`), from Nightly
+[49861876376](https://github.com/moq-dev/moq/actions/runs/49861876376) (`5408ebc82e`, 10 of 131 jobs failed),
+[49703796608](https://github.com/moq-dev/moq/actions/runs/49703796608) (`ab6280a1b8`), and Instructions
+[49864756678](https://github.com/moq-dev/moq/actions/runs/49864756678) (`9007cad76f`). TS and Video passed on 12-16;
+`features / Features (rs features lint)`, red 12-13 to 12-16 on a private doc link, passed after
+[moq-dev/moq#12127](https://github.com/moq-dev/moq/pull/12127). The members are not all green, so this README stays.
+All ten failed jobs and Instructions are release-check members ([release checks](/quest/0.22.0/ci/release-checks.md)
+counts every `Tests` lane but the weekly ones), including the sweep lane that fails by design.
+
+Filed (no owner):
+- `platform / Windows` and `Release FFI / C++ native input (x86_64-pc-windows-msvc)`: MSVC `C1128` on the generated
+  `moq.cpp` in `moq-c`, which needs `/bigobj` ([moq-dev/moq#12363](https://github.com/moq-dev/moq/issues/12363)).
+- Instructions: `metrics.json` is 1,067,845 bytes, over the 1 MiB cap, since
+  [moq-dev/moq#11733](https://github.com/moq-dev/moq/pull/11733) added the track benchmarks
+  ([moq-dev/moq#12364](https://github.com/moq-dev/moq/issues/12364)).
+- `features / Features (rs features isolated)`: moq-net's isolated test build lacks tokio `macros`
+  ([moq-dev/moq#12365](https://github.com/moq-dev/moq/issues/12365)).
+- `Tests (rs tsan media)`: moq-ffi's test binary cannot load `libstdc++.so.6`
+  ([moq-dev/moq#12366](https://github.com/moq-dev/moq/issues/12366)).
+- `Tests (rs tsan relay)`: four loopback tests missed their 10 s deadlines together, with no TSan report
+  ([moq-dev/moq#12367](https://github.com/moq-dev/moq/issues/12367)).
+- `Tests (test soak)`: the zero-limit slope check reads bounded `worker_tasks` churn as growth
+  ([moq-dev/moq#12368](https://github.com/moq-dev/moq/issues/12368)).
+
+Owned elsewhere:
+- `Tests (rs sweep)`: the lane widened by [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648) fails by
+  design until [sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) land; `quic_sim::one_relay` was
+  added to [moq-dev/moq#12052](https://github.com/moq-dev/moq/issues/12052).
+- `Tests (rs quic-sim)`: `competing_cubic`, [moq-dev/moq#12060](https://github.com/moq-dev/moq/issues/12060) and
+  [its quest](/quest/0/kuic-probe-competing-cubic.md).
+- `x11 / SHM and GetImage`: the unfulfilled `large_enum_variant` expectation on `PipelinedState`, changed to `allow`
+  by [moq-dev/moq#12254](https://github.com/moq-dev/moq/pull/12254).
+- `Media (Firefox player and publisher)`: the channel-count switch's 20.3 ms gap, added to
+  [moq-dev/moq#12273](https://github.com/moq-dev/moq/issues/12273).

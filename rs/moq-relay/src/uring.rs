@@ -1015,13 +1015,13 @@ mod tests {
 		assert_eq!(transport.limits.send_window, NonZeroU64::new(32 << 20));
 	}
 
-	/// `quic.mtu_discovery` reaches the workers as it does the tokio backends: off unless set.
+	/// `quic.mtu_discovery` reaches the workers as it does the tokio backends: on unless turned off.
 	#[test]
 	fn mtu_discovery_is_applied() {
 		let mut quic = moq_tokio::quic::Config::default();
-		assert!(!transport(&quic.resolve()).expect("default").mtu_discovery);
-		quic.mtu_discovery = Some(true);
-		assert!(transport(&quic.resolve()).expect("discovery").mtu_discovery);
+		assert!(transport(&quic.resolve()).expect("default").mtu_discovery);
+		quic.mtu_discovery = Some(false);
+		assert!(!transport(&quic.resolve()).expect("no discovery").mtu_discovery);
 	}
 
 	/// Incomplete messages hold connection credit, so the window has to fit the largest.

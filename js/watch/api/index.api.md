@@ -152,6 +152,8 @@ export * as Hang from "@moq/hang";
 
 export type Mode = "dvr" | "live";
 
+export * as Msf from "@moq/msf";
+
 export * as Net from "@moq/net";
 
 export class Player {

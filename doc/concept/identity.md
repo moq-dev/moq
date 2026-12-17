@@ -308,6 +308,6 @@ A relay that keeps this contract:
   holds no route without an identity.
 - Drops its copy of a stream once another replaces it at the path.
 
-See [clustering](/bin/relay/cluster) for how `moq-relay` applies this across a
-mesh, and [redundant ingest](/setup/redundancy) for choosing between publisher
+See [routing and federation](/concept/routing) for how relays rank paths
+across a mesh, [clustering](/bin/relay/cluster) for how `moq-relay` applies it, and [redundant ingest](/setup/redundancy) for choosing between publisher
 switching, subscriber selection, and several routes to one publisher.

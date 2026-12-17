@@ -370,10 +370,10 @@ mod test;
 pub struct Config {
 	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
 	///
-	/// With port 0, two consecutive failed dial rounds give the reconnecting connection
-	/// a fresh port. Established sessions keep their sockets; a nonzero port never changes.
-	/// The [retry window](Backoff::timeout) must allow that third round: with the default
-	/// window, a black-holed dial ends the connection after its first round instead.
+	/// With port 0, each failed dial round gives the reconnecting connection a fresh port
+	/// for its next round. Established sessions keep their sockets; a nonzero port never
+	/// changes. The default [retry window](Backoff::timeout) retries forever; a window set
+	/// shorter than one round ends the connection before the fresh port is used.
 	///
 	/// Kept optional because the compatibility fold must distinguish an explicit
 	/// wildcard bind from an unset bind.

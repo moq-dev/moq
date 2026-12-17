@@ -21,8 +21,9 @@ enum Op {
 	Plain(super::Op),
 	/// The client opens a path from the local end `local` wraps to
 	Open { local: u8 },
-	/// The client abandons the path `path` wraps to among those it holds, if another stays live
-	/// at both ends on a link that is up
+	/// The client abandons the path `path` wraps to among those it holds, if another is live at
+	/// the client on a link that is up: an application sees no further, so the connection itself
+	/// must refuse while the peer may still be validating that other path
 	Abandon { path: u8 },
 	/// `who` calls the path `path` wraps to among those it holds a backup, or available
 	Status { who: Who, path: u8, backup: bool },
@@ -105,7 +106,7 @@ fn apply(pair: &mut Pair, op: Op) {
 			let Some(id) = held(pair, Who::Client, path) else {
 				return;
 			};
-			if carried_without(pair, |other, _| other == id) {
+			if live_here_without(pair, id) {
 				let path = index(pair, id);
 				paths::perform(pair, paths::Op::AbandonPath { who: Who::Client, path });
 			}
@@ -158,6 +159,19 @@ fn index(pair: &mut Pair, id: path::Id) -> u8 {
 /// The client address path `id` runs on, which the server knows it by
 fn link(pair: &Pair, id: path::Id) -> Option<SocketAddr> {
 	pair.server.conn.as_ref()?.1.path_remote(id)
+}
+
+/// Whether some path of the client's but `id` is live there on a link that is up, whatever the
+/// server makes of it
+fn live_here_without(pair: &Pair, id: path::Id) -> bool {
+	let Some((_, client)) = &pair.client.conn else {
+		return false;
+	};
+	client.paths().into_iter().any(|other| {
+		other != id
+			&& client.path_state(other) == Some(path::State::Live)
+			&& link(pair, other).is_some_and(|on| !pair.wire.cut.contains(&on))
+	})
 }
 
 /// Whether some path, but those `except` picks by ID and link, is live at both ends on a link

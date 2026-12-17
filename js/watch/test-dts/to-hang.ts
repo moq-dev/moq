@@ -1,6 +1,5 @@
 import type { Catalog } from "@moq/hang";
-import type * as Msf from "@moq/msf";
-import { toHang } from "../dist/index.js";
+import { type Msf, toHang } from "../dist/index.js";
 
 // A consumer lists an MSF catalog's renditions by the player's rules, with or without the broadcast path.
 declare const msf: Msf.Catalog;

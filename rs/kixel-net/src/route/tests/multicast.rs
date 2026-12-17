@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::Hash;
+use std::rc::Rc;
 
 use kio::clock::Instant;
 
@@ -43,7 +44,7 @@ impl Stats {
 /// What sits at a simulated node.
 #[derive(Clone, Debug)]
 enum Spot {
-	Relay(Box<Router>),
+	Relay(Rc<Router>),
 	/// A publisher: an endpoint that never forwards.
 	Endpoint {
 		/// The Identity its next claim serves.
@@ -137,7 +138,7 @@ impl RelaySim {
 			checked: true,
 			auto: true,
 		};
-		sim.spots = (0..nodes).map(|node| Spot::Relay(Box::new(sim.fresh(node)))).collect();
+		sim.spots = (0..nodes).map(|node| Spot::Relay(Rc::new(sim.fresh(node)))).collect();
 		sim
 	}
 
@@ -241,15 +242,31 @@ impl RelaySim {
 		}
 	}
 
-	/// Hash what decides the network's future, leaving out what only records its past.
-	pub fn fingerprint(&self, hasher: &mut impl std::hash::Hasher) {
-		for spot in &self.spots {
-			match spot {
-				Spot::Relay(router) => router.fingerprint(hasher),
-				Spot::Endpoint { id, claims, asked } => (id, claims, asked).hash(hasher),
-			}
+	/// The mesh configuration is fixed for each search. Exclude only observations
+	/// (traffic counters and logs), retaining the histories used by the truth oracle.
+	pub fn model_state(&self) -> impl Eq + Hash + '_ {
+		#[derive(PartialEq, Eq, Hash)]
+		enum State<R, E> {
+			Relay(R),
+			Endpoint(E),
 		}
-		(&self.restarts, &self.up, &self.queues, &self.held).hash(hasher);
+		let spots: Vec<_> = self
+			.spots
+			.iter()
+			.map(|spot| match spot {
+				Spot::Relay(router) => State::Relay(router.model_state()),
+				Spot::Endpoint { id, claims, asked } => State::Endpoint((id, claims, asked)),
+			})
+			.collect();
+		(
+			spots,
+			&self.restarts,
+			&self.up,
+			&self.queues,
+			&self.held,
+			&self.lives,
+			&self.histories,
+		)
 	}
 
 	pub fn router(&self, node: Node) -> Option<&Router> {
@@ -261,7 +278,7 @@ impl RelaySim {
 
 	fn relay(&mut self, node: Node) -> Option<&mut Router> {
 		match &mut self.spots[node] {
-			Spot::Relay(router) => Some(router),
+			Spot::Relay(router) => Some(Rc::make_mut(router)),
 			Spot::Endpoint { .. } => None,
 		}
 	}
@@ -322,7 +339,7 @@ impl RelaySim {
 	/// `peer` lets go of its session to `node`.
 	fn drop_session(&mut self, node: Node, peer: Node) {
 		match &mut self.spots[peer] {
-			Spot::Relay(router) => router.disconnect(node),
+			Spot::Relay(router) => Rc::make_mut(router).disconnect(node),
 			Spot::Endpoint { asked, .. } => {
 				asked.remove(&node);
 			}
@@ -365,7 +382,7 @@ impl RelaySim {
 				let history = router.history(id).expect("an identity of its own").to_vec();
 				self.histories.insert(id, history);
 			}
-			self.spots[node] = Spot::Relay(Box::new(self.fresh(node)));
+			self.spots[node] = Spot::Relay(Rc::new(self.fresh(node)));
 		}
 	}
 
@@ -617,8 +634,12 @@ impl RelaySim {
 		waiting
 	}
 
-	fn show(&mut self) {
+	pub(super) fn show(&mut self) {
 		for node in 0..self.spots.len() {
+			// Keep unchanged routers shared across the search frontier.
+			if !self.router(node).is_some_and(Router::has_events) {
+				continue;
+			}
 			let Some(router) = self.relay(node) else {
 				continue;
 			};

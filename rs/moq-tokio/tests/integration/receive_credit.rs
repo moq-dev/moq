@@ -342,7 +342,10 @@ async fn bufferbloat_is_not_a_stuck_window() {
 	let payload = Bytes::from(vec![3u8; WINDOW / (2 * STREAMS)]);
 	let mut tasks = Vec::with_capacity(STREAMS);
 	for index in 0..STREAMS {
-		let (track, mut sub) = setup.subscribe(&index.to_string(), index as i8).await;
+		// One priority, so the link is shared and each group waits about one round. Strict
+		// priorities would leave the lowest stream's group waiting on every round of the others,
+		// which outlasts its timeout whenever the run's throughput sags.
+		let (track, mut sub) = setup.subscribe(&index.to_string(), 0).await;
 		let payload = payload.clone();
 		tasks.push(tokio::spawn(async move {
 			for _ in 0..ROUNDS {

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 import { syncDrafts } from "./drafts";
+import { brokenFragments } from "./fragments";
 import { publishSkill } from "./skill";
 
 // Generated before VitePress enumerates routes, so the pages and this sidebar
@@ -201,6 +202,7 @@ export default defineConfig({
 						{ text: "moq-lite", link: "/concept/moq-lite" },
 						{ text: "Addressing by time", link: "/concept/time-addressing" },
 						{ text: "Identity and recovery", link: "/concept/identity" },
+						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
 						{ text: "Archives", link: "/concept/archives" },
 						{ text: "Audio jitter", link: "/concept/audio-jitter" },
@@ -419,6 +421,9 @@ export default defineConfig({
 		copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
 		publishSkill(outDir);
 		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
+		// VitePress checks that a linked page exists, not the section within it.
+		const broken = brokenFragments(outDir);
+		if (broken.length > 0) throw new Error(`Links to missing sections:\n${broken.join("\n")}`);
 	},
 
 	ignoreDeadLinks: [

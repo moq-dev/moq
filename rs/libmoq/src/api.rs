@@ -1593,9 +1593,8 @@ fn micros(duration: std::time::Duration) -> u64 {
 /// Zero it (`memset`, or a `{0}` initializer) and set only what you need: a
 /// zeroed struct means the defaults throughout. That is why the knobs whose
 /// default is not zero carry a `has_*` flag rather than being read directly. The
-/// WebSocket fallback is on by default and the reconnect backoff starts at one
-/// second, so a caller who never touched them would otherwise silently turn them
-/// off.
+/// WebSocket fallback is on by default and the reconnect backoff starts at 200 ms.
+/// A zeroed struct without these flags would silently turn both off.
 ///
 /// New settings are appended to the end of this struct, and a zeroed one keeps
 /// the previous behavior, so adding one does not disturb existing callers.

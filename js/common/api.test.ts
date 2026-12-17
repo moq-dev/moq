@@ -286,6 +286,35 @@ export const strings: Pair<string>[];
 `);
 });
 
+test("an optional member keeps an `undefined` it writes, which exactOptionalPropertyTypes tells apart", async () => {
+	const directory = fixture({
+		"dist/index.d.ts": `/** Options. */
+export declare const options: {
+	one?: number | undefined;
+	two?: (string | number | undefined);
+	three?: (undefined) | number;
+	inner?: undefined | {
+		bare?: number;
+		deeper?: { last?: boolean | undefined };
+	};
+};
+`,
+	});
+	await checkReports(directory);
+	expect(report(directory)).toBe(`export const options: {
+	inner?: undefined | {
+		bare?: number;
+		deeper?: {
+			last?: boolean | undefined;
+		};
+	};
+	one?: number | undefined;
+	three?: number | undefined;
+	two?: number | string | undefined;
+};
+`);
+});
+
 test("an interface reports its own index signatures, not inherited ones", async () => {
 	const directory = fixture({
 		"dist/index.d.ts": `/** A nested list. */
@@ -349,7 +378,9 @@ export type Tie = {
 });
 
 test("a deeply nested type is reported in full", async () => {
-	const depth = 12;
+	// Past TypeDoc's default limit of 10 levels, and deep enough that converting a level's type more
+	// than once, doubling the work per level, would outlast the test's deadline.
+	const depth = 15;
 	const type = `${"{ a: ".repeat(depth)}number${" }".repeat(depth)}`;
 	const directory = fixture({ "dist/index.d.ts": `/** A nested value. */\nexport declare const nested: ${type};\n` });
 	await checkReports(directory);

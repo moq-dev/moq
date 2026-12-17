@@ -243,14 +243,14 @@ fn established<A, E>(mut machine: Reconnect<A, E>) -> Reconnect<A, E> {
 }
 
 /// Check each gap between consecutive sessions against the jittered delay it should
-/// have waited: between half of `delay` and all of it, starting at `initial` and
+/// have waited: between a quarter of `delay` and all of it, starting at `initial` and
 /// doubling up to `max`.
 fn assert_paced(accepts: &[(Url, Instant)], initial: Duration, max: Duration) {
 	let mut delay = initial;
 	for (index, pair) in accepts.windows(2).enumerate() {
 		let gap = pair[1].1 - pair[0].1;
 		assert!(
-			gap >= delay / 2 && gap <= delay,
+			gap >= delay / 4 && gap <= delay,
 			"retry {index} waited {gap:?}, outside the jittered {delay:?}"
 		);
 		delay = (delay * 2).min(max);
@@ -282,6 +282,22 @@ async fn an_immediate_close_loop_escalates_until_the_timeout() {
 	);
 	assert!(run.accepts.len() >= 6, "only {} sessions", run.accepts.len());
 	assert_paced(&run.accepts, INITIAL, MAX);
+}
+
+/// The default backoff is plain exponential: 200 ms, doubling after every failed attempt
+/// (400 ms, 800 ms, 1.6 s, 3.2 s) up to the 5 s cap.
+#[kio::test]
+async fn the_default_backoff_doubles_from_200ms_to_the_cap() {
+	let peer = url("tcp://peer:1/");
+	let mut machine = established(Reconnect::new(Config::default(), vec![peer.clone()], kio::clock::now()).unwrap());
+	let mut run = Run::default();
+
+	let ended = drive(&mut machine, &[(peer, Peer::Close)], &mut run, |run| {
+		run.accepts.len() == 8
+	})
+	.await;
+	assert!(ended.is_none(), "the default backoff gave up");
+	assert_paced(&run.accepts, Duration::from_millis(200), Duration::from_secs(5));
 }
 
 /// A peer restarting with an empty-URI GOAWAY on every session paces the redials like
@@ -448,6 +464,50 @@ async fn an_accepted_session_establishes_the_policy() {
 	.await;
 	assert!(ended.is_none(), "an established policy gave up");
 	assert_eq!(run.events, ["established", "offline", "retrying"]);
+}
+
+/// A healthy session's drop redials within 50-200 ms by default, rather than the 0.5-1 s a
+/// 1 s first delay waited, and a caller that raised `initial` to spare its peer gets that pace.
+#[kio::test]
+async fn a_healthy_drop_redials_after_a_jittered_initial_delay() {
+	let ms = Duration::from_millis;
+	for (initial, range) in [(None, ms(50)..=ms(200)), (Some(ms(2_000)), ms(500)..=ms(2_000))] {
+		let peer = url("tcp://peer:1/");
+		let mut config = Config::default();
+		if let Some(initial) = initial {
+			config.backoff.initial = initial;
+		}
+		let mut machine = Reconnect::new(config, vec![peer.clone()], kio::clock::now()).unwrap();
+		let mut run = Run::default();
+		let mut drops = Vec::new();
+		for round in 1..=8 {
+			drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
+				run.accepts.len() == round
+			})
+			.await;
+			kio::clock::sleep(config.backoff.healthy).await;
+			drops.push(kio::clock::now());
+			run.servers
+				.remove(0)
+				.abort(Error::Stream(crate::StreamError::Unauthorized));
+		}
+		drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
+			run.accepts.len() == 9
+		})
+		.await;
+
+		let waits: Vec<_> = drops
+			.iter()
+			.zip(&run.accepts[1..])
+			.map(|(drop, (_, accept))| *accept - *drop)
+			.collect();
+		for wait in &waits {
+			assert!(
+				range.contains(wait),
+				"redialed {wait:?} after a healthy drop, outside {range:?}: {waits:?}"
+			);
+		}
+	}
 }
 
 /// A version that never answers the connection credential (moq-lite-04) keeps the uptime
@@ -1750,10 +1810,10 @@ fn each_pacing_knob_turns_off() {
 
 	// A cap below the first delay caps it too.
 	let pacing = Pacing::new(&Backoff {
-		max: Some(Duration::from_millis(300)),
+		max: Some(defaults.initial / 2),
 		..defaults
 	});
-	assert_eq!(pacing.initial, Duration::from_millis(300));
+	assert_eq!(pacing.initial, defaults.initial / 2);
 }
 
 /// A sane config is left alone: the delay doubles up to the cap and stays there.
@@ -1884,7 +1944,7 @@ async fn established_dials_retry_until_one_fails() {
 	);
 	assert_eq!(run.events, ["retrying", "retrying", "retrying"]);
 	assert!(
-		kio::clock::now() - started >= INITIAL / 2 + INITIAL,
+		kio::clock::now() - started >= INITIAL / 4 + INITIAL / 2,
 		"retried without backing off"
 	);
 }

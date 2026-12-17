@@ -136,10 +136,6 @@ impl RouteProducer {
 		&self.info
 	}
 
-	pub(in super::super) fn watch_subscription(&self, waiter: &kio::Waiter) {
-		self.request.watch_subscription(waiter);
-	}
-
 	pub(in super::super) fn finish(self) {
 		if let Ok(mut state) = self.request.state.write() {
 			// The logical channel itself produced no groups. Readers drain the serving

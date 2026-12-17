@@ -4,7 +4,7 @@ use super::Link;
 use crate::{Duration, EcnCodepoint, Instant};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, HashMap, VecDeque},
 	fmt, io,
 	net::SocketAddr,
 	sync::{Arc, Mutex},
@@ -41,6 +41,11 @@ struct State {
 	/// Keyed by sender, then destination. A pair never set is a clean path with no latency.
 	paths: HashMap<(SocketAddr, SocketAddr), Path>,
 	totals: Totals,
+	/// Datagrams on the wire, keyed by arrival then send order, so arrivals tied on one instant
+	/// land in the order they were sent however the scheduler orders their delivery tasks
+	in_flight: BTreeMap<(Instant, u64), (SocketAddr, Datagram)>,
+	/// The send order of the next datagram
+	sent: u64,
 	/// Where the search for a free ephemeral port starts, so a port is not reused soon after it closes
 	ephemeral: u16,
 }
@@ -77,6 +82,8 @@ impl Network {
 			hosts: HashMap::new(),
 			paths: HashMap::new(),
 			totals: Totals::default(),
+			in_flight: BTreeMap::new(),
+			sent: 0,
 			ephemeral: EPHEMERAL,
 		})))
 	}
@@ -122,16 +129,25 @@ impl Network {
 		f(self.0.lock().unwrap().paths.entry((from, to)).or_default())
 	}
 
-	fn deliver(&self, to: SocketAddr, datagram: Datagram) {
+	/// Hand every datagram due by now to its destination, in arrival then send order.
+	fn deliver(&self) {
 		let mut state = self.0.lock().unwrap();
-		// Nobody bound the destination, or it closed since: the datagram is lost.
-		let Some(host) = state.hosts.get_mut(&to) else {
-			return;
-		};
-		host.inbound.push_back(datagram);
-		let mut receivers = host.receivers.take();
+		let now = kio::clock::now();
+		let mut receivers = Vec::new();
+		while let Some(entry) = state.in_flight.first_entry() {
+			if entry.key().0 > now {
+				break;
+			}
+			let (to, datagram) = entry.remove();
+			// Nobody bound the destination, or it closed since: the datagram is lost.
+			let Some(host) = state.hosts.get_mut(&to) else {
+				continue;
+			};
+			host.inbound.push_back(datagram);
+			receivers.push(host.receivers.take());
+		}
 		drop(state);
-		receivers.wake();
+		receivers.iter_mut().for_each(kio::WaiterList::wake);
 	}
 }
 
@@ -174,15 +190,20 @@ impl Socket {
 			ecn => ecn,
 		};
 		for &arrival in &arrivals {
-			let network = self.network.clone();
 			let datagram = Datagram {
 				from,
 				ecn,
 				contents: contents.to_vec(),
 			};
+			{
+				let state = &mut *self.network.0.lock().unwrap();
+				state.in_flight.insert((arrival, state.sent), (to, datagram));
+				state.sent += 1;
+			}
+			let network = self.network.clone();
 			drop(kio::clock::sim::spawn(async move {
 				kio::clock::sleep_until(arrival).await;
-				network.deliver(to, datagram);
+				network.deliver();
 			}));
 		}
 
@@ -205,5 +226,35 @@ impl Socket {
 impl Drop for Socket {
 	fn drop(&mut self) {
 		self.network.0.lock().unwrap().hosts.remove(&self.addr);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A path without `reorder` delivers in send order, including datagrams that arrive on the
+	/// same instant, whatever order the schedule polls their delivery tasks in.
+	#[test]
+	fn tied_arrivals_keep_send_order() {
+		const SENT: u8 = 16;
+		for seed in 0..32 {
+			kio::clock::sim::run_seeded(seed, async move {
+				let network = Network::new(seed);
+				let a = network.bind("10.0.0.1:1".parse().unwrap()).unwrap();
+				let b = network.bind("10.0.0.2:1".parse().unwrap()).unwrap();
+				network.path(a.local_addr(), b.local_addr(), |path| {
+					path.latency = Duration::from_millis(10)
+				});
+				for i in 0..SENT {
+					a.send(b.local_addr(), None, &[i]);
+				}
+				let mut received = Vec::new();
+				while received.len() < SENT as usize {
+					received.extend(kio::wait(|waiter| b.poll_recv(waiter)).await.contents);
+				}
+				assert_eq!(received, (0..SENT).collect::<Vec<_>>(), "seed {seed}");
+			});
+		}
 	}
 }

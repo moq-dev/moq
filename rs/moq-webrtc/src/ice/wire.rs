@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use moq_net::{stats, transport};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::canonical;
 
@@ -64,6 +64,8 @@ pub struct Socket {
 	/// Must not be empty.
 	pub(super) locals: Vec<SocketAddr>,
 	pub(super) packets: mpsc::Receiver<Packet>,
+	/// Why the queue ended, when a socket the agent owns failed to receive.
+	pub(super) failure: Option<oneshot::Receiver<std::io::Error>>,
 }
 
 /// The pacer can send while the agent waits for incoming datagrams.
@@ -122,6 +124,7 @@ impl Socket {
 			sender: Sender::new(udp, inbound.route),
 			locals,
 			packets: inbound.packets,
+			failure: inbound.failure,
 		})
 	}
 
@@ -155,12 +158,17 @@ pub struct Inbound {
 	/// Where a shared socket routes them, which the agent confirms the path its ICE
 	/// connected on with. `None` for a socket the agent owns.
 	pub(crate) route: Option<crate::server::Route>,
+	/// Receives the error that ended `packets` early. `None` for a shared socket,
+	/// whose routes end only when the session or the server does.
+	pub(crate) failure: Option<oneshot::Receiver<std::io::Error>>,
 }
 
 /// Pump every datagram from a socket the caller owns 1:1 into a queue for
-/// an agent, until the queue's receiver is dropped.
+/// an agent, until the queue's receiver is dropped or the socket fails to receive,
+/// which ends the queue with that error.
 pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 	let (tx, rx) = mpsc::channel(INBOX);
+	let (failed, failure) = oneshot::channel();
 	tokio::spawn(async move {
 		let mut buf = vec![0u8; 65_535];
 		loop {
@@ -173,7 +181,8 @@ pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 						}
 					}
 					Err(err) => {
-						tracing::warn!(%err, "webrtc socket recv failed");
+						// Sent before `tx` drops, so the agent finds it once the queue ends.
+						let _ = failed.send(err);
 						break;
 					}
 				},
@@ -184,6 +193,7 @@ pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 	Inbound {
 		packets: rx,
 		route: None,
+		failure: Some(failure),
 	}
 }
 
@@ -195,7 +205,11 @@ mod tests {
 	async fn construction_refuses_a_socket_without_advertised_candidates() {
 		let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let (_, packets) = mpsc::channel(INBOX);
-		let inbound = Inbound { packets, route: None };
+		let inbound = Inbound {
+			packets,
+			route: None,
+			failure: None,
+		};
 		let Err(err) = Socket::new(udp, Vec::new(), inbound) else {
 			panic!("an unusable socket escaped construction");
 		};

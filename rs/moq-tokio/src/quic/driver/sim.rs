@@ -4,7 +4,7 @@
 //! A [`Network`] binds a [`Socket`] per address for [`Endpoint::new`](super::endpoint::Endpoint::new),
 //! and a [`Host`] is one machine's address on it, where a [`Client`](crate::Client) or
 //! [`Server`](crate::Server) binds its QUIC endpoint in place of a UDP socket.
-//! Each datagram crosses the [`Path`] from its sender to its destination: the [`Link`]'s
+//! Each datagram within the MTU crosses the [`Path`] from sender to destination: the [`Link`]'s
 //! bottleneck queue, a fixed one-way latency, then its loss, duplication, jitter, and
 //! reordering, all drawn from the network's seed. With each endpoint's `rng_seed` set too, the seed
 //! replays network draws for the same sequence of sends. A destination nobody bound drops the datagram, as UDP does.
@@ -172,6 +172,12 @@ impl AsyncUdpSocket for Socket {
 
 	fn local_addr(&self) -> io::Result<SocketAddr> {
 		Ok(self.udp.local_addr())
+	}
+
+	/// A path carries a datagram whole or, past its MTU, drops it, as a real socket with the
+	/// don't-fragment bit set does, so path MTU discovery runs here as it does there.
+	fn may_fragment(&self) -> bool {
+		false
 	}
 }
 

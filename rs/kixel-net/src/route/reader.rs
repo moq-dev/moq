@@ -36,6 +36,12 @@ impl<A: Clone + Eq + std::fmt::Debug, K: Clone + Ord + std::fmt::Debug> Reader<A
 		self.shown.get(&(id, claim.clone()))
 	}
 
+	/// Whether taking events would change this reader.
+	#[cfg(test)]
+	pub(super) fn has_events(&self) -> bool {
+		!self.events.is_empty()
+	}
+
 	/// Take the events, in order.
 	pub fn events(&mut self) -> Vec<Event<A, K>> {
 		std::mem::take(&mut self.events)

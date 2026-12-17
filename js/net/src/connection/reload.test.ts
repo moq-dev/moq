@@ -215,8 +215,9 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 		backoff: { initial: undefined, multiplier: undefined, max: undefined, timeout: null },
 	});
 	try {
-		await clock.advance(Duration.millis(100));
-		// The default initial delay is 1000ms, so the first retry is still pending.
+		await clock.advance(Duration.millis(40));
+		// The default initial delay is 200ms, jittered down to no less than 50ms, so the first
+		// retry is still pending.
 		expect(dials).toBe(1);
 	} finally {
 		reload.close();
@@ -1467,8 +1468,8 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 		await elapse(clock, () => plan.dials() === 2);
 		statuses.length = 0;
 		const waited = await elapse(clock, () => plan.dials() === 3);
-		// The 50 ms timeout, then the backoff with its equal jitter (10 to 20 ms).
-		expect(waited).toBeGreaterThanOrEqual(60);
+		// The 50 ms timeout, then the backoff with its jitter (5 to 20 ms).
+		expect(waited).toBeGreaterThanOrEqual(55);
 		expect(waited).toBeLessThanOrEqual(70);
 		expect(plan.hungCloses()).toBe(1);
 
@@ -1574,6 +1575,11 @@ test("retry window: a backoff that fires past the window gives up", async () => 
 const backoffs: [string, Backoff, number[]][] = [
 	// Past `initial` but short of the default bar, so each end is a failed attempt.
 	["a session short of the default healthy bar escalates", {}, [10, 20, 40]],
+	[
+		"the defaults double from 200ms to the 5s cap",
+		{ initial: undefined, multiplier: undefined, max: undefined },
+		[200, 400, 800, 1600, 3200, 5000],
+	],
 	["a session past the healthy bar resets", { healthy: Duration.millis(50) }, [10, 10, 10]],
 	[
 		"a null max leaves the delay uncapped",
@@ -2144,7 +2150,7 @@ test("online wakes a connection waiting in backoff and resets the escalated dela
 		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
 		await clock.advance(Duration.millis(1000));
 
-		// Drop the healthy session and fail twice so the backoff escalates to 16s (wait >= 8s).
+		// Drop the healthy session and fail twice so the backoff escalates to 16s (wait >= 4s).
 		fail = true;
 		(await servers[0])?.abort();
 		await clock.drive(waitFor(reload.established, (session) => session === undefined));
@@ -2156,17 +2162,17 @@ test("online wakes a connection waiting in backoff and resets the escalated dela
 		await settle();
 		expect(dials.peek()).toBe(3);
 
-		// Still waiting in the 8-16s backoff after 10ms.
+		// Still waiting in the 4-16s backoff after 10ms.
 		await clock.advance(Duration.millis(10));
 		expect(dials.peek()).toBe(3);
 
-		// `online` wakes the backoff immediately without waiting out 8-16s.
+		// `online` wakes the backoff immediately without waiting out 4-16s.
 		win.dispatchEvent(new Event("online"));
 		await clock.drive(waitFor(dials, (n) => n >= 4));
 		await settle();
 
 		// Dial 4 also failed, but `online` reset the escalated delay back to `initial` (<= 1000ms),
-		// so dial 5 starts within 1000ms rather than 8-16s.
+		// so dial 5 starts within 1000ms rather than 4-16s.
 		fail = false;
 		await clock.advance(Duration.millis(1000));
 		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
@@ -2602,10 +2608,12 @@ for (const mode of ["disabled", "unsupported"]) {
 	});
 }
 
+const backgroundDelays = [200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000];
+
 test("default backoff caps at 30 s while hidden and clamps back to 5 s when visible", async () => {
 	const { doc } = stubPage();
 	using clock = manual();
-	// Equal jitter is `0.5 + random / 2`, so 1.0 uses the full delay deterministically.
+	// Pin jitter to the full delay.
 	spyOn(Math, "random").mockReturnValue(1);
 	spyOn(console, "warn").mockImplementation(() => {});
 
@@ -2644,8 +2652,8 @@ test("default backoff caps at 30 s while hidden and clamps back to 5 s when visi
 		await clock.drive(waitFor(reload.established, (session) => session === undefined));
 		await settle();
 
-		// Hidden retries escalate past the 5 s visible cap: 1s, 2s, 4s, 8s, 16s, 30s, 30s.
-		for (const [step, expected] of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000].entries()) {
+		// Hidden retries escalate past the 5 s visible cap.
+		for (const [step, expected] of backgroundDelays.entries()) {
 			const before = step + 1;
 			await clock.advance(Duration.millis(expected - 1));
 			expect(dials.peek()).toBe(before);
@@ -2653,23 +2661,23 @@ test("default backoff caps at 30 s while hidden and clamps back to 5 s when visi
 			await clock.drive(waitFor(dials, (n) => n === before + 1));
 			await settle();
 		}
-		expect(dials.peek()).toBe(8);
+		expect(dials.peek()).toBe(11);
 
 		// Returning to visible wakes the pending 30 s wait immediately.
 		await clock.advance(Duration.millis(100));
-		expect(dials.peek()).toBe(8);
+		expect(dials.peek()).toBe(11);
 		doc.hidden = false;
 		doc.dispatchEvent(new Event("visibilitychange"));
-		await clock.drive(waitFor(dials, (n) => n === 9));
+		await clock.drive(waitFor(dials, (n) => n === 12));
 		await settle();
 
 		// That foreground dial also failed, but its backoff clamps back to the 5 s visible cap.
 		fail = false;
 		await clock.advance(Duration.millis(4_999));
-		expect(dials.peek()).toBe(9);
+		expect(dials.peek()).toBe(12);
 		await clock.advance(Duration.millis(1));
 		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
-		expect(dials.peek()).toBe(10);
+		expect(dials.peek()).toBe(13);
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
@@ -2771,7 +2779,7 @@ test("offline browser keeps retrying at the 30 s background ceiling and wakes on
 		await clock.drive(waitFor(reload.established, (session) => session === undefined));
 		await settle();
 
-		for (const [step, expected] of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000].entries()) {
+		for (const [step, expected] of backgroundDelays.entries()) {
 			const before = step + 1;
 			await clock.advance(Duration.millis(expected - 1));
 			expect(dials.peek()).toBe(before);
@@ -2779,31 +2787,31 @@ test("offline browser keeps retrying at the 30 s background ceiling and wakes on
 			await clock.drive(waitFor(dials, (n) => n === before + 1));
 			await settle();
 		}
-		expect(dials.peek()).toBe(8);
+		expect(dials.peek()).toBe(11);
 
 		// Even with a false offline signal, returning to the tab wakes the pending wait immediately.
 		await clock.advance(Duration.millis(100));
-		expect(dials.peek()).toBe(8);
+		expect(dials.peek()).toBe(11);
 		doc.hidden = false;
 		doc.dispatchEvent(new Event("visibilitychange"));
-		await clock.drive(waitFor(dials, (n) => n === 9));
+		await clock.drive(waitFor(dials, (n) => n === 12));
 		await settle();
 
-		// Coming back online wakes the wait immediately and resets the delay to `initial` (1 s).
+		// Coming back online wakes the wait immediately and resets the delay to `initial` (200 ms).
 		await clock.advance(Duration.millis(100));
-		expect(dials.peek()).toBe(9);
+		expect(dials.peek()).toBe(12);
 		nav.onLine = true;
 		win.dispatchEvent(new Event("online"));
-		await clock.drive(waitFor(dials, (n) => n === 10));
+		await clock.drive(waitFor(dials, (n) => n === 13));
 		await settle();
 
-		// Dial 10 failed, but `online` reset the delay to 1 s and restored the 5 s ceiling.
+		// The dial failed, but `online` reset the delay to 200 ms and restored the 5 s ceiling.
 		fail = false;
-		await clock.advance(Duration.millis(999));
-		expect(dials.peek()).toBe(10);
+		await clock.advance(Duration.millis(199));
+		expect(dials.peek()).toBe(13);
 		await clock.advance(Duration.millis(1));
 		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
-		expect(dials.peek()).toBe(11);
+		expect(dials.peek()).toBe(14);
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();

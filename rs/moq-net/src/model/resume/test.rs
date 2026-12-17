@@ -5336,7 +5336,7 @@ fn edited_ranges_reach_every_copy_as_given_whole() {
 		edited.mirror().sync();
 		{
 			let reader = edited.reader();
-			assert!(reader.mirrored.ranges.iter().eq(live.iter()), "step {step}");
+			assert!(reader.mirrored.ranges().iter().eq(live.iter()), "step {step}");
 			if let Some(Resumed::Ranges(keys)) = &reader.resumed {
 				assert!(
 					keys.iter().all(|key| live.contains_key(key)),
@@ -9692,5 +9692,56 @@ fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 			reading.next_header().now_or_never().unwrap().unwrap().unwrap().size,
 			size
 		);
+	}
+}
+
+/// The widest budget and the policy a reader's mirrored ranges keep counted match what a walk
+/// over the ranges computes, across inserts, retunes, removals, and clears.
+#[test]
+fn mirrored_tallies_match_a_walk() {
+	use rand::{RngExt, SeedableRng};
+	let mut rng = rand::rngs::StdRng::seed_from_u64(0x74616c6c79);
+	let range = |rng: &mut rand::rngs::StdRng| {
+		let start = match rng.random_range(0..3) {
+			0 => track::Start::Oldest,
+			1 => track::Start::Time(rng.random_range(0..100)),
+			_ => track::Start::Live {
+				min: None,
+				max: rng
+					.random_bool(0.8)
+					.then(|| Duration::from_millis(rng.random_range(0..4))),
+			},
+		};
+		track::Range {
+			start,
+			// Sometimes before a time start, so the range is empty and counts no budget.
+			end: rng.random_bool(0.5).then(|| rng.random_range(0..100)),
+			priority: rng.random_range(-2..3),
+			order: match rng.random_bool(0.5) {
+				true => track::Order::Ascending,
+				false => track::Order::Descending,
+			},
+		}
+	};
+	let mut mirrored = Mirrored::default();
+	for step in 0..2000 {
+		let key = rng.random_range(0..16);
+		match rng.random_range(0..20) {
+			0 => mirrored.clear(),
+			1..=6 => mirrored.remove(key),
+			7..=10 if mirrored.ranges().contains_key(&key) => {
+				let old = mirrored.ranges()[&key];
+				let new = range(&mut rng);
+				mirrored.retune(key, old.with_policy(new.policy()));
+			}
+			_ => mirrored.insert(key, range(&mut rng), Joining::default()),
+		}
+		let ranges = mirrored.ranges().values();
+		assert_eq!(
+			mirrored.widest(),
+			crate::model::subscription::widest(ranges.clone()),
+			"step {step}"
+		);
+		assert_eq!(mirrored.policy(), track::Policy::of(ranges), "step {step}");
 	}
 }

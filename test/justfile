@@ -134,7 +134,7 @@ interop-negative *args:
 # Browser-to-browser media QA against a deterministic fixture: presented frame progress, audible
 # tone, audio/video skew, and the publication lifecycle (cold start, pause, rejoin, detach,
 # republish, late join), audio format changes, rendition switches, mute and volume at the
-# speakers, AAC, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
+# speakers, AAC, viewer feedback read back by `moq export echo`, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
 # negative controls that inject a frozen picture, silence, a shifted tone, a leaked session, and
 # delayed native audio; each must fail the assertion it names. --timeout 30 gives
 

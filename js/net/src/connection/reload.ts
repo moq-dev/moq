@@ -82,7 +82,11 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * preserves it. The timeout still applies in every case.
  */
 export type Backoff = {
-	/** The delay before reconnecting (default: 1000ms; zero retries at once). */
+	/**
+	 * The initial retry delay (default 200ms). With the default cap, a healthy session's drop
+	 * schedules a 50–200ms wait unless the retry timeout expires first. Set zero to retry
+	 * immediately or raise it to spare a fragile peer.
+	 */
 	initial?: Duration;
 
 	/** The multiplier for the delay after each failure (default: 2; below 1 keeps it constant). */
@@ -167,7 +171,7 @@ export type ReloadProps = Omit<
  * dispose the loop, and a new URL or a disable/re-enable starts another sequence.
  */
 const DEFAULT_BACKOFF: Required<Backoff> = {
-	initial: Duration.millis(1000),
+	initial: Duration.millis(200),
 	multiplier: 2,
 	max: Duration.millis(5000),
 	healthy: Duration.millis(1000),
@@ -1129,14 +1133,15 @@ export class Reload {
 		effect.timer(claim(due), wait);
 	}
 
-	// The jittered wait before the next attempt, escalating the delay for the one after.
-	// Equal jitter, so a fleet of tabs knocked offline together doesn't reconnect on the same tick.
+	// The jittered wait before the next attempt, escalating the delay for the one after: between a
+	// quarter of the delay and all of it, so a fleet of tabs knocked offline together doesn't
+	// bunch its redials into the short default delay.
 	#backoff(): Duration {
 		const slow = hiddenOrOffline() && webTransportDialed(this.#dial.webtransport);
 		const limit = this.#pacing.limit(slow);
 		const current = this.#delay ?? this.#pacing.initial;
 		const bounded = limit === null ? current : current.min(limit);
-		const wait = bounded.mul(0.5 + Math.random() / 2);
+		const wait = bounded.mul(0.25 + Math.random() * 0.75);
 		this.#delay = this.#pacing.next(bounded, slow);
 		return wait;
 	}

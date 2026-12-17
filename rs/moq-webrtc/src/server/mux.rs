@@ -358,6 +358,7 @@ impl Mux {
 		let inbound = Inbound {
 			packets: rx,
 			route: Some(route),
+			failure: None,
 		};
 		(creds, inbound, registration)
 	}

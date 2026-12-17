@@ -244,7 +244,7 @@ pub struct MoqWebSocketConfig {
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 1s, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
+/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
 /// failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {

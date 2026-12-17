@@ -57,7 +57,7 @@ const GATE: ops::RangeInclusive<u64> = 1..=1;
 #[derive(Clone, Copy)]
 enum Upload {
 	Cubic,
-	/// Seeded from the run's seed, as the media's own controller is
+	/// Plain BBR3, seeded from the run's seed, as the media's own controller is
 	Bbr,
 }
 
@@ -310,12 +310,15 @@ fn run(scenario: &Scenario) -> Outcome {
 	config.transport = transport;
 	let (client_ch, server_ch) = pair.connect_with(config);
 	let competitor = scenario.competitor.map(|upload| {
-		let mut transport = transport::Config::default();
-		if let Upload::Cubic = upload {
-			transport.congestion = Arc::new(cubic::Config::default());
-		}
+		let congestion: Arc<dyn crate::congestion::Factory + Send + Sync> = match upload {
+			Upload::Cubic => Arc::new(cubic::Config::default()),
+			Upload::Bbr => Arc::new(bbr3::Config::default()),
+		};
 		let mut config = client_config();
-		config.transport = transport;
+		config.transport = transport::Config {
+			congestion,
+			..transport::Config::default()
+		};
 		pair.connect_with(config)
 	});
 

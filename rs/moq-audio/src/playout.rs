@@ -388,9 +388,9 @@ impl<O: Output> Playout<O> {
 			let mut ends = VecDeque::new();
 			// The newest end the trimmed reach-back declared, until a trimmed frame crosses it.
 			let mut paused = None;
-			// The subscription reaches the estimator's ceiling past the shared delay wherever that
-			// moves, never below what it opened with, so every frame late enough to move the target
-			// is observed, whatever the stretch.
+			// Only estimation needs to observe arrivals past the stretch window.
+			// Preserve a caller's explicit larger budget in either mode.
+			let reach = if estimate { REACH } else { stretch };
 			let floor = consumer.options().delay.max.unwrap_or_default();
 			let mut asked = floor;
 			// A raised delay can hold packets inside one long read, so what it counted reaches the
@@ -398,7 +398,7 @@ impl<O: Output> Playout<O> {
 			let mut folding = kio::clock::interval(REPORT_INTERVAL);
 			loop {
 				let seen = schedule.delay();
-				let max = seen.saturating_add(REACH).max(floor);
+				let max = seen.saturating_add(reach).max(floor);
 				if max != asked {
 					consumer.set_max_delay(max);
 					asked = max;

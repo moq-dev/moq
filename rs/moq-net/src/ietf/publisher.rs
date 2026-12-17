@@ -686,6 +686,15 @@ impl Refused {
 		}
 	}
 
+	/// When a fresh offer may go out, or `None` if never.
+	fn offerable_at(&self, now: crate::clock::Instant) -> Option<crate::clock::Instant> {
+		match self {
+			Self::No => Some(now),
+			Self::Until(at) => Some(*at),
+			Self::Never => None,
+		}
+	}
+
 	/// Whether the loop should keep coming back at all. Only a refusal past the clock's
 	/// range ends it; a wait still has to arm the timer that counts it out.
 	fn pending(&self) -> bool {
@@ -2745,9 +2754,10 @@ impl RunFill {
 			tracing::debug!(%err, fill = %self.request_id, "fill stream close failed");
 			return Poll::Ready(());
 		}
-		// Or until the group expires: stale bytes must not hold the connection.
+		// Or until the group expires with bytes unacknowledged: stale bytes must not hold the
+		// connection, but a bare FIN holds none, and resetting it can turn clean EOF into loss.
 		let closed = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+			Poll::Pending if write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		match closed {
@@ -5429,10 +5439,11 @@ impl FetchRespond {
 			return Poll::Ready(Err(err));
 		}
 		// Settle: the writer keeps the stream, and its rank, until the acknowledgement, or
-		// until the group expires, which resets it.
+		// until the group expires with bytes unacknowledged, which resets it. Only the FIN
+		// outstanding, it keeps waiting so the reader still sees clean EOF.
 		writer.finish()?;
 		let settled = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+			Poll::Pending if self.write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		if let Err(err) = &settled {
@@ -5965,20 +5976,28 @@ impl ForwardNamespaces {
 			if !self.yielded {
 				ready!(self.budget.poll_yield(waiter));
 				self.yielded = true;
-				match ns.watched.values().any(|watch| watch.deferred) {
-					// Arm on the edge, so a turn that changes nothing else doesn't push the
-					// deadline out forever.
-					true => {
-						self.retry_at = self
+				let now = publisher.runtime.now();
+				let ready = (ns.watched.values())
+					.filter(|watch| watch.deferred)
+					.filter_map(|watch| watch.refused.offerable_at(now))
+					.min();
+				match ready {
+					// The backoff is armed on the edge, so a turn that changes nothing else
+					// doesn't push it out forever. Nothing goes out before the earliest wait a
+					// refusal named, so the sweep waits for that rather than waking for nothing
+					// and overshooting it by a doubled backoff.
+					Some(ready) => {
+						let backoff = *self
 							.retry_at
-							.or_else(|| Some(publisher.runtime.now().saturating_add(jitter(self.retry_delay))))
+							.get_or_insert_with(|| now.saturating_add(jitter(self.retry_delay)));
+						self.retry.set(Some(backoff.max(ready)));
 					}
-					false => {
+					None => {
 						self.retry_at = None;
 						self.retry_delay = RETRY_BASE;
+						self.retry.set(None);
 					}
 				}
-				self.retry.set(self.retry_at);
 				let rerooted = publisher.prune_updates(ns, &self.prefix);
 				if !rerooted.is_empty() {
 					self.work.extend(rerooted.into_iter().map(NamespaceWork::Sync));
@@ -6118,7 +6137,7 @@ impl ForwardNamespaces {
 
 				// A minimum wait the peer named is enforced by `sync_namespace`, which every
 				// path goes through, so a namespace still inside one simply makes no offer this
-				// turn. The next sweep is at most RETRY_MAX away.
+				// turn.
 				self.work.extend(
 					ns.watched
 						.iter()
@@ -8489,10 +8508,10 @@ impl GroupServe {
 					// the Drop fallback cannot reset the acknowledged stream.
 					let res = match writer.poll_close(waiter) {
 						Poll::Ready(res) => res,
-						// Those bytes still hold the connection until acknowledged, so a
-						// group gone stale meanwhile releases them like one still serving:
-						// dropping the writer resets the stream.
-						Poll::Pending if self.group.poll_expired(waiter) => {
+						// Free stale bytes from the send window, including any END_OF_TRACK:
+						// dropping the writer resets the stream. A bare FIN holds no bytes, and
+						// resetting it can turn clean EOF into loss.
+						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
 							self.state = GroupState::Done;
 							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}

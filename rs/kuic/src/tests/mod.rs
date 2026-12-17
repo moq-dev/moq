@@ -48,6 +48,7 @@ mod admission;
 pub(crate) mod allocation;
 mod characterize;
 mod endpoint_paths;
+mod initial_rtt;
 mod keep_alive;
 mod multipath;
 mod outage;
@@ -4750,7 +4751,7 @@ fn lost_handshake_ack_repeats_in_next_packet() {
 fn server_resends_flight_when_client_probes() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
-	// The client probes long before the server's 999ms PTO, as a peer with a lower initial RTT does
+	// The client probes long before the server's 300ms PTO, as a peer with a lower initial RTT does
 	let mut client = client_config();
 	client.transport.initial_rtt = Duration::from_millis(10);
 	let client_ch = pair.begin_connect(client);
@@ -4805,7 +4806,7 @@ fn client_requests_lost_server_hello() {
 	while !has_handshake_data(pair.client_conn_mut(client_ch)) {
 		assert!(pair.step());
 	}
-	// Three round trips and the pacing between datagrams, against a 999ms PTO: one to hear the
+	// Three round trips and the pacing between datagrams, against a 300ms PTO: one to hear the
 	// ServerHello is missing, then two for the flight sent again, which the anti-amplification
 	// limit splits around an ACK
 	let rtt = 2 * pair.latency;
@@ -5052,11 +5053,8 @@ fn lost_handshake_done_after_late_finished() {
 	assert_matches!(recv.test_reader().next(usize::MAX), Ok(Some(chunk)) if chunk == REQUEST);
 }
 
-/// A short idle timeout does not cut the handshake to two Initial flights.
-///
-/// Before an RTT sample the PTO is 999ms, so a 2s idle timeout is armed at 2997ms, while
-/// the second probe is due 999ms + 1998ms after the first send, plus however late the first
-/// probe went out. The handshake idle timeout governs until the handshake completes.
+/// With a 300ms initial PTO, the third probe is due after 2.1s, beyond the 2s idle timeout.
+/// The handshake timeout governs until the handshake completes.
 #[test]
 fn handshake_outlasts_short_idle_timeout() {
 	let _guard = subscribe();
@@ -5070,7 +5068,7 @@ fn handshake_outlasts_short_idle_timeout() {
 
 	let client_ch = pair.begin_connect(client);
 	let start = pair.time;
-	// The first flight is lost, and so is the first probe, which goes out 2ms late.
+	// Lose the first flight and the probes within the idle timeout. The first probe goes out 2ms late.
 	pair.drive_client();
 	pair.server.inbound.clear();
 	pair.time = pair
@@ -5082,8 +5080,6 @@ fn handshake_outlasts_short_idle_timeout() {
 		pair.drive_client();
 		pair.server.inbound.clear();
 		pair.time = pair.client.next_wakeup().unwrap();
-		// Past any pacing: the second probe, due 2999ms after the first send, beyond the
-		// old 2997ms idle deadline.
 		if pair.time - start > Duration::from_secs(2) {
 			break;
 		}

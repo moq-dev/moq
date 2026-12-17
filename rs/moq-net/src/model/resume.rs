@@ -714,10 +714,8 @@ impl Consumer {
 		let (mirrored, revision) = {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
-			let mut mirrored = Mirrored {
-				history: prefs.history,
-				..Default::default()
-			};
+			let mut mirrored = Mirrored::default();
+			mirrored.history = prefs.history;
 			for (key, range) in prefs.ranges() {
 				mirrored.insert(key, range, prefs.joining(key));
 			}

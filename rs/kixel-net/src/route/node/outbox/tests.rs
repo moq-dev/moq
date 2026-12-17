@@ -1020,3 +1020,5 @@ fn removing_a_read_keeps_only_withdrawals_the_peer_can_observe() {
 		[Msg::Synced(Path::new("a").unwrap()), end.msg, Msg::Edited]
 	);
 }
+
+mod model;

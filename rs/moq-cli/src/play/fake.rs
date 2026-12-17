@@ -31,6 +31,8 @@ pub(super) struct Played {
 #[derive(Clone, Default)]
 pub(super) struct Recorder {
 	state: Arc<Mutex<State>>,
+	/// Signalled on every event, as the window wakes.
+	woken: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -50,10 +52,15 @@ impl Recorder {
 
 	/// Present the newest due frame, just as the window does on a redraw.
 	pub fn present(&self, media: &super::media::Media<Self>) -> Option<moq_net::Timestamp> {
+		self.present_at(media, kio::clock::now())
+	}
+
+	/// Present the newest frame due by `now`, independent of the ambient clock.
+	pub fn present_at(&self, media: &super::media::Media<Self>, now: Instant) -> Option<moq_net::Timestamp> {
 		let mut video = media.video.lock().unwrap();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
-		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp()), kio::clock::now()) {
+		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp()), now) {
 			for _ in 0..=index {
 				shown = video.pop_front().map(|frame| frame.timestamp());
 			}
@@ -73,6 +80,11 @@ impl Recorder {
 		self.state.lock().unwrap().latencies.clone()
 	}
 
+	/// Wait for the next event the window is sent.
+	pub async fn woken(&self) {
+		self.woken.notified().await;
+	}
+
 	/// Take the events the window has been sent so far.
 	pub fn events(&self) -> Vec<Event> {
 		std::mem::take(&mut self.state.lock().unwrap().events)
@@ -89,6 +101,7 @@ impl Output for Recorder {
 
 	fn send(&self, event: Event) {
 		self.state.lock().unwrap().events.push(event);
+		self.woken.notify_one();
 	}
 
 	async fn render(&self) -> moq_video::Output {

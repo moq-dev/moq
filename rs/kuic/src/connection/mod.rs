@@ -2432,11 +2432,20 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_spurious_loss();
 		}
 
+		// Whether it first shows the peer validated the path, which may take over from those that
+		// idled out once the ACK is handled. Checked against the ranges, not what is newly
+		// acknowledged, so a late ACK of a response declared lost still counts.
+		let response_heard =
+			space == SpaceId::Data && R::many(self).is_some_and(|conn| conn.responses_acked(R::id(path), &ack));
+
 		let p = &self.paths[path];
 		let mut newly_acked = crate::range_set::ArrayRangeSet::new();
 		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
+			if response_heard && let Some(conn) = R::many(self) {
+				conn.on_response_heard(now, R::id(path));
+			}
 			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
 			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
 			// sent history before their ACKs return, while each new one pushes the PTO back.
@@ -2559,6 +2568,9 @@ impl<R: Route> Conn<R> {
 			&& let Some(conn) = R::many(self)
 		{
 			conn.on_path_up(now, R::id(path));
+		}
+		if response_heard && let Some(conn) = R::many(self) {
+			conn.on_response_heard(now, R::id(path));
 		}
 
 		// Explicit congestion notification
@@ -3020,6 +3032,12 @@ impl<R: Route> Conn<R> {
 	/// Probe Timeout
 	fn pto(&self, path: R::Path, space: SpaceId) -> Duration {
 		self.paths[path].data.rtt.pto_base() + self.pto_ack_delay(space)
+	}
+
+	/// How long `path` gets to validate: three probe timeouts (RFC 9000 section 8.2.4), floored
+	/// while it has no RTT sample ([`RttEstimator::validation_pto_base`])
+	fn validation_window(&self, path: R::Path) -> Duration {
+		3 * (self.paths[path].data.rtt.validation_pto_base() + self.pto_ack_delay(SpaceId::Data))
 	}
 
 	/// The longest probe timeout of the open paths, which a deadline that is the connection's
@@ -4606,7 +4624,7 @@ impl<R: Route> Conn<R> {
 
 	/// Handle a PATH_RESPONSE received on `path` from `remote`
 	fn received_path_response(&mut self, now: Instant, path: R::Path, remote: SocketAddr, token: u64) {
-		let pto = self.pto(path, SpaceId::Data);
+		let timeout = self.validation_window(path);
 		let p = &mut self.paths[path];
 		if let Some(challenge) = p.data.challenge.filter(|challenge| challenge.token == token)
 			&& remote == p.data.remote
@@ -4620,7 +4638,7 @@ impl<R: Route> Conn<R> {
 				// `min_mtu`, so validate it again at full size.
 				trace!("path validated through a short datagram, challenging again");
 				p.data.challenge = Some(Challenge::new(self.rng.random()));
-				p.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+				p.timers.set(PathTimer::PathValidation, now.saturating_add(timeout));
 			} else {
 				trace!(%path, "new path validated");
 				self.finish_validation(now, path);
@@ -4866,7 +4884,7 @@ impl<R: Route> Conn<R> {
 		};
 		bandwidth_probe::report_target(&mut *new_path.congestion, self.bandwidth_probe.target());
 		new_path.challenge = Some(Challenge::new(self.rng.random()));
-		let prev_pto = self.pto(path, SpaceId::Data);
+		let prev_timeout = self.validation_window(path);
 
 		let mut prev = self.replace_path(now, path, new_path);
 		self.datagrams().drop_oversized();
@@ -4883,10 +4901,10 @@ impl<R: Route> Conn<R> {
 			self.paths[path].prev = Some(Box::new((cid, prev)));
 		}
 
-		let pto = cmp::max(self.pto(path, SpaceId::Data), prev_pto);
+		let timeout = cmp::max(self.validation_window(path), prev_timeout);
 		self.paths[path]
 			.timers
-			.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+			.set(PathTimer::PathValidation, now.saturating_add(timeout));
 		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
 		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
 		// datagram that moved here, it stops until a send there arms it again.
@@ -5246,6 +5264,7 @@ impl<R: Route> Conn<R> {
 		{
 			sent.non_retransmits = true;
 			sent.requires_padding = true;
+			p.route.on_response_sent(pn);
 			trace!("PATH_RESPONSE {:08x}", token);
 			buf.write(frame::FrameType::PATH_RESPONSE);
 			buf.write(token);

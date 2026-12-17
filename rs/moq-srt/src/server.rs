@@ -100,14 +100,37 @@ const SRT_PAYLOAD: usize = 7 * 188;
 ///
 /// Release already follows PCR drift. Mapping its raw timestamps onto a second
 /// fixed-rate clock would eventually make a slow source's packets expire at the sender.
-/// Only the semantic muxer needs a pacer to preserve reordered media timestamps.
+/// Only the semantic muxer needs a pacer to preserve reordered media timestamps, and it
+/// tracks the [`Drift`] of a slow media clock for the same reason.
 enum Egress {
 	Passthrough,
 	Semantic {
 		pacer: moq_mux::Pacer,
 		floor: Option<Instant>,
 		discontinuity: u64,
+		drift: Option<Drift>,
 	},
+}
+
+/// How long every run must be stamped late before the egress follows a slow clock.
+///
+/// Long enough that a stall's backlog can't move the stamps on its own (punctual runs
+/// resume within it), short enough that each step is a sliver of the drift: at 25 ppm,
+/// a quarter of a millisecond.
+const DRIFT_WINDOW: Duration = Duration::from_secs(10);
+
+/// The least lateness of any run stamped since `since`.
+///
+/// The zero-lead pacer pins its anchor to the earliest arrival and never moves it later,
+/// so a publisher clock running slow of the wall clock (25 ppm is 1.08 s in twelve hours)
+/// stamps each run a little further in the past, until SRT's sender expires every packet
+/// (anything older than 125% of the latency, at least a second). Once every run across a
+/// [`DRIFT_WINDOW`] was late, the anchor moves later by the least of those lags: the one
+/// shift that would have stamped none of them past its send. The whole anchor moves, so
+/// reordered timestamps keep their spacing.
+struct Drift {
+	since: Instant,
+	behind: Duration,
 }
 
 impl Egress {
@@ -119,6 +142,7 @@ impl Egress {
 				pacer: Default::default(),
 				floor: None,
 				discontinuity: 0,
+				drift: None,
 			}
 		}
 	}
@@ -135,11 +159,14 @@ impl Egress {
 				pacer,
 				floor,
 				discontinuity: previous,
+				drift,
 			} => {
 				let at = if discontinuity == *previous {
-					pacer.pace(frame.timestamp, now)
+					let at = pacer.pace(frame.timestamp, now);
+					follow(pacer, drift, frame, at, now)
 				} else {
 					*previous = discontinuity;
+					*drift = None;
 					pacer.hurry(frame.timestamp, now)
 				};
 				clamp_to_floor(at, floor)
@@ -732,6 +759,24 @@ async fn forward(
 		_ = closed => Ok(()),
 		result = send => result,
 	}
+}
+
+/// Fold `frame`'s lateness at `at` into the open [`Drift`] window, and once the window
+/// closes, re-pin the pacer that much later. Returns the instant `frame` goes out at.
+fn follow(pacer: &mut moq_mux::Pacer, drift: &mut Option<Drift>, frame: &Frame, at: Instant, now: Instant) -> Instant {
+	let behind = now.saturating_duration_since(at);
+	let window = drift.get_or_insert(Drift { since: now, behind });
+	window.behind = window.behind.min(behind);
+	if now.saturating_duration_since(window.since) < DRIFT_WINDOW {
+		return at;
+	}
+	let shift = window.behind;
+	*drift = None;
+	if shift.is_zero() {
+		return at;
+	}
+	// Pinning this run at its shifted instant moves the whole anchor by `shift`.
+	pacer.hurry(frame.timestamp, at.saturating_add(shift))
 }
 
 /// Clamp a paced send instant up to the connection's first one, seeding that floor

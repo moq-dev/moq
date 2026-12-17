@@ -5001,14 +5001,6 @@ impl Logical {
 			*self = Self::Accepted(request.accept(info));
 		}
 	}
-
-	/// The accepted track, whose readers' demand the copy follows.
-	fn accepted(&mut self) -> Option<&mut track::RouteProducer> {
-		match self {
-			Self::Accepted(accepted) => Some(accepted),
-			_ => None,
-		}
-	}
 }
 
 impl TrackIo {
@@ -5160,7 +5152,6 @@ struct InFlight {
 fn follow_demand(
 	held: &mut Option<super::resume::Held>,
 	copy: Option<&track::Consumer>,
-	accepted: Option<&mut track::RouteProducer>,
 	weak: &track::TrackWeak,
 	routes: &super::resume::Producer,
 	waiter: &kio::Waiter,
@@ -5168,10 +5159,9 @@ fn follow_demand(
 	if held.is_none() && copy.is_none() {
 		return;
 	}
-	// Woken by the demand changing, which `follow` reads from each reader's own edits.
-	if let Some(accepted) = accepted {
-		accepted.watch_subscription(waiter);
-	}
+	// Woken by the demand changing, which `follow` reads from each reader's own edits, whether
+	// or not the logical track was accepted yet.
+	weak.watch_subscription(waiter);
 	match held {
 		Some(hold) => {
 			if !routes.follow(hold, weak) {
@@ -5301,7 +5291,7 @@ impl kio::Task for FrontServeRun {
 					Poll::Pending => {}
 				}
 			}
-			follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
+			follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
 			match io.weak.poll_unwanted(waiter) {
 				Poll::Pending => in_flight.push(io),
 				Poll::Ready(_) => io.release(),
@@ -5821,17 +5811,13 @@ impl FrontServe {
 						}
 					}
 					// An awaited copy follows the readers, or it may never send the group
-					// they now want. The readers of an ended track stay on the copy it ended
-					// on, so one rerouted for its group reads subscribes nothing.
-					if asked.info.is_some() && !matches!(io.logical, Logical::Ended) {
-						follow_demand(
-							&mut asked.sub,
-							Some(&asked.copy),
-							io.logical.accepted(),
-							&io.weak,
-							&io.routes,
-							waiter,
-						);
+					// they now want. That holds before its info too: a subscription joining
+					// after the query went out (a bounded one sent with its info request)
+					// reaches the copy now, not only once the info it waits on arrives. The
+					// readers of an ended track stay on the copy it ended on, so one rerouted
+					// for its group reads subscribes nothing.
+					if !matches!(io.logical, Logical::Ended) {
+						follow_demand(&mut asked.sub, Some(&asked.copy), &io.weak, &io.routes, waiter);
 					}
 					// While another copy may still deliver, a matching replacement answers only
 					// once it delivers or ends: one failing first refuses, and that copy keeps
@@ -5851,7 +5837,7 @@ impl FrontServe {
 						return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
 					}
 				}
-				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
+				follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
 				// Settled once the copy closes: a group still open below a declared end is
 				// owed until then, and a session closing first means it never came.
 				if let Some((source, copy, _)) = &io.copy

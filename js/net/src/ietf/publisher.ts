@@ -1,4 +1,4 @@
-import { Duration, type Instant, now, sleep } from "@moq/clock";
+import { Duration, type Instant, now, sleep, sleepUntil } from "@moq/clock";
 import { type Dispose, type Getter, Once, race, Signal } from "@moq/signals";
 import { affected, RouteCursor } from "../advertisements.ts";
 import type { Credential, Grant } from "../auth.ts";
@@ -161,9 +161,9 @@ function sameHops(a: Hop[], b: Hop[]): boolean {
 const ADVERTISE_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 const ADVERTISE_TIMEOUT = Duration.millis(ADVERTISE_TIMEOUT_MS);
 
-/** Sleep `delay`, jittered, so a relay's namespaces don't all retry on the same tick. */
-function retryAfter(delay: number): Promise<void> {
-	return sleep(Duration.millis(delay * (0.5 + Math.random() / 2)));
+/** `delay` from now, jittered, so a relay's namespaces don't all retry on the same tick. */
+function retryAt(delay: number): Instant {
+	return now().saturatingAdd(Duration.millis(delay * (0.5 + Math.random() / 2)));
 }
 
 /**
@@ -1478,10 +1478,6 @@ export class Publisher {
 			const closed = stream.closed.then(() => false as const);
 			// A reset with no read left to race it is handled where the stream is.
 			closed.catch(() => {});
-			const write = async (op: () => Promise<unknown>) => {
-				const stop = await givenUp.write(op);
-				if (stop) throw stop;
-			};
 			// Writing the group stops for the pause too; the drain below answers it without a reset.
 			// One race covers the budget and both, rather than racing the budget's race again.
 			const send = async (op: () => Promise<unknown>) => {
@@ -1595,11 +1591,20 @@ export class Publisher {
 				// can no longer give it up: release the read, leaving the budget.
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
-				// meanwhile is reset like one still serving, as the Rust `GroupServe` does. Awaited
-				// even without a marker: PUBLISH_DONE waits on this group, so the track, whose
-				// timeline judges the budget, stays open until the stream settles.
+				// meanwhile is reset like one still serving, as the Rust `GroupServe` does, unless
+				// only the FIN remains: a reset then could turn clean EOF into loss. Browser
+				// WebTransport cannot prove delivery. Awaited even without a marker: PUBLISH_DONE
+				// waits on this group, so the track, whose timeline judges the budget, stays open
+				// until the stream settles.
+				const settled = async () => {
+					const stop = await givenUp.write(() => stream.closed);
+					if (stop) {
+						if (!(await stream.acknowledged())) throw stop;
+						await stream.closed;
+					}
+				};
 				const delivered = await race([
-					write(() => stream.closed).then(() => true),
+					settled().then(() => true),
 					unsubscribed.then(() => false),
 					excluded.promise.then(() => false),
 				]);
@@ -1776,9 +1781,11 @@ export class Publisher {
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
 				// meanwhile, or the subscriber leaving, resets it, as the Rust `RunFill` does.
-				await untilAborted(
+				await untilFin(
+					stream,
 					stream.closed.catch(() => undefined),
 					given.signal,
+					cancelled,
 				);
 			} finally {
 				given.release();
@@ -1924,7 +1931,7 @@ export class Publisher {
 				stream.close();
 				// Release the read at the cap, but keep judging Max Age until FIN is acknowledged.
 				group.close();
-				await untilAborted(stream.closed, signal);
+				await untilFin(stream, stream.closed, signal, stop.signal);
 			} finally {
 				given.release();
 				group.close();
@@ -2251,6 +2258,13 @@ export class Publisher {
 		const resetGrant = changes(this.#grant)?.subscribe(() => cursor.reset());
 		const resetAuth = this.#auth?.ended.subscribe(() => cursor.reset());
 		let dispose: Dispose | undefined;
+		// The jittered backoff, armed on the edge so unrelated turns don't push it out.
+		let backoff: Instant | undefined;
+		let timer: { at: Instant; wake: Promise<"retry">; cancel: AbortController } | undefined;
+		const disarm = () => {
+			timer?.cancel.abort();
+			timer = undefined;
+		};
 		try {
 			// Keyed by path.
 			const ns = new Namespaces();
@@ -2258,7 +2272,6 @@ export class Publisher {
 			// and the identity that wait is about.
 			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
 			let retry = 0;
-			let timer: Promise<"retry"> | undefined;
 
 			for (;;) {
 				// Subscribe BEFORE reconciling. Each advertisement below waits a round trip
@@ -2316,21 +2329,39 @@ export class Publisher {
 				}
 
 				await this.#reconcile(ns, updated, target, paths);
-				if (!ns.pending.size) {
+				const ready = this.#ready(ns);
+				if (ready === undefined) {
 					retry = 0;
-					timer = undefined;
-				} else if (timer === undefined) {
-					retry = Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX);
-					timer = retryAfter(retry).then(() => "retry" as const);
+					backoff = undefined;
+					disarm();
+				} else {
+					if (backoff === undefined) {
+						retry = Math.min(retry ? retry * 2 : RETRY_BASE, RETRY_MAX);
+						backoff = retryAt(retry);
+					}
+					// Nothing goes out before the earliest wait a refusal named, so the retry
+					// waits for that rather than waking for nothing and overshooting it.
+					const at = backoff.max(ready);
+					if (!timer?.at.eq(at)) {
+						disarm();
+						const cancel = new AbortController();
+						const wake = sleepUntil(at, { signal: cancel.signal }).then(() => "retry" as const);
+						// Rejects only once disarmed, when nothing awaits it.
+						wake.catch(() => {});
+						timer = { at, wake, cancel };
+					}
 				}
 
 				const next = await race([
 					change.changed,
 					this.#withdrawal.closing,
 					closed,
-					...(timer !== undefined ? [timer] : []),
+					...(timer !== undefined ? [timer.wake] : []),
 				]);
-				if (next === "retry") timer = undefined;
+				if (next === "retry") {
+					timer = undefined;
+					backoff = undefined;
+				}
 				dispose?.();
 				if (!next || next === true) break;
 			}
@@ -2340,6 +2371,7 @@ export class Publisher {
 			console.warn(`publish_namespace loop failed: ${reason(error(err))}`);
 			if (this.#withdrawal.closing.peek()) throw err;
 		} finally {
+			disarm();
 			dispose?.();
 			resetGrant?.();
 			resetAuth?.();
@@ -2487,6 +2519,18 @@ export class Publisher {
 	 */
 	#pending(key: Path.Valid, refused: Map<Path.Valid, Refused>): boolean {
 		return refused.get(key) !== "never";
+	}
+
+	/** The earliest instant a pending namespace may be offered again, or `undefined` if none is pending. */
+	#ready(ns: Namespaces): Instant | undefined {
+		let ready: Instant | undefined;
+		for (const key of ns.pending) {
+			const refused = ns.refused.get(key);
+			if (refused === "never") continue;
+			const at = refused ?? now();
+			ready = ready === undefined ? at : ready.min(at);
+		}
+		return ready;
 	}
 
 	/**
@@ -2935,6 +2979,21 @@ class FetchWriter {
 	async end(track: boolean, signal: AbortSignal) {
 		if (this.#previousObject !== undefined && isDraft23(this.#version))
 			await untilAborted(encodeFetchEnd(this.stream, track), signal);
+	}
+}
+
+/**
+ * Wait for `closed`, the finished `stream` settling, until `given` aborts. A stale group gives
+ * up only a stream still holding unacknowledged bytes: a bare FIN holds none, and resetting it
+ * can turn clean EOF into loss, so it keeps waiting unless `cancelled` aborts. Browser
+ * WebTransport cannot prove delivery. Mirrors the Rust `RunFill`.
+ */
+async function untilFin(stream: Writer, closed: Promise<unknown>, given: AbortSignal, cancelled: AbortSignal) {
+	try {
+		await untilAborted(closed, given);
+	} catch (err: unknown) {
+		if (!given.aborted || cancelled.aborted || !(await stream.acknowledged())) throw err;
+		await untilAborted(closed, cancelled);
 	}
 }
 

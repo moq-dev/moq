@@ -17,7 +17,3 @@ Public API: none expected. Wire: none.
 ## Waiting
 
 - Chrome: once stable Chrome exposes `WebTransport.getStats()` with `estimatedSendRate` by default, repeat the shaped uplink step. Verify that the estimate and `Reservation.rate` follow the capacity drop, and that the encoded rate falls while the subscriber continues receiving frames, holding about one keyframe per GOP.
-
-## Related
-
-- [Media stats](/quest/0.22.x/stats/README.md) - its JS stats read PROBE for the downlink

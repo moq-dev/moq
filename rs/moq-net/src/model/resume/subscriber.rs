@@ -478,7 +478,9 @@ impl Subscriber {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
-		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader
+			.window
+			.coverage(ids, |id| reader.mirrored.ranges().get(&id), visit);
 		reader.window.revision()
 	}
 
@@ -513,7 +515,7 @@ impl Subscriber {
 			.into_iter()
 			.map(|key| match reader.window.resolved_key(key) {
 				Some(_) => None,
-				None => reader.mirrored.ranges.contains_key(&key).then_some(key),
+				None => reader.mirrored.ranges().contains_key(&key).then_some(key),
 			})
 			.collect();
 		let mut found = match reader.copies.last_mut().map(|copy| &mut copy.sub) {
