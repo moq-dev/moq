@@ -324,6 +324,7 @@ async fn place_time(ask: Ask) {
 		upstream.server_transport.hold_unis();
 	}
 	written.push(write(25));
+	let upstream_demand = track.demand();
 	let mut ended = Some(track.finish().unwrap());
 	let mut second = None;
 	if during_tail {
@@ -345,14 +346,25 @@ async fn place_time(ask: Ask) {
 
 	match ask {
 		// The track leaves upstream's listing, so a range asking it is refused.
-		Ask::Refused | Ask::RefusedDownstream => ended = None,
+		// Once the relay let go of its subscription to the finished track: one still open would
+		// answer the range from what the publisher's session still reads.
+		Ask::Refused | Ask::RefusedDownstream => {
+			kio::clock::timeout(TIMEOUT, support::unwanted(upstream_demand))
+				.await
+				.expect("the relay keeps its finished subscription")
+				.unwrap();
+			ended = None;
+		}
 		// The placed group's header lands, and its frame is held.
 		Ask::Abandoned => upstream.server_transport.split_unis(),
 		Ask::DuringTail | Ask::Finished => {}
 	}
 	let mut downstream = None;
+	// The relay's SUBSCRIBE streams to upstream before the downstream subscription.
+	let mut asked = None;
+	// Over the wire, the refusal can fail the subscription before its range starts.
 	let mut second = match second {
-		Some(second) => second,
+		Some(second) => Ok(second),
 		None if ask == Ask::RefusedDownstream => {
 			let mut config = origin::Config::new(std::num::NonZeroU64::new(3).unwrap());
 			config.proxy = true;
@@ -370,21 +382,35 @@ async fn place_time(ask: Ask) {
 				.await
 				.unwrap()
 				.unwrap();
-			remote
-				.track("video")
-				.unwrap()
-				.subscribe(Subscription::default().with_ranges([support::keys(18_000..=18_000)]))
-				.await
-				.unwrap()
+			asked = Some(upstream_subscribes(&upstream));
+			kio::clock::timeout(
+				TIMEOUT,
+				remote
+					.track("video")
+					.unwrap()
+					.subscribe(Subscription::default().with_ranges([support::keys(18_000..=18_000)])),
+			)
+			.await
+			.expect("the downstream subscription waits forever")
 		}
-		None => history(support::keys(18_000..=18_000)).await,
+		None => Ok(history(support::keys(18_000..=18_000)).await),
 	};
-	let group = kio::clock::timeout(TIMEOUT, second.recv_group())
-		.await
-		.unwrap_or_else(|_| panic!("{ask:?}: the copy asks upstream for time 18 s"));
+	let group = match &mut second {
+		Ok(second) => kio::clock::timeout(TIMEOUT, second.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("{ask:?}: the copy asks upstream for time 18 s")),
+		Err(err) => Err(err.clone()),
+	};
 	if matches!(ask, Ask::Refused | Ask::RefusedDownstream) {
 		let err = group.err();
 		assert!(err.is_some(), "upstream's refusal fails the reader");
+		// The refusal is upstream's answer to the range, not the relay's guess.
+		if let Some(asked) = asked {
+			assert!(
+				upstream_subscribes(&upstream) > asked,
+				"the relay asks upstream for time 18 s"
+			);
+		}
 		// Only that reader: the copy still serves the group it holds.
 		let mut held = history(support::keys(25_000..=25_000)).await;
 		let group = kio::clock::timeout(TIMEOUT, held.recv_group())
@@ -425,4 +451,17 @@ async fn place_time(ask: Ask) {
 		.expect("group end timeout");
 	assert!(matches!(end, Ok(None)), "{ask:?}: {end:?}");
 	drop((broadcast, upstream, publisher, relay, written, first, ended));
+}
+
+/// SUBSCRIBE's lite-07 stream type, one varint byte (the crate's `ControlType` is private).
+const SUBSCRIBE: u8 = 2;
+
+/// How many SUBSCRIBE streams the relay opened to upstream.
+fn upstream_subscribes(upstream: &support::harness::MockPair) -> usize {
+	upstream
+		.client_transport
+		.bidi_types()
+		.into_iter()
+		.filter(|opened| *opened == SUBSCRIBE)
+		.count()
 }

@@ -1554,17 +1554,19 @@ impl SubscribeRequest {
 		})
 	}
 
-	/// Mark the subscription for joining FETCHes from the boundary it serves from: the
-	/// prefix ending right after `largest`.
+	/// Mark the subscription for joining FETCHes from the boundary `serve` serves from, as its
+	/// filter places it: the prefix ending right after `largest`, which `serve` then never
+	/// serves itself. Older drafts save it on every resume, from the filter updates left.
 	///
 	/// The end is exclusive, and End Object 0 reads the whole group, which is that prefix
 	/// when `largest` is the last Object ID a group can hold.
-	fn save_join(&self, filter: Filter, largest: Option<Location>, serve: &TrackServe) {
+	fn save_join(&self, largest: Option<Location>, serve: &mut TrackServe) {
 		let Some(join) = &self.join else {
 			return;
 		};
-		let joined = match (filter, largest) {
+		let joined = match (serve.filter, largest) {
 			(Filter::NextObject, Some(largest)) => {
+				serve.joined = Some(largest);
 				// A lookup by name can resolve to nothing once the producer drops.
 				let cache = serve.track.serving_copy();
 				Joined::Group {
@@ -1591,12 +1593,6 @@ type Failed = (Error, Option<Duration>);
 /// An admitted SUBSCRIBE's serve, which ends however its authority does: dropping it
 /// releases everything it holds upstream.
 struct Serving {
-	/// The filter the SUBSCRIBE asked for, which every saved join boundary follows.
-	///
-	/// Draft-22 replaced joining FETCH with subscription fills. Older drafts save the same
-	/// boundary used by the subscription so the two streams never overlap, again on every
-	/// resume.
-	filter: Filter,
 	step: ServingStep,
 }
 
@@ -1671,7 +1667,6 @@ impl Serving {
 	fn new(publisher: &Publisher, msg: &ietf::Subscribe<'_>) -> Self {
 		let fin_cancels = super::request_stream::fin_cancels(publisher.version);
 		Self {
-			filter: msg.filter,
 			// We just received a subscribe for this exact namespace, so the peer must have
 			// already seen the announcement. The immediate lookup resolves it at once, or
 			// falls back to the route covering it (an `origin::Route`), if any.
@@ -1781,6 +1776,8 @@ impl Serving {
 										version,
 										ServeRange::default(),
 									);
+									// Placed for the join alone: a datagram track has no Largest group.
+									serve.filter = request.msg.filter;
 									serve.datagram_track = Some(producer);
 									selected = Some((serve, LiveEdge::default(), cache));
 								}
@@ -1814,7 +1811,7 @@ impl Serving {
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
 							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-							request.save_join(self.filter, edge.largest, &serve);
+							request.save_join(edge.largest, &mut serve);
 							resolved.step = ResolvedStep::Resumed { track: serve, cache };
 						} else {
 							resolved.step = ResolvedStep::Properties {
@@ -1828,11 +1825,12 @@ impl Serving {
 						let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
 						let ServingStep::Resolved(Resolved {
 							broadcast,
-							step: ResolvedStep::Properties {
-								track: serve,
-								cache,
-								edge,
-							},
+							step:
+								ResolvedStep::Properties {
+									track: mut serve,
+									cache,
+									edge,
+								},
 						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
@@ -1842,7 +1840,7 @@ impl Serving {
 								Ok(properties) => properties,
 								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
 							};
-						request.save_join(self.filter, edge.largest, &serve);
+						request.save_join(edge.largest, &mut serve);
 
 						// The fill (when one was requested) runs alongside on its own fetch stream;
 						// its failures reset that stream and never touch the subscription. Every
@@ -6530,6 +6528,10 @@ struct TrackServe {
 	tail: Option<Box<FillTail>>,
 	/// The stream serving the highest group, where a widening fill's tail resumes.
 	live: Option<LiveGroup>,
+	/// The last object a draft-18 joining FETCH carries of the Largest group this subscription
+	/// joined: no range serves that FETCH's objects here, even once an update widens the range
+	/// below the join. Draft-22 replaced joining FETCH with subscription fills.
+	joined: Option<Location>,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
 	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
@@ -6625,6 +6627,7 @@ impl TrackServe {
 			opening: None,
 			tail: None,
 			live: None,
+			joined: None,
 			children: kio::Tasks::new(),
 			priority,
 			ranking,
@@ -6987,7 +6990,14 @@ impl TrackServe {
 					let key = group.start;
 					tracing::debug!(subscribe = %self.request_id, track = %self.track.name(), key, "serving group");
 
-					let slice = self.range.slice(key);
+					let mut slice = self.range.slice(key);
+					if let Some(joined) = self.joined.filter(|joined| joined.group == key) {
+						match joined.object.checked_add(1) {
+							Some(next) => slice.skip = slice.skip.max(next),
+							// The FETCH carries every object the group can hold.
+							None => continue,
+						}
+					}
 					if slice.until.is_some_and(|until| until <= slice.skip) {
 						continue;
 					}
