@@ -41,6 +41,12 @@ an encoder whose `Config::adapter_luid` names the Intel adapter:
   `set_bitrate`; peak-constrained VBR (accepted though unlisted) peaks the
   waking scene at 2.31-3.68 Mbit/s.
 
+The encoder keeps using Intel's MFT (AFK (unsure) in
+[moq-dev/moq#12262](https://github.com/moq-dev/moq/pull/12262); rejected:
+ranking it below other hardware MFTs, refusing it for software): the fault is
+in Intel's rate control, only a stream starting on noise triggers it, and a
+pinned iGPU export needs this MFT.
+
 Microsoft documents `AVEncCommonBufferSize` in bytes for H.264, which is what
 `buffer_bytes` sends.
 
@@ -50,10 +56,8 @@ Microsoft documents `AVEncCommonBufferSize` in bytes for H.264, which is what
 
 ## Waiting
 
-- Maintainer: Intel's Quick Sync H.264 MFT, which encodes when NVIDIA's fails to activate or an export pins the iGPU, locks a stream that starts on noise at 3x a 2 Mbit/s cap (every frame exactly the 3-frame HRD buffer, with system-memory or texture input), and no setting tried meets `quality_under_a_cap`. What should the encoder do with it?
-  - Keep it and report the lockup to Intel (Recommended) - the fault is in Intel's rate control and only a stream starting on noise triggers it; a pinned iGPU export needs this MFT, and moq-dev/moq#10334 stays open on this quest until Intel's driver changes
-  - Rank it below other hardware MFTs when no adapter is pinned - keeps dual-GPU CPU encodes off it, but Intel-only hosts and iGPU exports still hit it
-  - Refuse it so `Auto` falls back to software - holds the cap via openh264 at CPU cost, and fails a named or pinned request
+- Maintainer (action): approve reporting the lockup to Intel (posting outside our orgs needs your approval, so nothing is filed yet). An agent drafts the report from the measurements above, prefilled in Chrome for you to review and submit; verify by linking the filed report here.
+- Intel: a Quick Sync H.264 driver whose rate control holds the cap on a stream that starts on noise; check by rerunning `quality_under_a_cap` pinned to the Intel adapter on a newer Intel Graphics driver.
 
 ## Related
 
