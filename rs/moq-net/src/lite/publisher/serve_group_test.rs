@@ -1412,6 +1412,46 @@ async fn an_evicted_group_waiting_for_credit_leaves_at_once() {
 	);
 }
 
+/// A finished stream waiting for its acknowledgement holds credit no group can take over, so
+/// it doesn't rank the group waiting for credit: a newer group still outranks the late one
+/// waiting and takes its place, resetting the older stream still serving to make room.
+#[kio::test]
+async fn a_closing_stream_does_not_rank_a_waiting_group() {
+	let gate = kio::Producer::new(true);
+	let session = SinkSession::new(Log::default())
+		.with_unacked_fin()
+		.with_open_uni_gate(gate.consume());
+	let mut track = track_producer("test");
+	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
+	let (mut run, mut writer, _) = lite07_run(session.clone(), subscriber);
+
+	// Group 7 finishes, so its stream waits for the acknowledgement; group 10 keeps serving.
+	write_group(&mut track, 7, 7);
+	settle_run(&mut run, &mut writer).await;
+	let mut held = track.create_empty(group::Info { start: 10 }).unwrap();
+	held.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
+		.unwrap();
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 2);
+	assert!(session.log.resets().is_empty());
+
+	// Out of credit: the late group ranks above the closing stream but below the serving one.
+	*gate.write().ok().unwrap() = false;
+	write_group(&mut track, 8, 8);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(run.opening.as_ref().map(|opening| opening.key), Some(8));
+
+	write_group(&mut track, 11, 11);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(
+		run.opening.as_ref().map(|opening| opening.key),
+		Some(11),
+		"the newer group takes the late one's place"
+	);
+	assert_eq!(session.log.resets().len(), 1, "group 10 makes room for it");
+	drop(held);
+}
+
 /// After a stall, the credit goes to the live edge: the group parked when credit ran out
 /// expires, and the cursor skips the backlog the budget gave up on while it waited.
 #[kio::test]

@@ -643,14 +643,17 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.with_max(Duration::from_secs(30));
 		let mut subscriber = remote.track("0").unwrap().subscribe(prefs).await.unwrap();
 
-		// Group 7 finishes, so its stream waits for the acknowledgement; group 10 holds the other.
+		// Group 10 holds one stream; group 7 finishes on the other, which waits for the
+		// acknowledgement. Created after 10, its credit returns after a reset of 10 would, so the
+		// newer group below opens strictly before the late one whatever the schedule.
+		let held = writer
+			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
+			.unwrap();
+		kio::clock::sleep(SETTLE).await;
 		let closing = writer
 			.create_group(Frame::new(track.key_time(7), b"closing".as_slice()))
 			.unwrap();
 		closing.finish().unwrap();
-		let held = writer
-			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
-			.unwrap();
 		kio::clock::sleep(SETTLE).await;
 
 		// Ranked above group 7 but below group 10: it can only wait for group 7's credit.

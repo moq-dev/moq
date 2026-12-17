@@ -23,7 +23,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 mod cursor;
@@ -390,12 +390,6 @@ pub(crate) struct Open {
 }
 
 impl Open {
-	/// While the last poll left this waiting in line, how many opens its line has admitted.
-	fn admitted(&self) -> Option<u64> {
-		let (lines, dir, _) = self.place.as_ref()?;
-		Some(lines.line(*dir).state.admitted)
-	}
-
 	/// Poll `open` once this is the most important open waiting for credit in `dir`, ranked by
 	/// `options` as of this poll.
 	pub(super) fn poll<T, E>(
@@ -474,23 +468,34 @@ pub(crate) const STALL: Duration = Duration::from_secs(5);
 /// after the line's last admission.
 #[derive(Default)]
 pub(crate) struct Stall {
-	/// The line's admissions as of the deadline, while the open waits.
+	/// The line's admissions when the deadline was last armed, while the open waits.
 	armed: Option<(u64, crate::clock::Deadline)>,
 }
 
 impl Stall {
-	/// Ready once `open`, polled first, has waited [`STALL`] in a line that admitted nothing.
+	/// Ready once `open`, polled first, has waited in a line that admitted nothing for at least
+	/// [`STALL`], as the deadline checks it.
 	pub(crate) fn poll(&mut self, open: &Open, clock: &crate::clock::Deadlines, waiter: &kio::Waiter) -> Poll<()> {
-		let Some(admitted) = open.admitted() else {
+		let Some((lines, dir, _)) = open.place.as_ref() else {
 			self.armed = None;
 			return Poll::Pending;
 		};
-		let (seen, deadline) =
-			(self.armed).get_or_insert_with(|| (admitted, crate::clock::Deadline::after(clock, STALL)));
-		if *seen != admitted {
-			*seen = admitted;
-			deadline.set(clock.now().checked_add(STALL));
+		let admitted = || lines.line(*dir).state.admitted;
+		let (seen, deadline) = match &mut self.armed {
+			Some(armed) => armed,
+			None => self
+				.armed
+				.insert((admitted(), crate::clock::Deadline::after(clock, STALL))),
+		};
+		// Read the line only once the deadline fires: other opens' admissions wake only the
+		// open at the head, so watching them on every poll would hang on polls nothing woke.
+		ready!(deadline.poll(waiter));
+		let admitted = admitted();
+		if *seen == admitted {
+			return Poll::Ready(());
 		}
+		*seen = admitted;
+		deadline.set(clock.now().checked_add(STALL));
 		deadline.poll(waiter)
 	}
 }
