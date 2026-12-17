@@ -293,7 +293,7 @@ pub const DEFAULT_MAX_STREAMS: u64 = 10_000;
 /// Default connection-wide receive window, used when [`Config::receive_window`] is unset.
 ///
 /// Bounds how much unread data and incomplete messages one peer can make us buffer across
-/// all of its streams, which the backends otherwise leave unlimited. It has to be at least moq-net's
+/// all of its streams. It has to be at least moq-net's
 /// `transport::MIN_RECEIVE_WINDOW`, one 1 MiB segment. 4 MiB sustains about 270 Mbps at a
 /// 100 ms RTT, room for any one viewer or publisher, and lets a session pause any number of
 /// group streams for slow readers: half the window is split among them, the first taking the
@@ -920,7 +920,7 @@ pub struct Resolved {
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (kuic's connection window is unlimited), so every runtime
+	/// differ (kuic's per-stream and send windows), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
