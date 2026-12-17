@@ -686,6 +686,15 @@ impl Refused {
 		}
 	}
 
+	/// When a fresh offer may go out, or `None` if never.
+	fn offerable_at(&self, now: crate::clock::Instant) -> Option<crate::clock::Instant> {
+		match self {
+			Self::No => Some(now),
+			Self::Until(at) => Some(*at),
+			Self::Never => None,
+		}
+	}
+
 	/// Whether the loop should keep coming back at all. Only a refusal past the clock's
 	/// range ends it; a wait still has to arm the timer that counts it out.
 	fn pending(&self) -> bool {
@@ -5965,20 +5974,28 @@ impl ForwardNamespaces {
 			if !self.yielded {
 				ready!(self.budget.poll_yield(waiter));
 				self.yielded = true;
-				match ns.watched.values().any(|watch| watch.deferred) {
-					// Arm on the edge, so a turn that changes nothing else doesn't push the
-					// deadline out forever.
-					true => {
-						self.retry_at = self
+				let now = publisher.runtime.now();
+				let ready = (ns.watched.values())
+					.filter(|watch| watch.deferred)
+					.filter_map(|watch| watch.refused.offerable_at(now))
+					.min();
+				match ready {
+					// The backoff is armed on the edge, so a turn that changes nothing else
+					// doesn't push it out forever. Nothing goes out before the earliest wait a
+					// refusal named, so the sweep waits for that rather than waking for nothing
+					// and overshooting it by a doubled backoff.
+					Some(ready) => {
+						let backoff = *self
 							.retry_at
-							.or_else(|| Some(publisher.runtime.now().saturating_add(jitter(self.retry_delay))))
+							.get_or_insert_with(|| now.saturating_add(jitter(self.retry_delay)));
+						self.retry.set(Some(backoff.max(ready)));
 					}
-					false => {
+					None => {
 						self.retry_at = None;
 						self.retry_delay = RETRY_BASE;
+						self.retry.set(None);
 					}
 				}
-				self.retry.set(self.retry_at);
 				let rerooted = publisher.prune_updates(ns, &self.prefix);
 				if !rerooted.is_empty() {
 					self.work.extend(rerooted.into_iter().map(NamespaceWork::Sync));
@@ -6118,7 +6135,7 @@ impl ForwardNamespaces {
 
 				// A minimum wait the peer named is enforced by `sync_namespace`, which every
 				// path goes through, so a namespace still inside one simply makes no offer this
-				// turn. The next sweep is at most RETRY_MAX away.
+				// turn.
 				self.work.extend(
 					ns.watched
 						.iter()

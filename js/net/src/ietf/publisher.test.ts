@@ -1450,12 +1450,12 @@ test("an acceptance resets the refusal wait", async () => {
 	// Refused twice, so the next refusal would wait 20 s. Taken, then ended by the peer,
 	// which brings the offer back at once.
 	const times = await offerTimes(["refuse", "refuse", "accept", "refuse", "refuse"]);
-	expect(times[3] - times[2]).toBeLessThan(SWEEP_SLACK);
+	expect(times[3] - times[2]).toBeLessThan(6_000);
 	expectWaits(times.slice(3), [5]);
 });
 
-/** How late our own retry may make an offer past its wait: one at its ceiling, plus a step. */
-const SWEEP_SLACK = 6_000;
+/** How late an offer may come past its wait: the retry wakes for the wait itself, so only a step. */
+const SWEEP_SLACK = 200;
 
 /** Expect each offer at `times` to come back after the next of `waits` seconds, never sooner. */
 function expectWaits(times: number[], waits: number[]) {
