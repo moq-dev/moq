@@ -1955,6 +1955,31 @@ impl PartialEq for Credential {
 	}
 }
 
+impl Credential {
+	/// A reference to this credential that keeps nothing presented.
+	pub(crate) fn downgrade(&self) -> CredentialRef {
+		CredentialRef(std::sync::Arc::downgrade(&self.presented))
+	}
+}
+
+/// A [`Credential`] held without presenting it: it only tells whether another is the same
+/// one, as [`Credential`]'s equality does, and the token withdraws when its last clone drops.
+#[derive(Clone)]
+pub(crate) struct CredentialRef(std::sync::Weak<Presented>);
+
+impl CredentialRef {
+	/// Whether `credential` is the one this refers to.
+	pub(crate) fn is(&self, credential: &Credential) -> bool {
+		std::ptr::eq(self.0.as_ptr(), std::sync::Arc::as_ptr(&credential.presented))
+	}
+
+	/// Whether any clone of the credential is left.
+	#[cfg(test)]
+	pub(crate) fn presented(&self) -> bool {
+		self.0.strong_count() > 0
+	}
+}
+
 impl Eq for Credential {}
 
 impl std::fmt::Debug for Credential {

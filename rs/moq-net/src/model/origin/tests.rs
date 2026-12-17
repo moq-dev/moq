@@ -1543,6 +1543,25 @@ async fn an_auth_swap_is_an_update() {
 	}
 }
 
+/// An unread update keeps no replaced credential presented: once the route lets go of
+/// it, the token withdraws, though the consumer has yet to read the update replacing it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_unread_update_keeps_no_replaced_credential() {
+	let handle = crate::auth::Link::ietf();
+	let first = handle.present(bytes::Bytes::from_static(b"first"), false).unwrap();
+	let second = handle.present(bytes::Bytes::from_static(b"second"), false).unwrap();
+	let presented = first.downgrade();
+	let producer = origin(1).produce();
+	let mut announced = producer.consume().routes();
+	let route = producer.forward("room", RouteInfo::new().with_auth(first)).unwrap();
+	drop(announced.expect_next_active("room").await);
+
+	route.update(RouteInfo::new().with_auth(second.clone())).unwrap();
+	assert!(!presented.presented(), "the queued update kept the replaced credential");
+	assert_eq!(announced.expect_next_active("room").await.auth, Some(second));
+}
+
 /// A change to a closed route fails and keeps nothing, so the route holds no
 /// credential it was refused.
 #[kio::test]
@@ -5590,9 +5609,9 @@ async fn withdrawn_peer_hides_routes_through_it() {
 }
 
 /// The route layer letting go of one copy of a lite-07 claim takes every copy of the
-/// same node, identity and showing with it, a copy still at an older epoch too: a
-/// cursor sees the claim end or go offline, never a move onto another copy first.
-/// Another node's claim of the identity stays.
+/// same identity and showing with it, a copy still at an older epoch, or one another
+/// node announced again across a scoped grant, too: a cursor sees the claim end or go
+/// offline, never a move onto another copy first. A later showing's copy stays.
 #[kio::test]
 async fn retiring_a_claim_retires_every_copy() {
 	for ended in [true, false] {
@@ -5630,8 +5649,25 @@ async fn retiring_a_claim_retires_every_copy() {
 		}
 		announced.assert_next_wait();
 
+		// Two domains' adopters claim it, one showing: the route layer lets both go.
 		let near = peer.forward("room", copy(7, 1)).unwrap();
-		let _other = peer.forward("room", copy(8, 3)).unwrap();
+		let _adopted = peer.forward("room", copy(8, 3)).unwrap();
+		announced.expect_next_active("room").await;
+		announced.assert_next_wait();
+		near.retire(ended);
+		match ended {
+			true => announced.expect_next_ended("room").await,
+			false => announced.expect_next_offline("room").await,
+		}
+		announced.assert_next_wait();
+
+		// Another node's claim in a later showing stays.
+		let later = Lane {
+			lifecycle: 1,
+			..Lane::default()
+		};
+		let near = peer.forward("room", copy(7, 1)).unwrap();
+		let _other = peer.forward("room", copy(8, 3).with_lane(later)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
 		near.retire(ended);
@@ -5640,33 +5676,61 @@ async fn retiring_a_claim_retires_every_copy() {
 	}
 }
 
+/// A route that moves and moves back before its cursor is read says nothing: the update
+/// it queued would repeat what the consumer already holds. A move that stays is delivered.
+#[kio::test]
+async fn a_move_back_before_delivery_says_nothing() {
+	let producer = origin(1).produce();
+	let peer = producer.clone().with_link(Link::Peer);
+	let mut announced = producer.consume().routes();
+	let route = |cost: u64| {
+		RouteInfo::new()
+			.with_identity(identity(), 0)
+			.with_hops(hops(&[9]))
+			.with_cost(cost)
+			.with_node(Some(node_id(9)))
+	};
+	let _far = peer.forward("room", route(2)).unwrap();
+	announced.expect_next_active("room").await;
+	announced.assert_next_wait();
+
+	let near = peer.forward("room", route(1)).unwrap();
+	drop(near);
+	announced.assert_next_wait();
+
+	let _near = peer.forward("room", route(1)).unwrap();
+	let moved = announced.expect_next_active("room").await;
+	assert_eq!(moved.cost, Cost::from(1));
+	announced.assert_next_wait();
+}
+
 /// A copy whose session releases it only after the route layer showed the claim again
 /// through another session retires its own showing, not the new one, even when the new
-/// one's chain passes through the old one's last hop.
+/// one's chain passes through the old one's last hop, whichever claimant the new one is.
 #[kio::test]
 async fn a_late_retirement_spares_a_later_showing() {
-	for ended in [true, false] {
+	for (ended, claimant) in [(true, 7), (false, 7), (true, 8), (false, 8)] {
 		let producer = origin(1).produce();
 		let peer = producer.clone().with_link(Link::Peer);
 		let mut announced = producer.consume().routes();
-		let copy = |chain: &[u64], cost: u64, lifecycle: u64| {
+		let copy = |chain: &[u64], node: u64, cost: u64, lifecycle: u64| {
 			RouteInfo::new()
 				.with_identity(identity(), 0)
 				.with_hops(hops(chain))
 				.with_cost(cost)
-				.with_node(Some(node_id(7)))
+				.with_node(Some(node_id(node)))
 				.with_lane(Lane {
 					lifecycle,
 					..Lane::default()
 				})
 		};
-		let old = peer.forward("room", copy(&[7], 1, 1)).unwrap();
+		let old = peer.forward("room", copy(&[7], 7, 1, 1)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
-		let _new = peer.forward("room", copy(&[7, 9], 2, 2)).unwrap();
+		let _new = peer.forward("room", copy(&[7, 9], claimant, 2, 2)).unwrap();
 		old.retire(ended);
 		let new = announced.expect_next_active("room").await;
-		assert_eq!(new.cost, Cost::from(2), "ended: {ended}");
+		assert_eq!(new.cost, Cost::from(2), "ended: {ended}, claimant {claimant}");
 		announced.assert_next_wait();
 	}
 }
