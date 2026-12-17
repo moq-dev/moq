@@ -490,12 +490,20 @@ impl VideoConfig {
 /// The cap, in bits per second, a typical encoder sets for `pixels` per picture at `framerate`:
 /// H.264 at 30 fps is `7.2 Mb/s x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mb/s (720p30
 /// is 4 Mb/s and 1080p30 is 6 Mb/s). Frame rate scales it by `(30 + (fps - 30) / 2) / 30`, since
-/// delta frames make it less than linear, and the codec by its efficiency against H.264
-/// ([`VideoCodecKind::bitrate_scale`]). moq-video and `@moq/publish` encode at this cap by default.
+/// delta frames make it less than linear, and the codec by its efficiency against H.264 (H.265
+/// 0.7, VP8 1.1, VP9 0.8, AV1 0.6, and an unknown codec counts as H.264). moq-video and
+/// `@moq/publish` encode at this cap by default.
 pub fn typical_bitrate(pixels: u64, framerate: f64, codec: VideoCodecKind) -> u64 {
+	let scale = match codec {
+		VideoCodecKind::H264 | VideoCodecKind::Unknown => 1.0,
+		VideoCodecKind::H265 => 0.7,
+		VideoCodecKind::VP8 => 1.1,
+		VideoCodecKind::VP9 => 0.8,
+		VideoCodecKind::AV1 => 0.6,
+	};
 	let megapixels = pixels as f64 / 1e6;
 	let frames = (30.0 + (framerate - 30.0) / 2.0) / 30.0;
-	(7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * codec.bitrate_scale()) as u64
+	(7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * scale) as u64
 }
 
 impl crate::catalog::Entry for VideoConfig {

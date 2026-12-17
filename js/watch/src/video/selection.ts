@@ -128,8 +128,8 @@ function byBitrate(target: number): RenditionFilter {
 			return [rest[0].name];
 		}
 
-		// No entries had bitrate metadata, so return all names unranked.
-		return entries.map(([name]) => name);
+		// No entry is priced, so rank them as with no cap.
+		return Catalog.Video.ranked(Object.fromEntries(entries)).map(([name]) => name);
 	};
 }
 
@@ -193,11 +193,13 @@ export function choose(
 }
 
 /**
- * Select the best rendition using a generic filter system.
+ * Select the best rendition: the picture caps first, then the bitrate budget among what they keep.
  *
- * Each enabled filter returns matching renditions sorted by preference.
- * The first rendition present in every filter's output is selected.
- * If the rankings conflict, the first ranking's best rendition is selected.
+ * Each picture cap keeps the renditions that fit it (or its single fallback), and a rendition must
+ * pass every cap; if the caps keep nothing in common, the first cap's best rendition stands. The
+ * bitrate budget then takes the best of those it affords, or the cheapest priced one. Capping the
+ * picture before the price means a wider budget never selects a smaller picture: a rendition the
+ * caps exclude can't push the choice down to a cheaper one they keep.
  */
 function select(
 	renditions: Record<string, Catalog.VideoConfig>,
@@ -208,36 +210,30 @@ function select(
 	if (entries.length === 0) return undefined;
 	if (entries.length === 1) return entries[0][0];
 
-	// Build enabled filters based on the target.
-	const filters: RenditionFilter[] = [];
-
+	const caps: RenditionFilter[] = [];
 	if (target?.pixels != null) {
-		filters.push(byPixels(target.pixels));
+		caps.push(byPixels(target.pixels));
 	}
 	if (target?.width != null || target?.height != null) {
-		filters.push(byDimensions(target.width, target.height, rotation));
-	}
-	if (target?.bitrate != null) {
-		filters.push(byBitrate(target.bitrate));
+		caps.push(byDimensions(target.width, target.height, rotation));
 	}
 
-	// No cap: the same rank as Rust's single-rendition egresses.
-	if (filters.length === 0) {
-		return Catalog.Video.ranked(renditions)[0][0];
-	}
-
-	// Run each filter to get ranked preference lists.
-	const rankings = filters.map((f) => f(entries));
-
-	// Select the first rendition (in the first ranking's order) present in all rankings.
-	const sets = rankings.map((r) => new Set(r));
-
-	for (const name of rankings[0]) {
-		if (sets.every((s) => s.has(name))) {
-			return name;
+	let eligible = entries;
+	if (caps.length > 0) {
+		const rankings = caps.map((cap) => cap(entries));
+		const sets = rankings.map((ranking) => new Set(ranking));
+		let kept = rankings[0].filter((name) => sets.every((set) => set.has(name)));
+		if (kept.length === 0) {
+			console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
+			kept = [rankings[0][0]];
 		}
+		const names = new Set(kept);
+		eligible = entries.filter(([name]) => names.has(name));
 	}
 
-	console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
-	return rankings[0][0];
+	if (target?.bitrate != null) {
+		return byBitrate(target.bitrate)(eligible)[0];
+	}
+	// No budget: the same rank as Rust's single-rendition egresses.
+	return Catalog.Video.ranked(Object.fromEntries(eligible))[0][0];
 }

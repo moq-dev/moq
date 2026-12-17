@@ -738,6 +738,36 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
+	it("never picks a smaller picture as the rate rises under a height cap", async () => {
+		// The AV1 source is the cheapest, but the 720p cap excludes it, so it can't push the pick to 540p.
+		const renditions = {
+			source: config("av01.0.08M.08", { codedWidth: 1920, codedHeight: 1080 }),
+			"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 3_980_000 }),
+			"540p": config("avc1.64001f", { codedWidth: 960, codedHeight: 540, bitrate: 3_700_000 }),
+		};
+		const target = new Signal<Target | undefined>({ height: 720 });
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({ broadcast: mockBroadcast(renditions), target, rate });
+		try {
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(3_980_000 / 0.8));
+			let area = 0;
+			for (const grant of [3_000_000, 4_500_000, 4_700_000, 5_000_000, 20_000_000]) {
+				rate.set(grant);
+				await yieldNow();
+				const picked = source.out.track.peek() ?? "";
+				expect(picked).not.toBe("source");
+				const config = renditions[picked as keyof typeof renditions];
+				const picture = (config.codedWidth ?? 0) * (config.codedHeight ?? 0);
+				expect(picture).toBeGreaterThanOrEqual(area);
+				area = picture;
+			}
+			expect(source.out.track.peek()).toBe("720p");
+		} finally {
+			source.close();
+		}
+	});
+
 	it("steps down a ladder that declares no bitrate at all by its sizes", async () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({
@@ -967,7 +997,9 @@ it.each([true, false])(
 	},
 );
 
-it("rechecks conflicting limits against the supported subset before publishing", async () => {
+// The height cap keeps only `large` and `small`, so the 1080p rendition the budget alone would afford
+// can't change the pick: selection publishes the cheapest kept rendition without waiting for its probe.
+it("never waits on a rendition the picture cap excludes", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const over = Promise.withResolvers<boolean>();
@@ -985,8 +1017,8 @@ it("rechecks conflicting limits against the supported subset before publishing",
 		await clock.advance(Duration.ZERO);
 		large.resolve(true);
 		await clock.advance(Duration.millis(50));
-		expect(source.out.track.peek()).toBeUndefined();
-		over.resolve(false);
+		expect(source.out.track.peek()).toBe("small");
+		over.resolve(true);
 		await clock.advance(Duration.ZERO);
 		expect(source.out.track.peek()).toBe("small");
 	} finally {

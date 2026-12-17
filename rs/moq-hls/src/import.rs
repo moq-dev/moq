@@ -1397,6 +1397,7 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+	mod bitrate;
 	mod languages;
 	use super::*;
 	use moq_mux::catalog::Stream as _;

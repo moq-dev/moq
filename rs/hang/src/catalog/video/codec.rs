@@ -61,20 +61,6 @@ impl VideoCodec {
 	}
 }
 
-impl VideoCodecKind {
-	/// What this codec needs against H.264 for the same picture ([`super::typical_bitrate`]). An
-	/// unknown codec counts as H.264.
-	pub fn bitrate_scale(self) -> f64 {
-		match self {
-			Self::H264 | Self::Unknown => 1.0,
-			Self::H265 => 0.7,
-			Self::VP8 => 1.1,
-			Self::VP9 => 0.8,
-			Self::AV1 => 0.6,
-		}
-	}
-}
-
 /// A codec's tier (H.265 general tier, AV1 `seq_tier`), which bounds its bitrate at a level.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -60,7 +60,8 @@ export type SourceOutput = {
 	/**
 	 * The receive rate, in bits per second, at which selection settles on the best rendition
 	 * the target allows, priced as selection prices it (a declared bitrate, else what its coded size
-	 * typically costs), or undefined when that rendition has neither. A player claims it
+	 * typically costs), or undefined when that rendition has neither. A size-priced rendition may
+	 * send less than its price, so the claim, and a relay's probe up to it, can overshoot. A player claims it
 	 * as its viewer ceiling, so a grant that reaches it makes that rendition selectable.
 	 *
 	 * @internal Feeds the player's viewer claim.
