@@ -7755,8 +7755,7 @@ impl ServeLoop {
 						// every join asking it is placed. Once known, the edge is re-read only when a
 						// refresh is asked.
 						if self.largest.is_some()
-							&& !active.joining()
-							&& let Some(wanted) = self.demand.poll_asked(waiter)
+							&& !active.joining() && let Some(wanted) = self.demand.poll_asked(waiter)
 							&& active.wanted != Some(wanted)
 						{
 							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(&kio::Waiter::noop()) {
