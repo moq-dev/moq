@@ -22,15 +22,8 @@ Guidance:
        - Case 1 (`drop(above)`): lite-07 peers 1 hop away, 2 hops away, and connecting afterwards still list and can subscribe to `room/a/b`.
        - Case 2 (another identity claims or routes `room`): lite-07 peers still list `room` and `room/a/b` before and after the takeover (including late-connecting peers).
      - Negative/regression check: an actual scoped copy derived from the `room` filing (not an independent filing at `room/a/b`) is still withdrawn and held back when `room` ends.
-3. **Follow-through**:
-   - If [moq-dev/moq#11329](https://github.com/moq-dev/moq/pull/11329) is still open when this lands, note that its `OwnClaims` `Change::Lost` workaround can be removed cleanly (or remove it directly if already merged).
-
 Public API: none. Wire: none.
 
 ## Closes
 
 - [#11829](https://github.com/moq-dev/moq/issues/11829)
-
-## Related
-
-- [Add local exact-path mount_exact and scope_exact on moq-net Origin](/quest/0.22.x/origin-exact-scope-mount.md) - PR [#11329](https://github.com/moq-dev/moq/pull/11329) hit Case 2 and carried the temporary `OwnClaims` workaround
