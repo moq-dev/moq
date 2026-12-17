@@ -1507,6 +1507,8 @@ interface DemandSignals {
 	subscribed: () => boolean;
 	refresh: Getter<boolean>;
 	asked: Getter<bigint | undefined>;
+	// `asked` without marking the request sent; see `hooks.demandPending`.
+	pending: Getter<bigint | undefined>;
 	// How many subscriptions each audience holds; see `hooks.demandSeated`.
 	seated: Getter<ReadonlyMap<Audience, number>>;
 }
@@ -1538,6 +1540,7 @@ export class Demand {
 		hooks.demandPriority = (demand) => demand.#state.info.peek()?.priority ?? DEFAULT_PRIORITY;
 		hooks.demandReleased = (demand) => demand.#state.closed;
 		hooks.demandAsked = (demand) => demand.#signals.asked;
+		hooks.demandPending = (demand) => demand.#signals.pending;
 		hooks.demandSubscribed = (demand) => demand.#signals.subscribed();
 		hooks.demandSeated = (demand) => demand.#signals.seated;
 	}
@@ -1772,6 +1775,7 @@ export class Producer {
 				subscribed: () => this.#sinks.size > this.#apart.size,
 				refresh: new Read(this.#refreshing, (asking) => asking && this.#sent()),
 				asked: new Read(this.#asked, (asked) => asked !== undefined && this.#sent()),
+				pending: this.#asked,
 				seated: this.#seated,
 			},
 			this.#state,

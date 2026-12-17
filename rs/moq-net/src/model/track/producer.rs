@@ -2754,6 +2754,27 @@ impl Demand {
 		self.check_asked(Some(waiter))
 	}
 
+	/// [`Self::poll_asked`] without marking the request sent, so its callers keep waiting.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn peek_asked(&self, waiter: &kio::Waiter) -> Option<u64> {
+		let (cache, subscriptions) = dispatch!(&self.state, |channel| {
+			let state = channel.read();
+			(state.cache.clone(), state.subscriptions.clone())
+		});
+		let now = cache.pool().now_wall();
+		let mut subs = subscriptions.lock();
+		if subs.asking(now) {
+			return Some(subs.wanted(now));
+		}
+		subs.watch(waiter);
+		let deferred = subs.deferred(now);
+		drop(subs);
+		if let Some(at) = deferred {
+			cache.watch_wall(at, waiter);
+		}
+		None
+	}
+
 	pub(super) fn check_asked(&self, waiter: Option<&kio::Waiter>) -> Option<u64> {
 		let (cache, subscriptions) = dispatch!(&self.state, |channel| {
 			let state = channel.read();

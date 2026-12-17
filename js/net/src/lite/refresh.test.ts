@@ -10,7 +10,7 @@ import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { everyRange } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import { SubscribeUpdate } from "./subscribe.ts";
+import { SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
 import { ALPN_06, ALPN_07 } from "./version.ts";
 
 test.each([ALPN_06, ALPN_07])("refresh joins reach a browser publisher on %s", async (alpn) => {
@@ -79,6 +79,79 @@ test.each([ALPN_06, ALPN_07])("refresh joins reach a browser publisher on %s", a
 		group.finish();
 	} finally {
 		spy.mockRestore();
+		for (const origin of [b, source]) origin.close();
+		for (const peer of peers) peer.abort();
+		await clock.advance(Duration.nanos(0));
+		installed.close();
+	}
+});
+
+// A joiner's refresh goes upstream only once its live join is answered, so the fresh group can't
+// overtake that answer and supersede the cached group the joiner reads first.
+test("a joiner's refresh waits for its join's SUBSCRIBE_START", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const source = new Producer();
+	const b = new Producer();
+	const producer = defined(source.route(Path.from("room")).broadcast.createTrack("data", { refresh: { ratio: 1 } }));
+	const asked = hooks.demandAsked(producer.demand());
+	const pair = createMockTransportPair(ALPN_07);
+	const url = new URL("https://localhost/refresh");
+	const events: ("join" | "start" | "refresh" | "join+refresh")[] = [];
+	const encode = SubscribeUpdate.prototype.encode;
+	const updates = spyOn(SubscribeUpdate.prototype, "encode").mockImplementation(function (
+		this: SubscribeUpdate,
+		writer,
+		version,
+	) {
+		const join = (this.ranges ?? []).some((range) => range.start?.live !== undefined);
+		const refresh = this.wantedGroup !== undefined && !events.some((event) => event.endsWith("refresh"));
+		if (join || refresh) events.push(join && refresh ? "join+refresh" : join ? "join" : "refresh");
+		return encode.call(this, writer, version);
+	});
+	const decode = SubscribeStart.decode;
+	const starts = spyOn(SubscribeStart, "decode").mockImplementation(async (reader, version) => {
+		const start = await decode.call(SubscribeStart, reader, version);
+		events.push("start");
+		return start;
+	});
+	const peers: { abort(): void }[] = [];
+	try {
+		peers.push(
+			...(await Promise.all([
+				connect({ url, transport: pair.client, consume: b }),
+				accept({ url, transport: pair.server, publish: source.consume() }),
+			])),
+		);
+		const announcements = b.routes();
+		while ((await announcements.next())?.kind !== "start") {}
+		const remote = (await b.request(Path.from("room")).broadcast()).track("data");
+		const baseline = remote.subscribe();
+		const group = hooks.appendNext(producer);
+		group.writeFrame({ payload: new Uint8Array(3), timestamp: Timestamp.unscaled(group.start) });
+		group.writeFrame({ payload: new Uint8Array(3), timestamp: Timestamp.unscaled(group.start) });
+		const received = defined(await baseline.recvGroup());
+		await received.readFrame();
+		await received.readFrame();
+		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(group.start) });
+		await received.readFrame();
+		await clock.advance(Duration.nanos(0));
+		events.length = 0;
+
+		// The deltas outweigh the snapshot, so the joiner asks for a fresh group.
+		const join = remote.subscribe();
+		while (asked.peek() !== 1n) await asked.changed();
+		const refresh = events.indexOf("refresh");
+		expect(events).not.toContain("join+refresh");
+		expect(refresh).toBeGreaterThan(events.lastIndexOf("start", refresh));
+		expect(events.lastIndexOf("start", refresh)).toBeGreaterThan(events.indexOf("join"));
+		join.close();
+		received.close();
+		baseline.close();
+		group.finish();
+	} finally {
+		updates.mockRestore();
+		starts.mockRestore();
 		for (const origin of [b, source]) origin.close();
 		for (const peer of peers) peer.abort();
 		await clock.advance(Duration.nanos(0));

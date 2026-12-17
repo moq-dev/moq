@@ -3349,20 +3349,30 @@ export class Subscriber {
 			startFrame: msg.startFrame,
 			endFrame: msg.endFrame,
 		});
+		// Reading `asked` marks the request sent, so the loop watches `pending` and reads `asked` only
+		// once it lets the request go.
 		const asked = hooks.demandAsked(track.demand());
+		const pending = hooks.demandPending(track.demand());
+		// The Range ID next assigned when a newer wanted group was first seen: the live joins below
+		// it answer before that request goes out, so later joins don't hold it.
+		let refreshBefore: bigint | undefined;
 		const edge = hooks.producerLargest(track);
 		while (entry.stream.kind === "reading") {
 			const largest = edge.peek()?.group;
-			const wanted = asked.peek();
-			const refresh =
-				hasRefresh(this.version) &&
-				largest !== undefined &&
-				wanted !== undefined &&
-				wanted > largest &&
-				wanted !== sentWanted &&
-				!(hasRanges(this.version) && joining(entry))
+			const wanted = pending.peek();
+			const fresh =
+				hasRefresh(this.version) && largest !== undefined && wanted !== undefined && wanted > largest
 					? wanted
 					: undefined;
+			const newer = fresh !== undefined && fresh !== sentWanted ? fresh : undefined;
+			if (newer === undefined) refreshBefore = undefined;
+			// One already sent, or none: reading it settles a request coalesced into it.
+			if (newer === undefined && wanted !== undefined) asked.peek();
+			// A new request waits on the live joins out when it was first seen, so the joiners read the
+			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
+			// marks where those joins end, it counts as due.
+			let refresh =
+				refreshBefore !== undefined && joining(entry, refreshBefore) ? undefined : newer;
 			const current = hooks.requested(track).peek();
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
@@ -3386,7 +3396,7 @@ export class Subscriber {
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
 				const next = await race([
-					Signal.race(hooks.requested(track), asked, edge, entry.fillsChanged, entry.startsChanged),
+					Signal.race(hooks.requested(track), pending, edge, entry.fillsChanged, entry.startsChanged),
 					stopped,
 				]);
 				if (next === null) return;
@@ -3483,6 +3493,11 @@ export class Subscriber {
 				// Pending while a range the update adds awaits SUBSCRIBE_START, if it may start lower.
 				this.#reportStarts(entry);
 				this.#declareFeed(entry);
+				// The joins this update adds answer before a request seen with them goes out.
+				if (newer !== undefined) {
+					refreshBefore ??= entry.live.next();
+					refresh = joining(entry, refreshBefore) ? undefined : newer;
+				}
 			} else {
 				const budget = maxAge(ranges);
 				if (budget !== null) entry.dropBudget = Math.min(entry.dropBudget ?? budget, budget);
@@ -3532,7 +3547,12 @@ export class Subscriber {
 				console.debug(`subscribe update: id=${id} broadcast=${broadcast} track=${track.name}`);
 			}
 			live = update;
-			if (refresh !== undefined) sentWanted = refresh;
+			if (refresh !== undefined) {
+				// Read only now, so the request counts as sent once it went out.
+				asked.peek();
+				sentWanted = refresh;
+				refreshBefore = undefined;
+			}
 			lastSent = { ...current };
 			sentFills = fillGroups;
 			sentFillOrder = fills?.order;
@@ -4544,13 +4564,12 @@ function through(end: WireAnchor | undefined): bigint | undefined {
 	return end.absolute > 0n ? end.absolute - 1n : undefined;
 }
 
-// Whether a live join among the ranges still awaits its SUBSCRIBE_START. A refresh asked meanwhile
-// can land its fresh group here ahead of that answer, superseding the cached group the joiner is
-// owed first. Mirrors the Rust `SubStream::joining`.
-function joining(entry: SubscribeEntry): boolean {
-	for (const [id, range] of entry.live.entries()) {
-		const join = range.start?.live !== undefined || range.start?.joined !== undefined;
-		if (join && !entry.starts.has(id)) return true;
-	}
+// Whether a live join with a Range ID below `before` still awaits its SUBSCRIBE_START. A refresh
+// asked meanwhile can land its fresh group here ahead of that answer, superseding the cached group
+// the joiner is owed first. A join already placed needs no answer. Mirrors the Rust
+// `SubStream::joining`.
+function joining(entry: SubscribeEntry, before: bigint): boolean {
+	for (const [id, range] of entry.live.entries())
+		if (id < before && range.start?.live !== undefined && !entry.starts.has(id)) return true;
 	return false;
 }
