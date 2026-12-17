@@ -207,7 +207,7 @@ impl Connection {
 	/// The value returned may change after:
 	/// - the application performed some I/O on the connection
 	/// - a call was made to `handle_event`
-	/// - a call to `poll_transmit` returned `Some`
+	/// - a call to `poll_transmit`, whatever it returned
 	/// - a call was made to `handle_timeout`
 	#[must_use]
 	pub fn poll_timeout(&self) -> Option<Instant> {
@@ -889,6 +889,11 @@ impl Connection {
 	/// Whether the last transmit reported the sender application-limited
 	pub(crate) fn app_limited(&self) -> bool {
 		route!(&self.inner, c => c.app_limited())
+	}
+
+	/// Sit the bandwidth probe out until `until`, as a missed attempt does
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		route!(&mut self.inner, c => c.sit_out_bandwidth_probe(until))
 	}
 
 	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be

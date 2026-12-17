@@ -848,6 +848,18 @@ impl Consumer {
 		))
 	}
 
+	/// Still fed by this route, excluding runs it gave up for good. A front's
+	/// serving copy carries its current feed.
+	pub(in super::super) fn fed_in(&self, groups: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		if let Some(serving) = self.serving() {
+			return serving.fed_in(groups);
+		}
+		self.with_state(|state| match state {
+			Some(state) => state.read().data.drops.gone.gaps(&groups).collect(),
+			None => vec![groups],
+		})
+	}
+
 	/// The exclusive end of the run at `key` that no group will fill: one declared skipped,
 	/// or with `dropped`, also one given up for good. See [`Subscriber::next_in_range`].
 	pub(in super::super) fn hole_end(&self, key: u64, dropped: bool) -> Option<u64> {
@@ -1336,6 +1348,7 @@ impl Subscribing {
 						record: Record::default(),
 						dropping: false,
 						key_order: false,
+						passed: 0,
 					},
 				)
 			}

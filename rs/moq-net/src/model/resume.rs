@@ -748,6 +748,7 @@ impl Consumer {
 				drops: RangeMap::new(),
 				received: RangeSet::new(),
 				received_checked: None,
+				fed: false,
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),

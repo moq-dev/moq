@@ -487,7 +487,8 @@ impl Ordered {
 					self.gaps.insert(range.start, (range.end, hole));
 				}
 				// A skip was never a group: nothing was given up, and it replaces a drop
-				// still waiting.
+				// still waiting. That is all a skip does here, so a fresh reader's first drop scan
+				// may leave out every skip outside what it may miss (see `Cursor::fresh_order`).
 				Hole::Skip => self.forget_gaps(range),
 			}
 		}

@@ -64,8 +64,9 @@ impl Discontinuities {
 /// A change to the rendition set, yielded by [`Consumer::next`].
 #[non_exhaustive]
 pub enum Event {
-	/// A rendition appeared, once the catalog declares its join interval (or was reconfigured: a
-	/// `Removed` for the old one precedes it).
+	/// A rendition appeared, once the catalog declares its join interval or
+	/// [`Config::set_fallback_interval`](super::Config::set_fallback_interval) supplies one (or was
+	/// reconfigured: a `Removed` for the old one precedes it).
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
 	Removed {
@@ -729,31 +730,6 @@ impl Producer {
 		added
 	}
 
-	/// Reconcile the rendition set with a complete catalog snapshot. Removed or reconfigured
-	/// renditions are closed (so cursors over them end) before replacements become visible.
-	///
-	/// A disabled rendition stays in the set, serving its window and media playlist, and is only
-	/// left out of the master playlist and the DASH manifest. Closing it would end its playlist
-	/// with `EXT-X-ENDLIST`, which reads as a finished broadcast, and a rendition that
-	/// re-enables keeps its media sequence and history.
-	///
-	/// "Reconfigured" means the media itself changed (see [`Rendition::matches_video`]). A
-	/// rendition whose entry only carries a revised estimate is kept as-is and just takes the
-	/// new advertised bitrate, since the publisher republishes the catalog every time its
-	/// measured bitrate, jitter, or framerate moves.
-	///
-	/// Renditions join the set only once the catalog declares `sync.interval`, which a
-	/// publisher measures over its first second or group when it knows no GOP: without that grid
-	/// nothing numbers their segments, so none is listed or reported as [`Event::Added`]. The
-	/// interval is fixed for a broadcast identity; should it change anyway, every rendition is
-	/// rebuilt on the new grid.
-	///
-	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
-	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
-	/// rendition whose `broadcast` reference escapes above the origin root names no broadcast at
-	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
-	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
-	/// the router agree on what is served.
 	/// Hold every video and audio track `catalog` lists subscribed in `waiting`, releasing those
 	/// it no longer lists.
 	fn wait(&self, source: &moq_mux::Source, catalog: &Catalog, waiting: &mut BTreeMap<Key, (Held, Owner)>) {
@@ -791,12 +767,39 @@ impl Producer {
 		}
 	}
 
-	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
+	/// Reconcile the rendition set with a complete catalog snapshot. Removed or reconfigured
+	/// renditions are closed (so cursors over them end) before replacements become visible.
+	///
+	/// A disabled rendition stays in the set, serving its window and media playlist, and is only
+	/// left out of the master playlist and the DASH manifest. Closing it would end its playlist
+	/// with `EXT-X-ENDLIST`, which reads as a finished broadcast, and a rendition that
+	/// re-enables keeps its media sequence and history.
+	///
+	/// "Reconfigured" means the media itself changed (see [`Rendition::matches_video`]). A
+	/// rendition whose entry only carries a revised estimate is kept as-is and just takes the
+	/// new advertised bitrate, since the publisher republishes the catalog every time its
+	/// measured bitrate, jitter, or framerate moves.
+	///
+	/// Renditions join the set only once the catalog's `sync.interval` is known: declared, which a
+	/// publisher measures over its first second or group when it knows no GOP, or filled in by the
+	/// root watcher from [`Config::set_fallback_interval`](super::Config::set_fallback_interval).
+	/// Without that grid nothing numbers their segments, so none is listed or reported as
+	/// [`Event::Added`]. The interval is fixed for a broadcast identity; should the one passed here
+	/// change anyway, every rendition is rebuilt on the new grid (a root watcher with a fallback
+	/// keeps passing the grid it pinned instead). Returns whether it numbered a new rendition.
+	///
+	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
+	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
+	/// rendition whose `broadcast` reference escapes above the origin root names no broadcast at
+	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
+	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
+	/// the router agree on what is served.
+	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
 		let clock = catalog.sync.clock;
 		let interval = catalog.sync.interval;
 
 		let Ok(mut current) = self.state.write() else {
-			return;
+			return false;
 		};
 		current.sync = Some(catalog.sync);
 
@@ -888,7 +891,9 @@ impl Producer {
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
-		for rendition in self.register(added) {
+		let added = self.register(added);
+		let numbered = !added.is_empty();
+		for rendition in added {
 			current
 				.renditions
 				.insert((rendition.kind, rendition.name.clone()), rendition);
@@ -915,6 +920,7 @@ impl Producer {
 		} else if !removed.is_empty() {
 			current.emptied = Some((removed, audio));
 		}
+		numbered
 	}
 }
 

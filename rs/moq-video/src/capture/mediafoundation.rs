@@ -33,7 +33,7 @@ use windows::Win32::Media::MediaFoundation::{
 	MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
+use windows::core::{HSTRING, Interface, PCWSTR};
 
 use super::channel::FrameChannel;
 use super::mode;
@@ -42,7 +42,9 @@ use super::{Config, Stream};
 use crate::Error;
 use crate::frame::d3d11::Texture;
 use crate::frame::{I420, Surface};
-use crate::mf::{ComGuard, Locked, create_attributes, create_d3d_device, mf_err, pack_2x32, unpack_2x32};
+use crate::mf::{
+	ComGuard, Locked, allocated_string, create_attributes, create_d3d_device, mf_err, pack_2x32, unpack_2x32,
+};
 
 /// List Media Foundation capture devices by their stable symbolic links.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
@@ -476,22 +478,6 @@ fn enumerate_sources() -> Result<Vec<SourceInfo>, Error> {
 		CoTaskMemFree(Some(activates as *const c_void));
 	}
 	Ok(sources)
-}
-
-/// Read an allocated string attribute, freeing the COM allocation afterward.
-unsafe fn allocated_string(activate: &IMFActivate, key: &GUID) -> Result<String, Error> {
-	let mut value = PWSTR::null();
-	let mut len: u32 = 0;
-	unsafe {
-		activate
-			.GetAllocatedString(key, &mut value, &mut len)
-			.map_err(|e| mf_err("capture source attribute", e))?;
-	}
-	let name = unsafe { value.to_string() }.unwrap_or_default();
-	unsafe {
-		CoTaskMemFree(Some(value.0 as *const c_void));
-	}
-	Ok(name)
 }
 
 /// USB class drivers may give every camera the same label. Resolve the MF

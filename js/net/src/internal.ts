@@ -693,6 +693,10 @@ export interface SkipRunCursor {
 export interface ResumeShell {
 	/** Whether a containing front judged this arrival stale on another copy. */
 	superseded(key: bigint): boolean;
+	/** Retain a copy's stale verdict even after the copy leaves. */
+	skipped(key: bigint, budget: number): void;
+	/** Reopen retained exceptions before choosing the route's backfill. */
+	reoffer(budget: () => Budget): boolean;
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
 	readonly subscription: Getter<Subscription | undefined>;
 	/**
@@ -1145,6 +1149,11 @@ interface Hooks {
 	 * Mirrors the Rust `Demand::asked`; assigned by `track.ts`.
 	 */
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
+	/**
+	 * {@link demandAsked} read without marking the request sent, so its callers keep waiting while a
+	 * relay holds it back. Mirrors the Rust `Producer::peek_asked`; assigned by `track.ts`.
+	 */
+	demandPending: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
 	/**
@@ -1604,7 +1613,7 @@ interface Hooks {
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
 	/** Judge arrivals against successors on a containing front's serving copy before hand-out. */
-	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean) => void;
+	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean, skipped: ResumeShell["skipped"]) => void;
 	/**
 	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
 	 * track's own fill handler answers past the live edge too. Mirrors the Rust
@@ -1631,6 +1640,8 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/** What the serving feed has not permanently given up. */
+	fedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
 	/** The shared revision source, a plain track's drops or a nested front's route. */
 	skipSource: (subscriber: Subscriber) => object;
 	/**

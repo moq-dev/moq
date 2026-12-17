@@ -27,7 +27,7 @@ pub(crate) struct Record {
 	/// The groups handed out, so none is handed out twice: not when its key is re-created,
 	/// nor when another route delivers it too.
 	pub(super) delivered: Delivered,
-	/// Cached groups skipped as stale, which a wider budget owes again.
+	/// Groups skipped as stale, which a wider budget owes again.
 	pub(super) skipped: Skipped,
 	/// Groups skipped as stale, which account for a bounded window as handed out would, until a
 	/// wider budget owes them again. Kept under an open window too, which a reader may narrow to

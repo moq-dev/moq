@@ -454,7 +454,11 @@ impl<R: Route> Conn<R> {
 				(Some(next), Some(at)) => Some(next.min(at)),
 				(next, at) => next.or(at),
 			});
-		[self.timers.next_timeout(), paths, credit].into_iter().flatten().min()
+		let probe = self.bandwidth_probe.poll_timeout().filter(|_| !self.state.is_closed());
+		[self.timers.next_timeout(), paths, credit, probe]
+			.into_iter()
+			.flatten()
+			.min()
 	}
 
 	pub fn poll_handshake_data(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -1933,6 +1937,7 @@ impl<R: Route> Conn<R> {
 		{
 			self.spaces[SpaceId::Data].pending.max_data = true;
 		}
+		self.bandwidth_probe.handle_timeout(now);
 		// The idle timeout ends every path's timers, so it goes ahead of them
 		if self.timers.is_expired(Timer::Idle, now) {
 			self.timers.stop(Timer::Idle);

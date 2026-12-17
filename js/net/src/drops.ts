@@ -7,7 +7,7 @@
  * @module
  */
 import { Signal } from "@moq/signals";
-import { type DropRun, type Run, sameHole } from "./internal.ts";
+import { type DropRun, type Run, runGaps, sameHole } from "./internal.ts";
 
 /**
  * Sorted, disjoint runs, each replacing whatever it overlaps, with neighbours that say the same
@@ -210,6 +210,11 @@ export class DropSet {
 		if (start >= end || (this.#gone.at(start)?.end ?? start) >= end) return true;
 		if (!this.covers(start, end)) return false;
 		return this.#runs.overlapping(start, end).every((run) => run.maxAge === undefined || budget <= run.maxAge);
+	}
+
+	/** The parts of the feed the publisher has not permanently given up. */
+	fedIn(start: bigint, end: bigint): Run[] {
+		return runGaps(this.#gone.all, start, end);
 	}
 
 	/** Give up `[start, end)` as `run` says, or forget it when `run` is undefined. */

@@ -6330,8 +6330,96 @@ test("a widened maxDelay wakes a parked read", async () => {
 	producer.close();
 });
 
-// A skip whose group the cache evicted can never be offered again, so it stops holding the
-// delivered gaps above it.
+test("widening past the skip limit retries exact keys without replaying their neighbours", () => {
+	manualTime(0);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
+	try {
+		stampGroup(producer, 0n, 0);
+		expect(drainGroups(reader)).toEqual([0n]);
+		// Each batch skips its first group and hands out the other two.
+		for (let i = 0; i < MAX_RUNS + 2; i++) {
+			const first = 3 * i + 1;
+			stampGroup(producer, BigInt(first), i * 30 + 1);
+			stampGroup(producer, BigInt(first + 1), i * 30 + 5);
+			stampGroup(producer, BigInt(first + 2), i * 30 + 30);
+			expect(drainGroups(reader)).toEqual([BigInt(first + 2), BigInt(first + 1)]);
+		}
+		reader.update(withMax({ delay: { max: null } }));
+		const recovered = drainGroups(reader);
+		expect(recovered.length).toBe(MAX_RUNS);
+		expect(recovered.every((key, i) => key === BigInt(3 * (MAX_RUNS + 1 - i) + 1))).toBe(true);
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
+test("a widening refetches a stale skip after cache eviction and a delivery fold", async () => {
+	const clock = manualTime(0);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
+	try {
+		stampGroup(producer, 0n, 0);
+		expect(drainGroups(reader)).toEqual([0n]);
+		stampGroup(producer, 1n, 1);
+		stampGroup(producer, 2n, 5);
+		stampGroup(producer, 3n, 30);
+		expect(drainGroups(reader)).toEqual([3n, 2n]);
+		stampGroup(producer, 4n, 60);
+		expect(drainGroups(reader)).toEqual([4n]);
+		await clock.advanceTo(2 * CACHE_WINDOW_MS);
+		expect(hooks.producerHoldsGroup(producer, 1n)).toBe(false);
+		reader.update(withMax({ delay: { max: null } }));
+		expect(drainGroups(reader)).toEqual([]);
+		using fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected the stale skip");
+		expect([fill.start, fill.end]).toEqual([1n, 2n]);
+		const group = fill.accept(1n);
+		if (!group) throw new Error("expected group 1");
+		group.writeFrame(textFrame("1", Timestamp.fromMillis(1)));
+		group.finish();
+		expect(drainGroups(reader)).toEqual([1n]);
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
+test("a refill that goes stale before consumption lets sparse delivery fold", async () => {
+	manualTime(0);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
+	try {
+		stampGroup(producer, 0n, 0);
+		expect(drainGroups(reader)).toEqual([0n]);
+		stampGroup(producer, 2n, 2);
+		expect(drainGroups(reader)).toEqual([2n]);
+		using fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a miss");
+		const answer = fill.accept(1n);
+		if (!answer) throw new Error("expected group 1");
+		answer.writeFrame(textFrame("1", Timestamp.fromMillis(1)));
+		answer.finish();
+		// The fill has answered, but group 1 ages past its budget before the next read.
+		for (let key = 4n; key <= 64n; key += 2n) {
+			hooks.skipTrackGroups(producer, key - 1n, key);
+			stampGroup(producer, key, Number(key) * 10);
+			expect(drainGroups(reader)).toEqual([key]);
+		}
+		expect(hooks.deliveredRuns(reader)).toBeLessThanOrEqual(3);
+		reader.update(withMax({ delay: { max: null } }));
+		expect(drainGroups(reader)).toEqual([1n]);
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
 test("an evicted stale skip lets the delivered gaps fold", () => {
 	const time = manualTime(1_000);
 	const producer = new TrackProducer("test", {
@@ -8180,9 +8268,8 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 	}
 });
 
-// A read by arrival never raises its key cursor, and a group it skipped holds its hand-out floor while
-// cached, so only its budget bounds the fill verdicts it holds, and the fill floor it walks to keep
-// them so: a publisher keying groups by timestamp skips the keys between, one verdict each.
+// A read by arrival never raises its key cursor. An old skip must not pin
+// the delivery floor or the fill verdicts above it, even with no max age.
 test("an arrival read holds fill verdicts only within its budget", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
@@ -8199,8 +8286,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		hooks.skipTrackGroups(producer, 3n, 20n);
 		putGroup(producer, 20n, 20);
 		expect(drainArrivals(reader)).toEqual([20n]);
-		// 2 lands once 20 arrived a full budget ago: skipped, and cached, it holds the hand-out floor
-		// until the pool's idle window lets it go, which the groups below stay within.
+		// 2 lands once 20 arrived a full budget ago. It stays cached throughout.
 		await clock.advance(Duration.millis(120));
 		putWhole(producer, 2n, 2);
 		expect(drainArrivals(reader)).toEqual([]);
@@ -8219,7 +8305,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		// still reaches into, where it held one per group since the join.
 		expect(most).toBeLessThanOrEqual(100 / 20 + 1);
 		// The fill floor keeps two steps per doubling of the groups it passed, where it kept one per group.
-		expect(steps).toBeGreaterThan(0);
+		expect(hooks.deliveredRuns(reader)).toBeLessThanOrEqual(100 / 20 + 2);
 		expect(steps).toBeLessThanOrEqual(2 * Math.log2(groups) + 2);
 		reader.close();
 	} finally {

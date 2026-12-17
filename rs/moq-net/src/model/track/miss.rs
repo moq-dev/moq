@@ -415,6 +415,16 @@ impl Misses {
 		}
 	}
 
+	/// The next outstanding or answered fill at or above `key`.
+	pub fn next_from(&self, key: u64) -> Option<u64> {
+		let wanted = self
+			.wanted
+			.overlapping(&(key..u64::MAX))
+			.next()
+			.map(|run| run.start.max(key));
+		wanted.into_iter().chain(self.filled_from(key).next()).min()
+	}
+
 	/// The highest key still to come from a fill.
 	fn highest(&self) -> Option<u64> {
 		let wanted = self.wanted.iter().next_back().map(|run| run.end - 1);
@@ -1336,7 +1346,13 @@ impl Misses {
 		self.forgotten = revision;
 		// Current ledger runs are indexed by their last mutation. Coalescing retires the
 		// old entries, so a reader that was idle needs no shared mutation history.
-		for changed in ledger.since(self.ledger_revision) {
+		// Only a run deferred, refused or wanted reacts to a change, so a reader holding none,
+		// such as a fresh one, skips the history it would otherwise walk.
+		let from = match self.deferred.runs.is_empty() && self.refused.is_empty() {
+			true => ledger.revision(),
+			false => self.ledger_revision,
+		};
+		for changed in ledger.since(from) {
 			for run in self.deferred.overlapping(changed.clone()) {
 				candidates.insert(run);
 			}
@@ -1357,7 +1373,11 @@ impl Misses {
 				self.refused.remove(key..key + 1);
 			}
 		}
-		for changed in drops.since(self.drops_revision) {
+		let from = match self.deferred.runs.is_empty() && self.wanted.is_empty() {
+			true => drops.revision(),
+			false => self.drops_revision,
+		};
+		for changed in drops.since(from) {
 			for run in self.deferred.overlapping(changed.clone()) {
 				candidates.insert(run);
 			}
@@ -2826,6 +2846,7 @@ impl Lost {
 	}
 
 	/// Whether it holds an entry for any key in `groups`, expired or not.
+	#[cfg(test)]
 	pub fn holds(&self, groups: ops::RangeInclusive<u64>) -> bool {
 		let run = *groups.start()..groups.end().saturating_add(1);
 		self.keys.range(groups).next().is_some() || self.dropped.overlaps(&run)

@@ -3935,6 +3935,8 @@ struct SubStream {
 	end: Option<lite::SubscribeEnd>,
 	/// The refresh join's wanted group, restated in every SUBSCRIBE_UPDATE.
 	wanted: Option<u64>,
+	/// A newer wanted group held until the live joins out when it was first seen are answered.
+	held: Option<HeldRefresh>,
 	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed`].
 	fed_dirty: bool,
 	/// Until the publisher's first response, what the source must still hold: a SUBSCRIBE
@@ -3943,6 +3945,14 @@ struct SubStream {
 	unanswered: Option<crate::model::broadcast::RequestValidity>,
 	/// Holds the session busy for as long as the subscription is open.
 	_working: crate::session::Working,
+}
+
+/// A refresh request a relay holds back: the wanted group it asks for, and the Range ID next
+/// assigned once the update that saw it was edited, below which every live join answers first.
+#[derive(Clone, Copy)]
+struct HeldRefresh {
+	wanted: u64,
+	before: u64,
 }
 
 impl SubStream {
@@ -4193,6 +4203,16 @@ impl SubStream {
 			}
 			_ => None,
 		}
+	}
+
+	/// Whether a live join with a Range ID below `before` still awaits its SUBSCRIBE_START. A
+	/// refresh asked meanwhile can land its fresh group here ahead of that answer, superseding
+	/// the cached group the joiner is owed first. A join already placed needs no answer.
+	fn joining(&self, before: u64) -> bool {
+		self.live.reports_starts()
+			&& self.live.iter().any(|(id, range)| {
+				id < before && matches!(range.start, Some(lite::Anchor::Live { .. })) && !self.starts.contains_key(&id)
+			})
 	}
 
 	/// Whether the live range `id` is the demand's, which alone says where the live feed is:
@@ -5633,6 +5653,7 @@ impl Establish {
 			declared: None,
 			end: None,
 			wanted: None,
+			held: None,
 			fed_dirty: true,
 			_working: self.session.work().start(),
 		}
@@ -5646,7 +5667,8 @@ struct Pipelined {
 	state: PipelinedState,
 }
 
-#[expect(
+// `allow`, not `expect`: whether the gap crosses clippy's threshold depends on the target.
+#[allow(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
 )]
@@ -7738,10 +7760,34 @@ impl ServeLoop {
 								self.largest = Some(largest.group);
 							}
 						}
+						// A new request waits on the live joins out when it was first seen, so the
+						// joiners read the cached group before the fresh one; later joins don't hold it.
+						let newer = self.largest.and_then(|largest| {
+							(self.demand.peek_asked(waiter))
+								.filter(|&wanted| wanted > largest && active.wanted != Some(wanted))
+						});
+						// Each request keeps its own cutoff: a new one, or none, replaces the last.
+						let held = match newer {
+							Some(wanted) => {
+								let held = match active.held {
+									Some(held) if held.wanted == wanted => held,
+									_ => HeldRefresh {
+										wanted,
+										before: active.live.next(),
+									},
+								};
+								active.held = Some(held);
+								active.joining(held.before)
+							}
+							None => {
+								active.held = None;
+								false
+							}
+						};
 						// Asking marks the refresh sent, so ask only once an update can go out. Once
 						// known, the edge is re-read only when a refresh is asked.
 						if self.largest.is_some()
-							&& let Some(wanted) = self.demand.poll_asked(waiter)
+							&& !held && let Some(wanted) = self.demand.poll_asked(waiter)
 							&& active.wanted != Some(wanted)
 						{
 							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(&kio::Waiter::noop()) {
@@ -7751,6 +7797,7 @@ impl ServeLoop {
 								&& wanted > largest
 							{
 								active.wanted = Some(wanted);
+								active.held = None;
 								let ranges = active.live.unchanged();
 								if let Err(err) = buffer_update(active, ranges) {
 									return Poll::Ready(ServeEnd::GiveBack(err));

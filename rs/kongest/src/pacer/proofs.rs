@@ -16,7 +16,11 @@ fn repayment() {
         capacity: kani::any(),
         tokens: kani::any(),
         debt: kani::any(),
-        prev: Instant::ZERO,
+        refill: Refill {
+            since: Instant::ZERO,
+            speed: None,
+            credited: 0,
+        },
         last_window_inputs: None,
     };
     kani::assume(p.capacity <= MAX_BURST_SIZE * u64::from(u16::MAX));
@@ -27,7 +31,7 @@ fn repayment() {
     let balance = i128::from(p.tokens) - i128::from(p.debt) - i128::from(bytes);
     let charged = balance.max(-i128::from(p.capacity.max(bytes.into())));
     p.on_transmit(bytes);
-    p.refill(earned);
+    p.credit(earned);
     assert_eq!(
         i128::from(p.tokens) - i128::from(p.debt),
         (charged + i128::from(earned)).min(p.capacity.into())

@@ -143,6 +143,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -662,6 +663,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			declared: None,
 			end: None,
 			wanted: None,
+			held: None,
 			fed_dirty: true,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
@@ -1128,6 +1130,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1195,6 +1198,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1266,6 +1270,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1337,6 +1342,7 @@ async fn the_owed_floor_follows_the_demand() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1460,6 +1466,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1533,6 +1540,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -3549,6 +3557,7 @@ async fn serving_at(
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -6093,6 +6102,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -8232,6 +8242,29 @@ async fn refresh_joins_coalesce_upstream() {
 		wanted
 	};
 
+	// The publisher answers each live join still waiting at `group`, which a join's refresh
+	// waits on before it goes out.
+	let answer = |serving: &mut ServeLoop, group| {
+		let Sub::Active(active) = &serving.sub else {
+			unreachable!("the reader opens the upstream");
+		};
+		let waiting: Vec<u64> = (active.live.iter())
+			.map(|(id, _)| id)
+			.filter(|id| !active.starts.contains_key(id))
+			.collect();
+		for id in waiting {
+			let position = track::Position { group, frame: 2 };
+			let start = lite::SubscribeStart {
+				id,
+				start: Some(group),
+				largest: lite::Edge::Largest(lite::Largest { position, ended: false }),
+			};
+			let moved = serving.record_start(&h.serve, &start).unwrap();
+			serving.apply_starts(&h.serve, start.largest, moved).unwrap();
+		}
+		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	};
+
 	// The deltas outweigh the first frame, so every join asks for group 1. Each joins
 	// after another track's answer, so the joins differ in the tick they wait past.
 	arrive(&serving, 0);
@@ -8241,17 +8274,22 @@ async fn refresh_joins_coalesce_upstream() {
 		joins.push(track.subscribe(None).await.unwrap());
 		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	}
+	assert!(wanted(&h).is_empty(), "the joins wait on their answer");
+	answer(&mut serving, 0);
 	assert_eq!(wanted(&h), [1], "joins coalesce into one request");
 
 	arrive(&serving, 1);
 	joins.push(track.subscribe(None).await.unwrap());
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2], "the requested group re-arms the next request");
+	// The join's range goes out first, restating the request already sent.
+	assert_eq!(wanted(&h), [1, 1], "a join's refresh waits on its answer");
+	answer(&mut serving, 1);
+	assert_eq!(wanted(&h), [1, 1, 2], "the requested group re-arms the next request");
 
 	// A parameter change restates the pending wanted group rather than clearing it.
 	let _urgent = track.subscribe(Subscription::default().prioritized(9)).await.unwrap();
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
+	assert_eq!(wanted(&h), [1, 1, 2, 2], "every update restates the wanted group");
 }
 
 /// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can
