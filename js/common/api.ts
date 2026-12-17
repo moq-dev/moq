@@ -4,12 +4,13 @@
 //
 // The declarations are read from a copy outside the repository whose `node_modules` holds only the
 // dependencies its manifest declares, as a consumer's install would, so an undeclared import or a
-// broken declaration fails the check. A workspace dependency resolves to its source, so a package's
-// report never depends on whether its dependencies are built.
+// broken declaration fails the check. A workspace dependency built in the same run resolves to the
+// declarations that build emitted, as a consumer installs them; any other resolves to its source.
 //
-// `bun js/common/api.ts check <dir>...` checks built packages. `just check` and `just fix` stream
-// each finished directory as a JSON line to `check -` to share one compiler cache. Outside CI the check
-// reuses a package's reports while every input of their last render is unchanged. A package's own
+// `bun js/common/api.ts check -` checks built packages: `just check` and `just fix` stream each finished
+// directory as a JSON line, with the workspace dependencies built so far in the run, to share one
+// compiler cache. Outside CI the check reuses a package's reports while every input
+// of their last render is unchanged. A package's own
 // build does not run it, so a consumer building one from source needs none of this toolchain.
 // TypeDoc comes from moq-doc-api and resolves the TypeScript 6 it needs.
 //
@@ -27,6 +28,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -103,13 +105,16 @@ async function reports(
 	declarations: string,
 	check: boolean,
 	loaded?: Map<string, string>,
+	built: Built = new Map(),
 ): Promise<Map<string, string>> {
 	const work = mkdtempSync(join(tmpdir(), "moq-api-"));
 	try {
 		const root = join(realpathSync(work), "package");
 		cpSync(declarations, root, { recursive: true });
 		const manifest: Manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-		linkDependencies(dir, root, manifest);
+		const staged = new Map<string, string>();
+		const store = join(realpathSync(work), "store");
+		linkDependencies(dir, join(root, "node_modules"), manifest, { built, store, staged });
 
 		const entries = new Map<string, string>();
 		for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
@@ -278,7 +283,7 @@ async function reports(
 			const queue: { symbol: TsSymbol; specifier: string; path: string[] }[] = [];
 			const seen = new Set<TsSymbol>();
 			for (const dependency of dependencies(manifest)) {
-				for (const specifier of entrypoints(dir, dependency)) {
+				for (const specifier of entrypoints(root, dependency)) {
 					const resolved = ts.resolveModuleName(
 						specifier,
 						join(root, "package.json"),
@@ -320,9 +325,17 @@ async function reports(
 			host: compilerHost(options),
 		});
 		for (const file of program.getSourceFiles()) {
-			if (!loaded || file.fileName.split("/").includes("node_modules")) continue;
+			if (!loaded) continue;
+			// A staged dependency's file counts as the built one it copies.
+			// TypeScript names files with `/` separators on every platform.
+			const copy = [...staged].find(([at]) => file.fileName.startsWith(`${at.replaceAll("\\", "/")}/`));
+			if (!copy && file.fileName.split("/").includes("node_modules")) continue;
 			// A shared source may have changed on disk since the compiler parsed it.
-			const path = own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName;
+			const path = own(file.fileName)
+				? join(declarations, relative(root, file.fileName))
+				: copy
+					? join(copy[1], relative(copy[0], file.fileName))
+					: file.fileName;
 			loaded.set(path, digest(file.text));
 		}
 		const project = app.converter.convert(
@@ -350,7 +363,8 @@ async function reports(
 		}
 
 		locate(project, modules, exported);
-		const renderer = new Renderer({ project, name: manifest.name, modules, constants, exported, dir });
+		// Names resolve through the copy's install, where a built dependency's manifest names its declarations.
+		const renderer = new Renderer({ project, name: manifest.name, modules, constants, exported, dir: root });
 		const found = new Map<string, string>();
 		for (const [module, specifier] of modules) {
 			const subpath = specifier.slice(manifest.name.length + 1) || "index";
@@ -413,8 +427,8 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 	const lib = dirname(ts.getDefaultLibFilePath(options));
 	const checking = import.meta.main && process.argv[2] === "check";
 	host.getSourceFile = (fileName, ...rest) => {
-		// The CLI checks one fixed checkout. Workspace dependencies resolve to those same
-		// sources across reports. Never retain a temporary package copy or a test fixture.
+		// The CLI checks one fixed checkout, so its files and TypeScript's libraries stay the same
+		// across reports. Never retain a temporary package copy, a staged dependency, or a test fixture.
 		if (dirname(fileName) !== lib && !(checking && fileName.startsWith(`${ROOT}/`))) {
 			return read(fileName, ...rest);
 		}
@@ -562,15 +576,38 @@ function unexported(app: Application, project: ProjectReflection, name: string):
 	return [...found].sort();
 }
 
-// Install each declared dependency where the copy resolves it, linked to the workspace's own
-// install. Anything undeclared stays unresolvable, as it is for a consumer.
-function linkDependencies(dir: string, root: string, manifest: Manifest) {
+// The `dist/` a workspace package's build emitted this run, by the package's directory.
+type Built = Map<string, string>;
+
+// Install each declared dependency where the copy resolves it. A workspace dependency built this run
+// installs as its emitted declarations, copied once into STORE with its own dependencies installed
+// beside it as a package manager lays them out, and recorded in STAGED by copy; any other links to the
+// workspace's own install. Anything undeclared stays unresolvable, as it is for a consumer.
+function linkDependencies(
+	dir: string,
+	modules: string,
+	manifest: Manifest,
+	stage: { built: Built; store: string; staged: Map<string, string> },
+) {
 	for (const name of dependencies(manifest)) {
 		const installed = installation(dir, name);
 		if (!installed) throw new Error(`${name} is declared but not installed`);
-		const link = join(root, "node_modules", name);
+		const link = join(modules, name);
 		mkdirSync(dirname(link), { recursive: true });
-		symlinkSync(realpathSync(installed), link, "dir");
+		const dist = stage.built.get(installed);
+		const beside = join(stage.store, digest(installed), "node_modules");
+		const copy = join(beside, name);
+		if (dist && !existsSync(copy)) {
+			// Only what the compiler reads: the declarations and the manifest naming them.
+			cpSync(dist, copy, {
+				recursive: true,
+				filter: (from) =>
+					statSync(from).isDirectory() || from.endsWith(".d.ts") || from === join(dist, "package.json"),
+			});
+			stage.staged.set(copy, dist);
+			linkDependencies(installed, beside, JSON.parse(readFileSync(join(copy, "package.json"), "utf8")), stage);
+		}
+		symlinkSync(dist ? copy : installed, link, "dir");
 	}
 }
 
@@ -1109,21 +1146,32 @@ function declare(dir: string, out: string, manifest: Manifest) {
 // The checkout whose install provides this renderer's toolchain.
 const ROOT = resolve(import.meta.dir, "../..");
 
-async function* completed() {
+// A package to check, and the workspace packages whose builds this run finished before it.
+interface Completed {
+	dir: string;
+	built: string[];
+}
+
+async function* completed(): AsyncGenerator<Completed> {
 	for await (const line of createInterface({ input: process.stdin })) {
-		const dir: unknown = JSON.parse(line);
-		if (typeof dir !== "string" || !dir) throw new Error("Expected a package directory");
-		yield dir;
+		const { dir, built } = JSON.parse(line) as Partial<Completed>;
+		if (typeof dir !== "string" || !dir || !Array.isArray(built)) {
+			throw new Error("Expected a package directory and the packages built before it");
+		}
+		yield { dir, built };
 	}
 }
 
-async function checkAll(dirs: string[] | AsyncIterable<string>): Promise<string[]> {
+async function checkAll(dirs: AsyncIterable<Completed>): Promise<string[]> {
 	const stale: string[] = [];
-	for await (const dir of dirs) {
+	for await (const { dir, built } of dirs) {
+		const dists: Built = new Map(
+			built.map((at) => [realpathSync(resolve(at)), join(realpathSync(resolve(at)), "dist")]),
+		);
 		const current =
 			process.env.GITHUB_ACTIONS === "true"
-				? await reports(resolve(dir), join(resolve(dir), "dist"), true)
-				: await cached(resolve(dir));
+				? await reports(resolve(dir), join(resolve(dir), "dist"), true, undefined, dists)
+				: await cached(resolve(dir), undefined, dists);
 		stale.push(...compare(dir, current));
 	}
 	return stale;
@@ -1138,21 +1186,23 @@ interface Entry {
 // The reports of the built package in `dir`, reused while every input of their last render is
 // unchanged: this renderer, the lockfile and patches that pin TypeDoc and every installed package,
 // each loaded file outside node_modules (the package's declarations and its workspace dependencies'
-// sources), and the manifest that resolved each, as well as each declared dependency's. A failed
-// lookup is not recorded, so a new file that would win module resolution over a loaded one keeps the
-// entry until another input changes; the merge gate always renders afresh.
+// built declarations or sources), and the manifest that resolved each, as well as each declared
+// dependency's. A failed lookup is not recorded, so a new file that would win module resolution over a
+// loaded one keeps the entry until another input changes; the merge gate always renders afresh.
+// Which dependencies resolve to their builds, BUILT, picks the entry.
 export async function cached(
 	dir: string,
 	cache = join(ROOT, "node_modules/.cache/moq-api"),
+	built: Built = new Map(),
 ): Promise<Map<string, string>> {
-	const path = join(cache, `${digest(dir)}.json`);
+	const path = join(cache, `${digest(JSON.stringify([dir, ...[...built.keys()].sort()]))}.json`);
 	const entry: Entry | undefined = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 	if (entry && Object.entries(entry.inputs).every(([file, hash]) => fingerprint(file) === hash)) {
 		return new Map(Object.entries(entry.reports));
 	}
 
 	const loaded = new Map<string, string>();
-	const current = await reports(dir, join(dir, "dist"), true, loaded);
+	const current = await reports(dir, join(dir, "dist"), true, loaded, built);
 	const manifest: Manifest = JSON.parse(readFileSync(join(dir, "dist/package.json"), "utf8"));
 	const inputs = new Set([import.meta.path, join(ROOT, "bun.lock"), join(dir, "dist/package.json")]);
 	for (const file of existsSync(join(ROOT, "patches")) ? readdirSync(join(ROOT, "patches")) : []) {
@@ -1195,8 +1245,8 @@ function fingerprint(path: string): string | null {
 if (import.meta.main) {
 	const [command, ...args] = process.argv.slice(2);
 	const [checkout, out] = args;
-	if (command === "check" && args.length > 0) {
-		const stale = await checkAll(args.length === 1 && args[0] === "-" ? completed() : args);
+	if (command === "check" && args.length === 1 && args[0] === "-") {
+		const stale = await checkAll(completed());
 		if (stale.length > 0) {
 			console.error("The public API no longer matches its committed report; run `just fix` and review the diff:");
 			for (const file of stale) console.error(`  ${file}`);
@@ -1205,26 +1255,34 @@ if (import.meta.main) {
 	} else if (command === "baseline" && checkout && out && args.length === 2) {
 		await baseline(checkout, out);
 	} else {
-		console.error("usage: bun js/common/api.ts check (- | <dir>...) | baseline <checkout> <out>");
+		console.error("usage: bun js/common/api.ts check - | baseline <checkout> <out>");
 		process.exit(2);
 	}
 }
 
 // Render the report of every published package in `checkout` into `out`.
+// Every package declares first, so each report reads its dependencies' declarations, as a check does.
 async function baseline(checkout: string, out: string) {
-	for (const entry of readdirSync(join(checkout, "js"), { withFileTypes: true })) {
-		const dir = resolve(checkout, "js", entry.name);
-		if (!entry.isDirectory() || !existsSync(join(dir, "package.json"))) continue;
-		const manifest: Manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-		if (!manifest.scripts?.release || manifest.private) continue;
-		const work = mkdtempSync(join(tmpdir(), "moq-api-baseline-"));
-		try {
-			declare(dir, join(work, "dist"), manifest);
-			const found = await reports(dir, join(work, "dist"), false);
+	const work = mkdtempSync(join(tmpdir(), "moq-api-baseline-"));
+	try {
+		const published: [string, Manifest][] = [];
+		const built: Built = new Map();
+		for (const entry of readdirSync(join(checkout, "js"), { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const dir = realpathSync(resolve(checkout, "js", entry.name));
+			if (!existsSync(join(dir, "package.json"))) continue;
+			const manifest: Manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+			if (!manifest.scripts?.release || manifest.private) continue;
+			declare(dir, join(work, entry.name), manifest);
+			published.push([dir, manifest]);
+			built.set(dir, join(work, entry.name));
+		}
+		for (const [dir, manifest] of published) {
+			const found = await reports(dir, built.get(dir) as string, false, undefined, built);
 			mkdirSync(join(out, manifest.name), { recursive: true });
 			for (const [file, report] of found) writeFileSync(join(out, manifest.name, file), report);
-		} finally {
-			rmSync(work, { recursive: true, force: true });
 		}
+	} finally {
+		rmSync(work, { recursive: true, force: true });
 	}
 }
