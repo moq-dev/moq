@@ -226,8 +226,10 @@ x11-bench-ci:
 # (`cargo hakari disable && cargo update --workspace`); do the same on other
 # hosts with your own NDK, then restore Cargo.lock and rs/workspace-hack.
 
-# Lint the Android backends, which the host-target clippy skips, and assert the
-# moq-ffi library links logcat (`Log::init` is silent on Android without it) and
+# Lint the Android backends and moq-ffi's JNI entry point, which the host-target
+# clippy skips, and assert the moq-ffi library exports the JNI method
+# kt/moq-ffi's MoqInitProvider binds (without it, TLS uses the bundled roots),
+# links logcat (`Log::init` is silent on Android without it) and
 # MediaCodec (without it, video falls back to OpenH264), and carries its whole
 # C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
 # or leaving the C++ ABI undefined, as an exported RUSTFLAGS would by dropping
@@ -235,8 +237,9 @@ x11-bench-ci:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video -p moq-ffi --all-targets "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
+    nm -D --defined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q Java_dev_moq_ffi_MoqInitProvider_initAndroidTls
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
     dynamic="$(readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$dynamic" | grep -q 'libc++_shared'

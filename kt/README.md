@@ -32,6 +32,8 @@ dependencies {
 
 The wrapper's POM declares `dev.moq:moq-ffi:[0.4.3,0.5)`, so Gradle resolves the latest `0.4.x` bindings automatically. Pin `dev.moq:moq-ffi` yourself if you need a reproducible bindings version.
 
+On Android, TLS verifies against the device's trust store with no setup: the AAR's manifest registers a `ContentProvider` that hands the application `Context` to the native library at startup. Its manifest also sets `android:networkSecurityConfig` to rustls-platform-verifier's config, which lets revocation checks fetch certificate revocation lists over cleartext. An app with its own config gets a manifest merge conflict; keep yours with `tools:replace="android:networkSecurityConfig"` and permit cleartext to your servers' CRL hosts, or Android reports their certificates revoked.
+
 ## Quick start
 
 ```kotlin
@@ -101,6 +103,7 @@ kt/
       jvmAndAndroidMain/kotlin/uniffi/  UniFFI-generated kotlin (populated, gitignored)
       jvmMain/resources/                Native libs at JNA paths (populated, gitignored)
       androidMain/jniLibs/              JNI .so per ABI (populated, gitignored)
+      androidMain/kotlin/dev/moq/ffi/   MoqInitProvider: TLS init at app startup
       jvmAndAndroidTest/                Binding smoke test
   moq/
     build.gradle.kts        Pure-Kotlin wrapper; coordinates dev.moq:moq
