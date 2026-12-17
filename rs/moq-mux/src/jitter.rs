@@ -479,6 +479,11 @@ impl Decode {
 	fn as_nanos(self) -> i128 {
 		self.0
 	}
+
+	/// This instant moved by `ticks` of a 90 kHz clock, rounded down.
+	pub(crate) fn add_ticks(self, ticks: i128) -> Self {
+		Self(self.0 + Self::from_ticks(ticks).0)
+	}
 }
 
 impl TryFrom<Timestamp> for Decode {
@@ -1261,9 +1266,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// Hold every track's frames that decode after the last frame of any other track in `keys`,
 	/// tracks whose next frames may decode before them, until those push frames decoding no earlier; all of
 	/// a generation they have yet to push to. Held frames go out in neither order nor a shed
-	/// ([`Self::shed`]), and their track reads on while its budget lasts ([`Self::full`]). A
-	/// track whose queue spans more than `span` of decode time releases its front anyway, so one
-	/// that stalls holds the others back only so far while they keep reading. The bound is in media
+	/// ([`Self::shed`]), and their track reads on while its budget lasts ([`Self::full`]). Once
+	/// any track's queue spans more than `span` of decode time, every front goes anyway, in decode
+	/// order across the tracks, so one that stalls holds the others back only so far while they
+	/// keep reading, and none passes an earlier frame queued on a sparser track. The bound is in media
 	/// time, not wall time: a shorter queue waits for the held track however long it pauses. Without `keys`, frames go out in order.
 	pub fn hold_behind(&mut self, keys: Vec<K>, span: Duration) {
 		self.hold = (!keys.is_empty()).then_some(Hold { keys, span });
@@ -1294,14 +1300,29 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	}
 
 	/// Whether the hold keeps back the front of `key`'s queue: it decodes past what the hold lets
-	/// through, and the queue spans no more than the hold's span behind it.
+	/// through, and no queue has outlasted the hold ([`Self::escaped`]).
 	fn front_held(&self, key: &K, track: &Track<T>) -> bool {
-		let (Some(hold), Some((generation, front, ..)), Some((_, back, ..))) =
-			(&self.hold, track.queue.front(), track.queue.back())
-		else {
+		let Some((generation, front, ..)) = track.queue.front() else {
 			return false;
 		};
-		back.as_nanos() - front.as_nanos() <= hold.span.as_nanos() as i128 && self.held_back(key, *generation, *front)
+		!self.escaped() && self.held_back(key, *generation, *front)
+	}
+
+	/// Whether some track's queue spans more than the hold's span of decode time, so the hold lets
+	/// every front go: in decode order across the tracks, so a track still within the span is not
+	/// passed by later frames of the one that outlasted it.
+	fn escaped(&self) -> bool {
+		let Some(hold) = &self.hold else {
+			return false;
+		};
+		self.tracks
+			.values()
+			.any(|track| match (track.queue.front(), track.queue.back()) {
+				(Some((_, front, ..)), Some((_, back, ..))) => {
+					back.as_nanos() - front.as_nanos() > hold.span.as_nanos() as i128
+				}
+				_ => false,
+			})
 	}
 
 	/// The tracks an acquisition waits to hear from, two delays at most, before it anchors: any
@@ -2376,10 +2397,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	pub fn shed(&mut self, before: Instant) {
 		self.shed = self.shed.max(Some(before));
 		// A frame the hold keeps back is not late: it waits on purpose ([`Self::hold_behind`]).
+		let escaped = self.escaped();
 		let held: Vec<Vec<bool>> = (self.tracks.iter())
 			.map(|(key, track)| {
 				(track.queue.iter())
-					.map(|(generation, decode, ..)| self.held_back(key, *generation, *decode))
+					.map(|(generation, decode, ..)| !escaped && self.held_back(key, *generation, *decode))
 					.collect()
 			})
 			.collect();

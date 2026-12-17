@@ -1308,8 +1308,8 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// `config` is a [`json::Config`](crate::json::Config) for the `json` section, or an
 	/// application's own entry embedding a [`JsonConfig`](hang::catalog::JsonConfig) (see
-	/// [`IntoRendition`](super::IntoRendition)). The producer sets its `mode` and fills an absent
-	/// `bitrate` from what it writes. With
+	/// [`IntoRendition`](super::IntoRendition)). The producer sets its `mode`, and publishes the
+	/// rest as declared. With
 	/// [`deltas`](crate::json::Config::deltas), create `track` with a
 	/// [`refresh`](moq_net::track::Info::refresh) ratio and drive
 	/// [`Snapshot::poll_refresh`](crate::json::Snapshot::poll_refresh), so joiners get a fresh group.
@@ -1379,8 +1379,6 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// Finish publishing to this catalog.
-	///
-	/// An estimate rise still held by the once-a-second limit is not published: media has ended.
 	///
 	/// A failure is final: both catalog tracks are dropped, so their readers end, and every later
 	/// call reports it.

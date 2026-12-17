@@ -6815,6 +6815,23 @@ async fn a_short_delay_follow_waits_for_an_untimed_keyframe_beside_baseline_vide
 	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
 }
 
+/// The same with the media starting at zero, so the clock gives the opening pictures decode
+/// times before the timeline's start: they keep their picture spacing, and every one goes out.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_starting_at_zero_keeps_its_opening_pictures() {
+	for delay in [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(100)] {
+		untimed_keyframe_held_for_reordering(
+			delay,
+			Untimed {
+				plain: true,
+				zero: true,
+				..Default::default()
+			},
+		)
+		.await;
+	}
+}
+
 /// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
 #[derive(Default)]
 struct Untimed {
@@ -6824,6 +6841,75 @@ struct Untimed {
 	deep: bool,
 	/// End each GOP cleanly, reading the output before the next keyframe.
 	cut: bool,
+	/// Start the media at zero rather than a minute in, so the opening pictures decode before
+	/// the timeline's start.
+	zero: bool,
+}
+
+/// Video that stalls with its untimed keyframe still held for reordering, beside continuous audio
+/// and a sparse Baseline rendition with one picture queued early and the next seconds later: once
+/// the audio outlasts the hold's span, what is queued goes in decode order across the tracks, so
+/// the audio never carries the PCR past the Baseline picture still waiting.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_stall_escape_keeps_decode_order_across_tracks() {
+	let mut rig = untimed_high().await;
+	let track = rig
+		._broadcast
+		.create_track(
+			rig._broadcast.unique_name(".avc1"),
+			hang::container::track_info(hang::catalog::PRIORITY.video),
+		)
+		.unwrap();
+	let mut cfg = VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0xc0,
+		level: 0x1f,
+		in_band: false,
+	});
+	cfg.container = Container::Legacy;
+	cfg.description =
+		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+	rig._catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.insert(track.name().to_string(), cfg);
+	let mut baseline = Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
+	let mut export = rig.export(Duration::ZERO).await;
+	let mut out = Vec::new();
+	let offset = rig.offset;
+	let picture = |tick: u64, keyframe: bool| Frame {
+		timestamp: Timestamp::from_micros(offset + (tick + 1) * VIDEO_US).unwrap(),
+		decode: None,
+		duration: None,
+		payload: length_prefixed(&[&[if keyframe { 0x65u8 } else { 0x41 }; 400]]),
+		keyframe,
+	};
+	// The keyframe and two pictures after it, short of the five that settle it.
+	for tick in 0..3 {
+		rig.at(tick * VIDEO_US).await;
+		untimed_picture(&mut rig, tick);
+		if tick == 0 {
+			baseline.write(picture(tick, true)).unwrap();
+		}
+		out.extend(poll_frames(&mut export));
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	// Three seconds of audio, past the hold's two, then the Baseline's next picture.
+	const TICKS: u64 = 75;
+	for tick in 3..TICKS {
+		rig.at(tick * VIDEO_US).await;
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	baseline.write(picture(TICKS, false)).unwrap();
+	for tick in TICKS..TICKS + 10 {
+		rig.at(tick * VIDEO_US).await;
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	assert!(!video_pes_timing(&bytes).is_empty(), "the Baseline picture went out");
+	assert_decodes_after_the_clock(&out);
 }
 
 /// Video that stalls with its untimed keyframe still held for reordering, beside audio that
@@ -6920,8 +7006,11 @@ fn untimed_frame(offset: u64, tick: u64) -> Frame {
 }
 
 async fn untimed_keyframe_held_for_reordering(delay: Duration, untimed: Untimed) {
-	let Untimed { plain, deep, cut } = untimed;
+	let Untimed { plain, deep, cut, zero } = untimed;
 	let mut rig = untimed_high().await;
+	if zero {
+		rig.offset = 0;
+	}
 	let mut deep = deep.then(|| {
 		let track = rig
 			._broadcast
@@ -7007,10 +7096,11 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration, untimed: Untimed)
 	// The renditions interleave, each in its own decode order.
 	if renditions == 1 {
 		for pair in video.windows(2) {
-			assert!(pair[0].1 < pair[1].1, "{video:?}");
+			assert!(after(pair[1].1, pair[0].1), "{video:?}");
 		}
 	}
-	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
+	// A DTS before zero wraps.
+	assert!(video.iter().all(|&(pts, dts)| !after(dts, pts)), "{video:?}");
 	// The audio from the first keyframe's presentation on.
 	let kept = (0..rig.audio_index)
 		.filter(|index| index * AUDIO_US >= VIDEO_US)
@@ -9193,7 +9283,7 @@ fn assert_decodes_after_the_clock(frames: &[Frame]) {
 			let pcr = pcr.as_u64() / 300;
 			if let Some(last) = last_pcr {
 				assert!(
-					pcr > last || af.discontinuity_indicator,
+					after(pcr, last) || af.discontinuity_indicator,
 					"the clock steps back from {last} to {pcr} without a discontinuity"
 				);
 			}
@@ -9204,9 +9294,20 @@ fn assert_decodes_after_the_clock(frames: &[Frame]) {
 		{
 			let pts = pes.header.pts.expect("PES carried no PTS").as_u64();
 			let decode = pes.header.dts.map(|t| t.as_u64()).unwrap_or(pts);
-			assert!(decode >= pcr, "unit decodes at {decode}, before the clock at {pcr}");
+			assert!(
+				decode == pcr || after(decode, pcr),
+				"unit decodes at {decode}, before the clock at {pcr}"
+			);
 		}
 	}
+}
+
+/// Whether 33-bit 90 kHz time `a` is past `b`, across a wrap: a clock that starts before zero
+/// wraps there.
+fn after(a: u64, b: u64) -> bool {
+	const WRAP: u64 = 1 << 33;
+	let ahead = a.wrapping_sub(b) % WRAP;
+	ahead != 0 && ahead < WRAP / 2
 }
 
 /// With no `jitter`, an SPS that declares its reorder depth at a fixed frame rate sizes the

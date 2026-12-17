@@ -107,8 +107,8 @@ pub(crate) struct DecodeClock<T> {
 	delay: u64,
 	/// The least step between two slots held at once, the picture period at a fixed rate.
 	step: Option<u64>,
-	/// The last DTS handed out.
-	last: Option<u64>,
+	/// The last DTS handed out, in signed ticks.
+	last: Option<i128>,
 }
 
 impl<T> Default for DecodeClock<T> {
@@ -153,9 +153,11 @@ impl<T> DecodeClock<T> {
 		self.held.push_back((item, pts, arrived, cost));
 	}
 
-	/// The next frame and its DTS, once its slot is settled under `bound`, or at once as `settle`
-	/// says.
-	pub(crate) fn pop(&mut self, bound: Bound, settle: Settle) -> Option<(T, u64)> {
+	/// The next frame and its DTS in signed ticks, once its slot is settled under `bound`, or at
+	/// once as `settle` says. Frames presented within the reorder delay of the timeline's start
+	/// decode before it, keeping their spacing: a clock that counts pictures releases them that
+	/// far apart, so a DTS clamped at zero would judge all but the first late.
+	pub(crate) fn pop(&mut self, bound: Bound, settle: Settle) -> Option<(T, i128)> {
 		let high = self.high?;
 		let lookahead = self.lookahead(bound);
 		let floor = match bound {
@@ -190,9 +192,9 @@ impl<T> DecodeClock<T> {
 		let slot = self.slots.pop_front()?;
 		let (item, .., cost) = self.held.pop_front()?;
 		self.bytes -= cost;
-		let dts = slot.saturating_sub(self.delay);
+		let dts = i128::from(slot) - i128::from(self.delay);
 		let dts = match self.last {
-			Some(last) if dts <= last => last.saturating_add(1),
+			Some(last) if dts <= last => (last + 1).min(i128::from(u64::MAX)),
 			_ => dts,
 		};
 		self.last = Some(dts);

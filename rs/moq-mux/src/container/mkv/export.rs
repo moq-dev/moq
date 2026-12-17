@@ -276,7 +276,7 @@ impl MkvTrack {
 			if !self.finished() && !flush {
 				bound.release(&mut arrival.arrived, &mut arrival.read, self.latest);
 			}
-			arrival.decode = moq_net::Timestamp::from_scale(dts, 90_000)?.try_into()?;
+			arrival.decode = crate::jitter::Decode::from_ticks(dts);
 			jitter.push(name.to_owned(), arrival)?;
 		}
 		Ok(())

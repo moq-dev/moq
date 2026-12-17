@@ -1659,9 +1659,16 @@ async fn live_reordered_video_keeps_every_frame() {
 /// Live B-frames of 720p H.264 High at level 3.1 that declare no timing, paced at 25 fps behind a
 /// 100 ms delay: the decode clock holds each picture until the level's five follow it, 200 ms, so
 /// a picture is released two delays after it was read. Judged by its release, the opening keyframe
-/// and every picture after it stay on time.
+/// and every picture after it stay on time, starting a second in or at zero, where the opening
+/// pictures decode before the timeline's start.
 #[tokio::test(start_paused = true)]
 async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
+	for start in [1_000_000, 0] {
+		paced_untimed_video(start).await;
+	}
+}
+
+async fn paced_untimed_video(start: u64) {
 	use std::time::Duration;
 	let frame = 40_000;
 	let mut live = Live::avc3();
@@ -1682,7 +1689,7 @@ async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
 		.with_fragment_duration(Duration::ZERO);
 	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
 	let order: Vec<u64> = (0..10u64)
-		.flat_map(|group| pyramid.map(|i| 1_000_000 + (group * 9 + i) * frame))
+		.flat_map(|group| pyramid.map(|i| start + (group * 9 + i) * frame))
 		.collect();
 	let mut blocks = 0;
 	let mut count = |chunk: Bytes| {
@@ -1706,7 +1713,7 @@ async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
 	while let Some(chunk) = export.next().await.unwrap() {
 		count(chunk);
 	}
-	assert_eq!(blocks, order.len());
+	assert_eq!(blocks, order.len(), "starting at {start}");
 }
 
 /// Untimed High video beside audio, behind a 100 ms delay, whose opening keyframe is read just as

@@ -601,7 +601,7 @@ impl Track {
 			self.leading_floor = None;
 		}
 		let Kind::Video(stream_type) = self.kind else {
-			return self.push(name, pending, None, None, jitter);
+			return self.push(name, pending, None, 0, None, jitter);
 		};
 		// A declared endpoint increments both counters; only delivery loss arms recovery.
 		let gap = pending.skip.saturating_sub(pending.restart);
@@ -977,7 +977,7 @@ impl Track {
 					if self.read == Read::Live {
 						pending.arrived = pending.arrived.max(self.latest);
 					}
-					self.push(name, pending, Some(dts), description, jitter)?;
+					self.push(name, pending, Some(dts), 0, description, jitter)?;
 				}
 				Ok::<_, Error>(())
 			})();
@@ -996,7 +996,15 @@ impl Track {
 			if self.read == Read::Live {
 				bound.release(&mut pending.arrived, &mut pending.read, self.latest);
 			}
-			self.push(name, pending, Some(dts.into()), description, jitter)?;
+			// The wire and the schedule start at zero, so an opening picture the clock decodes
+			// before it takes the first tick free there, while the jitter buffer judges it by its
+			// own decode time: a clock counting pictures releases them a picture apart, and judged
+			// all at zero, all but the first would be late.
+			let wire = match self.decode_floor {
+				Floor::At(floor) => dts.max(floor),
+				Floor::Pending => dts,
+			};
+			self.push(name, pending, Some(wire), (dts - wire).min(0), description, jitter)?;
 		}
 		Ok(())
 	}
@@ -1005,12 +1013,14 @@ impl Track {
 	///
 	/// A DTS before the timeline's zero, a declared group's leading frames at its start, wraps
 	/// into the 33-bit wire field like any other, and is scheduled from zero: the clock's floor
-	/// keeps them to a tick apart there, below anything the T-STD resolves.
+	/// keeps them to a tick apart there, below anything the T-STD resolves. The jitter buffer
+	/// judges the frame `early` ticks before its DTS ([`Self::release`]).
 	fn push(
 		&mut self,
 		name: &str,
 		pending: Pending,
 		dts: Option<i128>,
+		early: i128,
 		description: Option<Bytes>,
 		jitter: &mut jitter::Buffer<TrackKey, Queued>,
 	) -> Result<()> {
@@ -1061,7 +1071,7 @@ impl Track {
 		let ahead = ahead.min(arrived.duration_since(kio::clock::Instant::ZERO));
 		let ahead = ahead.min(read.duration_since(kio::clock::Instant::ZERO));
 		let read = read.saturating_sub(ahead);
-		let key_time = key.try_into()?;
+		let key_time: jitter::Decode = key.try_into()?;
 		// A timed cue can still reach the decoder after its nominal placement. Use
 		// one slot of grace, leaving a slot for transport before the earliest splice.
 		let deadline_floor = if matches!(self.kind, Kind::Verbatim { stream_type: 0x86 })
@@ -1079,7 +1089,8 @@ impl Track {
 			arrived: arrived.saturating_sub(ahead),
 			read,
 			deadline_floor,
-			decode: key_time,
+			// Judged by its own decode time before zero ([`Self::push`]).
+			decode: key_time.add_ticks(early),
 			restart,
 			sync,
 			leading,
@@ -1852,8 +1863,9 @@ where
 	/// clock rather than a delay later still.
 	///
 	/// The clock is acquired before anything goes out: frames are held until every expected
-	/// track has delivered (two delays at most, or up to 2 s while video whose decode clock
-	/// counts pictures still holds its first frame) and a track starts a new group, or for a
+	/// track has delivered (two delays at most, or the longer of two delays and 2 s while video
+	/// whose decode clock counts pictures still holds its first frame) and a track starts a new
+	/// group, or for a
 	/// delay at most once all have. The track sent latest against its release time sets the clock,
 	/// so a joiner runs at the delay from its first output and every frame has the whole delay
 	/// to arrive in. A source that sends its video its send-ahead
@@ -3742,10 +3754,12 @@ where
 	/// delivering it late. Such video holds the rest from its first keyframe on, across the gap
 	/// between a group whose end settled its clock and the next. Several such clocks wait on each
 	/// other alike, so a shallow one does not carry the PCR past a deeper one's first picture.
-	/// Video that stalls holds the rest back only until what is queued behind it spans
-	/// [`MAX_REORDER_SPAN`] of media time, the longest any decode clock holds a frame: a shorter burst
-	/// read while the video and everything else pause waits for the video to resume. The active program keeps its hold while a replacement is prepared, and
-	/// a committed switch keeps arrival order, as the old program is no longer read.
+	/// Video that stalls holds the rest back only until what is queued behind it on some track
+	/// spans [`MAX_REORDER_SPAN`] of media time, the longest any decode clock holds a frame; then
+	/// everything queued goes in decode order across the tracks. A shorter burst read while the
+	/// video and everything else pause waits for the video to resume. The active program keeps its
+	/// hold while a replacement is prepared, and a committed switch keeps arrival order, as the old
+	/// program is no longer read.
 	fn hold_for_video(&mut self) -> &mut jitter::Buffer<TrackKey, Queued> {
 		self.await_held();
 		// The hold is the active engine's: a replacement being prepared leaves it to the program
@@ -6686,7 +6700,7 @@ mod tests {
 				},
 				Settle::Due,
 			) {
-				dts[i] = d;
+				dts[i] = u64::try_from(d).expect("a DTS at or past zero");
 			}
 		}
 		while let Some((i, d)) = clock.pop(
@@ -6696,7 +6710,7 @@ mod tests {
 			},
 			Settle::All,
 		) {
-			dts[i] = d;
+			dts[i] = u64::try_from(d).expect("a DTS at or past zero");
 		}
 		dts
 	}
