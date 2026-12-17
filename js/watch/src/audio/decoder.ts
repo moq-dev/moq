@@ -91,6 +91,14 @@ export type DecoderOutput = {
 
 	// Combined buffered ranges (network jitter + decode buffer)
 	buffered: Getter<Container.BufferedRanges>;
+
+	/**
+	 * The latest arrival jitter measured while decoding: how much buffer late frames need, excluding
+	 * the codec frame and any advertised floor. A rendition read from the same path continues the
+	 * outgoing estimate, since it measures the path. Undefined while not decoding. Always
+	 * present on a decoder; optional for existing implementations.
+	 */
+	jitter?: Getter<Duration | undefined>;
 };
 
 /** Cumulative audio statistics since the decoder started. */
@@ -196,6 +204,7 @@ export class Decoder {
 		stalled: new Signal<boolean>(true),
 		ended: new Signal<boolean>(false),
 		buffered: new Signal<Container.BufferedRanges>([]),
+		jitter: new Signal<Duration | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<DecoderOutput> = this.#out;
@@ -222,9 +231,6 @@ export class Decoder {
 	// Only the active attempt owns the shared clock, ring and admission accounting.
 	#active?: Attempt;
 	#pending = new Signal<Attempt | undefined>(undefined);
-
-	// The container consumer's arrival estimate, unset while nothing is subscribed.
-	#measured = new Signal<Duration | undefined>(undefined);
 
 	// The subscription's live join max: the shared budget, raised to the delay plus the estimator's ceiling.
 	#subscribeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -276,7 +282,7 @@ export class Decoder {
 		this.sync = props.sync;
 		// The "auto" playout target this track needs, per doc/concept/audio-jitter.md.
 		const playout = this.#signals.computed((effect) => {
-			const measured = effect.get(this.#measured);
+			const measured = effect.get(this.#out.jitter);
 			if (measured === undefined) return undefined;
 			const delay = effect.get(this.source.out.config)?.delay;
 			const ring = effect.get(this.#ring);
@@ -1122,7 +1128,7 @@ export class Decoder {
 
 			// Feed the arrival estimate into the playout target. It outlives this consumer, so the target
 			// holds until the replacement takes over; see #retire.
-			effect.run((inner) => this.#measured.set(inner.get(consumer.spread)));
+			effect.run((inner) => this.#out.jitter.set(inner.get(consumer.spread)));
 		});
 		return { consumer, read };
 	}
@@ -1134,7 +1140,7 @@ export class Decoder {
 		const phase = this.#phase.peek();
 		if (failure) this.#phase.set({ kind: "failed", failure });
 		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
-		this.#measured.set(undefined);
+		this.#out.jitter.set(undefined);
 		// Its arrivals stop holding the clock's reference.
 		this.#track.reset();
 	}
@@ -1336,6 +1342,7 @@ export class Decoder {
 	/** Stop and release everything this holds. */
 	close() {
 		this.#signals.close();
+		this.#out.jitter.set(undefined);
 	}
 }
 

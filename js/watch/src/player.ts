@@ -1,10 +1,12 @@
 import { Duration } from "@moq/clock";
+import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import * as Audio from "./audio/index.ts";
 import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type Delay, type Mode, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
@@ -98,6 +100,16 @@ export type PlayerProps = Inputs<Omit<PlayerInput, "video" | "audio" | "text" | 
 	[K in "video" | "audio" | "text" | "viewer"]?: Inputs<PlayerInput[K]>;
 };
 
+/** Signals the player derives. */
+export type PlayerOutput = {
+	/**
+	 * The viewer claim's grant in bits per second: this player's slice of the connection's receive
+	 * estimate, which video selects from after the audio it covers. Undefined without a claim or an
+	 * estimate.
+	 */
+	grant: Getter<number | undefined>;
+};
+
 /** Owns the broadcast, synchronized media pipelines, and their download policy. */
 export class Player {
 	/** Inputs wired into the pipeline. Pass signals to change them after construction. */
@@ -120,6 +132,8 @@ export class Player {
 	readonly emitter: Audio.Emitter;
 	/** Caption overlay output. */
 	readonly textRenderer: Text.Renderer;
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<PlayerOutput>;
 
 	#videoEnabled = new Signal(false);
 	#videoRate = new Signal<number | undefined>(undefined);
@@ -260,6 +274,7 @@ export class Player {
 			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
 		});
 		const grant = holdViewer(this.#signals, this.in.viewer.viewers, max);
+		this.out = { grant };
 
 		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
 		// while video isn't downloading, says nothing about it, so selection holds its last rate.
@@ -346,6 +361,16 @@ export class Player {
 					: effect.get(this.video.out.paced));
 			this.#videoEnabled.set(videoEnabled(enabled, visible, paused, ready));
 		});
+	}
+
+	/**
+	 * What this player received and played of each rendition in the current broadcast's catalog,
+	 * keyed by rendition ID: the cumulative counters its feedback report carries. Parse them with the
+	 * connection's transport counters through `Hang.Echo.SnapshotSchema`, and grade two consecutive
+	 * snapshots with `Hang.Health.viewer`.
+	 */
+	feedback(): Record<string, Echo.RenditionInput> {
+		return collect([this.video, this.audio], this.broadcast.in.name.peek());
 	}
 
 	/** Re-anchor buffered playback at a content boundary. */

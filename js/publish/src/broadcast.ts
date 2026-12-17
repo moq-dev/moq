@@ -8,7 +8,7 @@ import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { Order } from "./order.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
-import type { Kind, Rendition } from "./rendition.ts";
+import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
@@ -109,6 +109,13 @@ export type BroadcastOutput = {
 	 * broadcast, so an encoder holds its groups within it. Undefined until declared.
 	 */
 	join: Getter<Duration | undefined>;
+
+	/**
+	 * The registered renditions keyed by catalog ID, replaced on every registration and removal.
+	 * Read-only views: their producers keep writing config and stats and own their teardown.
+	 * Always present on a broadcast; optional for existing implementations.
+	 */
+	renditions?: Getter<ReadonlyMap<string, RenditionInfo>>;
 };
 
 /**
@@ -161,12 +168,17 @@ export class Broadcast {
 	 */
 	readonly catalog = new CatalogProducer();
 
+	// Replaced on add/remove so signal subscribers see every registry change.
+	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
+
 	readonly #out = {
 		active: new Signal<Moq.Broadcast.Producer | undefined>(undefined),
 		join: new Signal<Duration | undefined>(undefined),
+		// Every Rendition is the RenditionInfo of its own kind, which the map's erased config hides.
+		renditions: this.#renditions as Getter<ReadonlyMap<string, RenditionInfo>>,
 	};
 
-	/** The network broadcast and the group length it declared, read-only. */
+	/** The network broadcast, the group length it declared, and the registered renditions, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	/**
@@ -174,9 +186,6 @@ export class Broadcast {
 	 * catalog `delay` against. Per broadcast, so a swapped one starts fresh.
 	 */
 	readonly order = new Order();
-
-	// Replaced on add/remove so signal subscribers see every registry change.
-	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
 
 	// The writable signals backing each Rendition's read-only `track` and `slot`, keyed by name.
 	// A static network track is exposed here while it is open. On-demand gates non-audio tracks

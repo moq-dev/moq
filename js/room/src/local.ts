@@ -19,6 +19,20 @@ export type LocalInput = {
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
 	identity: Getter<Moq.Path.Valid>;
+	/** Whether both broadcasts publish a stats track; see {@link Publish.BroadcastInput.stats}. Defaults to false. */
+	stats?: Getter<boolean>;
+	/** The connection's PROBE estimates, which the stats tracks report; see {@link Publish.BroadcastInput.probe}. */
+	probe?: Getter<Moq.Connection.Probe | undefined>;
+	/** Transport counters the stats tracks report; see {@link Publish.BroadcastInput.sample}. */
+	sample?: Getter<Moq.Connection.Sample | undefined>;
+	/**
+	 * Where viewers may publish feedback, relative to each broadcast; see
+	 * {@link Publish.BroadcastInput.echoPath}. Both broadcasts share it: `viewers` solicits feedback
+	 * for camera and screen alike under `{identity}/viewers`, so a viewer watching both needs a
+	 * distinct echo name per player, while the empty reference `""` solicits it under each
+	 * broadcast's own path. Viewers need publish grants there. Undefined (the default) solicits none.
+	 */
+	echoPath?: Getter<Moq.Path.Relative | undefined>;
 };
 
 /** Constructor options: the wired inputs, the switches, and the audio and user seeds. */
@@ -115,6 +129,10 @@ export class Local {
 			origin: getter(props.origin),
 			bandwidth: getter(props.bandwidth),
 			identity: getter(props.identity),
+			stats: getter(props.stats ?? false),
+			probe: getter(props.probe),
+			sample: getter(props.sample),
+			echoPath: getter(props.echoPath),
 		};
 		this.enabled = knob("enabled", props.enabled);
 		const cameraEnabled = knob("camera.enabled", props.camera?.enabled);
@@ -193,6 +211,10 @@ export class Local {
 			name: cameraName,
 			display: cameraCapture.out.display,
 			rotation: cameraCapture.out.rotation,
+			stats: this.in.stats,
+			probe: this.in.probe,
+			sample: this.in.sample,
+			echoPath: this.in.echoPath,
 		});
 		this.#signals.cleanup(() => cameraBroadcast.close());
 
@@ -205,6 +227,10 @@ export class Local {
 			enabled: this.#screenPublished,
 			name: screenName,
 			display: screenCapture.out.display,
+			stats: this.in.stats,
+			probe: this.in.probe,
+			sample: this.in.sample,
+			echoPath: this.in.echoPath,
 		});
 		this.#signals.cleanup(() => screenBroadcast.close());
 
