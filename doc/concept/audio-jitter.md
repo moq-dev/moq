@@ -462,8 +462,8 @@ get confused for each other, so plainly:
 
 | | Advertised `jitter` | The estimate here |
 | --- | --- | --- |
-| Measured by | the publisher, once | each receiver, continuously |
-| Measured from | media timestamps | the receiver's arrival times |
+| Set by | the publisher's declaration | each receiver, continuously |
+| Known from | the encoder, packager, or container | the receiver's arrival times |
 | Covers | packet packing, reorder, segmentation | all of that, plus encoder latency and the network |
 | Is | a declared lower bound | an observation |
 
@@ -505,16 +505,12 @@ receiver already adds a frame duration on top, so an encoder configured not to
 reorder or queue frames, whose frames trail by no more than their own duration,
 states zero. moq-video does so for a backend that confirmed its preset, and
 moq-audio for Opus and PCM captured at the codec's rate, since a resampler
-holds input. Anything else is measured: the least a rendition's
-timestamps trailed those the broadcast's other renditions already wrote, over a
-window of a second or a group of its media, whichever is longer, keeping the
-largest of those windows. A measured value is reported only once a window
-closes.
+holds input. A publisher that does not know the offset leaves the field out:
+the catalog carries only declared values, never a measurement.
 
-Lateness only some frames have is left out, since `measured` already contains
-it. A B-frame written after a later reference picture trails that picture and
-another rendition's, and the audio written beside it trails them too. The
-reference pictures do not, and every window holds one.
+A declared offset covers only the lateness every frame has, since `measured`
+already contains lateness only some frames have, such as a B-frame written after
+a later reference picture.
 
 The shared playout is the largest requirement among the renditions actually
 subscribed:

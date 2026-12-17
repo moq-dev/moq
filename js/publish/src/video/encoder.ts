@@ -568,7 +568,7 @@ export class Encoder {
 							const held = !quantizer && bitrate === 0;
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
-							// growing a stale encode queue whose lateness becomes permanent catalog delay.
+							// growing a stale encode queue whose lateness every viewer has to buffer.
 							// Drop before answering a keyframe request or advancing the frame-rate cursor.
 							// Likewise while quantizer mode's bucket is full: the scene outgrew the largest QP,
 							// and while a zero grant holds a constant bitrate back.

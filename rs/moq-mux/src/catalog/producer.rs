@@ -78,12 +78,13 @@ impl<E: CatalogExt> State<E> {
 		matches!(self.gate, Gate::Buffering { reservers: 0, .. }) && self.lists_track()
 	}
 
-	/// The initial publish is going out once a buffering gate opened: the media tracks reserved by
-	/// then are the publisher's batched set, so it carries their join interval once every one has
+	/// The initial publish is going out as a buffering gate opens: the media tracks reserved by
+	/// then may be the publisher's whole set, so it carries their join interval once every one has
 	/// its interval (see [`Intervals::open`](super::interval::Intervals::open)). The publisher's own
 	/// `sync.interval` stands.
 	fn settle(&mut self) {
-		if let Some(interval) = self.intervals.open()
+		let batch = matches!(self.gate, Gate::Buffering { batch: true, .. });
+		if let Some(interval) = self.intervals.open(batch)
 			&& self.catalog.sync.interval.is_none()
 		{
 			self.catalog.sync.interval = Some(interval);
@@ -295,6 +296,10 @@ enum Gate {
 		/// The timestamp the last staged change was given (see [`Producer::modify`]), or `None`
 		/// to stamp the initial publish when it goes out.
 		at: Option<moq_net::Timestamp>,
+		/// An explicit outer reservation held the gate: one that reserved no track or several, so
+		/// the tracks present at the opening are the publisher's whole set (see
+		/// [`Intervals::open`](super::interval::Intervals::open)).
+		batch: bool,
 	},
 	/// The initial snapshot went out: every change publishes.
 	Published,
@@ -608,7 +613,7 @@ impl<E: CatalogExt> Config<E> {
 		self
 	}
 
-	/// Claim each media track's peak-hold catalog bitrate on `bandwidth`.
+	/// Claim each media track's locally measured peak bitrate on `bandwidth`.
 	///
 	/// A passthrough import has no configured ceiling, so it reserves the
 	/// measured maximum instead: taken on the first 1 s window, raised when a
@@ -745,6 +750,7 @@ impl<E: CatalogExt> Producer<E> {
 		f(&mut guard);
 		let state = &guard.state;
 		let before = (state.clock.clone(), state.anchored, state.gate);
+		let opening = state.intervals.opening();
 		guard.hold = Some(kio::hold());
 		guard
 			.publish()
@@ -761,7 +767,7 @@ impl<E: CatalogExt> Producer<E> {
 				let state = &mut *guard.state;
 				if matches!(before.2, Gate::Buffering { .. }) && matches!(state.gate, Gate::Published) {
 					// The gate opened on a publish that failed, so its declaration never reached the wire.
-					state.intervals.reclose();
+					state.intervals.reclose(opening);
 				}
 				(state.clock, state.anchored, state.gate) = before;
 			})
@@ -1075,6 +1081,7 @@ impl<E: CatalogExt> Producer<E> {
 					reservers: 1,
 					pending: false,
 					at: None,
+					batch: false,
 				};
 				state.intervals.hold();
 			}
@@ -1086,11 +1093,21 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Drop a [`Reserved`](super::Reserved) handle, flushing the initial snapshot if that was the
 	/// last thing gating it and the catalog names a track.
-	pub(super) fn release_reserver(&mut self) {
+	/// A `batch` reservation is an explicit outer one, which marks the track set the gate opens
+	/// on as the publisher's whole set, if it held anything back: a reservation still outstanding
+	/// or a change staged. One released before anything was reserved under it bounds nothing.
+	pub(super) fn release_reserver(&mut self, batch: bool) {
 		{
 			let mut state = take(&self.current);
-			if let Gate::Buffering { reservers, .. } = &mut state.gate {
+			if let Gate::Buffering {
+				reservers,
+				pending,
+				batch: batched,
+				..
+			} = &mut state.gate
+			{
 				*reservers = reservers.saturating_sub(1);
+				*batched |= batch && (*reservers > 0 || *pending);
 			}
 		}
 		self.flush_if_ready();
@@ -1110,10 +1127,10 @@ impl<E: CatalogExt> Producer<E> {
 		if !state.gate_opens() {
 			return;
 		}
+		state.settle();
 		state.gate = Gate::Published;
 		// A snapshot on the wire is a mapping a reader may have copied.
 		state.anchored = true;
-		state.settle();
 		// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
 		let state = &mut *state;
 		// A catalog closed before its initial publish has nothing left to publish to.
@@ -3311,6 +3328,34 @@ mod test {
 		assert_eq!(sent(&catalog), Some(0));
 		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
 		assert_eq!(catalog.declared_interval(), Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// A lone hinted track behind an explicit outer reservation is the publisher's whole set, so
+	/// its hint goes out in the first catalog.
+	#[test]
+	fn a_lone_hinted_track_behind_an_outer_reservation_declares_at_once() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(sent(&catalog), None, "the gate holds the catalog");
+		drop(gate);
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// An outer reservation released before anything reserved under it bounds no batch: the
+	/// lone track reserved after it may be the first of several.
+	#[test]
+	fn an_empty_outer_reservation_bounds_nothing() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		drop(catalog.reserve());
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, None, "waits for a window");
 	}
 
 	/// A batch with an unhinted track probes it before declaring, then declares the largest.

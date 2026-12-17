@@ -32,6 +32,7 @@ fn same_picture(a: &VideoConfig, b: &VideoConfig) -> bool {
 
 use crate::catalog::{self, Names, Published};
 use crate::feed::Feed;
+use crate::measure::Measured;
 use crate::{Config, Error, active, rung};
 
 /// How many source pictures' worth of probed rung entries a ladder remembers.
@@ -95,6 +96,22 @@ impl VideoState {
 		}
 	}
 
+	/// The serving source's rate, once measured. See [`Pipeline::measured`].
+	pub(crate) async fn measured(&mut self) {
+		match self {
+			Self::Waiting(_) => std::future::pending().await,
+			Self::Serving(ladder) => ladder.measured().await,
+		}
+	}
+
+	/// Fill in the serving source's measured rate. See [`Pipeline::fill`].
+	pub(crate) fn fill(&self, video: &mut Video) -> bool {
+		match self {
+			Self::Waiting(_) => false,
+			Self::Serving(ladder) => ladder.fill(video),
+		}
+	}
+
 	pub(crate) fn rung(&mut self, name: &str) -> Option<rung::Rung> {
 		match self {
 			Self::Waiting(_) => None,
@@ -144,6 +161,19 @@ pub(crate) struct Pipeline {
 	incomplete: bool,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
+	/// The source's rate where its catalog declares none.
+	rate: Rate,
+}
+
+/// What the ladder knows of its source's rate beyond what the source catalog declares.
+enum Rate {
+	/// The feed measures it from the whole groups it reads next.
+	Measuring(tokio::sync::oneshot::Receiver<Measured>),
+	/// Measured on a source picture of `size`, which a resize measures again.
+	Measured {
+		size: (Option<u32>, Option<u32>),
+		measured: Measured,
+	},
 }
 
 /// A ladder that stops serving, the transcoder cancelled included, leaves no
@@ -174,6 +204,7 @@ impl Pipeline {
 			rendition.clone(),
 			config.decoder(),
 		);
+		let rate = Rate::Measuring(feed.measure());
 
 		let mut ladder = Self {
 			source,
@@ -190,6 +221,7 @@ impl Pipeline {
 			serving: HashMap::new(),
 			incomplete: false,
 			ending: rung::Retire::channel(),
+			rate,
 		};
 
 		// `resolve` takes the source it resolves against, since `follow` calls it
@@ -292,6 +324,45 @@ impl Pipeline {
 	/// The rungs currently published, to fill the derivative catalog with.
 	pub(crate) fn rungs(&self) -> &[Published] {
 		&self.rungs
+	}
+
+	/// Resolves once the feed has measured the source's rate, for the caller to [`fill`](Self::fill)
+	/// into the latest source snapshot and follow it again. Pending while measured, so it resolves once
+	/// per source picture. The feed measures only while a rung is live, so an idle ladder never asks.
+	pub(crate) async fn measured(&mut self) {
+		let Rate::Measuring(receiver) = &mut self.rate else {
+			return std::future::pending().await;
+		};
+		// Dropped only with a feed being replaced, which asks again.
+		let Ok(measured) = receiver.await else {
+			return std::future::pending().await;
+		};
+		tracing::debug!(source = %self.name, ?measured, "measured the source rate");
+		self.rate = Rate::Measured {
+			size: (self.rendition.coded_width, self.rendition.coded_height),
+			measured,
+		};
+	}
+
+	/// Fill in what the source rendition in `video` leaves undeclared from its measured rate,
+	/// returning whether anything was. Applied to every snapshot before it is followed, so the ladder
+	/// resolves against, and the derivative lists, the same rate the snapshot after it does.
+	pub(crate) fn fill(&self, video: &mut Video) -> bool {
+		let Rate::Measured { size, measured } = &self.rate else {
+			return false;
+		};
+		let Some(config) = video.renditions.get_mut(&self.name) else {
+			return false;
+		};
+		if config.track(&self.name) != self.rendition.track(&self.name)
+			|| !catalog::same_stream(&self.rendition, config)
+			|| (config.coded_width, config.coded_height) != *size
+		{
+			return false;
+		}
+		let before = (config.bitrate, config.framerate);
+		measured.fill(config);
+		before != (config.bitrate, config.framerate)
 	}
 
 	/// The rung to serve a requested track with, or `None` if the ladder has no
@@ -406,6 +477,11 @@ impl Pipeline {
 				rendition.clone(),
 				self.config.decoder(),
 			);
+		}
+		// A new stream, or the same at a new size, sends at another rate.
+		let size = (rendition.coded_width, rendition.coded_height);
+		if rebuilt || matches!(&self.rate, Rate::Measured { size: measured, .. } if *measured != size) {
+			self.rate = Rate::Measuring(self.feed.measure());
 		}
 		self.name = name;
 		self.rendition = rendition;
@@ -544,6 +620,106 @@ mod tests {
 		let mut cursor = active.consume();
 		assert_eq!(cursor.try_next().unwrap().rendition.name(), "video/120p.5");
 		assert!(cursor.try_next().is_none());
+	}
+
+	/// A source catalog declaring no rate leaves every rung below its picture standing and their
+	/// cadence unknown. Once the feed measures one, the ladder drops the rungs at or above the measured
+	/// bitrate and encodes the rest at the measured frame rate, under fresh names; later snapshots keep
+	/// it, and a rate the source declares wins over the measure.
+	#[tokio::test]
+	async fn a_measured_rate_resolves_an_unhinted_ladder_again() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let config = Config {
+			ladder: Ladder::new([
+				Rung::new(120, moq_net::bandwidth::Rate::from_bps(300_000)),
+				Rung::new(240, moq_net::bandwidth::Rate::from_bps(3_000_000)),
+			])
+			.unwrap(),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
+			source: None,
+			..Default::default()
+		};
+		let unhinted = || {
+			let mut snapshot = Video::default();
+			let mut rendition = video(640, 360);
+			rendition.bitrate = None;
+			rendition.framerate = None;
+			snapshot.insert("video", rendition).unwrap();
+			snapshot
+		};
+		let decoders = catalog::Decoders::new(config.decoder());
+		let mut pipeline = Pipeline::new(
+			source.consume(),
+			config,
+			active::Producer::default(),
+			decoders,
+			"video".into(),
+			unhinted().renditions["video"].clone(),
+			hang::container::TIMESCALE,
+		)
+		.await
+		.unwrap();
+		let ladder = |pipeline: &Pipeline| {
+			pipeline
+				.rungs()
+				.iter()
+				.map(|published| (published.rung.name.clone(), published.entry.framerate))
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			ladder(&pipeline),
+			[("video/120p".to_string(), None), ("video/240p".to_string(), None)]
+		);
+
+		// Nothing to fill in before the feed has measured.
+		let mut snapshot = unhinted();
+		assert!(!pipeline.fill(&mut snapshot));
+
+		// Stand in for the feed: the 1.5 Mb/s 60 fps source a 3 Mb/s rung only worsens.
+		let (measure, receiver) = tokio::sync::oneshot::channel();
+		pipeline.rate = Rate::Measuring(receiver);
+		measure
+			.send(Measured {
+				bitrate: 1_500_000,
+				framerate: Some(60.0),
+			})
+			.unwrap();
+		pipeline.measured().await;
+		assert!(pipeline.fill(&mut snapshot));
+		assert_eq!(snapshot.renditions["video"].bitrate, Some(1_500_000));
+		assert!(pipeline.follow(&snapshot).await.is_none());
+		assert_eq!(ladder(&pipeline), [("video/120p.2".to_string(), Some(60.0))]);
+		let rung = &pipeline.rungs()[0].rung;
+		assert_eq!(rung.framerate, Some(moq_video::FrameRate::new(60, 1).unwrap()));
+
+		// The next unhinted snapshot fills in the same rate, so the ladder stays put.
+		let mut snapshot = unhinted();
+		assert!(pipeline.fill(&mut snapshot));
+		assert!(pipeline.follow(&snapshot).await.is_none());
+		assert_eq!(ladder(&pipeline), [("video/120p.2".to_string(), Some(60.0))]);
+
+		// A declared rate wins over the measure.
+		let mut declared = Video::default();
+		let mut rendition = video(640, 360);
+		rendition.bitrate = Some(6_000_000);
+		rendition.framerate = Some(30.0);
+		declared.insert("video", rendition).unwrap();
+		assert!(!pipeline.fill(&mut declared));
+		assert!(pipeline.follow(&declared).await.is_none());
+		assert_eq!(
+			ladder(&pipeline),
+			[
+				("video/120p.3".to_string(), Some(30.0)),
+				("video/240p.2".to_string(), Some(30.0))
+			]
+		);
 	}
 
 	/// A ladder that stops serving, because the source ended or the transcoder was cancelled,

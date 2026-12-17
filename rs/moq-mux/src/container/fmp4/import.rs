@@ -800,8 +800,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Join the broadcast's join interval, measured: an fMP4 declares no GOP.
 		let member = Some(self.catalog.join(None));
 
-		// Whatever the descriptor declared (a bitrate) is authoritative; the rest is filled by
-		// `estimate` as fragments arrive.
+		// Only what the descriptor declares (a bitrate) reaches the catalog.
 		let rendition = match kind {
 			Kind::Video => {
 				let config = self.init_video(trak, moov)?;

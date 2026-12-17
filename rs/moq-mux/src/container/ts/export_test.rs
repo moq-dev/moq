@@ -1294,12 +1294,6 @@ async fn export_decodes_where_the_source_did() {
 /// decode order) for each entry, exported as a recording.
 /// The producers stay alive with the export, so it reads the retained tracks.
 pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
 	let mut config = VideoConfig::new(H264 {
 		profile: 0x64,
 		constraints: 0,
@@ -1307,6 +1301,17 @@ pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<c
 		in_band: true,
 	});
 	config.reorder = Some(reorder);
+	export_video(config, groups).await
+}
+
+/// [`export_declared`] for a rendition declaring `config`, whose SPS declares no VUI.
+async fn export_video(config: VideoConfig, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
 	catalog
 		.modify(None)
 		.unwrap()
@@ -1372,6 +1377,57 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 			(ms(520), ms(480)),
 		]
 	);
+}
+
+/// H.264 with B-frames whose SPS declares neither a reorder depth nor a picture rate, under a
+/// catalog declaring no `reorder`, `jitter` or `framerate`, still decodes every picture at or
+/// before it is presented: the clock holds as many pictures as the level reorders at its size,
+/// and decodes each that many of its picture period early. So exports agree on every DTS
+/// whichever group they start at.
+#[tokio::test(start_paused = true)]
+async fn export_undeclared_bframes_decode_before_they_present() {
+	// I P B B in decode order, 40 ms pictures, a second in. Level 3.1 holds five 720p frames.
+	let group = |start: u64| -> Vec<u64> {
+		[0, 3, 1, 2, 6, 4, 5, 9, 7, 8]
+			.iter()
+			.map(|f| 1_000 + 40 * (start + f))
+			.collect()
+	};
+	let groups: Vec<Vec<u64>> = (0..3).map(|g| group(10 * g)).collect();
+	let groups: Vec<&[u64]> = groups.iter().map(Vec::as_slice).collect();
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: true,
+	});
+	config.coded_width = Some(1280);
+	config.coded_height = Some(720);
+	let mut timings = Vec::new();
+	for from in [0, 1] {
+		let (mut export, _keep) = export_video(config.clone(), &groups[from..]).await;
+		let bytes: Vec<u8> = drain_frames(&mut export)
+			.await
+			.iter()
+			.flat_map(|frame| frame.payload.iter().copied())
+			.collect();
+		let timing = video_pes_timing(&bytes);
+		assert_eq!(timing.len(), 10 * groups[from..].len());
+		for pair in timing.windows(2) {
+			assert!(pair[0].1 < pair[1].1, "{timing:?}");
+		}
+		for &(pts, dts) in &timing {
+			assert!(dts <= pts, "{timing:?}");
+		}
+		// Each picture decodes at its presentation slot, five pictures early.
+		let mut slots: Vec<u64> = timing.iter().map(|&(pts, _)| pts).collect();
+		slots.sort();
+		let dts: Vec<u64> = timing.iter().map(|&(_, dts)| dts).collect();
+		let want: Vec<u64> = slots.iter().map(|slot| slot - 5 * 40 * 90).collect();
+		assert_eq!(dts, want, "starting at group {from}");
+		timings.push(timing);
+	}
+	assert_eq!(timings[0][10..], timings[1][..]);
 }
 
 /// A declared rendition the catalog renames onto the PID of one it dropped decodes its first group
@@ -13928,5 +13984,89 @@ fn mpegts_catalog_matches_hang_validation() {
 		let base = moq_net::Path::new(case["base"].as_str().unwrap_or("a/pub")).unwrap();
 		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog, &base).is_ok());
 		assert_eq!(valid, case["valid"], "{case}");
+	}
+}
+
+/// A zero-delay export joining a padded multiplex sizes the AAC floor from the frames it reads, as
+/// the catalog declares no bitrate. A loud frame read in the same batch as the silence ahead of it
+/// raises the rate from the next slot laid, so every slot carrying it already has room for it:
+/// the raise rides no tables, which an older copy still queued could undo.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_aac_floor_rises_before_a_loud_frame_read_beside_silence() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(160_000);
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = Export::new(source, stream, Duration::ZERO);
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	// A silent frame and a loud one arrive together, then loud frames on time.
+	for frame in 1..60u64 {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(frame * 21))).await;
+		for at in if frame == 1 { 0..=1 } else { frame..=frame } {
+			let len = if at == 0 { 6 } else { 800 };
+			audio
+				.write(Frame {
+					decode: None,
+					timestamp: Timestamp::from_millis(60_000 + at * 21).unwrap(),
+					duration: None,
+					payload: Bytes::from(vec![0x21; len]),
+					keyframe: at + 1 == frame || at == frame && frame > 1,
+				})
+				.unwrap();
+		}
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(access_units(&out), 60 - export.dropped() as usize);
+	assert_eq!(export.dropped(), 0);
+	assert_on_time(&out);
+
+	// Each slot's packets, from one PCR to the next, and whether a loud frame's PES rides it.
+	let bytes: Vec<_> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let pcrs: Vec<usize> = pcr_positions(&bytes).into_iter().map(|(index, _)| index).collect();
+	let mut loud = false;
+	let mut carrying = std::collections::HashSet::new();
+	for (index, packet) in bytes.as_chunks::<188>().0.iter().enumerate() {
+		let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
+		if pid == 0x1fff || packet[3] & 0x10 == 0 {
+			continue;
+		}
+		let payload = match packet[3] & 0x20 {
+			0 => &packet[4..],
+			_ => &packet[5 + usize::from(packet[4])..],
+		};
+		if packet[1] & 0x40 != 0 {
+			loud = false;
+			if payload.starts_with(&[0, 0, 1]) && payload.len() > 9 {
+				let es = &payload[9 + usize::from(payload[8])..];
+				if es.len() > 6 && es[0] == 0xff && es[1] & 0xf0 == 0xf0 {
+					let len = usize::from(es[3] & 3) << 11 | usize::from(es[4]) << 3 | usize::from(es[5] >> 5);
+					loud = len > 100;
+				}
+			}
+		}
+		if loud && let Some(slot) = pcrs.iter().rposition(|&pcr| pcr <= index) {
+			carrying.insert(slot);
+		}
+	}
+	let sizes: Vec<usize> = pcrs.windows(2).map(|pair| pair[1] - pair[0]).collect();
+	let raised = *sizes.last().unwrap();
+	assert!(raised > 4, "{sizes:?}");
+	for slot in carrying.into_iter().filter(|&slot| slot < sizes.len()) {
+		assert_eq!(sizes[slot], raised, "slot {slot} of {sizes:?}");
 	}
 }

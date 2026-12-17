@@ -1195,6 +1195,23 @@ impl Schedule {
 		});
 	}
 
+	/// Pad to at least `rate` from the next slot on, and keep every copy of the tables still to
+	/// go out from putting a slower rate back in force. Unlike a rate the tables carry
+	/// ([`Self::lead`]), a raise only adds room, so it waits for no boundary. Unpadded output and
+	/// tables that end the padding stay as they are.
+	pub fn raise_rate(&mut self, rate: u64) {
+		if self.rate().is_some_and(|current| current < rate) {
+			self.set_rate(Some(rate));
+		}
+		let queued = self.units.iter_mut().filter_map(|unit| unit.tables.as_mut());
+		for carried in queued
+			.map(|program| &mut program.rate)
+			.chain(self.lead.as_mut().map(|tables| &mut tables.rate))
+		{
+			*carried = carried.map(|carried| carried.max(rate));
+		}
+	}
+
 	/// Hold the packets on `pid` to `buffer`.
 	pub fn set_buffer(&mut self, pid: u16, buffer: Buffer) {
 		let before = self.transport_buffer(pid);

@@ -13,7 +13,7 @@ use crate::catalog::Stream;
 use crate::container::ExportSource;
 use crate::container::Frame;
 use crate::container::consumer::Event;
-use crate::container::decode::{DecodeClock, Settle};
+use crate::container::decode::{Bound, DecodeClock, Settle};
 use crate::container::mkv::Error;
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
@@ -88,7 +88,8 @@ struct MkvTrack {
 	declared: Option<crate::container::declared::DeclaredClock<crate::jitter::Arrival<Frame>>>,
 	config: Option<VideoConfig>,
 	restart: u64,
-	reorder: Option<(u64, u64)>,
+	/// How the inferred clock bounds the reordering, read once the codec config is known.
+	reorder: Option<Bound>,
 	source: ExportSource,
 	pending: Option<crate::jitter::Arrival<Frame>>,
 	// When the source was subscribed: nothing it delivers reached the export before then.
@@ -243,8 +244,9 @@ impl MkvTrack {
 			}
 		}
 		let Some(config) = &self.config else { return Ok(()) };
-		let (floor, lookahead) = *self.reorder.get_or_insert_with(|| {
-			let declared = self.source.description().and_then(|description| match config.codec {
+		let bound = *self.reorder.get_or_insert_with(|| {
+			let description = self.source.description();
+			let declared = description.and_then(|description| match config.codec {
 				VideoCodec::H264(_) => {
 					crate::codec::h264::sps_reorder(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
 				}
@@ -253,25 +255,22 @@ impl MkvTrack {
 				),
 				_ => None,
 			});
-			let (floor, lookahead) = declared.map_or((0, 0), |reorder| reorder.timing(config.framerate));
-			let limit = crate::container::decode::MAX_REORDER;
-			let lookahead = lookahead
-				.max(
-					config
-						.jitter
-						.map_or(0, |jitter| (jitter.as_nanos() * 90_000 / 1_000_000_000) as u64),
-				)
-				.min(limit);
-			(floor.min(limit), lookahead)
+			let fields = description
+				.filter(|_| matches!(config.codec, VideoCodec::H264(_)))
+				.and_then(|description| {
+					crate::codec::h264::sps_interlaced(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+				})
+				.unwrap_or(false);
+			crate::codec::video::Reorder::bound(declared, fields, crate::codec::video::CatalogTiming::new(config))
 		});
 		loop {
 			let settle = match flush {
 				true => Settle::All,
 				false => self
 					.clock
-					.settle(lookahead, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
+					.settle(bound, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
 			};
-			let Some((mut arrival, dts)) = self.clock.pop(lookahead, floor, settle) else {
+			let Some((mut arrival, dts)) = self.clock.pop(bound, settle) else {
 				break;
 			};
 			if !self.finished() && !flush {

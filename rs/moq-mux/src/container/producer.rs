@@ -751,7 +751,7 @@ where
 		self
 	}
 
-	/// Claim this track's peak-hold catalog bitrate on `allocator`.
+	/// Claim this track's locally measured peak bitrate on `allocator`.
 	///
 	/// A passthrough track has no configured ceiling, so it reserves the measured
 	/// maximum instead: nothing until the first 1 s window closes, then only

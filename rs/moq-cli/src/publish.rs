@@ -746,6 +746,9 @@ async fn capture(
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
 ) -> anyhow::Result<()> {
+	// The video track reserves under the gate, so a lone hinted video declares its join interval
+	// in the first catalog.
+	let video_gate = video.is_some().then(|| gate.clone());
 	drop(gate);
 	let has_video = video.is_some();
 	// Each enabled medium publishes its own track onto the shared
@@ -761,6 +764,7 @@ async fn capture(
 			match video {
 				Some(options) => {
 					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
+					drop(video_gate);
 					let run = crate::boxed(|| driver.run());
 					let result = match grant {
 						#[cfg(all(target_os = "linux", feature = "pipewire"))]

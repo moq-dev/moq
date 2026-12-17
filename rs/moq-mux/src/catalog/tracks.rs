@@ -446,6 +446,17 @@ fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name:
 pub struct Reserved<E: CatalogExt = ()> {
 	catalog: Producer<E>,
 	interval: Option<std::time::Duration>,
+	role: Role,
+}
+
+/// Who holds a [`Reserved`].
+enum Role {
+	/// The publisher, which reserved `minted` tracks through it. One that reserves exactly one
+	/// track may be adding its tracks one at a time; one that reserves none or several bounds a
+	/// batch, whose tracks the gate opens on together.
+	Publisher { minted: std::sync::atomic::AtomicUsize },
+	/// A rendition, until its config is published.
+	Rendition,
 }
 
 impl<E: CatalogExt> Reserved<E> {
@@ -454,7 +465,15 @@ impl<E: CatalogExt> Reserved<E> {
 		Self {
 			catalog,
 			interval: None,
+			role: Role::Publisher { minted: Default::default() },
 		}
+	}
+
+	/// The rendition's own hold on the gate, released once its config is published.
+	fn rendition(&self) -> Self {
+		let mut rendition = self.clone();
+		rendition.role = Role::Rendition;
+		rendition
 	}
 
 	/// Declare the track's longest group (its GOP), which the catalog's `sync.interval`
@@ -481,7 +500,7 @@ impl<E: CatalogExt> Reserved<E> {
 	/// entry in the catalog. Sections are independent, so the same name in `video` and `audio` is
 	/// two unrelated renditions.
 	pub(crate) fn init<C: RenditionConfig<E>>(&self, name: impl Into<String>) -> crate::Result<Rendition<E, C>> {
-		Rendition::new(self.clone(), name.into())
+		Rendition::new(self.rendition(), name.into())
 	}
 
 	/// Publish a reserved video track and own its catalog rendition.
@@ -536,6 +555,9 @@ impl<E: CatalogExt> Reserved<E> {
 		crate::Error: From<C::Error>,
 	{
 		let rendition = self.init(track.name())?;
+		if let Role::Publisher { minted } = &self.role {
+			minted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
 		self.catalog
 			.media(track, container, rendition, config.into(), self.interval)
 	}
@@ -563,7 +585,11 @@ impl<E: CatalogExt> Clone for Reserved<E> {
 
 impl<E: CatalogExt> Drop for Reserved<E> {
 	fn drop(&mut self) {
-		self.catalog.release_reserver();
+		let batch = match &self.role {
+			Role::Publisher { minted } => minted.load(std::sync::atomic::Ordering::Relaxed) != 1,
+			Role::Rendition => false,
+		};
+		self.catalog.release_reserver(batch);
 	}
 }
 

@@ -58,7 +58,10 @@ moq_transcode::run(source, route.broadcast().clone(), config).await?;
 Rung sizes measure the coded frame's short side: a 1080x1920 source produces
 720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
 upscale. A same-size rung must undercut a known source bitrate or convert
-interlaced video to progressive video.
+interlaced video to progressive video. When the source catalog declares no
+bitrate or frame rate, the transcoder measures them once from the first second
+of whole groups its live decode reads, resolves the ladder again, and lists the
+measured values on the source reference. A declared value always wins.
 
 `Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,

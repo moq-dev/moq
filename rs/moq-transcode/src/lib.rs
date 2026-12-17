@@ -44,6 +44,7 @@ mod catalog;
 mod config;
 mod error;
 mod feed;
+mod measure;
 mod pipeline;
 mod rung;
 #[cfg(test)]
@@ -167,6 +168,8 @@ impl Transcoder {
 		// A move onto another source track, waiting on its timescale, with the snapshot that
 		// asked for it. A newer snapshot drops it.
 		let mut moving: Option<Moving> = None;
+		// The source snapshot last published, which a measured source rate fills in and follows again.
+		let mut latest = None;
 		// Once the catalog ends, serving rungs drain their source tracks and idle ones stop.
 		while state != State::Draining || !tasks.is_empty() {
 			tokio::select! {
@@ -183,6 +186,7 @@ impl Transcoder {
 				update = catalogs.next(), if state != State::Draining => match update {
 					Ok(Some(mut snapshot)) => {
 						let audio = derived.audio.follow(source, &snapshot.value.audio, config)?;
+						video.fill(&mut snapshot.value.video);
 						// A pending video timescale must never hold an audio snapshot back.
 						moving = None;
 						let next = if config.ladder.rungs().is_empty() && !config.audio.is_empty() {
@@ -199,6 +203,7 @@ impl Transcoder {
 						};
 						if audio || state == State::Serving {
 							derived.publish(&mut snapshot, video.rungs())?;
+							latest = Some(snapshot.clone());
 							state = State::Serving;
 						}
 						if let Some(next) = next {
@@ -237,10 +242,33 @@ impl Transcoder {
 								continue;
 							}
 							derived.publish(&mut snapshot, video.rungs())?;
+							latest = Some(snapshot);
 							state = State::Serving;
 						}
 						// Keep serving the ladder that works; the next snapshot tries again.
 						Err(err) => tracing::warn!(%err, "could not resolve the new source's timescale"),
+					}
+				},
+				// The source declared no rate and the feed has measured one: the ladder resolves
+				// again against it, and the derivative lists it for the source. Held while a move
+				// is pending, which measures its new source afresh.
+				() = video.measured(), if state == State::Serving && moving.is_none() => {
+					let Some(mut snapshot) = latest.clone() else { continue };
+					if !video.fill(&mut snapshot.value.video) {
+						continue;
+					}
+					let next = match video.follow(&snapshot.value.video).await {
+						Ok(next) => next,
+						Err(err) => {
+							tracing::warn!(%err, "could not follow the measured source rate");
+							None
+						}
+					};
+					derived.publish(&mut snapshot, video.rungs())?;
+					latest = Some(snapshot.clone());
+					if let Some(next) = next {
+						let scale = Box::pin(pipeline::timescale(source, next.track()));
+						moving = Some(Moving { next, scale, snapshot });
 					}
 				},
 				// A closed source may keep its catalog track open, so the catalog alone may never end.
@@ -1118,6 +1146,78 @@ mod tests {
 			"the subscription started a live encode"
 		);
 
+		transcoder.abort();
+	}
+
+	/// A source catalog declaring no rate gets one measured from the media a live rung already reads:
+	/// the ladder drops the rung at or above it, the rest encode at the measured frame rate, and the
+	/// derivative lists the source at the measured rate, as an HLS export reads it.
+	#[tokio::test(start_paused = true)]
+	async fn an_unhinted_source_is_measured_once_live() {
+		let mut source = source_catalog(320, 240);
+		{
+			let mut guard = source.catalog.modify(None).unwrap();
+			let rendition = guard.video.renditions.get_mut("video").unwrap();
+			rendition.bitrate = None;
+			rendition.framerate = None;
+		}
+		let pictures = frames(0, 40);
+		// One unended group: 39 frame periods are timed.
+		let bytes: u128 = pictures.iter().map(|frame| frame.payload.len() as u128).sum();
+		let bitrate = (bytes * 8 * 1_000_000_000 / (39 * u128::from(FRAME) * 1_000)) as u64;
+
+		let config = Config {
+			ladder: Ladder::new([
+				Rung::new(60, moq_net::bandwidth::Rate::from_bps(bitrate / 2)),
+				Rung::new(120, moq_net::bandwidth::Rate::from_bps(bitrate * 2)),
+			])
+			.unwrap(),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
+			source: Some(moq_net::path::Relative::new(".").unwrap()),
+			..Default::default()
+		};
+		let origin = moq_tokio::origin::spawn();
+		let output = origin
+			.route("room/transcode", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let consumer = output.broadcast().consume();
+		let transcoder = tokio::spawn(run(source.broadcast.consume(), output.broadcast().clone(), config));
+
+		// Unmeasured, the source can't rule out either rung.
+		let mut rung = subscribe(&consumer, "video/120p").await;
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+		let derived = await_catalog(&mut catalogs, |snapshot| {
+			snapshot.video.renditions.contains_key("video/60p")
+		})
+		.await;
+		assert!(derived.video.renditions.contains_key("video/120p"));
+		assert_eq!(derived.video.renditions["video"].bitrate, None);
+
+		// The rung's live demand runs the feed, which measures the group it decodes.
+		let group = media_group(&source._track, Open::Append, pictures);
+		group.finish().unwrap();
+		let derived = await_catalog(&mut catalogs, |snapshot| {
+			!snapshot.video.renditions.contains_key("video/120p")
+		})
+		.await;
+		let names: Vec<_> = derived.video.renditions.keys().map(String::as_str).collect();
+		assert_eq!(names, ["video", "video/60p.2"]);
+		assert_eq!(derived.video.renditions["video/60p.2"].framerate, Some(30.0));
+		let passthrough = &derived.video.renditions["video"];
+		assert_eq!(
+			(passthrough.bitrate, passthrough.framerate),
+			(Some(bitrate), Some(30.0))
+		);
+
+		// The retired rung's track ends, so its viewer reselects.
+		while rung.recv_group().await.is_ok_and(|group| group.is_some()) {}
 		transcoder.abort();
 	}
 

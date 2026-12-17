@@ -21,6 +21,7 @@ use moq_net::track::Position;
 use tokio::sync::broadcast;
 
 use crate::Error;
+use crate::measure::{Measure, Measured, Sample};
 
 /// How long a superseded source group stays worth decoding: long enough for its tail to
 /// arrive behind its successor's head, and no longer, since the feed is a live reader.
@@ -187,6 +188,8 @@ struct Inner<S: Source> {
 struct State<T> {
 	listeners: usize,
 	running: Option<Running<T>>,
+	/// Who asked for the source's rate, until a decode session has measured it.
+	measure: Option<tokio::sync::oneshot::Sender<Measured>>,
 }
 
 struct Running<T> {
@@ -205,9 +208,19 @@ impl<S: Source> Feed<S> {
 				state: Mutex::new(State {
 					listeners: 0,
 					running: None,
+					measure: None,
 				}),
 			}),
 		}
+	}
+
+	/// The source's rate, measured once from the whole groups a decode session reads next.
+	///
+	/// Rides the decode rungs already demand, so an idle source is never read to measure it.
+	pub(crate) fn measure(&self) -> tokio::sync::oneshot::Receiver<Measured> {
+		let (sender, receiver) = tokio::sync::oneshot::channel();
+		self.inner.state.lock().unwrap().measure = Some(sender);
+		receiver
 	}
 
 	/// Observe attachment synchronously, before the spawned decoder task gets to run.
@@ -339,6 +352,7 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 
 	let mut skips = Skips::default();
 	let mut join = None;
+	let mut measure = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
@@ -375,11 +389,25 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 		skips.arrived(group.start, &subscriber, sender);
 		let _ = sender.send(Item::Group(group.start));
 
+		// Measured from the next group read in full once someone asks.
+		if measure.is_none() && inner.state.lock().unwrap().measure.is_some() {
+			measure = Some(Measure::default());
+		}
+
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group::<S>(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await {
-			Ok(true) => Item::End(group.end()),
-			Ok(false) => Item::Lost,
+		let decoded = decode_group::<S>(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await;
+		if let Ok(Some(sample)) = decoded.as_ref()
+			&& let Some(measured) = measure.as_mut().and_then(|measure| measure.add(sample))
+		{
+			measure = None;
+			if let Some(asked) = inner.state.lock().unwrap().measure.take() {
+				let _ = asked.send(measured);
+			}
+		}
+		let item = match decoded {
+			Ok(Some(_)) => Item::End(group.end()),
+			Ok(None) => Item::Lost,
 			// A corrupt packet costs its own group, not every rung's track: each group decodes
 			// from its own keyframe, so the next one starts clean on a fresh decoder. Closed
 			// before that one opens, so a reset never needs a second hardware session.
@@ -449,8 +477,8 @@ impl Skips {
 	}
 }
 
-/// Decode one source group into the channel. Returns whether
-/// the group arrived whole; a read that failed loses it, leaving the decoder empty for the next.
+/// Decode one source group into the channel. Returns its frames' times and sizes if the group
+/// arrived whole; a read that failed loses it, leaving the decoder empty for the next.
 ///
 /// An error is the decoder's or the container's, after which the decoder may hold anything.
 async fn decode_group<S: Source>(
@@ -461,8 +489,9 @@ async fn decode_group<S: Source>(
 	skips: &mut Skips,
 	subscriber: &Groups,
 	sender: &broadcast::Sender<Item<S::Frame>>,
-) -> Result<bool, Error> {
+) -> Result<Option<Sample>, Error> {
 	let mut first = true;
+	let mut sample = Sample::default();
 	let complete = loop {
 		let catching_up = Position::new(group.start, group.index()) <= edge;
 		let read = group.read_frame().await;
@@ -481,6 +510,7 @@ async fn decode_group<S: Source>(
 			// Legacy has no keyframe bit. The first picture of a group is always a keyframe.
 			frame.keyframe |= first;
 			first = false;
+			sample.frame(frame.timestamp, frame.payload.len());
 			S::decode(decoder, frame, catching_up, sender).await?;
 		}
 	};
@@ -490,11 +520,13 @@ async fn decode_group<S: Source>(
 			.zip(group.timescale())
 			.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
 			.transpose()?;
+		sample.end(end);
 		S::boundary(decoder, end, sender).await?;
+		Ok(Some(sample))
 	} else {
 		S::lost(decoder).await?;
+		Ok(None)
 	}
-	Ok(complete)
 }
 
 #[cfg(test)]
@@ -572,7 +604,7 @@ mod tests {
 		assert!(futures::poll!(&mut decoding).is_pending());
 		extend(&mut writer, rest);
 		writer.finish().unwrap();
-		assert!(decoding.await.unwrap());
+		assert!(decoding.await.unwrap().is_some());
 		for index in 0..5 {
 			let Item::Frame { ready, .. } = receiver.try_recv().unwrap() else {
 				panic!("expected picture")
@@ -685,6 +717,35 @@ mod tests {
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(250 * FRAME + 1..300 * FRAME));
 		open.finish().unwrap();
 		assert_eq!(next_seen(&mut listener).await, Seen::End(None));
+	}
+
+	/// Asked for the source's rate, the feed measures it once from the whole groups it reads,
+	/// without a subscription of its own: here one group, unended and longer than a second.
+	#[tokio::test]
+	async fn the_feed_measures_the_source_rate_once() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let track = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let feed = feed(&source);
+		let mut measured = feed.measure();
+		let mut listener = feed.listen();
+
+		let pictures = frames(0, 40);
+		let bytes: usize = pictures.iter().map(|frame| frame.payload.len()).sum();
+		let group = media_group(&track, Open::Append, pictures);
+		group.finish().unwrap();
+		assert_eq!(read_group(&mut listener).await, (0, 40, true));
+
+		// 39 frame periods are timed, the last frame's own being unknown.
+		let nanos = 39 * u128::from(FRAME) * 1_000;
+		assert_eq!(
+			measured.try_recv().unwrap(),
+			Measured {
+				bitrate: (bytes as u128 * 8 * 1_000_000_000 / nanos) as u64,
+				framerate: Some(30.0),
+			}
+		);
 	}
 
 	/// A source packet that fails to decode costs its own group: every listener hears it lost,
