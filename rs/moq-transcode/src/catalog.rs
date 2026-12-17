@@ -20,16 +20,33 @@ pub(crate) struct Resolved {
 	/// The output resolution, derived from the source aspect ratio.
 	pub size: moq_video::Size,
 	pub bitrate: moq_net::bandwidth::Rate,
+	/// The source's frame rate, as declared or measured, which the catalog entry advertises.
 	pub framerate: Option<moq_video::FrameRate>,
 }
 
 impl Resolved {
-	/// Whether `other` resolves to exactly this picture, whatever it is named.
+	/// Whether `other` encodes exactly this picture, whatever it is named.
+	///
+	/// Compares the rate the encoder runs at rather than the advertised one: learning that a source
+	/// runs at the rate an unknown one was already encoded at changes the catalog entry, not the
+	/// track, so the rung keeps its name, encoder, and meter.
 	pub fn same_shape(&self, other: &Self) -> bool {
 		self.short_side == other.short_side
 			&& self.size == other.size
 			&& self.bitrate == other.bitrate
-			&& self.framerate == other.framerate
+			&& self.encode_rate() == other.encode_rate()
+	}
+
+	/// The frame rate the rung's encoder runs at: the source's, or 30 fps when it is unknown.
+	/// Shared by the probe, the serving encoder, and [`Self::same_shape`].
+	pub fn encode_rate(&self) -> moq_video::FrameRate {
+		self.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap())
+	}
+
+	/// Advertise this rung's frame rate on `entry`, which may have been probed or carried from an
+	/// incarnation that did not know it yet.
+	pub fn advertise(&self, entry: &mut VideoConfig) {
+		entry.framerate = self.framerate.map(moq_video::FrameRate::as_f64);
 	}
 }
 
@@ -348,15 +365,14 @@ pub(crate) async fn rung_entry(
 	source: &VideoConfig,
 	transcode: &crate::Config,
 ) -> Result<VideoConfig, Error> {
-	let encode_rate = rung.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
-	let mut config = transcode.encoder(rung.size, encode_rate);
+	let mut config = transcode.encoder(rung.size, rung.encode_rate());
 	config.bitrate = Some(rung.bitrate);
 
 	// The probe opens a session like any rung encoder, on the one the budget keeps for probes.
 	let session = transcode.sessions.probe().await;
 	let (entry, _session) = crate::config::opening(session, async move { config.probe().await }).await;
 	let mut entry = entry?;
-	entry.framerate = rung.framerate.map(moq_video::FrameRate::as_f64);
+	rung.advertise(&mut entry);
 	// A property of the source rather than the ladder: every rung shows the same picture.
 	entry.optimize_for_latency = source.optimize_for_latency;
 	Ok(entry)

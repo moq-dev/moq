@@ -1,11 +1,14 @@
-//! A one-shot measure of a source rendition's bitrate and frame rate, for a source catalog that
-//! declares neither.
+//! A one-shot measure of a source rendition's frame rate, for a source catalog that declares none.
 //!
-//! A catalog lists only what its publisher declares. One that declares no rate leaves the ladder
-//! nothing to undercut and no cadence to encode at, and leaves an HLS export nothing to list the
-//! source at. The [shared feed](crate::feed) already reads the source's media while any rung is
-//! live, so it times the whole groups it reads until a second of media has passed and reports once.
-//! A declared value always wins over a measured one.
+//! A catalog lists only what its publisher declares. One that declares no frame rate leaves the
+//! rungs no cadence to encode at, and leaves the derivative nothing to list the source at. The
+//! [shared feed](crate::feed) already reads the source's media while any rung is live, so it times
+//! the whole groups it reads until a second of media has passed and reports once. A declared value
+//! always wins over a measured one.
+//!
+//! The bitrate is not measured. A source's opening seconds (a static slate, a fade in) can average
+//! far below what it sends later, and a ladder sized against that would drop rungs for good; an
+//! unknown bitrate keeps every rung below the source picture instead.
 
 use hang::catalog::VideoConfig;
 
@@ -35,8 +38,6 @@ const TOLERANCE: f64 = 0.0005;
 /// A source's measured rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measured {
-	/// Bits per second, averaged over the measured groups.
-	pub bitrate: u64,
 	/// Frames per second, when the cadence is a standard rate.
 	pub framerate: Option<f64>,
 }
@@ -44,7 +45,6 @@ pub(crate) struct Measured {
 impl Measured {
 	/// Fill in what `config` leaves undeclared.
 	pub(crate) fn fill(&self, config: &mut VideoConfig) {
-		config.bitrate.get_or_insert(self.bitrate);
 		if config.framerate.is_none() {
 			config.framerate = self.framerate;
 		}
@@ -57,7 +57,6 @@ pub(crate) struct Sample {
 	/// The earliest and latest presentation time read.
 	span: Option<(u128, u128)>,
 	frames: u64,
-	bytes: u64,
 	/// A frame without a time, such as a scale-less source's, times nothing.
 	untimed: bool,
 	/// Where the group's content ends, when it said.
@@ -65,15 +64,14 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
-	/// Count a frame of `bytes` presented at `timestamp`.
-	pub(crate) fn frame(&mut self, timestamp: moq_net::Timestamp, bytes: usize) {
+	/// Count a frame presented at `timestamp`.
+	pub(crate) fn frame(&mut self, timestamp: moq_net::Timestamp) {
 		let Ok(at) = timestamp.as_nanos() else {
 			self.untimed = true;
 			return;
 		};
 		self.span = Some(self.span.map_or((at, at), |(low, high)| (low.min(at), high.max(at))));
 		self.frames += 1;
-		self.bytes = self.bytes.saturating_add(bytes as u64);
 	}
 
 	/// The group ended whole, at `end` when it said.
@@ -85,7 +83,6 @@ impl Sample {
 /// Whole groups summed until they cover [`WINDOW`].
 #[derive(Default)]
 pub(crate) struct Measure {
-	bytes: u64,
 	/// Frame periods covered: a group's frames up to its stated end, or one fewer without one.
 	periods: u64,
 	nanos: u128,
@@ -103,16 +100,12 @@ impl Measure {
 		if periods == 0 || nanos == 0 {
 			return None;
 		}
-		self.bytes = self.bytes.saturating_add(sample.bytes);
 		self.periods += periods;
 		self.nanos += nanos;
 		if self.nanos < WINDOW {
 			return None;
 		}
 
-		// The bytes cover one period more than were timed when a group did not say where it ends,
-		// which overstates the bitrate by a frame per group, as `moq-mux` did.
-		let bitrate = u128::from(self.bytes) * 8 * 1_000_000_000 / self.nanos;
 		let measured = self.periods as f64 * 1e9 / self.nanos as f64;
 		let framerate = FRAMERATES
 			.into_iter()
@@ -120,10 +113,7 @@ impl Measure {
 			.filter(|(_, error)| *error <= TOLERANCE)
 			.min_by(|a, b| a.1.total_cmp(&b.1))
 			.map(|(rate, _)| rate);
-		Some(Measured {
-			bitrate: u64::try_from(bitrate).unwrap_or(u64::MAX),
-			framerate,
-		})
+		Some(Measured { framerate })
 	}
 }
 
@@ -131,62 +121,55 @@ impl Measure {
 mod tests {
 	use super::*;
 
-	/// A group of `frames` frames of `bytes` each, every `period` microseconds from `first`.
-	fn group(first: u64, frames: u64, period: u64, bytes: usize, end: bool) -> Sample {
+	/// A group of `frames` frames every `period` microseconds from `first`.
+	fn group(first: u64, frames: u64, period: u64, end: bool) -> Sample {
 		let mut sample = Sample::default();
 		for index in 0..frames {
-			sample.frame(moq_net::Timestamp::from_micros(first + index * period).unwrap(), bytes);
+			sample.frame(moq_net::Timestamp::from_micros(first + index * period).unwrap());
 		}
 		sample.end(end.then(|| moq_net::Timestamp::from_micros(first + frames * period).unwrap()));
 		sample
 	}
 
-	/// A 60 fps source at 1.5 Mb/s, in half-second groups: nothing until a second is covered.
+	/// A 60 fps source in half-second groups: nothing until a second is covered.
 	#[test]
 	fn reports_once_a_second_is_covered() {
 		let mut measure = Measure::default();
-		// 3,125 bytes a frame at 60 fps is 1.5 Mb/s.
-		assert_eq!(measure.add(&group(0, 30, 16_667, 3_125, true)), None);
-		let measured = measure.add(&group(500_010, 30, 16_667, 3_125, true)).unwrap();
+		assert_eq!(measure.add(&group(0, 30, 16_667, true)), None);
+		let measured = measure.add(&group(500_010, 30, 16_667, true)).unwrap();
 		assert_eq!(measured.framerate, Some(60.0));
-		assert!(measured.bitrate.abs_diff(1_500_000) < 1_000, "{}", measured.bitrate);
 	}
 
 	/// A group without a stated end times one period fewer than it holds.
 	#[test]
 	fn an_unended_group_times_its_frame_periods() {
 		let mut measure = Measure::default();
-		let measured = measure.add(&group(0, 61, 33_333, 1_000, false)).unwrap();
+		let measured = measure.add(&group(0, 61, 33_333, false)).unwrap();
 		assert_eq!(measured.framerate, Some(30.0));
 
 		let mut measure = Measure::default();
-		let measured = measure.add(&group(0, 61, 33_367, 1_000, false)).unwrap();
+		let measured = measure.add(&group(0, 61, 33_367, false)).unwrap();
 		assert_eq!(measured.framerate, Some(30_000.0 / 1001.0));
 	}
 
-	/// A cadence that is no standard rate reports a bitrate alone, and frames without a time
-	/// measure nothing.
+	/// A cadence that is no standard rate reports none, and frames without a time measure nothing.
 	#[test]
 	fn an_odd_cadence_or_no_time_reports_no_rate() {
 		let mut measure = Measure::default();
-		let measured = measure.add(&group(0, 40, 27_000, 1_000, true)).unwrap();
+		let measured = measure.add(&group(0, 40, 27_000, true)).unwrap();
 		assert_eq!(measured.framerate, None);
-		assert!(measured.bitrate > 0);
 
 		let mut untimed = Sample::default();
-		untimed.frame(moq_net::Timestamp::unscaled(0), 1_000);
-		untimed.frame(moq_net::Timestamp::unscaled(2_000_000), 1_000);
+		untimed.frame(moq_net::Timestamp::unscaled(0));
+		untimed.frame(moq_net::Timestamp::unscaled(2_000_000));
 		assert_eq!(Measure::default().add(&untimed), None);
 		assert_eq!(Measure::default().add(&Sample::default()), None);
 	}
 
-	/// What a publisher declares stays; only what it left out is measured.
+	/// What a publisher declares stays; only what it left out is measured, and never a bitrate.
 	#[test]
 	fn a_declared_rate_wins() {
-		let measured = Measured {
-			bitrate: 1_500_000,
-			framerate: Some(60.0),
-		};
+		let measured = Measured { framerate: Some(60.0) };
 		let mut config = VideoConfig::new(hang::catalog::H264 {
 			in_band: true,
 			profile: 0x64,
@@ -194,11 +177,10 @@ mod tests {
 			level: 40,
 		});
 		measured.fill(&mut config);
-		assert_eq!((config.bitrate, config.framerate), (Some(1_500_000), Some(60.0)));
+		assert_eq!((config.bitrate, config.framerate), (None, Some(60.0)));
 
-		config.bitrate = Some(6_000_000);
 		config.framerate = Some(30.0);
 		measured.fill(&mut config);
-		assert_eq!((config.bitrate, config.framerate), (Some(6_000_000), Some(30.0)));
+		assert_eq!(config.framerate, Some(30.0));
 	}
 }

@@ -86,7 +86,7 @@ impl Retire {
 	}
 
 	/// Whether it has fired.
-	fn is_fired(&self) -> bool {
+	pub(crate) fn is_fired(&self) -> bool {
 		*self.0.borrow()
 	}
 }
@@ -199,12 +199,10 @@ impl Rung {
 		Result<moq_video::encode::Sink, Error>,
 		Option<tokio::sync::OwnedSemaphorePermit>,
 	) {
-		let framerate = self
+		let mut config = self
 			.media
-			.info
-			.framerate
-			.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
-		let mut config = self.media.transcode.encoder(self.media.info.size, framerate);
+			.transcode
+			.encoder(self.media.info.size, self.media.info.encode_rate());
 		config.bitrate = Some(self.media.info.bitrate);
 		config.color = Some(color);
 		// Every source group boundary is a cut; the join is only a backstop

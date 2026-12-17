@@ -168,7 +168,7 @@ impl Transcoder {
 		// A move onto another source track, waiting on its timescale, with the snapshot that
 		// asked for it. A newer snapshot drops it.
 		let mut moving: Option<Moving> = None;
-		// The source snapshot last published, which a measured source rate fills in and follows again.
+		// The source snapshot last published, which a measured frame rate fills in and follows again.
 		let mut latest = None;
 		// Once the catalog ends, serving rungs drain their source tracks and idle ones stop.
 		while state != State::Draining || !tasks.is_empty() {
@@ -249,9 +249,10 @@ impl Transcoder {
 						Err(err) => tracing::warn!(%err, "could not resolve the new source's timescale"),
 					}
 				},
-				// The source declared no rate and the feed has measured one: the ladder resolves
-				// again against it, and the derivative lists it for the source. Held while a move
-				// is pending, which measures its new source afresh.
+				// The source declared no frame rate and the feed has measured one: the ladder
+				// resolves again against it, and the derivative lists it for the source and its
+				// rungs. Rungs already encoding at it keep their tracks. Held while a move is
+				// pending, which measures its new source afresh.
 				() = video.measured(), if state == State::Serving && moving.is_none() => {
 					let Some(mut snapshot) = latest.clone() else { continue };
 					if !video.fill(&mut snapshot.value.video) {
@@ -260,7 +261,7 @@ impl Transcoder {
 					let next = match video.follow(&snapshot.value.video).await {
 						Ok(next) => next,
 						Err(err) => {
-							tracing::warn!(%err, "could not follow the measured source rate");
+							tracing::warn!(%err, "could not follow the measured source frame rate");
 							None
 						}
 					};
@@ -1149,11 +1150,12 @@ mod tests {
 		transcoder.abort();
 	}
 
-	/// A source catalog declaring no rate gets one measured from the media a live rung already reads:
-	/// the ladder drops the rung at or above it, the rest encode at the measured frame rate, and the
-	/// derivative lists the source at the measured rate, as an HLS export reads it.
+	/// A source catalog declaring no frame rate gets one measured from the media a live rung already
+	/// reads. A 30 fps source confirms the rate the rungs already encode at, so the derivative lists it
+	/// on the source and every rung while a viewer keeps playing the track it chose, under its name.
+	/// No bitrate is measured: the opening slate here sends far less than either rung, and both stay.
 	#[tokio::test(start_paused = true)]
-	async fn an_unhinted_source_is_measured_once_live() {
+	async fn a_measured_frame_rate_keeps_the_playing_rung() {
 		let mut source = source_catalog(320, 240);
 		{
 			let mut guard = source.catalog.modify(None).unwrap();
@@ -1161,15 +1163,15 @@ mod tests {
 			rendition.bitrate = None;
 			rendition.framerate = None;
 		}
-		let pictures = frames(0, 40);
-		// One unended group: 39 frame periods are timed.
-		let bytes: u128 = pictures.iter().map(|frame| frame.payload.len() as u128).sum();
-		let bitrate = (bytes * 8 * 1_000_000_000 / (39 * u128::from(FRAME) * 1_000)) as u64;
+		let slate = frames(0, 40);
+		// What the slate sends over its 39 timed frame periods, which every rung exceeds.
+		let bytes: u128 = slate.iter().map(|frame| frame.payload.len() as u128).sum();
+		let sent = (bytes * 8 * 1_000_000_000 / (39 * u128::from(FRAME) * 1_000)) as u64;
 
 		let config = Config {
 			ladder: Ladder::new([
-				Rung::new(60, moq_net::bandwidth::Rate::from_bps(bitrate / 2)),
-				Rung::new(120, moq_net::bandwidth::Rate::from_bps(bitrate * 2)),
+				Rung::new(60, moq_net::bandwidth::Rate::from_bps(sent * 2)),
+				Rung::new(120, moq_net::bandwidth::Rate::from_bps(sent * 4)),
 			])
 			.unwrap(),
 			encoder: crate::Encoder {
@@ -1190,34 +1192,46 @@ mod tests {
 		let consumer = output.broadcast().consume();
 		let transcoder = tokio::spawn(run(source.broadcast.consume(), output.broadcast().clone(), config));
 
-		// Unmeasured, the source can't rule out either rung.
 		let mut rung = subscribe(&consumer, "video/120p").await;
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 		let derived = await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/60p")
 		})
 		.await;
-		assert!(derived.video.renditions.contains_key("video/120p"));
-		assert_eq!(derived.video.renditions["video"].bitrate, None);
+		assert_eq!(derived.video.renditions["video/120p"].framerate, None);
 
 		// The rung's live demand runs the feed, which measures the group it decodes.
-		let group = media_group(&source._track, Open::Append, pictures);
+		let group = media_group(&source._track, Open::Append, slate);
 		group.finish().unwrap();
 		let derived = await_catalog(&mut catalogs, |snapshot| {
-			!snapshot.video.renditions.contains_key("video/120p")
+			snapshot.video.renditions["video"].framerate.is_some()
 		})
 		.await;
 		let names: Vec<_> = derived.video.renditions.keys().map(String::as_str).collect();
-		assert_eq!(names, ["video", "video/60p.2"]);
-		assert_eq!(derived.video.renditions["video/60p.2"].framerate, Some(30.0));
-		let passthrough = &derived.video.renditions["video"];
 		assert_eq!(
-			(passthrough.bitrate, passthrough.framerate),
-			(Some(bitrate), Some(30.0))
+			names,
+			["video", "video/120p", "video/60p"],
+			"a rung was renamed or dropped"
+		);
+		for rendition in derived.video.renditions.values() {
+			assert_eq!(rendition.framerate, Some(30.0));
+		}
+		assert_eq!(
+			derived.video.renditions["video"].bitrate, None,
+			"a bitrate was measured"
 		);
 
-		// The retired rung's track ends, so its viewer reselects.
-		while rung.recv_group().await.is_ok_and(|group| group.is_some()) {}
+		// The viewer reads the group it was on whole, and the next one on the same track.
+		let mut first = rung.recv_group().await.unwrap().expect("the first group");
+		let mut count = 0;
+		while first.read_frame().await.unwrap().is_some() {
+			count += 1;
+		}
+		assert_eq!(count, 40);
+		let group = media_group(&source._track, Open::Append, frames(40, 5));
+		group.finish().unwrap();
+		let next = rung.recv_group().await.unwrap().expect("the track ended");
+		assert_eq!(next.start, 40 * FRAME);
 		transcoder.abort();
 	}
 

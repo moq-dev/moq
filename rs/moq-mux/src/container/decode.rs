@@ -202,6 +202,11 @@ impl<T> DecodeClock<T> {
 		}
 	}
 
+	/// The frame held longest, the next in decode order.
+	pub(crate) fn front(&self) -> Option<&T> {
+		self.held.front().map(|(item, ..)| item)
+	}
+
 	/// How many frames are held.
 	#[cfg(test)]
 	pub(crate) fn len(&self) -> usize {

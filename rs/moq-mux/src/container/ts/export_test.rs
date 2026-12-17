@@ -6309,6 +6309,8 @@ struct Interleave {
 	audio_group: u64,
 	/// The paused clock's instant at media time zero, set by the first [`Self::at`].
 	start: Option<kio::clock::Instant>,
+	/// Added to every timestamp, in microseconds.
+	offset: u64,
 }
 
 impl Interleave {
@@ -6366,6 +6368,7 @@ impl Interleave {
 			audio_index: 0,
 			audio_group: AUDIO_GROUP,
 			start: None,
+			offset: 0,
 		}
 	}
 
@@ -6414,7 +6417,7 @@ impl Interleave {
 		let index = self.audio_index;
 		self.audio
 			.write(Frame {
-				timestamp: Timestamp::from_micros(index * AUDIO_US).unwrap(),
+				timestamp: Timestamp::from_micros(self.offset + index * AUDIO_US).unwrap(),
 				decode: None,
 				duration: None,
 				payload: Bytes::from_iter((0..180u16).map(|i| (i ^ index as u16) as u8)),
@@ -6606,6 +6609,87 @@ async fn zero_delay_keeps_arrival_order() {
 		!in_decode_order(&decode),
 		"video should have led the audio that arrived after it"
 	);
+}
+
+/// A live join at zero or a short delay of 720p H.264 High at level 3.1 with B-frames, whose SPS and catalog
+/// declare no reordering or timing, beside AAC: the decode clock holds the first keyframe until
+/// the level's five pictures follow it, and the audio released meanwhile waits for it rather than
+/// being discarded as leading video it does not lead. Every AAC frame from the keyframe on goes
+/// out, and every picture still decodes at or before it is presented.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
+	for delay in [Duration::ZERO, Duration::from_millis(100)] {
+		untimed_keyframe_held_for_reordering(delay).await;
+	}
+}
+
+async fn untimed_keyframe_held_for_reordering(delay: Duration) {
+	let mut rig = Interleave::new().await;
+	// A minute in, so the first pictures can decode the reordering ahead of their presentation.
+	rig.offset = 60_000_000;
+	let config = |catalog: &mut crate::catalog::Producer| {
+		let mut snapshot = catalog.modify(None).unwrap();
+		let video = snapshot.video.renditions.values_mut().next().unwrap();
+		video.codec = H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		}
+		.into();
+		video.coded_width = Some(1280);
+		video.coded_height = Some(720);
+	};
+	config(&mut rig._catalog);
+	let mut export = rig.export(delay).await;
+	// I P B B ... in decode order, a GOP of 15, each presented a frame after it arrives.
+	const ORDER: [u64; 15] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 13];
+	let mut out = Vec::new();
+	for tick in 0..TICKS / 2 {
+		rig.at(tick * VIDEO_US).await;
+		let (gop, index) = (tick / GOP, tick % GOP);
+		let keyframe = index == 0;
+		let slice = if keyframe {
+			vec![0x65u8; 3_000]
+		} else {
+			vec![0x41u8; 400]
+		};
+		rig.video
+			.write(Frame {
+				timestamp: Timestamp::from_micros(rig.offset + (gop * GOP + ORDER[index as usize] + 1) * VIDEO_US)
+					.unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[&slice]),
+				keyframe,
+			})
+			.unwrap();
+		out.extend(poll_frames(&mut export));
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	rig.finish();
+	out.extend(drain_frames(&mut export).await);
+
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let video = video_pes_timing(&bytes);
+	assert_eq!(video.len() as u64, TICKS / 2, "{delay:?}");
+	for pair in video.windows(2) {
+		assert!(pair[0].1 < pair[1].1, "{video:?}");
+	}
+	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
+	// The audio from the first keyframe's presentation on.
+	let kept = (0..rig.audio_index)
+		.filter(|index| index * AUDIO_US >= VIDEO_US)
+		.count();
+	assert_eq!(
+		access_units(&out) - video.len(),
+		kept,
+		"{delay:?}: {} dropped",
+		export.dropped()
+	);
+	if !delay.is_zero() {
+		assert_on_time(&out);
+	}
 }
 
 /// Two exporters that see the same frames arrive with different skew, every frame inside

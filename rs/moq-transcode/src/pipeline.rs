@@ -161,11 +161,11 @@ pub(crate) struct Pipeline {
 	incomplete: bool,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
-	/// The source's rate where its catalog declares none.
+	/// The source's frame rate where its catalog declares none.
 	rate: Rate,
 }
 
-/// What the ladder knows of its source's rate beyond what the source catalog declares.
+/// What the ladder knows of its source's frame rate beyond what the source catalog declares.
 enum Rate {
 	/// The feed measures it from the whole groups it reads next.
 	Measuring(tokio::sync::oneshot::Receiver<Measured>),
@@ -273,6 +273,7 @@ impl Pipeline {
 					// Belongs to the source rather than the ladder, so it tracks the
 					// source even on a rung that skipped the probe.
 					entry.optimize_for_latency = source.optimize_for_latency;
+					rung.advertise(&mut entry);
 					entry
 				}
 				None => match self.probe(&rung, source).await {
@@ -318,6 +319,7 @@ impl Pipeline {
 		};
 		// Belongs to the source rather than the probe, like on a carried rung.
 		entry.optimize_for_latency = source.optimize_for_latency;
+		rung.advertise(&mut entry);
 		Ok(entry)
 	}
 
@@ -326,7 +328,7 @@ impl Pipeline {
 		&self.rungs
 	}
 
-	/// Resolves once the feed has measured the source's rate, for the caller to [`fill`](Self::fill)
+	/// Resolves once the feed has measured the source's frame rate, for the caller to [`fill`](Self::fill)
 	/// into the latest source snapshot and follow it again. Pending while measured, so it resolves once
 	/// per source picture. The feed measures only while a rung is live, so an idle ladder never asks.
 	pub(crate) async fn measured(&mut self) {
@@ -344,8 +346,8 @@ impl Pipeline {
 		};
 	}
 
-	/// Fill in what the source rendition in `video` leaves undeclared from its measured rate,
-	/// returning whether anything was. Applied to every snapshot before it is followed, so the ladder
+	/// Fill in the frame rate the source rendition in `video` leaves undeclared from the measured one,
+	/// returning whether it was. Applied to every snapshot before it is followed, so the ladder
 	/// resolves against, and the derivative lists, the same rate the snapshot after it does.
 	pub(crate) fn fill(&self, video: &mut Video) -> bool {
 		let Rate::Measured { size, measured } = &self.rate else {
@@ -360,9 +362,9 @@ impl Pipeline {
 		{
 			return false;
 		}
-		let before = (config.bitrate, config.framerate);
+		let before = config.framerate;
 		measured.fill(config);
-		before != (config.bitrate, config.framerate)
+		before != config.framerate
 	}
 
 	/// The rung to serve a requested track with, or `None` if the ladder has no
@@ -478,7 +480,7 @@ impl Pipeline {
 				self.config.decoder(),
 			);
 		}
-		// A new stream, or the same at a new size, sends at another rate.
+		// A new stream, or the same at a new size, may run at another rate.
 		let size = (rendition.coded_width, rendition.coded_height);
 		if rebuilt || matches!(&self.rate, Rate::Measured { size: measured, .. } if *measured != size) {
 			self.rate = Rate::Measuring(self.feed.measure());
@@ -492,9 +494,11 @@ impl Pipeline {
 		// room for, and a height it kept at a picture it is no longer serving,
 		// whose replacement is a fresh name. Either way the track ends, so a
 		// subscriber reselects the way it would on any other rendition change.
+		// A carried rung keeps its name, and only a carried rung has it, even when
+		// its advertised frame rate moved.
 		let mut retired = Vec::new();
 		for published in &self.rungs {
-			if rungs.iter().any(|other| other.rung == published.rung) {
+			if rungs.iter().any(|other| other.rung.name == published.rung.name) {
 				continue;
 			}
 			if let Some(retired) = self.serving.remove(&published.rung.name) {
@@ -622,12 +626,12 @@ mod tests {
 		assert!(cursor.try_next().is_none());
 	}
 
-	/// A source catalog declaring no rate leaves every rung below its picture standing and their
-	/// cadence unknown. Once the feed measures one, the ladder drops the rungs at or above the measured
-	/// bitrate and encodes the rest at the measured frame rate, under fresh names; later snapshots keep
-	/// it, and a rate the source declares wins over the measure.
+	/// A source catalog declaring no frame rate leaves its rungs encoding at 30 fps. A measured 30 fps
+	/// confirms that, so every rung keeps its name, track, and meter, and only advertises the rate. A
+	/// rate the encoders don't run at is a new encode under fresh names, and a declared value wins
+	/// over the measure. Only a declared bitrate drops rungs, never an unknown one.
 	#[tokio::test]
-	async fn a_measured_rate_resolves_an_unhinted_ladder_again() {
+	async fn a_measured_frame_rate_renames_only_a_new_encode() {
 		let source = moq_net::broadcast::Info::default().produce();
 		let config = Config {
 			ladder: Ladder::new([
@@ -646,22 +650,23 @@ mod tests {
 			source: None,
 			..Default::default()
 		};
-		let unhinted = || {
+		let snapshot = |bitrate: Option<u64>, framerate: Option<f64>| {
 			let mut snapshot = Video::default();
 			let mut rendition = video(640, 360);
-			rendition.bitrate = None;
-			rendition.framerate = None;
+			rendition.bitrate = bitrate;
+			rendition.framerate = framerate;
 			snapshot.insert("video", rendition).unwrap();
 			snapshot
 		};
+		let active = active::Producer::default();
 		let decoders = catalog::Decoders::new(config.decoder());
 		let mut pipeline = Pipeline::new(
 			source.consume(),
 			config,
-			active::Producer::default(),
+			active.clone(),
 			decoders,
 			"video".into(),
-			unhinted().renditions["video"].clone(),
+			snapshot(None, None).renditions["video"].clone(),
 			hang::container::TIMESCALE,
 		)
 		.await
@@ -673,53 +678,44 @@ mod tests {
 				.map(|published| (published.rung.name.clone(), published.entry.framerate))
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(
-			ladder(&pipeline),
-			[("video/120p".to_string(), None), ("video/240p".to_string(), None)]
-		);
+		let named = |names: [&str; 2], framerate| names.map(|name| (name.to_string(), framerate));
+		assert_eq!(ladder(&pipeline), named(["video/120p", "video/240p"], None));
+		let mut cursor = active.consume();
+		while cursor.try_next().is_some() {}
+		let serving = pipeline.rung("video/120p").unwrap().retire;
 
 		// Nothing to fill in before the feed has measured.
-		let mut snapshot = unhinted();
-		assert!(!pipeline.fill(&mut snapshot));
+		let mut unhinted = snapshot(None, None);
+		assert!(!pipeline.fill(&mut unhinted));
 
-		// Stand in for the feed: the 1.5 Mb/s 60 fps source a 3 Mb/s rung only worsens.
+		// Stand in for the feed, measuring the 30 fps the rungs already encode at.
 		let (measure, receiver) = tokio::sync::oneshot::channel();
 		pipeline.rate = Rate::Measuring(receiver);
-		measure
-			.send(Measured {
-				bitrate: 1_500_000,
-				framerate: Some(60.0),
-			})
-			.unwrap();
+		measure.send(Measured { framerate: Some(30.0) }).unwrap();
 		pipeline.measured().await;
-		assert!(pipeline.fill(&mut snapshot));
-		assert_eq!(snapshot.renditions["video"].bitrate, Some(1_500_000));
-		assert!(pipeline.follow(&snapshot).await.is_none());
-		assert_eq!(ladder(&pipeline), [("video/120p.2".to_string(), Some(60.0))]);
-		let rung = &pipeline.rungs()[0].rung;
-		assert_eq!(rung.framerate, Some(moq_video::FrameRate::new(60, 1).unwrap()));
+		assert!(pipeline.fill(&mut unhinted));
+		assert_eq!(unhinted.renditions["video"].bitrate, None);
+		assert!(pipeline.follow(&unhinted).await.is_none());
+		assert_eq!(ladder(&pipeline), named(["video/120p", "video/240p"], Some(30.0)));
+		assert!(!serving.is_fired(), "the playing rung was retired");
+		assert!(cursor.try_next().is_none(), "a meter was retired or minted");
 
-		// The next unhinted snapshot fills in the same rate, so the ladder stays put.
-		let mut snapshot = unhinted();
-		assert!(pipeline.fill(&mut snapshot));
-		assert!(pipeline.follow(&snapshot).await.is_none());
-		assert_eq!(ladder(&pipeline), [("video/120p.2".to_string(), Some(60.0))]);
+		// The next unhinted snapshot fills in the same rate, so nothing moves.
+		let mut unhinted = snapshot(None, None);
+		assert!(pipeline.fill(&mut unhinted));
+		assert!(pipeline.follow(&unhinted).await.is_none());
+		assert_eq!(ladder(&pipeline), named(["video/120p", "video/240p"], Some(30.0)));
 
-		// A declared rate wins over the measure.
-		let mut declared = Video::default();
-		let mut rendition = video(640, 360);
-		rendition.bitrate = Some(6_000_000);
-		rendition.framerate = Some(30.0);
-		declared.insert("video", rendition).unwrap();
+		// A declared rate wins over the measure, and one the encoders don't run at is a new encode.
+		let mut declared = snapshot(None, Some(60.0));
 		assert!(!pipeline.fill(&mut declared));
 		assert!(pipeline.follow(&declared).await.is_none());
-		assert_eq!(
-			ladder(&pipeline),
-			[
-				("video/120p.3".to_string(), Some(30.0)),
-				("video/240p.2".to_string(), Some(30.0))
-			]
-		);
+		assert_eq!(ladder(&pipeline), named(["video/120p.2", "video/240p.2"], Some(60.0)));
+		assert!(serving.is_fired());
+
+		// A declared bitrate still drops the rung that would only cost more.
+		assert!(pipeline.follow(&snapshot(Some(1_500_000), Some(60.0))).await.is_none());
+		assert_eq!(ladder(&pipeline), [("video/120p.2".to_string(), Some(60.0))]);
 	}
 
 	/// A ladder that stops serving, because the source ended or the transcoder was cancelled,

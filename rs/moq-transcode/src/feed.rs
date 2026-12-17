@@ -510,7 +510,7 @@ async fn decode_group<S: Source>(
 			// Legacy has no keyframe bit. The first picture of a group is always a keyframe.
 			frame.keyframe |= first;
 			first = false;
-			sample.frame(frame.timestamp, frame.payload.len());
+			sample.frame(frame.timestamp);
 			S::decode(decoder, frame, catching_up, sender).await?;
 		}
 	};
@@ -731,21 +731,12 @@ mod tests {
 		let mut measured = feed.measure();
 		let mut listener = feed.listen();
 
-		let pictures = frames(0, 40);
-		let bytes: usize = pictures.iter().map(|frame| frame.payload.len()).sum();
-		let group = media_group(&track, Open::Append, pictures);
+		let group = media_group(&track, Open::Append, frames(0, 40));
 		group.finish().unwrap();
 		assert_eq!(read_group(&mut listener).await, (0, 40, true));
 
 		// 39 frame periods are timed, the last frame's own being unknown.
-		let nanos = 39 * u128::from(FRAME) * 1_000;
-		assert_eq!(
-			measured.try_recv().unwrap(),
-			Measured {
-				bitrate: (bytes as u128 * 8 * 1_000_000_000 / nanos) as u64,
-				framerate: Some(30.0),
-			}
-		);
+		assert_eq!(measured.try_recv().unwrap(), Measured { framerate: Some(30.0) });
 	}
 
 	/// A source packet that fails to decode costs its own group: every listener hears it lost,

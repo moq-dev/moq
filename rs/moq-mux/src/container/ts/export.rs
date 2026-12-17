@@ -48,7 +48,7 @@ use crate::codec::video::{CatalogTiming, Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
-use crate::container::decode::{DecodeClock, Settle};
+use crate::container::decode::{Bound, DecodeClock, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
 
@@ -971,6 +971,12 @@ impl Track {
 			};
 			if self.read == Read::Live {
 				pending.arrived = pending.arrived.max(self.latest);
+				// A count of pictures holds every frame until later ones are read, so it is read as
+				// it settles: the jitter clock then sets the video's lead by that hold, rather than
+				// by when the frame was read, and the video lands on it once the hold is over.
+				if matches!(bound, Bound::Pictures(_)) {
+					pending.read = pending.read.max(self.latest);
+				}
 			}
 			self.push(name, pending, Some(dts.into()), description, jitter)?;
 		}
@@ -3630,10 +3636,11 @@ where
 	/// begins on (`video_start`), and so is dropped. A video track whose start group
 	/// went stale before it went out starts at its next keyframe instead
 	/// ([`jitter::Buffer`]), so until video goes out the start is the earliest frame a video
-	/// track holds. With none held, a video track still reading can start on a later keyframe,
-	/// so everything leads it. Once none can start, the other tracks can go out. Video goes
-	/// out further ahead of its decode time than the other tracks, so what they release before
-	/// it presents ahead of it too.
+	/// track holds, in the jitter buffer or, before it has released any there, its decode clock
+	/// ([`DecodeClock::front`]). With none held, a video track still reading can start on a later
+	/// keyframe, so everything leads it. Once none can start, the other tracks can go out. Video
+	/// goes out further ahead of its decode time than the other tracks, so what they release
+	/// before it presents ahead of it too.
 	///
 	/// A placed frame has no presentation to compare: it goes out at its placement, so it is
 	/// dropped only when that comes before the keyframe departs. Both are release times a
@@ -3662,10 +3669,19 @@ where
 			.tracks
 			.values()
 			.filter(|track| matches!(track.kind, Kind::Video(_)))
-			.filter_map(|track| self.jitter.peek(&track.key))
-			.map(|next| match placed {
-				true => next.key,
-				false => crate::container::later(next.frame.timestamp, start),
+			.filter_map(|track| match self.jitter.peek(&track.key) {
+				Some(next) => Some(match placed {
+					true => next.key,
+					false => crate::container::later(next.frame.timestamp, start),
+				}),
+				// The decode clock still holds the frame video starts on until enough follow it
+				// to author its DTS. It presents where it does, so what follows it is kept. A
+				// placed frame has no key to compare until it leaves the clock.
+				None if !placed => track
+					.clock
+					.front()
+					.map(|(pending, _)| crate::container::later(pending.frame.timestamp, start)),
+				None => None,
 			})
 			.reduce(crate::container::earlier);
 		let at = match placed {
