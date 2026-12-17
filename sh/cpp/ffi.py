@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Stage and fetch the default-feature native input used by C++ packages."""
+"""Stage and fetch the default-feature native input used by C and C++ packages."""
 
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -192,10 +194,32 @@ def publish(release, directory, prev_tag):
                 subprocess.run(["gh", "release", "upload", tag, str(path)], check=True)
 
 
+def notices(directory, output):
+    """Write the third-party notices of the native input in `directory` to `output`."""
+    shipped = directory / "THIRD-PARTY-NOTICES"
+    if shipped.is_file():
+        shutil.copyfile(shipped, output)
+        return
+    # TODO(migration): delete once cpp/moq/FFI_VERSION pins a release whose archive ships
+    # its notices: older ones (0.22.3 and before) get them generated from their own tag.
+    tag = f"moq-ffi-v{version(json.loads((directory / 'manifest.json').read_text())['version'])}"
+    subprocess.run(
+        ["git", "-C", ROOT, "fetch", "--quiet", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}"], check=True
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        source = subprocess.run(["git", "-C", ROOT, "archive", tag], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(source)) as tar:
+            tar.extractall(tmp, filter="data")
+        subprocess.run(
+            [sys.executable, ROOT / "sh/notices.py", "--root", tmp, "--crate", "moq-ffi", "--output", output],
+            check=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("stage", "fetch", "archive", "extract", "publish"):
+    for command in ("stage", "fetch", "archive", "extract", "publish", "notices"):
         sub = commands.add_parser(command)
         if command in ("stage", "extract", "publish"):
             sub.add_argument("--version", required=True)
@@ -203,7 +227,7 @@ def main():
             sub.add_argument("--target", required=True, choices=TARGETS)
         if command == "stage":
             sub.add_argument("--library", type=pathlib.Path, required=True)
-        if command in ("archive", "extract", "publish"):
+        if command in ("archive", "extract", "publish", "notices"):
             sub.add_argument("--directory", type=pathlib.Path, required=True)
         if command == "publish":
             sub.add_argument("--prev-tag", default="")
@@ -216,6 +240,8 @@ def main():
         archive(args.directory, args.output)
     elif args.command == "fetch":
         fetch(args.target, args.output)
+    elif args.command == "notices":
+        notices(args.directory, args.output)
     elif args.command == "extract":
         extract(args.version, args.target, args.directory, args.output)
     else:

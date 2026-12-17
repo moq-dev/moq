@@ -124,6 +124,15 @@ class Inputs(unittest.TestCase):
             ffi.fetch("x86_64-unknown-linux-gnu", self.root / "out")
         self.assertEqual((self.root / "out/library").read_bytes(), b"static native library")
 
+    def test_notices_come_from_the_native_input(self):
+        directory = self.root / "input"
+        directory.mkdir()
+        (directory / "THIRD-PARTY-NOTICES").write_text("the archive's own notices\n")
+        with patch.object(ffi.subprocess, "run") as command:
+            ffi.notices(directory, self.root / "out")
+        command.assert_not_called()
+        self.assertEqual((self.root / "out").read_text(), "the archive's own notices\n")
+
     def test_same_run_extract_checks_sidecar_and_manifest(self):
         directory = self.root / "input"
         directory.mkdir()

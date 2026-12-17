@@ -60,3 +60,4 @@ python3 sh/js/audit.test.py
 python3 sh/gh/nightly.test.py
 python3 sh/gh/bench-report.test.py
 sh/go/publish-wrapper.test.sh
+python3 sh/notices.test.py

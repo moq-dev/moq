@@ -564,6 +564,12 @@ tags = ["tooling"]
 paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
 run = "bun test ./sh/gh/publish.test.ts"
 
+[tests.tooling-notices]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/notices.test.py", "sh/notices.py", "notices/", "LICENSE-MIT", "LICENSE-APACHE"]
+run = "python3 sh/notices.test.py"
+
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
