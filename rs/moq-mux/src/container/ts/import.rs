@@ -127,7 +127,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	/// Whether the current PMT declares a media stream that can anchor the program clock.
 	media_clock: bool,
-	/// Whether video paces the audio bursts, fixed by the PMT.
+	/// Whether the program carries video, which times its service information, fixed by the PMT.
 	has_video: bool,
 
 	/// The program's timestamp base: the first media PTS, or a data-only PCR, anchors it; every PTS shifts by
@@ -1221,7 +1221,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			tail: Vec::new(),
 			tail_pts: None,
 			tail_pes: PesStarts::default(),
-			burst: std::time::Duration::ZERO,
 			last: None,
 			group: AudioGroup::default(),
 		})
@@ -1423,13 +1422,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			None => (None, Offset::default()),
 		};
-		if is_video {
-			for stream in self.streams.values_mut() {
-				if let Stream::Aac(audio) = stream {
-					audio.burst = std::time::Duration::ZERO;
-				}
-			}
-		}
 		// Service-information snapshots follow the program's presentation time: its video,
 		// or its audio when it has none.
 		if pts.is_some() && (is_video || !self.has_video) {
@@ -1519,7 +1511,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		{
 			// Video names no format it refuses.
 			let _record = self.catalog.reserve();
-			let units = stream.write(pending, false)?.units;
+			let units = stream.write(pending)?.units;
 			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 			self.record_media_track(pid)?;
@@ -1545,7 +1537,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn write_pending(&mut self, pid: Pid, pending: Pending) -> Result<()> {
-		let batched = self.has_video;
 		let Some(stream) = self.streams.get_mut(&pid) else {
 			return Ok(());
 		};
@@ -1560,7 +1551,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
 			&& !self.recorded_media.contains_key(&pid))
 		.then(|| self.catalog.reserve());
-		let Wrote { units, refused } = stream.write(pending, batched)?;
+		let Wrote { units, refused } = stream.write(pending)?;
 		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
 		if let Some(why) = refused {
@@ -2263,7 +2254,7 @@ struct Pending {
 	/// The timebase's offset, which the PTS shifts by onto the catalog clock.
 	offset: Offset,
 	/// Raw 90 kHz DTS, still wrapped. Present on reordered (B-frame) video; its distance below
-	/// the PTS, modulo the wrap, is the reorder delay published as the catalog jitter.
+	/// the PTS, modulo the wrap, is the reorder delay the track's estimate reports as jitter.
 	dts: Option<u64>,
 	/// The payload, or the whole packet, header included, for a [`PesPacketStream`].
 	data: Vec<u8>,
@@ -3348,7 +3339,7 @@ impl From<u64> for Wrote {
 
 impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// Route one reassembled PES.
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
+	fn write(&mut self, pending: Pending) -> Result<Wrote> {
 		Ok(match self {
 			Stream::H264 {
 				split,
@@ -3368,9 +3359,9 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				assembly.push(pending)?;
 				video::hevc(split, import, captions, assembly, false)?.into()
 			}
-			Stream::Aac(stream) => stream.write(pending, batched)?,
+			Stream::Aac(stream) => stream.write(pending)?,
 			Stream::Opus(stream) => stream.write(pending)?.into(),
-			Stream::Legacy(stream) => stream.write(pending, batched)?,
+			Stream::Legacy(stream) => stream.write(pending)?,
 			// Published once placed: [`Import::release_placed`].
 			Stream::PesPacket(stream) => {
 				stream.hold(pending);
@@ -3957,10 +3948,6 @@ trait FramedImport: Sized {
 	fn cut(&mut self, end: Option<Timestamp>) -> crate::Result<()>;
 	fn discontinuity(&mut self) -> crate::Result<()>;
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()>;
-	/// Record the media duration emitted together, for an importer that paces by it.
-	fn burst(&mut self, _duration: std::time::Duration) -> crate::Result<()> {
-		Ok(())
-	}
 	fn finish(self) -> crate::Result<()>;
 	fn finish_in_place(&mut self) -> crate::Result<()>;
 }
@@ -3977,9 +3964,6 @@ impl FramedImport for aac::Import {
 	}
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()> {
 		aac::Import::decode(self, payload, pts)
-	}
-	fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
-		aac::Import::burst(self, duration)
 	}
 	fn finish(self) -> crate::Result<()> {
 		aac::Import::finish(self).map(drop)
@@ -4214,19 +4198,17 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 	/// Bytes of frames passed over as not the track's (see [`Parsed::carried`]) since the last that
 	/// was. A stream past [`Resync::BUDGET`] of them has nothing this track carries.
 	skipped: usize,
-	/// Completed audio duration since the last video PES, measured independently for each PID.
-	burst: std::time::Duration,
 	/// The PTS of the last frame `import` published: see [`forward`].
 	last: Option<Timestamp>,
 	group: AudioGroup,
 }
 
 impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
+	fn write(&mut self, pending: Pending) -> Result<Wrote> {
 		// The frames a PES completes share a group (see `AudioGroup`), closed once the PES is spent
 		// if the group carries a join, and by an error whatever it holds.
 		let mut group = std::mem::take(&mut self.group);
-		let result = self.split(pending, batched, &mut group);
+		let result = self.split(pending, &mut group);
 		let end = group.close(&result);
 		self.group = group;
 		// A failed cut is a publishing failure, which outranks the split's own error.
@@ -4239,7 +4221,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	/// Publish the frames `pending` completes into the open group, extending `group` to where its
 	/// last frame stops. A frame without a PTS is stamped by the producer, which checks only where
 	/// groups start, so it keeps a group of its own, as every frame once did.
-	fn split(&mut self, pending: Pending, batched: bool, group: &mut AudioGroup) -> Result<Wrote> {
+	fn split(&mut self, pending: Pending, group: &mut AudioGroup) -> Result<Wrote> {
 		let pes_base = on_clock(pending.pts, pending.offset)?;
 
 		// Prepend the partial frame left by the previous PES, if any.
@@ -4271,7 +4253,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 
 		// A single PES can carry several frames; split and feed each.
 		let sync = self.codec.sync();
-		let mut burst = std::time::Duration::ZERO;
 		let mut published = 0;
 		let mut offset = 0;
 		// Earliest candidate passed over for declaring a frame longer than the buffer holds,
@@ -4513,9 +4494,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					import.cut(Some(end))?;
 				}
 				import.decode(payload, pts)?;
-				// Count only completed frames; input gaps and unfinished tails are not a media burst.
-				burst +=
-					std::time::Duration::from_nanos((samples * 1_000_000_000).div_ceil(u64::from(frame.sample_rate)));
 				// Advanced per frame rather than `index * constant`: E-AC-3 varies the samples per frame.
 				let start = pts;
 				pts = advance_pts(pts, samples, frame.sample_rate)?;
@@ -4529,15 +4507,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			// Offsets behind the published frame are spent; carrying one would republish it.
 			fallback = None;
 			offset = end;
-		}
-
-		if let Some(import) = &mut self.import {
-			self.burst = if batched || pending.continuation {
-				self.burst + burst
-			} else {
-				burst
-			};
-			import.burst(self.burst)?;
 		}
 
 		// Keep any partial frame (cut mid-frame, or even mid-header) for the next PES,
@@ -4579,7 +4548,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	/// The partial frame will never see its end, and whatever vouched for the next frame
 	/// boundary no longer applies. The open group keeps its end for the caller to close it at.
 	fn desync(&mut self) {
-		self.burst = std::time::Duration::ZERO;
 		self.tail.clear();
 		self.tail_pts = None;
 		self.tail_pes = PesStarts::default();
@@ -4597,7 +4565,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		if !self.tail.is_empty() && self.import.is_some() {
 			self.resync.drain();
 			// No PTS to translate, so no mapping needed. Nothing follows to refuse.
-			drained = self.write(Pending::empty(), true)?.units;
+			drained = self.write(Pending::empty())?.units;
 		}
 		// A partial frame at end of stream isn't emissible; drop it, but leave a trace for
 		// diagnosing truncated captures.

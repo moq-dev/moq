@@ -101,29 +101,61 @@ fn padded(rate: u64) -> u64 {
 	rate.saturating_add(schedule::PACKET)
 }
 
-/// The rate a multiplex needs when its delay is too short to send audio a slot ahead: each slot
-/// then carries the AAC its own decode times hold, as much as two frames, beside a clock and
-/// tables. Sent further ahead, the audio spreads over slots and needs no floor.
-fn audio_floor(catalog: &Catalog<impl catalog::Catalog>) -> u64 {
-	let packets: u64 = catalog
-		.audio
-		.renditions
-		.iter()
-		.filter(|(_, config)| matches!(config.codec, AudioCodec::AAC(_)))
-		.filter_map(|(name, config)| {
-			// The catalog is untrusted: no frame outgrows the decoder buffer that holds it.
-			let size = audio_buffer(config, &audio_kind(config, name).ok()?).size?;
-			let frame = (config.bitrate? / 8 * 1024 / u64::from(config.sample_rate.max(1))).min(size as u64);
-			let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
-			Some(pes.div_ceil(schedule::PAYLOAD as u64))
-		})
-		.fold(0, u64::saturating_add);
-	match packets {
-		0 => 0,
-		packets => packets
-			.saturating_add(3)
-			.saturating_mul(schedule::PACKET)
-			.min(MAX_MUX_RATE),
+/// The multiplex a padded export needs when its delay is too short to send audio a slot ahead:
+/// each slot then carries the AAC its own decode times hold, as much as two frames, beside a clock
+/// and tables. Sent further ahead, the audio spreads over slots and needs no floor.
+///
+/// A frame is as large as the catalog's `bitrate` makes the average one, when declared, or the
+/// largest the export has read, so the floor rises as frames arrive.
+struct AudioFloor {
+	/// The padded catalog rate, which the floor only raises.
+	rate: u64,
+	/// Each AAC rendition's name, the frame its declared bitrate gives, and the decoder buffer no
+	/// frame outgrows.
+	renditions: Vec<(String, u64, u64)>,
+}
+
+impl AudioFloor {
+	fn new(rate: u64, catalog: &Catalog<impl catalog::Catalog>) -> Self {
+		let renditions = catalog
+			.audio
+			.renditions
+			.iter()
+			.filter(|(_, config)| matches!(config.codec, AudioCodec::AAC(_)))
+			.filter_map(|(name, config)| {
+				// The catalog is untrusted: no frame outgrows the decoder buffer that holds it.
+				let size = audio_buffer(config, &audio_kind(config, name).ok()?).size? as u64;
+				let declared = config
+					.bitrate
+					.map_or(0, |bitrate| bitrate / 8 * 1024 / u64::from(config.sample_rate.max(1)));
+				Some((name.clone(), declared, size))
+			})
+			.collect();
+		Self { rate, renditions }
+	}
+
+	/// The rate with the largest frame each rendition has read, through `largest`.
+	fn rate(&self, largest: impl Fn(&str) -> u64) -> u64 {
+		let packets: u64 = self
+			.renditions
+			.iter()
+			.map(|(name, declared, size)| {
+				let frame = (*declared).max(largest(name)).min(*size);
+				let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
+				match frame {
+					0 => 0,
+					_ => pes.div_ceil(schedule::PAYLOAD as u64),
+				}
+			})
+			.fold(0, u64::saturating_add);
+		let floor = match packets {
+			0 => 0,
+			packets => packets
+				.saturating_add(3)
+				.saturating_mul(schedule::PACKET)
+				.min(MAX_MUX_RATE),
+		};
+		self.rate.max(floor)
 	}
 }
 
@@ -262,6 +294,8 @@ where
 	mux_rate_override: Option<u64>,
 	/// The rate the last program tables carried to the schedule, which pads to it from there.
 	led_rate: Option<u64>,
+	/// What a padded export too short to send audio ahead raises its rate to ([`AudioFloor`]).
+	audio_floor: Option<AudioFloor>,
 	handoff: RateHandoff,
 	/// The newest catalog snapshot while the export waits for the rate a TS import has yet to
 	/// measure: the tracks are subscribed once it ends, so the export joins the media as it is
@@ -453,6 +487,8 @@ struct Track {
 	/// The earliest next video DTS, inherited from the previous PID holder
 	/// until this track queues its first video frame.
 	decode_floor: Floor,
+	/// The largest frame payload read, which sizes an [`AudioFloor`].
+	largest: usize,
 }
 
 /// Whether a track still reads its source.
@@ -514,6 +550,7 @@ impl Track {
 			pack: None,
 			released: None,
 			decode_floor: Floor::At(0),
+			largest: 0,
 		}
 	}
 
@@ -671,6 +708,7 @@ impl Track {
 			};
 			match event {
 				Poll::Ready(Some(Event::Frame { frame, arrived })) => {
+					self.largest = self.largest.max(frame.payload.len());
 					if is_video && frame.keyframe && input.waiting_for_header {
 						tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "keyframe", now = ?kio::clock::now(), program = self.key.program, ?arrived);
 					}
@@ -1710,6 +1748,11 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
+	/// The largest frame track `name` has read.
+	fn largest(&self, name: &str) -> u64 {
+		self.tracks.get(name).map_or(0, |track| track.largest as u64)
+	}
+
 	/// Lead the tables with `rate`, which the schedule pads to once they go out, and pack each
 	/// track's PESs for it ([`Track::fit`]). Returns whether it changed.
 	fn lead_rate(&mut self, rate: Option<u64>) -> bool {
@@ -1767,6 +1810,7 @@ where
 			mux_rate: None,
 			mux_rate_override: None,
 			led_rate: None,
+			audio_floor: None,
 			handoff: RateHandoff::Settled,
 			held_catalog: None,
 			rate_wait: super::mux_rate::WAIT,
@@ -2621,8 +2665,27 @@ where
 				lost.push((name.clone(), err));
 			}
 		}
+		self.raise_audio_floor()?;
 		lost.into_iter()
 			.try_for_each(|(name, err)| self.survive(&name, err, waiter))
+	}
+
+	/// Raise the multiplex to the [`AudioFloor`] the frames read so far need, as a rate the
+	/// catalog revised mid-stream is taken up.
+	fn raise_audio_floor(&mut self) -> Result<()> {
+		let Some(floor) = &self.program.audio_floor else {
+			return Ok(());
+		};
+		let rate = floor.rate(|name| self.program.largest(name));
+		if self.program.mux_rate.is_some_and(|current| current >= rate) {
+			return Ok(());
+		}
+		self.program.mux_rate = Some(rate);
+		if self.program.psi.is_none() {
+			self.program.lead_rate(self.program.mux_rate);
+			self.program.schedule.set_rate(self.program.mux_rate);
+		}
+		self.advance_audio_lead(true)
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Track::fill`] ended.
@@ -2702,16 +2765,15 @@ where
 		);
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
-		let mux_rate = match self.program.mux_rate_override {
-			Some(rate) => (rate != 0).then_some(rate),
-			None => (catalog_rate != 0)
-				.then_some(catalog_rate)
-				.map(padded)
-				// Audio goes out at most half the delay ahead (`audio_reach`).
-				.map(|rate| match self.program.delay < 2 * PCR_INTERVAL {
-					true => rate.max(audio_floor(&catalog)),
-					false => rate,
-				}),
+		// Audio goes out at most half the delay ahead (`audio_reach`).
+		self.program.audio_floor = (self.program.mux_rate_override.is_none()
+			&& catalog_rate != 0
+			&& self.program.delay < 2 * PCR_INTERVAL)
+			.then(|| AudioFloor::new(padded(catalog_rate), &catalog));
+		let mux_rate = match (self.program.mux_rate_override, &self.program.audio_floor) {
+			(Some(rate), _) => (rate != 0).then_some(rate),
+			(None, Some(floor)) => Some(floor.rate(|name| self.program.largest(name))),
+			(None, None) => (catalog_rate != 0).then_some(catalog_rate).map(padded),
 		};
 		let rate_changed = self.program.mux_rate != mux_rate;
 		self.program.mux_rate = mux_rate;

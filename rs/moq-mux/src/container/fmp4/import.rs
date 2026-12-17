@@ -170,8 +170,8 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	// `container::Producer`), so it reports what its estimator measured itself.
 	member: Option<crate::catalog::interval::Member>,
 
-	// Measures the track's catalog jitter and bitrate from the fragments; the descriptor's own
-	// bitrate, when it declares one, still wins over what this measures.
+	// Measures the track's bitrate, for its bandwidth claim, and its join interval from the
+	// fragments.
 	estimator: Estimator,
 
 	/// Peak-hold claim on the connection allocator. Passthrough writes groups by
@@ -1209,10 +1209,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
-									if last {
-										let span = pending.run.end.checked_sub(pending.run.earliest)?;
-										producer.burst(span.try_into()?)?;
-									}
 								}, _ => unreachable!());
 							}
 						}
@@ -1741,7 +1737,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		let run = &pending.run;
 		let timestamp = pending.placement.offset.apply(run.earliest)?;
 		let end = pending.placement.offset.apply(run.end)?;
-		let burst = end.checked_sub(timestamp)?.try_into()?;
 
 		let Group::Writing { frame, end: exact } = std::mem::take(&mut self.group) else {
 			unreachable!("opened fragment");
@@ -1757,7 +1752,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		self.estimator.write(timestamp, pending.size);
 		let bytes = run.samples.iter().map(|sample| sample.range.len()).sum();
 		self.sent.add(run.samples.len() as u64, bytes, keyframes);
-		self.estimator.burst(burst);
 		self.estimator.reach(end);
 		self.report();
 		Ok(())

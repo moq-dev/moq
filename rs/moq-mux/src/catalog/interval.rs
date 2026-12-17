@@ -4,12 +4,13 @@
 //! Each video and audio track a catalog mints joins as a [`Member`], carrying its hint (the GOP an
 //! encoder or ingest knows it writes) or, without one, the longest group its
 //! [`Estimator`](super::Estimator) measured over its first window of a second or a group, whichever
-//! is longer. Nothing is declared until the track set is known to be complete: either a reservation
-//! gate opened on several media tracks at once (see [`Intervals::settle`]), or some track has
-//! written a whole window, so the tracks a publisher adds one at a time are all present. Then, once
-//! every member present has its interval, the catalog declares the largest, unless the publisher
-//! already set `sync.interval` itself. A track set whose members are all hinted declares in the
-//! initial catalog. The interval is the grid an HLS or DASH export numbers
+//! is longer. Nothing is declared while a reservation gate still buffers the initial catalog, since
+//! a reserved track may yet join, nor until the track set is known to be complete: either the gate
+//! opened on several media tracks at once (see [`Intervals::open`]), or some track has written a
+//! whole window, so the tracks a publisher adds one at a time are all present. Then, once every
+//! member present has its interval, the catalog declares the largest, unless the publisher already
+//! set `sync.interval` itself. A track set whose members are all hinted declares in the initial
+//! catalog. The interval is the grid an HLS or DASH export numbers
 //! segments on, so it is never changed once declared: a track that later reports a longer group
 //! overruns it, which the export tolerates, and a warning says so.
 
@@ -32,6 +33,11 @@ struct State {
 	/// The track set is complete: a reservation gate opened on several tracks at once, or some
 	/// track has written a whole window or finished, so the publisher has had time to add its tracks.
 	settled: bool,
+	/// A reservation gate buffers the initial catalog, so a reserved track may still join: what the
+	/// members report accumulates, and the gate opening declares (see [`Intervals::open`]).
+	held: bool,
+	/// The declaration was made by the gate opening, so a failed opening undoes it.
+	opened: bool,
 	/// The longest interval of a member that left, which the declaration still covers.
 	departed: Option<Duration>,
 	/// The interval declared, once declared.
@@ -41,10 +47,11 @@ struct State {
 }
 
 impl State {
-	/// The interval to declare now, if this is the moment: nothing is declared yet, the track set
-	/// is [settled](Self::settled), and every present member has its interval.
+	/// The interval to declare now, if this is the moment: nothing is declared yet, no gate
+	/// [holds](Self::held) it, the track set is [settled](Self::settled), and every present member
+	/// has its interval.
 	fn ready(&mut self) -> Option<Duration> {
-		if self.declared.is_some() || !self.settled {
+		if self.declared.is_some() || self.held || !self.settled {
 			return None;
 		}
 		let present = self
@@ -100,20 +107,40 @@ impl Intervals {
 		}
 	}
 
+	/// A reservation gate started buffering the initial catalog: hold the declaration until it
+	/// [opens](Self::open), since a reserved track may still join.
+	pub fn hold(&self) {
+		self.lock().held = true;
+	}
+
 	/// A reservation gate opened, making the initial catalog publish: the members present then are
-	/// the publisher's batched track set, so the interval to declare in that catalog, if every one of
-	/// them is hinted. A lone member could be the first of tracks added one at a time, such as a
-	/// short audio GOP ahead of a longer video one, so it still waits for a window.
+	/// the publisher's batched track set, so the interval to declare in that catalog, once every one
+	/// of them has its interval, from a hint or a window it wrote while the gate held. A lone member
+	/// could be the first of tracks added one at a time, such as a short audio GOP ahead of a longer
+	/// video one, so without a window of its own it still waits for one.
 	///
 	/// The caller writes the result into the catalog it is about to publish: unlike a [`Declare`],
-	/// this runs under the catalog's lock.
-	pub fn settle(&self) -> Option<Duration> {
+	/// this runs under the catalog's lock. If that publish fails and the gate goes back to
+	/// buffering, [`reclose`](Self::reclose) undoes this.
+	pub fn open(&self) -> Option<Duration> {
 		let mut state = self.lock();
-		if state.members.len() < 2 {
-			return None;
+		state.held = false;
+		if state.members.len() >= 2 {
+			state.settled = true;
 		}
-		state.settled = true;
-		state.ready()
+		let declared = state.ready();
+		state.opened = declared.is_some();
+		declared
+	}
+
+	/// The publish that [opened](Self::open) the gate failed and the gate buffers again: hold the
+	/// declaration once more, forgetting the one the opening made, which never reached the wire.
+	pub fn reclose(&self) {
+		let mut state = self.lock();
+		state.held = true;
+		if std::mem::take(&mut state.opened) {
+			state.declared = None;
+		}
 	}
 
 	/// The interval declared, once every member had one.
@@ -306,7 +333,7 @@ mod test {
 		let intervals = Intervals::default();
 		let _audio = intervals.join(Some(secs(0.1)), declare());
 		let _video = intervals.join(Some(secs(2.0)), declare());
-		assert_eq!(intervals.settle(), Some(secs(2.0)));
+		assert_eq!(intervals.open(), Some(secs(2.0)));
 		assert!(
 			declared.lock().unwrap().is_empty(),
 			"the caller writes it, not a callback"
@@ -320,10 +347,53 @@ mod test {
 		let (declared, declare) = recorder();
 		let intervals = Intervals::default();
 		let mut audio = intervals.join(Some(secs(0.1)), declare());
-		assert_eq!(intervals.settle(), None, "a longer video may follow");
+		assert_eq!(intervals.open(), None, "a longer video may follow");
 		let _video = intervals.join(Some(secs(2.0)), declare());
 		audio.report(Some(secs(0.02)));
 		assert_eq!(*declared.lock().unwrap(), [secs(2.0)], "not the audio's 100ms");
+	}
+
+	/// A window written while the gate holds declares nothing: a longer track reserved alongside may
+	/// join before the gate opens, and the opening declares the largest of them.
+	#[test]
+	fn a_held_gate_waits_for_every_reserved_track() {
+		let (declared, declare) = recorder();
+		let intervals = Intervals::default();
+		intervals.hold();
+		let mut audio = intervals.join(Some(secs(0.1)), declare());
+		audio.report(Some(secs(0.02)));
+		drop(intervals.join(Some(secs(0.5)), declare()));
+		assert!(declared.lock().unwrap().is_empty(), "the gate still holds");
+		let _video = intervals.join(Some(secs(2.0)), declare());
+		assert_eq!(intervals.open(), Some(secs(2.0)));
+		assert!(declared.lock().unwrap().is_empty(), "the caller writes it");
+	}
+
+	/// A lone member that wrote a window while the gate held declares when the gate opens.
+	#[test]
+	fn a_lone_member_with_a_window_declares_at_the_opening() {
+		let (_, declare) = recorder();
+		let intervals = Intervals::default();
+		intervals.hold();
+		let mut audio = intervals.join(Some(secs(0.1)), declare());
+		audio.report(Some(secs(0.02)));
+		assert_eq!(intervals.open(), Some(secs(0.1)));
+	}
+
+	/// A failed opening forgets its declaration, so the next opening declares afresh.
+	#[test]
+	fn a_reclosed_gate_declares_again() {
+		let (declared, declare) = recorder();
+		let intervals = Intervals::default();
+		intervals.hold();
+		let _audio = intervals.join(Some(secs(0.1)), declare());
+		let _video = intervals.join(Some(secs(2.0)), declare());
+		assert_eq!(intervals.open(), Some(secs(2.0)));
+		intervals.reclose();
+		assert_eq!(intervals.declared(), None, "never reached the wire");
+		let _late = intervals.join(Some(secs(4.0)), declare());
+		assert!(declared.lock().unwrap().is_empty(), "held again");
+		assert_eq!(intervals.open(), Some(secs(4.0)));
 	}
 
 	/// An unhinted member of a settled set is probed before the declaration.
@@ -333,7 +403,7 @@ mod test {
 		let intervals = Intervals::default();
 		let _audio = intervals.join(Some(secs(0.1)), declare());
 		let mut video = intervals.join(None, declare());
-		assert_eq!(intervals.settle(), None, "the video is still measuring");
+		assert_eq!(intervals.open(), None, "the video is still measuring");
 		video.report(Some(secs(2.0)));
 		assert_eq!(*declared.lock().unwrap(), [secs(2.0)]);
 	}

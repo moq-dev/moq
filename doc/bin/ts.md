@@ -127,7 +127,8 @@ catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
-needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
+needs for two AAC frames, sized from the rendition's declared `bitrate` or the
+largest frame read so far, whichever is larger. Set `--mux-rate` to pad to an explicit rate with
 each PCR within 500 ns of its byte position. Variable-rate and selective exports run
 unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 

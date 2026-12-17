@@ -904,9 +904,8 @@ async fn export_import_h265_keeps_suffix_sei_on_its_picture() {
 }
 
 /// A real broadcast contribution feed (Ateme Kyrion, H.264 1080i with ~86 B-frames)
-/// must come out of the exporter with an authored decode timeline. The importer publishes
-/// the reorder depth as the catalog `jitter`, and the exporter authors a decode timeline from it,
-/// so the video PES carry a DTS that is both strictly increasing and never after the PTS in
+/// must come out of the exporter with an authored decode timeline. The exporter authors one from
+/// the reordering the SPS declares and the stream shows, so the video PES carry a DTS that is both strictly increasing and never after the PTS in
 /// decode order. Also assert the reorder was real (non-monotonic PTS in the source).
 #[tokio::test(start_paused = true)]
 async fn export_bframe_video_authors_dts() {
@@ -13252,6 +13251,17 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 				),
 			}
 		}
+	}
+	// With too little delay to send it ahead, AAC still finds room in each slot it decodes in,
+	// sized from the frames read since the catalog declares no bitrate. Frames that arrive after
+	// their decode time drop, but none misses a deadline once scheduled.
+	let data = include_bytes!("test_data/ffmpeg_aac.ts");
+	for delay in [Duration::ZERO, Duration::from_millis(25)] {
+		let (ts, _dropped) = paced_export(data, Rate::Wait, delay).await;
+		assert!(
+			Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET,
+			"{delay:?}"
+		);
 	}
 }
 

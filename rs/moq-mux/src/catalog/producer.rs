@@ -79,11 +79,11 @@ impl<E: CatalogExt> State<E> {
 	}
 
 	/// The initial publish is going out once a buffering gate opened: the media tracks reserved by
-	/// then are the publisher's batched set, so it carries their join interval if every one is
-	/// hinted (see [`Intervals::settle`](super::interval::Intervals::settle)). The publisher's own
+	/// then are the publisher's batched set, so it carries their join interval once every one has
+	/// its interval (see [`Intervals::open`](super::interval::Intervals::open)). The publisher's own
 	/// `sync.interval` stands.
 	fn settle(&mut self) {
-		if let Some(interval) = self.intervals.settle()
+		if let Some(interval) = self.intervals.open()
 			&& self.catalog.sync.interval.is_none()
 		{
 			self.catalog.sync.interval = Some(interval);
@@ -759,6 +759,10 @@ impl<E: CatalogExt> Producer<E> {
 			.inspect_err(|_| {
 				guard.restore();
 				let state = &mut *guard.state;
+				if matches!(before.2, Gate::Buffering { .. }) && matches!(state.gate, Gate::Published) {
+					// The gate opened on a publish that failed, so its declaration never reached the wire.
+					state.intervals.reclose();
+				}
 				(state.clock, state.anchored, state.gate) = before;
 			})
 	}
@@ -1071,7 +1075,8 @@ impl<E: CatalogExt> Producer<E> {
 					reservers: 1,
 					pending: false,
 					at: None,
-				}
+				};
+				state.intervals.hold();
 			}
 			Gate::Buffering { reservers, .. } => *reservers += 1,
 			// Only the initial publish waits for reservations.
@@ -3235,6 +3240,77 @@ mod test {
 			Some(std::time::Duration::from_secs(2)),
 			"not the audio's 100ms"
 		);
+	}
+
+	/// A short track that writes a whole window while a longer one is still reserved declares
+	/// nothing: the gate opening declares the largest of the batch.
+	#[test]
+	fn a_window_written_behind_the_gate_waits_for_the_batch() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		for tick in 0..100 {
+			audio
+				.write(crate::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(tick * 20).unwrap(),
+					decode: None,
+					duration: None,
+					payload: Bytes::from_static(b"opus"),
+					keyframe: true,
+				})
+				.unwrap();
+		}
+		assert_eq!(catalog.declared_interval(), None, "the gate holds the declaration");
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		drop(gate);
+
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// An initial publish refused at the gate opening forgets the interval it declared, so the
+	/// corrected publish declares it again.
+	#[test]
+	fn a_refused_opening_declares_again() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let reservation = catalog.reserve();
+		let _audio = catalog.join(Some(std::time::Duration::from_millis(100)));
+		let _video = catalog.join(Some(std::time::Duration::from_secs(2)));
+		drop(reservation);
+		assert_eq!(sent(&catalog), None, "nothing staged, so the gate stays closed");
+
+		let result = catalog.mutate(
+			|catalog| {
+				catalog.video.renditions.insert("main".to_string(), vp8());
+				catalog.audio.renditions.insert("main".to_string(), opus_config());
+			},
+			catalog.next_timestamp(),
+		);
+		assert!(result.is_err(), "a cross-kind duplicate ID is refused");
+		assert_eq!(catalog.snapshot().sync.interval, None);
+		assert_eq!(catalog.declared_interval(), None, "the refused opening still declared");
+
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.insert("video".to_string(), vp8());
+					catalog.audio.renditions.insert("audio".to_string(), opus_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+		assert_eq!(catalog.declared_interval(), Some(std::time::Duration::from_secs(2)));
 	}
 
 	/// A batch with an unhinted track probes it before declaring, then declares the largest.

@@ -713,12 +713,6 @@ where
 		self.history = Some(until);
 	}
 
-	/// Record the media duration emitted together by a container importer.
-	pub(crate) fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
-		self.estimator.burst(duration);
-		Ok(())
-	}
-
 	/// Whether the next [`write`](Self::write) has to be a keyframe, i.e. no group is currently open
 	/// (at the start, or after a [`cut`](Self::cut)).
 	///
@@ -742,7 +736,8 @@ where
 	///
 	/// This is the publisher-side counterpart to the consumer's max delay, and the one
 	/// knob here that genuinely *adds* delay. A batch's oldest frame reaches the transport
-	/// as late as the batch's span, so the catalog advertises that span as `jitter`. A group a
+	/// as late as the batch's span, so the [`estimate`](Self::estimate) reports that span as
+	/// `jitter`; declare it in the config for the catalog to carry it. A group a
 	/// keyframe closes ends only once the next group's first batch flushes or the producer ends,
 	/// since a CMAF fragment may start that group below the keyframe.
 	pub fn with_buffer(mut self, duration: std::time::Duration) -> Self {
@@ -2766,7 +2761,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
 		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
-		producer.burst(std::time::Duration::from_secs(1)).unwrap();
+		producer.reorder(std::time::Duration::from_secs(1));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
 		producer.write(frame(40_000, false)).unwrap();
