@@ -140,3 +140,64 @@ fn concurrent_readers_see_every_entry() {
 		reader.join().unwrap();
 	}
 }
+
+/// `evictions` names the heap each eviction leaves, whichever index it runs to: the last
+/// step at or below it, or none freed before the first step.
+#[test]
+fn evictions_predict_heap() {
+	// A log of `len` entries after evicting `cut` of them, reserved for another if `reserve`.
+	fn log(len: u64, cut: u64, reserve: bool) -> Writer<u64> {
+		let mut writer = Writer::new(3);
+		for index in 0..len {
+			writer.push(index);
+		}
+		writer.evict(3 + cut);
+		if reserve {
+			writer.reserve();
+		}
+		writer
+	}
+
+	let lens: &[u64] = if cfg!(miri) {
+		&[0, 1, 5, 70]
+	} else {
+		&[0, 1, 2, 5, 64, 65, 130, 300]
+	};
+	for &len in lens {
+		for cut in [0, len / 3, len] {
+			for reserve in [false, true] {
+				let writer = log(len, cut, reserve);
+				let steps: Vec<_> = writer.evictions().collect();
+				assert!(
+					steps
+						.windows(2)
+						.all(|pair| pair[0].index < pair[1].index && pair[0].heap_after > pair[1].heap_after),
+					"one step per index, in order, each freeing more"
+				);
+				assert!(
+					steps.iter().all(|step| step.heap_after < writer.heap()),
+					"each step frees heap"
+				);
+				// Evicting to the base does something only to an empty log.
+				let first = match writer.base() == writer.end() {
+					true => writer.base(),
+					false => writer.base() + 1,
+				};
+				for index in first..=writer.end() {
+					let expected = steps
+						.iter()
+						.rev()
+						.find(|step| step.index <= index)
+						.map_or(writer.heap(), |step| step.heap_after);
+					let mut evicted = log(len, cut, reserve);
+					evicted.evict(index);
+					assert_eq!(
+						evicted.heap(),
+						expected,
+						"len {len}, cut {cut}, reserve {reserve}, evicting to {index}"
+					);
+				}
+			}
+		}
+	}
+}

@@ -1424,6 +1424,48 @@ fn empty_frames_shed_by_their_slots() {
 	assert!(state.outcome.error().is_none());
 }
 
+/// A trim sheds only as many frames as it needs, crediting each the heap its eviction
+/// really frees: it holds the tail within one eviction's worth of the cap, and never past
+/// it, even where the safe log's deques double just as the tail reaches the cap (shedding
+/// never shrinks them, so only the entries' own allocations pay for the growth).
+#[test]
+#[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
+fn frames_shed_only_what_a_growing_log_needs() {
+	const ENTRIES: usize = 1 << 16;
+	// Each entry's payload, allocation, and pointers fill the cap just short of
+	// `ENTRIES`, so the next reservation doubles the deques past it.
+	let entry = kio::log::Writer::<Entry>::SEGMENT_HEAP;
+	let payload = (MAX_CACHE_BYTES as usize / ENTRIES).saturating_sub(entry + 1).max(1);
+	let count = 2 * MAX_CACHE_BYTES as usize / (payload + size_of::<Entry>());
+	let mut producer = Info { start: 0 }.produce();
+	// The most one eviction step frees: a whole segment, or one entry in the safe log,
+	// with the frame's payload.
+	let step = (kio::log::Writer::<Entry>::SEGMENT_HEAP + payload) as u64 + 1;
+	let payload = Bytes::from(vec![0; payload]);
+	// Only the safe model reserves the next slot before trimming, so otherwise the commit
+	// after it may add a segment.
+	let over = match cfg!(feature = "unsafe") {
+		true => step,
+		false => 0,
+	};
+	for _ in 0..count {
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+			.unwrap();
+		let state = producer.handle.state.read();
+		if state.held() == 0 {
+			continue;
+		}
+		let held = state.tail() + state.slots();
+		assert!(held <= MAX_CACHE_BYTES + over, "{held} bytes held past the cap");
+		assert!(
+			held + step > MAX_CACHE_BYTES,
+			"{held} bytes held: shed more than the cap needed"
+		);
+	}
+	assert!(producer.handle.state.read().held() > 0, "the front was shed");
+}
+
 /// Batches of empty frames count their new slots too, so they shed the front as
 /// single writes do.
 #[test]

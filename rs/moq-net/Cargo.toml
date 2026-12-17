@@ -286,6 +286,11 @@ name = "standby"
 harness = false
 required-features = ["_fuzz"]
 
+# Weighs canonical frame storage through the private `fuzz` fixture.
+[[test]]
+name = "canonical_charge"
+required-features = ["_fuzz"]
+
 # Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
 # arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.
 [lints.rust]

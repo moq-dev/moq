@@ -287,6 +287,15 @@ pub(crate) struct StorageBench {
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
+		Self::build(frames, views, false)
+	}
+
+	/// [`Self::new`] with one view, each frame streamed in two chunks rather than handed over whole.
+	pub(crate) fn chunked(frames: usize) -> Self {
+		Self::build(frames, 1, true)
+	}
+
+	fn build(frames: usize, views: usize, chunked: bool) -> Self {
 		let account = cache::Track::new(
 			cache::Pool::unbounded(),
 			Default::default(),
@@ -297,20 +306,26 @@ impl StorageBench {
 		let content = Content::new(&charge, None);
 		let mut owners = Vec::with_capacity(frames);
 		for index in 0..frames {
-			owners.push(
-				content
-					.row(
-						Spec {
-							key: Key::Frame(index as u64),
-							size: 64,
-							inflated: None,
-						},
-						Input::Whole(Bytes::from(vec![0; 64]).into()),
-						&charge,
-						None,
-					)
-					.unwrap(),
-			);
+			let spec = Spec {
+				key: Key::Frame(index as u64),
+				size: 64,
+				inflated: None,
+			};
+			let owner = match chunked {
+				false => content.row(spec, Input::Whole(Bytes::from(vec![0; 64]).into()), &charge, None),
+				true => {
+					let buf = FrameBuf::new(64);
+					let owner = content.row(spec, Input::Stream(Some(buf.clone())), &charge, None);
+					buf.append(&[0; 32]).unwrap();
+					buf.append(&[0; 32]).unwrap();
+					// Committing a frame freezes it, as `Producer::finish` and canonicalizing do.
+					if let Ok(owner) = &owner {
+						owner.freeze();
+					}
+					owner
+				}
+			};
+			owners.push(owner.unwrap());
 		}
 		let held = (0..views).map(|_| owners.clone()).collect();
 		Self {

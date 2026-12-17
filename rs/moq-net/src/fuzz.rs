@@ -315,6 +315,11 @@ impl CanonicalStorage {
 		Self(crate::model::group::StorageBench::new(frames, views))
 	}
 
+	/// A group of `frames` 64-byte frames, each streamed in two chunks.
+	pub fn chunked(frames: usize) -> Self {
+		Self(crate::model::group::StorageBench::chunked(frames))
+	}
+
 	/// The group's stored bytes.
 	pub fn size(&self) -> u64 {
 		self.0.size()
