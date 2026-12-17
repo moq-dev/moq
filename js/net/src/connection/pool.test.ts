@@ -797,7 +797,7 @@ test("a handle's announcements sync with the shared origin", async () => {
 	stubTransports();
 
 	const handle = new Connection({ url });
-	const watch = handle.routes();
+	const watch = handle.wireRoutes();
 	expect(watch.synced.peek()).toBe(false);
 
 	await advance();

@@ -6,6 +6,7 @@ import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
@@ -28,7 +29,7 @@ import {
 } from "../error.ts";
 import { isFlight } from "../fill.ts";
 import * as netGroup from "../group.ts";
-import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
+import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute, withDraining } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import {
 	type Arriving,
@@ -467,7 +468,7 @@ export class Subscriber {
 	#pending = new Map<bigint, Promise<SubscribeEntry | undefined>>();
 	#subscribeNext = 0n;
 
-	// Lite-07: the claims the peer sends, shared by every `routes()` reader.
+	// Lite-07: the claims the peer sends, shared by every `wireRoutes()` reader.
 	#routed?: Routed;
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
@@ -486,8 +487,10 @@ export class Subscriber {
 	// stream on the peer having advertised Probe >= Report.
 	#peerSetup?: Signal<Setup | undefined>;
 
-	// Settles when the peer sends GOAWAY, ranking this session's routes last.
+	// Settles when the peer sends GOAWAY, after which no PROBE opens.
 	#goaway?: GetPromise<Received>;
+	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	#draining: Getter<boolean>;
 
 	// Our price and rank for this link; see {@link Link}.
 	#link: Link;
@@ -516,6 +519,7 @@ export class Subscriber {
 	 * @param grant - The union of our tokens' grants, which bounds what we subscribe to
 	 * @param limits - How many live requests the peer may hold
 	 * @param link - Our price and rank for this link
+	 * @param liveness - The peer's liveness, on a transport that probes it: stale ranks routes last
 	 *
 	 * @internal
 	 */
@@ -530,6 +534,7 @@ export class Subscriber {
 		limits: Limits = LIMITS,
 		auth?: AuthSession,
 		link: Link = { cost: Cost.link, priority: 0 },
+		liveness?: Getter<Liveness>,
 	) {
 		this.#quic = quic;
 		this.#link = link;
@@ -545,6 +550,7 @@ export class Subscriber {
 		this.#probe = probe;
 		this.#peerSetup = peerSetup;
 		this.#goaway = goaway;
+		this.#draining = draining(goaway, liveness);
 		this.#grant = grant;
 		this.#auth = auth;
 		if (hasRoutes(version)) {
@@ -555,10 +561,9 @@ export class Subscriber {
 				consumes: this.#consumes,
 				slots: this.#announces,
 				bytes,
-				drained: (route) => this.#drained(route),
 				cost: () => this.#cost(),
 				priority: link.priority,
-				goaway,
+				draining: this.#draining,
 				grant,
 				send: (msg) => stream.send(msg),
 			});
@@ -593,12 +598,6 @@ export class Subscriber {
 		return this.#goaway?.peek() !== undefined;
 	}
 
-	// A route ranks below every available one once the peer has asked us to leave. A later announce on a
-	// draining session must not win selection, however cheap the path it advertises.
-	#drained(route: WireRoute): WireRoute {
-		return this.#goingAway() ? { ...route, draining: true } : route;
-	}
-
 	// Whether our grant no longer lets us subscribe to `broadcast`.
 	#denied(broadcast: Path.Valid, source: Consumed): boolean {
 		// A direct name may be authorized by its source, known only to the peer.
@@ -621,7 +620,7 @@ export class Subscriber {
 	 * those above it. A lite-07 stream reports the best claim at each path, or each identity's
 	 * with `options.claims`.
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -704,7 +703,24 @@ export class Subscriber {
 			this.#minted.release(path, identity, true);
 		};
 
-		let stopDrain: Dispose | undefined;
+		// The drain state this stream's routes carry: what a new route takes and what a change is
+		// compared against, so a flip between the two never strands a route. A draining peer
+		// usually stops announcing and a stale one says nothing, so the session's state moves
+		// every route it advertised, not the next message. Lite before 07 carries no drain of its
+		// own, so a route drains exactly while the session does.
+		let drain = this.#draining.peek();
+		const stopDrain = this.#draining.subscribe(() => {
+			const now = this.#draining.peek();
+			if (now === drain || announced.closed.peek() !== undefined) return;
+			drain = now;
+			for (const [path, ad] of advertised) {
+				const route = withDraining(ad.route, drain);
+				advertised.set(path, { ...ad, route });
+				if (!ad.live) continue;
+				this.#consumes.announce(path, announced, route);
+				announced.append({ prefix: path, kind: "update", route });
+			}
+		});
 		try {
 			// Send the announce interest.
 			await stream.writer.u53(StreamId.Announce);
@@ -757,13 +773,16 @@ export class Subscriber {
 						if (advertised.has(path)) {
 							throw new ProtocolViolation(`duplicate announce for ${path}`);
 						}
-						const route = this.#drained({
-							identity: mint(path),
-							epoch: 0n,
-							hops: [UNKNOWN_HOP],
-							cost: Cost.zero,
-							priority: this.#link.priority,
-						});
+						const route = withDraining(
+							{
+								identity: mint(path),
+								epoch: 0n,
+								hops: [UNKNOWN_HOP],
+								cost: Cost.zero,
+								priority: this.#link.priority,
+							},
+							drain,
+						);
 						const live = visible(path);
 						advertised.set(path, { live, route });
 						if (!live) continue;
@@ -777,23 +796,6 @@ export class Subscriber {
 					// Draft03+: no AnnounceInit, initial state comes via Announce messages.
 					break;
 			}
-
-			// A draining peer usually stops announcing, so rank its routes last from the GOAWAY
-			// itself. Waiting for another message would leave the route primary until the
-			// session closed. Idempotent: a route already draining emits nothing. A GOAWAY that
-			// already arrived needs no listener, since `#drained()` marked every route above.
-			const drainAdvertised = () => {
-				if (announced.closed.peek() !== undefined) return;
-				for (const [path, ad] of advertised) {
-					if (!ad.live) continue;
-					const route = { ...ad.route, draining: true };
-					if (routesEqual(ad.route, route)) continue;
-					advertised.set(path, { ...ad, route });
-					this.#consumes.announce(path, announced, route);
-					announced.append({ prefix: path, kind: "update", route });
-				}
-			};
-			stopDrain = this.#goaway?.changed(() => drainAdvertised());
 
 			// Lite06+: announce ids. Each received `active` implicitly assigns the next
 			// per-stream ordinal; `endedId`/`update`/`restart` reference it, and lite-07 bases
@@ -976,13 +978,16 @@ export class Subscriber {
 				const link = await race([this.#cost(), announced.closed]);
 				if (link instanceof Error) throw link;
 				if (typeof link !== "bigint") break;
-				const route = this.#drained({
-					identity,
-					epoch,
-					hops: fullHops,
-					cost: Cost.charged(cost ?? Cost.zero, link),
-					priority: this.#link.priority,
-				});
+				const route = withDraining(
+					{
+						identity,
+						epoch,
+						hops: fullHops,
+						cost: Cost.charged(cost ?? Cost.zero, link),
+						priority: this.#link.priority,
+					},
+					drain,
+				);
 				if (!visible(path)) {
 					advertised.set(path, { live: false, route });
 					continue;
@@ -1043,7 +1048,7 @@ export class Subscriber {
 			// The stream closing ends none of its advertisements, which another may still carry.
 			for (const [path, identity] of minted) this.#minted.release(path, identity, false);
 			minted.clear();
-			stopDrain?.();
+			stopDrain();
 		}
 	}
 

@@ -184,7 +184,7 @@ for (const protocol of ["lite", "ietf"] as const) {
 				protocol === "lite"
 					? new LiteSubscriber(transport.quic, Lite.DRAFT_06, toHop(1n))
 					: new IetfSubscriber({ session: new NativeSession(transport.quic, Ietf.DRAFT_18, true) });
-			const announced = subscriber.routes();
+			const announced = subscriber.wireRoutes();
 			try {
 				await transport.created;
 				await clock.advance(Duration.ZERO);

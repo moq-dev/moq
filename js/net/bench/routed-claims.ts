@@ -24,11 +24,11 @@ for (const claims of [true, false])
 			} as unknown as WebTransport;
 			const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 			// Request the shared filing so one claim at pool feeds all the measured child readers.
-			const parent = claims ? undefined : subscriber.routes(path);
+			const parent = claims ? undefined : subscriber.wireRoutes(path);
 			const streams = Array.from({ length: readers }, (_, i) =>
 				claims
-					? subscriber.routes(Path.empty(), { claims })
-					: subscriber.routes(Path.from(`pool/${i}`), { covering: true }),
+					? subscriber.wireRoutes(Path.empty(), { claims })
+					: subscriber.wireRoutes(Path.from(`pool/${i}`), { covering: true }),
 			);
 			for (let i = 0; i < 8; i++) await yieldNow();
 			await subscriber.announce({ status: "ok" });

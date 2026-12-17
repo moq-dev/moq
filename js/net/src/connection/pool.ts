@@ -7,7 +7,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announce.ts";
-import { Producer as AnnounceProducer, list, type Routes } from "../announced.ts";
+import { Producer as AnnounceProducer, list, routes, type WireRoutes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
@@ -404,15 +404,25 @@ export class Connection {
 	 * before reporting the new one's.
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
-		return list(this.routes(prefix, options));
+		return list(this.wireRoutes(prefix, options));
 	}
 
 	/**
-	 * Coalesced route changes at or beneath `prefix`, spanning reconnects like {@link announced}.
+	 * Every change to the routes at or beneath `prefix`, spanning reconnects like
+	 * {@link announced}: a route changing in place, such as starting or stopping to drain, is an
+	 * `update`, and another identity serving a prefix a `restart`.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Routes {
+		return routes(this.wireRoutes(prefix, options));
+	}
+
+	/**
+	 * {@link routes} with each route as the origin and sessions carry it.
 	 *
 	 * @internal
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): WireRoutes {
 		// Throw here: inside the effect below, a refused prefix would leave the listing open and empty.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -431,9 +441,9 @@ export class Connection {
 				else producer.synced();
 				return;
 			}
-			let routes: Routes;
+			let routes: WireRoutes;
 			try {
-				routes = origin.routes(prefix, options);
+				routes = origin.wireRoutes(prefix, options);
 			} catch (err) {
 				// The origin's root can still push the prefix past the wire limits: end the listing with why.
 				producer.close(error(err));

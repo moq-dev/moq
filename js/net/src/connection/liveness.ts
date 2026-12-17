@@ -1,4 +1,5 @@
-import { type Getter, Signal } from "@moq/signals";
+import { Derived, type Getter, Signal } from "@moq/signals";
+import type { Goaway } from "./goaway.ts";
 
 /**
  * Whether a session heard from its peer within twice its probe interval. Evidence about the
@@ -42,4 +43,20 @@ export async function watch(quic: WebTransport): Promise<Getter<Liveness> | unde
 		}
 	})();
 	return liveness;
+}
+
+/**
+ * Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it is
+ * `stale`, which clears once it is heard again. Mirrors `goaway::Draining` in rs/moq-net.
+ *
+ * Relays every source notification, changed or not, so a reader compares against the value it
+ * last applied rather than trusting each notification to be an edge.
+ *
+ * @internal
+ */
+export function draining(goaway?: Getter<Goaway | undefined>, liveness?: Getter<Liveness>): Getter<boolean> {
+	const sources: Getter<unknown>[] = [];
+	if (goaway) sources.push(goaway);
+	if (liveness) sources.push(liveness);
+	return new Derived(sources, () => goaway?.peek() !== undefined || liveness?.peek() === "stale");
 }

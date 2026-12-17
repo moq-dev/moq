@@ -389,7 +389,7 @@ test("announced streams the table under a scope with origin-relative paths", asy
 
 	const a = publish(origin, Path.from("room/a"));
 
-	const announced = consumer.routes(Path.from("room"));
+	const announced = consumer.wireRoutes(Path.from("room"));
 
 	// The initial state arrives first, named from the origin rather than the scope.
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room/a"), kind: "start" });
@@ -425,10 +425,10 @@ test("hidden paths need an opt-in or a scope naming the dot segment", async () =
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect([...(await announcedView(consumer, Path.from(".stats"))).peek().keys()]).toEqual([Path.from(".stats/node")]);
 
-	const plain = consumer.routes();
+	const plain = consumer.wireRoutes();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(await plain.next()).toMatchObject({ prefix: Path.from("room/catalog.pro") });
-	const opted = consumer.routes(Path.from("room"), { hidden: true });
+	const opted = consumer.wireRoutes(Path.from("room"), { hidden: true });
 	const seen = [(await opted.next())?.prefix, (await opted.next())?.prefix].sort();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(seen).toEqual([Path.from("room/.internal"), Path.from("room/catalog.pro")]);
@@ -455,7 +455,7 @@ test("a remote entry resolves by path and retracts on dispose", async () => {
 	handle?.close();
 
 	// Announced streams include remote entries.
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start", route: WireRoute.default });
 
 	dispose();
@@ -469,7 +469,7 @@ test("a remote entry resolves by path and retracts on dispose", async () => {
 
 test("a received route its announcer ends ends, and one its session loses goes offline", async () => {
 	const origin = new Producer();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 
 	const ended = wireOf(origin).receive(Path.from("ended"), WireRoute.default);
 	const lost = wireOf(origin).receive(Path.from("lost"), WireRoute.default);
@@ -487,7 +487,7 @@ test("a received route its announcer ends ends, and one its session loses goes o
 
 test("a route received through a scoped handle goes offline when the handle closes", async () => {
 	const origin = new Producer();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 
 	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());
 	const route = wireOf(scoped).receive(Path.from("room"), WireRoute.default);
@@ -510,7 +510,7 @@ test("announced keeps a broader covering route at its prefix", async () => {
 
 	// The scope filters the route without changing the prefix it claims.
 	const scope = Path.from("room/alice");
-	const announced = consumer.routes(scope, { covering: true });
+	const announced = consumer.wireRoutes(scope, { covering: true });
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 
 	dispose();
@@ -541,7 +541,7 @@ test("a local publish shadows a remote entry", async () => {
 	handle?.close();
 
 	// One path, one announcement, even though both tables route it.
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start", route: WireRoute.default });
 
 	// Dropping the local publish falls back to the remote entry without a retraction.
@@ -665,7 +665,7 @@ test("disposing the newest remote route promotes the fallback", async () => {
 	const keepNewer = newer.consume();
 	const disposeNewer = serve(origin, path, provider(newer));
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start" });
 
 	// The newer session dies: without an identity the promoted fallback is another source.
@@ -739,7 +739,7 @@ test("requests never appear in announced or the table", async () => {
 	expect(request.active.peek()).toBeDefined();
 	expect(wireOf(origin).routes(path)).toBe(false);
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	publish(origin, Path.from("real"));
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("real"), kind: "start" });
 
@@ -754,7 +754,7 @@ test("a republish restarts the path", async () => {
 	const path = Path.from("room");
 
 	publish(origin, path);
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start" });
 
 	// A new broadcast takes the path: consumers must let go of the replaced one.
@@ -770,7 +770,7 @@ test("an identical reconnect restarts without an identity and is quiet with one"
 		const origin = new Producer();
 		const consumer = origin.consume();
 		const path = Path.from("room");
-		const announced = consumer.routes();
+		const announced = consumer.wireRoutes();
 		const route = WireRoute.normalize({ identity, hops: [PEER] });
 
 		const old = wireOf(origin).receive(path, route);
@@ -1041,7 +1041,7 @@ test("a hidden route is invisible to everyone until announce", async () => {
 	const request = consumer.request(path);
 	expect(request.active.peek()).toBeUndefined();
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(broadcastRoute.announced).toBe(false);
 	broadcastRoute.announce();
 	expect(broadcastRoute.announced).toBe(true);
@@ -1188,7 +1188,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 	await settle();
 	const remote = request.active.peek();
 	expect(remote).toBeDefined();
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, route: { hops: [PEER] } });
 
 	// Re-priced below it, the local broadcast of the same identity wins at once: the request's
@@ -1324,7 +1324,7 @@ test("a handle serves a request under live", async () => {
 	const consumer = origin.consume();
 	const handle = origin.claim(Path.from("live"));
 
-	expect(await consumer.routes().next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
+	expect(await consumer.wireRoutes().next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
 
 	const waiting = handle.requested().next();
 	const request = consumer.request(Path.from("live/cam"));
@@ -1388,7 +1388,7 @@ test("a received route still serves a broadcast a session delivered", async () =
 test("a re-priced route is delivered as an update", async () => {
 	const origin = new Producer();
 	const handle = origin.claim(Path.from("live"));
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
 	handle.setCost(5n);
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("live"), kind: "update" });
@@ -1798,7 +1798,7 @@ test("a draining route ranks below every other and still serves alone", async ()
 		provider(draining),
 		WireRoute.normalize({ identity: IDENTITY, cost: 1n, draining: true }),
 	);
-	const routes = origin.consume().routes();
+	const routes = origin.consume().wireRoutes();
 	const alone = await routes.next();
 	expect(alone?.kind).toBe("start");
 	expect(alone?.route.cost).toBe(1n);
@@ -2043,7 +2043,7 @@ test("announced filters before rooting and retains lifecycle, routing and watch 
 	const unlisten = wireOf(origin).interests((prefix, wanted) => interests.push(`${wanted ? "+" : "-"}${prefix}`));
 	const source = new BroadcastProducer();
 	const broad = origin.claim(Path.from("room"));
-	const stream = reader.routes();
+	const stream = reader.wireRoutes();
 	const events = stream[Symbol.asyncIterator]();
 	const covering = await announcedView(reader, undefined, { covering: true });
 	expect([...covering.peek().keys()]).toEqual([Path.empty()]);
@@ -2343,7 +2343,7 @@ test("an announcement counts a lite-07 claim as one hop", async () => {
 	const b = Identity.parse("b");
 	const older = wireOf(origin).receive(room, { ...WireRoute.default, identity: Identity.parse("a"), claimed: true });
 	const newer = wireOf(origin).receive(room, { ...WireRoute.default, identity: b, hops: [PEER] });
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: room, route: { identity: b } });
 	announced.close();
 	older.close();
@@ -2537,7 +2537,7 @@ test("a rooted producer shares the table and enforces its prefixes", async () =>
 	expect([...(await announcedView(nested)).peek().keys()]).toEqual([Path.from("alice")]);
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(() => nested.route(Path.from("bob"), { hidden: true }).broadcast).toThrow("outside the origin scope");
-	const announced = nested.routes();
+	const announced = nested.wireRoutes();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(await announced.next()).toMatchObject({ kind: "start", prefix: Path.from("alice") });
 	announced.close();
@@ -2615,7 +2615,7 @@ test("closing a derived handle withdraws the sessions and answers attached throu
 	const snapshot = wireOf(scoped).snapshot(Path.empty());
 	const interests: string[] = [];
 	const unlisten = wireOf(scoped).interests((prefix, wanted) => interests.push(`${wanted ? "+" : "-"}${prefix}`));
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	const upstream = new BroadcastProducer();
 	const withdraw = wireOf(scoped).answer(path, upstream.consume());
 	expect(withdraw).toBeDefined();
@@ -2794,7 +2794,7 @@ test("a scoped reader picks the best route its scope can see at a prefix", async
 	expect((await announcedView(reader, undefined, { covering: true })).peek().get(filed)?.cost).toBe(5n);
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect((await announcedView(origin, Path.from("room/video"), { covering: true })).peek().get(filed)?.cost).toBe(5n);
-	const announced = reader.routes(undefined, { covering: true });
+	const announced = reader.wireRoutes(undefined, { covering: true });
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect((await announced.next())?.route.cost).toBe(5n);
 	announced.close();
@@ -3228,25 +3228,25 @@ test("a listing updated per changed path matches one built from scratch", async 
 	);
 	// Each listing shape a reader can open: by prefix, covering, exact, hidden, and through scopes.
 	const listings = (origin: Producer) => [
-		origin.consume().routes(),
-		origin.consume().routes(Path.from("a/b"), { covering: true }),
-		origin.consume().routes(Path.from("a/b"), { exact: true }),
-		origin.consume().routes(Path.from("a"), { hidden: true }),
+		origin.consume().wireRoutes(),
+		origin.consume().wireRoutes(Path.from("a/b"), { covering: true }),
+		origin.consume().wireRoutes(Path.from("a/b"), { exact: true }),
+		origin.consume().wireRoutes(Path.from("a"), { hidden: true }),
 		origin
 			.scope(Path.from("a"), Path.Prefixes.parse(["b"]))
 			.consume()
-			.routes(Path.empty(), { covering: true }),
+			.wireRoutes(Path.empty(), { covering: true }),
 		origin
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/c", "x"]))
 			.consume()
-			.routes(),
+			.wireRoutes(),
 		origin
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
 			.consume()
-			.routes(Path.from("a"), { covering: true }),
-		origin.consume().routes(Path.from("a/b/c"), { exact: true }),
+			.wireRoutes(Path.from("a"), { covering: true }),
+		origin.consume().wireRoutes(Path.from("a/b/c"), { exact: true }),
 	];
-	const view = async (stream: ReturnType<Producer["routes"]>) => {
+	const view = async (stream: ReturnType<Producer["wireRoutes"]>) => {
 		const value = new Map<Path.Valid, WireRoute>();
 		const done = (async () => {
 			for await (const event of stream) {
@@ -3394,7 +3394,7 @@ test("the newest epoch of an identity is announced in place over a cheaper one",
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room/alice");
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	const identity = Identity.random();
 
 	const oldRoute = origin.route(path, { identity: { id: identity, epoch: 1n }, cost: 1n });
@@ -3445,7 +3445,7 @@ test("signals notify on a new epoch of the same route identity", async () => {
 test("a resolution matches its route incarnation", async () => {
 	const origin = new Producer();
 	const path = Path.from("live");
-	const routes = origin.consume().routes();
+	const routes = origin.consume().wireRoutes();
 	const source = new BroadcastProducer();
 	const standalone = source.consume();
 	expect(standalone.incarnation).toBeUndefined();
@@ -3673,7 +3673,7 @@ test.each([
 	if (named !== undefined) expect(from).toBe(named);
 	const to = NEWER;
 	const requests = dynamic.requested();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix, kind: "start" });
 
 	const held = origin.consume().request(path);

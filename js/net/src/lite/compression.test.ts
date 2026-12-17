@@ -33,7 +33,7 @@ for (const downstream of [ALPN_06, ALPN_07]) {
 					accept({ url, transport: pair.server, publish: publish.consume() }),
 				])),
 			);
-			const announcements = consume.routes();
+			const announcements = consume.wireRoutes();
 			try {
 				while ((await announcements.next())?.kind !== "start") {}
 			} finally {
