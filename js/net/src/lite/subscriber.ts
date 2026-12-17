@@ -3371,8 +3371,7 @@ export class Subscriber {
 			// A new request waits on the live joins out when it was first seen, so the joiners read the
 			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
 			// marks where those joins end, it counts as due.
-			let refresh =
-				refreshBefore !== undefined && joining(entry, refreshBefore) ? undefined : newer;
+			let refresh = refreshBefore !== undefined && joining(entry, refreshBefore) ? undefined : newer;
 			const current = hooks.requested(track).peek();
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
