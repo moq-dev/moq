@@ -17,9 +17,8 @@ it, with one child per upstream, so the children run in parallel.
 
 Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
 without MoQ moved to moq-dev/kodecs, and each one's child here moved with it
-(moq-dev/kodecs's `quest/m2/upstream-sync.md` owns V4L2, NVIDIA, VA-API and
-libopus's C build; its `quest/m1/kodecs-rtmp-upstream.md` owns rml). The
-rule below still holds for the rest, including @moq/publish's TypeScript
+to [kodecs's upstream sync](https://github.com/moq-dev/kodecs/blob/main/quest/m2/upstream-sync.md).
+The rule below still holds for the rest, including @moq/publish's TypeScript
 libopus ports.
 
 Each child, each run:
