@@ -558,7 +558,8 @@ how a supervisor sees lost redundancy: each peer logs `state="down"` at warn whe
 its last session ends and `state="up"` at info when one serves again, with the
 peer's URL (no credentials) and `reconnects`, how often it has come back.
 A drop and return too quick to see singly still logs one of each, except while
-a credential renewal overlaps two sessions.
+a credential renewal overlaps two sessions. A renewal's replacement seen only
+after the old session ended logs `down` and `up` but counts no return.
 
 ## Auth
 

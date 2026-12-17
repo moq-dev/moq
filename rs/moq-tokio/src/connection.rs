@@ -937,6 +937,14 @@ impl Observation {
 			phase: Phase::Disconnected { failure: None },
 		}
 	}
+
+	/// Stopped for good once a first session ended, for tests standing in for a dial.
+	pub fn closed() -> Self {
+		Self {
+			phase: Phase::Closed { failure: None },
+			..Self::disconnected()
+		}
+	}
 }
 
 impl State {

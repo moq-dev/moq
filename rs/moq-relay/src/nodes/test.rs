@@ -85,8 +85,8 @@ fn history(nodes: &Nodes) -> (usize, u64, Option<kio::clock::Instant>) {
 async fn reconnects_count_each_return_however_the_session_came_back() {
 	let nodes = Nodes::default();
 	let dial = nodes.dial(&key("https://peer.example/"));
-	let connected = observation(Some(moq_tokio::Transport::Quic));
-	dial.observe(1, &connected);
+	let connected = || observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &connected());
 	assert_eq!(history(&nodes), (1, 0, None), "a first connect is no reconnect");
 
 	// The connection's own redial, seen going down and back.
@@ -94,20 +94,47 @@ async fn reconnects_count_each_return_however_the_session_came_back() {
 	dial.observe(1, &observation(None));
 	let (_, _, down) = history(&nodes);
 	assert_eq!(down, Some(kio::clock::now()));
-	dial.observe(1, &connected);
+	dial.observe(1, &connected());
 	assert_eq!(history(&nodes), (1, 1, down));
 
 	// A failed attempt ends the dial's sessions; the retry's session is a return.
 	dial.disconnected();
 	assert_eq!(history(&nodes).1, 1);
-	dial.observe(2, &connected);
+	dial.observe(2, &connected());
 	assert_eq!(history(&nodes).1, 2);
 
 	// So is the first session of a dial replaced after the old one's ended.
 	drop(dial);
 	let replacement = nodes.dial(&key("https://peer.example/"));
-	replacement.observe(3, &connected);
+	replacement.observe(3, &connected());
 	assert_eq!(history(&nodes).1, 3);
+}
+
+#[test]
+fn a_closed_session_seen_again_counts_nothing() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	dial.observe(1, &observation(Some(moq_tokio::Transport::Quic)));
+	let closed = moq_tokio::connection::Observation::closed();
+	dial.observe(1, &closed);
+	let down = history(&nodes);
+	assert_eq!((down.0, down.1), (0, 0));
+	dial.observe(1, &closed);
+	assert_eq!(history(&nodes), down);
+}
+
+#[kio::test]
+async fn a_replacement_seen_after_the_old_session_s_drop_is_no_reconnect() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	dial.observe(1, &observation(Some(moq_tokio::Transport::Quic)));
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	let replacement = observation(Some(moq_tokio::Transport::Quic));
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	dial.observe(1, &observation(None));
+	let (_, _, down) = history(&nodes);
+	dial.observe(2, &replacement);
+	assert_eq!(history(&nodes), (1, 0, down));
 }
 
 #[test]
@@ -208,6 +235,7 @@ fn every_return_between_two_reads_counts() {
 
 	// The leg's count carries over its time offline: its return counts once.
 	leg.connects += 1;
+	leg.last_connected = Some(kio::clock::now());
 	leg.phase = observation(Some(moq_tokio::Transport::Quic)).phase;
 	dial.observe(1, &leg);
 	assert_eq!(history(&nodes).1, 4);

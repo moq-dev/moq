@@ -34,7 +34,8 @@ struct Peer {
 	/// Only the newest dial's serving leg publishes an address.
 	dial: Arc<PeerKey>,
 	observed_address: Option<std::net::SocketAddr>,
-	/// Each leg by `conn` id, kept while it redials so its drop count carries over.
+	/// Each leg by `conn` id, kept while it redials so its drop count carries over, and once
+	/// closed until its dial clears it, so a repeated final observation counts nothing.
 	legs: BTreeMap<u64, Leg>,
 	last_connected: Option<kio::clock::Instant>,
 	reconnects: u64,
@@ -48,6 +49,8 @@ struct Leg {
 	transport: Option<moq_tokio::Transport>,
 	/// The leg's drop count when last observed.
 	disconnects: u64,
+	/// Ended: nothing it reports after counts.
+	closed: bool,
 }
 
 impl Peer {
@@ -56,16 +59,23 @@ impl Peer {
 	}
 
 	/// Log a change in whether any session serves, counting a return after the first connect.
+	/// A session that connected before the last drop overlapped it, though seen after it.
 	fn transition(
 		&mut self,
 		peer: &PeerKey,
 		was_up: bool,
 		connected_before: bool,
+		connected_at: Option<kio::clock::Instant>,
 		dropped_at: Option<kio::clock::Instant>,
 	) {
 		match (was_up, self.up()) {
 			(true, false) => self.went_down(peer, dropped_at),
-			(false, true) => self.came_up(peer, connected_before),
+			(false, true) => {
+				let overlapped = connected_at
+					.zip(self.last_disconnected)
+					.is_some_and(|(up, down)| up < down);
+				self.came_up(peer, connected_before && !overlapped)
+			}
 			_ => {}
 		}
 	}
@@ -161,7 +171,8 @@ pub struct PeerState {
 	#[serde(rename = "last_connected_seconds_ago", serialize_with = "seconds_ago")]
 	pub last_connected: Option<kio::clock::Instant>,
 	/// Returns to service after the first connect, however the session came back, including
-	/// those between two reads. While a credential renewal overlaps two sessions, a drop and
+	/// those between two reads. A session that connected before the last drop is no return,
+	/// even when seen after it. While a credential renewal overlaps two sessions, a drop and
 	/// return of one between two reads is not counted, as either may have been serving.
 	pub reconnects: u64,
 	/// When the last live session ended, as its connection recorded it, retained like
@@ -329,6 +340,9 @@ impl Dial {
 		let last_connected = peer.last_connected.max(observation.last_connected);
 		let closed = matches!(observation.phase, Phase::Closed { .. });
 		let leg = peer.legs.get(&id);
+		if leg.is_some_and(|leg| leg.closed) {
+			return;
+		}
 		let (seen, drops) = leg.map_or((None, 0), |leg| (leg.transport, leg.disconnects));
 		// A leg is a new connection, so one first seen has dropped as often as it says.
 		let dropped = observation.disconnects.saturating_sub(drops);
@@ -353,21 +367,19 @@ impl Dial {
 			.iter()
 			.all(|(&other, leg)| other == id || leg.transport.is_none());
 		peer.last_connected = last_connected;
-		if closed {
-			peer.legs.remove(&id);
-		} else {
-			let leg = Leg {
-				dial: self.peer.clone(),
-				transport,
-				disconnects: observation.disconnects.max(drops),
-			};
-			peer.legs.insert(id, leg);
-		}
+		let leg = Leg {
+			dial: self.peer.clone(),
+			transport,
+			disconnects: observation.disconnects.max(drops),
+			closed,
+		};
+		peer.legs.insert(id, leg);
 		let dropped_at = observation.last_disconnected;
 		if alone && dropped > 0 {
 			peer.replay(&self.peer, was_up, connected_before, dropped, dropped_at);
 		} else {
-			peer.transition(&self.peer, was_up, connected_before, dropped_at);
+			let connected_at = observation.last_connected;
+			peer.transition(&self.peer, was_up, connected_before, connected_at, dropped_at);
 		}
 		state.revision += 1;
 	}
@@ -396,7 +408,7 @@ impl Dial {
 		peer.legs
 			.retain(|&id, leg| !Arc::ptr_eq(&leg.dial, &self.peer) || !remove(id));
 		if peer.legs.len() != before {
-			peer.transition(&self.peer, was_up, true, None);
+			peer.transition(&self.peer, was_up, true, None, None);
 			state.revision += 1;
 		}
 	}
