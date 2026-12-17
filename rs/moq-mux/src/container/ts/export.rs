@@ -2766,10 +2766,9 @@ where
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
 		// Audio goes out at most half the delay ahead (`audio_reach`).
-		self.program.audio_floor = (self.program.mux_rate_override.is_none()
-			&& catalog_rate != 0
-			&& self.program.delay < 2 * PCR_INTERVAL)
-			.then(|| AudioFloor::new(padded(catalog_rate), &catalog));
+		self.program.audio_floor =
+			(self.program.mux_rate_override.is_none() && catalog_rate != 0 && self.program.delay < 2 * PCR_INTERVAL)
+				.then(|| AudioFloor::new(padded(catalog_rate), &catalog));
 		let mux_rate = match (self.program.mux_rate_override, &self.program.audio_floor) {
 			(Some(rate), _) => (rate != 0).then_some(rate),
 			(None, Some(floor)) => Some(floor.rate(|name| self.program.largest(name))),
