@@ -121,6 +121,7 @@ export class Fixture {
 			versions,
 			generation = 0,
 			audioCodec = "opus",
+			echoPath,
 		}: {
 			url: string;
 			name: string;
@@ -128,6 +129,8 @@ export class Fixture {
 			versions?: string[];
 			generation?: number;
 			audioCodec?: AudioCodec;
+			/** The catalog's `echo` path, soliciting viewer feedback; none when absent. */
+			echoPath?: string;
 		},
 	) {
 		this.#generation = generation;
@@ -176,6 +179,7 @@ export class Fixture {
 			enabled: true,
 			name: Moq.Path.from(name),
 			display: capture.out.display,
+			echoPath: echoPath === undefined ? undefined : Moq.Path.normalizeRelative(echoPath),
 		});
 		this.#broadcast = broadcast;
 		this.#signals.cleanup(() => broadcast.close());
