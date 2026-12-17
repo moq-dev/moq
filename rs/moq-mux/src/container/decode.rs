@@ -40,7 +40,8 @@ pub(crate) enum Settle {
 /// Without a `jitter`, the SPS's depth bounds it, and so does how far a frame was presented
 /// below the highest PTS read before it. A frame that still comes in below a settled slot
 /// (reordering deeper than all of those) is nudged one tick past the last DTS, so the clock
-/// stays strictly increasing.
+/// stays strictly increasing until the end of the tick range, where only a publisher's bogus
+/// timestamps reach and it holds.
 ///
 /// A source whose PTS stops advancing would hold every frame after it here, so a frame that
 /// has waited longer than its lookahead plus the export's delay is overdue, and settled at
@@ -98,7 +99,7 @@ impl<T> DecodeClock<T> {
 		if let Some(high) = self.high
 			&& pts < high
 		{
-			self.reach = self.reach.max(high - pts + 1).min(MAX_REORDER);
+			self.reach = self.reach.max((high - pts).saturating_add(1)).min(MAX_REORDER);
 		}
 		self.high = Some(self.high.map_or(pts, |high| high.max(pts)));
 		let at = self.slots.partition_point(|&slot| slot <= pts);
@@ -141,7 +142,7 @@ impl<T> DecodeClock<T> {
 		self.bytes -= cost;
 		let dts = slot.saturating_sub(self.delay);
 		let dts = match self.last {
-			Some(last) if dts <= last => last + 1,
+			Some(last) if dts <= last => last.saturating_add(1),
 			_ => dts,
 		};
 		self.last = Some(dts);

@@ -577,7 +577,8 @@ impl Playlist {
 			covered: entry.gap && entry.duration.is_zero(),
 			segment: entry.segment,
 			discontinuity,
-			derived: entry.program_date_time.map(|pdt| pdt + entry.duration),
+			// Past `Wall`'s range, the next segment restates its own.
+			derived: entry.program_date_time.and_then(|pdt| pdt.checked_add(entry.duration)),
 		});
 	}
 

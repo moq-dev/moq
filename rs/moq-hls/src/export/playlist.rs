@@ -120,7 +120,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 					humantime::format_rfc3339_millis(pdt.into())
 				);
 			}
-			derived = Some(pdt + segment.duration);
+			// A publisher's clock may sit at the end of `Wall`'s range; the next segment then
+			// restates its own.
+			derived = pdt.checked_add(segment.duration);
 		}
 		if segment.gap {
 			let _ = writeln!(out, "#EXT-X-GAP");

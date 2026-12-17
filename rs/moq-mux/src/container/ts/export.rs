@@ -113,7 +113,8 @@ fn audio_floor(catalog: &Catalog<impl catalog::Catalog>) -> u64 {
 		.filter_map(|(name, config)| {
 			// The catalog is untrusted: no frame outgrows the decoder buffer that holds it.
 			let size = audio_buffer(config, &audio_kind(config, name).ok()?).size?;
-			let frame = (config.bitrate? / 8 * 1024 / u64::from(config.sample_rate.max(1))).min(size as u64);
+			let frame =
+				((config.bitrate? / 8).saturating_mul(1024) / u64::from(config.sample_rate.max(1))).min(size as u64);
 			let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
 			Some(pes.div_ceil(schedule::PAYLOAD as u64))
 		})
@@ -6453,6 +6454,28 @@ mod tests {
 			})
 		);
 		assert_eq!(verbatim_buffer(&kind, &[descriptor(0x0a)]), None);
+	}
+
+	/// A publisher's timestamps can reach the end of the tick range; the clock holds there
+	/// rather than overflowing.
+	#[test]
+	fn the_decode_clock_holds_at_the_end_of_the_tick_range() {
+		assert_eq!(run_clock(&[u64::MAX, u64::MAX], 0, 0), [u64::MAX, u64::MAX]);
+		assert_eq!(run_clock(&[u64::MAX, 0], 0, 0), [u64::MAX, u64::MAX]);
+	}
+
+	/// An untrusted catalog's AAC bitrate can be anything; the audio floor saturates at the
+	/// decoder buffer's frame cap, as any bitrate past it does.
+	#[test]
+	fn an_absurd_aac_bitrate_saturates_the_audio_floor() {
+		let floor = |bitrate| {
+			let mut catalog = crate::catalog::hang::Catalog::<crate::container::ts::catalog::Ext>::default();
+			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.bitrate = Some(bitrate);
+			catalog.audio.renditions.insert("audio".into(), config);
+			super::audio_floor(&catalog)
+		};
+		assert_eq!(floor(u64::MAX), floor(1 << 40));
 	}
 
 	/// Push a decode-order PTS stream (90 kHz) through the decode clock under a catalog
