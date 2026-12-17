@@ -5229,3 +5229,84 @@ async fn av1_samples_split_across_reads_restore_the_same_header() {
 		assert_eq!(av1_import(&[], &samples, read).await, whole, "reads of {read}");
 	}
 }
+
+/// A subscriber to the first video rendition.
+async fn av1_subscribe(
+	consumer: &moq_net::broadcast::Consumer,
+	catalog: &crate::catalog::Producer,
+) -> crate::container::Consumer<crate::catalog::hang::Wire> {
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().expect("a video rendition");
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video))
+}
+
+/// Every frame `reader` reads, until the track ends or fails.
+async fn av1_published(
+	mut reader: crate::container::Consumer<crate::catalog::hang::Wire>,
+) -> Vec<(bool, bytes::Bytes)> {
+	let mut frames = Vec::new();
+	while let Ok(Some(frame)) = reader.read_frame().await {
+		frames.push((frame.keyframe, frame.payload));
+	}
+	frames
+}
+
+/// A rejoin may skip a new sequence header, so the header held from before it is not restored to
+/// the keyframe after it.
+#[tokio::test(start_paused = true)]
+async fn av1_a_rejoin_forgets_the_held_header() {
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let keyed = [delimiter, header, frame].concat();
+	let headerless = [delimiter, frame].concat();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&av1_init(header)).unwrap();
+	importer.decode(&payload_fragment(0, 3000, &[(0, 0, &keyed)])).unwrap();
+	importer.rejoin().unwrap();
+	importer
+		.decode(&payload_fragment(9000, 3000, &[(0, 0, &headerless)]))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let frames = av1_published(av1_subscribe(&consumer, &catalog).await).await;
+	assert_eq!(frames, [(true, keyed.into()), (true, headerless.into())]);
+}
+
+/// Input that ends while a keyframe's leading OBUs are still held closes the group before it whole,
+/// as it would have had the keyframe opened on its first byte.
+#[tokio::test(start_paused = true)]
+async fn av1_a_truncated_keyframe_lead_closes_the_group_before_it() {
+	const NON_SYNC: u32 = 0x0001_0000;
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let keyed = [delimiter, header, frame].concat();
+	let delta = [delimiter, frame].concat();
+
+	let mut input = av1_init(&[]).to_vec();
+	input.extend(payload_fragment(0, 3000, &[(0, 0, &keyed), (0, NON_SYNC, &delta)]));
+	input.extend(payload_fragment(6000, 3000, &[(0, 0, &delta)]));
+	// One byte of the next keyframe arrives: too little to find its first picture OBU.
+	input.truncate(input.len() - (delta.len() - 1));
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let reader = av1_subscribe(&consumer, &catalog).await;
+	assert!(importer.finish().is_err(), "the input ends inside a sample");
+
+	let frames = av1_published(reader).await;
+	assert_eq!(frames, [(true, keyed.into()), (false, delta.into())]);
+}

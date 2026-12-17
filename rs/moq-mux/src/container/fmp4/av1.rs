@@ -46,6 +46,11 @@ impl Av1 {
 		}
 	}
 
+	/// Drop the held header, after a gap that may have carried a new one.
+	pub fn forget(&mut self) {
+		self.held = None;
+	}
+
 	/// Hold `chunk` of a sync sample of `len` bytes behind the bytes `held` already has, until they
 	/// show where its header goes, or return `None` while more are needed.
 	pub fn stage(&mut self, held: &mut BytesMut, chunk: &mut &[u8], len: usize) -> Option<Staged> {

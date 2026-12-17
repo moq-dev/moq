@@ -1230,23 +1230,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 								};
 								// An AV1 sync sample opens once its leading OBUs have arrived.
 								if let Some(staged) = staged {
-									if *sample_index == 0 {
-										pending.placement.new_segment = track.segment != Some(self.segment);
-									}
-									let (mut writer, opened) =
-										open_sample(output, pending, *sample_index, track.timescale, staged.added())?;
-									match &staged.header {
-										Some((at, header)) => {
-											writer.write(&staged.lead[..*at])?;
-											writer.write(header)?;
-											writer.write(&staged.lead[*at..])?;
-										}
-										None => writer.write(&staged.lead)?,
-									}
-									pending.writer = Some(writer);
-									if opened {
-										track.segment = Some(self.segment);
-									}
+									open_staged(
+										output,
+										&mut track.segment,
+										track.timescale,
+										pending,
+										*sample_index,
+										self.segment,
+										&staged,
+									)?;
 								}
 							}
 							if let Some(writer) = &mut pending.writer {
@@ -1813,6 +1805,36 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 }
 
 /// Open one sample's frame without retaining its payload in the importer.
+/// Open `pending`'s sample `index`, writing the bytes staging held back and any header it restores,
+/// and record that the track has published into `segment`.
+fn open_staged<E: crate::catalog::hang::CatalogExt>(
+	output: &mut Output<E>,
+	published: &mut Option<u64>,
+	timescale: moq_net::Timescale,
+	pending: &mut PendingTrack,
+	index: usize,
+	segment: u64,
+	staged: &super::av1::Staged,
+) -> Result<()> {
+	if index == 0 {
+		pending.placement.new_segment = *published != Some(segment);
+	}
+	let (mut writer, opened) = open_sample(output, pending, index, timescale, staged.added())?;
+	match &staged.header {
+		Some((at, header)) => {
+			writer.write(&staged.lead[..*at])?;
+			writer.write(header)?;
+			writer.write(&staged.lead[*at..])?;
+		}
+		None => writer.write(&staged.lead)?,
+	}
+	pending.writer = Some(writer);
+	if opened {
+		*published = Some(segment);
+	}
+	Ok(())
+}
+
 fn open_sample<E: crate::catalog::hang::CatalogExt>(
 	output: &mut Output<E>,
 	pending: &PendingTrack,
@@ -1882,6 +1904,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					.flat_map(|traf| &traf.trun)
 					.any(|run| !run.samples.is_empty())
 			}) {
+			// A sync sample still held to read its AV1 lead opens with the bytes that arrived, as
+			// it would have without the hold, so the group before it closes whole.
+			self.open_held()?;
 			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
 		self.buffer = BytesMut::new();
@@ -1913,6 +1938,39 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(Finished { _import: self, failed })
 	}
 
+	/// Open the sample whose leading bytes staging holds, if input stopped inside one.
+	fn open_held(&mut self) -> Result<()> {
+		let Some(Body::Media(mdat)) = &mut self.body else {
+			return Ok(());
+		};
+		let Some(Chunk {
+			output: ChunkOutput::Media { track: index, sample },
+			..
+		}) = mdat.chunks.front()
+		else {
+			return Ok(());
+		};
+		let (index, sample) = (*index, *sample);
+		let pending = &mut mdat.tracks[index];
+		if pending.writer.is_some() || pending.lead.is_empty() {
+			return Ok(());
+		}
+		let track = self.tracks.get_mut(&pending.id).expect("planned media track");
+		let staged = super::av1::Staged {
+			lead: pending.lead.split().freeze(),
+			header: None,
+		};
+		open_staged(
+			&mut track.output,
+			&mut track.segment,
+			track.timescale,
+			pending,
+			sample,
+			self.segment,
+			&staged,
+		)
+	}
+
 	/// Close the current group on every track, keying the groups after it at their own times: for
 	/// a source that lost what came between and can't name where it resumes until it reads it,
 	/// such as an HLS reader that fell behind its playlist. Video resumes at its next sync sample,
@@ -1942,6 +2000,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// The next group opens on a sync sample, so video drops the samples before one.
 			if track.kind == Kind::Video {
 				track.orphaned = true;
+			}
+			// What the gap carried is unknown, a new sequence header included, so restoration waits
+			// for a sample that carries one.
+			if let Some(av1) = &mut track.av1 {
+				av1.forget();
 			}
 			media!(&mut track.output, producer => producer.cut(None)?, passthrough => passthrough.rejoin()?);
 		}
