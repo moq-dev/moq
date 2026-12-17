@@ -49,7 +49,9 @@
 //! two grants announced again under two claimants, so a node that hears a claim's publisher
 //! ended it holds back every copy of it standing then (the same announcer, first in the
 //! chain, from the same prefix, at no newer epoch, at whatever path it is presented)
-//! until each copy's own end arrives: no copy shows a moment between the two ends.
+//! until each copy's own end arrives: no copy shows a moment between the two ends. Where
+//! the claimant that ended it still files the same claim deeper, the end spares the copies
+//! at that filing's epoch there and below: that filing stands.
 //!
 //! Each neighbour asks for a set of prefixes edited in place, as under the path rule: a
 //! routing neighbour forwards for the whole domain, so it asks for the whole tree, and
@@ -2478,7 +2480,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let mut restated = Vec::new();
 		for (broadcast, of, epoch) in &ended {
 			let lost = lost_by_id.get(&broadcast.1).map_or(&[][..], Vec::as_slice);
-			for held in self.withdraw(broadcast, *of, *epoch, lost) {
+			for held in self.withdraw(origin, broadcast, *of, *epoch, lost) {
 				if self.givers.contains_key(&held) {
 					restated.push((held, Change::Ended));
 				}
@@ -2493,8 +2495,16 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// any stands. `lost` are the claims of `broadcast`'s identity that the same message
 	/// lost, each with its path, what it was a copy of, and its epoch: a copy among them
 	/// ends with the claim, held back or not.
+	///
+	/// The end spares, at and below each path where `origin`, which ended it, still files
+	/// a copy that stands, the copies at that filing's epoch: the claim is filed there
+	/// too, as one origin's handles scoped to `room` and `room/a/b` file one claim at
+	/// both, so those are copies of a filing that has not ended. Should `origin` end that
+	/// filing later, its own end holds them back then. A copy this node adopted as
+	/// presented at a prefix it asked for is no filing of its own (`Self::files`).
 	fn withdraw(
 		&mut self,
+		origin: NodeName,
 		broadcast: &Broadcast<I>,
 		ended: Of,
 		epoch: u64,
@@ -2516,26 +2526,44 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		paths.extend(lost_at.map(|(at, ..)| at.clone()));
 		paths.insert(path.clone());
 		self.count(paths.len());
+		let copy_of = |at: &Path| (announcer, (at.parts().count() - base) as u64);
+		// The epoch of each filing of the claim `origin` still holds and shows.
+		let filed: BTreeMap<Path, u64> = (paths.iter())
+			.filter_map(|at| {
+				let here = (at.clone(), identity.clone());
+				let claim = self.known.get(&origin)?.items.get(&here)?;
+				let standing = self::of(claim, origin) == copy_of(at) && claim.item.epoch() <= epoch;
+				let standing = standing && !self.stale_copy(&here, claim, Holder::Origin(origin));
+				let standing = standing && self.files(origin, &here, claim);
+				standing.then(|| (at.clone(), claim.item.epoch()))
+			})
+			.collect();
+		self.count(filed.len());
 		let mut held = Vec::new();
 		for at in paths {
-			let of = (announcer, (at.parts().count() - base) as u64);
-			let copy = |by: Of, claim: &Claim<A>| by == of && claim.item.epoch() <= epoch;
+			// The deepest standing filing at or above `at` spares copies at its epoch.
+			let spared = super::prefix::heads(&at)
+				.filter_map(|head| filed.get(head))
+				.last()
+				.copied();
+			let of = copy_of(&at);
+			let copy = |by: Of, at_epoch: u64| by == of && at_epoch <= epoch && Some(at_epoch) != spared;
 			let here = (at, identity.clone());
 			// The reader there showed a copy, a claim that stands, or one that went with this
 			// end: a lost claim that was no copy of the ended one waits out the debounce.
-			let other = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && !(*by == of && *at_epoch <= epoch);
-			let lost_copy = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && *by == of && *at_epoch <= epoch;
+			let other = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && !copy(*by, *at_epoch);
+			let lost_copy = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && copy(*by, *at_epoch);
 			let origins: BTreeSet<NodeName> = (self.claimants.get(&here.0).and_then(|claims| claims.get(identity)))
 				.into_iter()
 				.flatten()
 				.filter(|origin| {
 					let claim = self.known.get(origin).and_then(|known| known.items.get(&here));
-					claim.is_some_and(|claim| copy(self::of(claim, **origin), claim))
+					claim.is_some_and(|claim| copy(self::of(claim, **origin), claim.item.epoch()))
 				})
 				.copied()
 				.collect();
 			let peers: BTreeSet<N> = (self.givers.get(&here).into_iter().flatten())
-				.filter(|(_, claim)| given_of(claim).is_some_and(|by| copy(by, claim)))
+				.filter(|(_, claim)| given_of(claim).is_some_and(|by| copy(by, claim.item.epoch())))
 				.map(|(peer, _)| *peer)
 				.collect();
 			self.count(origins.len() + peers.len());
@@ -2563,6 +2591,27 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			held.push(here);
 		}
 		held
+	}
+
+	/// Whether `origin` files `claim` of `broadcast` at its path rather
+	/// than only a broader claim presented there. This node's own copy given by
+	/// neighbours is filed when a giver of the same claim, not held back, gave it inside a
+	/// prefix this node asked it for, where a claim stands for itself; one given only at a
+	/// prefix asked for may be a broader claim lowered to it. A neighbour gone takes what
+	/// it was asked with it.
+	fn files(&self, origin: NodeName, broadcast: &Broadcast<I>, claim: &Claim<A>) -> bool {
+		if !self.is_self(origin) || claim.item.above() == 0 || !self.sources.contains_key(broadcast) {
+			return true;
+		}
+		let by = of(claim, origin);
+		(self.givers.get(broadcast).into_iter().flatten()).any(|(peer, given)| {
+			let asked = self.peers.get(peer).map(|peer| &peer.asked);
+			given_of(given) == Some(by)
+				&& given.item.above() == claim.item.above()
+				&& given.item.epoch() == claim.item.epoch()
+				&& !self.stale_copy(broadcast, given, Holder::Peer(*peer))
+				&& asked.is_some_and(|asked| !asked.contains_key(&broadcast.0))
+		})
 	}
 
 	/// A holder let go of its copy of an ended claim of `broadcast`, as `release` says:

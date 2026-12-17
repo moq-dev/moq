@@ -654,6 +654,167 @@ fn ending_an_exact_claim_leaves_a_broader_one() {
 	assert_eq!(shown.item.above, 1);
 }
 
+/// Ending one filing of a claim leaves the claim where its claimant still files it, as one
+/// origin's handles scoped to `live` and `live/hd` file one claim at both: what stands at
+/// and below the deeper filing is a copy of a claim that has not ended. With no deeper
+/// filing, each copy presented there is of the ended one and is held back.
+#[test]
+fn ending_one_filing_of_a_claim_leaves_a_deeper_one() {
+	for filed in [true, false] {
+		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+		open(&mut router, 2, Role::Routing(node(2)));
+		open(&mut router, 4, Role::Routing(node(4)));
+		router.recv(2, route(2, 2, 1)).unwrap();
+		router.recv(4, route(4, 4, 2)).unwrap();
+		// Announcer 9's claim of the root, filed or presented `above` segments below it.
+		let live = |path: &str, chain: Vec<u64>, above: u64| {
+			let Change::Live(claim) = chained(chain) else {
+				unreachable!("a live claim");
+			};
+			let item = Run { epoch: 0, above };
+			((p(path), 7), Change::Live(Claim { item, ..claim }))
+		};
+		let claims = |origin: u64, changes, floor: Rev| Msg::Claims {
+			origin: node(origin),
+			changes,
+			floor,
+		};
+		let mut changes = vec![live("live", vec![9, 2], 1)];
+		if filed {
+			changes.push(live("live/hd", vec![9, 2], 2));
+		}
+		router.recv(2, claims(2, changes, 1)).unwrap();
+		let copies = vec![live("live/hd", vec![9, 4], 2), live("live/hd/x", vec![9, 4], 3)];
+		router.recv(4, claims(4, copies, 1)).unwrap();
+
+		router
+			.recv(2, claims(2, vec![((p("live"), 7), Change::Ended)], 2))
+			.unwrap();
+		let shown = router.shown();
+		assert!(!shown.contains_key(&(7, p("live"))), "filed {filed}: the ended filing");
+		for path in ["live/hd", "live/hd/x"] {
+			assert_eq!(shown.contains_key(&(7, p(path))), filed, "filed {filed}: {path}");
+		}
+	}
+}
+
+/// A deeper filing spares only the copies at its own epoch: a copy of the ended epoch
+/// there is held back, and the deeper filing's own later end holds back the copies it
+/// spared. A deeper filing already held back as a copy of an earlier end spares nothing.
+#[test]
+fn a_deeper_filing_spares_only_copies_at_its_epoch() {
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	for peer in [2, 4, 5] {
+		open(&mut router, peer as usize, Role::Routing(node(peer)));
+		router.recv(peer as usize, route(peer, peer, 1)).unwrap();
+	}
+	let live = |path: &str, chain: Vec<u64>, epoch: u64, above: u64| {
+		let Change::Live(claim) = chained(chain) else {
+			unreachable!("a live claim");
+		};
+		(
+			(p(path), 7),
+			Change::Live(Claim {
+				item: Run { epoch, above },
+				..claim
+			}),
+		)
+	};
+	let claims = |origin: u64, changes, floor: Rev| Msg::Claims {
+		origin: node(origin),
+		changes,
+		floor,
+	};
+	let ended = |path: &str| ((p(path), 7), Change::Ended);
+	let shown = |router: &Router<usize, u64, Run>, path: &str| router.shown().contains_key(&(7, p(path)));
+
+	// Node 2 files announcer 9's root claim at `live` at epoch 2 and at `live/hd` at epoch 1.
+	let changes = vec![live("live", vec![9, 2], 2, 1), live("live/hd", vec![9, 2], 1, 2)];
+	router.recv(2, claims(2, changes, 1)).unwrap();
+	// Node 4 holds an epoch-2 copy at `live/hd/x` and an epoch-1 copy at `live/hd/y`.
+	let changes = vec![live("live/hd/x", vec![9, 4], 2, 3), live("live/hd/y", vec![9, 4], 1, 3)];
+	router.recv(4, claims(4, changes, 1)).unwrap();
+
+	router.recv(2, claims(2, vec![ended("live")], 2)).unwrap();
+	assert!(shown(&router, "live/hd"), "the deeper filing stands");
+	assert!(!shown(&router, "live/hd/x"), "a copy of the ended epoch is held back");
+	assert!(
+		shown(&router, "live/hd/y"),
+		"a copy at the deeper filing's epoch is spared"
+	);
+
+	router.recv(2, claims(2, vec![ended("live/hd")], 3)).unwrap();
+	assert!(
+		!shown(&router, "live/hd/y"),
+		"the deeper filing's own end holds it back"
+	);
+
+	// Node 5 files the claim at `live` and `live/hd` at epoch 3, and node 4 at `live/hd`
+	// alone. Node 4's end holds back node 5's filing at `live/hd` as a copy, which then
+	// spares nothing when node 5 ends `live`: node 2's copy there, claimed between the
+	// two ends, is held back.
+	router
+		.recv(4, claims(4, vec![live("live/hd", vec![9, 4], 3, 2)], 2))
+		.unwrap();
+	let changes = vec![live("live", vec![9, 5], 3, 1), live("live/hd", vec![9, 5], 3, 2)];
+	router.recv(5, claims(5, changes, 1)).unwrap();
+	router.recv(4, claims(4, vec![ended("live/hd")], 3)).unwrap();
+	assert!(
+		!shown(&router, "live/hd"),
+		"node 5's filing there is a copy of node 4's"
+	);
+	router
+		.recv(2, claims(2, vec![live("live/hd", vec![9, 2], 3, 2)], 4))
+		.unwrap();
+	assert!(shown(&router, "live/hd"), "node 2's copy came after the end");
+	router.recv(5, claims(5, vec![ended("live")], 2)).unwrap();
+	assert!(!shown(&router, "live/hd"), "node 5's held filing spares nothing");
+}
+
+/// A copy this node adopted as presented at a prefix it asked a neighbour for is no filing
+/// of its own, so it spares nothing when the claim it was presented from ends; one filed
+/// inside a prefix asked for stands for itself and does, even while a neighbour asked
+/// for exactly its path, which may only present it, is the one this node takes it from.
+#[test]
+fn an_adopted_presentation_is_no_filing() {
+	// What node 5 is asked for, and whether node 6 also gives the claim at `room/a/b`.
+	for (asked, beneath, spared) in [
+		("room/a/b", false, false),
+		("room/a", false, true),
+		("room/a/b", true, true),
+	] {
+		let case = format!("asked {asked}, given beneath {beneath}");
+		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+		open(&mut router, 5, Role::Scoped(vec![p(asked)]));
+		open(&mut router, 6, Role::Scoped(vec![p("room")]));
+		let give = |path: &str, change: Change<Run>| Msg::Announce {
+			changes: vec![((p(path), 7), change)],
+		};
+		let copy = |above: u64| {
+			let Change::Live(claim) = chained(vec![9, 8]) else {
+				unreachable!("a live claim");
+			};
+			Change::Live(Claim {
+				item: Run { epoch: 0, above },
+				..claim
+			})
+		};
+		// Node 5 wins the tie, so it is the copy's source.
+		router.recv(5, give("room/a/b", copy(3))).unwrap();
+		router.recv(6, give("room", copy(1))).unwrap();
+		if beneath {
+			router.recv(6, give("room/a/b", copy(3))).unwrap();
+		}
+		let shown = |router: &Router<usize, u64, Run>| router.shown().contains_key(&(7, p("room/a/b")));
+		assert!(shown(&router), "{case}");
+
+		router.recv(6, give("room", Change::Ended)).unwrap();
+		assert_eq!(shown(&router), spared, "{case}");
+		router.recv(5, give("room/a/b", copy(3))).unwrap();
+		assert_eq!(shown(&router), spared, "{case}: restated");
+	}
+}
+
 /// A reader below an ended claim that shows another claim there, lost in the same
 /// message, shows it unavailable for the debounce rather than ending it, nearer than the
 /// ended claim's copy or at its distance, while that copy stays held back. A copy of the
