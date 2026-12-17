@@ -134,10 +134,7 @@ pub(crate) struct Pipeline {
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
 	probed: VecDeque<Published>,
-	/// The retirement signal for each rung name being served. Keyed by name
-	/// rather than reaped when a task exits, since the entry a name maps to is
-	/// always the newest task for it and a signal sent to one that already ended
-	/// goes nowhere.
+	/// One retirement signal per published name, shared by the metadata and payload handlers.
 	serving: HashMap<String, tokio::sync::watch::Sender<bool>>,
 	/// Whether the ladder left out a rung whose probe failed, so a later snapshot of the
 	/// same picture tries it again: an encoder out of sessions refuses a size it takes later.
@@ -298,8 +295,11 @@ impl Pipeline {
 	/// such rung right now.
 	pub(crate) fn rung(&mut self, name: &str) -> Option<rung::Rung> {
 		let published = self.rungs.iter().find(|published| published.rung.name == name)?;
-		let (retired, retire) = rung::Retire::channel();
-		self.serving.insert(published.rung.name.clone(), retired);
+		let retired = self
+			.serving
+			.entry(published.rung.name.clone())
+			.or_insert_with(|| tokio::sync::watch::channel(false).0);
+		let retire = rung::Retire::from_sender(retired);
 
 		Some(rung::Rung {
 			linger: self.config.effective_linger(),

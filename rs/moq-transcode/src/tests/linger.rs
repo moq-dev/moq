@@ -230,3 +230,67 @@ async fn video(mut config: Config) -> (Source, pipeline::Pipeline) {
 	config.decoder.backend = moq_video::decode::Backend::Software;
 	live_ladder(config).await
 }
+
+#[tokio::test]
+async fn a_metadata_reader_neither_starts_nor_extends_the_encoder() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (source, mut ladder) = video(Config {
+		linger: Duration::from_secs(5),
+		..Default::default()
+	})
+	.await;
+	let output = moq_net::broadcast::Info::new().produce();
+	output.serve_timestamps();
+	let mut requests = output.requests();
+	let consumer = output.consume();
+	let name = "video/120p";
+	let pending = consumer.meta(name).unwrap().subscribe(None);
+	let request = requests.requested_track().await.unwrap();
+	assert!(request.meta());
+	let rung = ladder.rung(name).unwrap();
+	let mut active = rung.media.active.consume();
+	let mut timing = std::pin::pin!(rung::serve(rung, request));
+	let mut metadata = pending.await.unwrap();
+	media_group(&source._track, Open::Append, frames(0, 1))
+		.finish_at(FRAME)
+		.unwrap();
+	tokio::select! {
+		_ = &mut timing => panic!("metadata ended"),
+		group = metadata.recv_group() => assert_eq!(group.unwrap().unwrap().start, 0),
+	}
+	assert!(!active.try_next().unwrap().encoding);
+	let pending = consumer.track(name).unwrap().subscribe(None);
+	let request = requests.requested_track().await.unwrap();
+	assert!(!request.meta());
+	let mut live = std::pin::pin!(rung::serve(ladder.rung(name).unwrap(), request));
+	let mut viewer = pending.await.unwrap();
+	tokio::select! {
+		_ = &mut live => panic!("payload ended"),
+		_ = &mut timing => panic!("metadata ended"),
+		_ = async {
+			let mut group = viewer.recv_group().await.unwrap().unwrap();
+			while group.read_frame().await.unwrap().is_some() {}
+		} => {}
+	}
+	assert!(active.try_next().unwrap().encoding);
+	drop(viewer);
+	assert!(futures::poll!(&mut live).is_pending());
+	clock.advance(Duration::from_secs(4)).unwrap();
+	assert!(futures::poll!(&mut live).is_pending());
+	assert!(active.try_next().is_none());
+	clock.advance(Duration::from_secs(1)).unwrap();
+	tokio::select! {
+		_ = &mut live => panic!("payload ended"),
+		_ = &mut timing => panic!("metadata ended"),
+		update = active.next() => assert!(!update.unwrap().encoding),
+	}
+	media_group(&source._track, Open::Append, frames(1, 1))
+		.finish_at(2 * FRAME)
+		.unwrap();
+	tokio::select! {
+		_ = &mut live => panic!("payload ended"),
+		_ = &mut timing => panic!("metadata ended"),
+		group = metadata.recv_group() => assert_eq!(group.unwrap().unwrap().start, FRAME),
+	}
+	assert!(active.try_next().is_none());
+}

@@ -6,7 +6,9 @@
 //! rung. Audio-only sources need no video encoder or video track. The catalog
 //! advertises the codecs each encoder opens before any media is encoded:
 //!
-//! - A subscription reaching the live edge attaches the rung to a shared decode
+//! - Metadata readers follow source group boundaries without starting a decode
+//!   or encoder. A hop requiring exact frame sizes can still request payload.
+//! - A payload subscription reaching the live edge attaches the rung to a shared decode
 //!   (one subscription and one decoder per source, no matter how many rungs
 //!   are active); each rung resizes and encodes its own copy, group for group,
 //!   finishing the current group unless it stalls after live demand ends.
@@ -44,6 +46,7 @@ mod catalog;
 mod config;
 mod error;
 mod feed;
+mod metadata;
 mod pipeline;
 mod rung;
 #[cfg(test)]
@@ -119,6 +122,7 @@ impl Transcoder {
 		// The catalog starts empty and fills in during `run`, exactly like a
 		// media importer that hasn't seen parameter sets yet.
 		let derived = catalog::Derived::new(&mut output, config.source.clone())?;
+		output.serve_timestamps();
 		let dynamic = output.requests();
 
 		Ok(Self {
@@ -174,6 +178,8 @@ impl Transcoder {
 					let Ok(request) = request else { break };
 					if state == State::Draining {
 						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+					} else if request.meta() && matches!(request.name(), hang::Catalog::DEFAULT_NAME | moq_msf::DEFAULT_NAME) {
+						tasks.spawn(metadata::catalog(output.consume(),request));
 					} else if let Some(rung) = video.rung(request.name()) {
 						tasks.spawn(rung::serve(rung, request));
 					} else if let Some(task) = derived.audio.serve(source, request, config.effective_linger()) {
@@ -1402,6 +1408,25 @@ mod tests {
 		assert!(!update.encoding, "encoding before anyone asked");
 		assert_eq!(rendition.frames(), 0);
 
+		// Metadata must advance without touching the codec or consuming a session.
+		let mut metadata = consumer
+			.meta("video/120p")
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap()
+			.ordered();
+		let mut group = metadata.next_group().await.unwrap().unwrap();
+		assert_eq!(group.start, 5 * FRAME);
+		assert!(group.next_frame().await.unwrap().is_none());
+		assert!(active.try_next().is_none());
+		assert_eq!(rendition.frames(), 0);
+		for catalog in [hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME] {
+			let mut catalog = consumer.meta(catalog).unwrap().subscribe(None).await.unwrap();
+			let mut group = catalog.recv_group().await.unwrap().unwrap();
+			assert!(group.next_frame().await.unwrap().is_some());
+		}
+
 		let mut subscriber = consumer
 			.track("video/120p")
 			.unwrap()
@@ -1438,6 +1463,20 @@ mod tests {
 		// The rendition is idle, but the totals survive for the final bill.
 		assert!(rendition.frames() > 0);
 		assert!(rendition.bytes() > 0);
+
+		// Keeping the playlist open cannot extend encoder demand.
+		media_group(&source._track, Open::Append, testing::frames(15, 5))
+			.finish_at(20 * FRAME)
+			.unwrap();
+		let mut next = metadata.next_group().await.unwrap().unwrap();
+		assert_eq!(next.start, 10 * FRAME);
+		assert!(next.next_frame().await.unwrap().is_none());
+		let mut next = metadata.next_group().await.unwrap().unwrap();
+		assert_eq!(next.start, 15 * FRAME);
+		assert!(next.next_frame().await.unwrap().is_none());
+		assert_eq!(next.end(), Some(20 * FRAME));
+		assert_eq!(rendition.frames(), 10);
+		assert!(active.try_next().is_none());
 
 		driver.abort();
 	}

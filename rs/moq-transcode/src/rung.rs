@@ -276,14 +276,17 @@ pub(crate) fn serve<M: Media>(
 ) -> impl Future<Output = Result<(), Error>> {
 	// Grab the group-request handle before accepting: a Request is dynamic from
 	// birth, so a fetch racing the acceptance queues instead of failing.
-	let dynamic = request.requests();
-	// The live path claims each group through a handle of its own: a fetch may already hold a
-	// group above the one it reaches.
-	let claims = dynamic.clone();
+	let dynamic = (!request.meta()).then(|| request.requests());
 	// In the source's timescale, so each output group has its source group's key.
 	let info = hang::container::track_info(M::PRIORITY).with_timescale(rung.scale);
 	let producer = request.accept(info);
 	async move {
+		let Some(dynamic) = dynamic else {
+			return crate::metadata::rung(rung, producer).await;
+		};
+		// The live path claims each group through a handle of its own: a fetch may already hold a
+		// group above the one it reaches.
+		let claims = dynamic.clone();
 		let (finished, mut finishing) = tokio::sync::watch::channel(false);
 
 		let live = async {
