@@ -317,7 +317,6 @@ impl VideoHint {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
-
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.video.renditions.insert(name.to_string(), self);
 	}
@@ -344,7 +343,6 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
-
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.audio.renditions.insert(name.to_string(), self);
 	}

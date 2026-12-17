@@ -739,10 +739,7 @@ export class Encoder {
 		if (!config) {
 			const last = this.#held ? slot.last : undefined;
 			const stillEnabled = enabled && muted;
-			effect.set(
-				this.#out.catalog,
-				last && { ...last, lang, ...(!stillEnabled && { enabled: false }) },
-			);
+			effect.set(this.#out.catalog, last && { ...last, lang, ...(!stillEnabled && { enabled: false }) });
 			return;
 		}
 		this.#held = false;

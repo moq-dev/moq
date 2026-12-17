@@ -1919,7 +1919,11 @@ mod tests {
 				(Some(ms(100)), Some(ms(200)))
 			);
 			let declared = catalog.snapshot().video.renditions[&name].clone();
-			assert_eq!((declared.jitter, declared.delay), (None, None), "measured, not declared");
+			assert_eq!(
+				(declared.jitter, declared.delay),
+				(None, None),
+				"measured, not declared"
+			);
 
 			// Match an external catalog edit, such as the HLS conformance fixture's raise.
 			let mut edit = tracks[1].modify().unwrap();

@@ -3167,7 +3167,9 @@ mod test {
 			audio.write(frame(ms, 100 + (tick as usize % 7) * 40, true)).unwrap();
 			// A stalled encoder now and then: a frame late and twice as large.
 			if tick % 2 == 0 && tick % 37 != 1 {
-				video.write(frame(ms, 2_000 + (tick as usize % 11) * 900, tick % 100 == 0)).unwrap();
+				video
+					.write(frame(ms, 2_000 + (tick as usize % 11) * 900, tick % 100 == 0))
+					.unwrap();
 			}
 		}
 	}
@@ -3180,7 +3182,12 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let gate = catalog.reserve();
-		let mut audio = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_millis(100)), opus_config());
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
 		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
 		assert_eq!(sent(&catalog), None, "the gate holds the catalog");
 		drop(gate);
@@ -3194,7 +3201,10 @@ mod test {
 		assert_eq!(wire(&catalog), first);
 		let video = &first.video.renditions["video0"];
 		let audio = &first.audio.renditions["audio0"];
-		assert_eq!((video.bitrate, video.framerate, video.jitter, video.delay), (None, None, None, None));
+		assert_eq!(
+			(video.bitrate, video.framerate, video.jitter, video.delay),
+			(None, None, None, None)
+		);
 		assert_eq!((audio.bitrate, audio.jitter, audio.delay), (None, None, None));
 	}
 
@@ -3205,10 +3215,19 @@ mod test {
 		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut audio = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_millis(100)), opus_config());
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
 		assert_eq!(sent(&catalog), Some(0), "the audio alone opened the gate");
 		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
-		assert_eq!(catalog.snapshot().sync.interval, None, "nothing has measured a window yet");
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			None,
+			"nothing has measured a window yet"
+		);
 
 		play(&mut audio, &mut video, 3);
 		assert_eq!(
@@ -3225,7 +3244,12 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let gate = catalog.reserve();
-		let mut audio = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_millis(100)), opus_config());
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
 		let mut video = hinted(&mut broadcast, &catalog, None, vp8());
 		drop(gate);
 		assert_eq!(wire(&catalog).sync.interval, None, "the video has not been probed");

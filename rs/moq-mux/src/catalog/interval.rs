@@ -307,7 +307,10 @@ mod test {
 		let _audio = intervals.join(Some(secs(0.1)), declare());
 		let _video = intervals.join(Some(secs(2.0)), declare());
 		assert_eq!(intervals.settle(), Some(secs(2.0)));
-		assert!(declared.lock().unwrap().is_empty(), "the caller writes it, not a callback");
+		assert!(
+			declared.lock().unwrap().is_empty(),
+			"the caller writes it, not a callback"
+		);
 		assert_eq!(intervals.declared(), Some(secs(2.0)));
 	}
 

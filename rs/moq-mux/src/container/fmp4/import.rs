@@ -224,7 +224,8 @@ struct Plan {
 impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	/// Claim the measured bitrate and report the longest group into the join interval.
 	fn report(&mut self) {
-		self.claim.update(&self.track.demand(), self.estimator.estimate().bitrate);
+		self.claim
+			.update(&self.track.demand(), self.estimator.estimate().bitrate);
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
 		}

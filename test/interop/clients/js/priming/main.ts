@@ -10,7 +10,6 @@ import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
 import type { AudioFrame, Format } from "../../../../../js/publish/src/audio/capture.ts";
 import { type Codec, Encoder } from "../../../../../js/publish/src/audio/encoder.ts";
-import { Order } from "../../../../../js/publish/src/order.ts";
 import { decoderDescription } from "../../../../../js/watch/src/audio/config.ts";
 import { Terminal } from "../../../../../js/watch/src/audio/terminal.ts";
 
@@ -118,7 +117,6 @@ export async function run(
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			order: new Order(),
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture: capture as never,

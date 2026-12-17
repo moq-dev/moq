@@ -411,11 +411,7 @@ export class Encoder {
 	}
 
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
-	#encode(
-		tracks: Getter<Moq.Track.Producer | undefined>,
-		join: Getter<Duration | undefined>,
-		effect: Effect,
-	): void {
+	#encode(tracks: Getter<Moq.Track.Producer | undefined>, join: Getter<Duration | undefined>, effect: Effect): void {
 		const track = effect.get(tracks);
 		if (!track) return;
 		const capture = effect.get(this.in.capture);

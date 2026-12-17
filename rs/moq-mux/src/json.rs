@@ -771,7 +771,10 @@ mod test {
 			let now = catalog.clock().now();
 			gps.append(&serde_json::json!({ "lat": i }), now).unwrap();
 			status
-				.update(&serde_json::json!({ "armed": i % 2 == 0 }), now.checked_sub(second).unwrap())
+				.update(
+					&serde_json::json!({ "armed": i % 2 == 0 }),
+					now.checked_sub(second).unwrap(),
+				)
 				.unwrap();
 		}
 
