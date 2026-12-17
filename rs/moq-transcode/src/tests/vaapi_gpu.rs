@@ -46,3 +46,27 @@ async fn vaapi_fetch_keeps_the_buffered_tail() {
 async fn vaapi_live_keeps_the_buffered_tail_in_its_group() {
 	live_groups(config(), &["video/120p"]).await;
 }
+
+/// A pull handle alone drives a VA-API decode with no rung, and a reader holding on to a
+/// picture while a whole GOP decodes behind it never stalls the decoder: the slot gives each
+/// superseded surface back as the next one lands.
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+#[tokio::test(start_paused = true)]
+async fn vaapi_pull_holds_no_more_than_the_newest_surface() {
+	let source = source_catalog(320, 240);
+	let wanted = source._track.demand();
+	let output = moq_net::broadcast::Info::default().produce();
+	let transcoder = Transcoder::new(source.broadcast.consume(), output, config()).unwrap();
+	let mut decoded = transcoder.decoded();
+	let task = tokio::spawn(transcoder.run());
+	rung::until_wanted(&wanted, true).await.unwrap();
+
+	// Longer than a decoder's surface pool, which a queue of pictures would exhaust.
+	media_group(&source._track, Open::Append, frames(0, 120))
+		.finish()
+		.unwrap();
+	let held = decoded.next().await.unwrap();
+	let last = super::decoded::pull_until(&mut decoded, 119).await;
+	assert_eq!(last.size(), held.size());
+	task.abort();
+}

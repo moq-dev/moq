@@ -172,6 +172,7 @@ native-play:
 # --enforce. Narrow it with `--profiles mild --codecs opus --runtimes chromium --duration 20`;
 # `--runtimes native` is the native player alone.
 # `--replays` grades only the recorded traces, in seconds, as `just ci` does on a diff touching the player.
+# `--listen --out DIR` records real speech and music through both players for a blinded A/B page.
 # See audio-quality/README.md.
 
 # Grade browser and native audio playout over an impaired path.

@@ -39,7 +39,14 @@ function config(codec: string, fields: Record<string, unknown> = {}): Catalog.Au
 
 function broadcast(renditions: Record<string, Catalog.AudioConfig>) {
 	const catalog = new Signal<Catalog.Root>({ audio: { renditions } });
-	return { catalog, broadcast: { out: { catalog } } as unknown as Broadcast };
+	return {
+		catalog,
+		broadcast: {
+			out: { catalog },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
+		} as unknown as Broadcast,
+	};
 }
 
 // Wait for the stubbed decoder to be asked. `pending` turns true before that: the probe first

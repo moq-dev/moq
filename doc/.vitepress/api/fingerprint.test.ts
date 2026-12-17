@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fingerprints } from "./fingerprint";
+import { Sources } from "./sources";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -26,7 +27,8 @@ function workspace() {
 	write("pkg/src/dep/index.ts", "export const dep = 1;\n");
 	write("pkg/README.md", "# pkg\n");
 	write("shared.ts", "export const shared = 1;\n");
-	const key = () => fingerprints({ root, packages: [join(root, "pkg")] }, []).get(realpathSync(join(root, "pkg")));
+	const key = (sources?: Sources) =>
+		fingerprints({ root, packages: [join(root, "pkg")] }, [], sources).get(realpathSync(join(root, "pkg")));
 	return { key, write };
 }
 
@@ -60,4 +62,14 @@ test("a file the reference never reads keeps the key", () => {
 	write("pkg/README.md", "# changed\n");
 	write("pkg/bench/run.ts", "export {};\n");
 	expect(key()).toBe(before);
+});
+
+test("a key hashes the source text its conversion parsed, even if the file changed since", () => {
+	const { key, write } = workspace();
+	const sources = new Sources();
+	const before = key(sources);
+	write("shared.ts", "export const shared = 2;\n");
+	// The conversion would reuse the earlier parse, so its model belongs under the earlier key.
+	expect(key(sources)).toBe(before);
+	expect(key()).not.toBe(before);
 });

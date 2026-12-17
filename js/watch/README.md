@@ -86,6 +86,11 @@ Set `mode="dvr"` on the element or pass `mode: "dvr"` to `Player` for a recordin
 Playback starts at the retained opening even when earlier groups have been pruned.
 The player reads ahead by `delay` plus `lookahead` (one second of lookahead when unset or zero).
 Pausing holds that position. A growing recording can keep appending until the publisher finishes it.
+In DVR mode, `seek(timestamp)` on the element or `Player` jumps to a media time: playback resumes at
+`timestamp`, or at the next group when it falls in a gap or before the oldest retained one. The catalog
+in effect at that time picks the renditions, so a recording whose ingest sessions renamed tracks still
+plays across them. Set `mode` back to `live` to rejoin the live edge; a headless `Player` that needs to
+return to live takes `mode` as a writable signal it keeps.
 
 Property and built-in UI changes reflect into attributes. Invalid URLs, numbers, durations,
 version lists, echo names, and rendering/catalog modes are refused: their property setters throw, and malformed markup

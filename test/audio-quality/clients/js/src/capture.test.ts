@@ -54,7 +54,10 @@ test("arrival capture stamps a later group before a stalled earlier group", asyn
 	}
 });
 
-test("arrival capture excludes duration markers", async () => {
+test("arrival capture keeps a declared end apart from frames", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	clock.jump(Duration.millis(5));
 	const group = new Group.Producer(7n);
 	group.writeFrame({
 		timestamp: Time.Timestamp.fromMicros(100_000),
@@ -62,9 +65,13 @@ test("arrival capture excludes duration markers", async () => {
 	});
 	group.finish();
 	const captured: Arrival[] = [];
-	for await (const arrival of arrivals(group.consume(), { decoder: new Legacy.Format("audio"), config }))
-		captured.push(arrival);
-	expect(captured).toEqual([]);
+	try {
+		for await (const arrival of arrivals(group.consume(), { decoder: new Legacy.Format("audio"), config }))
+			captured.push(arrival);
+	} finally {
+		installed.close();
+	}
+	expect(captured).toEqual([[5, 100, 7, 0, true]]);
 });
 
 test("arrival capture refuses an unsupported container", () => {

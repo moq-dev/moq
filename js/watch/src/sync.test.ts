@@ -190,6 +190,46 @@ describe("wait", () => {
 		}
 	});
 
+	it("a DVR seek restarts the timeline at its target, past the preroll its tracks hold", async () => {
+		const mode = new Signal<"live" | "dvr">("dvr");
+		const sync = new Sync({ mode });
+		const target = new Signal(Duration.millis(50));
+		const span = new Signal({ start: Duration.secs(4), end: Duration.secs(6) });
+		const video = sync.track({ target, startup: span });
+		try {
+			video.received(Duration.secs(4));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(4));
+
+			// The group holding the target opens a second before it.
+			const before = sync.origin.peek();
+			sync.seek(Duration.secs(11));
+			expect(sync.now()).toBeUndefined();
+			expect(sync.out.timestamp.peek()).toBeUndefined();
+			span.set({ start: Duration.secs(10), end: Duration.secs(12) });
+			video.received(Duration.secs(10));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(11));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(12));
+
+			// Seeking to the same time again still starts over.
+			sync.seek(Duration.secs(11));
+			expect(sync.origin.peek()).toEqual({ start: Duration.secs(11), id: before.id + 2 });
+
+			// Live has no origin: switching back to DVR opens at the oldest retained media again.
+			mode.set("live");
+			await clock.advance(Duration.ZERO);
+			expect(() => sync.seek(Duration.secs(1))).toThrow();
+			mode.set("dvr");
+			await clock.advance(Duration.ZERO);
+			expect(sync.origin.peek().start).toEqual(Duration.ZERO);
+		} finally {
+			video.close();
+			sync.close();
+		}
+	});
+
 	it("continues a rise from the current presentation position and snaps at timeline and mode boundaries", async () => {
 		const delay = new Signal<Delay>("auto");
 		const sync = new Sync({ delay });

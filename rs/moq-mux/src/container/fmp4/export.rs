@@ -446,6 +446,16 @@ impl Clock {
 		self.declared.as_ref().and_then(DeclaredClock::cadence)
 	}
 
+	/// Whether the clock holds a frame it has yet to release.
+	pub(super) fn holds(&self) -> bool {
+		self.declared.as_ref().is_some_and(|clock| clock.len() > 0)
+	}
+
+	/// The newest frame the clock holds, still unreleased.
+	pub(super) fn last_mut(&mut self) -> Option<&mut Frame> {
+		self.declared.as_mut().and_then(DeclaredClock::last_mut)
+	}
+
 	pub(super) fn start(&mut self, depth: Option<usize>) {
 		let prior = self.declared.take();
 		self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
@@ -1662,38 +1672,56 @@ pub(super) fn time_group(
 ) -> Result<()> {
 	let first_decode = frames[0].decode.ok_or(Error::PtsOverflow)?.value();
 	let mut cursor = base_override.unwrap_or(first_decode);
-	// Clock releases PTS and DTS in output ticks. The final decoded picture
-	// need not own the last presentation slot.
-	let tail_gap = tail_end.and_then(|end| {
-		let max_pts = frames.iter().map(|frame| frame.timestamp.value()).max()?;
-		end.checked_sub(max_pts).filter(|gap| *gap > 0)
-	});
+	let tail_gap = tail_end.and_then(|end| tail(frames, end));
 	for i in 0..frames.len() {
 		let next = frames.get(i + 1).or(successor);
-		let gap = next
-			.and_then(|frame| frame.decode)
-			.map(|decode| decode.value().saturating_sub(cursor).max(1));
-		let duration = match frames[i].duration.filter(|time| !time.is_zero()) {
-			Some(duration) => duration,
-			None if next.is_some_and(|frame| !frame.keyframe) => Timestamp::new(gap.ok_or(Error::PtsOverflow)?, scale)?,
-			None => {
-				let ticks = if let Some(tail) = tail_gap {
-					tail
-				} else {
-					let fallback = fallback_duration(fallback, scale).ok_or(Error::PtsOverflow)?;
-					let ticks = u64::from(super::trun_duration(fallback, scale)?);
-					let tail = cadence.map_or(ticks, |step| step.min(ticks));
-					gap.map_or(tail, |gap| gap.min(tail))
-				};
-				Timestamp::new(ticks, scale)?
-			}
-		};
+		let duration = time_frame(&frames[i], next, cursor, tail_gap, cadence, scale, fallback)?;
 		frames[i].duration = Some(duration);
 		cursor = cursor
 			.checked_add(u64::from(super::trun_duration(duration, scale)?))
 			.ok_or(Error::PtsOverflow)?;
 	}
 	Ok(())
+}
+
+/// The ticks from a released group's last presented picture to `end`, when it ends later. The
+/// clock releases PTS and DTS in output ticks, and the final decoded picture need not own the last
+/// presentation slot.
+pub(super) fn tail(frames: &[Frame], end: u64) -> Option<u64> {
+	let max_pts = frames.iter().map(|frame| frame.timestamp.value()).max()?;
+	end.checked_sub(max_pts).filter(|gap| *gap > 0)
+}
+
+/// One released frame's decode duration, as [`time_group`] times each: its own, else the gap from
+/// its group's decode `cursor` to `next` in the same group, else, for a group's last frame, `tail`
+/// or the catalog cadence, never past `next`.
+pub(super) fn time_frame(
+	frame: &Frame,
+	next: Option<&Frame>,
+	cursor: u64,
+	tail: Option<u64>,
+	cadence: Option<u64>,
+	scale: moq_net::Timescale,
+	fallback: Duration,
+) -> Result<Timestamp> {
+	let gap = next
+		.and_then(|frame| frame.decode)
+		.map(|decode| decode.value().saturating_sub(cursor).max(1));
+	Ok(match frame.duration.filter(|time| !time.is_zero()) {
+		Some(duration) => duration,
+		None if next.is_some_and(|frame| !frame.keyframe) => Timestamp::new(gap.ok_or(Error::PtsOverflow)?, scale)?,
+		None => {
+			let ticks = if let Some(tail) = tail {
+				tail
+			} else {
+				let fallback = fallback_duration(fallback, scale).ok_or(Error::PtsOverflow)?;
+				let ticks = u64::from(super::trun_duration(fallback, scale)?);
+				let tail = cadence.map_or(ticks, |step| step.min(ticks));
+				gap.map_or(tail, |gap| gap.min(tail))
+			};
+			Timestamp::new(ticks, scale)?
+		}
+	})
 }
 
 /// Encode a buffered run and wrap it with the metadata a segmenting consumer needs.
@@ -1897,7 +1925,7 @@ pub(crate) fn infer_missing_duration(
 
 /// Snap floating-point catalog cadence to an output tick only when the mismatch is no more
 /// than the nanosecond precision used by `Duration`.
-fn fallback_duration(default_frame: Duration, timescale: moq_net::Timescale) -> Option<Timestamp> {
+pub(super) fn fallback_duration(default_frame: Duration, timescale: moq_net::Timescale) -> Option<Timestamp> {
 	if let Some(ticks) = super::rounded_duration_ticks(default_frame, timescale.as_u64()) {
 		Timestamp::new(ticks, timescale).ok()
 	} else {

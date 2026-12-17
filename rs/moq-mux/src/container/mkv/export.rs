@@ -404,7 +404,11 @@ impl<S: Stream> Export<S> {
 	/// [`Delay::min`](crate::container::Delay::min) releases each frame that long after its decode
 	/// time, dropping frames that arrive later, and is where each per-track source starts. A source
 	/// whose clock runs further off ours than the output's may follow fails the export once it has
-	/// used half of it. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
+	/// used half of it. A feed more than 0.1 % off real time, as an importer starved of CPU or a
+	/// path narrower than the media drained oldest first, is no clock: the export re-anchors a
+	/// delay behind it once per timeline, and fails if it falls that far behind again once a new
+	/// upstream group arrived, or once a track's frames have missed every deadline for ten
+	/// minutes. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
 	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
@@ -612,6 +616,7 @@ impl<S: Stream> Export<S> {
 						sync: track.kind == TrackKind::Audio || frame.keyframe,
 						leading: false,
 						bytes: frame.payload.len() + name.len(),
+						delivered: track.source.take_heard(),
 						item: frame,
 					}
 				};

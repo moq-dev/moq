@@ -5,9 +5,8 @@
 A viewer seeks back by time (including wall-clock time via `sync.clock`) across a
 live broadcast and a separate archive broadcast served through `archive::Consumer`
 at an application-supplied path, and splices back to live playback without
-duplicated or rewound media. Single-broadcast media-timestamp seeking lives in
-[Seek a broadcast by media timestamp in @moq/watch](/quest/0.22.x/watch-seek.md);
-this quest adds archive-path fallback past the live cache's `max_age`, wall-clock
+duplicated or rewound media. Single-broadcast media-timestamp seeking already
+ships as `Player.seek` in DVR mode; this quest adds archive-path fallback past the live cache's `max_age`, wall-clock
 timeline alignment, and return-to-live splicing.
 
 ## Plan
@@ -23,8 +22,7 @@ Decided 2026-12-14 (maintainer, `/quest-import` of
 [#11773](https://github.com/moq-dev/moq/issues/11773)): ✅ single-broadcast
 `seek(timestamp)` by media timestamp (`Duration` / PTS), historical catalog
 resolution at `Start::Time`, and historical `Sync` anchoring with bounded decode
-buffering were split out into
-[watch-seek](/quest/0.22.x/watch-seek.md); this quest keeps archive-path
+buffering were split out and shipped as `Player.seek` in DVR mode; this quest keeps archive-path
 switching, wall-clock mapping via `sync.clock`, and return-to-live splicing.
 
 - Within the publisher's max age, the live broadcast's cache answers the seek.
@@ -51,7 +49,3 @@ switching, wall-clock mapping via `sync.clock`, and return-to-live splicing.
 Test seeks within the cache, past it into the archive (including across separate
 live/archive timelines via `sync.clock`), across a pruned start, over missing
 groups, and return to live.
-
-## Required
-
-- [Seek a broadcast by media timestamp in @moq/watch](/quest/0.22.x/watch-seek.md) - provides single-broadcast media-timestamp `seek()`, historical catalog lookup, and non-expiring `Sync` anchoring

@@ -390,6 +390,8 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		in: { enabled, name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
 		relativeBroadcast,
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 
 	const delay = new Signal<Delay>(initial);
@@ -1894,6 +1896,8 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>("auto");
@@ -2308,6 +2312,8 @@ it("waits for video support before allowing audio-only startup", async () => {
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const video = new VideoDecoder({ source, sync: playback.sync });
@@ -2442,6 +2448,8 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const decoder = new Decoder({ source, sync });

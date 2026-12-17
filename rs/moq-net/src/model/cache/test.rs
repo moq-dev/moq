@@ -623,8 +623,12 @@ fn collecting_before_the_deadline_does_not_postpone_it() {
 fn bounded_pools_sample_recency_without_expiration() {
 	let pool = Pool::unbounded();
 	let now = crate::clock::Instant::now();
-	assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
+	let (flag, waiter) = flag();
+	assert_eq!(pool.poll(now, &waiter), None);
+	pool.resize(None);
+	assert!(!flag.0.load(Ordering::SeqCst), "staying unbounded wakes nothing");
 	pool.resize(1024);
+	assert!(flag.0.load(Ordering::SeqCst), "bounding wakes the driver to sample");
 	assert_eq!(
 		pool.poll(now, &kio::Waiter::noop()),
 		Some(now.saturating_add(DEFAULT_EXPIRY / 2))

@@ -127,6 +127,7 @@ export class Player {
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
 	#playable = new Signal<boolean | undefined>(undefined);
+	#starved = new Signal(false);
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
@@ -167,7 +168,16 @@ export class Player {
 			},
 		};
 
-		this.broadcast = new Broadcast({ ...this.in, tail: this.#tail, playable: this.#playable });
+		this.sync = new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
+		this.#signals.cleanup(() => this.sync.close());
+
+		this.broadcast = new Broadcast({
+			...this.in,
+			tail: this.#tail,
+			playable: this.#playable,
+			sync: this.sync,
+			starved: this.#starved,
+		});
 		this.#signals.cleanup(() => this.broadcast.close());
 
 		const videoSource = new Video.Source({
@@ -187,8 +197,6 @@ export class Player {
 		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.text.target });
 		this.#signals.cleanup(() => this.text.close());
 
-		this.sync = new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
-		this.#signals.cleanup(() => this.sync.close());
 		this.#signals.run((effect) => {
 			this.sync.pause(effect.get(mode) === "dvr" && effect.get(this.in.paused));
 		});
@@ -274,6 +282,30 @@ export class Player {
 			this.#playable.set(!probing && (video || audio) ? selected : undefined);
 		});
 
+		// History that nothing at its origin can start: startup released nothing (a packet's arrival, as
+		// an audio warmup's, only anchors the clock provisionally), and each
+		// enabled decoder judged the catalog snapshot it plays empty, as when it names only disabled
+		// renditions or tracks that ended before the origin. Its catalog moves on once both judged it,
+		// or once an enabled one's rendition ended there: a lone selection that is hidden or muted
+		// keeps its session, since it may still play.
+		this.#signals.run((effect) => {
+			if (effect.get(this.sync.mode) !== "dvr" || effect.get(this.sync.anchored)) return;
+			const read = effect.get(this.broadcast.snapshot);
+			if (read === undefined) return;
+			const judged = [
+				{ enabled: effect.get(this.#videoEnabled), exhausted: effect.get(this.video.exhausted) },
+				{ enabled: effect.get(this.#audioEnabled), exhausted: effect.get(this.audio.exhausted) },
+			].map(({ enabled, exhausted }) => ({
+				enabled,
+				exhausted: exhausted?.snapshot === read ? exhausted : undefined,
+			}));
+			if (!judged.some(({ enabled }) => enabled)) return;
+			if (judged.some(({ enabled, exhausted }) => enabled && !exhausted)) return;
+			const finished = judged.some(({ enabled, exhausted }) => enabled && exhausted?.finished);
+			if (!finished && judged.some(({ exhausted }) => !exhausted)) return;
+			effect.set(this.#starved, true, false);
+		});
+
 		// A finished broadcast stays live while the media being played has some of it left, so it reads
 		// offline only once playback reached the end. Media not downloading has nothing to play.
 		this.#signals.run((effect) => {
@@ -320,6 +352,21 @@ export class Player {
 	reset(): void {
 		this.sync.reset();
 		this.audio.reset();
+	}
+
+	/**
+	 * Play from `timestamp`, a media time, in DVR mode; throws in live mode.
+	 *
+	 * Each track reads from the group containing `timestamp` and plays from `timestamp` itself, the
+	 * earlier part only priming its decoder, except the picture showing at `timestamp`. A `timestamp` in a gap between groups or before the oldest
+	 * retained one plays from the next group instead; read where playback started from `sync.now()`.
+	 * The catalog in effect at that time selects the renditions, and later catalog updates apply as
+	 * playback reaches them. The picture holds until the new position replaces it, and a paused player
+	 * paints that picture and waits. Each call supersedes the last. Switch `mode` back to `"live"` to
+	 * rejoin the live edge, which needs `mode` passed as a signal the caller can write.
+	 */
+	seek(timestamp: Duration): void {
+		this.sync.seek(timestamp);
 	}
 
 	/** Release all subscriptions and media resources. */

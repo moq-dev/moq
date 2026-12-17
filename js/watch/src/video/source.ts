@@ -2,6 +2,7 @@ import * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
+import type { Origin } from "../sync.ts";
 import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
 import { choose, enabledRenditions, MARGIN, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -91,6 +92,12 @@ export class Source {
 	readonly playback: Getter<PlaybackIdentity | undefined> = this.#playback;
 	/** Whether startup still needs a playable rendition. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
@@ -129,15 +136,20 @@ export class Source {
 		const target = this.in.target.peek();
 		const rate = this.in.rate.peek() ?? this.#rate;
 		const order = Catalog.Video.ranked(renditions).map(([name]) => name);
-		this.#probe.run(effect, renditions, (candidates) => choose(section, candidates, target, rate), order);
+		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		this.#probe.run(effect, renditions, (candidates) => choose(section, candidates, target, rate), order, tag);
 	}
 
 	#runSelected(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
+		const { origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
 		// Read the rate only when it steers selection, so a pinned choice doesn't rerun with it.
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
 		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate);
+		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 		if (!selected) return;
 
 		effect.set(this.#out.track, selected);

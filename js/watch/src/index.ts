@@ -28,6 +28,8 @@ export * from "./player.ts";
 export { type Delay, type Mode, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
 /** Caption and subtitle playback. */
 export * as Text from "./text/index.ts";
+/** Reading a broadcast's latest thumbnail still on demand. */
+export * as Thumbnail from "./thumbnail.ts";
 /** Video rendition selection, decoding, and rendering. */
 export * as Video from "./video/index.ts";
 

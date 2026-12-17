@@ -175,7 +175,11 @@ export async function* arrivals(
 			const at = now().since(Instant.ZERO).asMillis();
 			if (!next) return;
 			for (const frame of decoder.decode(next.payload, next.timestamp)) {
-				if (decoder.end?.(frame) !== undefined) continue;
+				const end = decoder.end?.(frame);
+				if (end !== undefined) {
+					yield [at, end.asMillis(), Number(group.start), 0, true];
+					continue;
+				}
 				const duration = packetDuration(config.codec, frame) ?? frameDuration(config);
 				if (duration === undefined || duration.isZero()) {
 					throw new Error(`no encoded frame duration for ${config.codec}`);

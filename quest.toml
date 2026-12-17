@@ -40,6 +40,7 @@ inputs = [
     "test/*.*",
     "test/justfile",
     "test/audio-quality/*.*",
+    "test/audio-quality/clips/",
     "test/audio-quality/profiles/",
     "test/audio-quality/traces/",
     "test/cc608/",
@@ -94,6 +95,7 @@ inputs = [
     "test/*.*",
     "test/justfile",
     "test/audio-quality/*.*",
+    "test/audio-quality/clips/",
     "test/audio-quality/profiles/",
     "test/audio-quality/traces/",
     "test/cc608/",
@@ -567,7 +569,7 @@ run = "bun test ./sh/gh/publish.test.ts"
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "LICENSE-OPUS", "LICENSE-IJG"]
 run = "python3 sh/rs/package-rename.test.py"
 
 [tests.tooling-gradle]

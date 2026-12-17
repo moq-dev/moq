@@ -1,8 +1,5 @@
-#[path = "../../../tests/fixtures/avc.rs"]
-mod avc;
-
+use super::avc::avc1;
 use super::*;
-use avc::avc1;
 use hang::catalog::Container;
 use moq_mux::container::loc;
 
@@ -256,7 +253,7 @@ async fn only_a_skip_with_a_declared_end_stops_the_pending_group() {
 		if declared {
 			assert_eq!(gaps(&rendition.snapshot()), [1, 2]);
 			let rows = rendition.rows();
-			assert_eq!(rows[0].groups.starts().collect::<Vec<_>>(), [0, 1_000]);
+			assert_eq!(rows[0].groups.prefix(usize::MAX), [0, 1_000]);
 			assert_eq!(rows[0].content, Some(Duration::from_millis(1_500)));
 		} else {
 			// Even ordinary contiguous media skips every key between appends.

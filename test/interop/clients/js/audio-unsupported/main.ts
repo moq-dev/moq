@@ -14,7 +14,11 @@ const refused = Catalog.AudioConfigSchema.parse({
 	container: { kind: "legacy" },
 });
 const catalog = new Signals.Signal<Catalog.Root>({ audio: { renditions: { mic: refused } } });
-const broadcast = { out: { catalog } } as unknown as Broadcast;
+const broadcast = {
+	out: { catalog },
+	origin: new Signals.Signal(undefined),
+	snapshot: new Signals.Signal(undefined),
+} as unknown as Broadcast;
 const audio = new Audio.Source({ broadcast });
 const video = new Video.Source({ broadcast, target: { width: 640, height: 360, bitrate: 1000000 } });
 

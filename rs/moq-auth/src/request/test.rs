@@ -245,6 +245,32 @@ fn an_embedded_session_carries_its_verified_identity() {
 	assert_eq!(serde_json::from_value::<Request>(json).unwrap().identity, None);
 }
 
+/// The exact bytes `js/auth/src/contract.test.ts` parses: a session a re-check forbade
+/// ends with the refusal's detail beside its reason.
+#[test]
+fn a_forbidden_end_carries_the_refusal_detail() {
+	let mut request = Request::new("relay-1", Transport::Quic, "/room");
+	request.id = "00ff".into();
+	request.event = Event::End {
+		auth: None,
+		reason: crate::lease::Reason::Forbidden,
+		duration: std::time::Duration::from_millis(1500),
+		bytes: Bytes { sent: 1, received: 2 },
+	};
+	request.detail = Some(crate::refusal::Detail::new("plan-limit").unwrap());
+	let json = serde_json::to_string(&request).unwrap();
+	assert_eq!(
+		json,
+		r#"{"id":"00ff","event":"end","reason":"forbidden","duration":1.5,"bytes":{"sent":1,"received":2},"node":"relay-1","transport":"quic","path":"/room","detail":"plan-limit"}"#
+	);
+	assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+
+	// A relay that predates the field sends none.
+	let mut json = serde_json::to_value(&request).unwrap();
+	json.as_object_mut().unwrap().remove("detail");
+	assert_eq!(serde_json::from_value::<Request>(json).unwrap().detail, None);
+}
+
 #[test]
 fn a_unix_session_has_no_addresses() {
 	let request = Request::new("relay-1", Transport::Unix, "");

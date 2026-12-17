@@ -9,7 +9,7 @@ The head is this checkout's working tree; the base defaults to its merge-base wi
 when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
 pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction
 under `perf stat`, each against the A/A spread over copies of both sides' binaries, time per call
-from `swole bench`'s paired change against its noise floor, and the paired QUIC relay rounds
+from `swole bench`'s paired change, flagged past 2%, and the paired QUIC relay rounds
 against their A/A. It prints the Markdown table and exits 1 on a miss, or 2 on a number it
 refuses to stand behind.
 """
@@ -695,7 +695,7 @@ def side_figure(row, metric, sets, medians, judged, watch):
 
 @dataclass
 class Timed:
-    """One row's time per call, `swole bench`'s paired change judged against its noise floor."""
+    """One row's time per call, `swole bench`'s paired change, flagged past 2%."""
 
     row: str
     base: float  # median nanoseconds per call
@@ -720,7 +720,7 @@ def timing(sides, env, scratch):
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
     command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
     command += [arg for name in targets for arg in ("--bench", name)]
-    # swole leases its own core and times both sides in pairs; the head is this checkout.
+    # swole holds its host-wide bench lock, pins one CPU, and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))
 

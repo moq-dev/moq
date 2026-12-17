@@ -142,6 +142,20 @@ one already in flight. To see the result of an action, request a refresh
 once it settles and check the sampling time on the broadcast clock. Request
 again if the image predates the action.
 
+To read one, `Thumbnail::select` (Rust `hang::catalog`) or
+`Catalog.Thumbnail.select` (`@moq/hang`) picks the smallest decodable image
+covering a pixel box, or the largest when none does. With no box, it picks
+the smallest. Open the rendition's track and read it with
+`hang::thumbnail::Consumer` or `@moq/hang`'s `Thumbnail.Consumer`, then drop
+it so the publisher stops sampling. A broadcast without a `thumbnail` section
+selects nothing and opens no subscription.
+
+In the browser, `@moq/watch`'s `Thumbnail.Source` does both for a `Broadcast`:
+it reads the latest available still each time `enabled` turns true and exposes
+it as a typed `Blob`. The watch demo shows a tile's still while idle and plays
+its video only while the tile is hovered, keyboard-focused, or tapped on a
+touch screen.
+
 ## Data tracks
 
 List application data such as chat, telemetry, or serialized state in

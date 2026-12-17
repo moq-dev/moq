@@ -192,3 +192,49 @@ async fn a_connection_reports_once_more_as_it_ends() {
 	.expect("the connection never ended");
 	assert_eq!(report.tx_unique_data, MESSAGES);
 }
+
+/// An answer that outlived its handshake, because the caller's address started another, applies
+/// to neither: the stale acceptance resolves without a connection, and the newer handshake still
+/// opens once answered.
+#[tokio::test]
+async fn a_stale_answer_applies_to_no_later_handshake() {
+	clock::host_time(); // real SRT sockets
+	let options = crate::server::options(Duration::from_millis(50));
+	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+		.await
+		.unwrap();
+	let addr = listener.local_addr();
+	let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+	let call = |options: SocketOptions| {
+		let socket = socket.clone();
+		tokio::spawn(async move { handshake(&socket, addr, None, options).await })
+	};
+
+	// The first caller concludes, then gives up before an answer.
+	let first = call(options.clone());
+	let stale = clock::timeout(CONNECT_TIMEOUT, listener.accept())
+		.await
+		.expect("the first handshake never asked")
+		.unwrap();
+	first.abort();
+	let _ = first.await;
+
+	// The same address starts over.
+	let second = call(options);
+	let fresh = clock::timeout(CONNECT_TIMEOUT, listener.accept())
+		.await
+		.expect("the second handshake never asked")
+		.unwrap();
+	assert_eq!(stale.remote(), fresh.remote());
+
+	let stale = clock::timeout(CONNECT_TIMEOUT, stale.accept(None))
+		.await
+		.expect("the stale answer hung");
+	assert!(stale.is_err(), "a stale answer opened a connection");
+	let _connection = clock::timeout(CONNECT_TIMEOUT, fresh.accept(None))
+		.await
+		.expect("the fresh answer hung")
+		.unwrap()
+		.unwrap();
+	second.await.unwrap().expect("the second caller never connected");
+}

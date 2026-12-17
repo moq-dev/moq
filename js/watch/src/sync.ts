@@ -34,6 +34,13 @@ const MAX_RISE = Duration.millis(500);
 /** Join the live edge or play from the oldest retained media. */
 export type Mode = "live" | "dvr";
 
+/**
+ * Where historical playback opens: the oldest retained media unless a seek chose `start`. Each
+ * seek and mode change renews `id`, so repeating a seek to the same time still starts over.
+ * @internal
+ */
+export type Origin = { start: Duration; id: number };
+
 /** Signals the sync reads. */
 export type SyncInput = {
 	/** DVR paces retained media from its opening, independent of the live edge. Defaults to live. */
@@ -174,6 +181,7 @@ export class Clock {
 
 	readonly parts = new Signal<Part[]>([]);
 	readonly phase = new Signal<Phase>("idle");
+	readonly origin = new Signal<Origin>({ start: Duration.ZERO, id: 0 });
 	// The wall time at which playback was paused.
 	readonly paused = new Signal<number | undefined>(undefined);
 	// Whether the media consumers are released.
@@ -454,8 +462,10 @@ export class Clock {
 				(remaining + this.#presentation(at)) / (1 - CAP),
 			);
 
-			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot.
-			if (part ? sleep < 5 : sleep <= 0) return true;
+			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot. A
+			// window wait only paces a read ahead, and a sub-millisecond sleep can round to a timer that
+			// fires without time passing.
+			if (sleep < (part ? 5 : 1)) return true;
 
 			await this.sleep(part, sleep, signal);
 		}
@@ -567,8 +577,15 @@ export class Sync {
 	readonly mode: Getter<Mode>;
 	/** When the historical clock was paused, if frozen. @internal */
 	readonly paused: Getter<number | undefined>;
+	/** Where historical playback opens. @internal */
+	readonly origin: Getter<Origin>;
 	/** Whether buffered startup has released the media consumers. @internal */
 	readonly playing: Getter<boolean>;
+	/**
+	 * Whether startup anchored the clock on a playable span. A packet's arrival anchors history only
+	 * provisionally. @internal
+	 */
+	readonly anchored: Getter<boolean>;
 
 	#signals = new Effect();
 
@@ -577,12 +594,23 @@ export class Sync {
 		this.in = this.#clock.in;
 		this.mode = this.#clock.in.mode;
 		this.paused = this.#clock.paused;
+		this.origin = this.#clock.origin;
 		this.out = this.#clock.out;
 		this.playing = this.#clock.playing;
+		this.anchored = new Derived([this.#clock.phase], (phase) => phase === "playing");
 
+		let mode = this.mode.peek();
 		this.#signals.run((effect) => {
-			effect.get(this.mode);
+			const next = effect.get(this.mode);
 			effect.cleanup(() => this.reset());
+			if (next === mode) return;
+			mode = next;
+			// Live playback has no origin, so switching to DVR opens at the oldest retained media,
+			// unless a seek in the same turn chose where.
+			this.#clock.origin.update(({ start, id }) => ({
+				start: next === "live" ? Duration.ZERO : start,
+				id: id + 1,
+			}));
 		});
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
@@ -611,7 +639,9 @@ export class Sync {
 			return span === undefined ? [] : [{ part, span }];
 		});
 		if (!buffered || spans.length === 0) {
-			clock.phase.set(reference === undefined ? "idle" : "playing");
+			// History's arrivals anchor it only provisionally: with nothing to start, it has not started.
+			const provisional = buffered && this.mode.peek() === "dvr" && clock.phase.peek() !== "playing";
+			clock.phase.set(reference === undefined || provisional ? "idle" : "playing");
 			return;
 		}
 		if (clock.phase.peek() === "playing") return;
@@ -628,7 +658,9 @@ export class Sync {
 		// The track whose opening sounds earliest holds the reference it anchors.
 		const opens = (span: Span) => span.start.asMillis() - lead(span).asMillis();
 		const earliest = ready.reduce((a, b) => (opens(b.span) < opens(a.span) ? b : a));
-		const first = opens(earliest.span);
+		// History opens at its origin: what a track holds before a seek's target only primes it.
+		const origin = this.mode.peek() === "dvr" ? clock.origin.peek().start : Duration.ZERO;
+		const first = opens(earliest.span) + origin.saturatingSub(earliest.span.start).asMillis();
 		clock.owner = earliest.part;
 		// Anchor at the retained opening, not at its arrival: startup may have waited on another track.
 		// Every track's own anchor moves by the same offset, keeping the gaps between tracks that
@@ -685,6 +717,20 @@ export class Sync {
 	/** Wait for the playhead to need more history, even before startup. @internal */
 	waitForWindow(timestamp: Duration, signal: AbortSignal): Promise<boolean> {
 		return this.#clock.wait(undefined, timestamp, signal);
+	}
+
+	/**
+	 * Restart historical playback at `timestamp`, or at the next group when it falls between groups
+	 * or before the oldest retained one. Requires DVR mode.
+	 * @internal Called through `Player.seek`, whose catalog follows the origin.
+	 */
+	seek(timestamp: Duration): void {
+		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
+		const clock = this.#clock;
+		clock.origin.update(({ id }) => ({ start: timestamp, id: id + 1 }));
+		// The newest frame received belongs to the timeline being left.
+		clock.out.timestamp.set(undefined);
+		clock.reset();
 	}
 
 	/** Freeze the historical clock, including outstanding presentation waits. @internal */

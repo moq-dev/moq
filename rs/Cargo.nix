@@ -16350,6 +16350,10 @@ rec {
             packageId = "core_affinity";
           }
           {
+            name = "foldhash";
+            packageId = "foldhash";
+          }
+          {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
@@ -21358,6 +21362,11 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -21384,6 +21393,10 @@ rec {
           {
             name = "tracing-test";
             packageId = "tracing-test";
+          }
+          {
+            name = "url";
+            packageId = "url";
           }
           {
             name = "workspace-hack";
@@ -49407,8 +49420,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
-          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
+          rev = "549d8cb79f66afd066a6599518190dd7d64a2003";
+          sha256 = "0wqfzvdwxk1wlyjxkxk90nszd84j74xm9isd5cv1i0353y00328z";
         };
         dependencies = [
           {
@@ -49429,8 +49442,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
-          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
+          rev = "549d8cb79f66afd066a6599518190dd7d64a2003";
+          sha256 = "0wqfzvdwxk1wlyjxkxk90nszd84j74xm9isd5cv1i0353y00328z";
         };
         procMacro = true;
         libName = "swole_macros";

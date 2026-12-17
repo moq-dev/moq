@@ -31,9 +31,9 @@ fn same_picture(a: &VideoConfig, b: &VideoConfig) -> bool {
 }
 
 use crate::catalog::{self, Names, Published};
-use crate::feed::Feed;
+use crate::feed::{self, Feed};
 use crate::measure::Measured;
-use crate::{Config, Error, active, rung};
+use crate::{Config, Error, active, decoded, rung};
 
 /// How many source pictures' worth of probed rung entries a ladder remembers.
 ///
@@ -68,7 +68,7 @@ impl VideoState {
 		scale: moq_net::Timescale,
 		source: &moq_net::broadcast::Consumer,
 		config: &Config,
-		active: &active::Producer,
+		outputs: &Outputs,
 	) -> Result<(), Error> {
 		match self {
 			Self::Serving(ladder) => ladder.adopt(next, scale).await,
@@ -76,7 +76,7 @@ impl VideoState {
 				let ladder = Pipeline::new(
 					source.clone(),
 					config.clone(),
-					active.clone(),
+					outputs.clone(),
 					decoders.clone(),
 					next.name,
 					next.rendition,
@@ -126,11 +126,21 @@ impl VideoState {
 	}
 }
 
+/// What a transcoder reports beside its output broadcast, shared by every ladder it serves.
+#[derive(Clone, Default)]
+pub(crate) struct Outputs {
+	/// Which renditions are encoding.
+	pub(crate) active: active::Producer,
+	/// The newest decoded source picture, once a pull handle was asked for.
+	pub(crate) decoded: Option<decoded::Producer>,
+}
+
 /// Everything a transcoder publishes for one source rendition.
 pub(crate) struct Pipeline {
 	source: moq_net::broadcast::Consumer,
 	config: Config,
 	active: active::Producer,
+	decoded: Option<decoded::Producer>,
 	/// Which codecs this host decodes, so a catalog edit never probes again.
 	decoders: catalog::Decoders,
 
@@ -190,7 +200,7 @@ impl Pipeline {
 	pub(crate) async fn new(
 		source: moq_net::broadcast::Consumer,
 		config: Config,
-		active: active::Producer,
+		outputs: Outputs,
 		decoders: catalog::Decoders,
 		name: String,
 		rendition: VideoConfig,
@@ -198,18 +208,14 @@ impl Pipeline {
 	) -> Result<Self, Error> {
 		// One shared live decode for every rung of this source: N active rungs
 		// share one subscription and one decoder instead of N.
-		let feed = Feed::new(
-			source.clone(),
-			rendition.track(&name).to_string(),
-			rendition.clone(),
-			config.decoder(),
-		);
+		let (feed, latest) = video_feed(&source, &config, outputs.decoded.as_ref(), &name, &rendition);
 		let rate = Rate::Measuring(feed.measure());
 
 		let mut ladder = Self {
 			source,
 			config,
-			active,
+			active: outputs.active,
+			decoded: outputs.decoded,
 			decoders,
 			name,
 			rendition,
@@ -234,6 +240,10 @@ impl Pipeline {
 		// every handle and can bill a pipeline too short to show up as an edge.
 		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
+		// Only now that the ladder serves: a failed resolve leaves the slot unbound.
+		if let Some(latest) = latest {
+			latest.bind(&ladder.feed);
+		}
 		Ok(ladder)
 	}
 
@@ -249,7 +259,9 @@ impl Pipeline {
 	/// A rung whose probe fails is left out: the encoder refusing one geometry, such
 	/// as a sliver below a hardware encoder's minimum, says nothing about the rest.
 	/// Only a ladder whose every fresh probe failed is an error, since that is an
-	/// encoder that opens at no size.
+	/// encoder that opens at no size, unless a pull reader needs the decode and the
+	/// ladder has no rung to keep: the ladder is then empty and incomplete, for a later
+	/// snapshot to probe again, and the feed still binds.
 	///
 	/// Nothing is committed here: an error leaves the ladder exactly as it was. The
 	/// probes that succeeded are remembered regardless, since they describe the
@@ -260,6 +272,7 @@ impl Pipeline {
 		source: &VideoConfig,
 		carry: &[Published],
 	) -> Result<(Vec<Published>, bool), Error> {
+		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
 		let resolved = catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?;
 
 		let mut published = Vec::new();
@@ -292,7 +305,7 @@ impl Pipeline {
 			published.push(Published { rung, entry });
 		}
 		let complete = match refused {
-			Some(err) if published.is_empty() => return Err(err),
+			Some(err) if published.is_empty() && !refusable => return Err(err),
 			refused => refused.is_none(),
 		};
 		catalog::inherit(&mut published, source);
@@ -410,6 +423,17 @@ impl Pipeline {
 	/// may take a round trip or never come. So it is returned rather than awaited, for the caller
 	/// to resolve with [`timescale`] while it keeps serving and to finish with [`Self::adopt`].
 	pub(crate) async fn follow(&mut self, video: &Video) -> Option<Move> {
+		let next = self.reresolve(video).await;
+		// The feed stays, so a session that failed while a pull handle held it starts again
+		// here rather than in a loop of its own. A move replaces it instead, and a rung that
+		// lost its session listens again on its own.
+		if next.is_none() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted) {
+			self.feed.revive();
+		}
+		next
+	}
+
+	async fn reresolve(&mut self, video: &Video) -> Option<Move> {
 		let (name, rendition) = match catalog::follow_source(video, &self.name, &mut self.decoders).await {
 			Ok(chosen) => chosen,
 			// Nothing transcodable in this snapshot: keep serving the ladder we
@@ -473,12 +497,13 @@ impl Pipeline {
 				let _ = retired.send(true);
 			}
 			self.serving.clear();
-			self.feed = Feed::new(
-				self.source.clone(),
-				rendition.track(&name).to_string(),
-				rendition.clone(),
-				self.config.decoder(),
-			);
+			let (feed, latest) = video_feed(&self.source, &self.config, self.decoded.as_ref(), &name, &rendition);
+			self.feed = feed;
+			// The old feed may keep decoding for a retiring rung's last group, but the
+			// pull handles take only this one's pictures from here on.
+			if let Some(latest) = latest {
+				latest.bind(&self.feed);
+			}
 		}
 		// A new stream, or the same at a new size, may run at another rate.
 		let size = (rendition.coded_width, rendition.coded_height);
@@ -512,6 +537,29 @@ impl Pipeline {
 			.publish(rungs.iter().map(|published| &published.rung), retired);
 		self.rungs = rungs;
 	}
+}
+
+/// The shared live decode of source rendition `name`, with its writer into the pull slot
+/// for the caller to bind once the feed is the ladder's.
+fn video_feed(
+	source: &moq_net::broadcast::Consumer,
+	config: &Config,
+	decoded: Option<&decoded::Producer>,
+	name: &str,
+	rendition: &VideoConfig,
+) -> (Feed, Option<decoded::Writer>) {
+	let latest = decoded.map(decoded::Producer::writer);
+	let options = feed::VideoOptions {
+		decoder: config.decoder(),
+		latest: latest.clone(),
+	};
+	let feed = Feed::new(
+		source.clone(),
+		rendition.track(name).to_string(),
+		rendition.clone(),
+		options,
+	);
+	(feed, latest)
 }
 
 /// A source rendition the ladder moves onto once its track's timescale is known.
@@ -587,7 +635,10 @@ mod tests {
 		let mut pipeline = Pipeline::new(
 			source.consume(),
 			config,
-			active.clone(),
+			Outputs {
+				active: active.clone(),
+				..Default::default()
+			},
 			decoders,
 			"video".into(),
 			video(640, 360),
@@ -663,7 +714,10 @@ mod tests {
 		let mut pipeline = Pipeline::new(
 			source.consume(),
 			config,
-			active.clone(),
+			Outputs {
+				active: active.clone(),
+				..Default::default()
+			},
 			decoders,
 			"video".into(),
 			snapshot(None, None).renditions["video"].clone(),
@@ -753,7 +807,10 @@ mod tests {
 			let pipeline = Pipeline::new(
 				source.consume(),
 				config.clone(),
-				active.clone(),
+				Outputs {
+					active: active.clone(),
+					..Default::default()
+				},
 				catalog::Decoders::new(config.decoder()),
 				"video".into(),
 				video(640, 360),
@@ -805,7 +862,7 @@ mod tests {
 			Pipeline::new(
 				source.consume(),
 				config,
-				active::Producer::default(),
+				Outputs::default(),
 				decoders,
 				"video".into(),
 				video(32768, 2048),
@@ -821,6 +878,38 @@ mod tests {
 			.collect();
 		assert_eq!(names, ["video/128p"]);
 		assert!(pipeline(ladder(&[1024])).await.is_err(), "no rung encodes");
+
+		// A pull reader still needs the decode: the refused ladder is empty and probed again later.
+		let slot = decoded::Producer::default();
+		let _reader = slot.consume();
+		let config = ladder(&[1024]);
+		let decoders = catalog::Decoders::new(config.decoder());
+		let mut pulled = Pipeline::new(
+			source.consume(),
+			config,
+			Outputs {
+				decoded: Some(slot),
+				..Default::default()
+			},
+			decoders,
+			"video".into(),
+			video(32768, 2048),
+			hang::container::TIMESCALE,
+		)
+		.await
+		.expect("a pull reader keeps a ladder the encoder refuses");
+		assert!(pulled.rungs().is_empty());
+		assert!(pulled.incomplete, "a refused ladder is probed again");
+
+		// Still refused on the source's next track, which the reader follows all the same.
+		let mut snapshot = Video::default();
+		snapshot.insert("next", video(32768, 2048)).unwrap();
+		let next = pulled.follow(&snapshot).await.expect("another track is a move");
+		pulled.adopt(next, hang::container::TIMESCALE).await;
+		assert_eq!(
+			pulled.name, "next",
+			"a refused ladder stranded the reader on the old track"
+		);
 	}
 
 	/// Each rung keys its groups in its source track's timescale, so a ladder following the source
@@ -850,7 +939,7 @@ mod tests {
 		let mut pipeline = Pipeline::new(
 			source.consume(),
 			config,
-			active::Producer::default(),
+			Outputs::default(),
 			decoders,
 			"video".into(),
 			video(640, 360),

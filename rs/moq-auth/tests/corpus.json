@@ -806,11 +806,26 @@
 		{ "root": "a\\\\\\//b", "signable": false },
 		{ "root": "\\//a", "signable": false }
 	],
+	"details": [
+		{ "detail": "quota_exceeded", "valid": true },
+		{ "detail": "plan-limit", "valid": true },
+		{ "detail": "a", "valid": true },
+		{ "detail": "0", "valid": true },
+		{ "detail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": true },
+		{ "detail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": false },
+		{ "detail": "", "valid": false },
+		{ "detail": "Quota", "valid": false },
+		{ "detail": "quota exceeded", "valid": false },
+		{ "detail": "quota.exceeded", "valid": false },
+		{ "detail": "quota/exceeded", "valid": false },
+		{ "detail": "é", "valid": false }
+	],
 	"fields": {
 		"scope": ["get", "publish", "put", "root", "subscribe"],
 		"claims": ["exp", "get", "iat", "iss", "jti", "nbf", "publish", "put", "root", "sub", "subscribe"],
 		"grant": ["expires", "label", "link", "mounts", "peer", "publish", "revalidate", "root", "subscribe", "tier"],
 		"publish": ["exclude_hidden", "path", "rate"],
-		"access": ["path", "rate"]
+		"access": ["path", "rate"],
+		"refusal": ["detail", "reason", "root", "tier"]
 	}
 }

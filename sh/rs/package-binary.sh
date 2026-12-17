@@ -153,6 +153,11 @@ if [[ -f "$CRATE_DIR/README.md" ]]; then
 fi
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
+# moq-cli links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
+# redistributions must carry.
+if [[ "$CRATE" == moq-cli ]]; then
+    cp "$WORKSPACE_DIR/LICENSE-OPUS" "$WORKSPACE_DIR/LICENSE-IJG" "$PACKAGE_DIR/"
+fi
 
 mkdir -p "$OUTPUT_DIR"
 if [[ "$BARE" == true ]]; then

@@ -59,6 +59,9 @@ const RefusalRootSchema = z.pipe(
 	}),
 );
 
+/** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
+export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
+
 // A relay renders the tier as a metrics label; empty is the default tier.
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
 
@@ -253,6 +256,8 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
+		/** On a `forbidden` end, the detail of the refusal that ended it. Absent otherwise, and from a relay that predates it. */
+		detail: z.optional(RefusalDetailSchema),
 	}),
 ]);
 /** A value parsed by {@link RequestSchema}. */
@@ -347,6 +352,11 @@ export const RefusalSchema = z.object({
 	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
+	/**
+	 * The application's own name for why, which an embedding relay may map to the code a client
+	 * sees. One that {@link RefusalDetailSchema} refuses reads as absent, keeping the reason.
+	 */
+	detail: z.optional(z.catch(z.optional(RefusalDetailSchema), undefined)),
 });
 /** A typed refusal returned by an admission decider. */
 export type Refusal = z.infer<typeof RefusalSchema>;

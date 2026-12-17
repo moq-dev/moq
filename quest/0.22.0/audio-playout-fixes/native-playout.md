@@ -40,13 +40,9 @@ Fixes and tests:
 - **Causal de-click ramps & `libopus` PLC spec alignment (`ring.rs`, `playout.rs`, `decode/consumer.rs:795-889`, `doc/concept/audio-jitter.md:797, 863-865`):**
   - Add short causal rate-scaled de-click ramps/crossfades on underrun, refill resume, clock-lead pad, clock-snap skip, comfort-noise entry/exit, media holes, and `Command::Remove` sink drop; preserve `ComfortNoise` floor across `Registration::rebuild()`; carry hole boundaries through rendering so `Stretch` history and `ComfortNoise` exclude them.
   - Fade `libopus` PLC once only at an actual transition into residual silence (preserving fully concealed joins and declared ends), update `doc/concept/audio-jitter.md:863-865` to allow codec-native PLC when available, and update stale line 797 noting `@meowdia/stray`.
-  - Enable zero-click assertions on controlled Rust fixtures using the detector from `verification-and-listening.md`.
+  - Enable zero-click assertions on controlled Rust fixtures using the detector in `test/audio-quality/clients/js/src/clicks.ts` (port it to Rust beside the fixtures, or score recorded fixture PCM with it), checked against the native rows of `just test audio-quality --listen`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Capture real-speech/music listening baseline and build post-render click detector](/quest/0.22.0/audio-playout-fixes/verification-and-listening.md) - provides PulseAudio baseline capture and click detector gated here
 
 ## Related
 

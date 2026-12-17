@@ -66,6 +66,8 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# jpeg-encoder's DCT is ported from IJG code; its notice ships as LICENSE-IJG.
+exceptions = [{ name = "jpeg-encoder", allow = ["IJG"] }]
 
 [bans]
 multiple-versions = "warn"
