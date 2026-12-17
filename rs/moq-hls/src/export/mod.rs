@@ -3759,33 +3759,29 @@ mod tests {
 	}
 
 	// First-time inline init bootstrap must use the bound track, even after End.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn init_bootstraps_after_the_catalog_broadcast_ends() {
-		tokio::time::pause();
 		let ended = ended_rendition(false).await;
 		let init = ended.rendition.latest_init().await.unwrap();
 		assert!(contains(&init.expect("inline init bootstraps after End"), b"ftyp"));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn segments_drain_after_the_catalog_broadcast_ends() {
-		tokio::time::pause();
 		let ended = ended_rendition(false).await;
 		let result = ended.rendition.listed_segment(0).await;
 		assert!(result.unwrap().is_some(), "retained segment drains after End");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn init_bootstraps_after_the_sibling_broadcast_ends() {
-		tokio::time::pause();
 		let ended = ended_rendition(true).await;
 		let result = ended.rendition.latest_init().await;
 		assert!(result.unwrap().is_some(), "sibling init bootstraps after End");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn segments_drain_after_the_sibling_broadcast_ends() {
-		tokio::time::pause();
 		let ended = ended_rendition(true).await;
 		let result = ended.rendition.listed_segment(0).await;
 		assert!(result.unwrap().is_some(), "retained sibling segment drains after End");
@@ -3793,9 +3789,8 @@ mod tests {
 
 	// A replacement is readable on a fresh binding, while the old rendition bootstraps
 	// its first init and drains only the old identity's retained groups.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn retained_media_after_replacement_keeps_its_original_identity() {
-		tokio::time::pause();
 		const NEW: &[u8] = &[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01];
 		for sibling in [false, true] {
 			let ended = ended_rendition(sibling).await;
@@ -4148,9 +4143,8 @@ mod tests {
 
 	// A bound sibling ends the playlist while its retained rows drain. Another publisher at
 	// that path is never bound, so its bytes cannot answer the old rows.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replaced_sibling_ends_the_rendition() {
-		tokio::time::pause();
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
 
@@ -4220,9 +4214,8 @@ mod tests {
 	// The replacement is often announced after the incumbent is already gone. Nothing serves
 	// the path in between, but a sibling that resolved once is never looked up again, so the
 	// rendition stays ended rather than recovering onto the replacement.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replaced_sibling_stays_ended_across_an_unroutable_gap() {
-		tokio::time::pause();
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
 
@@ -4259,9 +4252,8 @@ mod tests {
 
 	// A recorder waiting at the live edge ends when the bound sibling ends, with nothing else
 	// (a playlist request) touching the rendition.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_cursor_at_the_edge_ends_when_its_sibling_ends() {
-		tokio::time::pause();
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 
 		let mut test = Sibling::new().await;
@@ -4297,9 +4289,8 @@ mod tests {
 
 	// A sibling not yet announced when the rendition binds it is waited for: the binding resolves
 	// on the sibling's first announcement, and its media is listed then.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_sibling_announced_after_export_start_is_bound() {
-		tokio::time::pause();
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 
 		let mut test = Sibling::new().await;
@@ -4328,7 +4319,7 @@ mod tests {
 	// A rendition the catalog drops must end its segment cursors. The cursor holds an
 	// `Arc<Rendition>`, so without an explicit end the rendition (and its media subscription)
 	// would stay alive and the cursor would park at the live edge forever.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn removing_a_rendition_ends_its_segment_cursor() {
 		let origin = produce_origin();
 		let broadcast = origin

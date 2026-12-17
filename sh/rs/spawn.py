@@ -2,38 +2,59 @@
 """Hold the raw tokio spawns in library code to the reviewed list in sh/rs/spawn.allow.
 
 Libraries run their work as `kio::Tasks` children that an owner polls; only binaries and the
-bindings' runtime spawn root tasks (quest/0.22.x/spawn-audit.md). A detached `tokio::spawn`,
-`spawn_local`, or `spawn_blocking` in a library outlives whatever started it, so each one left
-is listed with its count per file. A file spawning more than its count fails, and so does one
-spawning fewer, so the list shrinks as the spawn audit converts them.
+bindings' runtime spawn root tasks. A detached `tokio::spawn`, `spawn_local`, or
+`spawn_blocking` in a library outlives whatever started it, so each file that keeps one is
+listed with its count and the reason it stays. A file spawning more than its count fails, so
+does one spawning fewer, and so does an entry without a reason.
 
 Library code is the `src/` of every crate with a `src/lib.rs`, except `main.rs` and `bin/`,
-leaving out test modules: `test.rs`, `tests.rs`, `test/`, and `tests/` files, and modules gated
-on `cfg(test)` or `cfg(all(test, ...))`, whether in their own file or inline. Calls through a
-runtime handle (`handle.spawn(..)`) are not matched: a method named `spawn` is too common to
-tell apart without types.
+leaving out test code: `test.rs`, `tests.rs`, `test/`, and `tests/` files, and any item gated
+on `cfg(test)` or `cfg(all(test, ...))`, whether a module in its own file or an inline module,
+impl, function, or statement. A method named `spawn` is too common to match on its own without
+types, so method calls count by receiver: a runtime handle whose name ends in `handle`,
+`runtime`, or `pool` in any case (`self.handle.spawn(..)`, `RUNTIME.spawn(..)`), moq-tokio's
+spawn helpers, and any named receiver in a file that uses a `JoinSet` (`tasks.spawn(..)`).
 
-Run from `just rs check`; `--write` rewrites the list to the current counts.
+Run from `just rs check`; `--write` rewrites the counts, keeping each listed file's reason.
 """
 
 import argparse
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOW = Path("sh/rs/spawn.allow")
 
 # `tokio::spawn(`, `tokio::task::spawn_blocking(`, or one imported from `tokio::task`
-# (`task::spawn(`, `spawn_blocking(`, `spawn_local(`), not a method call.
+# (`task::spawn(`, `spawn_blocking(`, `spawn_local(`), not a method call; a method call on a
+# runtime handle (`handle.spawn(`, `self.handle.spawn(`, `RUNTIME.spawn(`, `pool.spawn(`,
+# `runtime().spawn(`); or moq-tokio's own helpers (`Spawner::current().spawn(`,
+# `runtime::spawn(`, `Detached::spawn(`). Every alternative names `spawn`, which the file filter
+# in `library_files` relies on.
+METHOD = r"spawn(?:_blocking|_local)?(?:_on)?"
 SPAWN = re.compile(
     r"(?<![\w.])(?:tokio::(?:task::)?spawn(?:_blocking|_local)?|task::spawn(?:_blocking|_local)?|spawn_blocking|spawn_local)\s*\("
+    rf"|\b\w*(?i:handle|runtime|pool)(?:\(\))?\s*\.\s*{METHOD}\s*\("
+    r"|\bSpawner::current\(\)\s*\.\s*spawn\s*\(|\b(?:runtime|Detached)::spawn\s*\("
 )
-# A module compiled only for tests: `#[cfg(test)]` or `#[cfg(all(test, ...))]`, not `any(test, ...)`.
-TEST_GATE = r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
-TEST_MOD_FILE = re.compile(TEST_GATE + r"(\w+)\s*;")
-TEST_MOD_BLOCK = re.compile(TEST_GATE + r"\w+\s*\{")
+# In a file using a `JoinSet`, any spawn on a named receiver (`tasks.spawn(`, `self.runs.spawn_on(`):
+# a set's children are still tokio tasks that tokio, not their owner, polls.
+JOIN_SET = re.compile(rf"\b\w+\s*\.\s*{METHOD}\s*\(")
+# An item compiled only for tests: `#[cfg(test)]` or `#[cfg(all(test, ...))]`, not `any(test, ...)`,
+# then any further attributes.
+TEST_GATE = r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\](?:\s*#\[[^\]]*\])*\s*"
+TEST_MOD_FILE = re.compile(TEST_GATE + r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+TEST_ITEM = re.compile(TEST_GATE)
+# A declaration, which ends at its `;` or body, unlike a field, match arm, or argument, which a
+# `,` also ends.
+ITEM = re.compile(
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern)\s+)*"
+    r"(?:fn|impl|mod|struct|enum|trait|union|const|static|type|use|macro_rules!)\W"
+)
 TEST_DIRS = {"test", "tests"}
+OPEN, CLOSE = "([{", ")]}"
 
 
 # A comment, a raw or plain string, or a char literal: everything `code` blanks. A lifetime
@@ -49,20 +70,38 @@ def code(text: str) -> str:
     return LITERAL.sub(lambda found: re.sub(r"[^\n]", " ", found.group()), text)
 
 
+def item_end(text: str, start: int) -> int:
+    """Where the item or statement starting at `start` ends: past its closing `;`, outermost
+    `}`, or (outside a declaration) `,`, or before a bracket closing one it sits in."""
+    ends = ";" if ITEM.match(text, start) else ";,"
+    depth = 0
+    for j in range(start, len(text)):
+        char = text[j]
+        if char in OPEN:
+            depth += 1
+        elif char in CLOSE:
+            depth -= 1
+            if depth < 0:
+                return j
+            if depth == 0 and char == "}":
+                return j + 1
+        elif char in ends and depth == 0:
+            return j + 1
+    return len(text)
+
+
 def strip_inline_tests(text: str) -> str:
-    """`text` (already passed through `code`) without its inline test-only `mod x { ... }` blocks."""
+    """`text` (already passed through `code`) without its test-only items: an inline module,
+    impl, function, or statement gated on `cfg(test)`."""
     out = []
     pos = 0
-    for found in TEST_MOD_BLOCK.finditer(text):
+    for found in TEST_ITEM.finditer(text):
         if found.start() < pos:
             continue
+        end = item_end(text, found.end())
         out.append(text[pos : found.start()])
-        depth, j = 1, found.end()
-        while j < len(text) and depth:
-            depth += {"{": 1, "}": -1}.get(text[j], 0)
-            j += 1
-        out.append(re.sub(r"[^\n]", " ", text[found.start() : j]))
-        pos = j
+        out.append(re.sub(r"[^\n]", " ", text[found.start() : end]))
+        pos = end
     out.append(text[pos:])
     return "".join(out)
 
@@ -78,11 +117,15 @@ def library_files(root: Path):
         texts = {}
         for path in files:
             raw = path.read_text(errors="replace")
-            # Only a file naming a spawn needs its literals and test blocks told apart.
-            texts[path] = strip_inline_tests(code(raw)) if "spawn" in raw else ""
+            # Only a file naming a spawn or a test gate needs its literals told apart.
+            if "spawn" not in raw and "cfg(" not in raw:
+                texts[path] = ""
+                continue
+            stripped = code(raw)
+            texts[path] = strip_inline_tests(stripped) if "spawn" in raw else ""
             # `mod name;` in `dir/mod.rs`, `lib.rs`, or `main.rs` lives beside it; elsewhere in `dir/file/`.
             base = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
-            for name in TEST_MOD_FILE.findall(raw):
+            for name in TEST_MOD_FILE.findall(stripped):
                 skipped.update({base / f"{name}.rs", base / name})
         for path in files:
             if not texts[path]:
@@ -100,28 +143,39 @@ def library_files(root: Path):
 def counts(root: Path) -> dict[str, int]:
     found = {}
     for rel, text in library_files(root):
-        if n := len(SPAWN.findall(text)):
+        ends = {found.end() for found in SPAWN.finditer(text)}
+        if "JoinSet" in text:
+            ends |= {found.end() for found in JOIN_SET.finditer(text)}
+        if n := len(ends):
             found[rel.as_posix()] = n
     return found
 
 
-def read_allow(path: Path) -> dict[str, int]:
+class Entry(NamedTuple):
+    count: int
+    reason: str
+
+
+def read_allow(path: Path) -> dict[str, Entry]:
+    """Each listed file's `<path> <count> <reason>` line."""
     allowed = {}
     for number, line in enumerate(path.read_text().splitlines(), 1):
-        line = line.split("#", 1)[0].strip()
-        if not line:
+        if not line.strip() or line.startswith("#"):
             continue
-        file, count = line.rsplit(maxsplit=1)
+        file, count, *reason = line.split(maxsplit=2)
         if file in allowed:
             raise SystemExit(f"{path}:{number}: {file} is listed twice")
-        allowed[file] = int(count)
+        allowed[file] = Entry(int(count), reason[0] if reason else "")
     return allowed
 
 
 HEADER = """\
-# Raw tokio spawns left in library code, per file, which sh/rs/spawn.py holds to these counts.
-# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/0.22.x/spawn-audit.md);
-# a new one needs a reason the reviewer accepts. `python3 sh/rs/spawn.py --write` rewrites this.
+# Raw tokio spawns left in library code: `<file> <count> <why it stays>`, which sh/rs/spawn.py
+# holds to these counts. Libraries run work as `kio::Tasks` children an owner polls; a spawn
+# stays only at a binding or runtime boundary, where nothing polls it without a public API
+# change, for blocking work, or as an exception its own row justifies and a reviewer accepts.
+# Convert one and lower its count.
+# `python3 sh/rs/spawn.py --write` rewrites the counts, keeping reasons.
 """
 
 
@@ -132,13 +186,17 @@ def main() -> int:
     args = parser.parse_args()
     found = counts(args.root)
     allow = args.root / ALLOW
-    if args.write:
-        allow.write_text(HEADER + "".join(f"{file} {n}\n" for file, n in sorted(found.items())))
-        return 0
     allowed = read_allow(allow)
+    if args.write:
+        reasons = {file: entry.reason for file, entry in allowed.items()}
+        lines = (f"{file} {n} {reasons.get(file, '')}".rstrip() for file, n in sorted(found.items()))
+        allow.write_text(HEADER + "".join(f"{line}\n" for line in lines))
+        return 0
     errors = []
     for file in sorted(found.keys() | allowed.keys()):
-        have, listed = found.get(file, 0), allowed.get(file, 0)
+        have, listed = found.get(file, 0), allowed.get(file, Entry(0, "")).count
+        if have and not allowed.get(file, Entry(0, "x")).reason:
+            errors.append(f"{file}: listed without a reason it keeps its raw tokio spawns in {ALLOW}")
         if have > listed:
             errors.append(
                 f"{file}: {have} raw tokio spawns, {listed} allowed: run the work as a `kio::Tasks` "

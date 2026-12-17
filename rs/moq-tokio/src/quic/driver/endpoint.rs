@@ -135,7 +135,7 @@ impl Endpoint {
 	) -> Result<Self, Error> {
 		let runtime = crate::runtime::Spawner::current();
 		// Decide before the demux erases the socket's origin.
-		let io = match &socket.0 {
+		let io_runtime = match &socket.0 {
 			SocketKind::Std(_) => runtime.quic_io()?,
 			SocketKind::Custom(_) => runtime.clone(),
 		};
@@ -154,7 +154,7 @@ impl Endpoint {
 			forward,
 		);
 		let driver = EndpointDriver::run(rc.clone());
-		io.spawn(
+		io_runtime.spawn(
 			async {
 				if let Err(e) = driver.await {
 					tracing::error!("I/O error: {}", e);
