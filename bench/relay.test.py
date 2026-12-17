@@ -58,6 +58,47 @@ class Loss(unittest.TestCase):
             self.assertEqual(report["steady"], dict(groups_lost=1, groups_expected=80, loss_pct=1.25))
 
 
+class Dial(unittest.TestCase):
+    def dial(self, transport):
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1/bench/relay.sh"; TRANSPORT=$2; relay_dial 4500',
+                "test",
+                str(ROOT),
+                transport,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        url, *flags = result.stdout.splitlines()
+        return url, flags
+
+    def test_every_transport_dials_the_bound_address_without_resolving(self):
+        insecure, no_fallback = "--connect-tls-insecure", "--connect-websocket-enabled=false"
+        expected = {
+            "quic": ("https://127.0.0.1:4500", [insecure, no_fallback]),
+            "ws": ("ws://127.0.0.1:4500", []),
+            "wss": ("wss://127.0.0.1:4502", [insecure]),
+            "tcp": ("tcp://127.0.0.1:4502", []),
+            "tls": ("tls://127.0.0.1:4502", [insecure]),
+        }
+        for transport, dial in expected.items():
+            with self.subTest(transport=transport):
+                self.assertEqual(self.dial(transport), dial)
+
+    def test_unknown_transport_is_refused(self):
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1/bench/relay.sh"; TRANSPORT=udp; relay_dial 4500', "test", str(ROOT)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown relay transport", result.stderr)
+
+
 class Lifecycle(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "relay process metrics require Linux")
     def test_sampler_stops_generator_after_collecting_both_processes(self):
@@ -73,6 +114,8 @@ p.add_argument('--output', type=pathlib.Path, required=True)
 a, rest = p.parse_known_args()
 if not a.pid:
     assert '--duration' not in rest
+    assert rest[rest.index('--connect') + 1] == 'https://127.0.0.1:4500'
+    assert '--connect-websocket-enabled=false' in rest
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     a.output.write_text(''.join(json.dumps(dict(timestamp_ms=t, bytes_sent=t*10, bytes_recv=t*10,
         frames_sent=t, frames_recv=t, groups_expected=1, groups_lost=0,
@@ -110,6 +153,10 @@ run_workload fixture ignored video
             self.assertEqual(result["cpu_cores"], 1)
             self.assertEqual(result["generator"]["cpu_cores"], 1)
             self.assertEqual(result["host_window_start_ms"], result["throughput_window_start_ms"])
+            self.assertEqual(
+                result["dial"],
+                dict(host="127.0.0.1", flags=["--connect-tls-insecure", "--connect-websocket-enabled=false"]),
+            )
 
     def test_generator_duration_limits_workload_without_sampler(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,6 +197,7 @@ run_workload fixture ignored video
             self.assertEqual(report["recv_fps"], 1000)
             self.assertNotIn("cpu_cores", report)
             self.assertNotIn("generator", report)
+            self.assertEqual(report["dial"]["host"], "127.0.0.1")
 
 
 def bind_tcp_and_udp_on_one_port(sockets):
