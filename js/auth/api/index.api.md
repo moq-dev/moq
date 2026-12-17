@@ -760,7 +760,10 @@ export const PublishSchema: ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodM
 
 export type Refusal = infer<typeof RefusalSchema>;
 
+export const RefusalDetailSchema: ZodMiniString<string>;
+
 export const RefusalSchema: ZodMiniObject<{
+	detail: ZodMiniOptional<ZodMiniCatch<ZodMiniOptional<ZodMiniString<string>>>>;
 	reason: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
 		expired: "expired";
 		forbidden: "forbidden";
@@ -911,6 +914,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		received: ZodMiniInt;
 		sent: ZodMiniInt;
 	}, $strip>;
+	detail: ZodMiniOptional<ZodMiniString<string>>;
 	duration: ZodMiniNumber<number>;
 	event: ZodMiniLiteral<"end">;
 	host: ZodMiniOptional<ZodMiniString<string>>;

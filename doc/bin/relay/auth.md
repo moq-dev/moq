@@ -92,6 +92,18 @@ credentials (401 or 403) close the session as `Unauthorized`, or as `Expired`
 or `MalformedAuthToken` for those reasons, which stops the client's reconnect
 loop, and an unreachable auth server closes it with application code 502.
 
+**Refusal detail.** A `forbidden` refusal may add a `detail`, 1 to 32 of `a-z`,
+`0-9`, `_`, and `-`, such as `{"reason":"forbidden","detail":"plan-limit"}`, naming
+why in the application's own terms. An application that [embeds](/bin/relay/#embed)
+the relay sets `auth.codes` (`moq_relay::auth::Codes`, or `Auth::with_codes` on an `Auth` it
+builds, whose own accept loop rejects with `Auth::session_error`) to map a detail it recognizes to
+an application session code, which a forbidden session then closes with, at admission,
+on a revalidation, and for an in-band token, instead of `Unauthorized`. Map outside
+400 to 599, which the relay already uses for HTTP statuses such as 502. A detail it does not
+recognize, or any detail without that mapping, still closes the session as `Unauthorized`.
+An invalid detail reads as absent and keeps the reason. HTTP refusals and the
+`sessions_refused` counters never depend on the detail.
+
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
 same `root`, `mounts`, and publish `exclude_hidden` resizes the live session in place, narrower or wider,
 so a moderation decision lands on the session it targets and can be lifted the
@@ -109,7 +121,7 @@ reaches `expires` closes as `Expired` rather than `Unauthorized`, which also
 stops the reconnect loop: refresh the token, then reconnect with the new URL.
 
 **End.** Every close reports `end` with the reason, the duration, and the
-bytes sent and received. An event with `auth` names one attached credential;
+bytes sent and received, plus the refusal's `detail` when a revalidation ended it as `forbidden`. An event with `auth` names one attached credential;
 its `end` releases only that credential. Without `auth`, `end` closes the
 connection, after every attachment has reported its own end. A shutdown waits
 for these reports before exiting. Auth servers must accept `attach` and handle `auth` before enabling

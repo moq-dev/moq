@@ -1,6 +1,6 @@
 //! Replays `tests/corpus.json`, which `js/auth/src/corpus.test.ts` replays too, so the
-//! two parsers cannot disagree on a token, key, key set, grant, signable root, or wire
-//! field name without both failing.
+//! two parsers cannot disagree on a token, key, key set, grant, signable root, refusal
+//! detail, or wire field name without both failing.
 
 use crate::{Claims, Grant, Key, KeySet};
 use kio::clock::Wall;
@@ -19,6 +19,7 @@ struct Corpus {
 	sets: Vec<Case>,
 	grants: Vec<Case>,
 	roots: Vec<RootCase>,
+	details: Vec<DetailCase>,
 	fields: Fields,
 }
 
@@ -33,6 +34,16 @@ struct Fields {
 	publish: Vec<String>,
 	/// A token's or grant's capped role, `{path, rate}`.
 	access: Vec<String>,
+	refusal: Vec<String>,
+}
+
+/// A refusal detail, and whether it is kept: a refusal naming an invalid one still
+/// parses, without it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailCase {
+	detail: String,
+	valid: bool,
 }
 
 /// A root, and whether a token or key scope may be minted for it: exactly when
@@ -179,6 +190,22 @@ fn roots() {
 	}
 }
 
+#[test]
+fn details() {
+	for case in corpus().details {
+		assert_eq!(
+			crate::refusal::Detail::new(case.detail.clone()).is_ok(),
+			case.valid,
+			"{:?}",
+			case.detail
+		);
+		let body = json!({"reason": "forbidden", "detail": case.detail});
+		let refusal: crate::Refusal = serde_json::from_value(body).unwrap();
+		assert_eq!(refusal.reason, crate::refusal::Reason::Forbidden);
+		assert_eq!(refusal.detail.is_some(), case.valid, "{:?}", case.detail);
+	}
+}
+
 /// Records the field names a derived `Deserialize` passes to `deserialize_struct`, then
 /// stops it: every other request, and the struct request itself, fails.
 struct Capture<'a>(&'a Cell<&'static [&'static str]>);
@@ -229,4 +256,5 @@ fn wire_fields() {
 		expected.access,
 		"access"
 	);
+	assert_eq!(fields::<crate::Refusal>(), expected.refusal, "refusal");
 }
