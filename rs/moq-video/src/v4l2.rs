@@ -67,6 +67,14 @@ pub(crate) const YUV420: u32 = fourcc(*b"YU12");
 pub(crate) const YUV420M: u32 = fourcc(*b"YM12");
 /// An H.264 elementary stream, one access unit per buffer.
 pub(crate) const H264: u32 = fourcc(*b"H264");
+/// An H.265 elementary stream, one access unit per buffer, as the kernel names it.
+pub(crate) const HEVC: u32 = fourcc(*b"HEVC");
+/// The same, as `libnvv4l2` names it.
+pub(crate) const H265: u32 = fourcc(*b"H265");
+/// AV1 temporal units, one per buffer, as the kernel names a stateful decoder's input.
+pub(crate) const AV1: u32 = fourcc(*b"AV01");
+/// The same, as `libnvv4l2` names it.
+pub(crate) const AV10: u32 = fourcc(*b"AV10");
 
 /// The raw formats either backend can read and write, in preference order.
 ///

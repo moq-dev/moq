@@ -730,3 +730,136 @@ mod nvidia {
 		check_presentation_order("nvdec", decoder.as_mut());
 	}
 }
+
+/// H.265 and AV1 through a Jetson's `libnvv4l2` decoder, the only stateful V4L2 decoder of
+/// either codec here. Its smallest H.265 picture is 144x144, so these fixtures are larger than
+/// the H.264 ones, and were produced with ffmpeg's libx265 and libaom, with references from its
+/// own HEVC decoder and dav1d:
+///
+/// ```text
+/// src="testsrc2=s=160x144:r=30"
+/// ffmpeg -f lavfi -i "$src" -frames:v 5 -c:v libx265 -pix_fmt yuv420p -f hevc \
+///     -x265-params keyint=4:min-keyint=4:bframes=0:scenecut=0:open-gop=0:repeat-headers=1 \
+///     hevc_160x144_pattern_5f.h265
+/// ffmpeg -f lavfi -i "$src" -frames:v 5 -c:v libaom-av1 -usage realtime -cpu-used 8 \
+///     -lag-in-frames 0 -g 4 -keyint_min 4 -pix_fmt yuv420p -f ivf av1_160x144_pattern_5f.ivf
+/// ffmpeg -i hevc_160x144_pattern_5f.h265 -f rawvideo -pix_fmt yuv420p hevc_160x144_pattern_5f.yuv
+/// ffmpeg -c:v libdav1d -i av1_160x144_pattern_5f.ivf -f rawvideo -pix_fmt yuv420p av1_160x144_pattern_5f.yuv
+/// ```
+///
+/// Both are I P P P I, so, as with the H.264 fixtures, every picture is out once the stream
+/// ends on its closing keyframe and the flush that follows.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+mod jetson {
+	use super::*;
+
+	/// The Jetson's decoder for `codec`, or `None` on a host without one.
+	fn open(codec: Codec) -> Option<Box<dyn Backend>> {
+		if !std::path::Path::new("/dev/v4l2-nvdec").exists() {
+			return None;
+		}
+		let config = Config {
+			backend: Choice::Named("v4l2".to_owned()),
+			..Config::new()
+		};
+		Some(backend::open(&codec.into(), &config).unwrap_or_else(|e| panic!("open {codec:?}: {e}")))
+	}
+
+	/// An Annex B H.265 stream as access units, each ending on its picture's one slice, with
+	/// whether it starts at an IRAP.
+	fn hevc_units(bitstream: &'static [u8]) -> Vec<(bool, Bytes)> {
+		let mut data = Bytes::from_static(bitstream);
+		let mut iter = annexb::NalIterator::new(&mut data);
+		let mut nals: Vec<_> = iter.by_ref().map(|nal| nal.expect("NAL")).collect();
+		nals.extend(iter.flush().expect("last NAL"));
+
+		let mut units = Vec::new();
+		let mut current = Vec::new();
+		for nal in nals {
+			let kind = (nal[0] >> 1) & 0x3f;
+			current.push(nal);
+			if kind <= 31 {
+				units.push(((16..=23).contains(&kind), annexb::build_prefix(&current)));
+				current.clear();
+			}
+		}
+		assert!(current.is_empty(), "the fixture ends inside an access unit");
+		units
+	}
+
+	/// An IVF file's frames, which for AV1 are temporal units, with whether each opens on a key
+	/// frame: its temporal delimiter followed by a sequence header.
+	fn av1_units(ivf: &'static [u8]) -> Vec<(bool, Bytes)> {
+		assert_eq!(&ivf[..4], b"DKIF", "not an IVF file");
+		let ivf = Bytes::from_static(ivf);
+		let mut pos = u16::from_le_bytes([ivf[6], ivf[7]]) as usize;
+		let mut units = Vec::new();
+		while pos < ivf.len() {
+			let size = u32::from_le_bytes(ivf[pos..pos + 4].try_into().expect("IVF frame header")) as usize;
+			pos += 12;
+			let unit = ivf.slice(pos..pos + size);
+			units.push((unit.get(2).is_some_and(|header| (header >> 3) & 0xf == 1), unit));
+			pos += size;
+		}
+		units
+	}
+
+	/// Decode `units` with `codec` and check every picture against `reference`.
+	fn check(codec: Codec, units: Vec<(bool, Bytes)>, reference: &[u8]) {
+		let Some(mut decoder) = open(codec) else {
+			return;
+		};
+		let size = crate::Size::new(160, 144);
+		let len = I420::len(size).expect("reference size");
+		assert_eq!(
+			reference.len(),
+			len * units.len(),
+			"the reference is not one picture per unit"
+		);
+
+		let mut frames = Vec::new();
+		for (i, (keyframe, unit)) in units.iter().enumerate() {
+			let timestamp = Timestamp::from_micros(i as u64 * FRAME_MICROS).expect("timestamp");
+			frames.extend(
+				decoder
+					.decode_all(unit.clone(), timestamp, *keyframe)
+					.unwrap_or_else(|e| panic!("{codec:?} unit {i}: {e}")),
+			);
+		}
+		frames.extend(decoder.flush_all().unwrap_or_else(|e| panic!("{codec:?} flush: {e}")));
+		assert_eq!(
+			frames.len(),
+			units.len(),
+			"{codec:?} returned the wrong number of pictures"
+		);
+
+		for (i, frame) in frames.into_iter().enumerate() {
+			assert_eq!(frame.timestamp.as_micros().unwrap(), i as u128 * FRAME_MICROS as u128);
+			let got = frame.surface.to_i420().expect("download").into_owned();
+			let want = I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
+			assert!(
+				got.data() == want.data(),
+				"{codec:?} picture {i} differs from the reference decode ({})",
+				describe(&got, &want)
+			);
+		}
+	}
+
+	#[test]
+	fn h265_matches_its_reference() {
+		check(
+			Codec::H265,
+			hevc_units(include_bytes!("test_data/hevc_160x144_pattern_5f.h265")),
+			include_bytes!("test_data/hevc_160x144_pattern_5f.yuv"),
+		);
+	}
+
+	#[test]
+	fn av1_matches_its_reference() {
+		check(
+			Codec::Av1,
+			av1_units(include_bytes!("test_data/av1_160x144_pattern_5f.ivf")),
+			include_bytes!("test_data/av1_160x144_pattern_5f.yuv"),
+		);
+	}
+}
