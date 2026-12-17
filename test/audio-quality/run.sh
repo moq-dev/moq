@@ -423,10 +423,9 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
 
         status=0
         if [[ "$tag" == native-* ]]; then
-            # A null sink per row, so no row inherits another's device state. Numbered rather
-            # than tagged: its socket path has to fit a Unix socket's 108 bytes.
+            # A null sink per row, so no row inherits another's device state.
             harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" \
-                python3 "$AQ_DIR/../lib/pulse.py" --dir "$HARNESS_RUN/pulse-$row" -- \
+                python3 "$AQ_DIR/../lib/pulse.py" --dir "$HARNESS_RUN/pulse-$tag" -- \
                 bun "$CLIENT/native.ts" \
                 --moq "$MOQ" \
                 --url "https://127.0.0.1:$SHAPER_PORT" \
