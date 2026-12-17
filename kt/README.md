@@ -38,9 +38,13 @@ dependencies {
 }
 ```
 
-The wrapper's POM declares `dev.moq:moq-ffi:[0.4.3,0.5)`, so Gradle resolves the latest `0.4.x` bindings automatically. Pin `dev.moq:moq-ffi` yourself if you need a reproducible bindings version.
+The wrapper's POM declares `dev.moq:moq-ffi:[0.22.0,0.23)`, so Gradle resolves the latest `0.22.x` bindings automatically. Pin `dev.moq:moq-ffi` yourself if you need a reproducible bindings version.
 
-On Android, TLS verifies against the device's trust store with no setup: the AAR's manifest registers a `ContentProvider` that hands the application `Context` to the native library at startup. Verification runs through `org.rustls:rustls-platform-verifier`, whose manifest sets `android:networkSecurityConfig` to a config permitting cleartext to the certificate authorities' revocation list hosts, since Android reports a certificate revoked when it cannot fetch the CRL (Let's Encrypt publishes them only over HTTP). An app with its own config gets a manifest merge conflict: keep yours with `tools:replace="android:networkSecurityConfig"` and permit cleartext to your servers' CRL hosts.
+### Android TLS
+
+On Android, TLS verifies against the device's trust store: the AAR's manifest registers a `ContentProvider` that hands the application `Context` to the native library at startup, and verification runs through `org.rustls:rustls-platform-verifier` (from the repository above).
+
+Android checks each server certificate's revocation, and reports it revoked when it cannot fetch the certificate authority's revocation list. Let's Encrypt and many other authorities publish theirs only over plain HTTP, which Android blocks by default. So rustls-platform-verifier's manifest sets the app's `android:networkSecurityConfig` to a config that denies cleartext except to about 400 certificate authority revocation hosts and their subdomains. An app with its own config gets a manifest merge conflict: keep yours with `tools:replace="android:networkSecurityConfig"` on your `<application>`, and add a `<domain-config cleartextTrafficPermitted="true">` for your servers' revocation hosts (the `CRL Distribution Points` of their certificate chain), or connections to them fail verification as revoked.
 
 ## Quick start
 

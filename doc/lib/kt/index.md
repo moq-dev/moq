@@ -71,6 +71,8 @@ dependencies {
 }
 ```
 
+On Android, rustls-platform-verifier's manifest sets the app's network security config so certificate revocation checks can reach their authorities' plain-HTTP revocation lists. See [Android TLS](https://github.com/moq-dev/moq/blob/main/kt/README.md#android-tls) to keep your own config.
+
 ```kotlin
 import dev.moq.*
 import dev.moq.media.*

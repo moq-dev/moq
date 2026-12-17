@@ -33,7 +33,7 @@ dependencyResolutionManagement {
                     "https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/"
                 )
             }
-            filter { includeGroup("org.rustls") }
+            filter { includeModule("org.rustls", "rustls-platform-verifier") }
         }
     }
 }
