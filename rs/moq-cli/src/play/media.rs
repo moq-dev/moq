@@ -2721,7 +2721,7 @@ mod tests {
 		let media = media(&origin, delay, recorder.clone());
 		let clock = media.presentation.consume();
 		let last = moq_net::Timestamp::from_millis(60 * 33).unwrap();
-		let task = tokio::spawn(
+		let mut task = tokio::spawn(
 			Video {
 				report: None,
 				presentation: media.presentation.clone(),
@@ -2739,13 +2739,42 @@ mod tests {
 			schedule = clock.changed(schedule).await;
 		}
 		let due = schedule.due(last);
-		task.abort();
-		let _ = task.await;
 		assert_eq!(
 			due,
 			Some(landed.saturating_add(delay)),
 			"the decoder did not observe the live edge"
 		);
-		assert!(recorder.present(&media).is_none(), "nothing is due before its delay");
+		// The decoder runs off the paused clock, so waiting for a picture can
+		// auto-advance time past its deadline. Present at fixed instants instead.
+		while media.video.lock().unwrap().is_empty() {
+			tokio::select! {
+				() = recorder.woken() => {}
+				ended = &mut task => panic!("playback ended before a picture: {ended:?}"),
+			}
+		}
+		task.abort();
+		let _ = task.await;
+		let front = media.video.lock().unwrap().front().unwrap().timestamp();
+		// Frame 0, the earliest, is due 20 ms after the burst landed.
+		assert!(
+			recorder.present_at(&media, landed).is_none(),
+			"nothing is due before its delay"
+		);
+		let deadline = media
+			.presentation
+			.consume()
+			.due(front)
+			.expect("a queued picture is scheduled");
+		assert!(
+			recorder
+				.present_at(&media, deadline.checked_sub(Duration::from_millis(1)).unwrap())
+				.is_none(),
+			"a picture is shown early"
+		);
+		assert_eq!(
+			recorder.present_at(&media, deadline),
+			Some(front),
+			"a picture is due at its delay"
+		);
 	}
 }
