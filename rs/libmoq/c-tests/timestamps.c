@@ -3,6 +3,10 @@
 // frame's timestamp, and a write refuses an out-of-range timestamp, a NULL one,
 // or an unscaled one on a timed track. Stream tracks default to timed; the
 // scale-less read path is covered by the Rust tests.
+//
+// A datagram track holds each datagram only 20 ms, so a reader scheduled late
+// drops it by design: the datagram half writes a live cadence of ticks, each
+// carrying its own tick in the payload, until one arrives.
 #include <moq.h>
 
 #include <pthread.h>
@@ -28,11 +32,16 @@
     pthread_mutex_unlock(&(c)->mutex); \
 } while (0)
 
+// Datagrams written at most: one per DATAGRAM_INTERVAL_MS until one arrives, well under
+// the 20 ms a track holds each, for at most the 10 s WAIT_FOR allows.
+#define DATAGRAM_INTERVAL_MS 2
+#define MAX_DATAGRAMS (10 * 1000 / DATAGRAM_INTERVAL_MS)
+
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
-    int32_t broadcast, frames[2], datagram, value;
-    size_t frame_count;
+    int32_t broadcast, frames[2], datagrams[MAX_DATAGRAMS], value;
+    size_t frame_count, datagram_count;
     int request_done, frames_done, datagrams_done, values_done;
 } Context;
 
@@ -59,9 +68,14 @@ static void on_frame(void *data, int32_t id) {
     pthread_mutex_unlock(&c->mutex);
 }
 
+// Every delivered datagram is kept, so none is lost unfreed; no more arrive than were written.
 static void on_datagram(void *data, int32_t id) {
     Context *c = data;
-    deliver(c, id, &c->datagram, &c->datagrams_done);
+    pthread_mutex_lock(&c->mutex);
+    if (id > 0) { CHECK(c->datagram_count < MAX_DATAGRAMS); c->datagrams[c->datagram_count++] = id; }
+    else { CHECK(id == 0); c->datagrams_done = 1; }
+    pthread_cond_broadcast(&c->changed);
+    pthread_mutex_unlock(&c->mutex);
 }
 
 static void on_value(void *data, int32_t id) {
@@ -128,9 +142,28 @@ int main(void) {
     WAIT_FOR(&c, c.frame_count == 1);
     CHECK(moq_publish_track_frame((uint32_t)track, payload, sizeof(payload), &tick) == 0);
     WAIT_FOR(&c, c.frame_count == 2);
-    // Creating the datagram consumer joins its live cursor before this write.
-    CHECK(moq_publish_datagrams_write((uint32_t)datagram_track, payload, sizeof(payload), &tick) == 0);
-    WAIT_FOR(&c, c.datagram);
+    // Creating the datagram consumer joins its live cursor before these writes. Each datagram
+    // is a distinct tick, its payload that tick, so every delivery checks its own round trip.
+    {
+        struct timespec deadline;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+        deadline.tv_sec += 10;
+        bool delivered = false;
+        for (uint64_t n = 1; !delivered; n++) {
+            CHECK(n <= MAX_DATAGRAMS);
+            const moq_timestamp at = {n, 90000, true};
+            CHECK(moq_publish_datagrams_write((uint32_t)datagram_track, (const uint8_t *)&n, sizeof(n), &at) == 0);
+            const struct timespec interval = {0, DATAGRAM_INTERVAL_MS * 1000000L};
+            nanosleep(&interval, NULL);
+            pthread_mutex_lock(&c.mutex);
+            delivered = c.datagram_count > 0;
+            pthread_mutex_unlock(&c.mutex);
+            struct timespec now;
+            CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+            CHECK(delivered || now.tv_sec < deadline.tv_sec ||
+                  (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+        }
+    }
     // JSON tracks libmoq creates count milliseconds.
     const moq_timestamp stamped = {1500, 1000, true};
     CHECK(moq_publish_json_stream_append((uint32_t)json, doc, strlen(doc), &stamped) == 0);
@@ -146,11 +179,6 @@ int main(void) {
     CHECK(moq_consume_track_read_free((uint32_t)c.frames[0]) == 0);
     CHECK(moq_consume_track_read_free((uint32_t)c.frames[1]) == 0);
 
-    moq_datagram datagram;
-    CHECK(moq_consume_datagram((uint32_t)c.datagram, &datagram) == 0);
-    CHECK(same(datagram.timestamp, tick));
-    CHECK(moq_consume_datagram_free((uint32_t)c.datagram) == 0);
-
     moq_json_value value;
     CHECK(moq_consume_json_value((uint32_t)c.value, &value) == 0);
     CHECK(same(value.timestamp, stamped));
@@ -160,6 +188,18 @@ int main(void) {
     CHECK(moq_consume_datagrams_cancel((uint32_t)datagrams) == 0);
     CHECK(moq_consume_json_cancel((uint32_t)values) == 0);
     WAIT_FOR(&c, c.frames_done && c.datagrams_done && c.values_done);
+    // The datagram cursor stopped with the cancel, so the delivered set is final.
+    CHECK(c.datagram_count > 0);
+    for (size_t i = 0; i < c.datagram_count; i++) {
+        moq_datagram datagram;
+        uint64_t n;
+        CHECK(moq_consume_datagram((uint32_t)c.datagrams[i], &datagram) == 0);
+        CHECK(datagram.payload_size == sizeof(n));
+        memcpy(&n, datagram.payload, sizeof(n));
+        CHECK(n >= 1 && n <= MAX_DATAGRAMS);
+        CHECK(same(datagram.timestamp, (moq_timestamp){n, 90000, true}));
+        CHECK(moq_consume_datagram_free((uint32_t)c.datagrams[i]) == 0);
+    }
     CHECK(moq_consume_close((uint32_t)c.broadcast) == 0);
     CHECK(moq_publish_json_stream_finish((uint32_t)json) == 0);
     CHECK(moq_publish_track_finish((uint32_t)track) == 0);
