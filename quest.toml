@@ -567,7 +567,7 @@ run = "bun test ./sh/gh/publish.test.ts"
 [tests.tooling-notices]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/notices.test.py", "sh/notices.py", "notices/", "LICENSE-MIT", "LICENSE-APACHE"]
+paths = ["sh/notices.test.py", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE"]
 run = "python3 sh/notices.test.py"
 
 [tests.tooling-package-rename]

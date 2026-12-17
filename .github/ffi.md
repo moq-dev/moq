@@ -47,7 +47,7 @@ extracted native input and skips Cargo.
 Each package ships the `THIRD-PARTY-NOTICES` of the native input it links: the
 archive's own, staged beside the library by `rs/moq-ffi/build.sh`. An archive
 released before it carried one is regenerated from its `moq-ffi-v*` tag, which
-needs `git` (to fetch the tag) and `cargo` beside the packager.
+needs `git` (to fetch the tag), `cargo`, and `cargo-about` beside the packager.
 
 The coordinator runs `just cpp check --ffi-dir DIR` and `just c check --ffi-dir DIR`
 on Linux x86, Linux ARM, macOS ARM and Windows MSVC. Once both suites pass on

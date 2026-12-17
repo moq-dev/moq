@@ -219,6 +219,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: ./.github/actions/cargo-about
+
       - name: Parse version
         id: parse
         shell: bash

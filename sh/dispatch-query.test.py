@@ -74,7 +74,7 @@ class QueryTests(unittest.TestCase):
         for script in (
             "large-files.sh",
             "migrate.sh",
-            "notices.py",
+            "notices.sh",
             "text.sh",
         ):
             path = self.repo / "sh" / script
@@ -310,6 +310,7 @@ class QueryTests(unittest.TestCase):
             "xml2rfc",
             "zig",
             "cargo-deny",
+            "cargo-about",
             "rumdl",
         ):
             path = self.bin / tool

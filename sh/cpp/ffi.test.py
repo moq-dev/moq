@@ -128,12 +128,11 @@ class Inputs(unittest.TestCase):
         directory = self.root / "input"
         directory.mkdir()
         (directory / "manifest.json").write_text(json.dumps({"version": "1.2.3", "target": "x86_64-unknown-linux-gnu"}))
-        rule = "=" * 80
-        staged = f"Third-party notices\n\n{rule}\nsome-crate\n{rule}\n\nCopyright (c) Someone\n"
+        staged = "Third-party notices\n\f\nMIT License: some-crate 1.0.0\n\nCopyright (c) Someone\n"
         (directory / "THIRD-PARTY-NOTICES").write_text(staged)
         # The archive's own notices: no moq-ffi-v1.2.3 tag exists to generate from.
         ffi.notices(directory, self.root / "out")
-        self.assertIn(f"{rule}\nsome-crate\n{rule}\n\nCopyright (c) Someone\n", (self.root / "out").read_text())
+        self.assertEqual(staged, (self.root / "out").read_text())
 
     def test_same_run_extract_checks_sidecar_and_manifest(self):
         directory = self.root / "input"

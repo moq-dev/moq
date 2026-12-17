@@ -21,74 +21,87 @@ let
     || lib.hasSuffix ".toml" path
     || lib.hasSuffix ".ptx" path;
 
-  # What sh/notices.py reads of a workspace crate: its manifests and license
-  # files, so a code edit leaves its notices, and the root built on them, alone.
-  noticeSources =
-    path: type:
-    type == "directory"
-    || baseNameOf path == "Cargo.toml"
-    ||
-      builtins.match "(licen[cs]e|copying|copyright|unlicense|notice|patents)([-._].*)?" (
-        lib.toLower (baseNameOf path)
-      ) != null;
-
-  noticesTool = lib.fileset.toSource {
+  # What sh/notices.sh reads of the workspace: its manifests and lockfile, and the
+  # license files a clarification may name in a workspace crate, so a code edit
+  # leaves the notices, and the roots built on them, alone.
+  noticesSource = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      ../sh/notices.py
-      ../notices
-      ../LICENSE-MIT
+      ../Cargo.toml
+      ../Cargo.lock
+      ../about.toml
       ../LICENSE-APACHE
+      ../sh/notices.sh
+      ../notices
+      (lib.fileset.fileFilter (
+        file:
+        file.name == "Cargo.toml"
+        ||
+          builtins.match "(licen[cs]e|copying|copyright|notice|patents)([-._].*)?" (lib.toLower file.name)
+          != null
+      ) ../rs)
     ];
   };
 
-  # The THIRD-PARTY-NOTICES of the crates a root links: its dependencies and
-  # theirs, without proc macros or build dependencies, which ship nothing (as
-  # `cargo tree --edges=normal,no-proc-macro` lists them for sh/notices.py).
+  # Every locked crate's source, as `cargo metadata` reads them offline: one
+  # directory for crates.io and one for git, as the uniffi fork shares its
+  # crates' versions with crates.io's. Registry tarballs share crate2nix's
+  # store paths, and git sources its pinned hashes.
+  vendor =
+    packages: outputHashes:
+    (pkgs.rustPlatform.importCargoLock.override {
+      fetchurl = args: pkgs.fetchurl (args // { name = lib.removePrefix "crate-" args.name; });
+    })
+      {
+        lockFileContents = lib.concatMapStrings (package: ''
+          [[package]]
+          name = "${package.name}"
+          version = "${package.version}"
+          source = "${package.source}"
+          ${lib.optionalString (package ? checksum) ''checksum = "${package.checksum}"''}
+        '') packages;
+        inherit outputHashes;
+      };
+  lockedFrom =
+    prefix:
+    lib.filter (package: lib.hasPrefix prefix (package.source or ""))
+      (lib.importTOML ../Cargo.lock).package;
+  registryVendor = vendor (lockedFrom "registry+") { };
+  gitVendor = vendor (lockedFrom "git+") (
+    lib.mapAttrs' (
+      _: crate: lib.nameValuePair "${crate.crateName}-${crate.version}" crate.src.outputHash
+    ) (lib.filterAttrs (_: crate: crate.src.rev or null != null) generated.internal.crates)
+  );
+
+  # The THIRD-PARTY-NOTICES of the crates a root links, from cargo-about over
+  # the workspace with every feature on, as crate2nix resolves its features.
   notices =
     crate:
-    let
-      linked = builtins.genericClosure {
-        startSet = [
-          {
-            key = key crate;
-            drv = crate;
-          }
-        ];
-        operator =
-          { drv, ... }:
-          map (d: {
-            key = key d;
-            drv = d;
-          }) (lib.filter (d: !(lib.elem "proc-macro" (d.crateType or [ ]))) (drv.dependencies or [ ]));
-      };
-      entry =
-        { drv, ... }:
-        let
-          local = lib.isPath drv.src || drv.src ? origSrc;
-        in
-        {
-          name = drv.crateName;
-          inherit (drv) version;
-          inherit local;
-          src =
-            if local then
-              "${lib.cleanSourceWith {
-                src = drv.src.origSrc or drv.src;
-                filter = noticeSources;
-              }}"
-            else
-              "${drv.src}";
-        };
-    in
     pkgs.runCommand "${key crate}-notices"
       {
-        nativeBuildInputs = [ pkgs.buildPackages.python3 ];
-        manifest = builtins.toJSON (map entry linked);
-        passAsFile = [ "manifest" ];
+        nativeBuildInputs = [
+          pkgs.buildPackages.cargo-about
+          rustToolchain
+        ];
       }
       ''
-        python3 ${noticesTool}/sh/notices.py dirs --crate ${crate.crateName} --manifest "$manifestPath" --output $out
+        cp -r ${noticesSource} source
+        chmod -R u+w source
+        # `cargo metadata` wants each member's targets, which notices never read.
+        for manifest in $(find source/rs -name Cargo.toml); do
+          mkdir -p "$(dirname "$manifest")/src"
+          touch "$(dirname "$manifest")/src/lib.rs"
+        done
+        export CARGO_HOME=$PWD/cargo-home CARGO_NET_OFFLINE=true
+        mkdir -p "$CARGO_HOME"
+        {
+          sed 's|^directory = "cargo-vendor-dir"$|directory = "${registryVendor}"|' ${registryVendor}/.cargo/config.toml
+          # Its own crates-io section would point crates.io at the git directory.
+          sed -e '/^\[source\.crates-io\]$/,/^$/d' -e 's|vendored-sources|vendored-git|' \
+            -e 's|^directory = "cargo-vendor-dir"$|directory = "${gitVendor}"|' ${gitVendor}/.cargo/config.toml
+        } >"$CARGO_HOME/config.toml"
+        bash source/sh/notices.sh generate --crate ${crate.crateName} --all-features \
+          --target ${rustTarget} --output $out
       '';
 
   buildRustCrate = pkgs.buildRustCrate.override {

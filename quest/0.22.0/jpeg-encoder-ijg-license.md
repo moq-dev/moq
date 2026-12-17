@@ -11,7 +11,7 @@ Caused by [moq-dev/moq#11875](https://github.com/moq-dev/moq/pull/11875), which 
 Decision: ✅ Allow `IJG` for `jpeg-encoder` in `deny.toml` and pass `just rs audit` (rejected: replacing `jpeg-encoder` with an Apache-2.0/MIT pure-Rust encoder; dropping JPEG thumbnails and keeping PNG only).
 
 - Add a crate-scoped exception `{ name = "jpeg-encoder", allow = ["IJG"] }` to `[licenses]` `exceptions` in `deny.toml` (beside `epaint_default_fonts`) rather than allowing `IJG` globally.
-- Binary distributions already carry jpeg-encoder's `LICENSE-IJG`: each package step generates its `THIRD-PARTY-NOTICES` from the crates it links (`sh/notices.py`), so no hand-kept copy or drift check is needed.
+- Binary distributions already carry jpeg-encoder's `LICENSE-IJG`: each package step generates its `THIRD-PARTY-NOTICES` with cargo-about from the crates it links, and `about.toml` already accepts `IJG` for jpeg-encoder alone, so no hand-kept copy or drift check is needed.
 - Keep `moq-video`'s `thumbnail` public API (`rs/moq-video/src/thumbnail.rs`) unchanged (no breaking feature gate).
 - Verify with `just rs audit` (full `cargo deny check`) and `just ci`.
 

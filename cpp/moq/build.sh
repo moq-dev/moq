@@ -77,7 +77,7 @@ done
 if [[ -n "$FFI_DIR" ]]; then
     python3 "$SCRIPT_DIR/../../sh/cpp/ffi.py" notices --directory "$FFI_DIR" --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 else
-    python3 "$SCRIPT_DIR/../../sh/notices.py" generate --crate moq-ffi --features openh264 --target "$TARGET" \
+    "$SCRIPT_DIR/../../sh/notices.sh" generate --crate moq-ffi --features openh264 --target "$TARGET" \
         --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 fi
 

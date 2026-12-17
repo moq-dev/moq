@@ -9,14 +9,13 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_SH = pathlib.Path(__file__).resolve().parents[1] / "gh" / "release.sh"
-NOTICES = pathlib.Path(__file__).resolve().parents[1] / "notices.py"
+NOTICES = pathlib.Path(__file__).resolve().parents[1] / "notices.sh"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
     "aarch64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
@@ -203,11 +202,13 @@ def notices(directory, output):
     manifest = json.loads((directory / "manifest.json").read_text())
     subprocess.run(
         [
-            sys.executable,
+            "bash",
             NOTICES,
             "collect",
-            f"--ref=moq-ffi-v{version(manifest['version'])}",
-            f"--output={output}",
+            "--version",
+            version(manifest["version"]),
+            "--output",
+            output,
             f"{manifest['target']}={directory}",
         ],
         check=True,

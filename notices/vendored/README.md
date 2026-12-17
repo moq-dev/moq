@@ -1,11 +1,11 @@
 # Vendored license texts
 
-Crates published to crates.io without their license files, so `sh/notices.py`
-reads their notice from here instead. Its `VENDORED` maps each crate to a
-directory and the versions that text was checked against, so a bump fails until
-someone checks whether the new release ships its own. Each file's content is
-copied verbatim, under a plain-text name, from the upstream repository at the
-commit the crate's `.cargo_vcs_info.json` names, unless noted otherwise.
+Crates published to crates.io without their license files, so a clarification
+in `../../about.toml` gives cargo-about their notice from here instead, pinned by
+checksum. Each file's content is copied verbatim, under a plain-text name, from
+the upstream repository at the commit the crate's `.cargo_vcs_info.json` names,
+unless noted otherwise; check a bumped release against it, and whether it now
+ships its own.
 
 | Directory | Crates | Source |
 | --- | --- | --- |
@@ -29,8 +29,8 @@ say the holder is the manifest's author:
 | `openh264` | openh264, openh264-sys2 | BSD-2-Clause | [ralfbiedert/openh264-rs](https://github.com/ralfbiedert/openh264-rs) |
 
 `../supplements/` holds license headers of individual source files, which a
-crate's own license files do not cover; `SUPPLEMENTS` binds each to the crate
-versions it was copied from:
+crate's own license files do not cover; its clarification ships each beside the
+crate's own text. Each was copied from the version below:
 
 | Directory | Crate | Source file |
 | --- | --- | --- |

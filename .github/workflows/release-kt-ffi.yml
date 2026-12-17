@@ -152,6 +152,9 @@ jobs:
 
       - uses: ./.github/actions/just
 
+      # Libraries of a release from before they staged notices regenerate them.
+      - uses: ./.github/actions/cargo-about
+
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin

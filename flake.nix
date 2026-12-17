@@ -288,6 +288,10 @@
           # same artifact ships in both .deb and .rpm. No docker needed.
           cargo-zigbuild
           zig
+
+          # Generates the THIRD-PARTY-NOTICES native artifacts ship (sh/notices.sh).
+          # Keep .github/actions/cargo-about's version in step.
+          cargo-about
         ];
 
         # Tools needed to regenerate and sign the apt/rpm repositories.

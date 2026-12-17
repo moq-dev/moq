@@ -311,8 +311,8 @@ module text ''
 # Every crate a native artifact can link has license text, so its package step can
 # generate THIRD-PARTY-NOTICES: the lockfile and manifests pick the crates, and a
 # workspace crate's license file (any case) may add a text of its own.
-module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|sh/notices\.py|LICENSE-(MIT|APACHE))$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
-    tools='cargo python3'
+module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|about\.toml|sh/notices\.sh|LICENSE-APACHE)$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
+    tools='cargo cargo-about'
 # deny.toml alone can only move its bans, which `rs lint` runs on every Rust
 # diff, so it runs those rather than the Rust build.
 module deny '^deny\.toml$' \
@@ -595,7 +595,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:notices) run sh/notices.py check ;;
+        check:notices) run sh/notices.sh check ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables) run python3 sh/coverage-tables.py ;;

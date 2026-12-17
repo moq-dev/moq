@@ -137,7 +137,7 @@ for license in LICENSE-MIT LICENSE-APACHE; do
     cp "$WORKSPACE_DIR/$license" "$PACKAGE_DIR/$license"
 done
 if [[ "$TARGET" == *"-windows-"* ]]; then
-    python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate libmoq --features openh264 --target "$TARGET" \
+    "$WORKSPACE_DIR/sh/notices.sh" generate --crate libmoq --features openh264 --target "$TARGET" \
         --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 else
     cp "$RESULT_LINK/share/doc/libmoq/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"

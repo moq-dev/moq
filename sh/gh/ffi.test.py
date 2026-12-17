@@ -223,10 +223,7 @@ if ndk:
 if args[0] == "ndk-env":
     print(json.dumps({"CLANG_PATH": str(root / "ndk/bin/clang")}))
 elif args[0] == "metadata":
-    print(json.dumps({"target_directory": str(root / "target"), "packages": [], "workspace_members": []},
-                     separators=(",", ":")))
-elif args[0] == "tree":
-    pass
+    print(json.dumps({"target_directory": str(root / "target")}, separators=(",", ":")))
 elif args[0] == "build-ffi":
     target = args[args.index("--target") + 1] if "--target" in args else None
     (root / "build").write_text(json.dumps({
@@ -250,6 +247,15 @@ else: raise AssertionError(args)
                 )
                 for generator in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
                     self.tool(generator, "pass\n")
+                self.tool(
+                    "cargo-about",
+                    """import os, pathlib, sys
+args = sys.argv[1:]
+assert args[args.index("--target") + 1] == os.environ["NOTICES_TARGET"], args
+pathlib.Path(args[args.index("--output-file") + 1]).write_text("Third-party notices\\n")
+""",
+                )
+                self.env["NOTICES_TARGET"] = target
                 args = [
                     "bash",
                     str(ROOT / "rs/moq-ffi/build.sh"),
@@ -274,7 +280,7 @@ else: raise AssertionError(args)
                 )
                 self.assertEqual(built["args"][built["args"].index("--target-dir") + 1], str(self.root / "target"))
                 staged = self.root / f"dist/moq-ffi-1.2.3-{target}/lib"
-                self.assertIn("Third-party notices for moq-ffi", (staged / "THIRD-PARTY-NOTICES").read_text())
+                self.assertEqual((staged / "THIRD-PARTY-NOTICES").read_text(), "Third-party notices\n")
                 if not target.endswith("-android"):
                     self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
                 self.assertEqual((staged / "libmoq_ffi.so").read_bytes(), payload)

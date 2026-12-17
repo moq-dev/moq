@@ -1,20 +1,13 @@
-"""Verify sh/notices.py finds license files, fails on missing text, and keeps notices that matter."""
+"""Verify sh/notices.sh keeps each crate's copyright lines and fails on what it cannot ship."""
 
-import importlib.util
-import io
-import json
-import shutil
-import tarfile
+import os
+import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("notices", ROOT / "sh/notices.py")
-notices = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(notices)
-
-MIT = "Copyright (c) 2018 Someone Else\n\nPermission is hereby granted, free of charge...\n"
 
 
 class NoticesTest(unittest.TestCase):
@@ -23,187 +16,126 @@ class NoticesTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
 
-    def write(self, path, text="text\n"):
-        path = self.dir / path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-        return path
+    def run_notices(self, *args, root=ROOT):
+        return subprocess.run(
+            ["bash", root / "sh/notices.sh", *args], capture_output=True, encoding="utf-8", check=False
+        )
 
-    def crate(self, name, version="1.0.0", license="MIT", files=None, local=False):
-        for path, text in (files or {}).items():
-            self.write(f"{name}/{path}", text)
-        (self.dir / name).mkdir(exist_ok=True)
-        return notices.Crate(name, version, license, self.dir / name, local)
+    def generate(self, *args, root=ROOT):
+        output = self.dir / "notices"
+        result = self.run_notices("generate", *args, "--output", output, root=root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return output.read_text(encoding="utf-8")
 
-    def relative(self, paths):
-        return sorted(str(p.relative_to(self.dir)) for p in paths)
+    def root(self, about):
+        """A checkout of this workspace whose about.toml is `about`."""
+        root = self.dir / "root"
+        (root / "sh").mkdir(parents=True)
+        (root / "sh/notices.sh").write_bytes((ROOT / "sh/notices.sh").read_bytes())
+        (root / "about.toml").write_text(about, encoding="utf-8")
+        for name in ("Cargo.toml", "Cargo.lock", "rs", "notices", "LICENSE-APACHE"):
+            os.symlink(ROOT / name, root / name)
+        return root
 
-    def test_license_files_split_primary_from_supplemental(self):
-        primary = ["COPYING", "LICENSE-MIT", "LICENSE.libva", "license.txt"]
-        supplemental = ["NOTICE", "src/gcc/PATENTS", "vendor/zlib/LICENSE"]
-        skipped = ["src/copying.rs", "src/licensee.rs", "tests/LICENSE", "README.md"]
-        skipped += ["nested/Cargo.toml", "nested/LICENSE"]
-        for path in primary + supplemental + skipped:
-            self.write(path)
-        found = notices.license_files(self.dir)
-        self.assertEqual(self.relative(found[0]), primary)
-        self.assertEqual(self.relative(found[1]), sorted(supplemental))
+    def about(self):
+        return (ROOT / "about.toml").read_text(encoding="utf-8")
 
-    def test_canonical_choice_needs_a_flat_choice(self):
-        cases = {
-            "MIT OR Apache-2.0": "Apache-2.0",
-            "MIT/Apache-2.0": "Apache-2.0",
-            "MPL-2.0": "MPL-2.0",
-            "MIT": None,
-            "BSD-3-Clause": None,
-            "(MIT OR Apache-2.0) AND IJG": None,
-            "Apache-2.0 WITH LLVM-exception": None,
+    def without_clarification(self, about, crate):
+        return re.sub(rf"\n\[{re.escape(crate)}\.clarify\]\n.*?\n\]\n", "\n", about, flags=re.DOTALL)
+
+    def test_relay_keeps_copyright_lines(self):
+        text = self.generate("--crate", "moq-relay", "--features", "jemalloc", "--target", "x86_64-unknown-linux-gnu")
+        for line in (
+            # Crates' own MIT texts.
+            "Copyright (c) 2018 Carl Lerche",
+            "Copyright (c) 2014-2026 Sean McArthur",
+            "Copyright (c) Tokio Contributors",
+            # Clarified: a source file's own license, vendored code, and a vendored text.
+            "Copyright (c) 2010-2011 Dmitry Vyukov",
+            "Copyright 2022 Rafael Fernández López.",
+            "Copyright 2023 Daniel McCarney.",
+            "Copyright (C) 2002-present Jason Evans",
+            "Copyright (c) 2011, The WebRTC project authors.",
+            "Copyright (c) 2025 Jeff Dickey",
+        ):
+            self.assertIn(line, text)
+        # A crate without text falls back to the canonical one only where it names no holder.
+        self.assertNotIn("<copyright holders>", text)
+        self.assertNotIn("MISSING LICENSE TEXT", text)
+
+    def test_ffi_keeps_openh264_and_vendored_texts(self):
+        text = self.generate("--crate", "moq-ffi", "--features", "openh264", "--target", "aarch64-apple-ios")
+        for line in (
+            "Copyright (c) Ralf Biedert",
+            "Copyright (c) 2013, Cisco Systems",
+            "Copyright (c)  2024, ARM Ltd.",
+            "Copyright (c) Steven Sheldon",
+            "Xiph.Org Foundation",
+        ):
+            self.assertIn(line, text)
+
+    def test_unaccepted_license_fails(self):
+        root = self.root(self.about().replace('    "ISC",\n', "", 1))
+        result = self.run_notices("generate", "--crate", "moq-relay", "--output", self.dir / "out", root=root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to satisfy license requirements", result.stderr)
+
+    def test_crate_without_text_fails(self):
+        root = self.root(self.without_clarification(self.about(), "web-transport-proto"))
+        result = self.run_notices("generate", "--crate", "moq-relay", "--output", self.dir / "out", root=root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MISSING LICENSE TEXT: web-transport-proto", result.stderr)
+
+    def test_stale_clarification_fails(self):
+        about = self.about()
+        pattern = r'(\[futures-channel\.clarify\].*?checksum = ")[0-9a-f]+'
+        stale = re.sub(pattern, r"\g<1>" + "0" * 64, about, count=1, flags=re.DOTALL)
+        self.assertNotEqual(about, stale)
+        root = self.root(stale)
+        result = self.run_notices("generate", "--crate", "moq-relay", "--output", self.dir / "out", root=root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no longer matches", result.stderr)
+
+    def test_collect_unions_staged_sections(self):
+        header = "Third-party notices\n"
+        shared = "\f\nMIT License: shared 1.0.0\n\nCopyright (c) Shared\n"
+        slices = {
+            "x86_64-unknown-linux-gnu": header + shared + "\f\nMIT License: linux 1.0.0\n\nCopyright (c) Linux\n",
+            "aarch64-apple-darwin": header + "\f\nMIT License: apple 1.0.0\n\nCopyright (c) Apple\n" + shared,
         }
-        for expression, expected in cases.items():
-            with self.subTest(expression=expression):
-                self.assertEqual(notices.canonical_choice(expression), expected)
+        args = []
+        for target, text in slices.items():
+            (self.dir / target).mkdir()
+            (self.dir / target / "THIRD-PARTY-NOTICES").write_text(text, encoding="utf-8")
+            args.append(f"{target}={self.dir / target}")
+        result = self.run_notices("collect", "--version", "1.2.3", "--output", self.dir / "out", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (self.dir / "out").read_text(encoding="utf-8")
+        self.assertEqual(text.count("Third-party notices"), 1)
+        self.assertEqual(text.count("Copyright (c) Shared"), 1)
+        self.assertIn("Copyright (c) Linux", text)
+        self.assertIn("Copyright (c) Apple", text)
 
-    def test_canonical_apache_keeps_a_filled_appendix(self):
-        apache = (ROOT / "LICENSE-APACHE").read_text()
-        self.assertTrue(notices.canonical_apache(apache))
-        self.assertTrue(notices.canonical_apache(" \n".join(apache.split(" "))))
-        filled = apache.replace("[yyyy]", "2017").replace("[name of copyright owner]", "Someone")
-        self.assertNotEqual(filled, apache)
-        self.assertFalse(notices.canonical_apache(filled))
-        self.assertFalse(notices.canonical_apache(MIT))
+        # A newer release staged without notices, or with empty ones, fails.
+        empty = self.dir / "empty"
+        empty.mkdir()
+        result = self.run_notices("collect", "--version", "1.2.3", "--output", self.dir / "out", f"x={empty}")
+        self.assertIn("is no release staged without notices", result.stderr)
+        (empty / "THIRD-PARTY-NOTICES").write_text("")
+        result = self.run_notices("collect", "--version", "1.2.3", "--output", self.dir / "out", f"x={empty}")
+        self.assertIn("is empty", result.stderr)
 
-    def test_missing_text_fails(self):
-        with self.assertRaisesRegex(notices.MissingText, "bare 1.0.0 \\(MIT\\)"):
-            notices.texts([self.crate("bare")])
-
-    def test_supplemental_text_is_not_primary(self):
-        # A NOTICE alone does not license the crate.
-        with self.assertRaises(notices.MissingText):
-            notices.texts([self.crate("noticed", files={"NOTICE": "Portions by Someone\n"})])
-
-    def test_holder_free_license_stands_in(self):
-        found = notices.texts([self.crate("bare", license="MIT OR Apache-2.0")])
-        (text,) = found
-        self.assertIn("Apache License", text)
-        self.assertEqual(found[text], {"bare"})
-
-    def test_vendored_text_is_bound_to_its_versions(self):
-        found = notices.texts([self.crate("hex-slice", version="0.1.4")])
-        self.assertTrue(any("Ceri Storey" in text for text in found))
-        with self.assertRaisesRegex(notices.MissingText, "hex-slice 9.9.9"):
-            notices.texts([self.crate("hex-slice", version="9.9.9")])
-
-    def test_supplements_add_source_headers(self):
-        name, (_, versions) = next(iter(notices.SUPPLEMENTS.items()))
-        found = notices.texts([self.crate(name, version=min(versions), files={"LICENSE-MIT": MIT})])
-        self.assertGreater(len(found), 1)
-        self.assertIn(MIT, found)
-        with self.assertRaises(notices.MissingText):
-            notices.texts([self.crate(name, version="0.0.0", files={"LICENSE-MIT": MIT})])
-
-    def test_workspace_crate_keeps_only_a_distinct_license(self):
-        ours = (ROOT / "LICENSE-MIT").read_text()
-        apache = (ROOT / "LICENSE-APACHE").read_text()
-        found = notices.texts(
-            [
-                self.crate("fork", files={"LICENSE-MIT": MIT, "LICENSE-APACHE": apache}, local=True),
-                self.crate("plain", files={"LICENSE-MIT": ours}, local=True),
-            ]
+    def test_collect_regenerates_a_release_staged_without_notices(self):
+        unstaged = self.dir / "unstaged"
+        unstaged.mkdir()
+        result = self.run_notices(
+            "collect", "--version", "0.22.3", "--output", self.dir / "out", f"x86_64-unknown-linux-gnu={unstaged}"
         )
-        self.assertEqual(found, {MIT: {"fork"}})
-
-    def test_render_parses_back(self):
-        found = {MIT: {"a", "b"}, "Other text\n\nwith a blank line\n": {"c"}}
-        rendered = notices.render("moq-relay", found)
-        self.assertIn("moq-relay, the relay server", rendered)
-        self.assertEqual(notices.parse(rendered), found)
-
-    def test_dirs_reads_tarballs_and_git_checkouts(self):
-        # A crates.io tarball holds one directory; a git checkout holds the package anywhere.
-        archive = self.dir / "tarred-1.0.0.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
-            for path, text in {"Cargo.toml": '[package]\nname = "tarred"\nlicense = "MIT"\n', "LICENSE": MIT}.items():
-                data = text.encode()
-                info = tarfile.TarInfo(f"tarred-1.0.0/{path}")
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-        self.write("git/LICENSE", "The repository's own\n")
-        self.write("git/crates/other/Cargo.toml", '[package]\nname = "other"\n')
-        self.write("git/crates/gitted/Cargo.toml", '[package]\nname = "gitted"\nlicense = "MIT OR Apache-2.0"\n')
-        manifest = self.write(
-            "manifest.json",
-            json.dumps(
-                [
-                    {"name": "tarred", "version": "1.0.0", "src": str(archive), "local": False},
-                    {"name": "gitted", "version": "0.1.0", "src": str(self.dir / "git"), "local": False},
-                ]
-            ),
-        )
-        scratch = self.dir / "scratch"
-        scratch.mkdir()
-        found = notices.texts(notices.dir_crates(manifest, scratch))
-        self.assertEqual(found[MIT], {"tarred"})
-        self.assertEqual({n for names in found.values() for n in names}, {"tarred", "gitted"})
-        self.assertFalse(any("repository's own" in text for text in found))
-
-    def run_main(self, *argv):
-        saved, notices.sys.argv = notices.sys.argv, ["notices.py", *argv]
-        self.addCleanup(setattr, notices.sys, "argv", saved)
-        return notices.main()
-
-    def test_collect_regenerates_only_unstaged_libraries_as_released(self):
-        staged = self.dir / "staged"
-        staged.mkdir()
-        (staged / "THIRD-PARTY-NOTICES").write_text(notices.render("moq-ffi", {MIT: {"a"}}))
-        calls = []
-
-        def cargo_crates(root, crate, targets, features):
-            calls.append((root, crate, targets, features))
-            return [self.crate("b", files={"LICENSE": "Copyright B\n"})]
-
-        for name, fake in (("checkout", lambda ref, into: f"tree of {ref}"), ("cargo_crates", cargo_crates)):
-            saved = getattr(notices, name)
-            setattr(notices, name, fake)
-            self.addCleanup(setattr, notices, name, saved)
-        output = self.dir / "out"
-        args = ["collect", "--ref=moq-ffi-v0.22.3", f"--output={output}"]
-        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}"), 0)
-        self.assertEqual(calls, [])
-        self.assertEqual(notices.parse(output.read_text()), {MIT: {"a"}})
-        # A released library was built by `cargo build-ffi`, with openh264.
-        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}", f"aarch64-apple-ios={self.dir}"), 0)
-        released = ("tree of moq-ffi-v0.22.3", "moq-ffi", ["aarch64-apple-ios"], ["--features=openh264"])
-        self.assertEqual(calls, [released])
-        self.assertEqual(notices.parse(output.read_text()), {MIT: {"a"}, "Copyright B\n": {"b"}})
-        # Only a release from before libraries staged notices may lack them, and a staged
-        # file must hold some.
-        for ref in ([], ["--ref=moq-ffi-v0.23.0"]):
-            self.assertEqual(self.run_main("collect", *ref, f"--output={output}", f"aarch64-apple-ios={self.dir}"), 1)
-        (staged / "THIRD-PARTY-NOTICES").write_text("")
-        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}"), 1)
-
-    @unittest.skipUnless(shutil.which("cargo"), "cargo resolves the linked crates")
-    def test_relay_carries_required_texts(self):
-        output = self.dir / "notices"
-        args = ["generate", "--crate=moq-relay", "--target=x86_64-unknown-linux-gnu", "--features=jemalloc"]
-        self.assertEqual(self.run_main(*args, f"--output={output}"), 0)
-        text = output.read_text(encoding="utf-8")
-        # futures-channel's and rustls-webpki's source headers, usage's vendored MIT
-        # text, our quinn fork's own, and sonora's WebRTC BSD.
-        for needle in ("Dmitry Vyukov", "Daniel McCarney", "Jeff Dickey", "The quinn Developers", "WebRTC project"):
-            with self.subTest(needle=needle):
-                self.assertIn(needle, text)
-
-    @unittest.skipUnless(shutil.which("cargo"), "cargo resolves the linked crates")
-    def test_openh264_carries_all_three_attributions(self):
-        output = self.dir / "notices"
-        args = ["generate", "--crate=moq-ffi", "--target=aarch64-unknown-linux-gnu", "--features=openh264"]
-        self.assertEqual(self.run_main(*args, f"--output={output}"), 0)
-        text = output.read_text(encoding="utf-8")
-        # The Rust wrapper's, the C library's, and the AArch64 assembly's header.
-        for needle in ("Ralf Biedert", "Cisco Systems", "ARM Ltd."):
-            with self.subTest(needle=needle):
-                self.assertIn(needle, text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (self.dir / "out").read_text(encoding="utf-8")
+        # As released: moq-ffi with openh264.
+        self.assertIn("Copyright (c) 2013, Cisco Systems", text)
+        self.assertIn("Copyright (c) Ralf Biedert", text)
 
 
 if __name__ == "__main__":

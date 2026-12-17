@@ -161,7 +161,7 @@ cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
 if [[ -n "${RESULT_LINK:-}" ]]; then
     cp "$RESULT_LINK/share/doc/$CRATE/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 else
-    python3 "$WORKSPACE_DIR/sh/notices.py" generate --crate "$CRATE" --target "$TARGET" --features "$FEATURES" \
+    "$WORKSPACE_DIR/sh/notices.sh" generate --crate "$CRATE" --target "$TARGET" --features "$FEATURES" \
         --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
 fi
 
