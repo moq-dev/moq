@@ -268,6 +268,8 @@ interface SubscribeEntry {
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
+	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
+	startsChanged: Signal<number>;
 	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
 	// for a placed range. That max may have bounded the relay's own copy, so its answer
 	// places only readers within it.
@@ -2070,6 +2072,7 @@ export class Subscriber {
 			askedPlaced: asked.placed,
 			live,
 			starts: new Map(),
+			startsChanged: new Signal(0),
 			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
@@ -2439,6 +2442,7 @@ export class Subscriber {
 				askedPlaced: new Map(),
 				live,
 				starts: new Map(),
+				startsChanged: new Signal(0),
 				joinTicks: new Map(),
 				joinBudgets: new Map(),
 				sent: 0,
@@ -2685,6 +2689,7 @@ export class Subscriber {
 			askedPlaced: new Map(),
 			live,
 			starts: new Map(),
+			startsChanged: new Signal(0),
 			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
@@ -3137,6 +3142,7 @@ export class Subscriber {
 		// One retired since is owed nothing.
 		if (range) {
 			entry.starts.set(id, start);
+			entry.startsChanged.update((revision) => revision + 1);
 			// A fill's range starting past where it asked skips groups it will not deliver.
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
 			if (asked) {
@@ -3353,7 +3359,8 @@ export class Subscriber {
 				largest !== undefined &&
 				wanted !== undefined &&
 				wanted > largest &&
-				wanted !== sentWanted
+				wanted !== sentWanted &&
+				!(hasRanges(this.version) && joining(entry))
 					? wanted
 					: undefined;
 			const current = hooks.requested(track).peek();
@@ -3379,7 +3386,7 @@ export class Subscriber {
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
 				const next = await race([
-					Signal.race(hooks.requested(track), asked, edge, entry.fillsChanged),
+					Signal.race(hooks.requested(track), asked, edge, entry.fillsChanged, entry.startsChanged),
 					stopped,
 				]);
 				if (next === null) return;
@@ -4535,4 +4542,15 @@ function through(end: WireAnchor | undefined): bigint | undefined {
 	if (end?.absolute === undefined) return undefined;
 	if (end.frame) return end.absolute;
 	return end.absolute > 0n ? end.absolute - 1n : undefined;
+}
+
+// Whether a live join among the ranges still awaits its SUBSCRIBE_START. A refresh asked meanwhile
+// can land its fresh group here ahead of that answer, superseding the cached group the joiner is
+// owed first. Mirrors the Rust `SubStream::joining`.
+function joining(entry: SubscribeEntry): boolean {
+	for (const [id, range] of entry.live.entries()) {
+		const join = range.start?.live !== undefined || range.start?.joined !== undefined;
+		if (join && !entry.starts.has(id)) return true;
+	}
+	return false;
 }

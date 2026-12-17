@@ -3223,6 +3223,8 @@ test("lite draft-05: an update dropping the floor re-pins to the latest group", 
 // Start is still the latest group known then, including one the upstream reported.
 // Routed, the join reads the front's serving copy.
 test.each([
+	[Version.DRAFT_01, undefined, false],
+	[Version.DRAFT_02, undefined, true],
 	[Version.DRAFT_03, undefined, false],
 	[Version.DRAFT_04, undefined, false],
 	[Version.DRAFT_04, 9n, false],
@@ -3267,23 +3269,6 @@ test.each([Version.DRAFT_04, Version.DRAFT_05])(
 			sub.serve(9n);
 			expect(await sub.servedHeader()).toBe(9n);
 			expect(await sub.opensGroup(clock)).toBe(false);
-		} finally {
-			await sub.close();
-		}
-	},
-);
-
-// Lite-01/02 retain the arrival-only floor even when the answer contains history.
-test.each([Version.DRAFT_01, Version.DRAFT_02])(
-	"lite %s: a pending join retains its arrival-only floor",
-	async (version) => {
-		const sub = await servedSubscription({ version, pending: true });
-		try {
-			await sub.accept([0n, 3n, 7n]);
-			// Newest first, the default Group Order these versions cannot change.
-			expect(await sub.servedHeader()).toBe(7n);
-			expect(await sub.servedHeader()).toBe(3n);
-			expect(await sub.servedHeader()).toBe(0n);
 		} finally {
 			await sub.close();
 		}

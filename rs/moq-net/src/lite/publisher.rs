@@ -140,7 +140,8 @@ struct PeerTargets {
 /// one a relay serves from a copy still fetching upstream, or on lite-05 one sent alongside its
 /// TRACK. It includes a largest the upstream's answer reported, whether or not the copy already
 /// held a group, so a join starts at the same group warm or cold. A newer group the answer
-/// brings later is not waited for. Lite01/02 keep the newest group on arrival, or a zero floor.
+/// brings later is not waited for. A track served through an origin route can find nothing on
+/// arrival even when it already holds groups, so lite-01/02 take the same re-read.
 fn cursor_floor(version: Version, start_group: Option<u64>, latest: Option<u64>) -> u64 {
 	if version.resolves_start() || start_group.is_some() {
 		return 0;
@@ -2612,12 +2613,9 @@ impl Request for SubscribeServe {
 						meta: msg.meta,
 					};
 
-					let latest = match shared.version {
-						Version::Lite01 | Version::Lite02 => latest,
-						_ => latest
-							.max(track.latest_key())
-							.max(track.peek_largest().map(|largest| largest.group)),
-					};
+					let latest = latest
+						.max(track.latest_key())
+						.max(track.peek_largest().map(|largest| largest.group));
 					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, (steer_tx, steerings));
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);

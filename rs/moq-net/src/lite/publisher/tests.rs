@@ -1229,8 +1229,8 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 
 /// A pre-06 SUBSCRIBE that beats its track resolving starts at the newest group known once
 /// it resolves: one cached, or one the answer reported but has yet to deliver. An answer
-/// with nothing known serves every later group. Named starts, lite-01, lite-06, and joins
-/// whose newest group was known on arrival keep their floors.
+/// with nothing known serves every later group. Named starts, lite-06, and joins whose newest
+/// group was known on arrival keep their floors.
 #[kio::test]
 async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 	use crate::lite::test_transport::{Log, Sent};
@@ -1400,8 +1400,6 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 				} else {
 					match answer {
 						Answer::Resolved => &[3, 7],
-						Answer::Warm if version == Version::Lite01 => &[3, 7, 9],
-						_ if version == Version::Lite01 => all,
 						Answer::Warm => &[9],
 						Answer::Cached => &[7],
 						Answer::Reported => &[9],

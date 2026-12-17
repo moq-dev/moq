@@ -4197,6 +4197,19 @@ impl SubStream {
 
 	/// Whether the live range `id` is the demand's, which alone says where the live feed is:
 	/// neither a fill's nor a probe.
+	/// Whether a live join among the ranges still awaits its SUBSCRIBE_START. A refresh asked
+	/// meanwhile can land its fresh group here ahead of that answer, superseding the cached
+	/// group the joiner is owed first.
+	fn joining(&self) -> bool {
+		self.live.reports_starts()
+			&& self.live.iter().any(|(id, range)| {
+				matches!(
+					range.start,
+					Some(lite::Anchor::Live { .. } | lite::Anchor::Joined { .. })
+				) && !self.starts.contains_key(&id)
+			})
+	}
+
 	fn feeds(&self, id: u64) -> bool {
 		!self.fill_ids.contains(&id) && !self.probe_ids.contains(&id)
 	}
@@ -7738,9 +7751,11 @@ impl ServeLoop {
 								self.largest = Some(largest.group);
 							}
 						}
-						// Asking marks the refresh sent, so ask only once an update can go out. Once
-						// known, the edge is re-read only when a refresh is asked.
+						// Asking marks the refresh sent, so ask only once an update can go out and
+						// every join asking it is placed. Once known, the edge is re-read only when a
+						// refresh is asked.
 						if self.largest.is_some()
+							&& !active.joining()
 							&& let Some(wanted) = self.demand.poll_asked(waiter)
 							&& active.wanted != Some(wanted)
 						{
