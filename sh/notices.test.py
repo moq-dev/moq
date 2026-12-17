@@ -146,14 +146,42 @@ class NoticesTest(unittest.TestCase):
         self.assertEqual({n for names in found.values() for n in names}, {"tarred", "gitted"})
         self.assertFalse(any("repository's own" in text for text in found))
 
+    def run_main(self, *argv):
+        saved, notices.sys.argv = notices.sys.argv, ["notices.py", *argv]
+        self.addCleanup(setattr, notices.sys, "argv", saved)
+        return notices.main()
+
+    def test_collect_regenerates_only_unstaged_libraries_as_released(self):
+        staged = self.dir / "staged"
+        staged.mkdir()
+        (staged / "THIRD-PARTY-NOTICES").write_text(notices.render("moq-ffi", {MIT: {"a"}}))
+        calls = []
+
+        def cargo_crates(root, crate, targets, features):
+            calls.append((root, crate, targets, features))
+            return [self.crate("b", files={"LICENSE": "Copyright B\n"})]
+
+        for name, fake in (("checkout", lambda ref, into: f"tree of {ref}"), ("cargo_crates", cargo_crates)):
+            saved = getattr(notices, name)
+            setattr(notices, name, fake)
+            self.addCleanup(setattr, notices, name, saved)
+        output = self.dir / "out"
+        args = ["collect", "--ref=moq-ffi-v0.22.3", f"--output={output}"]
+        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}"), 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(notices.parse(output.read_text()), {MIT: {"a"}})
+        # A released library was built by `cargo build-ffi`, with openh264.
+        self.assertEqual(self.run_main(*args, f"x86_64-unknown-linux-gnu={staged}", f"aarch64-apple-ios={self.dir}"), 0)
+        released = ("tree of moq-ffi-v0.22.3", "moq-ffi", ["aarch64-apple-ios"], ["--features=openh264"])
+        self.assertEqual(calls, [released])
+        self.assertEqual(notices.parse(output.read_text()), {MIT: {"a"}, "Copyright B\n": {"b"}})
+        self.assertEqual(self.run_main("collect", f"--output={output}", f"aarch64-apple-ios={self.dir}"), 1)
+
     @unittest.skipUnless(shutil.which("cargo"), "cargo resolves the linked crates")
     def test_relay_carries_required_texts(self):
         output = self.dir / "notices"
-        argv = ["notices.py", "generate", "--crate=moq-relay", "--target=x86_64-unknown-linux-gnu"]
-        argv += ["--features=jemalloc", f"--output={output}"]
-        saved, notices.sys.argv = notices.sys.argv, argv
-        self.addCleanup(setattr, notices.sys, "argv", saved)
-        self.assertEqual(notices.main(), 0)
+        args = ["generate", "--crate=moq-relay", "--target=x86_64-unknown-linux-gnu", "--features=jemalloc"]
+        self.assertEqual(self.run_main(*args, f"--output={output}"), 0)
         text = output.read_text(encoding="utf-8")
         # futures-channel's and rustls-webpki's source headers, usage's vendored MIT
         # text, our quinn fork's own, and sonora's WebRTC BSD.

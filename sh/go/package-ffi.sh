@@ -226,7 +226,7 @@ fi
 
 # Binary redistributions must carry the notices of the third-party code the staged
 # libraries link: those rs/moq-ffi/build.sh staged beside each.
-python3 "$WORKSPACE_DIR/sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+python3 "$WORKSPACE_DIR/sh/notices.py" collect --ref "moq-ffi-v$VERSION" \
     --output "$PKG_STAGE/THIRD-PARTY-NOTICES" "${SLICES[@]}"
 
 # --- 4. Minimal consumer-facing README rewrite ---

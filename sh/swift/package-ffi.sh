@@ -161,7 +161,7 @@ XCF_ZIP="$OUTPUT_DIR/MoqFFI.xcframework.zip"
 rm -f "$XCF_ZIP"
 # The third-party notices of the three slices ride beside the framework, since the zip
 # is a release asset of its own; SwiftPM ignores files next to the .xcframework.
-python3 "$WORKSPACE_DIR/sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+python3 "$WORKSPACE_DIR/sh/notices.py" collect --ref "moq-ffi-v$VERSION" \
     --output "$STAGING/THIRD-PARTY-NOTICES" \
     "aarch64-apple-ios=$LIB_DIR/aarch64-apple-ios" \
     "aarch64-apple-ios-sim=$LIB_DIR/aarch64-apple-ios-sim" \

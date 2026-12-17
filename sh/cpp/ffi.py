@@ -206,7 +206,6 @@ def notices(directory, output):
             sys.executable,
             NOTICES,
             "collect",
-            "--crate=moq-ffi",
             f"--ref=moq-ffi-v{version(manifest['version'])}",
             f"--output={output}",
             f"{manifest['target']}={directory}",

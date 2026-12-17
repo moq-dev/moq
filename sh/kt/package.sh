@@ -157,7 +157,7 @@ notices() {
     local dir="$KT_DIR/moq-ffi/src/$1/resources/META-INF/moq-ffi"
     shift
     mkdir -p "$dir"
-    python3 "$KT_DIR/../sh/notices.py" collect --crate moq-ffi --features openh264 --ref "moq-ffi-v$VERSION" \
+    python3 "$KT_DIR/../sh/notices.py" collect --ref "moq-ffi-v$VERSION" \
         --output "$dir/THIRD-PARTY-NOTICES" "$@"
 }
 if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then

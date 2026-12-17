@@ -6,11 +6,10 @@ license text, so every package step generates the notices of exactly the crates 
 build links, and fails when one has no license text:
 
   generate  the crates `cargo tree` resolves for a crate, targets, and features
-            (--ref reads a release tag's tree instead, for a prebuilt input of it)
   dirs      the crates a Nix build links, from a JSON list of their sources
-  merge     the union of several notices, for a package shipping several targets
-  collect   the union of the notices staged beside each target's prebuilt library,
-            generating them from --ref for a library staged before it shipped any
+  collect   the union of the notices staged beside each target's prebuilt moq-ffi
+            library, for a package bundling several; a library released before
+            it staged any gets them generated from its release tag (--ref)
   check     every artifact with all features on every target, so a pull request
             learns of a crate without license text before a release does
 
@@ -53,6 +52,7 @@ ARTIFACTS = {
 # Crates published without their primary license text: the notices/vendored/ directory
 # holding the upstream text, and the versions it was verified against (its README.md
 # records where each came from). A version not listed fails until someone checks it.
+# Keep a version while a moq-ffi release that `collect --ref` regenerates links it.
 VENDORED = {
     "block2": ("objc2", {"0.5.1", "0.6.2"}),
     "cookie-factory": ("cookie-factory", {"0.3.3"}),
@@ -75,7 +75,8 @@ VENDORED = {
 }
 
 # Source files carrying their own license, beyond the crate's: the notices/supplements/
-# directory holding that header's text, and the versions it was verified against.
+# directory holding that header's text, and the versions it was verified against. As
+# with VENDORED, keep a version while a release `collect --ref` regenerates links it.
 SUPPLEMENTS = {
     "futures-channel": ("futures-channel", {"0.3.34"}),
     "rustls-webpki": ("rustls-webpki", {"0.103.17"}),
@@ -334,21 +335,13 @@ def main() -> int:
     generate.add_argument("--crate", required=True)
     generate.add_argument("--target", action="append", required=True, help="a target the artifact ships; repeatable")
     generate.add_argument("--features", help="Cargo features the build enables")
-    generate.add_argument("--no-default-features", action="store_true")
-    generate.add_argument("--ref", help="read this release tag's tree instead of the checkout")
     generate.add_argument("--output", type=Path, required=True)
     dirs = commands.add_parser("dirs", help="notices of the crates a JSON list names")
     dirs.add_argument("--crate", required=True)
     dirs.add_argument("--manifest", type=Path, required=True)
     dirs.add_argument("--output", type=Path, required=True)
-    merge = commands.add_parser("merge", help="the union of notices")
-    merge.add_argument("--crate", required=True)
-    merge.add_argument("--output", type=Path, required=True)
-    merge.add_argument("inputs", type=Path, nargs="+")
-    collect = commands.add_parser("collect", help="the union of the notices staged with prebuilt libraries")
-    collect.add_argument("--crate", required=True)
-    collect.add_argument("--features", help="Cargo features the libraries were built with")
-    collect.add_argument("--ref", help="the release tag to generate from for a library staged without notices")
+    collect = commands.add_parser("collect", help="the union of the notices staged with prebuilt moq-ffi libraries")
+    collect.add_argument("--ref", help="the moq-ffi release tag to generate from for a library staged without notices")
     collect.add_argument("--output", type=Path, required=True)
     collect.add_argument("slices", nargs="+", metavar="TARGET=DIR", help="a target and its library's directory")
     commands.add_parser("check", help="every artifact's every possible build has license text")
@@ -356,15 +349,10 @@ def main() -> int:
 
     try:
         if args.command == "generate":
-            features = ([f"--features={args.features}"] if args.features else []) + (
-                ["--no-default-features"] if args.no_default_features else []
-            )
-            with tempfile.TemporaryDirectory() as scratch:
-                root = checkout(args.ref, Path(scratch)) if args.ref else ROOT
-                found = texts(cargo_crates(root, args.crate, args.target, features))
+            features = [f"--features={args.features}"] if args.features else []
+            found = texts(cargo_crates(ROOT, args.crate, args.target, features))
             write(args.output, render(args.crate, found))
         elif args.command == "collect":
-            features = [f"--features={args.features}"] if args.features else []
             found = defaultdict(set)
             with tempfile.TemporaryDirectory() as scratch:
                 root = None
@@ -374,23 +362,18 @@ def main() -> int:
                         part = parse(staged.read_text(encoding="utf-8"))
                     elif args.ref:
                         # TODO(migration): moq-ffi 0.22.4 and earlier staged no notices; drop this
-                        # and --ref once packagers no longer restage them.
+                        # and --ref once packagers no longer restage them. Each was built by
+                        # `cargo build-ffi`, which enables openh264.
                         root = root or checkout(args.ref, Path(scratch))
-                        part = texts(cargo_crates(root, args.crate, [target], features))
+                        part = texts(cargo_crates(root, "moq-ffi", [target], ["--features=openh264"]))
                     else:
                         raise MissingText(f"{staged} is missing, and no --ref names the release to generate it from")
                     for text, names in part.items():
                         found[text] |= names
-            write(args.output, render(args.crate, found))
+            write(args.output, render("moq-ffi", found))
         elif args.command == "dirs":
             with tempfile.TemporaryDirectory() as scratch:
                 found = texts(dir_crates(args.manifest, Path(scratch)))
-            write(args.output, render(args.crate, found))
-        elif args.command == "merge":
-            found: dict[str, set[str]] = defaultdict(set)
-            for path in args.inputs:
-                for text, names in parse(path.read_text(encoding="utf-8")).items():
-                    found[text] |= names
             write(args.output, render(args.crate, found))
         else:
             for crate in ARTIFACTS:
