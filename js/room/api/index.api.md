@@ -3,6 +3,7 @@
 ```ts
 import { Audio } from "@moq/publish";
 import { Bandwidth } from "@moq/net";
+import { Duration } from "@moq/clock";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
 import { Inputs } from "@moq/signals";
@@ -26,7 +27,7 @@ export namespace Chat {
 		static subscribe(broadcast: import("@moq/net").Broadcast.Consumer): Chat.Consumer;
 	}
 	export type Event = Window.Event<string>;
-	export const HISTORY: Clock.Duration;
+	export const HISTORY: Duration;
 	export const PRIORITY: 10;
 	export class Producer {
 		constructor(track: Track.Producer);

@@ -3,11 +3,11 @@
 ```ts
 import { Format as Format_1 } from "@moq/hang/container";
 import { Frame } from "@moq/hang/container";
-import { Net } from "@moq/hang";
+import { Time } from "@moq/net";
 
 export class Format implements Format_1 {
 	constructor(init: InitSegment);
-	decode(payload: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
+	decode(payload: Uint8Array, timestamp: Time.Timestamp): Frame[];
 }
 
 export interface InitSegment {
@@ -27,7 +27,7 @@ export interface Sample {
 	timestamp: number;
 }
 
-export function decodeDataSegment(segment: Uint8Array, init: InitSegment, timestamp: Net.Time.Timestamp): Sample[];
+export function decodeDataSegment(segment: Uint8Array, init: InitSegment, timestamp: Time.Timestamp): Sample[];
 
 export function decodeInitSegment(init: Uint8Array): InitSegment;
 ```

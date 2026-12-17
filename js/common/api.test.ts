@@ -213,6 +213,55 @@ export interface Member {
 `);
 });
 
+test("re-exporting a dependency leaves references to its declarations unchanged", async () => {
+	// `dep` publishes `Probe` only through a nested `@reexport` alias of an unexported interface.
+	const files = {
+		...dep,
+		"node_modules/dep/index.d.ts":
+			'/** A value. */\nexport interface Value {\n\tvalue: string;\n}\nexport * as Conn from "./conn";\n',
+		"node_modules/dep/conn.d.ts": `import type { Probe as ProbeType } from "./probe";
+/** A connection. */
+export declare namespace Connection {
+	/** Its probe. @reexport */
+	type Probe = ProbeType;
+}
+`,
+		"node_modules/dep/probe.d.ts": "/** A probe. */\nexport interface Probe {\n\trate: number;\n}\n",
+	};
+	const signature = `import type { Conn, Value } from "dep";
+/** Reads it. */
+export declare function read(value: Value, probe: Conn.Connection.Probe): void;
+`;
+	const render = async (reexports: string) => {
+		const directory = fixture(
+			{ ...files, "dist/index.d.ts": `${reexports}${signature}` },
+			{ dependencies: { dep: "^0.0.0" } },
+		);
+		await checkReports(directory);
+		return report(directory);
+	};
+	const before = await render("");
+	expect(before).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+	expect(await render(`export * as Dep from "dep";\n`)).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export * as Dep from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+	expect(await render(`export type { Value } from "dep";\n`)).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export { Value } from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+});
+
 test("a type is reported as written, not as the checker restates it", async () => {
 	const directory = fixture({
 		"dist/index.d.ts": `/** Reads every value. */

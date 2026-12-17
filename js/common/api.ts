@@ -233,22 +233,31 @@ async function reports(
 			if (!program) return;
 			context.setActiveProgram(program);
 			const checker = program.getTypeChecker();
-			// TypeDoc converts a `@reexport` alias as the declaration it names, so a type written with
-			// the alias's name would resolve to nothing: register the alias for that reflection too.
+			// TypeDoc converts a `@reexport` alias as the declaration it names: the name it re-exports.
+			const reexported = (symbol: TsSymbol): TsSymbol | undefined => {
+				if (!(symbol.flags & ts.SymbolFlags.TypeAlias)) return undefined;
+				if (!context.getComment(symbol, ReflectionKind.TypeAlias)?.hasModifier("@reexport")) return undefined;
+				const declaration = symbol.declarations?.[0] as
+					| { type?: TypeNode & { typeName?: TypeNode } }
+					| undefined;
+				const named = declaration?.type?.typeName;
+				if (!named) return undefined;
+				const type = checker.getTypeAtLocation(named);
+				return type.aliasSymbol ?? type.getSymbol();
+			};
+			// So a type written with the alias's name would resolve to nothing: register the alias for
+			// that reflection too.
 			for (const source of program.getSourceFiles()) {
 				if (!own(source.fileName)) continue;
 				for (const statement of source.statements) {
-					const alias = statement as { name?: TypeNode; type?: TypeNode & { typeName?: TypeNode } };
-					const named = alias.type?.typeName;
-					if (statement.kind !== ts.SyntaxKind.TypeAliasDeclaration || !alias.name || !named) continue;
+					const alias = statement as { name?: TypeNode };
+					if (statement.kind !== ts.SyntaxKind.TypeAliasDeclaration || !alias.name) continue;
 					const symbol = checker.getSymbolAtLocation(alias.name);
-					if (!symbol || !context.getComment(symbol, ReflectionKind.TypeAlias)?.hasModifier("@reexport"))
-						continue;
-					const type = checker.getTypeAtLocation(named);
-					const target = type.aliasSymbol ?? type.getSymbol();
+					const target = symbol && reexported(symbol);
 					const reflection =
 						target && context.project.getReflectionFromSymbolId(context.createSymbolId(target));
-					if (reflection) context.project.registerSymbolId(reflection, context.createSymbolId(symbol));
+					if (symbol && reflection)
+						context.project.registerSymbolId(reflection, context.createSymbolId(symbol));
 				}
 			}
 			const queue: { symbol: TsSymbol; specifier: string; path: string[] }[] = [];
@@ -273,8 +282,11 @@ async function reports(
 				for (const child of checker.getExportsOfModule(symbol)) {
 					const target = context.resolveAliasedSymbol(child);
 					const at = [...path, child.name];
-					const id = key(context.createSymbolId(target));
-					if (!exported.has(id)) exported.set(id, { specifier, path: at.join(".") });
+					// A dependency's `@reexport` alias names the declaration it converts as, too.
+					for (const named of [target, reexported(target)]) {
+						const id = named && key(context.createSymbolId(named));
+						if (id && !exported.has(id)) exported.set(id, { specifier, path: at.join(".") });
+					}
 					if (target.flags & ts.SymbolFlags.Module && !seen.has(target)) {
 						seen.add(target);
 						queue.push({ symbol: target, specifier, path: at });
@@ -425,6 +437,11 @@ function locate(project: ProjectReflection, modules: Map<Reflection, string>, ex
 		if (type.refersToTypeParameter) return undefined;
 		const target = type.reflection;
 		if (target) {
+			// A dependency's declaration is named where its package exports it, so re-exporting that
+			// package here, which reflects the declaration, never renames an existing reference.
+			const id = project.getSymbolIdFromReflection(target);
+			const at = id && exported.get(key(id));
+			if (at) return at;
 			let module: Reflection | undefined = target;
 			while (module && !modules.has(module)) module = module.parent;
 			const specifier = module && modules.get(module);
@@ -562,7 +579,13 @@ class Renderer {
 		// declared here or comes from two places, when it is spelled with `import()` instead, or
 		// imported under another name where a clause needs one.
 		const sources = new Map<string, Set<string>>();
-		for (const child of module.children ?? []) sources.set(child.name, new Set([specifier ?? ""]));
+		for (const child of module.children ?? []) {
+			// A declaration re-exported from a dependency under its own name is that dependency's, as
+			// `locate` names references to it, so the re-export never renames them.
+			const id = this.#project.getSymbolIdFromReflection(child);
+			const at = id && id.packageName !== this.#name ? this.#exported.get(key(id)) : undefined;
+			sources.set(child.name, new Set([at?.path === child.name ? at.specifier : (specifier ?? "")]));
+		}
 		for (const [, , from = "", path = ""] of body.matchAll(placeholder)) {
 			const [head = ""] = path.split(".");
 			sources.set(head, (sources.get(head) ?? new Set()).add(from));

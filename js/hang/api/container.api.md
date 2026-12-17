@@ -2,65 +2,70 @@
 
 ```ts
 import { AudioConfig } from "@moq/hang/catalog";
+import { Duration } from "@moq/clock";
 import { Format as Format_1 } from "@moq/hang/container";
-import { Net } from "@moq/hang";
-import { Signals } from "@moq/hang";
+import { Getter } from "@moq/signals";
+import { GetterInit } from "@moq/signals";
+import { Group } from "@moq/net";
+import { Instant } from "@moq/clock";
+import { Time } from "@moq/net";
+import { Track } from "@moq/net";
 import { VideoConfig } from "@moq/hang/catalog";
 
 export interface BufferedRange {
-	end: Net.Clock.Duration;
-	start: Net.Clock.Duration;
+	end: Duration;
+	start: Duration;
 }
 
 export type BufferedRanges = BufferedRange[];
 
 export class Consumer {
-	constructor(track: Net.Track.Subscriber, props: ConsumerProps);
-	readonly buffered: Signals.Getter<BufferedRanges>;
+	constructor(track: Track.Subscriber, props: ConsumerProps);
+	readonly buffered: Getter<BufferedRanges>;
 	close(): void;
-	readonly finished: Signals.Getter<boolean>;
+	readonly finished: Getter<boolean>;
 	next(): Promise<Read | undefined>;
-	readonly spread: Signals.Getter<Net.Clock.Duration>;
+	readonly spread: Getter<Duration>;
 }
 
 export interface ConsumerProps {
-	delay?: Signals.GetterInit<Delay>;
+	delay?: GetterInit<Delay>;
 	format: Format;
-	ordered?: Net.Track.Ordered;
+	ordered?: Track.Ordered;
 	predecessor?: Consumer;
-	warmup?: Net.Clock.Duration;
+	warmup?: Duration;
 }
 
 export namespace Cts {
 	export class Format implements Format_1 {
 		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
-		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
-		end(frame: Frame): Net.Clock.Duration | undefined;
+		decode(frame: Uint8Array, timestamp: Time.Timestamp): Frame[];
+		end(frame: Frame): Duration | undefined;
 		readonly kind: "audio" | "data" | "video";
 	}
 }
 
-export const DELAY_MAX: Net.Clock.Duration;
+export const DELAY_MAX: Duration;
 
 export interface Delay {
-	max?: Net.Clock.Duration | null;
-	min?: Net.Clock.Duration | null;
+	max?: Duration | null;
+	min?: Duration | null;
 }
 
 export interface Format {
-	decode(payload: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
-	end?(frame: Frame): Net.Clock.Duration | undefined;
+	decode(payload: Uint8Array, timestamp: Time.Timestamp): Frame[];
+	end?(frame: Frame): Duration | undefined;
 	readonly kind?: "audio" | "data" | "video";
 }
 
 export interface Frame {
-	duration?: Net.Clock.Duration;
+	duration?: Duration;
 	keyframe: boolean;
 	payload: Uint8Array;
-	timestamp: Net.Clock.Duration;
+	timestamp: Duration;
 }
 
-export const JOIN: Net.Clock.Duration;
+export const JOIN: Duration;
 
 export namespace Legacy {
 	export { BufferedRange };
@@ -69,25 +74,25 @@ export namespace Legacy {
 	export class Format implements Format_1 {
 		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
 		decode(frame: Uint8Array): Frame[];
-		end(frame: Frame): Net.Clock.Duration | undefined;
-		finishGroup(group: Net.Group.Producer, end?: Net.Clock.Duration): void;
+		end(frame: Frame): Duration | undefined;
+		finishGroup(group: Group.Producer, end?: Duration): void;
 		readonly kind: "audio" | "data" | "video";
 	}
 	export { Frame };
 	export class Producer {
-		constructor(track: Net.Track.Producer, format: Legacy.Format);
+		constructor(track: Track.Producer, format: Legacy.Format);
 		close(): void;
-		cut(end?: Net.Clock.Duration): void;
-		discontinuity(endpoint?: Net.Clock.Duration): void;
-		encode(data: Uint8Array | Legacy.Source, pts: Net.Clock.Duration, keyframe: boolean): void;
+		cut(end?: Duration): void;
+		discontinuity(endpoint?: Duration): void;
+		encode(data: Uint8Array | Legacy.Source, pts: Duration, keyframe: boolean): void;
 		finish(): Legacy.Finished;
 	}
 	export interface Source {
 		byteLength: number;
 		copyTo(buffer: Uint8Array): void;
 	}
-	export function encodeFrame(source: Uint8Array | Legacy.Source, timestamp: Net.Clock.Duration): Uint8Array;
-	export function packetDuration(config: AudioConfig): ((payload: Uint8Array) => Net.Clock.Duration | undefined) | undefined;
+	export function encodeFrame(source: Uint8Array | Legacy.Source, timestamp: Duration): Uint8Array;
+	export function packetDuration(config: AudioConfig): ((payload: Uint8Array) => Duration | undefined) | undefined;
 }
 
 export namespace Loc {
@@ -95,31 +100,31 @@ export namespace Loc {
 		constructor(kind?: "audio" | "data" | "video");
 		constructor(config: AudioConfig | VideoConfig);
 		decode(frame: Uint8Array): import("@moq/hang/container").Frame[];
-		end(frame: import("@moq/hang/container").Frame): Net.Clock.Duration | undefined;
+		end(frame: import("@moq/hang/container").Frame): Duration | undefined;
 		readonly kind: "audio" | "data" | "video";
 	}
 	export interface Frame {
 		payload: Uint8Array;
-		timescale?: Net.Time.Timescale;
+		timescale?: Time.Timescale;
 		timestamp: number;
 	}
 	export function decode(buf: Uint8Array): Loc.Frame;
 	export function encode(frame: Loc.Frame): Uint8Array;
 }
 
-export const MAX_AGE: Net.Clock.Duration;
+export const MAX_AGE: Duration;
 
 export namespace Raw {
 	export class Format implements Format_1 {
 		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
-		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
-		end(frame: Frame): Net.Clock.Duration | undefined;
+		decode(frame: Uint8Array, timestamp: Time.Timestamp): Frame[];
+		end(frame: Frame): Duration | undefined;
 		readonly kind: "audio" | "data" | "video";
 	}
 }
 
 export type Read = {
-	end: Net.Clock.Duration;
+	end: Duration;
 	group: bigint;
 	kind: "end";
 } | {
@@ -127,25 +132,25 @@ export type Read = {
 	group: bigint;
 	kind: "frame";
 } | {
-	duration: Net.Clock.Duration;
+	duration: Duration;
 	kind: "gap";
-	timestamp: Net.Clock.Duration;
+	timestamp: Duration;
 };
 
 export interface ReceivedFrame extends Frame {
-	arrival: Net.Clock.Instant;
+	arrival: Instant;
 }
 
 export type TrackInfoOptions = {
-	maxAge?: Net.Clock.Duration | null;
+	maxAge?: Duration | null;
 	priority: number;
 };
 
 export function mergeBufferedRanges(a: BufferedRanges, b: BufferedRanges): BufferedRanges;
 
-export function subscription(delay: Delay, subscription?: Net.Track.Subscription): Net.Track.Subscription;
+export function subscription(delay: Delay, subscription?: Track.Subscription): Track.Subscription;
 
-export function trackInfo(options: TrackInfoOptions): Net.Track.InfoInit;
+export function trackInfo(options: TrackInfoOptions): Track.InfoInit;
 
-export function update(delay: Delay, current: Net.Track.Subscription, asked?: Net.Track.Subscription): Net.Track.Subscription;
+export function update(delay: Delay, current: Track.Subscription, asked?: Track.Subscription): Track.Subscription;
 ```
