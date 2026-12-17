@@ -73,6 +73,12 @@ try {
 			.track("value")
 			.subscribe({ ranges: [{ start: sequence, order: "ascending" }] })
 			.ordered();
+	// Each group a reader returns in the replacement rounds, so a stalled round shows which reader
+	// stopped and where.
+	function traced<F extends { group: bigint } | undefined>(reader: string, frame: F): F {
+		console.error(`replace: ${reader} read ${frame?.group ?? "end"}`);
+		return frame;
+	}
 	const check = (frame: Awaited<ReturnType<Moq.Track.Ordered["readFrame"]>>, sequence: bigint) => {
 		assert(frame, "track ended before its replacement");
 		assert.equal(frame.group, sequence);
@@ -81,8 +87,9 @@ try {
 	// A time start begins at the group containing it: until the replacement's group reaches the
 	// relay, that is the newest older group it still holds, so at most that one comes first.
 	const reach = async (ordered: Moq.Track.Ordered, sequence: bigint) => {
-		let frame = await ordered.readFrame();
-		if (frame && frame.group < sequence) frame = await ordered.readFrame();
+		let frame = traced("next", await ordered.readFrame());
+		if (frame && frame.group < sequence) frame = traced("next", await ordered.readFrame());
+		assert(!frame || frame.group >= sequence, `more than one older group before the replacement's ${sequence}`);
 		check(frame, sequence);
 	};
 	write(0n);
@@ -113,11 +120,19 @@ try {
 		// before the relay's subscription does asks for it too: kept, as the group written answers it.
 		const serving = (async () => {
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+				console.error(`replace: fill ${fill.start}..${fill.end} floor ${fill.floor} at ${sequence}`);
 				if (fill.start === future) continue;
 				assert(fill.start < sequence, `asked to fill ${fill.start}, past the replacement's ${sequence}`);
 				fill.close();
 			}
 		})();
+		// The handler failing leaves every later fill unanswered, holding back the readers that
+		// asked, so it fails the round at once rather than stalling it until the harness times out.
+		const failed = serving.then(() => new Promise<never>(() => {}));
+		function settle<T>(promise: Promise<T>): Promise<T> {
+			return Promise.race([promise, failed]);
+		}
+		console.error(`replace: round ${sequence}`);
 		const next: Moq.Track.Ordered = subscribe(index + 1, sequence);
 		try {
 			// Explicitly fetch the group past the live edge so the viewer's leg always carries a
@@ -127,31 +142,34 @@ try {
 			// out when the publisher writes the group. Whether the relay or the viewer's own copy holds
 			// it then depends on which the request reached first; the Rust
 			// `relay_exact_position_fetch_past_live_edge_waits_for_the_group` pins the relay's wait.
-			const fetching: Promise<Moq.Group.Consumer> = active[index + 1].track("value").fetchGroup(future);
-			let settled = false;
-			fetching.then(
-				() => {
-					settled = true;
-				},
-				() => {
-					settled = true;
-				},
-			);
-			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
-			check(resumed, sequence);
-			assert(!settled, "a fetch past the live edge waits for its group");
-			write(future, requests);
-			const fetched = await fetching;
-			try {
-				assert.equal(fetched.start, future);
-				assert.equal(
-					await fetched.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
-					String(future),
-				);
-			} finally {
-				fetched.close();
-			}
-			check(await next.readFrame(), future);
+			// Fetch and reads run at once, so a premature fetch fails the round even while a reader is
+			// still parked.
+			let wrote = false;
+			const fetching = (async () => {
+				const fetched = await active[index + 1].track("value").fetchGroup(future);
+				console.error(`replace: fetched ${fetched.start}`);
+				try {
+					assert(wrote, "a fetch past the live edge waits for its group");
+					assert.equal(fetched.start, future);
+					const payload = await fetched.readFrame();
+					console.error(`replace: fetched payload ${payload ? "read" : "end"}`);
+					assert.equal(payload && new TextDecoder().decode(payload.payload), String(future));
+				} finally {
+					fetched.close();
+				}
+			})();
+			const reading = (async () => {
+				const [resumed] = await Promise.all([
+					continued.then((frame) => traced("continued", frame)),
+					reach(next, sequence),
+				]);
+				check(resumed, sequence);
+				console.error(`replace: write ${future}`);
+				wrote = true;
+				write(future, requests);
+			})();
+			await settle(Promise.all([reading, fetching]));
+			check(traced("next", await settle(next.readFrame())), future);
 		} catch (err) {
 			next.close();
 			throw err;
@@ -164,6 +182,10 @@ try {
 	}
 	for (const request of following) assert.equal(request.closed.peek(), undefined);
 	console.log("replacement automatic=64 immediate=2 resumed=2 past-edge-fetch=2");
+} catch (err) {
+	// Printed before the teardown, which a broken session can hold until the harness times out.
+	console.error("replace: failed:", err);
+	throw err;
 } finally {
 	ordered?.close();
 	for (const request of following) request.close();
