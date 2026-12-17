@@ -211,7 +211,7 @@ impl BandwidthProbe {
 		self.resume = None;
 	}
 
-	/// When the probe ends sitting out after a miss: nothing else may wake the connection then
+	/// When the probe ends sitting out after a miss, which may find it free to probe again
 	pub(super) fn poll_timeout(&self) -> Option<Instant> {
 		self.resume
 	}
@@ -366,8 +366,9 @@ impl<R: Route> Conn<R> {
 
 /// A token bucket refilled at the probe's target
 ///
-/// Mirrors the rate path of `kongest`'s pacer, which a controller owns and so cannot pace
-/// to a target of the transport's.
+/// Paces as `kongest`'s pacer does on a controller's rate, which a controller owns and so
+/// cannot pace to a target of the transport's. Its credit carries fractions of a byte as
+/// `kongest::Pacer` (the payload pacer) does.
 struct Bucket {
 	/// The most credit held, in bytes, sized to the rate so bursts stay short
 	capacity: u64,

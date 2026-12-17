@@ -207,7 +207,7 @@ impl Connection {
 	/// The value returned may change after:
 	/// - the application performed some I/O on the connection
 	/// - a call was made to `handle_event`
-	/// - a call to `poll_transmit` returned `Some`
+	/// - a call to `poll_transmit`, whatever it returned
 	/// - a call was made to `handle_timeout`
 	#[must_use]
 	pub fn poll_timeout(&self) -> Option<Instant> {

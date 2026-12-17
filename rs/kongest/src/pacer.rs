@@ -115,24 +115,22 @@ impl Pacer {
         refill.credited = refill.credited.max(total);
         self.credit(earned);
         if self.tokens == self.capacity || self.refill.speed != Some(speed) {
+            // Never back over time already credited, as an out-of-order `now` would
             self.refill = Refill {
-                since: now,
+                since: now.max(self.refill.since),
                 speed: Some(speed),
                 credited: 0,
             };
         }
     }
 
-    /// When the bucket holds `level` bytes, debt repaid, measured from the refill's start
-    fn release(&self, level: u64) -> Instant {
-        let Refill {
-            since,
-            speed,
-            credited,
-        } = self.refill;
-        let speed = speed.expect("the pacer earned at a speed");
+    /// When the bucket holds `level` bytes, debt repaid, at the `speed` it last earned at,
+    /// measured from the refill's start
+    fn release(&self, level: u64, speed: Speed) -> Instant {
         let short = level.saturating_sub(self.tokens).saturating_add(self.debt);
-        since.saturating_add(speed.until(credited.saturating_add(short)))
+        self.refill
+            .since
+            .saturating_add(speed.until(self.refill.credited.saturating_add(short)))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -174,15 +172,6 @@ impl Pacer {
             self.last_window_inputs = Some(inputs);
         }
 
-        // Capped at the burst budget so that a datagram larger than the whole bucket, such as an
-        // MTU probe on a slow path, still goes once the bucket is full.
-        let target = Ord::min(bytes_to_send, self.capacity);
-
-        // if we can already send a packet, there is no need for delay
-        if self.debt == 0 && self.tokens >= target {
-            return None;
-        }
-
         // we disable pacing for extremely large windows
         if window > u64::from(u32::MAX) {
             return None;
@@ -192,14 +181,17 @@ impl Pacer {
             return None;
         }
 
-        // 5/4 of a window per RTT
-        self.earn(
-            now,
-            Speed {
-                bytes: 5 * u128::from(window),
-                nanos: 4 * smoothed_rtt.as_nanos(),
-            },
-        );
+        // 5/4 of a window per RTT. Earned before the bucket is read, so time it sat full
+        // after a burst is not credited again once the burst is sent.
+        let speed = Speed {
+            bytes: 5 * u128::from(window),
+            nanos: 4 * smoothed_rtt.as_nanos(),
+        };
+        self.earn(now, speed);
+
+        // Capped at the burst budget so that a datagram larger than the whole bucket, such as an
+        // MTU probe on a slow path, still goes once the bucket is full.
+        let target = Ord::min(bytes_to_send, self.capacity);
 
         // if we can already send a packet, there is no need for delay
         if self.debt == 0 && self.tokens >= target {
@@ -207,7 +199,7 @@ impl Pacer {
         }
 
         // Wait for the shortfall only, as the rate path does.
-        Some(self.release(target))
+        Some(self.release(target, speed))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send` when the congestion
@@ -236,13 +228,11 @@ impl Pacer {
         // Invalidate the window path's cache: its inputs no longer describe `capacity`.
         self.last_window_inputs = None;
 
-        self.earn(
-            now,
-            Speed {
-                bytes: u128::from(rate),
-                nanos: 1_000_000_000,
-            },
-        );
+        let speed = Speed {
+            bytes: u128::from(rate),
+            nanos: 1_000_000_000,
+        };
+        self.earn(now, speed);
 
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
@@ -253,7 +243,7 @@ impl Pacer {
 
         // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
         // the same interval on every poll and never retire, stalling the connection.
-        Some(self.release(target))
+        Some(self.release(target, speed))
     }
 }
 
