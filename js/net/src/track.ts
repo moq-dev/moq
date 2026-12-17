@@ -1163,6 +1163,10 @@ let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint
 // local producer too, whose ledger waits for its gaps the same way: a key that arrived, was
 // evicted, or was given up and since forgotten is accounted. Mirrors the Rust `TrackState::unfed`.
 let awaitedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
+// The runs of `[start, end)` a received copy's live feed may still deliver, until each one's grace
+// folds: below its first arrival and its declared start too, which promises nothing. Mirrors the
+// awaited part of the Rust `TrackState::unfed`.
+let unfedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
 let fillEdge: (producer: Producer) => bigint | undefined;
 // One past the highest group the track's own publisher dropped above its newest one, which
 // bounds the history a fill may answer as a produced group would. None on a received copy, whose
@@ -2481,6 +2485,9 @@ export class Producer {
 			for (const run of intersect(feed, start, end))
 				yield* producer.#landing({ ...run, floor: true, grace: undefined }, true);
 		};
+		// No feed serving the copy owes nothing, as the Rust `TrackState::immediate_misses` finds.
+		unfedRuns = (producer, start, end) =>
+			producer.#wire ? producer.#landing({ start, end, floor: true, grace: producer.#grace() }, true) : [];
 		awaitedRuns = (producer, start, end) =>
 			producer.#wire
 				? owedRuns(producer, start, end)
@@ -4632,6 +4639,9 @@ export class Subscriber {
 	// judged once, then again only once a change reopens it (see #reopen), as the Rust `Misses`
 	// keeps `judged`. A run the live feed still owes stays unjudged until the feed gives it up.
 	#unjudged: Run[] = [{ start: 0n, end: UNBOUNDED }];
+	// The misses a handler-less received copy's probe deferred while the feed may still deliver them,
+	// judged again on the next.
+	#deferred: Run[] = [];
 	#judgedAt?: {
 		producer: Producer;
 		budget: Budget;
@@ -5143,6 +5153,7 @@ export class Subscriber {
 		this.#reclip(this.#givenUp, start, end, (run) => this.#reads(run.start, run.end));
 		this.#reclip(this.#heads, start, end, (run) => this.#reads(run.start, run.end));
 		this.#reclip(this.#asked, start, end, (run) => this.#wants(run.start, run.end));
+		this.#retireRefused(start, end);
 		fillsOf(producer).moved(asker, start, end);
 		this.#fillMoves.update((moves) => moves + 1);
 	}
@@ -5977,9 +5988,10 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (this.#resume || !producer || this.#left) return undefined;
 		const fills = fillsOf(producer);
-		// A local append settles history below it even with no fill handler (see #askRun).
+		// A local append settles history below it even with no fill handler, and a received copy's
+		// misses no handler takes are refused (see #askRun).
 		const own = ownPublisher(producer);
-		const settled = own && (this.#wireFetch || start < appended(producer));
+		const settled = !own || this.#wireFetch || start < appended(producer);
 		// A fill already out can be joined even once its handler's handle closed.
 		if (fills.serving || fills.active || settled) {
 			drift ??= this.#drift();
@@ -6089,6 +6101,7 @@ export class Subscriber {
 				}
 			}
 			for (const run of seen) cutRun(this.#unjudged, run.start, run.end);
+			for (const run of this.#deferred.splice(0)) insertRun(this.#unjudged, run.start, run.end);
 		}
 		const asker = this.#state.asker;
 		if (!asker) return undefined;
@@ -6442,15 +6455,28 @@ export class Subscriber {
 	#askRun(start: bigint, end: bigint, asker: Asker): void {
 		const producer = this.#state.producer as Producer;
 		const fills = fillsOf(producer);
-		// A source without a handler still owes an answer below its last append. A wire
-		// fetch judges up to its own edge. Join outstanding fills before refusing misses.
-		if (!fills.serving && ownPublisher(producer)) {
-			const settled = this.#wireFetch ? end : min(end, appended(producer));
+		// With no handler, join outstanding fills and refuse the rest, as the Rust `FillState::join`
+		// finds it unfillable: all of it on a received copy, and on a source only what lies below its
+		// last append, unless a wire fetch judges up to its own edge.
+		if (!fills.serving) {
+			const received = !ownPublisher(producer);
+			const settled = this.#wireFetch || received ? end : min(end, appended(producer));
 			// A taken fill may have lost a failed answer since the last ask. With no
 			// handler, ask only joins fills that still owe these keys.
 			const joined = fills.ask(start, end, asker);
 			for (const run of joined) insertRun(this.#asked, run.start, run.end);
-			const skipped = runGaps(joined, start, settled);
+			let skipped = runGaps(joined, start, settled);
+			if (received) {
+				// What the live feed may still deliver is refused only once it stops waiting for it, as
+				// the Rust `Misses::settle` defers it: unjudged until then.
+				const awaited: Run[] = [];
+				for (const run of unfedRuns(producer, start, end)) {
+					insertRun(awaited, run.start, run.end);
+					insertRun(this.#deferred, run.start, run.end);
+					if (run.folds !== undefined) this.#wakeAt(run.folds.since(Instant.ZERO).asNanos());
+				}
+				skipped = skipped.flatMap((run) => runGaps(awaited, run.start, run.end));
+			}
 			for (const run of skipped) {
 				insertRun(this.#givenUp, run.start, run.end);
 				asker.refuse(run.start, run.end, new StreamError(StreamCode.NotFound, { message: "group not found" }));
@@ -6462,8 +6488,7 @@ export class Subscriber {
 		const again = intersect(this.#asked, start, end).flatMap((run) =>
 			runGaps([...fills.covered(run.start, run.end, asker)], run.start, run.end),
 		);
-		// Only what a fill took counts as asked: with no handler open, a miss no fill covers is
-		// left to ask once one opens.
+		// Only what a fill took counts as asked.
 		for (const gap of runGaps(this.#asked, start, end)) {
 			for (const run of fills.ask(gap.start, gap.end, asker)) insertRun(this.#asked, run.start, run.end);
 		}
@@ -6624,6 +6649,14 @@ export class Subscriber {
 				if (owed) {
 					if (owed.folds !== undefined) this.#wakeAt(owed.folds.since(Instant.ZERO).asNanos());
 					return false;
+				}
+				// A received copy with no handler defers a miss the feed may still deliver, even below its
+				// declared start (see #askRun), so a bounded read waits it out too.
+				if (producer && !ownPublisher(producer) && !fillsOf(producer).serving) {
+					for (const run of unfedRuns(producer, open.start, open.end)) {
+						if (run.folds !== undefined) this.#wakeAt(run.folds.since(Instant.ZERO).asNanos());
+						return false;
+					}
 				}
 				// A local producer may still create a key this reader reads.
 				const read = { start: max(open.start, cursor.start), end: min(open.end, cursor.end ?? UNBOUNDED) };
@@ -6917,7 +6950,8 @@ export class Subscriber {
 			subscriber.#asked.length +
 			subscriber.#givenUp.length +
 			subscriber.#heads.length +
-			subscriber.#adopted.length;
+			subscriber.#adopted.length +
+			subscriber.#state.refused.peek().length;
 		hooks.fillFloorSteps = (subscriber) => subscriber.#passed?.steps.length ?? 0;
 		hooks.fillFloor = (subscriber) => {
 			const drift = subscriber.#drift();
@@ -8627,9 +8661,51 @@ export class Subscriber {
 			at = min(at, items.at);
 		}
 		for (const run of this.#pending) if (run.end > this.#floor) at = min(at, run.start);
+		// A refusal this reader's fills met stays owed until #tryDrop tells it, as the Rust
+		// `Misses::give_up` queues it: a front collects its copy's drops only after an ordered take
+		// above it, which folds here first.
+		if (at > this.#floor && this.#dropsSeen && this.#state.refused.peek().length > 0) {
+			const cursor = this.#cursor.peek();
+			const from = max(this.#floor, cursor.start);
+			const limit = cursor.end === undefined ? at : min(at, cursor.end);
+			// Sought, not scanned: a long read keeps every refusal it met, and they come lowest first.
+			const feed = this.#refusalFeed();
+			const refused = this.#state.refused.peek();
+			const runs = feed ? this.#confirmedRefusals(from, limit, feed) : intersectDrops(refused, from, limit);
+			for (const run of runs) {
+				const parts = this.#window.missable(max(run.start, from), min(run.end, limit));
+				const untold = parts.flatMap((part) =>
+					runGaps(this.#reported.overlapping(part.start, part.end), part.start, part.end),
+				);
+				if (untold.length > 0) {
+					at = min(at, untold[0].start);
+					break;
+				}
+			}
+		}
 		if (at <= this.#floor) return;
 		this.#floor = at;
 		this.#reported.set(0n, at);
+		this.#retireRefused(0n, at);
+	}
+
+	// Let go of the refusals in `[start, end)` this reader told, or passed below its floor, so a long
+	// read keeps none it is done with. One still to tell stays until #tryDrop tells it.
+	#retireRefused(start: bigint, end: bigint): void {
+		const refused = this.#state.refused;
+		const runs = refused.peek();
+		const at = runsFrom(runs, start);
+		if (at >= runs.length || runs[at].start >= end) return;
+		// A reader that never looked at its drops has none to tell.
+		if (!this.#dropsSeen) {
+			refused.set(subtractRuns(runs, [{ start, end }]));
+			return;
+		}
+		const told: Run[] = [];
+		if (start < this.#floor) insertRun(told, start, min(end, this.#floor));
+		for (const run of this.#reported.overlapping(max(start, this.#floor), end))
+			insertRun(told, max(run.start, start), min(run.end, end));
+		if (told.length > 0) refused.set(subtractRuns(runs, told));
 	}
 
 	// The key cursor passes `[start, end)` to hand out the group at `end`. Each key there that the
@@ -8718,12 +8794,15 @@ export class Subscriber {
 		for (const time of this.#window.unresolvedIn(start, key)) {
 			if (producer && wireFed(producer)) {
 				// With every key from the floor through the time accounted for, a group still to come
-				// containing it lies below the floor, which the read never hands out.
+				// containing it lies below the floor, which the read never hands out. A verdict on those
+				// keys proves no group boundary, though, so a held group that may contain the time still
+				// waits for the start to place.
 				const open = unaccounted(producer, start, time + 1n, (from, to) =>
 					this.#verdicts(from, to, drift, coverage),
 				);
-				if (open === undefined) continue;
-				if (open.folds !== undefined) this.#wakeAt(open.folds.since(Instant.ZERO).asNanos());
+				if (open === undefined) {
+					if (!this.#heldMayContain(time)) continue;
+				} else if (open.folds !== undefined) this.#wakeAt(open.folds.since(Instant.ZERO).asNanos());
 			}
 			// Its range had no group to deliver, so the feed lands none of it. Its successor is this
 			// group's or one below: the group containing the time is judged as an owed group at it would be.
@@ -8733,6 +8812,20 @@ export class Subscriber {
 		}
 		if (waits) this.#state.waitingOrdered = true;
 		return waits;
+	}
+
+	// Whether a buffered group may contain `time`: only one at the last key held at or below it can, as
+	// no group spans another's start, unless its own end rules it out; and a range still to be placed
+	// may come to hold it.
+	#heldMayContain(time: bigint): boolean {
+		const groups = this.#state.groups.peek();
+		const after = lowerBound(groups, time + 1n);
+		const next = groups[after]?.start;
+		for (let i = after - 1; i >= 0 && groups[i].start === groups[after - 1].start; i--) {
+			const end = groups[i].end ?? next;
+			if ((end === undefined || end > time) && this.#mayHold(groups[i].start, end)) return true;
+		}
+		return false;
 	}
 
 	// A missing group the subscription still owes holds sequence order until it lands,

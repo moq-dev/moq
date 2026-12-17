@@ -1474,7 +1474,7 @@ interface Hooks {
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
 	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
-	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
+	/** How many runs the subscriber holds for its fills: asked, given up, heads, adopted verdicts, and refusals. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
 	fillFloorSteps: (subscriber: Subscriber) => number;

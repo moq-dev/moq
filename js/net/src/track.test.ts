@@ -8314,6 +8314,37 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 	}
 });
 
+// A handler-less received copy refuses what its reader misses, once the feed stops waiting for it,
+// and an arrival read lets go of each refusal once it stops reading those keys, so a stale run per
+// stretch, each one wider than the verdict's budget so it settles nothing, keeps it bounded too.
+test("an arrival read of a handler-less copy holds refusals only within its budget", async () => {
+	const clock = new Manual();
+	installs.push(clock.install());
+	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	try {
+		putGroup(producer, 0n, 0);
+		const reader = producer.subscribe(latest(Duration.millis(100)));
+		expect(drainArrivals(reader)).toEqual([0n]);
+		let most = 0;
+		const groups = DEFAULT_EXPIRY.asMillis() / 20;
+		for (let ms = 20n; ms < 20n + BigInt(groups) * 20n; ms += 20n) {
+			hooks.dropTrackGroups(producer, ms - 19n, ms, staleHole(50));
+			putGroup(producer, ms, Number(ms));
+			await clock.advance(Duration.millis(20));
+			drainArrivals(reader);
+			while (hooks.tryDrop(reader));
+			most = Math.max(most, hooks.fillRuns(reader));
+		}
+		// One per stretch the 100 ms budget spans, plus the one its oldest group's successor still reaches
+		// into, each held both as given up and as refused.
+		expect(most).toBeLessThanOrEqual(2 * (100 / 20 + 1));
+		reader.close();
+	} finally {
+		producer.close();
+	}
+});
+
 test("a late empty group does not reopen fills already past the media budget", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
