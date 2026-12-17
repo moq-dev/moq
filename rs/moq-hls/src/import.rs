@@ -470,8 +470,6 @@ struct TrackState {
 	// Keep the playlist metadata across init segment changes.
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
-	/// The variant's peak `BANDWIDTH`, declared as its video's bitrate when it carries video alone.
-	video_bitrate: Option<u64>,
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
@@ -510,7 +508,6 @@ impl TrackState {
 			select,
 			audio_lang: None,
 			audio_label: None,
-			video_bitrate: None,
 			sink,
 			generation: None,
 			finished: None,
@@ -732,9 +729,6 @@ impl TrackState {
 		}
 		if let Some(label) = &self.audio_label {
 			importer = importer.with_audio_label(label);
-		}
-		if let Some(bitrate) = self.video_bitrate {
-			importer = importer.with_video_bitrate(bitrate);
 		}
 
 		// The importer buffers internally, so a fully-parsed init segment leaves it
@@ -1195,7 +1189,6 @@ impl Import {
 				select_video_only()
 			};
 			let mut track = self.track(format!("video[{index}]"), url, select);
-			track.video_bitrate = video_only_peak(variant);
 			if let Some(entry) = muxed.take() {
 				track.set_audio(entry);
 			}
@@ -1270,32 +1263,23 @@ fn parse_master(body: &[u8]) -> Result<MasterPlaylist> {
 	m3u8_rs::parse_master_playlist_res(body.as_bytes()).map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))
 }
 
-/// Map a codec string into a coarse "family", for each video codec the fMP4 importer reads.
-fn codec_family(codec: &str) -> Option<&'static str> {
-	const FAMILIES: &[(&str, &str)] = &[
-		("avc1.", "h264"),
-		("avc3.", "h264"),
-		("hvc1.", "hevc"),
-		("hev1.", "hevc"),
-		("av01.", "av1"),
-		("vp09.", "vp9"),
-	];
-	FAMILIES
-		.iter()
-		.find(|(prefix, _)| codec.starts_with(prefix))
-		.map(|(_, family)| *family)
-}
-
-/// A variant's peak `BANDWIDTH` as its video's own bitrate: only when its `CODECS` lists video
-/// alone and it names no audio group, since the peak counts every rendition a player plays with
-/// it (RFC 8216 4.3.4.2), audio included. Not `AVERAGE-BANDWIDTH`: Hang's bitrate is a ceiling.
-fn video_only_peak(variant: &VariantStream) -> Option<u64> {
-	let codecs = variant.codecs.as_deref()?;
-	let video_only = variant.audio.is_none() && codecs.split(',').all(|codec| codec_family(codec.trim()).is_some());
-	(video_only && variant.bandwidth > 0).then_some(variant.bandwidth)
-}
-
 fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
+	// Map codec strings into a coarse "family", for each video codec the fMP4 importer reads.
+	fn codec_family(codec: &str) -> Option<&'static str> {
+		const FAMILIES: &[(&str, &str)] = &[
+			("avc1.", "h264"),
+			("avc3.", "h264"),
+			("hvc1.", "hevc"),
+			("hev1.", "hevc"),
+			("av01.", "av1"),
+			("vp09.", "vp9"),
+		];
+		FAMILIES
+			.iter()
+			.find(|(prefix, _)| codec.starts_with(prefix))
+			.map(|(_, family)| *family)
+	}
+
 	// Extract the first *video* codec token from the CODECS attribute. A list like
 	// `mp4a.40.2,avc1.4d401f` (audio first) must still surface the video codec.
 	fn first_video_codec(variant: &VariantStream) -> Option<&str> {
@@ -1413,7 +1397,6 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-	mod bitrate;
 	mod languages;
 	use super::*;
 	use moq_mux::catalog::Stream as _;

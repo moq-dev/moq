@@ -1505,10 +1505,7 @@ mod tests {
 		// A bitrate the publisher retracts falls back to what its coded size typically costs.
 		catalog.video.renditions.get_mut("video0").unwrap().bitrate = None;
 		renditions.sync(&upstream, &catalog);
-		assert_eq!(
-			Some(video.bandwidth()),
-			catalog.video.renditions["video0"].expected_bitrate()
-		);
+		assert_eq!(Some(video.bandwidth()), catalog.video.renditions["video0"].expected_bitrate());
 	}
 
 	// A publisher may declare a framerate after its first catalog. Rebuilding for it would churn
@@ -1822,10 +1819,7 @@ mod tests {
 		.await
 		.expect("both renditions are advertised");
 		assert!(typical > 2_500_000, "1080p costs more than the 720p rung: {typical}");
-		assert!(
-			master.contains(&format!("BANDWIDTH={typical},RESOLUTION=1920x1080")),
-			"{master}"
-		);
+		assert!(master.contains(&format!("BANDWIDTH={typical},RESOLUTION=1920x1080")), "{master}");
 		assert!(master.contains("BANDWIDTH=2500000,RESOLUTION=1280x720"), "{master}");
 	}
 

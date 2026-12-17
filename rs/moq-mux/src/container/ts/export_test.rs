@@ -6710,10 +6710,7 @@ async fn zero_delay_audio_beside_stalled_declared_video_is_not_held() {
 		out.extend(poll_frames(&mut export));
 		// The pictures the stalled clock still holds, and the audio frame just read.
 		let held = export.buffered();
-		assert!(
-			held <= 4,
-			"reorder {reorder}: {held} frames held behind video whose DTS is declared"
-		);
+		assert!(held <= 4, "reorder {reorder}: {held} frames held behind video whose DTS is declared");
 	}
 }
 

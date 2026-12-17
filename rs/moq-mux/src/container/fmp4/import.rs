@@ -57,8 +57,6 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
-	/// The bitrate declared for video tracks whose sample entry declares none.
-	video_bitrate: Option<u64>,
 
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
@@ -427,7 +425,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			select: None,
 			audio_lang: None,
 			audio_label: None,
-			video_bitrate: None,
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
@@ -508,13 +505,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !label.trim().is_empty() {
 			self.audio_label = Some(label);
 		}
-		self
-	}
-
-	/// Peak bitrate, in bits per second, declared for every video track whose sample entry declares
-	/// none, such as an HLS variant's `BANDWIDTH` when it carries video alone. Zero is ignored.
-	pub fn with_video_bitrate(mut self, bitrate: u64) -> Self {
-		self.video_bitrate = (bitrate > 0).then_some(bitrate);
 		self
 	}
 
@@ -959,9 +949,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_video(&mut self, trak: &Trak, moov: &Moov) -> Result<VideoConfig> {
 		let container = self.container(trak, moov)?;
-		let mut config = super::config::video(super::config::sample_entry(trak)?, container)?;
-		config.bitrate = config.bitrate.or(self.video_bitrate);
-		Ok(config)
+		super::config::video(super::config::sample_entry(trak)?, container)
 	}
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
