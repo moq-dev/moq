@@ -977,13 +977,11 @@ async fn an_include_pins_the_fallback_grid() {
 	let mut parent = publish(&origin, "room/live", &root, &value);
 	let ladder = Identity::random();
 	let _child = publish(&origin, "room/ladder", &ladder, &catalog());
-	let config = super::Config {
-		export: crate::export::Config {
-			fallback_interval: Some(Duration::from_secs(4)),
-			..Default::default()
-		},
-		..Default::default()
-	};
+	let mut config = super::Config::default();
+	config
+		.export
+		.set_fallback_interval(Some(Duration::from_secs(4)))
+		.unwrap();
 	let server = Server::new(origin.consume(), config);
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let at = crate::export::Include {
@@ -1033,15 +1031,14 @@ async fn a_pending_include_leaves_the_fallback_unpinned() {
 	let ladder = Identity::random();
 	// Announced, but its catalog has not answered yet.
 	let mut child = announce(&origin, "room/ladder", &ladder);
-	let config = super::Config {
-		export: crate::export::Config {
-			fallback_interval: Some(Duration::from_secs(4)),
-			..Default::default()
-		},
-		..Default::default()
-	};
+	let mut config = super::Config::default();
+	config
+		.export
+		.set_fallback_interval(Some(Duration::from_secs(4)))
+		.unwrap();
 	let server = Server::new(origin.consume(), config);
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	// The include's catalog is wanted only once the root watcher synced the first root catalog.
 	let mut demand = child.catalog.demand();
 	while !demand.wanted_changed().await.unwrap() {}
 

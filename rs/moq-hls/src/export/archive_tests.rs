@@ -527,10 +527,9 @@ async fn recorded(interval: Option<Duration>) -> Store<Counting> {
 
 /// An export numbering segments on `interval` while the catalog declares none.
 fn fallback(interval: Duration) -> Config {
-	Config {
-		fallback_interval: Some(interval),
-		..Config::default()
-	}
+	let mut config = Config::default();
+	config.set_fallback_interval(Some(interval)).unwrap();
+	config
 }
 
 /// Without a fallback, a recording whose catalog never declared a join interval lists nothing,
@@ -600,19 +599,4 @@ async fn a_declared_interval_wins_over_the_fallback() {
 		replay.rendition(Kind::Video, "1080p").interval(),
 		Duration::from_secs(2)
 	);
-}
-
-/// A zero fallback fails the export up front, even for a catalog that declares its own interval,
-/// rather than numbering segments on no grid.
-#[tokio::test(start_paused = true)]
-async fn a_zero_fallback_interval_fails_the_export() {
-	let store = recorded(Some(Duration::from_secs(2))).await;
-	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::ZERO)).await;
-	let ended = replay.broadcaster.renditions().next().await;
-	assert!(
-		matches!(&ended, Err(crate::Error::InvalidFallbackInterval)),
-		"{:?}",
-		ended.map(|_| ())
-	);
-	assert!(replay.broadcaster.rendition(Kind::Video, "1080p").is_none());
 }

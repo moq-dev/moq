@@ -65,7 +65,7 @@ impl Discontinuities {
 #[non_exhaustive]
 pub enum Event {
 	/// A rendition appeared, once the catalog declares its join interval or
-	/// [`Config::fallback_interval`](super::Config::fallback_interval) supplies one (or was
+	/// [`Config::set_fallback_interval`](super::Config::set_fallback_interval) supplies one (or was
 	/// reconfigured: a `Removed` for the old one precedes it).
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
@@ -334,6 +334,10 @@ impl Producer {
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
+	#[cfg_attr(
+		not(feature = "server"),
+		allow(dead_code, reason = "only the `server` feature uses it")
+	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
@@ -372,9 +376,8 @@ impl Producer {
 		}
 	}
 
-	/// Record the set's end before closing its change stream. A failure, such as the catalog's
-	/// [`CatalogFailed`](crate::Error::CatalogFailed), fails every rendition, so none reads as
-	/// finished.
+	/// Record the catalog's end before closing its change stream. A failed catalog fails every
+	/// rendition, so none reads as finished.
 	///
 	/// The first end wins. The set stays locked while the windows fail, so a racing
 	/// [`cut`](Self::cut) lands wholly before (and the failure is dropped) or after (and the
@@ -387,7 +390,9 @@ impl Producer {
 			return;
 		}
 		if let Err(err) = &result {
-			self.fanout.fail(err.clone());
+			self.fanout.fail(crate::Error::CatalogFailed {
+				source: Box::new(err.clone()),
+			});
 		}
 		state.finished = Some(result);
 		// No catalog follows to declare an interval, so nothing measures one from the held media.
@@ -714,7 +719,7 @@ impl Producer {
 	///
 	/// Renditions join the set only once the catalog declares `sync.interval`, which a
 	/// publisher measures over its first second or group when it knows no GOP, or the root watcher
-	/// fills in [`Config::fallback_interval`](super::Config::fallback_interval): without that grid
+	/// fills in [`Config::set_fallback_interval`](super::Config::set_fallback_interval): without that grid
 	/// nothing numbers their segments, so none is listed or reported as [`Event::Added`]. The
 	/// interval is fixed for a broadcast identity; should it change anyway, every rendition is
 	/// rebuilt on the new grid.
@@ -1110,9 +1115,7 @@ mod tests {
 		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
-		producer.finish(Err(crate::Error::CatalogFailed {
-			source: Box::new(crate::Error::NoVariants),
-		}));
+		producer.finish(Err(crate::Error::NoVariants));
 		assert!(matches!(
 			cursor.next().await,
 			Err(crate::Error::CatalogFailed { source }) if matches!(*source, crate::Error::NoVariants)
