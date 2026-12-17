@@ -3706,10 +3706,15 @@ where
 	/// decode time, so a frame muxed meanwhile would carry the PCR past the held video's DTS,
 	/// delivering it late. Several such clocks wait on each other alike, so a shallow one does not
 	/// carry the PCR past a deeper one's first picture. Video that stalls holds the rest back at most [`MAX_REORDER`], the longest any decode
-	/// clock holds a frame. Every other program keeps arrival order, as does a switch pending or
-	/// under way, so a stale hold never keeps the old program's frames from a shed.
+	/// clock holds a frame. The active program keeps its hold while a replacement is prepared, and
+	/// a committed switch keeps arrival order, as the old program is no longer read.
 	fn hold_for_video(&mut self) -> &mut jitter::Buffer<TrackKey, Queued> {
-		let keys = match self.program.delay.is_zero() && !self.jitter.is_committed() && self.pending.is_none() {
+		// The hold is the active engine's: a replacement being prepared leaves it to the program
+		// still feeding it ([`Self::with_pending`]).
+		if self.program.id != self.active_program {
+			return &mut self.jitter;
+		}
+		let keys = match self.program.delay.is_zero() && !self.jitter.is_committed() {
 			true => (self.program.tracks.values())
 				.filter(|track| {
 					matches!(track.kind, Kind::Video(_))
