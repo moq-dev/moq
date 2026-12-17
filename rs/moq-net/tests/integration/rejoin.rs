@@ -401,10 +401,18 @@ async fn rejoin_during_the_cancel_skips_the_cache() {
 			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 			let group = sub.recv_group().await.unwrap().unwrap();
 			// A track that arrives untimed skips the cached group by the wall clock instead.
-			assert_eq!(
-				group.start, 3000,
-				"{version}: the rejoining reader got the stale cache first"
-			);
+			// Lite01/02 name no start, so the publisher serves every group it holds there, and
+			// the copy's edge is whichever of them lands first.
+			match ["moq-lite-01", "moq-lite-02"].contains(&version.as_str()) {
+				true => assert!(
+					group.start > 0,
+					"{version}: the rejoining reader got the stale cache first"
+				),
+				false => assert_eq!(
+					group.start, 3000,
+					"{version}: the rejoining reader got the stale cache first"
+				),
+			}
 		})
 		.await
 		.unwrap_or_else(|_| panic!("{version}: timed out"));
