@@ -22,7 +22,6 @@ import { Duration } from "@moq/clock";
 import * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
-import { fixtureCodec } from "./capabilities";
 import type { AudioCodec, AudioHold, Fault, FixtureState } from "./contract";
 import {
 	ALT_AUDIO,
@@ -111,6 +110,8 @@ export class Fixture {
 	readonly #audioEncoder: Publish.Audio.Encoder;
 	readonly #alt = new Signal<Publish.Audio.Encoder | undefined>(undefined);
 	#generation = 0;
+	// The codec family a pending codec change switches to.
+	#renameTo: "vp8" | "vp09" | undefined;
 
 	constructor(
 		host: HTMLElement,
@@ -189,7 +190,6 @@ export class Fixture {
 			capture,
 			enabled: this.#videoEnabled,
 			config: {
-				codec: fixtureCodec("MediaStreamTrackProcessor" in self).prefix,
 				frameRate: Pattern.FPS,
 				join: KEYFRAME_INTERVAL,
 				maxBitrate: MAX_BITRATE,
@@ -203,7 +203,10 @@ export class Fixture {
 		// Read the catalog before the generation check, so a rerun after marking still tracks a signal.
 		this.#signals.run((effect) => {
 			const codec = effect.get(video.out.catalog)?.codec;
-			if (this.#generation === 0 && codec?.startsWith("vp8")) this.#generation = 1;
+			if (this.#renameTo && codec?.startsWith(this.#renameTo)) {
+				this.#renameTo = undefined;
+				this.#generation++;
+			}
 		});
 
 		// Handed the source at page load, before any gesture, like a pre-granted microphone. Readiness
@@ -387,14 +390,20 @@ export class Fixture {
 		this.#videoEnabled.set(enabled);
 	}
 
-	/** Switch codecs on the existing rendition, marking pictures once the catalog advertises VP8. */
+	/**
+	 * Switch codecs on the existing rendition, advancing the generation once the catalog advertises
+	 * the new one: VP8, or VP9 when the rendition already runs VP8, as Firefox's default does since its
+	 * AVC encoders reorder or buffer.
+	 */
 	changeVideoCodec(): void {
-		this.#video.config.update((config) => ({ ...config, codec: "vp8" }));
+		const target = this.#video.out.catalog.peek()?.codec.startsWith("vp8") ? "vp09" : "vp8";
+		this.#renameTo = target;
+		this.#video.config.update((config) => ({ ...config, codec: target }));
 	}
 
-	/** Grow past the accepted coded-size ceiling without changing the VP8 codec. */
+	/** Grow past the accepted coded-size ceiling without changing the VP8 codec, advancing the generation. */
 	resizeVideo(): void {
-		this.#generation = 2;
+		this.#generation++;
 		this.#canvas.width = Pattern.WIDTH * 2;
 		this.#canvas.height = Pattern.HEIGHT * 2;
 	}
