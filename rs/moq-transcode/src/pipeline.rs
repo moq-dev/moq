@@ -680,9 +680,14 @@ mod tests {
 		};
 		let named = |names: [&str; 2], framerate| names.map(|name| (name.to_string(), framerate));
 		assert_eq!(ladder(&pipeline), named(["video/120p", "video/240p"], None));
+		// A viewer is playing the 120p rung, which has encoded on its meter.
+		let playing = pipeline.rung("video/120p").unwrap();
+		let (serving, handle) = (playing.retire, playing.media.rendition);
+		let encoding = active.attach(&handle);
+		encoding.produced(3, 3_000, None);
+		assert_eq!(handle.framerate(), None);
 		let mut cursor = active.consume();
 		while cursor.try_next().is_some() {}
-		let serving = pipeline.rung("video/120p").unwrap().retire;
 
 		// Nothing to fill in before the feed has measured.
 		let mut unhinted = snapshot(None, None);
@@ -699,6 +704,13 @@ mod tests {
 		assert_eq!(ladder(&pipeline), named(["video/120p", "video/240p"], Some(30.0)));
 		assert!(!serving.is_fired(), "the playing rung was retired");
 		assert!(cursor.try_next().is_none(), "a meter was retired or minted");
+		// Its meter is the same one, counters intact, now advertising the rate.
+		assert_eq!(handle.framerate(), Some(moq_video::FrameRate::new(30, 1).unwrap()));
+		assert!(handle.published());
+		assert_eq!((handle.frames(), handle.bytes()), (3, 3_000));
+		let current = active.rendition(&pipeline.rungs()[0].rung);
+		assert_eq!((current.name(), current.frames()), ("video/120p", 3));
+		assert_eq!(current.framerate(), handle.framerate());
 
 		// The next unhinted snapshot fills in the same rate, so nothing moves.
 		let mut unhinted = snapshot(None, None);

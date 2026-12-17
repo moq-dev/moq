@@ -6687,6 +6687,9 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration) {
 		"{delay:?}: {} dropped",
 		export.dropped()
 	);
+	// No unit goes out after the clock has passed its decode time: the audio read while the
+	// decode clock held the keyframe waits for it rather than carrying the clock past it.
+	assert_decodes_after_the_clock(&out);
 	if !delay.is_zero() {
 		assert_on_time(&out);
 	}

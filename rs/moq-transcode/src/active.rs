@@ -85,6 +85,7 @@ impl Rendition {
 	fn new(rung: &Resolved) -> Self {
 		Self(Arc::new(Meter {
 			rung: rung.clone(),
+			framerate: kio::Lock::new(rung.framerate),
 			counts: kio::Lock::new(Counts::default()),
 			applied: kio::Lock::new(None),
 			published: AtomicBool::new(true),
@@ -120,8 +121,11 @@ impl Rendition {
 	}
 
 	/// The output framerate, inherited from the source.
+	///
+	/// `None` while the source has neither declared nor been measured at one. A rate learned
+	/// later that the encoder already ran at keeps the rendition and fills this in.
 	pub fn framerate(&self) -> Option<moq_video::FrameRate> {
-		self.0.rung.framerate
+		*self.0.framerate.lock()
 	}
 
 	/// How many frames this rendition has encoded, over every pipeline.
@@ -191,6 +195,8 @@ impl std::fmt::Debug for Rendition {
 
 struct Meter {
 	rung: Resolved,
+	/// The advertised frame rate, which the ladder refreshes on a rung it carries forward.
+	framerate: kio::Lock<Option<moq_video::FrameRate>>,
 	counts: kio::Lock<Counts>,
 	applied: kio::Lock<Option<moq_video::encode::Applied>>,
 	/// Written only under the [`State`] lock, so a cursor reading it there sees
@@ -280,7 +286,8 @@ impl Producer {
 			state.pruned += 1;
 		}
 		for rung in rungs {
-			state.entry(rung);
+			// A carried rung keeps its handle and counters; only what it advertises moves.
+			*state.entry(rung).rendition.0.framerate.lock() = rung.framerate;
 		}
 	}
 

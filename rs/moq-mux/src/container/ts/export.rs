@@ -48,7 +48,7 @@ use crate::codec::video::{CatalogTiming, Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
-use crate::container::decode::{Bound, DecodeClock, Settle};
+use crate::container::decode::{Bound, DecodeClock, MAX_REORDER, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
 
@@ -445,6 +445,9 @@ struct Track {
 	/// Frames released while its PID still carries the stream before it, which go out once
 	/// that stream's last has.
 	parked: VecDeque<Queued>,
+	/// Frames released while a decode clock counting pictures holds video that may decode before
+	/// them, which go out as that video's DTS reaches theirs ([`Export::awaits_video`]).
+	awaiting: VecDeque<Queued>,
 	kind: Kind,
 	/// PMT ES-level descriptors to re-announce, captured verbatim on import (language,
 	/// registration, ...). Empty for non-TS sources; AC-3/E-AC-3 then synthesize one.
@@ -534,6 +537,7 @@ impl Track {
 			listed: false,
 			cataloged: true,
 			parked: VecDeque::new(),
+			awaiting: VecDeque::new(),
 			kind,
 			descriptors: Vec::new(),
 			clock: DecodeClock::default(),
@@ -2033,6 +2037,9 @@ where
 				return Poll::Ready(Ok(Some(out)));
 			}
 			self.settle()?;
+			if self.release_awaiting(false)? {
+				continue;
+			}
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.jitter.poll_next(waiter) {
@@ -2041,6 +2048,11 @@ where
 				},
 			};
 			let switching = self.pending.as_ref().is_some_and(|next| ready.track.program == next.id);
+			// A boundary ends the program's timeline: what waited on its video goes out first.
+			if (switching || ready.generation > self.program.generation) && self.release_awaiting(true)? {
+				self.held = Some(ready);
+				continue;
+			}
 			if switching {
 				let leading = self.with_pending(|next| next.leading(&ready))?;
 				if leading {
@@ -2078,26 +2090,11 @@ where
 			let kind = self.program.tracks.get(&name).context("missing track")?.kind.clone();
 			if self.leads_video(&kind, &ready.item) {
 				self.jitter.discard(&ready);
+			} else if self.awaits_video(&name, &kind, &ready.item) {
+				let track = self.program.tracks.get_mut(&name).expect("the released frame's track");
+				track.awaiting.push_back(ready.item);
 			} else {
-				let decode = nanos(ready.item.decode);
-				self.lay_before(nanos(ready.item.key))?;
-				match self.list(&name)? {
-					true => self.mux(&name, ready.item)?,
-					false => self
-						.program
-						.tracks
-						.get_mut(&name)
-						.expect("a listed track")
-						.parked
-						.push_back(ready.item),
-				}
-				if self.program.delay.is_zero() {
-					// Without a clock to lay slots on, a frame settles every slot before its own: a
-					// later frame decodes no earlier, so it can be due no earlier than this, less the
-					// longest drain of any track.
-					let drain = self.max_drain();
-					self.lay(Some(schedule::slot(decode.saturating_sub(drain.as_nanos()))))?;
-				}
+				self.release_frame(&name, ready.item)?;
 			}
 			if self.program.queue.is_empty() && !self.jitter.is_committed() {
 				// Releasing a due frame opens room in its source. Read it before parking:
@@ -2151,7 +2148,7 @@ where
 				.program
 				.tracks
 				.values()
-				.all(|t| t.read != Read::Live && t.parked.is_empty())
+				.all(|t| t.read != Read::Live && t.parked.is_empty() && t.awaiting.is_empty())
 			&& self.jitter.is_empty()
 			&& self.held.is_none();
 		if drained {
@@ -3699,6 +3696,91 @@ where
 		false
 	}
 
+	/// Whether a frame of `kind` released at zero delay waits for video before it goes out
+	/// ([`Track::awaiting`]). Without a clock, muxing a frame lays every slot up to its decode
+	/// time, so one muxed while a decode clock counting pictures ([`Bound::Pictures`]) still holds
+	/// video would carry the PCR past that video's DTS, delivering it late. An aligned frame
+	/// therefore goes out only once every such video track has released video decoding no
+	/// earlier, and behind any of its own track's frames still waiting. A placed frame goes out at
+	/// its placement, and video under any other bound keeps arrival order.
+	fn awaits_video(&self, name: &str, kind: &Kind, queued: &Queued) -> bool {
+		if !self.program.delay.is_zero() || matches!(kind, Kind::Video(_)) || kind.placed() {
+			return false;
+		}
+		let track = self.program.tracks.get(name).expect("the released frame's track");
+		!track.awaiting.is_empty() || self.video_holds_before(queued.decode)
+	}
+
+	/// Whether a video track under a decode clock counting pictures holds video that may decode
+	/// before `decode`: released to the jitter buffer, or, with none there, still in the clock
+	/// behind the last DTS it authored while the track reads on to settle it.
+	fn video_holds_before(&self, decode: Timestamp) -> bool {
+		self.program.tracks.values().any(|track| {
+			if !matches!(track.kind, Kind::Video(_)) || !matches!(track.timing.bound(), Bound::Pictures(_)) {
+				return false;
+			}
+			if let Some(next) = self.jitter.peek(&track.key) {
+				return next.decode < decode;
+			}
+			track.read == Read::Live
+				&& track.clock.front().is_some()
+				&& track.released.is_none_or(|(last, ..)| last < decode)
+		})
+	}
+
+	/// Mux the waiting frame that leads the others in the jitter buffer's order, once video
+	/// decoding no earlier has gone out ([`Self::awaits_video`]), or on `flush`. A track
+	/// waits at most [`MAX_REORDER`] of its own frames' decode times, the longest any decode
+	/// clock holds video, so video that stalls does not stall it with it. Returns whether
+	/// one went out.
+	fn release_awaiting(&mut self, flush: bool) -> Result<bool> {
+		let next = self
+			.program
+			.tracks
+			.iter()
+			.filter_map(|(name, track)| {
+				let front = track.awaiting.front()?;
+				let back = track.awaiting.back()?;
+				let span = to_ticks(back.decode).saturating_sub(to_ticks(front.decode));
+				let due = flush || span > MAX_REORDER || !self.video_holds_before(front.decode);
+				due.then_some((front.key, name))
+			})
+			.min_by(|a, b| (a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).then_with(|| a.1.cmp(b.1)))
+			.map(|(_, name)| name.clone());
+		let Some(name) = next else {
+			return Ok(false);
+		};
+		let track = self.program.tracks.get_mut(&name).expect("collected above");
+		let queued = track.awaiting.pop_front().expect("collected above");
+		self.release_frame(&name, queued)?;
+		Ok(true)
+	}
+
+	/// Mux a frame released from the jitter buffer, or park it while its PID still carries the
+	/// stream before it ([`Self::list`]).
+	fn release_frame(&mut self, name: &str, queued: Queued) -> Result<()> {
+		let decode = nanos(queued.decode);
+		self.lay_before(nanos(queued.key))?;
+		match self.list(name)? {
+			true => self.mux(name, queued)?,
+			false => self
+				.program
+				.tracks
+				.get_mut(name)
+				.expect("a listed track")
+				.parked
+				.push_back(queued),
+		}
+		if self.program.delay.is_zero() {
+			// Without a clock to lay slots on, a frame settles every slot before its own: a
+			// later frame decodes no earlier, so it can be due no earlier than this, less the
+			// longest drain of any track.
+			let drain = self.max_drain();
+			self.lay(Some(schedule::slot(decode.saturating_sub(drain.as_nanos()))))?;
+		}
+		Ok(())
+	}
+
 	/// Discard what has not gone out and restart the program clock. Every rendition
 	/// joins the new generation: no track is fenced across a declared marker, since a
 	/// latency skip on one track says nothing about another's timeline. Only a PID losing part
@@ -3740,6 +3822,7 @@ where
 		for track in self.program.tracks.values_mut() {
 			track.pack = None;
 			track.parked.clear();
+			track.awaiting.clear();
 		}
 	}
 
@@ -4109,6 +4192,7 @@ where
 					&& matches!(track.read, Read::Ended | Read::Withdrawn | Read::Unselected)
 					&& track.pack.is_none()
 					&& track.parked.is_empty()
+					&& track.awaiting.is_empty()
 					&& !self.jitter.holds(&track.key)
 					&& self.held.as_ref().is_none_or(|held| held.track != track.key)
 					&& !(track.listed && self.program.schedule.holds(track.pid))
