@@ -283,7 +283,7 @@ impl FetchReaders {
 
 /// Keeps the ownership chain alive around the track and its subscribers.
 struct Fanout {
-	_broadcast: broadcast::Producer,
+	broadcast: broadcast::Producer,
 	track: track::Producer,
 	subscribers: Vec<track::Subscriber>,
 	waiters: Vec<kio::Waiter>,
@@ -309,7 +309,7 @@ impl Fanout {
 		}
 
 		Self {
-			_broadcast: broadcast,
+			broadcast,
 			track,
 			subscribers,
 			waiters,
@@ -733,10 +733,13 @@ impl EvictFanout {
 	fn new(case: Case<(usize, usize)>) -> Self {
 		let (subscribers, evicted) = case.params;
 		let mut fanout = Fanout::new(subscribers);
-		// Twice what the pool holds, so every write evicts.
-		for _ in 0..2 * CACHE_CAPACITY / PAYLOAD as u64 {
+		// Fill the pool twice, including the cache's per-group bookkeeping.
+		// Total charges keep growing even as evictions free earlier groups.
+		while fanout.broadcast.info().pool.charged() < 2 * CACHE_CAPACITY {
 			fanout.cycle();
 		}
+		let pool = &fanout.broadcast.info().pool;
+		assert!(pool.used() < pool.charged(), "warmup must evict");
 		Self { fanout, evicted }
 	}
 
@@ -1854,6 +1857,7 @@ fn track_range_widening(widening: &mut RangeWidening) {
 /// out, in a cache of `cached` groups, beside `readers` idle readers; see
 /// [`track_budget_widening`].
 struct BudgetWidening {
+	_clock: kio::clock::Entered,
 	_broadcast: broadcast::Producer,
 	_track: track::Producer,
 	reader: track::Subscriber,
@@ -1862,10 +1866,13 @@ struct BudgetWidening {
 }
 
 impl BudgetWidening {
-	/// A budget shorter than the 100ms between groups, and longer than wall-clock jitter.
+	/// A budget shorter than the 100ms between groups.
 	const NARROW: Duration = Duration::from_millis(50);
 
 	fn new(readers: usize, cached: u64, runs: u64) -> Self {
+		// Only the timestamp steps should age groups. A preemption during setup
+		// would otherwise create extra stale runs before the reader widens.
+		let clock = kio::clock::Deadlines::new(Instant::now()).enter();
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let narrow = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
@@ -1896,6 +1903,7 @@ impl BudgetWidening {
 			write(key..key + 1);
 		}
 		Self {
+			_clock: clock,
 			_broadcast: broadcast,
 			_track: track,
 			reader,
