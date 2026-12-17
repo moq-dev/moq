@@ -202,6 +202,7 @@ export default defineConfig({
 						{ text: "moq-lite", link: "/concept/moq-lite" },
 						{ text: "Addressing by time", link: "/concept/time-addressing" },
 						{ text: "Identity and recovery", link: "/concept/identity" },
+						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
 						{ text: "Archives", link: "/concept/archives" },
 						{ text: "Audio jitter", link: "/concept/audio-jitter" },

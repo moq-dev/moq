@@ -11,7 +11,8 @@ does not hide a working third, and relays deciding at once do not swap.
 Report media overlap, control traffic, wakes, switches, and memory across
 tracks, candidates, and readers. Revisit the relay's 10 s default QUIC idle
 timeout with the result, since it stays the only detector wherever the
-standby is off, and add a route-health section to the routing concept page.
+standby is off, and extend the Failure detection section of the routing
+concept page (`doc/concept/routing.md`) with route health.
 
 ## Plan
 
@@ -103,7 +104,6 @@ New on 2026-11-15, from the prior art this is closest to:
 
 ## Required
 
-- [Explain routing and federation](/quest/0.22.x/routing-guide.md) - create the concept page before adding the route-health section
 - [Recover a stalled read on an ended track](/quest/0.22.0/ended-track-stall.md) - finish local copy recovery before validating failover
 
 ## Related
