@@ -1187,7 +1187,8 @@ async fn ended_routes_and_claims_give_back_their_room() {
 
 /// A peer's claim on a node limited to exact paths is filed where the origin files a producer's:
 /// at each exact path beneath it that the permit covers and the origin publishes, in the space
-/// of the origin's root.
+/// of the origin's root. Filed only beneath its own path, each filing serves only that path, so
+/// the origin holds it rather than the node, which cannot carry that limit.
 #[test]
 fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 	let paths = |paths: &[&str]| paths.iter().map(|path| Path::new(path).unwrap()).collect::<Vec<_>>();
@@ -1200,18 +1201,24 @@ fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 			&crate::auth::Members::from(origin.allowed()).intersect(&crate::auth::View::from(permit).limit),
 			&Path::new(path).unwrap(),
 		);
-		filed.iter().map(ToString::to_string).collect::<Vec<_>>()
+		match filed {
+			super::Filing::Node(filed) => filed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+			super::Filing::Direct(filed) => filed.iter().map(|(at, below)| format!("{at} direct {below}")).collect(),
+		}
 	};
 
 	// Only what the permit covers.
 	let exact = origin.scope_exact("", &paths(&["room", "lobby"])).unwrap();
-	assert_eq!(filed(&exact, &limited("room"), ""), ["room"]);
-	assert_eq!(filed(&exact, &Permit::default(), ""), ["lobby", "room"]);
+	assert_eq!(filed(&exact, &limited("room"), ""), ["room direct 1"]);
+	assert_eq!(
+		filed(&exact, &Permit::default(), ""),
+		["lobby direct 1", "room direct 1"]
+	);
 
 	// Between nested exact paths, at the deeper one; at an exact path, only there, since the
 	// peer's announcement may be a broadcast.
 	let nested = origin.scope_exact("t", &paths(&["room", "room/a/b"])).unwrap();
-	assert_eq!(filed(&nested, &Permit::default(), "t/room/a"), ["t/room/a/b"]);
+	assert_eq!(filed(&nested, &Permit::default(), "t/room/a"), ["t/room/a/b direct 1"]);
 	assert_eq!(filed(&nested, &Permit::default(), "t/room"), ["t/room"]);
 
 	// Not at an exact path the origin no longer publishes.
@@ -1269,7 +1276,8 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 							.is_some_and(|at| scope.matches(at.as_str()))
 					};
 					let exact = match subscriber.origin.publishable(path) {
-						true => subscriber.origin.filed_exact(path, covers),
+						true => (subscriber.origin.filed_exact(path, covers))
+							.map(|filed| filed.into_iter().map(|(at, _)| at).collect()),
 						false => Some(Vec::new()),
 					};
 					let filing: Vec<_> = exact.unwrap_or_else(|| {
@@ -1283,7 +1291,16 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 						.map(|(p, _)| routed.root.join(&p).unwrap())
 						.collect()
 					});
-					assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+					// Filed beneath its own path through exact paths, the origin holds it, not the node.
+					let held: Vec<_> = match &wire.direct {
+						Some(direct) => direct.filed.iter().map(|(at, _)| at.clone()).collect(),
+						None => wire.filed.clone(),
+					};
+					assert!(
+						wire.direct.is_none() || wire.filed.is_empty(),
+						"{path} under {permit:?}"
+					);
+					assert_eq!(held, filing, "{path} under {permit:?}");
 				}
 			}
 		}

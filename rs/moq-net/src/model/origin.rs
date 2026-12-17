@@ -3555,7 +3555,7 @@ impl Producer {
 	/// authoritative and are refused when the scope does not cover them.
 	pub fn claim(&self, prefix: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Claim, Error> {
 		let advertised = !options.hidden;
-		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options)
+		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options, None)
 	}
 
 	/// Land a peer's route with its wire metadata.
@@ -3563,7 +3563,20 @@ impl Producer {
 	pub(crate) fn forward(
 		&self,
 		prefix: impl TryInto<Path, Error: Into<Error>>,
+		info: RouteInfo,
+	) -> Result<Claim, Error> {
+		self.forward_filed(prefix, info, None)
+	}
+
+	/// [`Self::forward`], filed at exactly `filed` when given: what [`Self::filed_exact`] named for
+	/// the prefix under a session's limit, so that narrower limit is kept. A filing beneath the prefix through exact paths serves
+	/// only its own path ([`RouteEntry::alone`]).
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn forward_filed(
+		&self,
+		prefix: impl TryInto<Path, Error: Into<Error>>,
 		mut info: RouteInfo,
+		filed: Option<Vec<(Path, u8)>>,
 	) -> Result<Claim, Error> {
 		// A handle that names no identity serves one of its own.
 		let identity = info.identity.get_or_insert_with(Identity::random).clone();
@@ -3573,7 +3586,7 @@ impl Producer {
 			auth: info.auth.clone(),
 			identity: Some((identity, info.epoch)),
 		};
-		self.serving_route(prefix, info, None, true, options)
+		self.serving_route(prefix, info, None, true, options, filed)
 	}
 
 	fn serving_route(
@@ -3583,8 +3596,16 @@ impl Producer {
 		publisher: Option<Producer>,
 		advertised: bool,
 		options: RouteOptions,
+		filed: Option<Vec<(Path, u8)>>,
 	) -> Result<Claim, Error> {
 		let mut announcing = Announcing::new(self, prefix, publisher.is_some())?;
+		// Where a narrower `covers` than this handle's own put it (see `Self::filed_exact`).
+		if let Some(filed) = filed {
+			if filed.is_empty() {
+				return Err(Error::Stream(crate::StreamError::Unauthorized));
+			}
+			announcing.prefixes = filed;
+		}
 		// A handle's priority ranks the link a session lands its routes through, never a claim
 		// created here: that would outrank the jobs answering it, which an exact route never
 		// takes, and keep winning their paths.
@@ -3673,15 +3694,11 @@ impl Producer {
 	/// `room/a`, which the reader may not ask for, shows nothing either.
 	///
 	/// A moq-lite-07 peer is not told a claim made through the result for now, nor where what a
-	/// moq-lite-06 or moq-transport peer announces through it is filed beneath its own prefix: it
-	/// would read the claim as serving every path beneath, and the claim cannot carry the limit
-	/// yet. Its moq-lite-06 and moq-transport peers are. A broadcast published through the
-	/// result, and what a peer announces through it at one of its exact paths, are told on every
-	/// version, as a broadcast is. A claim a moq-lite-07 peer sends through the result is still
-	/// passed on to other moq-lite-07 peers wherever it is filed, also beneath its own prefix.
-	/// Those peers then wait for an answer to a request beneath it that a moq-lite-06 peer is
-	/// refused at once, as beneath any broadcast a moq-lite-07 peer is told; the claim still
-	/// serves only the exact paths.
+	/// peer of any version announces through it is filed beneath its own prefix: it would read
+	/// the claim as serving every path beneath, and the claim cannot carry the limit yet. Its
+	/// moq-lite-06 and moq-transport peers are. A broadcast published through the result, and
+	/// what a peer announces through it at one of its exact paths, are told on every version, as
+	/// a broadcast is.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {
@@ -3834,12 +3851,12 @@ impl Producer {
 		self.scope.relative(&self.root)
 	}
 
-	/// Where this producer's exact paths file a claim at the absolute `path`, each place one that
-	/// `covers` admits (see [`Exact::filed`]), or `None` when no exact path limits it.
+	/// Where this producer's exact paths file a peer's claim at the absolute `path`, each place
+	/// one that `covers` admits with how many segments beneath `path` it lies (see
+	/// [`Exact::filed`]), or `None` when no exact path limits it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn filed_exact(&self, path: &Path, covers: impl Fn(&Path) -> bool) -> Option<Vec<Path>> {
-		let filed = (self.scope.exact).filed(path, false, covers, |at| self.publishable(at))?;
-		Some(filed.into_iter().map(|(at, _)| at).collect())
+	pub(crate) fn filed_exact(&self, path: &Path, covers: impl Fn(&Path) -> bool) -> Option<Vec<(Path, u8)>> {
+		(self.scope.exact).filed(path, false, covers, |at| self.publishable(at))
 	}
 
 	/// Converts a relative path to an absolute path.
@@ -8850,7 +8867,11 @@ impl OriginState {
 				&& changed_entry.is_some_and(|changed| !cursor.visible(changed));
 			// The entry that left is asked about once more just above, and never again.
 			if let Some(left) = left {
-				cursor.shared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&left);
+				cursor
+					.shared
+					.get_mut()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.remove(&left);
 			}
 			if unseen {
 				continue;
