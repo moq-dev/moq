@@ -13,7 +13,11 @@
  *
  * Writes `<tag>.ndjson` (the samples, appended as they are drained) and `<tag>.page.json` (the
  * environment, console notes, and voids). `--capture` also writes `<tag>.arrivals.ndjson`, with
- * frame arrivals on the samples' viewer clock. Exits nonzero when playback or capture fails.
+ * frame arrivals on the samples' viewer clock. `--record` also writes `<tag>.f32`, the PCM the tap
+ * heard (interleaved float32 at the context rate), and `<tag>.pcm.json`, its layout and first render
+ * frame. `--mute <period>,<length>` mutes the player for `length` ms every `period` ms, from first
+ * audio; `--bluetooth <ms>` adds that much output latency whenever it is unmuted, as a Bluetooth sink
+ * waking (see `src/page.ts`). Exits nonzero when playback, capture, or a recording fails.
  *
  * @module
  */
@@ -22,7 +26,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Page } from "playwright";
 import { launch, sleep } from "../../../interop/clients/js/harness.ts";
-import type { Arrival, Environment, Void } from "./src/schema.ts";
+import { type Arrival, type Environment, type PcmLayout, RECORD_CHANNELS, type Void } from "./src/schema.ts";
 
 const { values } = parseArgs({
 	options: {
@@ -36,6 +40,9 @@ const { values } = parseArgs({
 		out: { type: "string" },
 		capture: { type: "boolean", default: false },
 		trace: { type: "boolean", default: false },
+		record: { type: "boolean", default: false },
+		mute: { type: "string" },
+		bluetooth: { type: "string" },
 	},
 });
 
@@ -84,12 +91,33 @@ const server = Bun.serve({
 	},
 });
 
-const query = new URLSearchParams({ url, broadcast, delay: values.delay, capture: String(values.capture) });
+const query = new URLSearchParams({
+	url,
+	broadcast,
+	delay: values.delay,
+	capture: String(values.capture),
+	record: String(values.record),
+	...(values.bluetooth ? { bluetooth: values.bluetooth } : {}),
+});
+const mute = values.mute?.split(",").map(Number);
+if (mute && (mute.length !== 2 || !mute.every((n) => Number.isFinite(n) && n > 0) || mute[1] >= mute[0])) {
+	console.error(`--mute takes <period ms>,<length ms> with length < period (got '${values.mute}')`);
+	process.exit(2);
+}
+const bluetooth = values.bluetooth === undefined ? undefined : Number(values.bluetooth);
+if (bluetooth !== undefined && (!mute || !Number.isFinite(bluetooth) || bluetooth <= 0)) {
+	console.error(`--bluetooth takes a latency in ms > 0, with --mute (got '${values.bluetooth}')`);
+	process.exit(2);
+}
 const pageUrl = `http://127.0.0.1:${server.port}/?${query}`;
 console.log(`page: ${pageUrl}`);
 
 const samplesFile = join(out, `${tag}.ndjson`);
 const arrivalsFile = join(out, `${tag}.arrivals.ndjson`);
+const pcmFile = join(out, `${tag}.f32`);
+let recording = false;
+// The output latency the page reported, across every sample.
+const latencies = { low: Infinity, high: -Infinity };
 const voids: Void[] = [];
 const refuse = (assertion: string, detail: string) => {
 	console.error(`void: ${assertion}: ${detail}`);
@@ -110,10 +138,26 @@ const drain = async (page: Page) => {
 	const error = await page.evaluate(() => globalThis.audioQuality.error());
 	if (error) throw new Error(`arrival capture: ${error}`);
 	const samples = await page.evaluate(() => globalThis.audioQuality.drain());
+	for (const { outputLatency } of samples) {
+		if (outputLatency === undefined) continue;
+		latencies.low = Math.min(latencies.low, outputLatency);
+		latencies.high = Math.max(latencies.high, outputLatency);
+	}
 	if (samples.length > 0) appendFileSync(samplesFile, `${samples.map((s) => JSON.stringify(s)).join("\n")}\n`);
 	if (values.capture) {
 		const arrivals: Arrival[] = await page.evaluate(() => globalThis.audioQuality.arrivals());
 		if (arrivals.length > 0) appendFileSync(arrivalsFile, `${arrivals.map((a) => JSON.stringify(a)).join("\n")}\n`);
+	}
+	if (values.record) {
+		const recorded = await page.evaluate(() => globalThis.audioQuality.recorded());
+		if (recorded) {
+			if (!recording) {
+				recording = true;
+				const layout: PcmLayout = { rate: recorded.rate, channels: RECORD_CHANNELS, frame: recorded.frame };
+				await Bun.write(join(out, `${tag}.pcm.json`), JSON.stringify(layout));
+			}
+			appendFileSync(pcmFile, Buffer.from(recorded.pcm, "base64"));
+		}
 	}
 };
 
@@ -173,9 +217,20 @@ try {
 	// The row's duration is audio played, not startup: the window starts once the ring does.
 	await waitFor(page, "first audio", () => globalThis.audioQuality.playing() || undefined);
 
-	const end = Date.now() + durationMs;
+	const start = Date.now();
+	const end = start + durationMs;
+	// Each mute toggles on the page's clock as the drain loop passes it: a few ms late is no matter.
+	let muted = false;
 	while (Date.now() < end) {
-		await sleep(Math.min(DRAIN_MS, end - Date.now()));
+		const step = mute ? Math.min(DRAIN_MS, 100) : DRAIN_MS;
+		await sleep(Math.min(step, end - Date.now()));
+		if (mute) {
+			const want = (Date.now() - start) % mute[0] >= mute[0] - mute[1];
+			if (want !== muted) {
+				muted = want;
+				await page.evaluate((m) => globalThis.audioQuality.mute(m), muted);
+			}
+		}
 		await drain(page);
 	}
 	// A run that ends inside a gap still counts it.
@@ -191,6 +246,13 @@ try {
 					.audioQualityLongTasks,
 		);
 		await Bun.write(join(out, `${tag}.longtasks.json`), JSON.stringify(tasks));
+	}
+	if (values.record && !recording) throw new Error("the output tap recorded nothing");
+	// The player reads the same latency the samples do: a simulation it never saw changed nothing.
+	if (bluetooth !== undefined && !(latencies.high >= bluetooth && latencies.low < bluetooth)) {
+		throw new Error(
+			`the simulated Bluetooth latency never reached the player (output latency ${latencies.low}-${latencies.high} ms)`,
+		);
 	}
 	await finishTrace?.();
 	await page.close();

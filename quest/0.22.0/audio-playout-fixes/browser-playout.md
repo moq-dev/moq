@@ -35,17 +35,13 @@ Fixes and tests:
   - Subtract full `#output` (`baseLatency + outputLatency`) in `AudioBuffer.held(delay)` (`buffer.ts:456-483`), add a `currentTime - (baseLatency + outputLatency)` fallback when `getOutputTimestamp()` returns zero/unavailable, bound `#rendered`, and harden `JUMP`/offset smoothing for 10–23 ms hardware callbacks (`buffer.ts:23-27, 471-530`).
   - Pause decode / prevent `#decodeBuffered` leak and worklet flooding while `AudioContext.state !== "running"` (`buffer.ts:264`, `decoder.ts:502-506`), and respect `decodeQueueSize` during backlog bursts.
   - Guard negative/NaN `outputLatency`/`baseLatency`, negative sample indices (Euclidean modulo; no negative `Duration.micros()`), `sample.numberOfChannels < ring.channels`, stale `#padding` when clock becomes `undefined`, `AudioBuffer.next()` overflow across >1 s declared silences, `#observing` `backlog()` drop reporting (`consumer.ts:438`), `doc/concept/audio-jitter/reference.ts:131, 256` pre-first-observation `backlog()` parity, and fixed `delay <= maxAge` validation.
-- **Clicks, 375 Hz comfort-noise buzz, & causal de-click ramps (`render-worklet.ts`, `ring-buffer.ts`, `emitter.ts`):**
-  - Fix the 375 Hz periodic modulation buzz in mid-buffer comfort noise (`render-worklet.ts:74-96`), measure `comfort.played()` before `fadeIn()`, and remove `console.debug()` from `AudioWorkletProcessor.process()` (`render-worklet.ts:98`).
+- **Clicks, 375 Hz comfort-noise buzz, & causal de-click ramps (`renderer.ts`, `render-worklet.ts`, `ring-buffer.ts`, `emitter.ts`):**
+  - Fix the 375 Hz periodic modulation buzz in mid-buffer comfort noise (`Renderer.shape` in `renderer.ts`, the per-quantum step the worklet and replays share), measure `comfort.played()` before `fadeIn()`, and remove `console.debug()` from `AudioWorkletProcessor.process()` (`render-worklet.ts`).
   - Fix `emitter.ts:76-103` mute/pause click using a short causal ramp before disconnect (do **not** keep muted audio audible for the full 200 ms volume ramp).
   - Add short causal rate-scaled de-click ramps/crossfades on skips, clock-lead pads, zero-filled holes, rendition `truncate()`, and exact 128-sample-aligned underruns (48 kHz AAC-LC and paired 20 ms Opus). Carry hole boundaries through rendering so `Stretch` history and `ComfortNoise` exclude them.
-  - Enable zero-click assertions on controlled JS fixtures using the detector from `verification-and-listening.md`.
+  - Enable zero-click assertions on controlled JS fixtures using the detector in `test/audio-quality/clients/js/src/clicks.ts`: flip each `test.failing` in `src/playout.test.ts` (unfaded start, missing frame inside a group, mid-buffer comfort-noise buzz) and `src/emitter.test.ts` (mute and pause disconnect) to a plain assertion as its fix lands, and budget the `clicks` and `buzz_ms` metrics where they reach zero.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Capture real-speech/music listening baseline and build post-render click detector](/quest/0.22.0/audio-playout-fixes/verification-and-listening.md) - provides the shared post-render helper and click detector gated here
 
 ## Related
 

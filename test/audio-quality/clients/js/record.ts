@@ -137,12 +137,11 @@ try {
 		largest,
 		config: info.config as Trace["config"],
 		duration: durationMs,
-		arrivals: trimmed.map(([at, timestamp, group, duration]) => [
-			round(at - start, 2),
-			round(timestamp, 3),
-			group,
-			duration,
-		]),
+		arrivals: trimmed.map((arrival): Arrival => {
+			const [at, timestamp, group] = arrival;
+			if (arrival[4]) return [round(at - start, 2), round(timestamp, 3), group, 0, true];
+			return [round(at - start, 2), round(timestamp, 3), group, arrival[3]];
+		}),
 	};
 	// One arrival per line, so the file reads as a table.
 	const { arrivals: rows, ...header } = trace;

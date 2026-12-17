@@ -1,11 +1,10 @@
 /**
  * What one render quantum at the player's output says about the ring behind it.
  *
- * The player's render worklet copies what its ring holds into the front of each output quantum and
- * leaves the rest as the zeros Web Audio hands it. So a ring that ran dry shows up at the output as
- * exact zeros at the end of a quantum across every channel, and an empty or stalled ring as a quantum
- * of nothing but zeros. The published tone never lands on exact zero in every channel at once, which
- * is what makes the output readable as the ring's fill level without a counter in the player.
+ * The player reports, per quantum, how many samples its ring owed and did not supply: none while it
+ * is held or in a declared silence. That count, not the PCM, says whether media went missing, since
+ * fades, comfort noise and any concealment rewrite the samples around a shortfall. The PCM gives only
+ * the power a listener heard.
  *
  * Free of worklet globals so the classification is unit tested rather than trusted.
  *
@@ -13,37 +12,32 @@
  */
 import type { Gap } from "./schema.ts";
 
+/**
+ * The key a render worklet sharing the tap's AudioWorkletGlobalScope reports each quantum under:
+ * `(frame, missing)`, before any node downstream of it renders that quantum. `@moq/watch`'s
+ * `render-worklet.ts` calls it.
+ */
+export const RENDERED = Symbol.for("@moq/watch/rendered");
+
 /** How the ring filled one quantum. */
 export type Fill = "full" | "short" | "silent";
 
 /** One quantum, classified. */
 export type Quantum = {
 	fill: Fill;
-	/** Samples per channel the ring did not supply: the trailing zeros, or the whole quantum. */
+	/** Samples per channel the ring owed and did not supply. */
 	missing: number;
 	/** Mean square over every sample of every channel. */
 	power: number;
 };
 
-/** Classify one quantum of planar audio. No channels at all is a quantum that played nothing. */
-export function classify(channels: Float32Array[]): Quantum {
-	const length = channels[0]?.length ?? 0;
-	if (length === 0) return { fill: "silent", missing: 0, power: 0 };
-
-	let last = -1;
+/** Classify one quantum of planar audio of `length` samples, `missing` of which the ring did not supply. */
+export function classify(channels: Float32Array[], length: number, missing: number): Quantum {
 	let sum = 0;
-	for (const channel of channels) {
-		for (let i = 0; i < channel.length; i++) {
-			const value = channel[i] ?? 0;
-			if (value !== 0 && i > last) last = i;
-			sum += value * value;
-		}
-	}
-	const power = sum / (length * channels.length);
-	if (last < 0) return { fill: "silent", missing: length, power };
-
-	const missing = length - 1 - last;
-	return { fill: missing > 0 ? "short" : "full", missing, power };
+	for (const channel of channels) for (const value of channel) sum += value * value;
+	const power = channels.length > 0 ? sum / (length * channels.length) : 0;
+	const fill = missing <= 0 ? "full" : missing >= length ? "silent" : "short";
+	return { fill, missing: Math.max(0, Math.min(missing, length)), power };
 }
 
 /** Cumulative counts since the first audible quantum. */

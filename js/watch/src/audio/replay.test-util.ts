@@ -24,10 +24,12 @@ import * as Container from "@moq/hang/container";
 import { type Group, Time, Track } from "@moq/net";
 import { Derived, Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
+import { audioStalled } from "../flow.ts";
 import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
 import { Backpressure, holeWait } from "./buffer.ts";
 import { frameDuration } from "./config.ts";
 import { maxDelay as audioMaxDelay, bound, ringHold, target } from "./latency.ts";
+import { Renderer } from "./renderer.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 
 /** An AudioWorklet render quantum, in frames. */
@@ -38,6 +40,7 @@ const CONTIGUOUS = 1;
 
 /** Any non-empty payload: an empty one is the legacy container's end marker. */
 const PAYLOAD = new Uint8Array(1);
+const END = new Uint8Array(0);
 
 /** One frame reaching the container consumer. */
 export interface Arrival {
@@ -49,7 +52,18 @@ export interface Arrival {
 	group: number;
 	/** The encoded frame's duration, in ms, measured before recording discards its payload. */
 	duration: number;
+	/**
+	 * Whether this is the publisher's declared end at `timestamp` rather than media: the legacy
+	 * container's empty marker, in the group that carried it. Its `duration` is ignored.
+	 */
+	end?: boolean;
 }
+
+/**
+ * PCM for `count` samples starting at media timestamp `timestamp`, in ms. Back to back frames ask
+ * for back to back timestamps, as a decoder's output runs on, even when the container's rounded.
+ */
+export type Source = (timestamp: number, count: number) => Float32Array;
 
 /** What a replay plays through. */
 export interface Options {
@@ -70,6 +84,8 @@ export interface Options {
 	 * outage after the last arrival is heard rather than cut off.
 	 */
 	duration: number;
+	/** What each frame decodes to (default: a seeded speech-like signal from the first timestamp). */
+	source?: Source;
 }
 
 /** One render quantum, as the worklet produced it. */
@@ -78,10 +94,16 @@ export interface Quantum {
 	delivered: number;
 	/** When it finished rendering, on the trace's clock, in ms. */
 	at: number;
-	/** The quantum: what the ring supplied at the front, zeros after it. Reused between yields. */
+	/** The ring's output: what it supplied at the front, zeros after it. Reused between yields. */
 	output: Float32Array;
-	/** Whether the ring was stalled after this quantum. */
+	/** {@link output} as the render worklet shapes it for the speaker, fades and comfort noise included. Reused between yields. */
+	rendered: Float32Array;
+	/** Samples the ring owed and did not supply, as the render worklet reports them: none in declared silence. */
+	missing: number;
+	/** Whether playback was stalled after this quantum, as the decoder reports it: a declared silence is not. */
 	stalled: boolean;
+	/** Whether the ring sat in a declared silence after this quantum, its playhead held at the end. */
+	silent: boolean;
 	/** The playhead after this quantum, on the media clock, in ms. */
 	timestamp: number;
 	/** Where the shared clock puts video as of this quantum (`Sync.now()`), on the media clock, in ms. */
@@ -171,9 +193,11 @@ const micros = (ms: number) => Math.round(ms * 1000);
  * Play `trace` in simulated real time, yielding every render quantum from the first arrival to the
  * end of the observation.
  *
- * A group's stream finishes with its last recorded frame. The audio is {@link Speech}, never zero, so
- * what the ring did not supply is exactly the zeros at the end of a quantum, which is how the
- * harness's output tap reads a real page.
+ * A group's stream finishes with its last recorded frame. The default audio is {@link Speech}, never
+ * zero, so what the ring did not supply is exactly the zeros at the end of its `output`, which is
+ * how this module's own tests read it. Each quantum is also `rendered` through the worklet's own
+ * {@link Renderer}, whose fades and comfort noise make those zeros unreadable, so `missing` carries
+ * the count the worklet reports instead.
  */
 export async function* replay(trace: Arrival[], options: Options): AsyncGenerator<Quantum> {
 	const first = trace[0];
@@ -185,6 +209,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	const { rate, config } = options;
 	const recorded = new Map<number, Arrival>();
 	for (const arrival of trace) {
+		if (arrival.end) continue;
 		if (!Number.isFinite(arrival.duration) || arrival.duration <= 0) {
 			throw new Error(`invalid recorded frame duration: ${arrival.duration}`);
 		}
@@ -194,7 +219,12 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	// Where each group's stream finishes.
 	const ends = new Map<number, number>();
 	const origin = trace.reduce((min, a) => Math.min(min, a.timestamp), Infinity);
-	const speech = new Speech(rate, origin);
+	const source: Source =
+		options.source ??
+		(
+			(speech) => (t, n) =>
+				speech.read(t, n)
+		)(new Speech(rate, origin));
 	trace.forEach((arrival, i) => {
 		ends.set(arrival.group, i);
 	});
@@ -202,20 +232,22 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	// is back to back, and the GROUP_END of the group below tells the subscriber so: its span reaches
 	// the next start. Keys between media that is not are owed, since a group there went missing.
 	const spans = new Map<number, { start: number; end: number }>();
-	for (const { group, timestamp, duration } of trace) {
+	for (const { group, timestamp, duration, end } of trace) {
 		const span = spans.get(group);
 		spans.set(group, {
 			start: Math.min(span?.start ?? timestamp, timestamp),
-			end: Math.max(span?.end ?? timestamp, timestamp + duration),
+			end: Math.max(span?.end ?? timestamp, timestamp + (end ? 0 : duration)),
 		});
 	}
 	const keys = [...spans.keys()].sort((a, b) => a - b);
 	const skipped = new Map<number, number>();
+	// A declared end reaches whatever resumes after it, so nothing between them is owed either.
+	const declared = new Set(trace.filter((arrival) => arrival.end).map((arrival) => arrival.group));
 	keys.forEach((key, i) => {
 		const below = keys[i - 1];
 		if (below === undefined || below + 1 === key) return;
 		const end = spans.get(below)?.end ?? 0;
-		if ((spans.get(key)?.start ?? 0) <= end + CONTIGUOUS) skipped.set(key, below + 1);
+		if (declared.has(below) || (spans.get(key)?.start ?? 0) <= end + CONTIGUOUS) skipped.set(key, below + 1);
 	});
 
 	const lookahead = Duration.millis(options.lookahead ?? 0);
@@ -288,6 +320,8 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	// The decode gate, and the worklet's ring on the floor it sets, the way `AudioBuffer` drives both.
 	const gate = new Backpressure(rate, buffered, delay, skip());
 	const ring = new AudioRingBuffer({ rate, channels: 1, latency: millis(rate, gate.floor), ...terms() });
+	// Seeded comfort noise, so a replay renders the same PCM every run.
+	const renderer = new Renderer(ring, true, seeded(1));
 	// The ring and decode gate follow the audio target even while video eases into it.
 	const observe = () => {
 		const position = sync.position();
@@ -316,9 +350,14 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 		if (arrived !== undefined) ring.received(arrived);
 	});
 
-	// The decoder's read loop, with the codec taken out. Traces record no declared ends, so a gap is
-	// the only codec epoch a replay meets. A failure is rethrown at the next quantum.
+	// The decoder's read loop, with the codec taken out. A declared end tells the ring where the
+	// silence starts, and the next utterance after it follows on, as the decoder's do; a gap restarts
+	// only the codec. A failure is rethrown at the next quantum.
 	let delivered = 0;
+	let ended = false;
+	// Where the previous frame's audio ended, in ms: a codec's output runs on from it across packets
+	// whose timestamps a coarser container clock rounded, such as MPEG-TS's 90 kHz.
+	let continued: number | undefined;
 	const delivery = Promise.withResolvers<void>();
 	if (options.decodeAfter === undefined) delivery.resolve();
 	let failure: { error: unknown } | undefined;
@@ -328,7 +367,13 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 		for (;;) {
 			const next = await consumer.next();
 			if (!next) return;
+			if (next.kind === "end") {
+				ring.end(next.end.asMicros());
+				ended = true;
+			}
 			if (next.kind !== "frame") continue;
+			if (ended) ring.next();
+			ended = false;
 			delivered++;
 
 			const { timestamp: media, arrival } = next.frame;
@@ -342,7 +387,13 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 			ring.received(timestamp + micros(entry.duration));
 			await gate.wait(timestamp, abort.signal);
 			if (abort.signal.aborted) return;
-			const pcm = speech.read(entry.timestamp, Math.round((entry.duration * rate) / 1000));
+			const count = Math.round((entry.duration * rate) / 1000);
+			const from =
+				continued !== undefined && Math.abs(entry.timestamp - continued) <= CONTIGUOUS
+					? continued
+					: entry.timestamp;
+			continued = from + millis(rate, count);
+			const pcm = source(from, count);
 			ring.write(timestamp, [pcm]);
 			// The decoder reports each output to the gate the way `AudioBuffer` and `Decoder.#emit` do.
 			const end = timestamp + micros((pcm.length / rate) * 1000);
@@ -357,6 +408,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	const groups = new Map<number, Group.Producer>();
 	const step = (QUANTUM / rate) * 1000;
 	const output = new Float32Array(QUANTUM);
+	const rendered = new Float32Array(QUANTUM);
 	let next = 0;
 
 	// The consumer stamps each arrival on the monotonic clock, which the estimator measures, so a
@@ -392,7 +444,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 				}
 				const timestamp = micros(arrival.timestamp);
 				group.writeFrame({
-					payload: Container.Legacy.encodeFrame(PAYLOAD, Duration.micros(timestamp)),
+					payload: Container.Legacy.encodeFrame(arrival.end ? END : PAYLOAD, Duration.micros(timestamp)),
 					timestamp: Time.Timestamp.fromMicros(timestamp),
 				});
 				if (ends.get(arrival.group) === next) {
@@ -425,13 +477,19 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 			const shared = sync.position();
 			ring.clock(shared !== undefined ? (shared - step) * 1000 : undefined);
 			output.fill(0);
-			if (sync.playing.peek()) ring.read([output]);
+			renderer.playing = sync.playing.peek();
+			const read = renderer.read([output]);
+			rendered.set(output);
+			renderer.shape([rendered], read);
 			observe();
 			yield {
 				delivered,
 				at: now,
 				output,
-				stalled: ring.stalled,
+				rendered,
+				missing: renderer.missing(QUANTUM, read),
+				stalled: audioStalled(ring.stalled, () => ring.silent),
+				silent: ring.silent,
 				timestamp: ring.timestamp / 1000,
 				clock: sync.now()?.asMillis(),
 				delay: delay.asMillis(),
@@ -452,4 +510,16 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 		sync.close();
 		installed.close();
 	}
+}
+
+/** A seeded uniform [0, 1) source (mulberry32), so a replay's comfort noise repeats run to run. */
+function seeded(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = state;
+		t = Math.imul(t ^ (t >>> 15), t | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
 }
