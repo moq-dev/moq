@@ -6717,6 +6717,21 @@ async fn zero_delay_audio_beside_stalled_declared_video_is_not_held() {
 	}
 }
 
+/// The same beside a Baseline rendition, behind a 50 ms delay the untimed keyframe's hold outlasts:
+/// the export waits for the held keyframe before it starts its clock rather than starting it on the
+/// Baseline video and audio and then judging every untimed picture late.
+#[tokio::test(start_paused = true)]
+async fn a_short_delay_waits_for_an_untimed_keyframe_beside_baseline_video() {
+	untimed_keyframe_held_for_reordering(
+		Duration::from_millis(50),
+		Untimed {
+			plain: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
 /// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
 #[derive(Default)]
 struct Untimed {

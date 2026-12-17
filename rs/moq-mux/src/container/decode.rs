@@ -25,6 +25,19 @@ pub(crate) enum Bound {
 	Pictures(u32),
 }
 
+impl Bound {
+	/// Time a live frame this bound's clock releases from the read that settled it (`latest`): it
+	/// arrives no earlier. A count of pictures holds every frame until later ones are read, so its
+	/// frame counts as read then too: the jitter clock sets the video's lead by that hold rather
+	/// than by when the frame was read, and doesn't judge a frame held past its delay as late.
+	pub(crate) fn release(self, arrived: &mut Instant, read: &mut Instant, latest: Instant) {
+		*arrived = (*arrived).max(latest);
+		if matches!(self, Self::Pictures(_)) {
+			*read = (*read).max(latest);
+		}
+	}
+}
+
 /// Which frames [`DecodeClock::pop`] gives out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Settle {

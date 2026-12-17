@@ -746,10 +746,9 @@ async fn capture(
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
 ) -> anyhow::Result<()> {
-	// The video track reserves under the gate, so a lone hinted video declares its join interval
-	// in the first catalog.
-	let video_gate = video.is_some().then(|| gate.clone());
-	drop(gate);
+	// The gate passes to the video, which releases it once the capture driver holds the catalog
+	// itself until its renditions register, so they open it together with the audio.
+	let video_gate = video.is_some().then_some(gate);
 	let has_video = video.is_some();
 	// Each enabled medium publishes its own track onto the shared
 	// broadcast + catalog. Both stamp frames on the catalog's

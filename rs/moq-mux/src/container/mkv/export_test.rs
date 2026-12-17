@@ -1655,3 +1655,56 @@ async fn live_reordered_video_keeps_every_frame() {
 	}
 	assert_eq!(blocks, order.len());
 }
+
+/// Live B-frames of 720p H.264 High at level 3.1 that declare no timing, paced at 25 fps behind a
+/// 100 ms delay: the decode clock holds each picture until the level's five follow it, 200 ms, so
+/// a picture is released two delays after it was read. Judged by its release, the opening keyframe
+/// and every picture after it stay on time.
+#[tokio::test(start_paused = true)]
+async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
+	use std::time::Duration;
+	let frame = 40_000;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+	let order: Vec<u64> = (0..10u64)
+		.flat_map(|group| pyramid.map(|i| 1_000_000 + (group * 9 + i) * frame))
+		.collect();
+	let mut blocks = 0;
+	let mut count = |chunk: Bytes| {
+		let mut cursor = Cursor::new(chunk);
+		blocks += WebmIterator::new(&mut cursor, &[])
+			.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+			.count();
+	};
+	for (index, &pts) in order.iter().enumerate() {
+		if index > 0 {
+			tokio::time::advance(Duration::from_micros(frame)).await;
+		}
+		live.track.write(video_frame(pts, index % 9 == 0)).unwrap();
+		tokio::task::yield_now().await;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			count(chunk.unwrap().unwrap());
+		}
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		count(chunk);
+	}
+	assert_eq!(blocks, order.len());
+}

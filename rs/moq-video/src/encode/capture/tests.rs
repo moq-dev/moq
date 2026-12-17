@@ -1068,6 +1068,35 @@ mod publish {
 		.await
 	}
 
+	/// The driver holds the catalog from [`publish_capture`] until its probe registers the
+	/// rendition, so the lone hinted video opens it with its join interval declared at once, before
+	/// any frame is captured, rather than waiting a window it won't fill without a viewer.
+	#[tokio::test(start_paused = true)]
+	async fn a_capture_declares_its_join_interval_in_the_first_catalog() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let (_probed, probe) = camera();
+			let source = Streams::new([probe]);
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+			let snapshot = catalog.snapshot();
+			assert_eq!(snapshot.video.renditions.len(), 1);
+			assert!(
+				snapshot.sync.interval.is_some(),
+				"the join interval waits for no window"
+			);
+			run.abort();
+		})
+		.await;
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {

@@ -54,6 +54,9 @@ struct State<E: CatalogExt> {
 
 	/// Every media track's join interval, declared once as `sync.interval`.
 	intervals: super::interval::Intervals,
+	/// How many media tracks have joined, so a [`Reserved`](super::Reserved) knows whether any
+	/// joined while it was live.
+	joins: u64,
 
 	/// The last revision [`Producer::fresh_track`] handed out per base name, so a successor never
 	/// reuses a name.
@@ -697,6 +700,7 @@ impl<E: CatalogExt> Producer<E> {
 				clock,
 				anchored,
 				intervals: Default::default(),
+				joins: 0,
 				revisions: Default::default(),
 				msf: Msf::default(),
 			})),
@@ -1072,6 +1076,11 @@ impl<E: CatalogExt> Producer<E> {
 		Ok(())
 	}
 
+	/// How many media tracks have joined so far.
+	pub(super) fn joins(&self) -> u64 {
+		take(&self.current).joins
+	}
+
 	/// Register a live [`Reserved`](super::Reserved) handle.
 	pub(super) fn add_reserver(&self) {
 		let mut state = take(&self.current);
@@ -1258,7 +1267,11 @@ impl<E: CatalogExt> Producer<E> {
 	/// because it writes groups by hand instead of using a [`container::Producer`](crate::container::Producer).
 	pub(crate) fn join(&self, interval: Option<std::time::Duration>) -> super::interval::Member {
 		let catalog = self.clone();
-		let intervals = take(&self.current).intervals.clone();
+		let intervals = {
+			let mut state = take(&self.current);
+			state.joins += 1;
+			state.intervals.clone()
+		};
 		intervals.join(
 			interval,
 			Box::new(move |interval| {
@@ -3356,6 +3369,38 @@ mod test {
 		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
 		assert_eq!(sent(&catalog), Some(0));
 		assert_eq!(wire(&catalog).sync.interval, None, "waits for a window");
+	}
+
+	/// Clones of an outer reservation released before any track joined bound nothing either, even
+	/// one released while another was still live: sequential 100 ms audio then 2 s video still wait
+	/// for a window rather than locking the audio's hint.
+	#[test]
+	fn released_clones_of_an_empty_reservation_bound_nothing() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		drop(gate.clone());
+		drop(gate);
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		assert_eq!(sent(&catalog), Some(0), "the audio alone opened the gate");
+		assert_eq!(
+			wire(&catalog).sync.interval,
+			None,
+			"the audio may be the first of several"
+		);
+		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		play(&mut audio, &mut video, 3);
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			Some(std::time::Duration::from_secs(2)),
+			"not the audio's 100ms"
+		);
 	}
 
 	/// A batch with an unhinted track probes it before declaring, then declares the largest.

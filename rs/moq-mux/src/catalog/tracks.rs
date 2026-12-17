@@ -457,10 +457,15 @@ pub struct Reserved<E: CatalogExt = ()> {
 
 /// Who holds a [`Reserved`].
 enum Role {
-	/// The publisher, which reserved `minted` tracks through it. One that reserves exactly one
-	/// track may be adding its tracks one at a time; one that reserves none or several bounds a
-	/// batch, whose tracks the gate opens on together.
-	Publisher { minted: std::sync::atomic::AtomicUsize },
+	/// The publisher, which reserved `minted` tracks through it, created when `joins` media tracks
+	/// had joined the catalog. One that reserves exactly one track may be adding its tracks one at
+	/// a time; one that reserves none or several, and outlived a media track joining, bounds a
+	/// batch, whose tracks the gate opens on together. One no track joined under bounds nothing,
+	/// however its clones were released.
+	Publisher {
+		minted: std::sync::atomic::AtomicUsize,
+		joins: u64,
+	},
 	/// A rendition, until its config is published.
 	Rendition,
 }
@@ -469,11 +474,12 @@ impl<E: CatalogExt> Reserved<E> {
 	pub(super) fn new(catalog: Producer<E>) -> Self {
 		catalog.add_reserver();
 		Self {
-			catalog,
-			interval: None,
 			role: Role::Publisher {
 				minted: Default::default(),
+				joins: catalog.joins(),
 			},
+			catalog,
+			interval: None,
 		}
 	}
 
@@ -563,7 +569,7 @@ impl<E: CatalogExt> Reserved<E> {
 		crate::Error: From<C::Error>,
 	{
 		let rendition = self.init(track.name())?;
-		if let Role::Publisher { minted } = &self.role {
+		if let Role::Publisher { minted, .. } = &self.role {
 			minted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		}
 		self.catalog
@@ -594,7 +600,9 @@ impl<E: CatalogExt> Clone for Reserved<E> {
 impl<E: CatalogExt> Drop for Reserved<E> {
 	fn drop(&mut self) {
 		let batch = match &self.role {
-			Role::Publisher { minted } => minted.load(std::sync::atomic::Ordering::Relaxed) != 1,
+			Role::Publisher { minted, joins } => {
+				minted.load(std::sync::atomic::Ordering::Relaxed) != 1 && self.catalog.joins() > *joins
+			}
 			Role::Rendition => false,
 		};
 		self.catalog.release_reserver(batch);

@@ -311,6 +311,10 @@ fn publish_status(state: &kio::Producer<Published>, status: Status) {
 /// rendition is exact before a frame is published, then captures and encodes
 /// whether or not anyone is watching. Set [`Capture::on_demand`] to capture only
 /// while a subscriber is watching instead.
+///
+/// The driver holds the catalog's first publish (a [`Reserved`](moq_mux::catalog::Reserved)) from
+/// here until the probe registers its renditions, so they and any track the caller reserves
+/// meanwhile open it together, with a join interval declared from their hints at once.
 pub fn publish_capture<E: CatalogExt>(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
@@ -337,6 +341,7 @@ pub fn publish_capture<E: CatalogExt>(
 	};
 	let driver = Driver {
 		owned: Owned::Tracks(tracks),
+		gate: Some(catalog.reserve()),
 		catalog,
 		options,
 		state,
@@ -415,6 +420,9 @@ impl Publication {
 /// abandons a camera open or permission prompt still in flight.
 pub struct Driver<E: CatalogExt = ()> {
 	owned: Owned,
+	/// Holds the catalog's first publish from [`publish_capture`] until the probe registers every
+	/// rendition, so those renditions, and any other track reserved meanwhile, open it together.
+	gate: Option<moq_mux::catalog::Reserved<E>>,
 	catalog: moq_mux::catalog::Producer<E>,
 	options: Capture,
 	state: kio::Producer<Published>,
@@ -556,6 +564,8 @@ impl<E: CatalogExt> Driver<E> {
 			)?);
 		}
 		self.owned = Owned::Producers(producers);
+		// Every rendition is registered: release the catalog before waiting for a viewer.
+		self.gate = None;
 		let Owned::Producers(producers) = &mut self.owned else {
 			unreachable!("just set")
 		};

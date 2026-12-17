@@ -994,13 +994,7 @@ impl Track {
 				break;
 			};
 			if self.read == Read::Live {
-				pending.arrived = pending.arrived.max(self.latest);
-				// A count of pictures holds every frame until later ones are read, so it is read as
-				// it settles: the jitter clock then sets the video's lead by that hold, rather than
-				// by when the frame was read, and the video lands on it once the hold is over.
-				if matches!(bound, Bound::Pictures(_)) {
-					pending.read = pending.read.max(self.latest);
-				}
+				bound.release(&mut pending.arrived, &mut pending.read, self.latest);
 			}
 			self.push(name, pending, Some(dts.into()), description, jitter)?;
 		}
@@ -1886,7 +1880,8 @@ where
 	/// With a multiplex rate, a frame that cannot arrive by its decode time fails the export,
 	/// as does video whose HRD declares a buffer delay past the delay.
 	///
-	/// A zero `delay` holds nothing and sends each frame by its decode time.
+	/// A zero `delay` sends each frame by its decode time, holding frames only behind video that
+	/// declares no timing while its decode clock holds its pictures for reordering.
 	pub fn new(source: crate::Source, catalog: S, delay: Duration) -> Self {
 		let program = Program::new(source, catalog, delay);
 		Self {
@@ -3774,6 +3769,20 @@ where
 		};
 		let span = Duration::from_nanos(MAX_REORDER * 1_000_000_000 / 90_000);
 		self.jitter.hold_behind(keys, span);
+		// At any delay, the clock starts only once video a picture count holds its first frame
+		// for has released it, as long as that hold, which can outlast two delays, lasts.
+		let held = (self.program.tracks.values())
+			.filter(|track| {
+				matches!(track.kind, Kind::Video(_))
+					&& track.read == Read::Live
+					&& track.declared.is_none()
+					&& matches!(track.timing.bound(), Bound::Pictures(_))
+					&& track.released.is_none()
+					&& track.clock.front().is_some()
+			})
+			.map(|track| track.key.clone())
+			.collect();
+		self.jitter.await_held(held, span);
 		&mut self.jitter
 	}
 

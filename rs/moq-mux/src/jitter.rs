@@ -722,6 +722,8 @@ pub(crate) struct Engine<K, T> {
 	failed: Option<Error>,
 	/// The tracks every other frame waits behind ([`Self::hold_behind`]).
 	hold: Option<Hold<K>>,
+	/// The tracks an acquisition waits for past two delays ([`Self::await_held`]).
+	awaited: Option<Hold<K>>,
 }
 
 /// Tracks whose next frames may decode before what the others queued after their last
@@ -1236,6 +1238,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			spare: None,
 			failed: None,
 			hold: None,
+			awaited: None,
 		}
 	}
 
@@ -1253,6 +1256,14 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// time, not wall time: a shorter queue waits for the held track however long it pauses. Without `keys`, frames go out in order.
 	pub fn hold_behind(&mut self, keys: Vec<K>, span: Duration) {
 		self.hold = (!keys.is_empty()).then_some(Hold { keys, span });
+	}
+
+	/// Tracks whose decode clock still holds their first frame, so they may be the latest sent by
+	/// as long as the clock holds it: an acquisition waits to hear from them too, past its two
+	/// delays and up to `span` after it began, rather than anchoring on the other tracks and
+	/// judging the held frame late once its clock releases it. Without `keys`, it waits two delays.
+	pub fn await_held(&mut self, keys: Vec<K>, span: Duration) {
+		self.awaited = (!keys.is_empty()).then_some(Hold { keys, span });
 	}
 
 	/// Whether the hold keeps back a frame of `key` on `generation` decoding at `decode`.
@@ -2198,8 +2209,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// run, has a lead from it that says how much later than the others it is sent.
 	fn heard(&self, acquire: &Acquire<K, T>) -> bool {
 		let known = |key: &K| self.clock.is_some() && self.leads.contains_key(key);
+		let awaited = self.awaited.iter().flat_map(|awaited| &awaited.keys);
 		self.expect
 			.iter()
+			.chain(awaited)
 			.all(|key| acquire.tracks.contains_key(key) || known(key))
 	}
 
@@ -2246,10 +2259,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				.min()
 				.expect("an end");
 		}
-		match self.heard(acquire) {
-			true => acquire.end(self.delay),
-			false => acquire.since.saturating_add(2 * self.delay),
+		if self.heard(acquire) {
+			return acquire.end(self.delay);
 		}
+		let unheard = |key: &K| !acquire.tracks.contains_key(key);
+		let wait = match &self.awaited {
+			Some(awaited) if awaited.keys.iter().any(unheard) => awaited.span.max(2 * self.delay),
+			_ => 2 * self.delay,
+		};
+		acquire.since.saturating_add(wait)
 	}
 
 	/// The next frame whose deadline has come, in [`Self::front`] order. With none due, fails

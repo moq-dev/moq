@@ -90,6 +90,8 @@ struct MkvTrack {
 	restart: u64,
 	/// How the inferred clock bounds the reordering, read once the codec config is known.
 	reorder: Option<Bound>,
+	/// The inferred clock released a frame to the jitter buffer.
+	released: bool,
 	source: ExportSource,
 	pending: Option<crate::jitter::Arrival<Frame>>,
 	// When the source was subscribed: nothing it delivers reached the export before then.
@@ -132,6 +134,7 @@ impl MkvTrack {
 			config,
 			restart: 0,
 			reorder: None,
+			released: false,
 			source,
 			pending: None,
 			subscribed: kio::clock::now(),
@@ -274,10 +277,11 @@ impl MkvTrack {
 				break;
 			};
 			if !self.finished() && !flush {
-				arrival.arrived = arrival.arrived.max(self.latest);
+				bound.release(&mut arrival.arrived, &mut arrival.read, self.latest);
 			}
 			arrival.decode = moq_net::Timestamp::from_scale(dts, 90_000)?.try_into()?;
 			jitter.push(name.to_owned(), arrival)?;
+			self.released = true;
 		}
 		Ok(())
 	}
@@ -546,6 +550,21 @@ impl<S: Stream> Export<S> {
 
 	/// Read each track within its jitter window, preserving ingress timing before buffering.
 	fn fill(&mut self, waiter: &kio::Waiter) -> Result<()> {
+		// The clock starts only once video a picture count holds its first frame for has
+		// released it, as long as that hold, which can outlast two delays, lasts.
+		let held = (self.tracks.iter())
+			.filter(|(_, track)| {
+				track.kind == TrackKind::Video
+					&& track.read == Read::Live
+					&& track.declared.is_none()
+					&& matches!(track.reorder, Some(Bound::Pictures(_)))
+					&& !track.released
+					&& track.clock.front().is_some()
+			})
+			.map(|(name, _)| name.clone())
+			.collect();
+		let span = Duration::from_nanos(crate::container::decode::MAX_REORDER * 1_000_000_000 / 90_000);
+		self.jitter.await_held(held, span);
 		let mut lost = Vec::new();
 		for (name, track) in &mut self.tracks {
 			loop {
