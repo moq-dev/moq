@@ -163,7 +163,9 @@ impl AudioFloor {
 				let pes = frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
 				match frame {
 					0 => 0,
-					_ => pes.div_ceil(schedule::PAYLOAD as u64).saturating_mul(rendition.per_slot),
+					_ => pes
+						.div_ceil(schedule::PAYLOAD as u64)
+						.saturating_mul(rendition.per_slot),
 				}
 			})
 			.fold(0, u64::saturating_add);

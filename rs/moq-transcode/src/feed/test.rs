@@ -55,7 +55,7 @@ async fn the_reported_join_can_be_ahead_of_local_frames() {
 	assert!(futures::poll!(&mut decoding).is_pending());
 	extend(&mut writer, rest);
 	writer.finish().unwrap();
-	assert!(decoding.await.unwrap().is_some());
+	assert!(decoding.await.unwrap());
 	for index in 0..5 {
 		let Item::Frame { ready, .. } = receiver.try_recv().unwrap() else {
 			panic!("expected picture")
@@ -268,24 +268,4 @@ async fn a_revived_feed_restarts_a_failed_session() {
 	crate::rung::until_wanted(&track.demand(), true).await.unwrap();
 	media_group(&track, Open::Append, frames(0, 3)).finish().unwrap();
 	while pull.next().await.unwrap().timestamp.as_micros().unwrap() != 2 * FRAME as u128 {}
-}
-
-/// Asked for the source's rate, the feed measures it once from the whole groups it reads,
-/// without a subscription of its own: here one group, unended and longer than a second.
-#[tokio::test]
-async fn the_feed_measures_the_source_rate_once() {
-	let source = moq_net::broadcast::Info::default().produce();
-	let track = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let feed = feed(&source);
-	let mut measured = feed.measure();
-	let mut listener = feed.listen();
-
-	let group = media_group(&track, Open::Append, frames(0, 40));
-	group.finish().unwrap();
-	assert_eq!(read_group(&mut listener).await, (0, 40, true));
-
-	// 39 frame periods are timed, the last frame's own being unknown.
-	assert_eq!(measured.try_recv().unwrap(), Measured { framerate: Some(30.0) });
 }

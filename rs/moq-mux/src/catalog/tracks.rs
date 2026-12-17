@@ -89,8 +89,14 @@ use super::hang::{Catalog, CatalogExt};
 /// broadcast timeline. Its estimate fields are static: what the config declares is published as is.
 pub trait RenditionConfig<E: CatalogExt>: Published {
 	/// Formerly whether writes updated this config's estimate fields. Writes no longer do, so this is
-	/// never read.
-	#[deprecated(note = "the catalog no longer measures estimates; declare them on the config")]
+	/// never read, and an override returning `true` changes nothing.
+	///
+	/// To migrate, delete the override and declare the estimates (`bitrate`, `jitter`, `delay`) on
+	/// the config, through [`container::Producer::set`](crate::container::Producer::set) or
+	/// [`modify`](crate::container::Producer::modify); the catalog publishes them as declared.
+	/// [`container::Producer::estimate`](crate::container::Producer::estimate) still reports what
+	/// the writes measure.
+	#[deprecated(note = "never read: declare `bitrate`/`jitter`/`delay` on the config instead")]
 	fn detects() -> bool {
 		false
 	}
@@ -1219,6 +1225,12 @@ mod tests {
 
 		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
+			// A legacy override still compiles and changes nothing: writes keep the declared
+			// estimates ([`writes_keep_a_custom_tracks_declared_estimates`]).
+			#[allow(deprecated, reason = "the legacy override this covers")]
+			fn detects() -> bool {
+				true
+			}
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.telemetry.insert(name.to_string(), self);
 			}

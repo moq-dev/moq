@@ -59,12 +59,8 @@ Rung sizes measure the coded frame's short side: a 1080x1920 source produces
 720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
 upscale. A same-size rung must undercut a known source bitrate or convert
 interlaced video to progressive video. An unknown source bitrate drops no rung
-below the source picture. When the source catalog declares no frame rate, rungs
-encode at 30 fps, and the transcoder measures the rate once from the first
-second of whole groups its live decode reads. It lists the measured rate on the
-source reference and the rungs; a rung keeps its track when the measure matches
-the rate it already encodes at, and is replaced under a new name otherwise. A
-declared value always wins, and the bitrate is never measured.
+below the source picture, and a source catalog that declares no frame rate
+encodes its rungs at 30 fps.
 
 `Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
