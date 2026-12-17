@@ -647,6 +647,8 @@ pub(crate) mod test_util {
 	/// encoder that opens but cannot encode fails the test instead of skipping it.
 	pub(crate) fn spend(config: &crate::encode::Config, scene: Scene, retune: Option<u64>) -> Option<Spent> {
 		let mut encoder = crate::encode::Encoder::new(config).ok()?;
+		// Name the encoder measured, which on a host with several picks its own.
+		eprintln!("{scene:?} encodes on {}", encoder.applied().controls);
 		let size = crate::Size::new(config.width, config.height);
 		let fps = config.framerate.rounded() as usize;
 		let mut sizes = Vec::new();
