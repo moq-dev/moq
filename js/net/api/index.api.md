@@ -124,6 +124,7 @@ export namespace Broadcast {
 		removeTrack(name: string): void;
 		requestedTrack(): Promise<Track.Request | undefined>;
 		serveMeta(): void;
+		serveTimestamps(): void;
 		track(name: string): Track.Consumer;
 	}
 	export class Tracks {
@@ -492,6 +493,7 @@ export namespace Group {
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
 		writeHeader(info: Frame.Info): void;
+		writeTimestamp(timestamp: Time.Timestamp): void;
 	}
 	export interface ReadOptions {
 		from?: number;
@@ -518,11 +520,16 @@ export namespace Meta {
 		readonly name: string;
 		subscribe(options?: Track.Subscription): Meta.Subscriber;
 	}
+	export interface Frame {
+		size: number | undefined;
+		timestamp: Frame.Info["timestamp"];
+	}
 	export class Group {
 		close(): void;
 		get end(): bigint | undefined;
 		finished(): Promise<number>;
 		get index(): number;
+		nextFrame(): Promise<Meta.Frame | undefined>;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
@@ -874,6 +881,7 @@ export namespace Track {
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
 		appendHeader(info: Frame.Info): Group.Producer;
+		appendMetadata(start: Time.Timestamp): Group.Producer;
 		close(): void;
 		get closed(): GetPromise<Error | null>;
 		demand(): Track.Demand;

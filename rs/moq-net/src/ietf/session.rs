@@ -243,7 +243,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		queue: direct_queue.clone(),
 		params: subscribe.direct_params(),
 		kinds: false,
-		meta: false,
+		meta: None,
 		live: Default::default(),
 		collect,
 	};

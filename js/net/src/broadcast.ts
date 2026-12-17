@@ -60,7 +60,7 @@ class BroadcastState {
 	metaRequests = new Map<string, track.Producer>();
 	// Whether its request handler fills a metadata copy apart from the payload one; see
 	// `hooks.serveMeta`. Otherwise a metadata reader takes the payload copy's headers.
-	meta = false;
+	meta?: "sizes" | "times";
 	lookups = new WeakMap<track.Producer, Lookups>();
 	// Whether something answers on-demand track requests: a wire layer's consumed broadcast, or a
 	// publisher that has started pulling them. The counterpart of a live Rust `broadcast::Requests`;
@@ -82,7 +82,7 @@ class BroadcastState {
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
 	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
-	if (meta) hooks.metaTrack(producer);
+	if (meta) hooks.metaTrack(producer, state.meta);
 	return producer;
 }
 
@@ -258,7 +258,7 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 		throw new Error("broadcast is closed");
 	}
 
-	const copy = meta && state.meta;
+	const copy = meta && !!state.meta;
 	const existing = lookup(state, name, copy);
 	if (existing) return { producer: existing, requested: false };
 
@@ -343,7 +343,7 @@ async function resolveTrackInfo(
 
 // The newest frame cached for `name`, without subscribing: undefined when nobody serves it yet.
 function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale) {
-	const producer = lookup(state, name, meta && state.meta);
+	const producer = lookup(state, name, meta && !!state.meta);
 	return producer && hooks.cachedLargest(producer, timescale);
 }
 
@@ -449,7 +449,7 @@ function takeQueued(state: BroadcastState, name: string): track.Request | undefi
 
 // What a metadata reader resolves names through where the handler fills metadata copies apart
 // (`state.meta`): undefined elsewhere, where it reads the payload copies through `view` itself.
-function metaView(state: BroadcastState, view: Produced): () => Broadcast | undefined {
+function metaView(state: BroadcastState, view: Produced): (requireSizes?: boolean) => Broadcast | undefined {
 	const meta: Produced = {
 		...view,
 		subscribe: (name, options, audience) => subscribe(state, name, options, true, audience),
@@ -457,7 +457,7 @@ function metaView(state: BroadcastState, view: Produced): () => Broadcast | unde
 		largest: (name) => largest(state, name, true),
 		fetchGroup: (name, key, options) => fetchGroup(state, name, key, options, true),
 	};
-	return () => (state.meta ? meta : undefined);
+	return (requireSizes) => (state.meta && (!requireSizes || state.meta === "sizes") ? meta : undefined);
 }
 
 // Serve `producer` as the broadcast's track for its name, listed with `info`.
@@ -530,7 +530,15 @@ export class Producer {
 	 * Without this call, metadata readers take headers from the payload track.
 	 */
 	serveMeta(): void {
-		this.#state.meta = true;
+		this.#state.meta = "sizes";
+	}
+
+	/**
+	 * Serve metadata with timestamps alone. Call before serving requests. Readers
+	 * requiring exact lengths use the payload copy. See {@link serveMeta}.
+	 */
+	serveTimestamps(): void {
+		this.#state.meta = "times";
 	}
 
 	/**
@@ -697,8 +705,8 @@ export class Consumer {
 		};
 		hooks.unlisted = (target) => target.#unlisted;
 		hooks.endBroadcast = (target) => closeState(target.#state);
-		hooks.serveMeta = (target) => {
-			target.#state.meta = true;
+		hooks.serveMeta = (target, format = "sizes") => {
+			target.#state.meta = format;
 		};
 		hooks.resolveHeld = (target, name, hold) => {
 			const state = target.#state;

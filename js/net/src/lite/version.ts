@@ -406,6 +406,11 @@ export function hasCompression(version: Version): boolean {
  * alone. Added in lite-07; an earlier subscription always carries the payload.
  */
 export function hasMeta(version: Version): boolean {
+	return metaFormat(version) !== undefined;
+}
+
+/** Lite-07 requires the plain size, later versions carry only frame timing. */
+export function metaFormat(version: Version): "sizes" | "times" | undefined {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -414,9 +419,11 @@ export function hasMeta(version: Version): boolean {
 		case Version.DRAFT_04:
 		case Version.DRAFT_05:
 		case Version.DRAFT_06:
-			return false;
+			return undefined;
+		case Version.DRAFT_07:
+			return "sizes";
 		default:
-			return true;
+			return "times";
 	}
 }
 

@@ -1754,7 +1754,7 @@ export class Producer {
 	#droppedSpan?: Run;
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
-	#meta = false;
+	#meta?: "sizes" | "times";
 
 	/**
 	 * An in-process track named `name`, committing its immutable {@link Info} from `info`; an
@@ -2086,9 +2086,9 @@ export class Producer {
 				throw new Error("track already caches groups");
 			producer.#account = producer.#openAccount(pool);
 		};
-		hooks.metaTrack = (producer) => {
+		hooks.metaTrack = (producer, format = "sizes") => {
 			if (producer.#cache.size > 0 || producer.#received > 0n) throw new Error("track already holds groups");
-			producer.#meta = true;
+			producer.#meta = format;
 		};
 		hooks.subscribing = (producer) => producer.#subscribing;
 		hooks.requested = (producer) => producer.#requested;
@@ -3583,7 +3583,7 @@ export class Producer {
 	// A new group of this track: a metadata copy's holds each frame's header alone.
 	#newGroup(key: bigint): GroupProducer {
 		const group = new GroupProducer(key);
-		if (this.#meta) hooks.metaGroup(group);
+		if (this.#meta) hooks.metaGroup(group, this.#meta);
 		return group;
 	}
 
@@ -3652,12 +3652,18 @@ export class Producer {
 	 * The timestamp and plain byte length must match the corresponding payload frame.
 	 */
 	appendHeader(info: FrameInfo): GroupProducer {
-		this.#checkFirst(info.size, true);
+		this.#checkFirst(info.size, "sizes");
 		const group = this.#appendAt(this.#keyOf(info.timestamp), true);
 		return opened(group, () => {
 			group.writeHeader(info);
 			return group;
 		});
+	}
+
+	/** Open a metadata group at the payload group's start. Write its known timestamp prefix, possibly empty, then finish at the payload group's end. */
+	appendMetadata(start: Timestamp): GroupProducer {
+		if (this.#meta !== "times") throw new Error("expected a timestamp metadata track");
+		return this.#appendAt(this.#keyOf(start), true);
 	}
 
 	/**
@@ -3672,7 +3678,7 @@ export class Producer {
 
 	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
 	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
-	#checkFirst(size: number, meta = false): void {
+	#checkFirst(size: number, meta?: "sizes" | "times"): void {
 		if (this.#meta !== meta) throw new Error("frame does not match the track subscription mode");
 		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 	}

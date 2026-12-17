@@ -224,7 +224,7 @@ export class Standby {
 		const drain = async (group: Meta.Group) => {
 			try {
 				for (;;) {
-					const header = await group.nextHeader();
+					const header = await group.nextFrame();
 					if (!header || this.#closed) return;
 					this.#evidence.report(copy(), group.start, group.index - 1, now());
 					this.#wake?.();
