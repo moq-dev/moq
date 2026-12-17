@@ -1478,10 +1478,6 @@ export class Publisher {
 			const closed = stream.closed.then(() => false as const);
 			// A reset with no read left to race it is handled where the stream is.
 			closed.catch(() => {});
-			const write = async (op: () => Promise<unknown>) => {
-				const stop = await givenUp.write(op);
-				if (stop) throw stop;
-			};
 			// Writing the group stops for the pause too; the drain below answers it without a reset.
 			// One race covers the budget and both, rather than racing the budget's race again.
 			const send = async (op: () => Promise<unknown>) => {
@@ -1595,11 +1591,20 @@ export class Publisher {
 				// can no longer give it up: release the read, leaving the budget.
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
-				// meanwhile is reset like one still serving, as the Rust `GroupServe` does. Awaited
-				// even without a marker: PUBLISH_DONE waits on this group, so the track, whose
-				// timeline judges the budget, stays open until the stream settles.
+				// meanwhile is reset like one still serving, as the Rust `GroupServe` does, unless
+				// only the FIN remains: a reset then could turn clean EOF into loss. Browser
+				// WebTransport cannot prove delivery. Awaited even without a marker: PUBLISH_DONE
+				// waits on this group, so the track, whose timeline judges the budget, stays open
+				// until the stream settles.
+				const settled = async () => {
+					const stop = await givenUp.write(() => stream.closed);
+					if (stop) {
+						if (!(await stream.acknowledged())) throw stop;
+						await stream.closed;
+					}
+				};
 				const delivered = await race([
-					write(() => stream.closed).then(() => true),
+					settled().then(() => true),
 					unsubscribed.then(() => false),
 					excluded.promise.then(() => false),
 				]);
@@ -1776,9 +1781,11 @@ export class Publisher {
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
 				// meanwhile, or the subscriber leaving, resets it, as the Rust `RunFill` does.
-				await untilAborted(
+				await untilFin(
+					stream,
 					stream.closed.catch(() => undefined),
 					given.signal,
+					cancelled,
 				);
 			} finally {
 				given.release();
@@ -1924,7 +1931,7 @@ export class Publisher {
 				stream.close();
 				// Release the read at the cap, but keep judging Max Age until FIN is acknowledged.
 				group.close();
-				await untilAborted(stream.closed, signal);
+				await untilFin(stream, stream.closed, signal, stop.signal);
 			} finally {
 				given.release();
 				group.close();
@@ -2972,6 +2979,21 @@ class FetchWriter {
 	async end(track: boolean, signal: AbortSignal) {
 		if (this.#previousObject !== undefined && isDraft23(this.#version))
 			await untilAborted(encodeFetchEnd(this.stream, track), signal);
+	}
+}
+
+/**
+ * Wait for `closed`, the finished `stream` settling, until `given` aborts. A stale group gives
+ * up only a stream still holding unacknowledged bytes: a bare FIN holds none, and resetting it
+ * can turn clean EOF into loss, so it keeps waiting unless `cancelled` aborts. Browser
+ * WebTransport cannot prove delivery. Mirrors the Rust `RunFill`.
+ */
+async function untilFin(stream: Writer, closed: Promise<unknown>, given: AbortSignal, cancelled: AbortSignal) {
+	try {
+		await untilAborted(closed, given);
+	} catch (err: unknown) {
+		if (!given.aborted || cancelled.aborted || !(await stream.acknowledged())) throw err;
+		await untilAborted(closed, cancelled);
 	}
 }
 

@@ -399,12 +399,6 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 		self.stream.as_ref().is_some_and(|stream| stream.held())
 	}
 
-	/// Whether all bytes of the finished stream are acknowledged, independent of its FIN.
-	pub(crate) fn acknowledged(&self) -> bool {
-		debug_assert!(self.buffer.is_empty());
-		self.stream.as_ref().unwrap().acknowledged()
-	}
-
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
 	pub(crate) fn held_acked(&self) -> bool {
 		self.stream.as_ref().is_some_and(|stream| stream.held_acked())
@@ -621,6 +615,14 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 }
 
 impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
+	/// Whether all bytes of the finished stream are acknowledged, independent of its FIN.
+	pub(crate) fn acknowledged(&self) -> bool {
+		debug_assert!(self.buffer.is_empty());
+		let stream = self.stream.as_ref().unwrap();
+		let offset = stream.offset();
+		matches!(stream.poll_acked(&kio::Waiter::noop(), &offset), Poll::Ready(Ok(())))
+	}
+
 	/// A STOP after FIN can leave an acknowledged prefix inside the last
 	/// frame, just as a local reset can. Observe it before releasing the stream.
 	fn take_stream(&mut self) -> Option<S> {
