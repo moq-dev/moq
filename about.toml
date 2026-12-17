@@ -448,9 +448,22 @@ files = [
     { path = "LICENSE-IJG", license = "IJG", checksum = "a21e92ec88aefc6823f0c51994783571a849e8d9b43d9ade61ec9d886776721e" },
 ]
 
+# libm ports musl's and FreeBSD's math code: LICENSE.txt names its holders, but not
+# David Schultz's BSD conditions, Sun's notice, or CORE-MATH's copyright, which its
+# source headers carry.
+[libm]
+accepted = ["SunPro"]
+
 [libm.clarify]
-license = "MIT"
-files = [{ path = "LICENSE.txt", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }]
+license = "MIT AND BSD-2-Clause AND SunPro"
+files = [
+    { path = "LICENSE.txt", license = "MIT", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" },
+    { path = "src/math/exp2.rs", license = "BSD-2-Clause", start = "Copyright (c) 2005 David Schultz", end = "SUCH DAMAGE.", checksum = "7afd40a0a18522c33714aa9d2cbc79573b06b640d966b0285238d964276e0618" },
+    { path = "src/math/acos.rs", license = "SunPro", start = "Copyright (C) 1993 by Sun Microsystems", end = "is preserved.", checksum = "225fa6189c41a64e7d18fd1d25ee2b2f811ef2128cd0082d20fac0299ade8303" },
+    { path = "src/math/acosf.rs", license = "SunPro", start = "Copyright (C) 1993 by Sun Microsystems", end = "is preserved.", checksum = "3e6490bb371bcabc59c987f533ad7bfbd80b026ca901aacd432c2ee981b4fc6c" },
+    { path = "src/math/exp.rs", license = "SunPro", start = "Copyright (C) 2004 by Sun Microsystems", end = "is preserved.", checksum = "2237fb2fea2082fcdd3a2ba3675ee43d062faeccfdb74dd7deee85c3482c06d7" },
+    { path = "src/math/cbrt.rs", license = "MIT", start = "Copyright (c) 2021-2022 Alexei Sibidanov.", end = "Copyright (c) 2021-2022 Alexei Sibidanov.", checksum = "46f707ac3a0645bfe0d58d0b07bd26ab0c6a14d92b8aa3e5867a43d4148a9447" },
+]
 
 [object_store.clarify]
 license = "Apache-2.0"

@@ -42,16 +42,16 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         if not (library / filename).is_file():
             raise ValueError(f"missing native library: {library / filename}")
+    # Binary redistributions must carry the notices of the third-party code the library
+    # links, which rs/moq-ffi/build.sh stages beside it.
+    notices = library / "THIRD-PARTY-NOTICES"
+    if not notices.is_file() or notices.stat().st_size == 0:
+        raise ValueError(f"missing or empty native library notices: {notices}")
     output.mkdir(parents=True, exist_ok=False)
     (output / "lib").mkdir()
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
-    # Binary redistributions must carry the notices of the third-party code the library
-    # links, which rs/moq-ffi/build.sh stages beside it.
-    notices = library / "THIRD-PARTY-NOTICES"
-    if not notices.is_file():
-        raise ValueError(f"missing native library notices: {notices}")
     shutil.copyfile(notices, output / "THIRD-PARTY-NOTICES")
     (output / "manifest.json").write_text(
         json.dumps(

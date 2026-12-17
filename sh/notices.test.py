@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,7 +19,8 @@ class NoticesTest(unittest.TestCase):
 
     def run_notices(self, *args, root=ROOT):
         return subprocess.run(
-            ["bash", root / "sh/notices.sh", *args], capture_output=True, encoding="utf-8", check=False
+            # On PATH: Windows' CreateProcess finds System32's WSL bash.exe first.
+            [shutil.which("bash"), root / "sh/notices.sh", *args], capture_output=True, encoding="utf-8", check=False
         )
 
     def generate(self, *args, root=ROOT):
@@ -58,6 +60,11 @@ class NoticesTest(unittest.TestCase):
             "Copyright (C) 2002-present Jason Evans",
             "Copyright (c) 2011, The WebRTC project authors.",
             "Copyright (c) 2025 Jeff Dickey",
+            # libm's ported FreeBSD, Sun, and CORE-MATH headers.
+            "Copyright (c) 2005 David Schultz",
+            "Copyright (C) 1993 by Sun Microsystems, Inc.",
+            "Copyright (C) 2004 by Sun Microsystems, Inc.",
+            "Copyright (c) 2021-2022 Alexei Sibidanov.",
         ):
             self.assertIn(line, text)
         # A crate without text falls back to the canonical one only where it names no holder.
@@ -72,6 +79,7 @@ class NoticesTest(unittest.TestCase):
             "Copyright (c)  2024, ARM Ltd.",
             "Copyright (c) Steven Sheldon",
             "Xiph.Org Foundation",
+            "Independent JPEG Group License: jpeg-encoder",
         ):
             self.assertIn(line, text)
 
