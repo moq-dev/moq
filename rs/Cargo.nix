@@ -40158,17 +40158,6 @@ rec {
           "petgraph" = [ "dep:petgraph" ];
         };
       };
-      "paste" = rec {
-        crateName = "paste";
-        version = "1.0.15";
-        edition = "2018";
-        sha256 = "02pxffpdqkapy292harq6asfjvadgp1s005fip9ljfsn9fvxgh2p";
-        procMacro = true;
-        authors = [
-          "David Tolnay <dtolnay@gmail.com>"
-        ];
-
-      };
       "pastey" = rec {
         crateName = "pastey";
         version = "0.2.3";
@@ -50492,9 +50481,9 @@ rec {
       };
       "tikv-jemalloc-ctl" = rec {
         crateName = "tikv-jemalloc-ctl";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "0hpiynvp9x8qn0dmn85amvs35xpmwdb5bd9k4zgl2bxbp11lq61s";
+        sha256 = "1i3bjairlwkfhsdi3iw948p08qsil39lidjymljjraazz8y0vdgm";
         libName = "tikv_jemalloc_ctl";
         authors = [
           "Steven Fackler <sfackler@gmail.com>"
@@ -50506,10 +50495,6 @@ rec {
             name = "libc";
             packageId = "libc";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "paste";
-            packageId = "paste";
           }
           {
             name = "tikv-jemalloc-sys";
@@ -50533,10 +50518,10 @@ rec {
       };
       "tikv-jemalloc-sys" = rec {
         crateName = "tikv-jemalloc-sys";
-        version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8";
+        version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72";
         edition = "2018";
         links = "jemalloc";
-        sha256 = "1w17qfz5r09q5jchapwlvrsphmx91f36fj072h1sxd46hg3jaa0s";
+        sha256 = "018s7z4hwsblr0l5hvzracpphc3wfmhwkh6my4y55icykqpq0lh2";
         libName = "tikv_jemalloc_sys";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50572,9 +50557,9 @@ rec {
       };
       "tikv-jemallocator" = rec {
         crateName = "tikv-jemallocator";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2018";
-        sha256 = "1gb1fn21vp4vjfgi2pwmda6x3shv4f26wxscycv98q5ikbj0k7r4";
+        sha256 = "1c4b4di9ldz8y2w7r0mfnp7j60pwpw8hl7yb0fgsbl9khqb0j21q";
         libName = "tikv_jemallocator";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
@@ -50596,12 +50581,17 @@ rec {
           }
         ];
         features = {
-          "background_threads" = [ "tikv-jemalloc-sys/background_threads" ];
+          "background_threads" = [
+            "background_threads_runtime_support"
+            "tikv-jemalloc-sys/background_threads"
+          ];
           "background_threads_runtime_support" = [ "tikv-jemalloc-sys/background_threads_runtime_support" ];
+          "compare_bench" = [ "alloc_trait" ];
           "debug" = [ "tikv-jemalloc-sys/debug" ];
           "default" = [ "background_threads_runtime_support" ];
           "disable_cache_oblivious" = [ "tikv-jemalloc-sys/disable_cache_oblivious" ];
           "disable_initial_exec_tls" = [ "tikv-jemalloc-sys/disable_initial_exec_tls" ];
+          "nightly_bench" = [ "alloc_trait" ];
           "override_allocator_on_supported_platforms" = [
             "unprefixed_malloc_on_supported_platforms"
             "tikv-jemalloc-sys/override_allocator_on_supported_platforms"
