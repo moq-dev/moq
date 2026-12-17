@@ -80,6 +80,7 @@ tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 toml = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]

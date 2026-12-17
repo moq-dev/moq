@@ -19229,6 +19229,10 @@ rec {
             packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
