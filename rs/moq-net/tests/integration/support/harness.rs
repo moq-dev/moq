@@ -9,9 +9,9 @@
 
 use std::sync::{
 	Arc,
-	atomic::{AtomicUsize, Ordering},
+	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::task::Poll;
+use std::task::{Context, Poll, Wake, Waker};
 
 use moq_net::{Client, Server, Session, Version, origin};
 
@@ -33,9 +33,82 @@ pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) 
 	}
 }
 
+/// Server driver work done in polls a wake caused. `KIO_SIM_PROBE=1` polls a stalled task once
+/// more before time moves, and the driver works in that poll as in any other; counting only
+/// woken polls keeps the probe out of the numbers while every timer or channel wake still counts.
+#[derive(Clone, Default)]
+pub struct DriverWork {
+	polls: Arc<AtomicUsize>,
+	stats_reads: Arc<AtomicUsize>,
+	// Set by a wake and taken by the next task poll.
+	woken: Arc<AtomicBool>,
+	// Whether the task poll in progress was woken, so every driver poll inside it counts.
+	active: Arc<AtomicBool>,
+}
+
+impl DriverWork {
+	/// Driver polls a wake caused.
+	pub fn polls(&self) -> usize {
+		self.polls.load(Ordering::Relaxed)
+	}
+
+	/// Transport stats reads made inside those polls.
+	pub fn stats_reads(&self) -> usize {
+		self.stats_reads.load(Ordering::Relaxed)
+	}
+}
+
+/// A waker that flags its task as woken before waking it.
+struct Flag {
+	woken: Arc<AtomicBool>,
+	inner: Waker,
+}
+
+impl Wake for Flag {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		self.woken.store(true, Ordering::Relaxed);
+		self.inner.wake_by_ref();
+	}
+}
+
+/// Run the server's [`Controlled`] driver on the sim, marking which task polls a wake caused.
+fn spawn_measured<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: Controlled<D>, work: DriverWork) {
+	assert!(kio::clock::sim::is_running(), "server_work measures sim runs only");
+	// The first poll runs the handshake's work, so it counts.
+	work.woken.store(true, Ordering::Relaxed);
+	let mut inner = Box::pin(kio::clock::drive(move |now, waiter| {
+		moq_net::clock::Driver::poll(&mut driver, now, waiter)
+	}));
+	// Reused while the task's waker is unchanged: a fresh waker per poll would look like a new
+	// task to `will_wake` and stack duplicate registrations, each a wake of its own.
+	let mut wakers: Option<(Waker, Waker)> = None;
+	drop(kio::clock::sim::spawn(std::future::poll_fn(move |cx| {
+		let flag = match &wakers {
+			Some((task, flag)) if task.will_wake(cx.waker()) => flag.clone(),
+			_ => {
+				let flag = Waker::from(Arc::new(Flag {
+					woken: work.woken.clone(),
+					inner: cx.waker().clone(),
+				}));
+				wakers = Some((cx.waker().clone(), flag.clone()));
+				flag
+			}
+		};
+		work.active
+			.store(work.woken.swap(false, Ordering::Relaxed), Ordering::Relaxed);
+		let result = inner.as_mut().poll(&mut Context::from_waker(&flag));
+		work.active.store(false, Ordering::Relaxed);
+		result
+	})));
+}
+
 struct Controlled<D> {
 	driver: D,
-	polls: Option<Arc<AtomicUsize>>,
+	work: Option<(DriverWork, MockSession)>,
 	gate: Option<kio::Consumer<bool>>,
 }
 
@@ -52,10 +125,19 @@ impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Controlled<D> {
 		{
 			return Ok(None);
 		}
-		if let Some(polls) = &self.polls {
-			polls.fetch_add(1, Ordering::Relaxed);
-		}
-		self.driver.poll(now, waiter)
+		let Some((work, transport)) = self
+			.work
+			.as_ref()
+			.filter(|(work, _)| work.active.load(Ordering::Relaxed))
+		else {
+			return self.driver.poll(now, waiter);
+		};
+		work.polls.fetch_add(1, Ordering::Relaxed);
+		let reads = transport.stats_reads();
+		let result = self.driver.poll(now, waiter);
+		work.stats_reads
+			.fetch_add(transport.stats_reads() - reads, Ordering::Relaxed);
+		result
 	}
 }
 
@@ -98,8 +180,8 @@ pub struct MockConnectOptions {
 	pub probe: bool,
 	/// The context the server records under.
 	pub server_stats: moq_net::stats::Session,
-	/// Count server driver polls into this counter when supplied.
-	pub server_polls: Option<Arc<AtomicUsize>>,
+	/// Count the server driver's woken work into this when supplied.
+	pub server_work: Option<DriverWork>,
 	/// Hold an announcement stream over the client's whole subscribe origin for
 	/// the pair's lifetime, so the client asks the server about everything it may,
 	/// the way a reader listing everything would. Clear it to test discovery
@@ -132,7 +214,7 @@ impl MockConnectOptions {
 			stats: MockStats::default(),
 			probe: false,
 			server_stats: Default::default(),
-			server_polls: None,
+			server_work: None,
 			client_discovers_all: true,
 			server_gate: None,
 			client_implementation: None,
@@ -253,11 +335,15 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 			.accept(now(), server_transport)
 			.await
 			.expect("server handshake failed");
-		spawn(Controlled {
+		let controlled = Controlled {
 			driver,
-			polls: opts.server_polls,
+			work: opts.server_work.clone().map(|work| (work, transports.1.clone())),
 			gate: opts.server_gate,
-		});
+		};
+		match opts.server_work {
+			Some(work) => spawn_measured(controlled, work),
+			None => spawn(controlled),
+		}
 		session
 	};
 	let (client_session, server_session) = futures::join!(client_fut, server_fut);
