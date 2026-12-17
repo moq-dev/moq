@@ -510,6 +510,12 @@ tags = ["tooling"]
 paths = ["sh/gh/release.test.sh", "sh/gh/release.sh"]
 run = "sh/gh/release.test.sh"
 
+[tests.tooling-winget]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/winget.test.ts", "sh/gh/winget.sh", ".github/workflows/release-winget.yml", ".github/justfile"]
+run = "bun test ./sh/gh/winget.test.ts"
+
 [tests.tooling-breaks]
 tier = "pr"
 tags = ["tooling"]
