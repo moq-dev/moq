@@ -28,12 +28,16 @@ say the holder is the manifest's author:
 | `hex-slice` | hex-slice | MIT | [cstorey/hex-slice](https://github.com/cstorey/hex-slice) |
 | `openh264` | openh264, openh264-sys2 | BSD-2-Clause | [ralfbiedert/openh264-rs](https://github.com/ralfbiedert/openh264-rs) |
 
-`../supplements/` holds license headers of individual source files, which a
-crate's own license files do not cover; its clarification ships each beside the
-crate's own text. Each was copied from the version below:
+These files were checked against dispatch 0.2.0, hex-slice 0.1.4, and openh264 and
+openh264-sys2 0.9.10, the versions `AUTHORED` in `../../sh/notices.sh` lists.
+Generating notices with any other version fails until it is checked again, as a
+checksum of our own copy cannot notice a new release adding or changing a license.
 
-| Directory | Crate | Source file |
-| --- | --- | --- |
-| `futures-channel` | futures-channel 0.3.34 | `src/mpsc/queue.rs` (BSD-2-Clause, Dmitry Vyukov) |
-| `openh264-sys2` | openh264-sys2 0.9.10 | `upstream/codec/common/arm64/arm_aarch64_common.h` (BSD-2-Clause, ARM Ltd.), which its AArch64 assembly includes |
-| `rustls-webpki` | rustls-webpki 0.103.17 | `src/subject_name/mod.rs` (ISC, Rafael Fernández López) and `src/crl/mod.rs` (ISC, Daniel McCarney) |
+License headers of individual source files, which a crate's own license files do
+not cover, are not copied here: the crate's clarification ships the header from its
+own source with `start` and `end`, checksummed there, beside its license files. They
+cover futures-channel's `src/mpsc/queue.rs` (BSD-2-Clause, Dmitry Vyukov),
+openh264-sys2's `upstream/codec/common/arm64/arm_aarch64_common.h` (BSD-2-Clause,
+ARM Ltd.), which its AArch64 assembly includes, and rustls-webpki's
+`src/subject_name/mod.rs` (ISC, Rafael Fernández López) and `src/crl/mod.rs` (ISC,
+Daniel McCarney).

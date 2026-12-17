@@ -200,6 +200,9 @@ def publish(release, directory, prev_tag):
 def notices(directory, output):
     """Write the third-party notices of the native input in `directory` to `output`."""
     manifest = json.loads((directory / "manifest.json").read_text())
+    # An input of a release from before they were staged gets them regenerated from its
+    # tag, but only if the tag is the commit its manifest says it was built from.
+    source = ["--from-tag", "--source", manifest["source"]] if manifest.get("source") else []
     subprocess.run(
         [
             "bash",
@@ -207,6 +210,7 @@ def notices(directory, output):
             "collect",
             "--version",
             version(manifest["version"]),
+            *source,
             "--output",
             output,
             f"{manifest['target']}={directory}",

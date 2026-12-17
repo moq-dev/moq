@@ -10,10 +10,12 @@ set -euo pipefail
 #
 #   generate --crate CRATE [--features LIST | --all-features] [--target TARGET]... --output FILE
 #       the notices of a crate's build, for the targets it ships
-#   collect --version VERSION --output FILE TARGET=DIR...
+#   collect --version VERSION [--from-tag [--source COMMIT]] --output FILE TARGET=DIR...
 #       the union of the notices rs/moq-ffi/build.sh staged beside each target's prebuilt
-#       moq-ffi library, for a package bundling several; a library of a release from before
-#       they were staged gets them generated from its moq-ffi-v<VERSION> tag
+#       moq-ffi library, for a package bundling several. A missing file fails, unless the
+#       caller knows the libraries are a release's from before they were staged and passes
+#       --from-tag: then they are generated from its moq-ffi-v<VERSION> tag, which must be
+#       the commit --source names when given.
 #   check
 #       every artifact with all features on every target, so a pull request learns of a
 #       crate without license text, or a stale clarification, before a release does
@@ -24,9 +26,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS=(moq-ffi libmoq moq-gst moq-cli moq-relay moq-boy)
 
 # TODO(migration): the moq-ffi releases whose libraries were staged without notices, which
-# `collect` regenerates from the tag as `cargo build-ffi` built each: with openh264. Every
-# later release stages them, so a missing file there fails.
+# `collect --from-tag` regenerates from the tag as `cargo build-ffi` built each: with
+# openh264. Every later release stages them, so a missing file there fails.
 UNSTAGED_RELEASES=" 0.22.0 0.22.1 0.22.2 0.22.3 0.22.4 "
+
+# Crates published without license text whose notices/vendored file this repository wrote
+# from their manifest (notices/vendored/README.md), at the versions it was checked against.
+# A new version might add or change a license, which a checksum of our own copy would miss.
+AUTHORED=" dispatch@0.2.0 hex-slice@0.1.4 openh264@0.9.10 openh264-sys2@0.9.10 "
 
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -46,6 +53,14 @@ render() {
     local workspace=$1 crate=$2 output=$3 dir
     shift 3
     dir="$(mktemp -d "$SCRATCH/render.XXXXXX")"
+    local locked
+    while read -r locked; do
+        [[ "$AUTHORED" == *" $locked "* ]] ||
+            fail "$locked has a license text written here; check the new version, then update AUTHORED in sh/notices.sh"
+    done < <(awk -v authored="$AUTHORED" '
+        /^name = / { name = $3; gsub(/"/, "", name) }
+        /^version = / { version = $3; gsub(/"/, "", version); if (index(authored, " " name "@")) print name "@" version }
+    ' "$workspace/Cargo.lock")
     # Clarifications name this repository's texts under /MOQ_ROOT/, as cargo-about reads a
     # relative path from the crate's own directory.
     sed "s|/MOQ_ROOT/|$(native "$ROOT")/|" "$ROOT/about.toml" >"$dir/about.toml"
@@ -90,11 +105,13 @@ generate() {
 }
 
 collect() {
-    local version="" output="" source="" parts=() target dir
+    local version="" output="" from_tag="" commit="" source="" parts=() target dir
     while [[ $# -gt 0 && $1 == --* ]]; do
         case $1 in
             --version) version=$2 && shift 2 ;;
             --output) output=$2 && shift 2 ;;
+            --from-tag) from_tag=1 && shift ;;
+            --source) commit=$2 && shift 2 ;;
             *) fail "unknown collect option: $1" ;;
         esac
     done
@@ -105,19 +122,24 @@ collect() {
         if [[ -f "$dir/THIRD-PARTY-NOTICES" ]]; then
             [[ -s "$dir/THIRD-PARTY-NOTICES" ]] || fail "$dir/THIRD-PARTY-NOTICES is empty"
             parts+=("$dir/THIRD-PARTY-NOTICES")
-        elif [[ "$UNSTAGED_RELEASES" == *" $version "* ]]; then
+        elif [[ -z "$from_tag" ]]; then
+            fail "$dir/THIRD-PARTY-NOTICES is missing"
+        elif [[ "$UNSTAGED_RELEASES" != *" $version "* ]]; then
+            fail "$dir/THIRD-PARTY-NOTICES is missing, and moq-ffi $version is no release staged without notices"
+        else
             if [[ -z "$source" ]]; then
                 source="$SCRATCH/moq-ffi-v$version"
                 local tag="refs/tags/moq-ffi-v$version"
                 git -C "$ROOT" rev-parse --verify --quiet "$tag" >/dev/null ||
                     git -C "$ROOT" fetch --quiet --depth=1 --no-tags origin "$tag:$tag"
+                if [[ -n "$commit" && "$(git -C "$ROOT" rev-parse "$tag^{commit}")" != "$commit" ]]; then
+                    fail "moq-ffi-v$version is not $commit, the commit the libraries were built from"
+                fi
                 mkdir -p "$source"
                 git -C "$ROOT" archive "$tag" | tar -x -C "$source"
             fi
             render "$source" moq-ffi "$SCRATCH/$target" --features openh264 --target "$target"
             parts+=("$SCRATCH/$target")
-        else
-            fail "$dir/THIRD-PARTY-NOTICES is missing, and moq-ffi $version is no release staged without notices"
         fi
     done
     union "${parts[@]}" >"$output"
@@ -130,7 +152,7 @@ check() {
     # Every text kept here is one a clarification ships.
     while IFS= read -r file; do
         grep -qF "/MOQ_ROOT/$file\"" "$ROOT/about.toml" || fail "about.toml ships no clarification with $file"
-    done < <(cd "$ROOT" && find notices/vendored notices/supplements -type f ! -name README.md | sort)
+    done < <(cd "$ROOT" && find notices/vendored -type f ! -name README.md | sort)
 }
 
 [[ $# -gt 0 ]] || fail "usage: $0 generate|collect|check [options]"

@@ -209,12 +209,15 @@ jobs:
         env:
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
+          # A dispatched tag's libraries are its own Release FFI run's, as `source` checked.
+          FROM_TAG: ${{ needs.source.outputs.tag != '' && '--from-tag' || '' }}
         run: |
           just kt package \
             --version "$BUILD_VERSION" \
             --lib-dir libs \
             --bindings-dir bindings \
-            --output release-out
+            --output release-out \
+            ${FROM_TAG:+"$FROM_TAG"}
 
       - name: Check published POM dependencies
         run: just kt check-poms release-out/maven-local

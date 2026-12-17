@@ -13,6 +13,9 @@ set -euo pipefail
 # Usage:
 #   sh/kt/package.sh --version 0.0.0-dev --lib-dir libs --bindings-dir bindings --output dist
 #
+# --from-tag: the libraries are those the moq-ffi-v<version> tag's own Release FFI run
+# built, so a release from before they staged notices gets them regenerated from the tag.
+#
 # Expected $LIB_DIR layout (per target, populated by the build matrix):
 #   $LIB_DIR/aarch64-linux-android/libmoq_ffi.so
 #   $LIB_DIR/armv7-linux-androideabi/libmoq_ffi.so
@@ -27,6 +30,7 @@ VERSION=""
 LIB_DIR=""
 OUTPUT_DIR=""
 BINDINGS_DIR=""
+FROM_TAG=()
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -45,6 +49,10 @@ while [[ $# -gt 0 ]]; do
         --bindings-dir)
             BINDINGS_DIR="$2"
             shift 2
+            ;;
+        --from-tag)
+            FROM_TAG=(--from-tag)
+            shift
             ;;
         -h | --help)
             grep '^#' "$0" | sed 's/^# \{0,1\}//'
@@ -157,7 +165,7 @@ notices() {
     local dir="$KT_DIR/moq-ffi/src/$1/resources/META-INF/moq-ffi"
     shift
     mkdir -p "$dir"
-    "$KT_DIR/../sh/notices.sh" collect --version "$VERSION" \
+    "$KT_DIR/../sh/notices.sh" collect --version "$VERSION" ${FROM_TAG[@]+"${FROM_TAG[@]}"} \
         --output "$dir/THIRD-PARTY-NOTICES" "$@"
 }
 if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then
@@ -193,3 +201,27 @@ GRADLE_CMD="$(type -P "$gradle_name")" || {
 }
 
 "$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal :moq:publishToMavenLocal
+
+# Each published archive must carry its libraries' notices where notices() staged them;
+# the AAR's Java resources ride in its classes.jar.
+check_notices() {
+    python3 - "$1" <<'PY'
+import io, pathlib, sys, zipfile
+
+path = pathlib.Path(sys.argv[1])
+entry = "META-INF/moq-ffi/THIRD-PARTY-NOTICES"
+if not path.is_file():
+    sys.exit(f"Error: {path} was not published")
+archive = zipfile.ZipFile(path)
+if path.suffix == ".aar":
+    archive = zipfile.ZipFile(io.BytesIO(archive.read("classes.jar")))
+if entry not in archive.namelist() or not archive.read(entry):
+    sys.exit(f"Error: {path} lacks {entry}")
+PY
+}
+if [[ ${#JVM_SLICES[@]} -gt 0 ]]; then
+    check_notices "$MAVEN_LOCAL/dev/moq/moq-ffi-jvm/$VERSION/moq-ffi-jvm-$VERSION.jar"
+fi
+if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then
+    check_notices "$MAVEN_LOCAL/dev/moq/moq-ffi-android/$VERSION/moq-ffi-android-$VERSION.aar"
+fi

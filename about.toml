@@ -298,7 +298,7 @@ license = "BSD-2-Clause"
 files = [
     { path = "/MOQ_ROOT/notices/vendored/openh264/LICENSE", checksum = "060a9189cd98cafa67fa5569c0dd57532e20700d4ac1e707131fd4ae1116bb0c" },
     { path = "upstream/LICENSE", checksum = "dd5c1c9668512530fa5a96e4c29ac4033d70a7eeb0eed7a42fddb6dd794ebdbb" },
-    { path = "/MOQ_ROOT/notices/supplements/openh264-sys2/LICENSE-arm64.txt", checksum = "630f527f3919aefb58eea522828889a41d54b014c93e5cbd1a05e98f1228938d" },
+    { path = "upstream/codec/common/arm64/arm_aarch64_common.h", start = "Copyright (c)  2024, ARM Ltd.", end = "POSSIBILITY OF SUCH DAMAGE.", checksum = "747aaad7b3c37b7134a607b10721705d2edd4939c9f2d6c296c9a59c3805ffa9" },
 ]
 
 [sonora-aec3.clarify]
@@ -528,7 +528,7 @@ files = [
 license = "MIT AND BSD-2-Clause"
 files = [
     { path = "LICENSE-MIT", license = "MIT", checksum = "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd" },
-    { path = "/MOQ_ROOT/notices/supplements/futures-channel/LICENSE-queue.txt", license = "BSD-2-Clause", checksum = "d90b6ff81aa9fd4a983585b512d1d826fc1435d9de26b6473a56cb778717d25a" },
+    { path = "src/mpsc/queue.rs", license = "BSD-2-Clause", start = "Copyright (c) 2010-2011 Dmitry Vyukov", end = "policies, either expressed or implied, of Dmitry Vyukov.", checksum = "8982be7e032ab245da96855a73c509e7e24834e849c398f980ac1e50f0b34186" },
 ]
 
 [kodecs-vaapi.clarify]
@@ -574,8 +574,8 @@ files = [
 license = "ISC"
 files = [
     { path = "LICENSE", checksum = "5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a" },
-    { path = "/MOQ_ROOT/notices/supplements/rustls-webpki/LICENSE-subject-name.txt", checksum = "92848993ece54941d4a39c053fff387fca714b4619475f2839c21f1d447d4999" },
-    { path = "/MOQ_ROOT/notices/supplements/rustls-webpki/LICENSE-crl.txt", checksum = "15ae76c81ac1fef286d0317cf5841836b7647344efc8118e00c40772b2878845" },
+    { path = "src/subject_name/mod.rs", start = "Copyright 2022 Rafael", end = "OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.", checksum = "9fbef21ebbdf736edcdadb087f3fd76620a8fdea779691524edddbbd8d6ef1a5" },
+    { path = "src/crl/mod.rs", start = "Copyright 2023 Daniel McCarney", end = "OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.", checksum = "d68ec5cbcf80ef02f43343b35f2164c0d9fd20e9dee53251fb3315cc975247e6" },
 ]
 
 [tikv-jemalloc-sys.clarify]
