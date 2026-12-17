@@ -1467,7 +1467,7 @@ export class Subscriber {
 		consumer: broadcast.Consumer,
 	) {
 		const id = this.#subscribeNext++;
-		if (wireRanges(request.subscription.ranges ?? [{}]).length === 0) {
+		if (wireRanges(request.subscription?.ranges ?? [{}]).length === 0) {
 			request.reject(new Error(EMPTY_RANGE));
 			return;
 		}
@@ -1523,7 +1523,7 @@ export class Subscriber {
 		state: SubscribeSetup,
 	) {
 		const { valid } = consumed;
-		const { ranges, placed } = wireHeld(request.subscription);
+		const { ranges, placed } = wireHeld(request.subscription ?? {});
 		const msg = this.#subscribeMessage(id, broadcast, consumed, request, rangesPolicy(ranges), ranges, placed);
 
 		console.debug(`subscribe start: id=${id} broadcast=${broadcast} track=${request.name}`);
@@ -1566,7 +1566,7 @@ export class Subscriber {
 			const e = state.revoked ?? (left.signal.aborted ? left.signal.reason : await sessionCause(this.#quic, err));
 			state.cancel.abort(e);
 			valid?.removeEventListener("abort", retire);
-			request.reject(e);
+			hooks.failRequest(request, e);
 			this.#subscribes.delete(id);
 			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${request.name} error=${reason(e)}`);
 			// Close the streams open now, since a write blocked on flow control may never let

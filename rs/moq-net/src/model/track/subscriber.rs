@@ -2730,8 +2730,8 @@ impl Drop for Staged {
 /// [`reject`](Self::reject) to fail them. Dropping it without either rejects with
 /// [`Error::Dropped`].
 ///
-/// Concurrent requests for one name are coalesced, so exactly one of these exists per
-/// name at a time.
+/// Concurrent requests for the same name and copy coalesce. With separate metadata
+/// serving, a name can have one payload and one metadata request at once.
 pub struct Request {
 	pub(super) name: Arc<str>,
 	// The parent broadcast's info, threaded into the [`Producer`] on accept.
@@ -3060,10 +3060,9 @@ impl Request {
 		TrackWeak::new(self.name.clone(), &self.state)
 	}
 
-	/// Whether the request is for the metadata copy, which its handler fills with each
-	/// frame's header alone: a metadata subscription where its session carries one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn meta(&self) -> bool {
+	/// Whether this request is for the metadata copy, which takes frame headers alone.
+	/// See [`broadcast::Producer::serve_meta`].
+	pub fn meta(&self) -> bool {
 		self.state.read().meta
 	}
 }
