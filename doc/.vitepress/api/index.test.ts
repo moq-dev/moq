@@ -199,7 +199,7 @@ export declare class Thing {}
 });
 
 // Rendered at module load, which bun does not time out, so TypeDoc's run never races the test timeout.
-const [hidden, broken] = await Promise.all([
+const [hidden, broken, mistyped] = await Promise.all([
 	settle(
 		render({
 			hidden: {
@@ -226,6 +226,19 @@ export function read(): Value {
 		}),
 	),
 	settle(render({ broken: { files: { "src/index.ts": "/** See {@link Missing}. */\nexport const value = 1;\n" } } })),
+	// An error inside a body, which no rendered declaration shows.
+	settle(
+		render({
+			mistyped: {
+				files: {
+					"src/index.ts":
+						'/** A number. */\nexport function value(): number {\n\tconst one: number = "one";\n\treturn one;\n}\n',
+				},
+			},
+			// A second package, so the workspace renders as one would without the error.
+			other: { files: { "src/index.ts": "/** Another number. */\nexport const other = 2;\n" } },
+		}),
+	),
 ]);
 
 /** Resolve to the error a run rejects with, or undefined when it succeeds. */
@@ -244,4 +257,9 @@ test("an unexported declaration that a public one names fails the run", () => {
 test("a link that does not resolve fails the run", () => {
 	expect(broken).toBeInstanceOf(Error);
 	expect((broken as Error).message).toMatch(/^TypeDoc: 0 errors and \d+ warnings$/);
+});
+
+test("a type error fails the run", () => {
+	expect(mistyped).toBeInstanceOf(Error);
+	expect((mistyped as Error).message).toMatch(/^TypeDoc: [1-9]\d* errors and 0 warnings$/);
 });

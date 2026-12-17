@@ -3,34 +3,37 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { TypeScript as ts } from "typedoc";
 import type { Reference } from "./index";
+import { Sources } from "./sources";
 
 /**
  * Hash every file `generate` reads for `reference` plus each `extra` file or directory, such as
  * the generator and the lockfile, by path relative to `root`, so a checkout anywhere gets the same key.
+ * The files parse into `sources`, where the conversions of any changed packages find them.
  */
-export function fingerprints({ root, packages }: Pick<Reference, "root" | "packages">, extra: string[]) {
+export function fingerprints(
+	{ root, packages }: Pick<Reference, "root" | "packages">,
+	extra: string[],
+	sources = new Sources(),
+) {
 	const keys = new Map<string, string>();
 	root = realpathSync(root);
 	const paths = new Set<string>();
+	// The text each source file parsed from (`null` if absent). The conversions reuse these parses, so
+	// a key hashes the same text even when a file changes on disk during the run.
+	const parsed = new Map<string, string | null>();
 
 	// Build each package's program as TypeDoc does, recording every file TypeScript reads, such as
 	// sources, extended tsconfigs, and the manifests module resolution consults.
-	const host = ts.createCompilerHost({});
-	const parsed = new Map<string, ts.SourceFile | undefined>();
-	const { readFile, getSourceFile } = host;
-	host.readFile = (path) => {
+	const record = (path: string, ...source: [ts.SourceFile?]) => {
 		paths.add(path);
-		return readFile(path);
-	};
-	// Packages share most of their files, so each is parsed once.
-	host.getSourceFile = (path, ...rest) => {
-		paths.add(path);
-		if (!parsed.has(path)) parsed.set(path, getSourceFile(path, ...rest));
-		return parsed.get(path);
+		if (source.length) parsed.set(path, source[0]?.text ?? null);
 	};
 	const configHost: ts.ParseConfigFileHost = {
 		...ts.sys,
-		readFile: host.readFile,
+		readFile: (path) => {
+			record(path);
+			return ts.sys.readFile(path);
+		},
 		onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
 			throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"));
 		},
@@ -47,18 +50,22 @@ export function fingerprints({ root, packages }: Pick<Reference, "root" | "packa
 		}
 		const config = ts.getParsedCommandLineOfConfigFile(join(dir, "tsconfig.json"), undefined, configHost);
 		if (!config) throw new Error(`${dir}/tsconfig.json: unreadable`);
-		ts.createProgram({ rootNames: config.fileNames, options: config.options, host });
+		ts.createProgram({
+			rootNames: config.fileNames,
+			options: config.options,
+			host: sources.host(config.options, record),
+		});
 		const key = createHash("sha256")
 			.update(common)
 			.update(relative(root, dir))
-			.update(digest(root, paths))
+			.update(digest(root, paths, parsed))
 			.digest("hex");
 		keys.set(dir, key);
 	}
 	return keys;
 }
 
-function digest(root: string, paths: Set<string>) {
+function digest(root: string, paths: Set<string>, parsed = new Map<string, string | null>()) {
 	const files = new Map<string, string>();
 	for (const path of paths) {
 		const real = resolved(path);
@@ -66,13 +73,20 @@ function digest(root: string, paths: Set<string>) {
 		// The lockfile covers installed dependencies; lookups above the checkout, such as for a
 		// parent's package.json, differ between checkouts and change nothing they render.
 		if (name.startsWith(`..${sep}`) || name.split(sep).includes("node_modules")) continue;
-		files.set(name, real);
+		files.set(name, path);
 	}
 	const hash = createHash("sha256");
 	for (const name of [...files.keys()].sort()) {
 		const path = files.get(name) as string;
-		const content = statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path) : undefined;
-		hash.update(`${name}\0${content ? createHash("sha256").update(content).digest("hex") : "absent"}\0`);
+		const real = resolved(path);
+		const content = parsed.has(path)
+			? (parsed.get(path) ?? undefined)
+			: statSync(real, { throwIfNoEntry: false })?.isFile()
+				? readFileSync(real)
+				: undefined;
+		hash.update(
+			`${name}\0${content === undefined ? "absent" : createHash("sha256").update(content).digest("hex")}\0`,
+		);
 	}
 	return hash.digest("hex");
 }
