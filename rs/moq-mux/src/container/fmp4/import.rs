@@ -880,7 +880,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			_ => return Ok(false),
 		};
 		let edit = Edit::new(trak, moov.mvhd.timescale)?;
-		config.lang = Some(trak.mdia.mdhd.language.clone());
+		config.lang = super::config::lang(trak);
 		// The picker label is the HandlerBox name; `vlab` is an opaque source identifier.
 		config.label = (!trak.mdia.hdlr.name.is_empty()).then(|| trak.mdia.hdlr.name.clone());
 		let wire = crate::catalog::hang::Wire::new(&config.container, crate::container::Kind::Data)?;
@@ -966,7 +966,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
 		let container = self.container(trak, moov)?;
-		let mut config = super::config::audio(super::config::sample_entry(trak)?, container)?;
+		let mut config = super::config::audio(trak, container)?;
 		config.lang = self.audio_lang.clone().or(config.lang);
 		config.label = self.audio_label.clone().or(config.label);
 		Ok(config)

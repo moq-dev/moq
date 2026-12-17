@@ -14339,6 +14339,26 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
+      "isolang" = rec {
+        crateName = "isolang";
+        version = "2.4.0";
+        edition = "2021";
+        sha256 = "0g0c06rc60bb7mlj8sjq1jcawdvfgyd8n2a9hlc5a33nfy6d8l7y";
+        authors = [
+          "Sebastian Humenda <shumenda@gmx.de>"
+        ];
+        dependencies = [
+          {
+            name = "phf";
+            packageId = "phf 0.11.3";
+          }
+        ];
+        features = {
+          "async-graphql" = [ "dep:async-graphql" ];
+          "default" = [ "english_names" ];
+          "serde" = [ "dep:serde" ];
+        };
+      };
       "itertools 0.13.0" = rec {
         crateName = "itertools";
         version = "0.13.0";
@@ -20163,6 +20183,11 @@ rec {
           {
             name = "hang";
             packageId = "hang";
+          }
+          {
+            name = "isolang";
+            packageId = "isolang";
+            usesDefaultFeatures = false;
           }
           {
             name = "kio";
@@ -40398,7 +40423,39 @@ rec {
           "std"
         ];
       };
-      "phf" = rec {
+      "phf 0.11.3" = rec {
+        crateName = "phf";
+        version = "0.11.3";
+        edition = "2021";
+        sha256 = "0y6hxp1d48rx2434wgi5g8j1pr8s5jja29ha2b65435fh057imhz";
+        authors = [
+          "Steven Fackler <sfackler@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "phf_shared";
+            packageId = "phf_shared 0.11.3";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "macros" = [ "phf_macros" ];
+          "phf_macros" = [ "dep:phf_macros" ];
+          "serde" = [ "dep:serde" ];
+          "std" = [ "phf_shared/std" ];
+          "uncased" = [ "phf_shared/uncased" ];
+          "unicase" = [
+            "phf_macros?/unicase"
+            "phf_shared/unicase"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "std"
+        ];
+      };
+      "phf 0.14.0" = rec {
         crateName = "phf";
         version = "0.14.0";
         edition = "2024";
@@ -40409,7 +40466,7 @@ rec {
         dependencies = [
           {
             name = "phf_shared";
-            packageId = "phf_shared";
+            packageId = "phf_shared 0.14.0";
             usesDefaultFeatures = false;
           }
           {
@@ -40446,7 +40503,28 @@ rec {
           "std"
         ];
       };
-      "phf_shared" = rec {
+      "phf_shared 0.11.3" = rec {
+        crateName = "phf_shared";
+        version = "0.11.3";
+        edition = "2021";
+        sha256 = "1rallyvh28jqd9i916gk5gk2igdmzlgvv5q0l3xbf3m6y8pbrsk7";
+        authors = [
+          "Steven Fackler <sfackler@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "siphasher";
+            packageId = "siphasher";
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "uncased" = [ "dep:uncased" ];
+          "unicase" = [ "dep:unicase" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "phf_shared 0.14.0" = rec {
         crateName = "phf_shared";
         version = "0.14.0";
         edition = "2024";
@@ -46175,7 +46253,7 @@ rec {
           }
           {
             name = "phf";
-            packageId = "phf";
+            packageId = "phf 0.14.0";
           }
           {
             name = "pin-project-lite";

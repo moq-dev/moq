@@ -190,9 +190,14 @@ fn h265(in_band: bool, hvcc: &mp4_atom::Hvcc, visual: &mp4_atom::Visual, contain
 	Ok(config)
 }
 
-/// The catalog entry an audio sample entry describes, wrapped in `container`.
-pub(crate) fn audio(codec: &mp4_atom::Codec, container: Container) -> Result<AudioConfig> {
-	let config = match codec {
+/// The BCP-47 language of `trak`, from its `mdhd`.
+pub(crate) fn lang(trak: &mp4_atom::Trak) -> Option<String> {
+	crate::container::lang::iso639(trak.mdia.mdhd.language.as_bytes())
+}
+
+/// The catalog entry an audio track describes, wrapped in `container`.
+pub(crate) fn audio(trak: &mp4_atom::Trak, container: Container) -> Result<AudioConfig> {
+	let mut config = match sample_entry(trak)? {
 		mp4_atom::Codec::Mp4a(mp4a) => {
 			let desc = &mp4a.esds.es_desc.dec_config;
 
@@ -276,6 +281,7 @@ pub(crate) fn audio(codec: &mp4_atom::Codec, container: Container) -> Result<Aud
 		mp4_atom::Codec::Unknown(unknown, _) => return Err(Error::UnknownCodec(unknown.to_string()).into()),
 		unsupported => return Err(Error::unsupported_codec(unsupported).into()),
 	};
+	config.lang = lang(trak);
 
 	Ok(config)
 }

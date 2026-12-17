@@ -641,6 +641,38 @@ fn audio_metadata_overrides() {
 	}
 }
 
+/// The audio `mdhd` language publishes as a BCP-47 tag, under any caller override.
+#[test]
+fn audio_lang_from_mdhd() {
+	let _clock = crate::clock::mock();
+	let (init, ..) = bbb_init();
+	let (ftyp, mut moov) = decode_init(&init);
+	for (mdhd, lang, published) in [
+		("ger", None, Some("de")),
+		("yue", None, Some("yue")),
+		("und", None, None),
+		("ger", Some("es"), Some("es")),
+	] {
+		for trak in &mut moov.trak {
+			trak.mdia.mdhd.language = mdhd.into();
+		}
+		let mut init = Vec::new();
+		ftyp.encode(&mut init).unwrap();
+		moov.encode(&mut init).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+		if let Some(lang) = lang {
+			import = import.with_audio_lang(lang);
+		}
+		import.decode(&init).unwrap();
+		let snapshot = catalog.snapshot();
+		let audio = snapshot.audio.renditions.values().next().unwrap();
+		assert_eq!(audio.lang.as_deref(), published, "{mdhd} under {lang:?}");
+	}
+}
+
 #[test]
 fn test_bbb_catalog() {
 	let data = include_bytes!("test_data/bbb.mp4");
@@ -3510,7 +3542,7 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 	let snapshot = catalog.snapshot();
 	assert_eq!(snapshot.text.renditions.len(), 1);
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
-	assert_eq!(config.lang.as_deref(), Some("eng"));
+	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(
 		config.label.as_deref(),
 		Some("English captions"),
@@ -3873,7 +3905,7 @@ async fn ttml_samples_become_timed_text_with_source_metadata() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let (config, frame) = imported_ttml(catalog.timebase(), broadcast, &catalog, &consumer).await;
 	assert_eq!(config.format, hang::catalog::TextFormat::Ttml);
-	assert_eq!(config.lang.as_deref(), Some("eng"));
+	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(config.label.as_deref(), Some("English captions"));
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_000);
 	assert_eq!(
