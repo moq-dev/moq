@@ -30,18 +30,25 @@ plus joining `FETCH` on `moq-transport-18`. Seeds 1–40 passed on all three ver
 over simulated raw QUIC and WebTransport. WebTransport seed 1 also passed on the
 [original merge-group tree](https://github.com/moq-dev/moq/commit/d7cbb281a844d91adb62e3f0f2c94fadab99447c).
 
-The draft's `ts_passthrough_joins_an_idle_group_over_a_slower_upstream`
-exercises the same lead and catalog through a simulated WebTransport relay.
-With 60 ms upstream and 1 ms downstream one-way, the draft-18 viewer's
-joining FETCH reached the relay before the publisher received the relay's
-joining FETCH. Both hops reported group 1203673472, object 109491. This
-ordering passed. Lite-06 and lite-07 also delivered a group.
+A simulated WebTransport relay with 60 ms upstream and 1 ms downstream one-way
+let the draft-18 viewer's joining FETCH reach the relay before the publisher
+received the relay's joining FETCH. Both hops reported the same largest group
+and object, and the group arrived. Lite-06 and lite-07 also delivered it.
+Sweeping downstream latency from 1 to 64 ms with a rate-limited upstream,
+packet reordering, kio's lost-wakeup probe, randomized task order, burst
+delivery and finite queues also passed. That harness was dropped because it
+never failed.
 
-In exploratory runs, sweeping downstream latency from 1 to 64 ms with
-a rate-limited upstream and packet reordering passed on all three versions,
-including with kio's lost-wakeup probe and randomized task order. A separate
-sweep with burst delivery and finite queues also passed. The simulator
-case still needs a failing schedule before it can serve as a regression test.
+Every simulated relay used `Pool::unbounded()`. The loopback test's relay runs
+the default 10% headroom governor, which can shrink the pool to about zero on a
+runner with little available memory. Forcing `cache.capacity = "0"` with
+`cache.headroom = "none"` in the loopback test fails on `moq-lite-06` every run,
+but later than #10788. The first group arrives, then stalls after 7 frames while
+the relay re-subscribes upstream every ~8 ms without bound. That bug is
+[#12211](https://github.com/moq-dev/moq/issues/12211). Rerun this test with
+zero capacity once it is fixed. If the first-group stall still does not
+reproduce, recording the relay pool's used bytes and target in the timeout
+message would show whether memory pressure was involved in a recurrence.
 
 Public API: none. Wire: none.
 
