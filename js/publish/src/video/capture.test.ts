@@ -3,7 +3,6 @@ import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Order } from "../order.ts";
 import type { StreamTrack } from "./types.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
@@ -530,7 +529,7 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 
@@ -644,7 +643,7 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 

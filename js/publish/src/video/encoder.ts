@@ -5,7 +5,6 @@ import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
-import { Estimator, type Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
@@ -227,9 +226,6 @@ export class Encoder {
 		display?: { width: number; height: number; scale?: number };
 	};
 	#signals = new Effect();
-	#estimator = new Estimator();
-	// The estimator's delay, republished whenever it rises.
-	#estimate = new Signal<Estimator["estimate"]>({});
 	// What this rendition keeps for the current network broadcast's track: its ceiling, maxima, last
 	// config, and failure. A network broadcast keeps a rendition's track when it re-registers, so
 	// returning to one continues them, while a new one starts its own.
@@ -383,7 +379,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition.track, broadcast.order, broadcast.out.join, effect);
+			this.#encode(rendition.track, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -417,7 +413,6 @@ export class Encoder {
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
 	#encode(
 		tracks: Getter<Moq.Track.Producer | undefined>,
-		order: Order,
 		join: Getter<Duration | undefined>,
 		effect: Effect,
 	): void {
@@ -496,9 +491,6 @@ export class Encoder {
 					producer.encode(frame, Duration.micros(frame.timestamp), key);
 					// Including a keyframe the encoder placed on its own, which opened a group too.
 					if (key) answer();
-					if (!tearingDown && this.#estimator.write(frame.timestamp, order, key)) {
-						this.#estimate.set({ ...this.#estimator.estimate });
-					}
 				},
 				error: (err: Error) => {
 					// The black keyframe is cosmetic; failing it must not end the track the broadcast owns.
@@ -655,8 +647,6 @@ export class Encoder {
 			// and shows black instead of a frozen picture.
 			await new Promise((resolve) => effect.abort.addEventListener("abort", resolve, { once: true }));
 			tearingDown = true;
-			// A cosmetic flush must not hold sibling renditions to our stale delay.
-			order.leave(this.#estimator);
 			try {
 				const config = configured;
 				if (
@@ -716,14 +706,13 @@ export class Encoder {
 	// stays disabled after re-enabling until the reopened capture resolves, so an unmute is one field
 	// changing too.
 	#runCatalog(effect: Effect): void {
-		const estimate = effect.get(this.#estimate);
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
 		const slot = this.#current(effect);
 		if (!enabled) this.#paused = true;
 		const live = enabled ? effect.get(this.#live) : undefined;
 		if (!live) {
 			const last = this.#paused ? slot.last : undefined;
-			effect.set(this.#out.catalog, last && { ...last, ...estimate, enabled: false });
+			effect.set(this.#out.catalog, last && { ...last, enabled: false });
 			return;
 		}
 		this.#paused = false;
@@ -743,7 +732,6 @@ export class Encoder {
 			// Realtime WebCodecs encoders emit no B-frames; the output callback refuses one that does.
 			reorder: Catalog.u8(0),
 			container: { kind: "legacy" } as const,
-			...estimate,
 		};
 
 		slot.last = catalog;

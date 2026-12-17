@@ -206,8 +206,6 @@ impl<T: Serialize> Snapshot<T> {
 
 	/// Wait for a joiner to want a fresh group, then restate the value in one; see
 	/// [`moq_json::snapshot::Producer::poll_refresh`].
-	///
-	/// A restatement is not a new value, so it measures neither `jitter` nor `delay`.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<crate::Result<()>> {
 		self.inner.poll_refresh(waiter).map_err(Into::into)
@@ -215,13 +213,10 @@ impl<T: Serialize> Snapshot<T> {
 
 	/// Publish a new value at `timestamp` on the broadcast clock, superseding the previous one.
 	///
-	/// The value is written at that timestamp and measures the entry's `jitter` and `delay`; one
-	/// ahead of now measures as zero delay. An unchanged value writes nothing and measures nothing.
+	/// An unchanged value writes nothing.
 	pub fn update(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
-		match self.inner.update(value, timestamp)? {
-			Some(size) => self.listing.record(size, Some(timestamp)),
-			None => Ok(()),
-		}
+		self.inner.update(value, timestamp)?;
+		Ok(())
 	}
 
 	/// Finish the track and retire its catalog entry.
@@ -290,34 +285,25 @@ impl<T: Serialize> Stream<T> {
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
 	/// [`moq_net::StreamError::FrameTooLarge`] or [`moq_net::StreamError::TimestampMismatch`]
-	/// leaves both intact, since nothing was written. A catalog
-	/// error publishing the measured bitrate is returned after the record was written, so the track
-	/// stays open and a retry would duplicate it.
+	/// leaves both intact, since nothing was written.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
-		let size = match self.inner.append(value, timestamp) {
-			Ok(size) => size,
+		match self.inner.append(value, timestamp) {
+			Ok(_) => Ok(()),
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
 				err @ moq_json::Error::Net(
 					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
 					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
 				),
-			) => {
-				return Err(err.into());
-			}
+			) => Err(err.into()),
 			Err(err) => {
 				// The inner producer has already ended the track. Dropping the listing retires the
 				// catalog entry: waiting for the handle to drop would keep advertising a track that
 				// can no longer accept records, so a consumer discovering it now would subscribe to
 				// an already-ended log.
 				self.listing = None;
-				return Err(err.into());
+				Err(err.into())
 			}
-		};
-
-		match &mut self.listing {
-			Some(listing) => listing.record(size, Some(timestamp)),
-			None => Ok(()),
 		}
 	}
 
@@ -764,66 +750,34 @@ mod test {
 		assert_eq!(catalog.snapshot().json.tracks.get("chat"), Some(&existing));
 	}
 
-	/// Writes fill an absent bitrate; one the publisher supplied is left alone.
-	#[test]
-	fn writes_fill_an_absent_bitrate() {
-		let _clock = crate::clock::mock();
+	/// Writes leave the entry as declared: an absent bitrate stays absent, a supplied one stays.
+	#[tokio::test(start_paused = true)]
+	async fn writes_keep_the_declared_entry() {
 		let (mut broadcast, catalog) = catalog();
 		let mut gps = catalog
 			.json_stream::<Value>(track(&mut broadcast, "gps"), Config::default())
 			.unwrap();
-		let mut supplied = JsonConfig::new(Mode::Stream);
+		let mut supplied = JsonConfig::new(Mode::Snapshot);
 		supplied.bitrate = Some(4_200);
 		let mut status = catalog
 			.json_snapshot::<Value>(track(&mut broadcast, "status"), supplied)
 			.unwrap();
+		let declared = catalog.snapshot();
 
-		// 40ms records of 500 bytes: 100 kbps, over more than the bitrate window.
-		for i in 0..60u64 {
-			let now = moq_net::Timestamp::from_micros(i * 40_000).unwrap();
-			gps.listing.as_mut().unwrap().record_at(now, 500, None).unwrap();
-			status.listing.record_at(now, 500, None).unwrap();
-		}
-
-		assert_eq!(entry(&catalog, "gps").bitrate, Some(100_000));
-		assert_eq!(entry(&catalog, "status").bitrate, Some(4_200));
-		assert_eq!(entry(&catalog, "gps").jitter, None, "write spacing is not jitter");
-	}
-
-	/// An unchanged snapshot value writes no frame, so its capture time must not measure a write
-	/// that never happened. Delay is measured over a second of writes, so each half runs longer.
-	#[tokio::test(start_paused = true)]
-	async fn an_unchanged_snapshot_measures_nothing() {
-		let (mut broadcast, catalog) = catalog();
-		let mut gps = catalog
-			.json_stream::<Value>(track(&mut broadcast, "gps"), Config::default())
-			.unwrap();
-		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
-			.unwrap();
+		// 40ms records over more than a measurement window, status a second behind gps.
 		let second = moq_net::Timestamp::from_micros(1_000_000).unwrap();
-		let value = serde_json::json!({ "armed": true });
-		status.update(&value, catalog.clock().now()).unwrap();
-
-		// The same value again, captured a second behind gps: nothing is written.
-		for _ in 0..60 {
-			tokio::time::advance(std::time::Duration::from_millis(40)).await;
-			let now = catalog.clock().now();
-			gps.append(&serde_json::json!({ "lat": 0 }), now).unwrap();
-			status.update(&value, now.checked_sub(second).unwrap()).unwrap();
-		}
-		assert_eq!(entry(&catalog, "status").delay, None);
-
-		// The same stale captures on changing values are written behind gps.
 		for i in 0..60 {
 			tokio::time::advance(std::time::Duration::from_millis(40)).await;
 			let now = catalog.clock().now();
-			gps.append(&serde_json::json!({ "lat": 0 }), now).unwrap();
-			let changed = serde_json::json!({ "armed": i % 2 == 0 });
-			status.update(&changed, now.checked_sub(second).unwrap()).unwrap();
+			gps.append(&serde_json::json!({ "lat": i }), now).unwrap();
+			status
+				.update(&serde_json::json!({ "armed": i % 2 == 0 }), now.checked_sub(second).unwrap())
+				.unwrap();
 		}
-		let delay = entry(&catalog, "status").delay.expect("a capture behind gps is delay");
-		assert!(delay >= std::time::Duration::from_secs(1), "{delay:?}");
+
+		assert_eq!(catalog.snapshot(), declared, "writes changed the catalog");
+		assert_eq!(entry(&catalog, "gps").bitrate, None);
+		assert_eq!(entry(&catalog, "status").bitrate, Some(4_200));
 	}
 
 	/// The catalog is the only thing that announces a data track, so walking it is the discovery

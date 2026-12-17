@@ -9,7 +9,6 @@ import { Effect, Signal } from "@moq/signals";
 import { Distributor } from "@moq/video";
 import { Broadcast } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
-import { Estimator, Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { type Config, Encoder } from "./encoder.ts";
 
@@ -223,7 +222,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 			track.close();
 		},
 	};
-	const broadcast = { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } };
+	const broadcast = { video: () => rendition, out: { join: new Signal(undefined) } };
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: {
@@ -276,7 +275,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -341,7 +340,7 @@ test("a bandwidth estimate updates the bitrate without blanking the config or re
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -421,7 +420,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 		const encoder = new Encoder("video", {
 			enabled: true,
-			broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+			broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 			capture: capture as never,
 			bandwidth,
 		});
@@ -626,7 +625,7 @@ test("every published config fits a probe for its own codec", async () => {
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1102,10 +1101,9 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(fanout) },
 	};
 	const enabled = new Signal(true);
-	const order = new Order();
 	const encoder = new Encoder("video", {
 		enabled,
-		broadcast: { video: () => rendition, order, out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -1127,8 +1125,6 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 			{ timestamp: 66_000 + 33_333, keyFrame: true, black: true },
 		]);
 		expect(encoder.out.active.peek()).toBe(false);
-		// The black keyframe is written during teardown, which must not seat the stopped rendition again.
-		expect(new Estimator().write(0, order, true)).toBe(false);
 
 		// Muting releases the capture; the rendition keeps advertising what it last published.
 		source.set(undefined);
@@ -1276,7 +1272,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1470,10 +1466,8 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			join: new Signal(undefined),
 			close: () => {},
 		};
-		const order = new Order();
 		const broadcast = new Signal<Broadcast | undefined>({
 			video: () => rendition,
-			order,
 			out: { join: new Signal(undefined) },
 		} as never);
 		const encoder = new Encoder("video", {
@@ -1483,7 +1477,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 		});
 		const pending = Promise.withResolvers<void>();
 		const closed = spyOn(RecordingVideoEncoder.prototype, "close");
-		const leave = spyOn(order, "leave");
 		let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
 		try {
 			await settle();
@@ -1492,8 +1485,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			enabled.set(false);
 			await settle();
 			expect(flush).toHaveBeenCalledTimes(1);
-			// Muting releases sibling catalog delay even while the cosmetic flush is pending.
-			expect(leave).toHaveBeenCalled();
 			const before = closed.mock.calls.length;
 			enabled.set(false, true);
 			await settle();
@@ -1506,7 +1497,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			else enabled.set(true);
 			await settle();
 			expect(closed.mock.calls.length).toBeGreaterThan(before);
-			expect(leave).toHaveBeenCalled();
 			if (stop === "resume") {
 				await recording.send(300);
 				expect(recording.keys).toContain(300);
@@ -1517,7 +1507,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			track.close();
 			flush?.mockRestore();
 			closed.mockRestore();
-			leave.mockRestore();
 			pending.resolve();
 			await settle();
 		}
@@ -1548,7 +1537,7 @@ async function recordKeyframes(
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: recording.capture as never,
 	});
 
@@ -2090,7 +2079,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 	const send = async (millis: number) => {
@@ -2167,7 +2156,7 @@ test("the catalog bitrate and frame rate only rise", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -2218,7 +2207,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 			join: new Signal(undefined),
 			close: () => {},
 		});
-		return { video: rendition, order: new Order(), out: { join: new Signal(undefined) } };
+		return { video: rendition, out: { join: new Signal(undefined) } };
 	};
 	const first = fake();
 	const broadcast = new Signal<unknown>(first);

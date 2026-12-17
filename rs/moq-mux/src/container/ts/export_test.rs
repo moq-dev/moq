@@ -13253,11 +13253,6 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 			}
 		}
 	}
-	// With no delay to send it ahead, AAC still finds room in each slot it decodes in. Frames
-	// that arrive after their decode time drop, but none misses a deadline once scheduled.
-	let data = include_bytes!("test_data/ffmpeg_aac.ts");
-	let (ts, _dropped) = paced_export(data, Rate::Wait, Duration::ZERO).await;
-	assert!(Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET);
 }
 
 /// The input and output PES cadences drift across each other. At short delays even

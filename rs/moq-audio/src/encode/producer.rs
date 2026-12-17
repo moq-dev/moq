@@ -531,8 +531,12 @@ impl Producer {
 		let encoder = &mut self.encoder;
 		let previous = encoder.bitrate();
 		encoder.set_bitrate(bitrate)?;
-		// Advertise the configured target in place, so encoded-byte estimates cannot replace it.
-		if let Err(err) = self.track.live()?.set_bitrate(encoder.bitrate().as_bps()) {
+		// Advertise the configured target in place.
+		let advertised = self.track.live()?.modify().and_then(|mut config| {
+			config.bitrate = Some(encoder.bitrate().as_bps());
+			config.commit()
+		});
+		if let Err(err) = advertised {
 			// Keep the encoder on what the catalog still advertises. It accepted that rate before,
 			// so the publish error is the one to report.
 			let _ = encoder.set_bitrate(previous);

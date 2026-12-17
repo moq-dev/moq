@@ -7,8 +7,8 @@ use super::hang::{Catalog, CatalogExt};
 
 /// A catalog config that can be published as a named rendition.
 ///
-/// Implement it on your own config type to get the full catalog lifecycle: reservation gating,
-/// removal on drop, and optional jitter/bitrate detection. [`VideoConfig`](hang::catalog::VideoConfig)
+/// Implement it on your own config type to get the full catalog lifecycle: reservation gating and
+/// removal on drop. [`VideoConfig`](hang::catalog::VideoConfig)
 /// and [`AudioConfig`](hang::catalog::AudioConfig) implement it for every extension; a custom
 /// config implements it for the one [`CatalogExt`] that holds it. Publish a media track under it
 /// with [`Reserved::track`], or a data track with [`Producer::json_stream`] and the like when it
@@ -51,10 +51,7 @@ use super::hang::{Catalog, CatalogExt};
 ///         catalog.ext.mavlink.remove(name);
 ///     }
 ///
-///     // Opt into detection through the embedded config.
-///     fn detects() -> bool {
-///         true
-///     }
+///     // Keeps an explicit jitter or delay from being lowered.
 ///     fn estimate(&self) -> Estimate {
 ///         Estimate::default()
 ///             .with_bitrate(self.config.bitrate)
@@ -89,9 +86,11 @@ use super::hang::{Catalog, CatalogExt};
 /// custom config fights the media pipeline for those sections; stay in your own.
 ///
 /// [`Reserved::track`] and [`Producer::track`](super::Producer::track) enroll the track in the
-/// broadcast timeline, measure it, and keep its estimate current automatically.
+/// broadcast timeline. Its estimate fields are static: what the config declares is published as is.
 pub trait RenditionConfig<E: CatalogExt>: Published {
-	/// Whether container or data-track writes should update this config's estimate fields.
+	/// Formerly whether writes updated this config's estimate fields. Writes no longer do, so this is
+	/// never read.
+	#[deprecated(note = "the catalog no longer measures estimates; declare them on the config")]
 	fn detects() -> bool {
 		false
 	}
@@ -105,7 +104,8 @@ pub trait RenditionConfig<E: CatalogExt>: Published {
 	/// Remove the config stored under `name`.
 	fn remove(catalog: &mut Catalog<E>, name: &str);
 
-	/// The config's current [`Estimate`] fields. Defaults to none, disabling detection.
+	/// The config's current [`Estimate`] fields, whose `jitter` and `delay` an edit may not lower.
+	/// Defaults to none.
 	fn estimate(&self) -> Estimate {
 		Estimate::default()
 	}
@@ -152,9 +152,6 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 		catalog.json.tracks.remove(name);
 	}
 
-	fn detects() -> bool {
-		true
-	}
 	fn estimate(&self) -> Estimate {
 		Estimate::default()
 			.with_jitter(self.jitter)
@@ -179,9 +176,6 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::BinaryConfig {
 		catalog.binary.tracks.remove(name);
 	}
 
-	fn detects() -> bool {
-		true
-	}
 	fn estimate(&self) -> Estimate {
 		Estimate::default()
 			.with_jitter(self.jitter)
@@ -201,8 +195,8 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::BinaryConfig {
 /// dimensions from an SPS, ...) always wins, so a detected change just updates the catalog. A
 /// [`codec`](Self::codec) alone is enough to publish the catalog before the first keyframe (the
 /// decoder config then arrives in band). Use it for fields the stream can't reveal (bitrate) or to
-/// skip that wait. The MSF catalog declares only hinted estimates (`bitrate`, `framerate`, `jitter`,
-/// `delay`), never measured ones, so an MSF track carries only those set here.
+/// skip that wait. The catalog measures no estimates (`bitrate`, `framerate`, `jitter`, `delay`) at
+/// runtime, so a track carries only those the stream or this hint declares.
 ///
 /// Video importers take one because they build the [`VideoConfig`](hang::catalog::VideoConfig)
 /// themselves, out of the bitstream, so the caller never holds the config to set these on. An audio
@@ -323,9 +317,6 @@ impl VideoHint {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
-	fn detects() -> bool {
-		true
-	}
 
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.video.renditions.insert(name.to_string(), self);
@@ -353,9 +344,6 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
-	fn detects() -> bool {
-		true
-	}
 
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.audio.renditions.insert(name.to_string(), self);
@@ -399,21 +387,6 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::TextConfig {
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
 		self.delay = estimate.delay;
-	}
-}
-
-/// How far short of a whole frame duration a value still counts as reaching it, as a fraction of the
-/// period: a reorder of exactly one frame must not miss its step to rounding in the frame duration.
-const STEP_SLACK: u32 = 100;
-
-/// `measured` if it reaches a whole `period` beyond the one `published` sits in, else `published`.
-fn quantize(published: Option<Duration>, measured: Option<Duration>, period: Duration) -> Option<Duration> {
-	let step =
-		|value: Option<Duration>| value.map_or(0, |value| (value + period / STEP_SLACK).as_nanos() / period.as_nanos());
-	if step(measured) > step(published) {
-		measured
-	} else {
-		published
 	}
 }
 
@@ -619,14 +592,6 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	/// Whether a config has been published, so a lazily-configured importer (e.g. H.264 before its
 	/// SPS) holds the handle without a catalog entry, and drops without a spurious removal.
 	present: bool,
-	/// The fields the config carried at [`set`](Self::set): authoritative, never overwritten by
-	/// detection. Whatever is absent here is what detection fills, and stays absent from MSF.
-	supplied: Estimate,
-	/// The last estimate handed to [`estimate`](Self::estimate), kept so a config set afterwards
-	/// starts from whatever was already measured.
-	detected: Estimate,
-	/// The last estimate written to the config, so an unchanged one doesn't republish the catalog.
-	published: Option<Estimate>,
 	_config: PhantomData<fn() -> C>,
 }
 
@@ -667,9 +632,6 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			gate,
 			name,
 			present: false,
-			supplied: Estimate::default(),
-			detected: Estimate::default(),
-			published: None,
 			_config: PhantomData,
 		})
 	}
@@ -684,11 +646,6 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		self.catalog.estimator()
 	}
 
-	/// The broadcast clock the catalog stamps its tracks on, read without fixing it.
-	pub(crate) fn clock(&self) -> crate::Clock {
-		self.catalog.current_clock()
-	}
-
 	/// Resolve a timestamp on the broadcast's shared clock (see [`Producer::timestamp`]).
 	pub fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
 		self.catalog.timestamp(hint)
@@ -696,118 +653,27 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 
 	/// Validate and publish the rendition, fulfilling its reservation only after the edit succeeds.
 	///
-	/// Whatever [`Estimate`] fields `config` already carries are authoritative and left alone; the
-	/// rest are filled by [`estimate`](Self::estimate), seeded with anything already measured before
-	/// the rendition existed (a dirty start or a B-frame reorder). Only the authoritative ones reach
-	/// the MSF catalog. A caller who wants to pre-empt detection sets the field on the config, or (for
-	/// a config an importer builds out of the bitstream) hands the importer a hint like [`VideoHint`].
-	/// Unset jitter and delay keep the published floor across reconfiguration.
+	/// The config's [`Estimate`] fields are published as given: nothing measured replaces them. A
+	/// caller declares them on the config, or (for a config an importer builds out of the bitstream)
+	/// hands the importer a hint like [`VideoHint`]. Unset jitter and delay keep the published floor
+	/// across reconfiguration.
 	pub(crate) fn set(&mut self, mut config: C) -> crate::Result<()> {
-		let supplied = config.estimate();
-		let mut resolved = Self::resolved(&supplied, &self.detected);
+		let mut estimate = config.estimate();
 		if self.present {
 			let published = self.config()?.estimate();
-			if supplied.jitter.is_none() {
-				resolved.jitter = resolved.jitter.max(published.jitter);
-			}
-			if supplied.delay.is_none() {
-				resolved.delay = resolved.delay.max(published.delay);
-			}
-			Self::check_decrease(&published, &resolved)?;
+			estimate.jitter = estimate.jitter.or(published.jitter);
+			estimate.delay = estimate.delay.or(published.delay);
+			Self::check_decrease(&published, &estimate)?;
 		}
-		config.set_estimate(resolved.clone());
+		config.set_estimate(estimate);
 		{
 			let mut guard = self.catalog.edit()?;
 			write(&mut guard, &self.name, config)?;
 			self.present = true;
 			guard.list::<C>(&self.name);
-			if C::detects() {
-				guard.hint::<C>(&self.name, supplied.clone());
-			}
 			guard.commit()?;
 		}
-		self.supplied = supplied;
-		self.published = Some(resolved);
 		self.gate = None;
-		Ok(())
-	}
-
-	/// The supplied fields, with anything absent filled from what was detected.
-	fn resolved(supplied: &Estimate, detected: &Estimate) -> Estimate {
-		let mut estimate = supplied.clone();
-		if estimate.jitter.is_none() {
-			estimate.jitter = detected.jitter;
-		}
-		if estimate.bitrate.is_none() {
-			estimate.bitrate = detected.bitrate;
-		}
-		if estimate.delay.is_none() {
-			estimate.delay = detected.delay;
-		}
-		if estimate.framerate.is_none() {
-			estimate.framerate = detected.framerate;
-		}
-		estimate
-	}
-
-	/// Publish a measured [`Estimate`], filling only the fields the config didn't supply at
-	/// [`set`](Self::set).
-	///
-	/// Mint the reading from an [`Estimator`](super::Estimator), usually the one owned by a
-	/// [`container::Producer`](crate::container::Producer). Call it after every write: an estimate
-	/// that resolves to what the catalog already carries doesn't republish it. A `jitter` or `delay`
-	/// rise republishes only once it reaches the next whole frame duration above the published value,
-	/// and then at most once a second (see [`Guard::commit_estimate`](super::Guard::commit_estimate)),
-	/// going out on a later call.
-	///
-	/// Calling this before [`set`](Self::set) is not wasted: the measurement is remembered and seeds
-	/// the config once it lands.
-	pub(crate) fn estimate(&mut self, reading: impl Into<super::Reading>) -> crate::Result<()> {
-		let super::Reading { estimate, period, .. } = reading.into();
-		if !C::detects() {
-			return Ok(());
-		}
-		if !self.present {
-			self.detected = estimate;
-			return Ok(());
-		}
-		let mut resolved = Self::resolved(&self.supplied, &estimate);
-		// A measurement never lowers the published jitter or delay, including one raised through
-		// `modify`.
-		let mut config = self.config()?;
-		let published = config.estimate();
-		resolved.jitter = resolved.jitter.max(published.jitter);
-		resolved.delay = resolved.delay.max(published.delay);
-		// Measurement creeps up as the encoder's latency does, a step per frame at worst; only a whole
-		// frame's rise is worth a republish. Until a period is known the throttle alone paces it.
-		let period = resolved
-			.framerate
-			.filter(|framerate| *framerate > 0.0)
-			.and_then(|framerate| Duration::try_from_secs_f64(framerate.recip()).ok())
-			.or(period)
-			.filter(|period| !period.is_zero());
-		if let Some(period) = period {
-			resolved.jitter = quantize(published.jitter, resolved.jitter, period);
-			resolved.delay = quantize(published.delay, resolved.delay, period);
-		}
-		self.detected = estimate;
-		if self.published.as_ref() == Some(&resolved) {
-			// Still an observation: it releases a rise held back until its window ended. A closed
-			// catalog has nothing left to release.
-			if let Ok(guard) = self.catalog.edit() {
-				guard.commit_estimate(true)?;
-			}
-			return Ok(());
-		}
-
-		// Bitrate and framerate are already measured over a second of media, so they never churn;
-		// only jitter and delay climb a step per frame.
-		let throttled = self.published.as_ref().is_some_and(|published| {
-			published.bitrate == resolved.bitrate && published.framerate == resolved.framerate
-		});
-		config.set_estimate(resolved.clone());
-		self.stage(config)?.commit_estimate(throttled)?;
-		self.published = Some(resolved);
 		Ok(())
 	}
 
@@ -840,23 +706,13 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		self.stage(config)?.commit()
 	}
 
-	/// Advertise `bitrate` as a supplied value that measurement no longer replaces, leaving every
-	/// other field, measured or not, as published.
+	/// Advertise `bitrate`, leaving every other field as published.
 	pub(crate) fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		let mut config = self.config()?;
 		let mut estimate = config.estimate();
 		estimate.bitrate = Some(bitrate);
 		config.set_estimate(estimate);
-		let mut supplied = self.supplied.clone();
-		supplied.bitrate = Some(bitrate);
-		let name = self.name.clone();
-		let mut guard = self.stage(config)?;
-		if C::detects() {
-			guard.hint::<C>(&name, supplied.clone());
-		}
-		guard.commit()?;
-		self.supplied = supplied;
-		Ok(())
+		self.replace(config)
 	}
 
 	/// Write `config` into the catalog and publish it as a dropped catalog [`Guard`](super::Guard)
@@ -880,7 +736,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 }
 
 // Manual so a config that isn't `Debug` doesn't cost the handle its own, and because the interesting
-// state is the name and whether it has published yet, not the estimate bookkeeping.
+// state is the name and whether it has published yet.
 impl<E: CatalogExt, C: RenditionConfig<E>> std::fmt::Debug for Rendition<E, C> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Rendition")
@@ -1053,20 +909,6 @@ mod tests {
 			catalog.snapshot().video.renditions["v"].jitter,
 			Some(Duration::from_millis(100))
 		);
-
-		let (_broadcast, catalog, mut detected) = video_track();
-		detected.set(config(None, None)).unwrap();
-		detected
-			.estimate(Estimate::default().with_jitter(Duration::from_millis(100)))
-			.unwrap();
-		// A lower measurement holds the published value rather than failing the write path.
-		detected
-			.estimate(Estimate::default().with_jitter(Duration::from_millis(50)))
-			.unwrap();
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].jitter,
-			Some(Duration::from_millis(100))
-		);
 	}
 
 	#[test]
@@ -1075,14 +917,9 @@ mod tests {
 		for supplied_jitter in [false, true] {
 			for supplied_delay in [false, true] {
 				let (_broadcast, catalog, mut rendition) = video_track();
-				rendition.set(config(None, None)).unwrap();
-				rendition
-					.estimate(Estimate::default().with_jitter(ms(100)).with_delay(ms(200)))
-					.unwrap();
-				// The most recent reading can be below what was already advertised.
-				rendition
-					.estimate(Estimate::default().with_jitter(ms(50)).with_delay(ms(100)))
-					.unwrap();
+				let mut first = config(None, Some(ms(100)));
+				first.delay = Some(ms(200));
+				rendition.set(first).unwrap();
 				let mut next = config(Some(500_000), supplied_jitter.then_some(ms(150)));
 				next.delay = supplied_delay.then_some(ms(250));
 				next.coded_width = Some(1920);
@@ -1094,39 +931,17 @@ mod tests {
 				next.jitter = expected_jitter;
 				next.delay = expected_delay;
 				assert_eq!(catalog.snapshot().video.renditions["v"], next);
-
-				// A floor does not turn an unsupplied field into a supplied hint.
-				rendition
-					.estimate(Estimate::default().with_jitter(ms(300)).with_delay(ms(400)))
-					.unwrap();
-				let current = rendition.config().unwrap();
-				assert_eq!(
-					current.jitter,
-					if supplied_jitter {
-						expected_jitter
-					} else {
-						Some(ms(300))
-					}
-				);
-				assert_eq!(
-					current.delay,
-					if supplied_delay { expected_delay } else { Some(ms(400)) }
-				);
 			}
 		}
 	}
 
-	/// A supplied zero delay is a statement, not a gap: measurement never replaces it, and the
-	/// catalog omits it on the wire, hang and MSF alike.
+	/// A supplied zero delay is kept, and the catalog omits it on the wire, hang and MSF alike.
 	#[test]
-	fn a_supplied_zero_delay_is_never_measured() {
+	fn a_supplied_zero_delay_is_omitted_on_the_wire() {
 		let (_broadcast, catalog, mut rendition) = video_track();
 		let mut supplied = config(None, None);
 		supplied.delay = Some(Duration::ZERO);
 		rendition.set(supplied).unwrap();
-		rendition
-			.estimate(Estimate::default().with_delay(Duration::from_millis(200)))
-			.unwrap();
 		assert_eq!(catalog.snapshot().video.renditions["v"].delay, Some(Duration::ZERO));
 
 		let json = catalog.snapshot().to_json().unwrap();
@@ -1159,47 +974,6 @@ mod tests {
 			catalog.snapshot().video.renditions["v"].delay,
 			Some(Duration::from_millis(200))
 		);
-
-		let (_broadcast, catalog, mut detected) = video_track();
-		detected.set(config(None, None)).unwrap();
-		detected
-			.estimate(Estimate::default().with_delay(Duration::from_millis(200)))
-			.unwrap();
-		// A lower measurement holds the published value rather than failing the write path.
-		detected
-			.estimate(Estimate::default().with_delay(Duration::from_millis(100)))
-			.unwrap();
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].delay,
-			Some(Duration::from_millis(200))
-		);
-	}
-
-	#[test]
-	fn measurement_keeps_a_jitter_raised_by_modify() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-		rendition.set(config(None, None)).unwrap();
-		rendition
-			.estimate(Estimate::default().with_jitter(Duration::from_millis(60)))
-			.unwrap();
-		let mut raised = rendition.config().unwrap();
-		raised.jitter = Some(Duration::from_millis(200));
-		rendition.replace(raised).unwrap();
-
-		rendition
-			.estimate(Estimate::default().with_jitter(Duration::from_millis(80)))
-			.unwrap();
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].jitter,
-			Some(Duration::from_millis(200))
-		);
-		rendition
-			.estimate(Estimate::default().with_jitter(Duration::from_millis(300)))
-			.unwrap();
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].jitter,
-			Some(Duration::from_millis(300))
-		);
 	}
 
 	#[test]
@@ -1228,6 +1002,10 @@ mod tests {
 		);
 	}
 
+	fn ts(micros: u64) -> moq_net::Timestamp {
+		moq_net::Timestamp::from_micros(micros).unwrap()
+	}
+
 	#[test]
 	fn importer_returns_rejected_jitter() {
 		let _clock = crate::clock::mock();
@@ -1249,54 +1027,6 @@ mod tests {
 		assert!(catalog.snapshot().audio.renditions.is_empty());
 	}
 
-	fn ts(micros: u64) -> moq_net::Timestamp {
-		moq_net::Timestamp::from_micros(micros).unwrap()
-	}
-
-	/// Feed ~40ms 100 kB frames over more than the bitrate window, with a measured
-	/// 40ms container batch span. PTS spacing alone says nothing about jitter.
-	fn feed<E: CatalogExt, C: RenditionConfig<E>>(rendition: &mut Rendition<E, C>) {
-		let mut estimator = super::super::Estimator::new();
-		estimator.burst(Duration::from_millis(40));
-		for i in 0..60u64 {
-			let t = ts(i * 40_000);
-			estimator.cut(Some(t));
-			estimator.write(t, 100_000);
-			rendition.estimate(estimator.reading()).unwrap();
-		}
-	}
-
-	#[test]
-	fn detects_absent_jitter_and_bitrate() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-		rendition.set(config(None, None)).unwrap();
-		feed(&mut rendition);
-
-		let snapshot = catalog.snapshot();
-		let config = snapshot.video.renditions.get("v").unwrap();
-		assert!(config.jitter.is_some(), "absent jitter should be auto-detected");
-		assert!(config.bitrate.is_some(), "absent bitrate should be auto-detected");
-		assert_eq!(config.framerate, Some(25.0), "absent framerate should be auto-detected");
-	}
-
-	#[test]
-	fn keeps_provided_jitter_and_bitrate() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-		rendition
-			.set(config(Some(123), Some(Duration::from_millis(50))))
-			.unwrap();
-		feed(&mut rendition);
-
-		let snapshot = catalog.snapshot();
-		let config = snapshot.video.renditions.get("v").unwrap();
-		assert_eq!(config.bitrate, Some(123), "a provided bitrate must not be overwritten");
-		assert_eq!(
-			config.jitter,
-			Some(Duration::from_millis(50)),
-			"a provided jitter must not be overwritten"
-		);
-	}
-
 	/// A caller hands moq-video a whole `VideoConfig`, so the conversion into hints must be total.
 	/// Hand-copying it field by field is what dropped the label on that path.
 	#[test]
@@ -1314,7 +1044,6 @@ mod tests {
 		let mut first = config(None, None);
 		hint.apply(&mut first);
 		rendition.set(first).unwrap();
-		feed(&mut rendition);
 		assert_eq!(
 			catalog.snapshot().video.renditions.get("v").unwrap().label.as_deref(),
 			Some("Main camera"),
@@ -1326,7 +1055,6 @@ mod tests {
 		resolved.coded_height = Some(720);
 		hint.apply(&mut resolved);
 		rendition.set(resolved).unwrap();
-		feed(&mut rendition);
 
 		let snapshot = catalog.snapshot();
 		let published = snapshot.video.renditions.get("v").unwrap();
@@ -1336,70 +1064,6 @@ mod tests {
 			"the label must survive a config the stream resolved later"
 		);
 		assert_eq!(published.bitrate, Some(456), "the rest of the config converts too");
-	}
-
-	/// A hint is applied by the importer before `set`, so a hinted field is indistinguishable from
-	/// one the stream revealed: supplied, and never overwritten by detection.
-	#[test]
-	fn hinted_fields_count_as_supplied() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-
-		let hint = VideoHint {
-			bitrate: Some(456),
-			framerate: Some(30.0),
-			..Default::default()
-		};
-		let mut config = config(None, None);
-		hint.apply(&mut config);
-
-		rendition.set(config).unwrap();
-		feed(&mut rendition);
-
-		let snapshot = catalog.snapshot();
-		let config = snapshot.video.renditions.get("v").unwrap();
-		assert_eq!(config.bitrate, Some(456), "a hinted bitrate must not be overwritten");
-		assert_eq!(
-			config.framerate,
-			Some(30.0),
-			"a hinted framerate must not be overwritten"
-		);
-		assert!(config.jitter.is_some(), "the unhinted jitter should still be detected");
-	}
-
-	/// Frames flow before the config resolves (H.264 publishes until its first SPS), so a
-	/// measurement taken while the rendition is still empty has to seed the config once it lands.
-	#[test]
-	fn measurements_before_set_seed_the_config() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-		feed(&mut rendition);
-		rendition.set(config(None, None)).unwrap();
-
-		let snapshot = catalog.snapshot();
-		let config = snapshot.video.renditions.get("v").unwrap();
-		assert!(
-			config.jitter.is_some(),
-			"the jitter measured before `set` should carry over"
-		);
-		assert!(
-			config.bitrate.is_some(),
-			"the bitrate measured before `set` should carry over"
-		);
-	}
-
-	/// A detected value the stream later reveals wins: `set` recaptures what the new config carries.
-	#[test]
-	fn resetting_recaptures_supplied() {
-		let (_broadcast, catalog, mut rendition) = video_track();
-		rendition.set(config(None, None)).unwrap();
-		feed(&mut rendition);
-		assert!(catalog.snapshot().video.renditions.get("v").unwrap().bitrate.is_some());
-
-		rendition.set(config(Some(789), None)).unwrap();
-		feed(&mut rendition);
-
-		let snapshot = catalog.snapshot();
-		let config = snapshot.video.renditions.get("v").unwrap();
-		assert_eq!(config.bitrate, Some(789), "the re-set bitrate is now authoritative");
 	}
 
 	/// A rendition owns its name from the moment it's reserved, not from `set`. H.264 publishes
@@ -1529,10 +1193,6 @@ mod tests {
 
 		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
-			fn detects() -> bool {
-				true
-			}
-
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.telemetry.insert(name.to_string(), self);
 			}
@@ -1543,7 +1203,6 @@ mod tests {
 				catalog.ext.telemetry.remove(name);
 			}
 
-			// Opts into bitrate detection only; jitter is left undetected.
 			fn estimate(&self) -> Estimate {
 				Estimate::default().with_bitrate(self.bitrate)
 			}
@@ -1715,18 +1374,14 @@ mod tests {
 
 		/// A custom kind gets the same detection and drop-removal as video/audio.
 		#[test]
-		fn detects_and_advertises() {
+		fn advertises_and_removes() {
 			let (_broadcast, catalog) = produce();
 			let reserved = catalog.reserve();
 			let mut rendition = reserved.init::<Telemetry>("gps").unwrap();
 			drop(reserved);
 
 			rendition.set(telemetry(None)).unwrap();
-			feed(&mut rendition);
-
-			let snapshot = catalog.snapshot();
-			let config = snapshot.ext.telemetry.get("gps").unwrap();
-			assert!(config.bitrate.is_some(), "absent bitrate should be auto-detected");
+			assert!(catalog.snapshot().ext.telemetry.contains_key("gps"));
 
 			drop(rendition);
 			assert!(
@@ -1735,11 +1390,10 @@ mod tests {
 			);
 		}
 
-		/// The whole point of opting in: write a custom track through a
-		/// [`container::Producer`](crate::container::Producer) and its catalog bitrate/jitter keep
-		/// themselves current, with no per-frame bookkeeping in the caller.
+		/// A custom track written through a [`container::Producer`](crate::container::Producer)
+		/// keeps the estimates it declared, or none: writes never republish the catalog.
 		#[test]
-		fn measures_a_custom_track() {
+		fn writes_keep_a_custom_tracks_declared_estimates() {
 			let (broadcast, catalog) = produce();
 			let reserved = catalog.reserve();
 			let net = broadcast.create_track("gps", timed()).unwrap();
@@ -1752,7 +1406,8 @@ mod tests {
 				.unwrap();
 			drop(reserved);
 			assert!(matches!(track.modify(), Err(crate::Error::NotPublished)));
-			track.set(telemetry(None)).unwrap();
+			track.set(telemetry(Some(4_200))).unwrap();
+			let published = catalog.snapshot();
 
 			// 40ms records of 5 kB: 1 Mbps, over more than the bitrate window.
 			for i in 0..60u64 {
@@ -1767,24 +1422,8 @@ mod tests {
 					.unwrap();
 			}
 
-			let snapshot = catalog.snapshot();
-			let config = snapshot.ext.telemetry.get("gps").unwrap();
-			assert_eq!(config.bitrate, Some(1_000_000));
-		}
-
-		/// A field the config supplies is authoritative even though the kind opts into detection.
-		#[test]
-		fn keeps_supplied_bitrate() {
-			let (_broadcast, catalog) = produce();
-			let reserved = catalog.reserve();
-			let mut rendition = reserved.init::<Telemetry>("gps").unwrap();
-			drop(reserved);
-
-			rendition.set(telemetry(Some(4_200))).unwrap();
-			feed(&mut rendition);
-
-			let snapshot = catalog.snapshot();
-			assert_eq!(snapshot.ext.telemetry.get("gps").unwrap().bitrate, Some(4_200));
+			assert_eq!(catalog.snapshot(), published, "writes changed the catalog");
+			assert_eq!(published.ext.telemetry["gps"].bitrate, Some(4_200));
 		}
 
 		/// Custom and media renditions share one reservation gate, so the first snapshot carries both.

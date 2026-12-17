@@ -383,7 +383,6 @@ trait Rendition<R>: Send + Sync {
 	fn config(&self) -> crate::Result<R>;
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn fresh(
 		&self,
@@ -429,10 +428,6 @@ where
 
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()> {
 		self.replace_on_drop(config)
-	}
-
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()> {
-		self.estimate(reading)
 	}
 
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
@@ -527,15 +522,11 @@ where
 		}
 	}
 
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
+	/// Report the longest group measured so far into the broadcast's join interval.
+	fn report_interval(&mut self) {
 		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
+			member.report(self.estimator.interval());
 		}
-		if let Some(rendition) = self.rendition.as_mut() {
-			rendition.estimate(reading)?;
-		}
-		Ok(())
 	}
 
 	/// The catalog key owned by this producer.
@@ -562,8 +553,9 @@ where
 		self.rendition.as_mut().ok_or(crate::Error::NotPublished)?.set(config)
 	}
 
-	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target, which
-	/// later measurement no longer replaces. Every other published field stays as it is.
+	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target. Every
+	/// other published field stays as it is.
+	#[deprecated(note = "set `bitrate` through `modify()` and commit the guard")]
 	pub fn set_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.rendition
 			.as_mut()
@@ -573,9 +565,8 @@ where
 
 	/// Modify the published catalog config.
 	///
-	/// Estimate fields the config left to detection at [`set`](Self::set) stay owned by detection:
-	/// an edit to them here is published but replaced by the next measurement, except that jitter
-	/// and delay never drop below the published value. Call `set` with the field filled in to pin it.
+	/// Jitter and delay may not drop below the published value: subscribers sized their buffers for
+	/// it.
 	pub fn modify(&mut self) -> crate::Result<Guard<'_, R>> {
 		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
 		let config = rendition.config()?;
@@ -725,7 +716,7 @@ where
 	/// Record the media duration emitted together by a container importer.
 	pub(crate) fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
 		self.estimator.burst(duration);
-		self.publish_estimate()
+		Ok(())
 	}
 
 	/// Whether the next [`write`](Self::write) has to be a keyframe, i.e. no group is currently open
@@ -1197,7 +1188,7 @@ where
 		next: bool,
 	) -> crate::Result<Option<Closing>> {
 		// Before the flush, which can fail: an unbounded cut leaves the measurement open to fold
-		// into the next group anyway, so cutting often costs the catalog nothing.
+		// into the next group anyway.
 		self.estimator.cut(measured);
 		let end = bound;
 		self.claim();
@@ -1230,13 +1221,7 @@ where
 				return Err(err);
 			}
 		};
-		// The closed group still finishes, at its own End, so readers see it whole.
-		if let Err(err) = self.publish_estimate() {
-			if let Some(closing) = closing {
-				self.finish_closing(closing, None)?;
-			}
-			return Err(err);
-		}
+		self.report_interval();
 		Ok(closing)
 	}
 
@@ -1557,7 +1542,7 @@ where
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		drop(self.inner.clone().finish()?);
-		let published = self.publish_estimate();
+		self.report_interval();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
 		// interval back.
 		if let Some(mut member) = self.member.take() {
@@ -1565,7 +1550,7 @@ where
 		}
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
-		published
+		Ok(())
 	}
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
@@ -1890,8 +1875,9 @@ mod tests {
 	}
 
 	#[test]
-	fn catalog_write_order_measures_delay_across_renditions() {
+	fn write_order_measures_delay_across_renditions() {
 		let (_broadcast, catalog, mut tracks) = renditions(&["fast", "slow"]);
+		let declared = catalog.snapshot().video;
 
 		// The slow rendition writes each frame after the fast one has written 200ms past it, for longer
 		// than the window delay is measured over.
@@ -1904,10 +1890,10 @@ mod tests {
 		}
 
 		let ms = std::time::Duration::from_millis;
-		let renditions = catalog.snapshot().video.renditions;
-		assert_eq!(renditions["slow"].delay, Some(ms(200)));
-		assert_eq!(renditions["fast"].delay, None);
-		assert_eq!(renditions["slow"].jitter, None, "a constant trail is not jitter");
+		assert_eq!(tracks[1].estimate().delay, Some(ms(200)));
+		assert_eq!(tracks[0].estimate().delay, None);
+		assert_eq!(tracks[1].estimate().jitter, None, "a constant trail is not jitter");
+		assert_eq!(catalog.snapshot().video, declared, "a measurement changed a rendition");
 	}
 
 	#[test]
@@ -1928,8 +1914,12 @@ mod tests {
 				tracks[1].write(frame(i * 40_000, true)).unwrap();
 			}
 			tracks[1].cut(None).unwrap();
-			let measured = catalog.snapshot().video.renditions[&name].clone();
-			assert_eq!((measured.jitter, measured.delay), (Some(ms(100)), Some(ms(200))));
+			assert_eq!(
+				(tracks[1].estimate().jitter, tracks[1].estimate().delay),
+				(Some(ms(100)), Some(ms(200)))
+			);
+			let declared = catalog.snapshot().video.renditions[&name].clone();
+			assert_eq!((declared.jitter, declared.delay), (None, None), "measured, not declared");
 
 			// Match an external catalog edit, such as the HLS conformance fixture's raise.
 			let mut edit = tracks[1].modify().unwrap();
@@ -1970,7 +1960,7 @@ mod tests {
 	/// History caught up behind the live edge is not a late write: only what follows it measures delay.
 	#[test]
 	fn history_measures_no_delay() {
-		let (_broadcast, catalog, mut tracks) = renditions(&["live", "replay"]);
+		let (_broadcast, _catalog, mut tracks) = renditions(&["live", "replay"]);
 		tracks[0].write(frame(2_000_000, true)).unwrap();
 
 		tracks[1].history(moq_net::Timestamp::from_micros(1_960_000).unwrap());
@@ -1978,7 +1968,7 @@ mod tests {
 			tracks[1].write(frame(i * 40_000, true)).unwrap();
 		}
 		tracks[1].cut(None).unwrap();
-		assert_eq!(catalog.snapshot().video.renditions["replay"].delay, None);
+		assert_eq!(tracks[1].estimate().delay, None);
 
 		// Live frames past the history that still trail the other rendition are late writes.
 		for i in 0..40u64 {
@@ -1994,7 +1984,7 @@ mod tests {
 	/// jitter, not delay.
 	#[test]
 	fn a_buffered_rendition_flushes_its_span_as_jitter() {
-		let (_broadcast, catalog, tracks) = renditions(&["live", "buffered"]);
+		let (_broadcast, _catalog, tracks) = renditions(&["live", "buffered"]);
 		let [mut live, buffered] = <[Rendition; 2]>::try_from(tracks).ok().unwrap();
 		let mut buffered = buffered.with_buffer(std::time::Duration::from_secs(1));
 
@@ -2004,9 +1994,9 @@ mod tests {
 		}
 		buffered.cut(None).unwrap();
 
-		let buffered = &catalog.snapshot().video.renditions["buffered"];
+		let measured = buffered.estimate();
 		assert_eq!(
-			(buffered.jitter, buffered.delay),
+			(measured.jitter, measured.delay),
 			(Some(std::time::Duration::from_millis(960)), None)
 		);
 	}

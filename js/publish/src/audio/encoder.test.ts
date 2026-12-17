@@ -1,5 +1,5 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
-import { Duration, Instant, now } from "@moq/clock";
+import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -7,7 +7,6 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
-import { Estimator, Order } from "../order.ts";
 import type { AudioFrame, Format } from "./capture.ts";
 import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
 
@@ -578,7 +577,7 @@ test("a voice switch advertises the replacement during gated silence before spee
 
 // An Encoder wired to a fake capture feed, recording each written frame as [timestamp, payload bytes]
 // and how many frames each group carries.
-async function setup(order = new Order(), codec?: Codec, join?: Duration) {
+async function setup(codec?: Codec, join?: Duration) {
 	const configuring = configured();
 
 	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
@@ -626,7 +625,6 @@ async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			order,
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture: capture as never,
@@ -980,7 +978,7 @@ test("a voice source sends nothing while its talker is silent", async () => {
 // it: the end is declared after that frame, not before it.
 test("a voice source declares its end after the last frame the hangover sends", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", frameDuration: Duration.millis(60) } as Codec);
+	using env = await setup({ mime: "opus", frameDuration: Duration.millis(60) } as Codec);
 	const { capture, feed, written } = env;
 
 	const configuring = configured();
@@ -1124,7 +1122,7 @@ test("a push completing several frames stays one stream", async () => {
 // start lands a microsecond off at the third frame and breaks continuous audio.
 test("AAC frames with fractional durations stay one stream", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const { feed, written } = env;
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 	try {
@@ -1143,7 +1141,7 @@ test("AAC frames with fractional durations stay one stream", async () => {
 // opens a fresh one.
 test("a join packs frames until the minimum and restarts after a break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), undefined, Duration.millis(100));
+	using env = await setup(undefined, Duration.millis(100));
 	const { enabled, feed, written, groups, appended } = env;
 
 	let index = 0;
@@ -1187,7 +1185,6 @@ test("default audio groups carry one hundred milliseconds", async () => {
 		[2.5, 1, 1],
 	] as const) {
 		using env = await setup(
-			new Order(),
 			{ mime: "opus", frameDuration: Duration.millis(frameMs) },
 			groupMs === undefined ? undefined : Duration.millis(groupMs),
 		);
@@ -1207,13 +1204,13 @@ test("default audio groups carry one hundred milliseconds", async () => {
 // later audio earlier. A plain-JS caller passing the old knob must not reach the encoder.
 test("never enables Opus DTX", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", usedtx: true } as Codec);
+	using env = await setup({ mime: "opus", usedtx: true } as Codec);
 	expect(env.config.opus?.usedtx).toBeUndefined();
 });
 
 test("publishes live language metadata without reconfiguring the encoder", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), "opus");
+	using env = await setup("opus");
 	const { encoder } = env;
 	const instances = FakeAudioEncoder.instances.length;
 	encoder.config.update((config) => ({ ...config, lang: "es-419" }));
@@ -1230,7 +1227,7 @@ test("publishes live language metadata without reconfiguring the encoder", async
 // The catalog bitrate is a maximum: lowering the knob retunes the encoder, raising it raises both.
 test("the catalog bitrate only rises", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", bitrate: 64_000 });
+	using env = await setup({ mime: "opus", bitrate: 64_000 });
 	const { encoder } = env;
 	expect(env.config.bitrate).toBe(64_000);
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(64_000);
@@ -1277,7 +1274,7 @@ test("a stalled live encoder bounds outstanding work and resumes after one preci
 test("live audio waiting for an AAC drain shares the outstanding input limit", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using _clock = manualAt(0);
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = 4;
 	const flush = codec.flush.bind(codec);
@@ -1298,71 +1295,30 @@ test("live audio waiting for an AAC drain shares the outstanding input limit", a
 	expect(env.encoder.out.error.peek()).toBeUndefined();
 });
 
-test("live callbacks released in late batches do not become permanent catalog delay", async () => {
+// The catalog is static: a rendition whose frames trail the clock, or arrive in late batches,
+// never republishes it with a measured `delay`.
+test("late batches leave the catalog as declared", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using clock = manualAt(0);
-	const order = new Order();
-	const sibling = new Estimator();
-	using env = await setup(order);
+	using env = await setup();
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = Infinity;
-	// Video continues at capture time. Hold audio for four seconds, then deliver half-second batches.
+	let declared: Catalog.AudioConfig | undefined;
 	for (let i = 0; i < 470; i++) {
 		if (i === 400) {
 			await codec.flush();
-			expect(env.encoder.out.catalog.peek()?.delay).toBeUndefined();
 			FakeAudioEncoder.LAG = 0;
 		}
 		clock.set(i * 20);
-		// A real offset after recovery must still be measured.
-		sibling.write(i * 20_000 + (i >= 400 ? 100_000 : 0), order, true);
 		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
 		await env.feed.drain();
 		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(25);
+		declared ??= env.encoder.out.catalog.peek();
 	}
 	expect(env.written.at(-1)).toEqual([9_380_000, 1]);
-	expect(env.encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
-});
-
-// Another rendition on the same broadcast that already wrote media ahead of this one's frames leaves
-// this one trailing it, which the catalog advertises as `delay` once a second of it has been measured.
-test("a rendition written behind another advertises delay", async () => {
-	using _webcodecs = installFakeWebCodecs();
-	// Each push writes the frame captured two before it, so the sibling stays ahead.
-	FakeAudioEncoder.LAG = 2;
-	const clock = manualAt(200);
-
-	try {
-		const order = new Order();
-		using env = await setup(order);
-		const { encoder, feed } = env;
-
-		expect(encoder.out.catalog.peek()?.delay).toBeUndefined();
-
-		// A sibling that stays 100ms ahead of the frames written, with a clock origin that keeps
-		// timestamps nonnegative.
-		const sibling = new Estimator();
-		const start = now().since(Instant.ZERO).asMicros() - 100_000;
-		const push = async (index: number) => {
-			sibling.write(start + 100_000 + (index - 2) * 20_000, order, true);
-			await feed.push({ timestamp: Duration.micros(start + index * 20_000), channels: [new Float32Array(960)] });
-		};
-		for (let index = 0; index < 4; index++) await push(index);
-		await feed.drain();
-
-		expect(env.written).toEqual([
-			[100_000, 1],
-			[120_000, 1],
-		]);
-		expect(encoder.out.catalog.peek()?.delay).toBeUndefined();
-
-		// The window closes at the first group to start a second in.
-		for (let index = 4; index < 70; index++) await push(index);
-		await feed.drain();
-		expect(encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
-	} finally {
-		clock.close();
-	}
+	expect(declared).toBeDefined();
+	expect(env.encoder.out.catalog.peek()).toEqual(declared);
+	expect(env.encoder.out.catalog.peek()?.delay).toBeUndefined();
 });
 
 // Regression: codec settings that can't resolve left the encoder unsettled, so `<moq-publish>` never
@@ -2185,8 +2141,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 			await feed.drain();
 			await clock.advance(Duration.millis(20));
 		}
-		// Video already wrote up to the live edge.
-		new Estimator().write(150 * 20_000, broadcast.order, true);
 		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
@@ -2278,7 +2232,7 @@ const headOf = (config: AudioEncoderConfig) =>
 test("Opus description is probed with the exact live config before advertising", async () => {
 	using _codecs = installFakeWebCodecs();
 	FakeAudioEncoder.description = (config) => opusHead(0, new TextEncoder().encode(JSON.stringify(config)));
-	using env = await setup(new Order(), {
+	using env = await setup({
 		mime: "opus",
 		frameDuration: Duration.millis(2.5),
 		complexity: 3,
@@ -2303,7 +2257,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 		using _webcodecs = installFakeWebCodecs();
 		FakeAudioEncoder.DELAY = 2112;
 		FakeAudioEncoder.LAG = 2;
-		using env = await setup(new Order(), "aac");
+		using env = await setup("aac");
 		const { encoder, enabled, feed, written } = env;
 		const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
 		try {
@@ -2349,7 +2303,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 test("AAC chunks are stamped earlier by the measured priming", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.DELAY = 2112;
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const { feed, written, encoder } = env;
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 	try {

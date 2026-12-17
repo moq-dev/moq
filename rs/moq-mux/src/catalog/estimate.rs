@@ -224,46 +224,19 @@ impl Estimator {
 		self.window.reach = Some(self.window.reach.map_or(end, |reach| reach.max(end)));
 	}
 
-	/// Everything measured so far, with what a catalog rendition needs to decide when to publish it.
-	pub(crate) fn reading(&self) -> Reading {
-		Reading {
-			estimate: self.estimate(),
-			period: self.window.shortest,
-			interval: self.window.interval,
-		}
+	/// The longest group, once a window has closed: the track's measured join interval.
+	pub(crate) fn interval(&self) -> Option<Duration> {
+		self.window.interval
 	}
 
 	/// Everything measured so far.
 	///
-	/// Catalog-owned [`container::Producer`](crate::container::Producer) handles publish this
-	/// automatically when they cut or finish a group.
 	pub fn estimate(&self) -> Estimate {
 		Estimate {
 			jitter: self.jitter.current(),
 			bitrate: self.bitrate.current(),
 			delay: self.window.delay.filter(|delay| !delay.is_zero()),
 			framerate: self.window.framerate,
-		}
-	}
-}
-
-/// An [`Estimate`] with the measurements that pace its publishing.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Reading {
-	pub estimate: Estimate,
-	/// The shortest advance between frames, which a published `jitter` or `delay` rises in whole
-	/// steps of when no framerate says the frame duration.
-	pub period: Option<Duration>,
-	/// The longest group, once a window has closed: the track's measured join interval.
-	pub interval: Option<Duration>,
-}
-
-impl From<Estimate> for Reading {
-	fn from(estimate: Estimate) -> Self {
-		Self {
-			estimate,
-			period: None,
-			interval: None,
 		}
 	}
 }
@@ -390,9 +363,6 @@ struct Window {
 	trail: Option<Duration>,
 	framerate: Option<f64>,
 	delay: Option<Duration>,
-	/// The shortest advance of the highest timestamp: a frame's duration, or a reordered group's
-	/// span of them.
-	shortest: Option<Duration>,
 	/// The highest timestamp at the previous cut, which the next cut's group span is measured from.
 	cut: Option<u128>,
 	/// The longest group span since the window opened.
@@ -408,9 +378,6 @@ struct Window {
 
 impl Window {
 	fn write(&mut self, ts: u128) {
-		if let Some(advance) = self.high.and_then(|high| elapsed(high, ts)) {
-			self.shortest = Some(self.shortest.map_or(advance, |shortest| shortest.min(advance)));
-		}
 		self.high = Some(self.high.map_or(ts, |high| high.max(ts)));
 		self.start = Some(self.start.map_or(ts, |start| start.min(ts)));
 		self.frames += 1;
@@ -472,7 +439,6 @@ impl Window {
 		*self = Self {
 			framerate: self.framerate,
 			delay: self.delay,
-			shortest: self.shortest,
 			interval: self.interval,
 			..Self::default()
 		};
@@ -780,9 +746,9 @@ mod tests {
 			}
 			video.write(micros(i * 20_000), 1);
 			let expected = (i >= 200).then_some(ms(2000));
-			assert_eq!(video.reading().interval, expected, "frame {i}");
+			assert_eq!(video.interval(), expected, "frame {i}");
 		}
-		assert_eq!(audio.reading().interval, Some(ms(20)));
+		assert_eq!(audio.interval(), Some(ms(20)));
 	}
 
 	/// A track ending before its first window closes declares the longest group it saw, else the
@@ -834,9 +800,9 @@ mod tests {
 			}
 		}
 		video.cut(None);
-		assert_eq!(video.reading().interval, Some(ms(3000)));
+		assert_eq!(video.interval(), Some(ms(3000)));
 		video.discontinuity();
-		assert_eq!(video.reading().interval, Some(ms(3000)));
+		assert_eq!(video.interval(), Some(ms(3000)));
 	}
 
 	/// Two renditions of one 50 fps source with two B-frames (I0 P60 B20 B40 P120 B80 B100 …) and

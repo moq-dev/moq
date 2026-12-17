@@ -4,10 +4,12 @@
 //! Each video and audio track a catalog mints joins as a [`Member`], carrying its hint (the GOP an
 //! encoder or ingest knows it writes) or, without one, the longest group its
 //! [`Estimator`](super::Estimator) measured over its first window of a second or a group, whichever
-//! is longer. Nothing is declared before some track has written a whole window, so the tracks a
-//! publisher adds one at a time are all present, and then only once every member present has its
-//! interval: the catalog declares the largest, unless the publisher already set `sync.interval`
-//! itself. The interval is the grid an HLS or DASH export numbers
+//! is longer. Nothing is declared until the track set is known to be complete: either a reservation
+//! gate opened on several media tracks at once (see [`Intervals::settle`]), or some track has
+//! written a whole window, so the tracks a publisher adds one at a time are all present. Then, once
+//! every member present has its interval, the catalog declares the largest, unless the publisher
+//! already set `sync.interval` itself. A track set whose members are all hinted declares in the
+//! initial catalog. The interval is the grid an HLS or DASH export numbers
 //! segments on, so it is never changed once declared: a track that later reports a longer group
 //! overruns it, which the export tolerates, and a warning says so.
 
@@ -27,9 +29,9 @@ struct State {
 	/// Each present member's interval, `None` while it is still measuring.
 	members: BTreeMap<u64, Option<Duration>>,
 	next: u64,
-	/// Some track has written a whole window or finished, so the publisher has had time to add
-	/// its tracks.
-	measured: bool,
+	/// The track set is complete: a reservation gate opened on several tracks at once, or some
+	/// track has written a whole window or finished, so the publisher has had time to add its tracks.
+	settled: bool,
 	/// The longest interval of a member that left, which the declaration still covers.
 	departed: Option<Duration>,
 	/// The interval declared, once declared.
@@ -39,10 +41,10 @@ struct State {
 }
 
 impl State {
-	/// The interval to declare now, if this is the moment: nothing is declared yet, some track has
-	/// written a whole window, and every present member has its interval.
+	/// The interval to declare now, if this is the moment: nothing is declared yet, the track set
+	/// is [settled](Self::settled), and every present member has its interval.
 	fn ready(&mut self) -> Option<Duration> {
-		if self.declared.is_some() || !self.measured {
+		if self.declared.is_some() || !self.settled {
 			return None;
 		}
 		let present = self
@@ -98,6 +100,22 @@ impl Intervals {
 		}
 	}
 
+	/// A reservation gate opened, making the initial catalog publish: the members present then are
+	/// the publisher's batched track set, so the interval to declare in that catalog, if every one of
+	/// them is hinted. A lone member could be the first of tracks added one at a time, such as a
+	/// short audio GOP ahead of a longer video one, so it still waits for a window.
+	///
+	/// The caller writes the result into the catalog it is about to publish: unlike a [`Declare`],
+	/// this runs under the catalog's lock.
+	pub fn settle(&self) -> Option<Duration> {
+		let mut state = self.lock();
+		if state.members.len() < 2 {
+			return None;
+		}
+		state.settled = true;
+		state.ready()
+	}
+
 	/// The interval declared, once every member had one.
 	#[cfg(test)]
 	pub fn declared(&self) -> Option<Duration> {
@@ -142,7 +160,7 @@ impl Member {
 		self.reported = Some(measured);
 		let ready = {
 			let mut state = self.intervals.lock();
-			state.measured = true;
+			state.settled = true;
 			state.check(measured);
 			if !self.hinted
 				&& let Some(slot) = state.members.get_mut(&self.id)
@@ -187,7 +205,7 @@ impl Drop for Member {
 			if let Some(Some(interval)) = state.members.remove(&self.id) {
 				state.departed = state.departed.max(Some(interval));
 			}
-			state.measured |= self.finished;
+			state.settled |= self.finished;
 			state.ready()
 		};
 		if let Some(interval) = ready {
@@ -279,6 +297,42 @@ mod test {
 			[secs(2.0)],
 			"the hint, though the video left first"
 		);
+	}
+
+	/// A gate opening on hinted tracks declares the largest hint at once, with nothing written.
+	#[test]
+	fn a_settled_hinted_set_declares_the_largest_hint() {
+		let (declared, declare) = recorder();
+		let intervals = Intervals::default();
+		let _audio = intervals.join(Some(secs(0.1)), declare());
+		let _video = intervals.join(Some(secs(2.0)), declare());
+		assert_eq!(intervals.settle(), Some(secs(2.0)));
+		assert!(declared.lock().unwrap().is_empty(), "the caller writes it, not a callback");
+		assert_eq!(intervals.declared(), Some(secs(2.0)));
+	}
+
+	/// A lone member at the gate may be the first of tracks added one at a time.
+	#[test]
+	fn a_lone_hinted_member_waits_for_a_window() {
+		let (declared, declare) = recorder();
+		let intervals = Intervals::default();
+		let mut audio = intervals.join(Some(secs(0.1)), declare());
+		assert_eq!(intervals.settle(), None, "a longer video may follow");
+		let _video = intervals.join(Some(secs(2.0)), declare());
+		audio.report(Some(secs(0.02)));
+		assert_eq!(*declared.lock().unwrap(), [secs(2.0)], "not the audio's 100ms");
+	}
+
+	/// An unhinted member of a settled set is probed before the declaration.
+	#[test]
+	fn a_settled_set_waits_for_its_unhinted_member() {
+		let (declared, declare) = recorder();
+		let intervals = Intervals::default();
+		let _audio = intervals.join(Some(secs(0.1)), declare());
+		let mut video = intervals.join(None, declare());
+		assert_eq!(intervals.settle(), None, "the video is still measuring");
+		video.report(Some(secs(2.0)));
+		assert_eq!(*declared.lock().unwrap(), [secs(2.0)]);
 	}
 
 	#[test]

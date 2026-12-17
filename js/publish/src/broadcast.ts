@@ -6,7 +6,6 @@ import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
-import { Order } from "./order.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
@@ -168,12 +167,6 @@ export class Broadcast {
 
 	/** The network broadcast and the group length it declared, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
-
-	/**
-	 * @internal The highest timestamp each rendition has written, which each encoder measures its
-	 * catalog `delay` against. Per broadcast, so a swapped one starts fresh.
-	 */
-	readonly order = new Order();
 
 	// Replaced on add/remove so signal subscribers see every registry change.
 	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
