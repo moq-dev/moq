@@ -415,6 +415,16 @@ impl Misses {
 		}
 	}
 
+	/// The next outstanding or answered fill at or above `key`.
+	pub fn next_from(&self, key: u64) -> Option<u64> {
+		let wanted = self
+			.wanted
+			.overlapping(&(key..u64::MAX))
+			.next()
+			.map(|run| run.start.max(key));
+		wanted.into_iter().chain(self.filled_from(key).next()).min()
+	}
+
 	/// The highest key still to come from a fill.
 	fn highest(&self) -> Option<u64> {
 		let wanted = self.wanted.iter().next_back().map(|run| run.end - 1);
@@ -2826,6 +2836,7 @@ impl Lost {
 	}
 
 	/// Whether it holds an entry for any key in `groups`, expired or not.
+	#[cfg(test)]
 	pub fn holds(&self, groups: ops::RangeInclusive<u64>) -> bool {
 		let run = *groups.start()..groups.end().saturating_add(1);
 		self.keys.range(groups).next().is_some() || self.dropped.overlaps(&run)

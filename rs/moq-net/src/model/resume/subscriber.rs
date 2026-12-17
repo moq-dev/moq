@@ -97,7 +97,7 @@ impl Subscriber {
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
-			let polled = retry(waiter, || reader.poll_first(scan, parks, &mut record.delivered, waiter));
+			let polled = retry(waiter, || reader.poll_first(scan, parks, record, waiter));
 			// Below the cap: a read that ran out under a lowered cap, its window or the track
 			// having ended, still owes what lies above it. A read that ended leaves the gate
 			// unarmed, so what this passes needs no disarm.
@@ -111,6 +111,7 @@ impl Subscriber {
 				for (run, hole) in reader.take_drops_below(end, &record.delivered) {
 					record.pending.insert(run, Pending::own(hole));
 				}
+				record.skipped.forget(0..end);
 				record.delivered.forget_below(end);
 			}
 			polled
@@ -211,11 +212,12 @@ impl Subscriber {
 	}
 
 	/// Skip a reservation the containing front judged stale, on the copy that offered it.
-	pub(in super::super) fn skip_stale(&mut self, candidate: Candidate) {
+	pub(in super::super) fn skip_stale(&mut self, candidate: Candidate, record: &mut Record) {
 		self.disarm();
 		let mut reader = self.reader();
 		let (_, sub) = candidate.subscriber(&mut reader);
 		sub.skip_stale(candidate.reserved);
+		sub.record_mut().skipped.forward(&mut record.skipped, &record.delivered);
 	}
 
 	/// Park `waiter` on the group `candidate` reserved going stale, as its copy judges it.
@@ -495,8 +497,24 @@ impl Subscriber {
 	pub(in super::super) fn owes(&self, groups: std::ops::Range<u64>, waiter: &kio::Waiter) -> bool {
 		self.reader().copies.iter().any(|copy| {
 			let groups = copy.start(groups.start)..groups.end.min(copy.end().unwrap_or(u64::MAX));
-			matches!(&copy.sub, Sub::Ready(sub) if sub.owes(groups, waiter))
+			!groups.is_empty()
+				&& match &copy.sub {
+					Sub::Pending(pending) => !matches!(pending.info().poll_ok(waiter), Poll::Ready(Err(_))),
+					Sub::Ready(sub) => sub.owes(groups, waiter),
+				}
 		})
+	}
+
+	/// Reopen every gate on the path to a group cached after its copy parked.
+	pub(in super::super) fn reopen_cached(&mut self, groups: &RangeSet<u64>) -> bool {
+		let landed = self.reader().copies.iter_mut().any(|copy| match &mut copy.sub {
+			Sub::Ready(sub) => sub.reopen_cached(groups),
+			Sub::Pending(_) => false,
+		});
+		if landed {
+			self.disarm();
+		}
+		landed
 	}
 
 	/// The reader's ranges keyed in `keys` while their time starts wait; see

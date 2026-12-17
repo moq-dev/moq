@@ -534,7 +534,14 @@ impl Copy {
 							Poll::Ready(Err(_)) => false,
 						};
 					if owes {
-						return Retains::Wait;
+						if lacking.iter().any(|run| reader.fed.gaps(run).next().is_some()) {
+							return Retains::Wait;
+						}
+						// Keep a backup only for what this fill asked for. A time start
+						// can place lower, but does not ask for every key below it.
+						if lacking.iter().any(|run| run.end > floor.unwrap_or(from)) {
+							return Retains::Keep;
+						}
 					}
 				}
 			}
@@ -581,10 +588,10 @@ pub(super) struct Retain<'a> {
 	pub(super) serving: Serving<'a>,
 	pub(super) delivered: &'a Delivered,
 	pub(super) out: &'a [(u64, Weak<()>)],
-	/// What the reader lacks under the serving copy's resume point that only a fill may still
-	/// deliver: no copy holds it, no other replaced copy still feeds it, and no copy declared
-	/// it skipped. Empty while no copy fills.
+	/// What the reader lacks under the serving copy's resume point that no copy holds or declared skipped.
 	pub(super) owed: &'a RangeSet<u64>,
+	/// What another replaced copy can still deliver. Keep the fill without waiting on it.
+	pub(super) fed: &'a RangeSet<u64>,
 	/// What the reader recorded skipped or a copy declared skipped, under the replaced copies'
 	/// caps: no copy waits for it.
 	pub(super) skipped: &'a RangeSet<u64>,

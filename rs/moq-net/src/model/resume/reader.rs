@@ -703,9 +703,9 @@ impl Reader {
 		});
 		// Only a fill may still deliver what the reader lacks under the resume point: let go
 		// early, nothing asks the route for it again, bounded window or not.
-		let owed = match self.copies.iter().any(|copy| copy.fills) {
+		let (owed, fed) = match self.copies.iter().any(|copy| copy.fills) {
 			true => self.owed(delivered, waiter),
-			false => RangeSet::new(),
+			false => Default::default(),
 		};
 		// Only a replaced copy has an end.
 		let capped = (self.copies.iter())
@@ -730,6 +730,7 @@ impl Reader {
 			delivered,
 			out: &self.out,
 			owed: &owed,
+			fed: &fed,
 			skipped: &skipped,
 			waiter,
 		};
@@ -989,12 +990,13 @@ impl Reader {
 	}
 
 	/// What [`Retain::owed`] holds: the gaps [`Self::lacking`] finds, less what a copy still
-	/// read holds and may hand out, what a replaced copy other than a fill still feeds, and
-	/// what a copy declared skipped.
-	pub(super) fn owed(&self, delivered: &Delivered, waiter: &kio::Waiter) -> RangeSet<u64> {
+	/// read holds and may hand out or declared skipped. Separately track what a replaced
+	/// copy still feeds: keep a fill for it in case that copy gives up before it lands.
+	pub(super) fn owed(&self, delivered: &Delivered, waiter: &kio::Waiter) -> (RangeSet<u64>, RangeSet<u64>) {
 		// The copy is let go as a whole, so it waits out the widest budget any group gets.
 		let (start, budget) = (self.groups.0, self.mirrored.widest());
 		let mut owed = RangeSet::new();
+		let mut fed = RangeSet::new();
 		for gap in self.lacking(delivered) {
 			owed.insert(gap.clone());
 			for run in self.skipped_in(gap.clone(), waiter).iter() {
@@ -1015,14 +1017,14 @@ impl Reader {
 				}
 				if copy.replaced && !copy.fills && copy.feeds && !copy_failed(&copy.track) {
 					let (from, until) = (copy.start(start), copy.end().unwrap_or(u64::MAX));
-					let fed = from.max(gap.start)..until.min(gap.end);
-					if !fed.is_empty() {
-						owed.remove(fed);
+					let span = from.max(gap.start)..until.min(gap.end);
+					if !span.is_empty() {
+						fed.extend(copy.track.fed_in(span));
 					}
 				}
 			}
 		}
-		owed
+		(owed, fed)
 	}
 
 	/// The gaps of `delivered` in the reader's window under the serving copy's resume point:
@@ -1156,8 +1158,8 @@ impl Reader {
 			})
 	}
 
-	/// Whether a fill in `waiting`, each one whose read waits on its route this pass with the
-	/// count of groups its track had cached before that read (see `track::Subscriber::cached`), still owes a group from `floor` below
+	/// Whether a fill in `waiting`, each one whose read waits on its route this pass,
+	/// still owes a group from `floor` below
 	/// the candidate `first` that the reader lacks, the local bounds admit, and the reader or a
 	/// copy has not recorded skipped, as its own ordered read waits for it: one a fill of its
 	/// route has yet to answer, one whose head it asked for, or one its received route's live
@@ -1167,14 +1169,14 @@ impl Reader {
 	/// the answer, the group landing, or its drop wakes the fill's own read.
 	pub(super) fn fill_owes_below(
 		&mut self,
-		waiting: &[(usize, u64)],
+		waiting: &[usize],
 		first: &Candidate,
 		floor: u64,
 		delivered: &Delivered,
 		waiter: &kio::Waiter,
 	) -> Below {
 		let (start, cap) = self.groups;
-		for &(index, cached) in waiting {
+		for &index in waiting {
 			let copy = &self.copies[index];
 			if Arc::ptr_eq(&copy.lease, &first.lease) {
 				continue;
@@ -1204,9 +1206,8 @@ impl Reader {
 			// yet, so that read walks past its gate. Each retry takes a group cached in a gap below
 			// the candidate that the fill's read hands out.
 			if let Sub::Ready(sub) = &mut self.copies[index].sub
-				&& sub.cached_in(cached, &open)
+				&& sub.reopen_cached(&open)
 			{
-				sub.disarm();
 				return Below::Landed;
 			}
 		}
@@ -1354,16 +1355,27 @@ impl Reader {
 		&mut self,
 		scan: &mut track::Scan,
 		parks: bool,
-		delivered: &mut Delivered,
+		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Option<Poll<std::result::Result<Option<Candidate>, Failure>>> {
 		let ordered = scan.ordered();
 		self.sync(waiter);
 		self.groups_read = true;
+		let delivered = &mut record.delivered;
+		if !ordered && !record.skipped.is_empty() {
+			let bound = self.copies.last().and_then(|copy| copy.track.max_age_bound());
+			let budget = self.budget().clamped(bound);
+			for run in record.skipped.widened(&budget) {
+				delivered.remove(*run.start()..run.end().saturating_add(1));
+				self.resumed = Some(Resumed::Route);
+			}
+		}
 		// Before any copy's group is judged against it, not when the read settles: one may have
 		// landed under an update another handle made since the last read.
 		self.reopen_folded(delivered);
 		self.backfill_gaps(delivered, waiter);
+		// A failed copy can queue a route walk during the scan itself.
+		let resumed = self.resumed.is_some();
 		let groups = self.groups;
 		let widest = self.mirrored.widest();
 		let floor = if ordered { delivered.floor() } else { 0 };
@@ -1389,7 +1401,7 @@ impl Reader {
 					Poll::Pending => {
 						// Unanswered, it owes what it was asked: nothing it cached is read.
 						if fills {
-							waiting.push((index, 0));
+							waiting.push(index);
 						}
 						break;
 					}
@@ -1402,17 +1414,15 @@ impl Reader {
 				if ordered {
 					sub.skip_ordered(floor);
 				}
-				// What a fill's ordered read had cached before it looked, for
-				// [`Self::fill_owes_below`].
-				let seen = fills.then(|| sub.cached());
 				// The copy's own record bills to its track as a direct reader's does, including
 				// what a peek skipped before it parked.
 				let res = sub.poll_peek_group(scan, waiter);
+				sub.record_mut().skipped.forward(&mut record.skipped, delivered);
 				sub.settle_record(None);
 				match res {
 					Poll::Pending => {
-						if let Some(seen) = seen {
-							waiting.push((index, seen));
+						if fills {
+							waiting.push(index);
 						}
 						break;
 					}
@@ -1462,6 +1472,7 @@ impl Reader {
 								sub.skip_ordered(key + 1);
 							} else if stale {
 								sub.skip_stale(reserved);
+								sub.record_mut().skipped.forward(&mut record.skipped, delivered);
 							} else {
 								let _ = sub.take(reserved);
 							}
@@ -1553,7 +1564,6 @@ impl Reader {
 			// there and no longer drains is asked of the serving route first. The candidate
 			// itself is the reserved group, handed out as it is.
 			if ordered {
-				let resumed = self.resumed.is_some();
 				self.rescan_drains(delivered, Some(first.key()), waiter);
 				if !resumed && self.resumed.is_some() && self.window().floor().is_some() {
 					return None;
@@ -2068,6 +2078,18 @@ impl Reader {
 		let feeding = self.feeding();
 		// The retained skips and the serving copy's drops are walked each from its own cursor, and
 		// each candidate is looked up once and kept until it is judged.
+		// A budget fold passes groups without reporting the holes between them.
+		// A lowered start still owes those verdicts. The publisher intersects the
+		// result with its exact wire record before naming anything.
+		let gaps = |run: std::ops::Range<u64>| {
+			let folded = delivered.unreported();
+			let from = folded.start.clamp(run.start, run.end);
+			let to = folded.end.clamp(from, run.end);
+			delivered
+				.gaps(run.start..from)
+				.chain((from < to).then_some(from..to))
+				.chain(delivered.gaps(to..run.end))
+		};
 		let route_failed = sub.route_failed();
 		let (mut skips, mut drops) = (run.start, run.start);
 		let (mut skip, mut drop) = (None, None);
@@ -2113,7 +2135,7 @@ impl Reader {
 					while open.is_none()
 						&& let Some(clipped) = self.window.clip(rest.clone())
 					{
-						open = delivered.gaps(clipped.clone()).next();
+						open = gaps(clipped.clone()).next();
 						rest = clipped.end..rest.end;
 					}
 					open
@@ -2121,7 +2143,7 @@ impl Reader {
 				// A drop from a copy whose route failed is no verdict, as the drop poll judges it:
 				// another route may deliver.
 				track::Hole::Drop if route_failed => None,
-				_ => delivered.gaps(held.clone()).find_map(|gap| feeding.gaps(&gap).next()),
+				_ => gaps(held.clone()).find_map(|gap| feeding.gaps(&gap).next()),
 			};
 			if let Some(open) = open {
 				return Poll::Ready(Some((open, hole)));

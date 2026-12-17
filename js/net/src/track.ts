@@ -4516,10 +4516,10 @@ export class Subscriber {
 	// Every group key this reader handed out, so a re-created group or one a second route
 	// delivers is handed out once.
 	#delivered = new Delivered();
-	// Cached groups the arrival cursor skipped as stale, each with the budget it was judged
-	// under, so a wider budget offers them again. Only a widening reverses a stale verdict, and
-	// an entry is kept only while its group is cached, since nothing could offer it again.
-	#skipped = new Map<bigint, number>();
+	// Exact stale exceptions survive a delivery fold or an eviction. Only a
+	// widening reopens them. A containing front keeps its own exceptions.
+	#skipped = new Runs<Run & { budget: number }>((a, b) => a.budget === b.budget);
+	#onSkip?: (key: bigint, budget: number) => void;
 	// At most the narrowest budget in #skipped, so a read whose widest budget did not pass it skips the scan.
 	#narrowest = Number.POSITIVE_INFINITY;
 	// The budget #reoffer last judged #skipped under, so a read under an equal one skips the scan.
@@ -5114,7 +5114,10 @@ export class Subscriber {
 		const floor = this.#delivered.runEnd(0n) ?? 0n;
 		if (ordered) this.#delivered.forgetBelow(key);
 		this.#delivered.add(key);
-		this.#skipped.delete(key);
+		if (this.#skipped.size) {
+			this.#skipped.set(ordered ? 0n : key, key + 1n);
+			this.#boundSkips();
+		}
 		// Another copy of it buffered here is never handed out.
 		this.#judge(key, key + 1n);
 		if (this.#resume) this.#resume.forgetPastBudget(this.#delivered);
@@ -5194,6 +5197,7 @@ export class Subscriber {
 		if (floor === undefined || floor <= this.#nextKey) return;
 		const passed = this.#nextKey;
 		this.#nextKey = floor;
+		if (this.#skipped.size) this.#skipped.set(0n, floor);
 		this.#judge(passed, floor);
 		this.#stoppedReading(passed, floor);
 	}
@@ -5213,8 +5217,7 @@ export class Subscriber {
 		const own = this.#drift();
 		const drift = { ...own, budget: terms.budget.clamped(own.bound) };
 		// Found once a gap's group above is stale, so a hand-out that forgets nothing never scans
-		// #skipped. A skip whose group left the cache can never be offered again, so it is forgotten
-		// here rather than holding the gaps above it forever.
+		// the buffered groups. Dormant skips survive the fold in their own record.
 		let kept: bigint | undefined;
 		let scanned = false;
 		let forget: bigint | undefined;
@@ -5322,7 +5325,7 @@ export class Subscriber {
 		return true;
 	}
 
-	// The lowest group held unread, including a stale skip a wider budget offers again. With
+	// The lowest group held unread, including a refill still owed. With
 	// `fresh`, only one not stale even at the track's max age, which bounds every budget.
 	#lowestBuffered(delivered: Delivered, fresh = false): bigint | undefined {
 		const groups = this.#state.groups.peek();
@@ -5331,10 +5334,20 @@ export class Subscriber {
 		const own = fresh ? this.#drift() : undefined;
 		const drift = own && { ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) };
 		let lowest: bigint | undefined;
-		const producer = this.#state.producer;
-		for (const key of this.#skipped.keys()) {
-			if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
-			else if (!drift || (!delivered.has(key) && !this.#staleAt(key, drift))) lowest = min(lowest ?? key, key);
+		const { producer, asker } = this.#state;
+		if (!fresh && this.#skipped.size && producer && asker) {
+			// #asked includes answered fills. Only a live request can still owe a
+			// skipped key. The scan below protects answers still buffered unread.
+			const fills = fillsOf(producer);
+			for (const run of fills.covered(start, end ?? UNBOUNDED, asker)) {
+				for (const gap of delivered.gaps(run.start, run.end)) {
+					const skipped = this.#skipped.walk(gap.start, gap.end).next().value;
+					if (!skipped) continue;
+					lowest = max(gap.start, skipped.start);
+					break;
+				}
+				if (lowest !== undefined) break;
+			}
 		}
 		// Only the buffered groups are in key order, so only they share a walk.
 		const stale = drift && this.#staleness(drift);
@@ -5360,52 +5373,54 @@ export class Subscriber {
 
 	// Record `key` as skipped stale under `budget`, so a wider one offers it again.
 	#skip(key: bigint, budget: number): void {
-		this.#skipped.set(key, budget);
+		if (this.#delivered.has(key)) return;
+		this.#skipped.set(key, key + 1n, { start: key, end: key + 1n, budget });
 		this.#narrowest = Math.min(this.#narrowest, budget);
-		// Each kept entry holds a distinct cached group, so pruning once they outnumber the
-		// cache twice over costs O(1) per skip amortized.
-		const producer = this.#state.producer;
-		if (!producer || this.#skipped.size <= 2 * this.#state.timeline.length) return;
-		for (const skipped of this.#skipped.keys()) {
-			if (!cachedHolds(producer, skipped)) this.#skipped.delete(skipped);
-		}
+		this.#boundSkips();
+		this.#onSkip?.(key, budget);
 	}
 
-	// Offer again the cached groups skipped as stale under a budget narrower than `budget` gives
-	// them, now that it widened. Each stays recorded, judged under what it gives now, until it is
-	// handed out or skipped again, so a newer one handed out first never folds it into #delivered.
-	// Costs the skipped groups, never the cache. Mirrors the Rust `Skipped::widened`.
-	#reoffer(budget: Budget): void {
-		// A skip is judged under the budget current then, so an equal one offers nothing again.
-		if (this.#reofferedUnder?.equals(budget)) return;
+	// Retire the lowest runs. Reopening the span between them would replay
+	// groups the reader actually handed out.
+	#boundSkips(): void {
+		if (this.#skipped.size > MAX_RUNS)
+			this.#skipped.set(0n, this.#skipped.all[this.#skipped.size - MAX_RUNS].start);
+	}
+
+	// Offer exact skips under a wider budget through the cache or the normal
+	// miss path. Mirrors the Rust Skipped::widened and Cursor::reowe.
+	#reoffer(budget: Budget): boolean {
+		if (!this.#skipped.size || this.#reofferedUnder?.equals(budget)) return false;
 		this.#reofferedUnder = budget;
-		if (this.#skipped.size === 0 || budget.widest() <= this.#narrowest) return;
+		if (budget.widest() <= this.#narrowest) return false;
+		const producer = this.#state.producer;
 		const keys: bigint[] = [];
-		let narrowest = Number.POSITIVE_INFINITY;
-		for (const [key, judged] of this.#skipped) {
-			const now = budget.at(key);
-			if (judged >= now) {
-				narrowest = Math.min(narrowest, judged);
-				continue;
-			}
-			this.#skipped.set(key, now);
-			narrowest = Math.min(narrowest, now);
-			keys.push(key);
-			// Judged again, so a stale drop not reported yet is withdrawn.
-			const pending = [...this.#pending];
-			if (dropAt(pending, key)?.maxAge !== undefined) {
-				this.#pending = new Queue(
-					pending.flatMap((run) =>
-						run.start <= key && key < run.end && run.maxAge !== undefined
-							? removeRun([run], key, key + 1n)
-							: [run],
-					),
-				);
+		let changed = false;
+		for (const skipped of [...this.#skipped.all]) {
+			for (const [run, now] of budget.runs(skipped.start, skipped.end)) {
+				if (skipped.budget >= now) continue;
+				const { start, end } = run;
+				this.#skipped.set(start, end, { start, end, budget: now });
+				this.#delivered.remove(start, end);
+				changed = true;
+				if (producer) {
+					insertRun(this.#unjudged, start, end);
+					cutRun(this.#givenUp, start, end);
+					for (const key of cachedIn(producer, start, end)) keys.push(key);
+				}
+				// Withdraw only stale verdicts that have not been reported.
+				if (this.#pending.first)
+					this.#pending = new Queue(
+						[...this.#pending].flatMap((drop) =>
+							drop.maxAge === undefined ? [drop] : removeRun([drop], start, end),
+						),
+					);
 			}
 		}
-		this.#narrowest = narrowest;
-		const producer = this.#state.producer;
+		this.#boundSkips();
+		this.#narrowest = this.#skipped.all.reduce((min, run) => Math.min(min, run.budget), Number.POSITIVE_INFINITY);
 		if (producer && !this.#left && keys.length > 0) reofferKeys(producer, this.#state, keys);
+		return changed;
 	}
 
 	// The publisher's view of this reader's record.
@@ -6837,7 +6852,8 @@ export class Subscriber {
 			return producer !== undefined && receivedCopy(producer) && !subscriber.#state.dropsAnchors.peek();
 		};
 		hooks.tryRecvGroup = (subscriber, dispositions) => subscriber.#tryRecvGroup(dispositions);
-		hooks.superseded = (subscriber, stale) => {
+		hooks.superseded = (subscriber, stale, skipped) => {
+			subscriber.#onSkip = skipped;
 			subscriber.#superseded = stale;
 		};
 		hooks.parked = (subscriber) => {
@@ -6871,6 +6887,10 @@ export class Subscriber {
 				.overlapping(start, end)
 				.filter((run) => run.reason === "skip")
 				.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		hooks.fedIn = (subscriber, start, end) => {
+			const serving = subscriber.#resume?.serving();
+			return serving ? hooks.fedIn(serving, start, end) : subscriber.#state.drops.fedIn(start, end);
+		};
 		hooks.skipSource = (subscriber) => subscriber.#resume?.route ?? subscriber.#state.drops;
 		hooks.skipsSince = (subscriber, seen, below) => {
 			if (subscriber.#resume) return subscriber.#resume.skipsSince(seen, below);
@@ -7040,7 +7060,7 @@ export class Subscriber {
 					// Stale under the current budget, it is skipped when reached or already was, which
 					// stays so after the groups that convicted it leave: only a wider budget offers it
 					// again, and at the track's max age bound none does.
-					const judged = subscriber.#skipped.get(key);
+					const judged = subscriber.#skipped.at(key)?.budget;
 					if (judged !== undefined && judged >= drift.budget.at(key)) return false;
 					if (subscriber.#staleAt(key, drift)) return false;
 				}
@@ -7181,6 +7201,11 @@ export class Subscriber {
 		};
 		hooks.owes = (subscriber, start, end) => {
 			if (subscriber.#resume) return subscriber.#resume.owes(start, end);
+			// A pending producer is already attached. Its info wakes #groupChanged
+			// when it accepts, even if the answer brings no groups.
+			if (!subscriber.#state.info.peek()) {
+				return start < end && subscriber.closed.peek() === undefined && !subscriber.#settle();
+			}
 			return subscriber.#waitOwed(start, end, subscriber.#drift());
 		};
 		hooks.provenTrack = (subscriber) => {
@@ -7193,6 +7218,10 @@ export class Subscriber {
 			const subscriber = new Subscriber(name, state);
 			subscriber.#resume = source({
 				superseded: (key) => subscriber.#superseded?.(key) ?? false,
+				skipped: (key, budget) => subscriber.#skip(key, budget),
+				reoffer: (budget) =>
+					subscriber.#skipped.size > 0 &&
+					subscriber.#reoffer(budget().clamped(state.info.peek()?.maxAge?.asMillis())),
 				subscription: state.update,
 				since: () => Array.from(state.update.entries(), ([key]) => state.update.since(key)),
 				retuned: () => state.update.retuned,
@@ -7602,6 +7631,8 @@ export class Subscriber {
 	 * reads on without replaying groups already returned.
 	 * A group a live range reached whose presentation time is further behind the live edge than
 	 * that range's {@link Live.max} is skipped. The default subscription's zero takes the live edge.
+	 * Widening the budget retries up to 4,096 runs of groups skipped as stale, even after eviction.
+	 * Beyond that limit the lowest runs are forgotten. Request older history with a new subscription.
 	 * The budget remains attached after return, so a pending frame read rejects if a stalled
 	 * group becomes stale while newer data advances.
 	 *

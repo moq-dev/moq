@@ -767,6 +767,8 @@ pub(super) struct Cursor {
 	/// The group read that last parked, answered again without the walk until something
 	/// it parked on fires, once it first parks.
 	pub(super) idle: Option<Box<idle::Idle<idle::Walk>>>,
+	/// Cache count when the ordered scan began, for an outer front's backfill check.
+	pub(super) ordered_seen: Option<u64>,
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
 	/// wake: one the track has not changed since skips the lock. Made on the first poll.
 	pub(super) finished: Option<Box<kio::Watch<TrackState>>>,
@@ -1461,6 +1463,7 @@ impl Cursor {
 			key_order: false,
 			heads: None,
 			idle: None,
+			ordered_seen: None,
 			finished: None,
 			asked: Asked::default(),
 		};
@@ -2034,10 +2037,10 @@ impl Cursor {
 		self.filter.admitted_at = Some(at);
 	}
 
-	/// Move each group written off as stale that nothing can offer again, since its group
-	/// left the cache or was judged at the bound, into `taken`, which compacts what it
+	/// Move each group written off as stale that nothing can offer again, once judged at
+	/// the bound or retired past the run limit, into `taken`, which compacts what it
 	/// accounts for below its floor. Only a group a wider budget may still offer stays
-	/// written off, so the write-offs never outnumber the stale skips the cache holds.
+	/// written off, so the write-offs never outnumber the retained stale skips.
 	pub(super) fn retire_written_off(&mut self) {
 		// Only a released key can settle: every other write-off is still skipped. Taken even
 		// with nothing written off, so the released keys never pile up.
@@ -2358,26 +2361,6 @@ impl Cursor {
 	/// Record `key` as skipped stale under `budget`, so a wider one owes it again.
 	pub(super) fn skip(&mut self, key: u64, budget: Duration) {
 		self.record.skipped.insert(key, budget);
-		self.prune_skipped();
-	}
-
-	/// Forget the skipped runs left with no cached group, nor a lost one a widening asks for
-	/// again as it does any lost group: nothing can offer them again.
-	pub(super) fn prune_skipped(&mut self) {
-		// Most cursors never skip, and this runs on every hand-out.
-		if self.record.skipped.is_empty() {
-			return;
-		}
-		let state = self.state.read();
-		// A fill's answer counts too: a widening hands it back to the fills (see `reowe`).
-		let refills = self.misses.is_some();
-		self.record
-			.skipped
-			.prune(state.data.lookup.len() + state.data.eviction.lost.len(), |run| {
-				!(state.data.lookup.range(run.clone()))
-					.any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
-					&& !state.data.eviction.lost.holds(run.clone())
-			});
 	}
 
 	/// Owe again the groups this cursor skipped as stale under a budget narrower than
@@ -2393,6 +2376,12 @@ impl Cursor {
 	/// reported yet; a reported one stands.
 	pub(super) fn reowe(&mut self, run: ops::RangeInclusive<u64>) {
 		let span = *run.start()..run.end().saturating_add(1);
+		// Delivery folds can cross dormant skips. The exception proves these
+		// exact keys were never handed out, even after the eviction log expired.
+		self.record.delivered.remove(span.clone());
+		if let Some(misses) = &mut self.misses {
+			misses.reopen(span.clone());
+		}
 		self.record.written_off.remove(span.clone());
 		if self.drops.is_some() {
 			let old: Vec<_> = self
@@ -2471,8 +2460,8 @@ impl Cursor {
 		std::mem::take(&mut self.stale)
 	}
 
-	/// The lowest group at or above `from` this read holds unread, or skipped as stale under a
-	/// budget a wider one reads again, that `delivered` lacks, past any one stale even at the
+	/// The lowest group at or above `from` this read holds unread that `delivered` lacks,
+	/// past any one stale even at the
 	/// track's max age bound, judged within this read's own window and cap: no budget reads one
 	/// stale there.
 	///
@@ -2489,8 +2478,7 @@ impl Cursor {
 		let state = self.state.read();
 		let mut judge = Judge::new(&state, &drift.edge);
 		loop {
-			let unread = self.lowest_unread_in(&state, from).map(|group| group.start);
-			let key = unread.into_iter().chain(self.record.skipped.next_from(from)).min()?;
+			let key = self.lowest_unread_in(&state, from)?.start;
 			// Past the whole run handed out, not each group held in it: a copy replaced
 			// mid-run holds many the serving copy delivered.
 			if delivered.contains(key) {
@@ -2761,9 +2749,9 @@ impl Cursor {
 
 	fn hand_out_with(&mut self, key: u64, ordered: bool, logical: Option<(&mut Delivered, FoldTerms<'_>)>) {
 		if ordered {
+			self.record.skipped.forget(0..key + 1);
 			self.record.delivered.forget_below(key);
 		}
-		self.prune_skipped();
 		self.record.delivered.insert(key);
 		let mut delivered = std::mem::take(&mut self.record.delivered);
 		let terms = FoldTerms {
@@ -2842,8 +2830,8 @@ impl Cursor {
 
 	/// Forget the gaps in `delivered` below each group past the budget of `terms` now whose
 	/// every key is past it too, as its own successor judges it, whether this track holds it or
-	/// not: one landing there would be written off. A group skipped as stale is not forgotten,
-	/// since a wider budget owes it again, and neither is one a widening still owes, which a
+	/// not: one landing there would be written off. A dormant skip survives the fold in its own
+	/// record. Never fold past one a widening still owes, which a
 	/// newest-first re-offer has yet to judge, nor any gap at or above `keep`. A gap no range
 	/// holds, which the budget never judged, a range added later owes again (see
 	/// [`Delivered::fold_below`]).
@@ -2858,7 +2846,18 @@ impl Cursor {
 			return;
 		}
 		let owed = self.filter.owed.first().map(|run| *run.start());
-		let kept = self.record.skipped.lowest().into_iter().chain(owed).chain(keep).min();
+		// A widening can be waiting for a refill after the cache let the group go.
+		let filling = self.misses.as_ref().and_then(|misses| {
+			let mut fill = misses.lowest()?;
+			loop {
+				let skipped = self.record.skipped.next_from(fill)?;
+				if skipped == fill {
+					return Some(fill);
+				}
+				fill = misses.next_from(skipped)?;
+			}
+		});
+		let kept = filling.into_iter().chain(owed).chain(keep).min();
 		let state = self.state.read();
 		let bound = state.max_age_bound();
 		// Share the edge and clock across the copy and logical reader. Judge each one's oldest
@@ -3772,6 +3771,7 @@ impl Cursor {
 		idle::Idle::disarm(&mut self.idle);
 		self.filter.seek = None;
 		self.next_key = floor;
+		self.record.skipped.forget(0..floor);
 		self.count_admitted();
 		// A group delivered on another copy is not a stale skip on this one.
 		if !self.seek_pending.is_empty() {
@@ -3881,11 +3881,14 @@ impl Cursor {
 		}
 		let group = loop {
 			let window = &self.filter.window;
+			let began = Cell::new(None);
 			let polled = self.poll(waiter, |state| {
+				began.set(Some(state.data.cached));
 				state
 					.poll_next_in_range(floor, end, window)
 					.map_ok(|group| (group, snapshot(state)))
 			});
+			self.ordered_seen = seen.map(|(cached, ..)| cached).or(began.get());
 			// A moved window moved the servable edge `drift` was judged against. A feed found ended
 			// settles the window first and starts over from the next key, as the arrival read does:
 			// the window may now reach below groups this walk stepped over.
