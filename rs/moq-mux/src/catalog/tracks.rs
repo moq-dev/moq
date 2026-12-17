@@ -465,7 +465,9 @@ impl<E: CatalogExt> Reserved<E> {
 		Self {
 			catalog,
 			interval: None,
-			role: Role::Publisher { minted: Default::default() },
+			role: Role::Publisher {
+				minted: Default::default(),
+			},
 		}
 	}
 
