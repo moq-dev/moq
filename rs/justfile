@@ -512,7 +512,8 @@ miri-seeds seeds="8":
 tsan suite="all":
     bash sh/rs/tsan.sh "$1"
 
-# Prove transport, congestion control, moq-auth path splitting and moq-net's Kani harnesses: the varint codecs, the
+# Prove transport, congestion control, moq-auth path splitting, kixel-net's route and claim steps against the
+# route algebra, and moq-net's Kani harnesses: the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Needs `cargo install --locked
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
@@ -522,6 +523,7 @@ kani:
     cargo kani -p kuic --target-dir "${CARGO_TARGET_DIR:-target}/kani"
     kani rs/moq-auth/verify/path.rs
     cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+    cargo kani -p kixel-net --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
 # Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:

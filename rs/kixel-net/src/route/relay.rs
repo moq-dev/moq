@@ -4030,3 +4030,6 @@ impl<N: fmt::Debug, I: fmt::Debug, A: fmt::Debug> fmt::Debug for Router<N, I, A>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod proofs;
