@@ -16350,6 +16350,10 @@ rec {
             packageId = "core_affinity";
           }
           {
+            name = "foldhash";
+            packageId = "foldhash";
+          }
+          {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
@@ -21358,6 +21362,11 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -21384,6 +21393,10 @@ rec {
           {
             name = "tracing-test";
             packageId = "tracing-test";
+          }
+          {
+            name = "url";
+            packageId = "url";
           }
           {
             name = "workspace-hack";

@@ -1,21 +1,22 @@
-//! One UDP port shared by QUIC and the WebRTC media path.
+//! One UDP port shared by QUIC, the WebRTC media path, and SRT.
 //!
 //! A QUIC listener's socket classifies every datagram it reads with
-//! [`kuic_sock::demux`]: QUIC stays on the endpoint, and ICE, DTLS, and RTP
-//! are diverted to a [`WebRtc`] feed that an embedder hands to its WebRTC stack.
+//! [`kuic_sock::demux`]: QUIC stays on the endpoint, ICE, DTLS, and RTP
+//! are diverted to a [`WebRtc`] feed that an embedder hands to its WebRTC stack,
+//! and SRT handshakes and pinned SRT sessions to an [`Srt`] feed for its SRT listener.
 //! Anything else is dropped and counted. The split runs inline in the endpoint's
 //! receive, so a QUIC datagram is never copied or handed across tasks.
 
 use std::{
 	io::{self, IoSliceMut},
 	net::{IpAddr, SocketAddr},
-	sync::{Arc, Mutex},
+	sync::{Arc, Mutex, Weak},
 	task::{Context, Poll},
 };
 
 use bytes::Bytes;
 use kuic_sock::{
-	demux::{Flows, Queue, Route},
+	demux::{Flows, Queue, Route, SrtOwner},
 	udp::RecvMeta,
 };
 
@@ -29,21 +30,21 @@ use super::driver::{
 	endpoint::{AsyncUdpSocket, Endpoint},
 };
 
-/// The bytes a [`WebRtc`] feed may hold before it drops, shared by every source.
+/// The bytes a [`WebRtc`] or [`Srt`] feed may hold before it drops, shared by every source.
 const CAPACITY: usize = 4 << 20;
 
 /// A QUIC listener's demux: what its socket diverts, pins, and drops.
 ///
 /// Clones share one state, so every shard of a worker group feeds one [`WebRtc`]
-/// and counts into one [`Counters`]. Set it as
+/// and one [`Srt`], and counts into one [`Counters`]. Set it as
 /// [`server::Config::demux`](crate::server::Config::demux) and keep a clone.
 #[derive(Clone, Debug, Default)]
 pub struct Demux {
 	/// Liveness: a [`WebRtc`] consumes it, and closes once every clone and every
 	/// listening socket's [`Divert`] is gone.
-	live: kio::Producer<()>,
+	webrtc: kio::Producer<()>,
 	shared: Arc<Shared>,
-	/// The listening sockets a [`WebRtc`] answers through.
+	/// The listening sockets a [`WebRtc`] answers through, whichever binding they belong to.
 	sockets: Arc<Mutex<Vec<Answer>>>,
 }
 
@@ -51,7 +52,11 @@ pub struct Demux {
 struct Shared {
 	flows: Flows,
 	counters: Counters,
+	/// The [`WebRtc`] feeds' queue.
 	queue: kio::Shared<Queue<Datagram>>,
+	/// The binding whose sockets listen now, empty before the first and between bindings.
+	/// Its lock also makes taking an [`Srt`] exclusive.
+	bound: Mutex<Weak<Binding>>,
 }
 
 impl Default for Shared {
@@ -60,8 +65,51 @@ impl Default for Shared {
 			flows: Flows::default(),
 			counters: Counters::default(),
 			queue: kio::Shared::new(Queue::new(CAPACITY)),
+			bound: Mutex::default(),
 		}
 	}
+}
+
+/// One set of listening sockets, those alive at once, and the SRT feed they serve.
+///
+/// Every listening socket's [`Divert`] holds it, and nothing else does outside the
+/// [`Shared::bound`] lock, so it ends when the last one drops, retiring every pin its [`Srt`]
+/// took. Each binding has its own queue, sockets, and [`SrtOwner`], so an [`Srt`] taken on
+/// sockets since released never reads, answers through, or routes for the ones bound after.
+#[derive(Debug)]
+struct Binding {
+	queue: kio::Shared<Queue<Datagram>>,
+	/// The sockets its [`Srt`] answers through.
+	sockets: Arc<Mutex<Vec<Answer>>>,
+	/// Its [`Srt`]'s right to pin, which releases every pin once retired.
+	owner: SrtOwner,
+	/// The [`Srt`]'s liveness, produced by the sockets alone, so a feed ends with them
+	/// whatever [`Demux`] clones remain.
+	live: kio::Producer<()>,
+}
+
+impl Binding {
+	fn new(flows: &Flows) -> Self {
+		Self {
+			queue: kio::Shared::new(Queue::new(CAPACITY)),
+			sockets: Arc::default(),
+			owner: flows.srt_owner(),
+			live: kio::Producer::default(),
+		}
+	}
+}
+
+impl Drop for Binding {
+	fn drop(&mut self) {
+		self.owner.retire();
+	}
+}
+
+/// A stack the split diverts to.
+#[derive(Clone, Copy, Debug)]
+enum Lane {
+	WebRtc,
+	Srt,
 }
 
 impl Demux {
@@ -76,22 +124,62 @@ impl Demux {
 	/// dropped as [`Discard::Unclaimed`]. Feeds share one queue.
 	pub fn webrtc(&self) -> WebRtc {
 		// The first feed starts clean rather than reading what a previous one left.
-		if !self.live.wanted() {
+		if !self.webrtc.wanted() {
 			self.shared.queue.lock().clear();
 		}
 		WebRtc {
-			live: self.live.consume(),
+			feed: Feed {
+				live: self.webrtc.consume(),
+				queue: self.shared.queue.clone(),
+				sockets: self.sockets.clone(),
+			},
 			shared: self.shared.clone(),
-			sockets: self.sockets.clone(),
 		}
 	}
 
-	/// The receive half a listening socket runs, which keeps the feed open until the
-	/// endpoint releases the socket, so the feed ends with the listener even when no
-	/// clone of this is kept.
+	/// Start diverting SRT to the one feed the bound port has: every SRT caller's handshake
+	/// request, and everything from an address its listener [pins](Srt::pin).
+	///
+	/// `None` until a QUIC listener running this demux has bound its port, once every
+	/// listening socket is released, and while another [`Srt`] taken on the same sockets, from
+	/// any clone, is alive. Without a feed, that traffic is dropped as [`Discard::Unclaimed`];
+	/// a new feed starts clean.
+	pub fn srt(&self) -> Option<Srt> {
+		let current = self.shared.bound.lock().unwrap();
+		let binding = current.upgrade()?;
+		let local = {
+			let sockets = binding.sockets.lock().unwrap();
+			sockets.iter().find(|socket| !socket.slot.is_released())?.local
+		};
+		// Each [`Srt`] runs its own SRT listener, so a datagram one read would be lost to the other.
+		if binding.live.wanted() {
+			return None;
+		}
+		binding.queue.lock().clear();
+		Some(Srt {
+			feed: Feed {
+				live: binding.live.consume(),
+				queue: binding.queue.clone(),
+				sockets: binding.sockets.clone(),
+			},
+			owner: binding.owner.clone(),
+			local,
+		})
+	}
+
+	/// The receive half a listening socket runs, which keeps the feeds open until the
+	/// endpoint releases the socket, so they end with the listener even when no clone
+	/// of this is kept. It joins the sockets listening now, or starts a new binding.
 	pub(crate) fn divert(&self) -> Divert {
+		let mut current = self.shared.bound.lock().unwrap();
+		let srt = current.upgrade().unwrap_or_else(|| {
+			let binding = Arc::new(Binding::new(&self.shared.flows));
+			*current = Arc::downgrade(&binding);
+			binding
+		});
 		Divert {
-			live: self.live.clone(),
+			webrtc: self.webrtc.clone(),
+			srt,
 			shared: self.shared.clone(),
 		}
 	}
@@ -108,22 +196,28 @@ impl Demux {
 	///
 	/// Only its slot is kept, which the endpoint empties when it releases the port.
 	pub(crate) fn attach(&self, endpoint: &Endpoint) {
-		self.sockets.lock().unwrap().push(Answer {
-			slot: endpoint.inner.slot.clone(),
-			ipv6: endpoint.local_addr().is_ipv6(),
-		});
+		self.answer(endpoint.inner.slot.clone(), endpoint.local_addr());
+	}
+
+	/// Answer through `slot`, from the binding listening now as well as for WebRTC.
+	fn answer(&self, slot: Arc<Slot>, local: SocketAddr) {
+		let answer = Answer { slot, local };
+		if let Some(binding) = self.shared.bound.lock().unwrap().upgrade() {
+			binding.sockets.lock().unwrap().push(answer.clone());
+		}
+		self.sockets.lock().unwrap().push(answer);
 	}
 }
 
-/// A listening socket a [`WebRtc`] answers through.
-#[derive(Debug)]
+/// A listening socket a feed answers through.
+#[derive(Clone, Debug)]
 struct Answer {
 	slot: Arc<Slot>,
-	/// Whether the socket is AF_INET6, so an IPv4 destination needs its mapped form.
-	ipv6: bool,
+	/// Its bound address. An AF_INET6 socket needs an IPv4 destination's mapped form.
+	local: SocketAddr,
 }
 
-/// A datagram diverted to the WebRTC media path.
+/// A datagram diverted to the WebRTC media path or SRT.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Datagram {
@@ -141,9 +235,8 @@ pub struct Datagram {
 /// Diverting runs while any feed is alive; drop it to stop.
 #[derive(Debug)]
 pub struct WebRtc {
-	live: kio::Consumer<()>,
+	feed: Feed,
 	shared: Arc<Shared>,
-	sockets: Arc<Mutex<Vec<Answer>>>,
 }
 
 impl WebRtc {
@@ -151,17 +244,7 @@ impl WebRtc {
 	/// it split is released.
 	#[kio::wrapper]
 	pub fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Datagram>> {
-		if let Poll::Ready(mut queue) = self.shared.queue.poll(waiter, |queue| match queue.is_empty() {
-			true => Poll::Pending,
-			false => Poll::Ready(()),
-		}) {
-			return Poll::Ready(queue.pop());
-		}
-		// Nothing queued; nothing more arrives once the listener is gone.
-		match self.live.poll_closed(waiter) {
-			Poll::Ready(()) => Poll::Ready(self.shared.queue.lock().pop()),
-			Poll::Pending => Poll::Pending,
-		}
+		self.feed.poll_recv(waiter)
 	}
 
 	/// Send `transmit` from the shared port, with GSO and ECN as it asks.
@@ -175,12 +258,89 @@ impl WebRtc {
 	/// ([`kuic_sock::udp::is_unreachable_err`]) comes back, and anything else is logged.
 	#[kio::wrapper]
 	pub fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
+		self.feed.poll_send(waiter, transmit)
+	}
+
+	/// Route every datagram from `remote` to this feed, whatever its first byte,
+	/// until the returned [`Pin`] drops.
+	pub fn pin(&self, remote: SocketAddr) -> Pin {
+		self.shared.flows.pin(remote)
+	}
+}
+
+/// The SRT share of one binding of a [`Demux`]'s port: callers' handshake requests and pinned
+/// sessions from the sockets listening when it was taken, and a way to answer through them.
+///
+/// Diverting runs while it is alive; drop it to stop, and to let [`Demux::srt`] hand out another.
+#[derive(Debug)]
+pub struct Srt {
+	feed: Feed,
+	owner: SrtOwner,
+	local: SocketAddr,
+}
+
+impl Srt {
+	/// The next datagram, or `None` once the listening sockets it was taken on are released,
+	/// whatever clones of its [`Demux`] remain and whatever sockets are bound since.
+	#[kio::wrapper]
+	pub fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Datagram>> {
+		self.feed.poll_recv(waiter)
+	}
+
+	/// Send `transmit` from the shared port, as [`WebRtc::poll_send`] does, through the
+	/// sockets it was taken on; once they are released, the datagram is lost.
+	#[kio::wrapper]
+	pub fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
+		self.feed.poll_send(waiter, transmit)
+	}
+
+	/// Route every datagram from `remote` to this feed, whatever it carries, until the
+	/// returned [`Pin`] drops or the sockets it was taken on are released. An address WebRTC
+	/// has pinned stays WebRTC's.
+	///
+	/// Take it once a caller's handshake completes and before answering it, so nothing the
+	/// caller sends after the answer misses the feed. Pins key on the remote address alone, so
+	/// on a wildcard bind one caller reaching two local addresses is one session.
+	pub fn pin(&self, remote: SocketAddr) -> Pin {
+		self.owner.pin(remote)
+	}
+
+	/// The address of the listening socket this feed was taken on.
+	pub fn local_addr(&self) -> SocketAddr {
+		self.local
+	}
+}
+
+/// What a [`WebRtc`] or [`Srt`] reads and answers through.
+#[derive(Debug)]
+struct Feed {
+	live: kio::Consumer<()>,
+	queue: kio::Shared<Queue<Datagram>>,
+	sockets: Arc<Mutex<Vec<Answer>>>,
+}
+
+impl Feed {
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Datagram>> {
+		if let Poll::Ready(mut queue) = self.queue.poll(waiter, |queue| match queue.is_empty() {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		}) {
+			return Poll::Ready(queue.pop());
+		}
+		// Nothing queued; nothing more arrives once the listener is gone.
+		match self.live.poll_closed(waiter) {
+			Poll::Ready(()) => Poll::Ready(self.queue.lock().pop()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
+	fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
 		// Any member of a reuseport group answers from the same port.
 		let sockets = self.sockets.lock().unwrap();
 		let Some(socket) = sockets.iter().find(|socket| !socket.slot.is_released()) else {
 			return Poll::Ready(Ok(()));
 		};
-		let destination = match (transmit.destination, socket.ipv6) {
+		let destination = match (transmit.destination, socket.local.is_ipv6()) {
 			(SocketAddr::V4(v4), true) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
 			(destination, _) => destination,
 		};
@@ -189,12 +349,6 @@ impl WebRtc {
 			..*transmit
 		};
 		socket.slot.poll_send(&transmit, Payload::Data, &mut waiter.context())
-	}
-
-	/// Route every datagram from `remote` to this feed, whatever its first byte,
-	/// until the returned [`Pin`] drops.
-	pub fn pin(&self, remote: SocketAddr) -> Pin {
-		self.shared.flows.pin(remote)
 	}
 }
 
@@ -245,7 +399,9 @@ impl AsyncUdpSocket for Split {
 /// The receive half of a [`Demux`], run by each listening socket.
 #[derive(Clone, Debug)]
 pub(crate) struct Divert {
-	live: kio::Producer<()>,
+	webrtc: kio::Producer<()>,
+	/// The binding this socket listens in.
+	srt: Arc<Binding>,
 	shared: Arc<Shared>,
 }
 
@@ -288,7 +444,8 @@ impl Divert {
 					buf.copy_within(start..end, kept);
 					kept += end - start;
 				}
-				Route::WebRtc => self.push(meta, &buf[start..end]),
+				Route::WebRtc => self.push(Lane::WebRtc, meta, &buf[start..end]),
+				Route::Srt => self.push(Lane::Srt, meta, &buf[start..end]),
 				Route::Discard(reason) => self.shared.counters.discard(reason),
 				// A stack this listener does not serve yet.
 				_ => self.shared.counters.discard(Discard::Unknown),
@@ -298,8 +455,12 @@ impl Divert {
 		kept
 	}
 
-	fn push(&self, meta: &RecvMeta, data: &[u8]) {
-		if !self.live.wanted() {
+	fn push(&self, lane: Lane, meta: &RecvMeta, data: &[u8]) {
+		let (wanted, queue) = match lane {
+			Lane::WebRtc => (self.webrtc.wanted(), &self.shared.queue),
+			Lane::Srt => (self.srt.live.wanted(), &self.srt.queue),
+		};
+		if !wanted {
 			self.shared.counters.discard(Discard::Unclaimed);
 			return;
 		}
@@ -310,7 +471,7 @@ impl Divert {
 			data: Bytes::copy_from_slice(data),
 		};
 		let cost = data.len() + size_of::<Datagram>();
-		if self.shared.queue.lock().push(remote, cost, datagram).is_err() {
+		if queue.lock().push(remote, cost, datagram).is_err() {
 			self.shared.counters.discard(Discard::Overflow);
 		}
 	}
@@ -467,6 +628,217 @@ mod tests {
 		split(&divert, &[(remote(2), &[&big])]);
 		assert_eq!(demux.counters().get(Discard::Overflow), overflow);
 		assert_eq!(drain(&feed).last().map(|(remote, _)| *remote), Some(remote(2)));
+	}
+
+	/// The start of an SRT caller's induction: the handshake header, HSv4, a datagram socket,
+	/// and handshake type 1, padded to a handshake's length.
+	fn induction() -> Vec<u8> {
+		let mut packet = vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0, 0, 0, 0];
+		packet.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+		packet.resize(64, 0);
+		packet
+	}
+
+	/// A listening socket that never receives and counts what it sends.
+	#[derive(Debug)]
+	struct Stub {
+		local: SocketAddr,
+		sent: Arc<std::sync::atomic::AtomicUsize>,
+	}
+
+	impl AsyncUdpSocket for Stub {
+		fn poll_recv(
+			&self,
+			_cx: &mut Context<'_>,
+			_bufs: &mut [IoSliceMut<'_>],
+			_meta: &mut [RecvMeta],
+		) -> Poll<io::Result<usize>> {
+			Poll::Pending
+		}
+
+		fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+			self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			Ok(())
+		}
+
+		fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn local_addr(&self) -> io::Result<SocketAddr> {
+			Ok(self.local)
+		}
+	}
+
+	fn local(port: u16) -> SocketAddr {
+		SocketAddr::from(([127, 0, 0, 1], port))
+	}
+
+	/// A listening socket of `demux`'s on `port`: its receive half, the slot its endpoint
+	/// releases, and how many datagrams it sent.
+	fn bind(demux: &Demux, port: u16) -> (Divert, Arc<Slot>, Arc<std::sync::atomic::AtomicUsize>) {
+		let divert = demux.divert();
+		let sent = Arc::default();
+		let stub = Stub {
+			local: local(port),
+			sent: Arc::clone(&sent),
+		};
+		let slot = Arc::new(Slot::new(Box::new(stub)));
+		demux.answer(slot.clone(), local(port));
+		(divert, slot, sent)
+	}
+
+	fn answer(srt: &Srt) {
+		let transmit = Transmit {
+			destination: remote(1),
+			ecn: None,
+			contents: &[0x80, 0],
+			segment_size: None,
+			src_ip: None,
+		};
+		assert!(matches!(
+			srt.poll_send(&kio::Waiter::noop(), &transmit),
+			Poll::Ready(Ok(()))
+		));
+	}
+
+	fn drain_srt(feed: &Srt) -> Vec<(SocketAddr, Vec<u8>)> {
+		std::iter::from_fn(|| match feed.poll_recv(&kio::Waiter::noop()) {
+			Poll::Ready(Some(datagram)) => Some((datagram.remote, datagram.data.to_vec())),
+			_ => None,
+		})
+		.collect()
+	}
+
+	/// An SRT handshake reaches the SRT feed, then its pin carries the session's data packets,
+	/// which look like QUIC, while a new address's QUIC still reaches the endpoint.
+	#[test]
+	fn an_srt_session_reaches_its_feed_beside_quic() {
+		let demux = Demux::default();
+		let webrtc = demux.webrtc();
+		let (divert, _slot, _sent) = bind(&demux, 443);
+		let srt = demux.srt().unwrap();
+		assert_eq!(srt.local_addr(), local(443));
+		let induction = induction();
+		let kept = split(&divert, &[(remote(1), &[&induction])]);
+		assert!(kept.is_empty());
+		assert_eq!(drain_srt(&srt), [(remote(1), induction.clone())]);
+
+		let pin = srt.pin(remote(1));
+		let kept = split(
+			&divert,
+			&[(remote(1), &[&[0x40, 1], &[0x80, 2]]), (remote(2), &[&[0x40, 3]])],
+		);
+		assert_eq!(kept, [(remote(2), 2, vec![0x40, 3])]);
+		assert_eq!(
+			drain_srt(&srt),
+			[(remote(1), vec![0x40, 1]), (remote(1), vec![0x80, 2])]
+		);
+		assert!(drain(&webrtc).is_empty());
+
+		drop(pin);
+		let kept = split(&divert, &[(remote(1), &[&[0x40, 1]])]);
+		assert_eq!(kept.len(), 1);
+	}
+
+	#[test]
+	fn srt_traffic_waits_for_a_feed() {
+		let demux = Demux::default();
+		let _webrtc = demux.webrtc();
+		let (divert, _slot, _sent) = bind(&demux, 443);
+		let induction = induction();
+		split(&divert, &[(remote(1), &[&induction])]);
+		assert_eq!(demux.counters().get(Discard::Unclaimed), 1);
+
+		// The WebRTC feed's queue is not the SRT feed's.
+		let srt = demux.srt().unwrap();
+		split(&divert, &[(remote(1), &[&[0x16, 0xfe, 0xfd]])]);
+		assert!(drain_srt(&srt).is_empty());
+		split(&divert, &[(remote(1), &[&induction])]);
+		assert_eq!(drain_srt(&srt).len(), 1);
+	}
+
+	/// One SRT listener reads a port at a time, whichever clone asked, and another may take
+	/// over once it drops, starting clean.
+	#[test]
+	fn the_srt_feed_is_exclusive() {
+		let demux = Demux::default();
+		assert!(demux.srt().is_none(), "no socket is bound yet");
+		let (divert, _slot, _sent) = bind(&demux, 443);
+		let first = demux.srt().unwrap();
+		assert!(demux.clone().srt().is_none());
+
+		split(&divert, &[(remote(1), &[&induction()])]);
+		drop(first);
+		let second = demux.srt().unwrap();
+		assert!(drain_srt(&second).is_empty());
+		split(&divert, &[(remote(1), &[&induction()])]);
+		assert_eq!(drain_srt(&second).len(), 1);
+	}
+
+	/// The SRT feed ends with the listening sockets, even while a demux clone is kept, as an
+	/// embedded relay keeps one, and none can be taken once they are released.
+	#[test]
+	fn the_srt_feed_ends_with_the_sockets_despite_a_clone() {
+		let demux = Demux::default();
+		let (divert, slot, _sent) = bind(&demux, 443);
+		let srt = demux.srt().unwrap();
+		let _pin = srt.pin(remote(1));
+		let waiter = kio::Waiter::noop();
+		assert!(srt.poll_recv(&waiter).is_pending());
+
+		slot.release();
+		drop(divert);
+		assert!(matches!(srt.poll_recv(&waiter), Poll::Ready(None)));
+		assert!(demux.srt().is_none());
+		// Its pins went with the sockets.
+		assert_eq!(demux.shared.flows.route(remote(1), &[0x40]), Route::Quic);
+	}
+
+	/// Sockets bound after a feed's are released get their own feed, which the old one, still
+	/// held with its pin, neither blocks, reads from, answers through, nor routes for.
+	#[test]
+	fn a_rebind_leaves_the_old_srt_feed_behind() {
+		let demux = Demux::default();
+		let (divert, slot, _sent) = bind(&demux, 443);
+		let old = demux.srt().unwrap();
+		let pin = old.pin(remote(1));
+		slot.release();
+		drop(divert);
+
+		let (divert, _slot, sent) = bind(&demux, 444);
+		let new = demux.srt().unwrap();
+		assert_eq!(new.local_addr(), local(444));
+		assert!(demux.srt().is_none(), "the new sockets' feed is taken");
+
+		// The old pin no longer routes, so the address's QUIC reaches the new endpoint.
+		assert_eq!(split(&divert, &[(remote(1), &[&[0x40, 1]])]).len(), 1);
+		// A pin taken on the old feed now is inert too.
+		let late = old.pin(remote(2));
+		assert_eq!(split(&divert, &[(remote(2), &[&[0x40, 2]])]).len(), 1);
+
+		split(&divert, &[(remote(3), &[&induction()])]);
+		assert!(matches!(old.poll_recv(&waiter()), Poll::Ready(None)));
+		assert_eq!(drain_srt(&new).len(), 1);
+
+		answer(&old);
+		assert_eq!(
+			sent.load(std::sync::atomic::Ordering::Relaxed),
+			0,
+			"the old feed answered through the new socket"
+		);
+		answer(&new);
+		assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+		// The new feed pins the same address, and the old guards dropping later leave it pinned.
+		let _pin = new.pin(remote(1));
+		drop((pin, late));
+		assert!(split(&divert, &[(remote(1), &[&[0x40, 1]])]).is_empty());
+		assert_eq!(drain_srt(&new).len(), 1);
+	}
+
+	fn waiter() -> kio::Waiter {
+		kio::Waiter::noop()
 	}
 
 	#[test]
