@@ -88,7 +88,8 @@ pub struct Config {
 	#[serde(default)]
 	pub web: web::Config,
 
-	/// Stats collection and publishing. Disabled by default.
+	/// Stats collection and publishing. Off by default, or aggregate totals for
+	/// `/metrics` when `internal.listen` is set; see `stats.mode`.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub stats: stats::Config,
@@ -566,6 +567,7 @@ impl Config {
 		self.check_runtime()?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
+		self.stats.default_mode(self.internal.listen.is_some());
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
 		self.cluster.listen.check()?;
