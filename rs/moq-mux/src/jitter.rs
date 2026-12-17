@@ -1171,8 +1171,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.delay
 	}
 
-	/// Hold every other track's frames that decode after the last frame of `keys`, tracks whose
-	/// next frames may decode before them, until those push frames decoding no earlier; all of
+	/// Hold every track's frames that decode after the last frame of any other track in `keys`,
+	/// tracks whose next frames may decode before them, until those push frames decoding no earlier; all of
 	/// a generation they have yet to push to. Held frames go out in neither order nor a shed
 	/// ([`Self::shed`]), and their track reads on while its budget lasts ([`Self::full`]). A
 	/// track whose queue spans more than `span` releases its front anyway, so one that stalls
@@ -1186,12 +1186,14 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let Some(hold) = &self.hold else {
 			return false;
 		};
-		!hold.keys.contains(key)
-			&& hold.keys.iter().any(|behind| {
-				self.tracks.get(behind).is_none_or(|last| {
-					last.generation < generation || (last.generation == generation && last.decode < decode)
-				})
+		// A held track waits behind the others too, never itself, so clocks settling at different
+		// depths go out in decode order. Each waits only on a track whose last frame decodes before
+		// its front, which can't be mutual.
+		hold.keys.iter().filter(|behind| *behind != key).any(|behind| {
+			self.tracks.get(behind).is_none_or(|last| {
+				last.generation < generation || (last.generation == generation && last.decode < decode)
 			})
+		})
 	}
 
 	/// Whether the hold keeps back the front of `key`'s queue: it decodes past what the hold lets

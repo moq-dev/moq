@@ -6619,7 +6619,7 @@ async fn zero_delay_keeps_arrival_order() {
 #[tokio::test(start_paused = true)]
 async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
 	for delay in [Duration::ZERO, Duration::from_millis(100)] {
-		untimed_keyframe_held_for_reordering(delay, false).await;
+		untimed_keyframe_held_for_reordering(delay, false, false).await;
 	}
 }
 
@@ -6628,7 +6628,15 @@ async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
 /// carrying the clock past it and past the audio waiting on it.
 #[tokio::test(start_paused = true)]
 async fn zero_delay_plain_video_waits_for_an_untimed_keyframe_held_for_reordering() {
-	untimed_keyframe_held_for_reordering(Duration::ZERO, true).await;
+	untimed_keyframe_held_for_reordering(Duration::ZERO, true, false).await;
+}
+
+/// The same with a second untimed High rendition at 360p, whose level bound reorders sixteen
+/// pictures to the 720p rendition's five: the shallower clock waits for the deeper one's first
+/// picture rather than carrying the PCR past it and the Baseline keyframe.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_untimed_clocks_of_different_depths_wait_for_each_other() {
+	untimed_keyframe_held_for_reordering(Duration::ZERO, true, true).await;
 }
 
 /// Video that stalls with its untimed keyframe still held for reordering, beside audio that
@@ -6702,6 +6710,12 @@ const UNTIMED_ORDER: [u64; 15] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 
 
 /// Write the untimed High rendition's picture of `tick`, in decode order.
 fn untimed_picture(rig: &mut Interleave, tick: u64) {
+	let frame = untimed_frame(rig.offset, tick);
+	rig.video.write(frame).unwrap();
+}
+
+/// An untimed High picture of `tick`, in decode order, a minute in at `offset`.
+fn untimed_frame(offset: u64, tick: u64) -> Frame {
 	let (gop, index) = (tick / GOP, tick % GOP);
 	let keyframe = index == 0;
 	let slice = if keyframe {
@@ -6709,20 +6723,34 @@ fn untimed_picture(rig: &mut Interleave, tick: u64) {
 	} else {
 		vec![0x41u8; 400]
 	};
-	rig.video
-		.write(Frame {
-			timestamp: Timestamp::from_micros(rig.offset + (gop * GOP + UNTIMED_ORDER[index as usize] + 1) * VIDEO_US)
-				.unwrap(),
-			decode: None,
-			duration: None,
-			payload: length_prefixed(&[&slice]),
-			keyframe,
-		})
-		.unwrap();
+	Frame {
+		timestamp: Timestamp::from_micros(offset + (gop * GOP + UNTIMED_ORDER[index as usize] + 1) * VIDEO_US).unwrap(),
+		decode: None,
+		duration: None,
+		payload: length_prefixed(&[&slice]),
+		keyframe,
+	}
 }
 
-async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool) {
+async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool, deep: bool) {
 	let mut rig = untimed_high().await;
+	// A second untimed High rendition at 360p, which the level lets reorder deeper.
+	let mut deep = deep.then(|| {
+		let track = rig
+			._broadcast
+			.create_track(
+				rig._broadcast.unique_name(".avc1"),
+				hang::container::track_info(hang::catalog::PRIORITY.video),
+			)
+			.unwrap();
+		let mut snapshot = rig._catalog.modify(None).unwrap();
+		let mut cfg = snapshot.video.renditions.values().next().unwrap().clone();
+		cfg.coded_width = Some(640);
+		cfg.coded_height = Some(360);
+		snapshot.video.renditions.insert(track.name().to_string(), cfg);
+		drop(snapshot);
+		Producer::new(track, HangWire::legacy(crate::container::Kind::Video))
+	});
 	// A Baseline rendition beside it, presenting the same pictures in order.
 	let mut baseline = plain.then(|| {
 		let track = rig
@@ -6754,6 +6782,9 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool) {
 	for tick in 0..TICKS / 2 {
 		rig.at(tick * VIDEO_US).await;
 		untimed_picture(&mut rig, tick);
+		if let Some(deep) = &mut deep {
+			deep.write(untimed_frame(rig.offset, tick)).unwrap();
+		}
 		if let Some(baseline) = &mut baseline {
 			let keyframe = tick.is_multiple_of(GOP);
 			let slice = if keyframe { [0x65u8; 400] } else { [0x41u8; 400] };
@@ -6774,14 +6805,17 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration, plain: bool) {
 	if let Some(baseline) = &mut baseline {
 		baseline.finish_in_place().unwrap();
 	}
+	if let Some(deep) = &mut deep {
+		deep.finish_in_place().unwrap();
+	}
 	out.extend(drain_frames(&mut export).await);
 
 	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
 	let video = video_pes_timing(&bytes);
-	let renditions = 1 + u64::from(plain);
+	let renditions = 1 + u64::from(plain) + u64::from(deep.is_some());
 	assert_eq!(video.len() as u64, renditions * TICKS / 2, "{delay:?}");
 	// The renditions interleave, each in its own decode order.
-	if !plain {
+	if renditions == 1 {
 		for pair in video.windows(2) {
 			assert!(pair[0].1 < pair[1].1, "{video:?}");
 		}
