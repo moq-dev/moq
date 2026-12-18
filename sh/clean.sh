@@ -41,7 +41,8 @@ find kt -type d \( -name build -o -name .gradle -o -name .kotlin \) -prune -exec
 rm -rf kt/local.properties \
     kt/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi \
     kt/moq-ffi/src/jvmMain/resources \
-    kt/moq-ffi/src/androidMain/jniLibs
+    kt/moq-ffi/src/androidMain/jniLibs \
+    kt/android-test/src/main/jniLibs
 
 # Swift: SwiftPM output plus the XCFramework and bindings sh/swift lays down.
 rm -rf swift/.build swift/.swiftpm swift/Package.resolved \

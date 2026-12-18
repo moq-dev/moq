@@ -84,15 +84,7 @@ pub(crate) trait Backend {
 	fn flush(&mut self) -> Result<(), Error>;
 
 	/// Submit one frame and collect everything it readied.
-	#[cfg(all(
-		test,
-		any(
-			feature = "openh264",
-			apple,
-			all(target_os = "android", feature = "mediacodec"),
-			all(target_os = "linux", feature = "vaapi"),
-		)
-	))]
+	#[cfg(all(test, any(feature = "openh264", apple, all(target_os = "linux", feature = "vaapi"),)))]
 	fn encode_all(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
 		self.encode(frame, cut)?;
 		self.receive_all()
@@ -743,7 +735,8 @@ pub(crate) mod test_util {
 	/// strokes on white, like text), the first keyframe rate control holds to a
 	/// few frames of the cap, and the controls the encoder applied. Joins every
 	/// second at 30 fps. `None` when the backend `config` names cannot open on
-	/// this machine.
+	/// this machine. rs/moq-android-test keeps a copy over the public API;
+	/// keep the two measuring alike.
 	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
 		let config = crate::encode::Config {
 			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),

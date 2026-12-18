@@ -120,6 +120,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-android-test" = rec {
+      packageId = "moq-android-test";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-android-test";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-archive" = rec {
       packageId = "moq-archive";
       build = internal.buildRustCrateWithFeatures {
@@ -17759,6 +17769,59 @@ rec {
           "default"
           "future"
         ];
+      };
+      "moq-android-test" = rec {
+        crateName = "moq-android-test";
+        version = "0.0.0";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ./moq-android-test;
+        };
+        libName = "moq_android_test";
+        type = [
+          "lib"
+          "cdylib"
+        ];
+        dependencies = [
+          {
+            name = "hang";
+            packageId = "hang";
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "jni";
+            packageId = "jni";
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "moq-video";
+            packageId = "moq-video";
+            usesDefaultFeatures = false;
+            target = { target, features }: ("android" == target."os" or null);
+            features = [
+              "mediacodec"
+              "openh264"
+            ];
+          }
+        ];
+        devDependencies = [
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+
       };
       "moq-archive" = rec {
         crateName = "moq-archive";

@@ -157,6 +157,13 @@ kt-default:
 kt-check:
     bash ../sh/kt/check.sh
 
+# Build kt/android-test's APKs and run them on the adb device (`--build-only` skips the run;
+# `--run-only` runs the pair an earlier `--build-only` left).
+[positional-arguments]
+[working-directory("kt")]
+kt-android-test *args:
+    bash ../sh/kt/android-test.sh "$@"
+
 # Format the handwritten Kotlin with ktfmt (kotlinlang style).
 [working-directory("kt")]
 kt-fix:

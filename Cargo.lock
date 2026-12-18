@@ -4208,6 +4208,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-android-test"
+version = "0.0.0"
+dependencies = [
+ "hang",
+ "jni",
+ "moq-mux",
+ "moq-net",
+ "moq-video",
+ "workspace-hack",
+]
+
+[[package]]
 name = "moq-archive"
 version = "0.0.26"
 dependencies = [
