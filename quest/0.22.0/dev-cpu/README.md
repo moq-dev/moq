@@ -4,7 +4,7 @@
 
 Cut local development (`just check` / `just ci`) and merge-queue (`queue-build.yml`) CPU by ~10x (from ~2,350-3,875 CPU-s on Rust hub/full runs down to ~200-400 CPU-s, and from ~78-787 CPU-s on doc/lockfile PRs down to <15 CPU-s) without weakening test, lint, or cross-platform coverage, while filing cross-repo tooling improvements upstream (`kixel-ai/quest#1784`, `#1785`, `#1786`, [kixel-ai/quest#1840](https://github.com/kixel-ai/quest/issues/1840) for a `cargo doc` verdict cache, and `kixel-ai/swole#311`).
 
-Non-goals: duplicating work already tracked in [dev-loops](/quest/0.22.0/dev-loops/README.md), [prune-tests](/quest/0.22.0/prune-tests/README.md), [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md), quest-task-cache (landed), [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md), or [moq-wire-crate](/quest/0.23/moq-wire-crate.md); weakening test or lint coverage; or adding speculative parallel merge-queue builds (rejected in [kixel-ai/quest#1754](https://github.com/kixel-ai/quest/pull/1754)).
+Non-goals: duplicating work already tracked in the completed dev-loops epic, [prune-tests](/quest/0.22.0/prune-tests/README.md), [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md), quest-task-cache (landed), [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md), or [moq-wire-crate](/quest/0.23/moq-wire-crate.md); weakening test or lint coverage; or adding speculative parallel merge-queue builds (rejected in [kixel-ai/quest#1754](https://github.com/kixel-ai/quest/pull/1754)).
 
 ## Plan
 
@@ -14,7 +14,6 @@ Once all children merge, record a before/after table of merge-queue CPU-seconds 
 
 ## Related
 
-- [Local dev-loop and build speed](/quest/0.22.0/dev-loops/README.md) - sibling incremental JS, layered Nix shells, and fast-linker epic
 - [Prune and consolidate redundant unit tests](/quest/0.22.0/prune-tests/README.md) - sibling test-volume pruning epic (including `a_sparse_live_track_keeps_a_bounded_record`)
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - content-addressed Rust test-result caching over `mbx-cache`
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - extracts the large MPEG-TS engine out of `rs/moq-mux`
