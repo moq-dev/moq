@@ -334,6 +334,7 @@ impl TrackState {
 		let Some((at, subscriptions)) = Self::admit(state, ask) else {
 			return;
 		};
+		tracing::debug!(target: "moq_net::cache::refresh", ?ask, "new group requested");
 		let mut wakes = subscriptions.lock().refresh(at);
 		wakes.wake();
 	}
@@ -3512,6 +3513,29 @@ impl TrackState {
 	/// no write to pay for, nothing justifies costing a reader its records or the frames it is
 	/// reading, while a warm head costs only a later joiner a flight.
 	pub(super) fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
+		let mut tally = Tally::default();
+		let paid = self.pay_debt_tallied(pool, cap, payment, &mut tally);
+		if paid > 0 {
+			tracing::debug!(
+				target: "moq_net::cache::paid",
+				track = self.cache.id(),
+				tier3 = tally.tier3,
+				tier2 = tally.tier2,
+				cold = tally.cold,
+				front = tally.front,
+				flights = tally.flights,
+				warm = tally.warm,
+				other = tally.other,
+				debt = self.data.eviction.debt,
+				pool = pool.used(),
+				"debt paid",
+			);
+		}
+		paid
+	}
+
+	/// [`Self::pay_debt`], adding what each step freed to `tally`.
+	fn pay_debt_tallied(&mut self, pool: &cache::Pool, cap: u64, payment: Payment, tally: &mut Tally) -> u64 {
 		let average = pool.average().unwrap_or(0);
 		// A write samples a handful of candidates; a shrink, which nothing retries, offers
 		// every one.
@@ -3522,6 +3546,7 @@ impl TrackState {
 		// Tier 3 first: what every reader of a reflyable live edge took, which costs nobody
 		// anything a flight would not bring back, goes before any cold group.
 		let mut paid = self.shed_edge_read(cap);
+		tally.tier3 += paid;
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
 		// Whether every cold group was offered, so a debt left at the end is one the track
@@ -3585,12 +3610,16 @@ impl TrackState {
 			let freed = size.saturating_sub(self.data.eviction.lost_bill.size().saturating_sub(billed));
 			self.data.eviction.debt -= freed.min(self.data.eviction.debt);
 			paid = paid.saturating_add(size);
+			tally.cold += size;
 		}
 		if payment == Payment::Shrink {
-			return paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), true));
+			let warm = self.drop_edge_warm(cap - paid.min(cap), true);
+			tally.warm += warm;
+			return paid.saturating_add(warm);
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
+		let before = paid;
 		if self.data.eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_arrivals(cap - paid));
 		}
@@ -3603,6 +3632,7 @@ impl TrackState {
 		if self.data.eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_drops(cap - paid));
 		}
+		tally.other += paid - before;
 		// No cold group left to pay with: shed the front of the groups that could not go
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
@@ -3626,12 +3656,19 @@ impl TrackState {
 				let freed = match group.reflies() {
 					true => {
 						let read = group.shed_read(debt, budget);
-						read.saturating_add(group.shed_lag(debt - read.min(debt), budget - read.min(budget)))
+						let lag = group.shed_lag(debt - read.min(debt), budget - read.min(budget));
+						tally.tier3 += read;
+						tally.tier2 += lag;
+						read.saturating_add(lag)
 					}
-					false => match Some(key) == latest {
-						true => group.shed_growing(debt, budget),
-						false => group.shed(debt, budget),
-					},
+					false => {
+						let front = match Some(key) == latest {
+							true => group.shed_growing(debt, budget),
+							false => group.shed(debt, budget),
+						};
+						tally.front += front;
+						front
+					}
 				};
 				c.eviction.debt -= freed.min(c.eviction.debt);
 				paid = paid.saturating_add(freed);
@@ -3640,7 +3677,9 @@ impl TrackState {
 		// Then the live edge's warm head, when a live join would ask for a fresh group anyway
 		// (Tier 1b): its joiners lose a frame-0 start a refresh soon replaces.
 		if self.joins_refresh() {
-			paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
+			let warm = self.drop_edge_warm(cap - paid.min(cap), false);
+			tally.warm += warm;
+			paid = paid.saturating_add(warm);
 		}
 		// Then the flights, which readers ride for the same reason, cached group or not.
 		let c = &mut self.data;
@@ -3652,10 +3691,13 @@ impl TrackState {
 				let freed = group.shed(c.eviction.debt, cap - paid.min(cap));
 				c.eviction.debt -= freed.min(c.eviction.debt);
 				paid = paid.saturating_add(freed);
+				tally.flights += freed;
 			}
 		}
 		// Then any warm head left (Tier 1a): its joiners board a flight from frame 0.
-		paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
+		let warm = self.drop_edge_warm(cap - paid.min(cap), false);
+		tally.warm += warm;
+		paid = paid.saturating_add(warm);
 		// Last, the readers' records: nothing cheaper is left, so each reader folds what it
 		// settled for good, and one that cannot ends rather than forgo a promise.
 		if swept && paid < cap && self.data.eviction.debt > 0 {
@@ -5037,4 +5079,25 @@ impl TrackState {
 			.max_by_key(|(committed, ..)| *committed)
 			.map(|(_, copy, flight)| (copy, flight))
 	}
+}
+
+/// What one debt payment freed, by what it shed: see [`TrackState::pay_debt`]. Logged as the
+/// `moq_net::cache::paid` debug event, which `test/mixed-cache` reads, as it does the
+/// `moq_net::cache` board, flight, refresh, and serve events.
+#[derive(Default)]
+struct Tally {
+	/// What every reader took (Tier 3).
+	tier3: u64,
+	/// What only the fastest reader took (Tier 2).
+	tier2: u64,
+	/// Whole cold groups.
+	cold: u64,
+	/// The front of a group no flight refills, read or not.
+	front: u64,
+	/// The front of flights, read or not.
+	flights: u64,
+	/// Warm heads (Tier 1).
+	warm: u64,
+	/// Arrival gaps, lost groups, and stale hints.
+	other: u64,
 }

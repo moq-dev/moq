@@ -127,12 +127,8 @@ Wire: none.
 
 ## Required
 
-- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - waits for all children, including `dynamic-tail`'s two-relay measurement of the Tier 0-4 eviction order
+- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - the epic's last test; its two-relay measurement of the tier order is `just test mixed-cache` (`test/mixed-cache`), which this quest's measurement can extend
 
 ## Closes
 
 - [#11121](https://github.com/moq-dev/moq/issues/11121)
-
-## Related
-
-- [Two-relay mixed-workload measurement](/quest/0.22.x/unbounded-groups/dynamic-tail.md) - measures the Tier 0-4 eviction order under bulk and live load

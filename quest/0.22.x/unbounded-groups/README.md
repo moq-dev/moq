@@ -1,4 +1,4 @@
-# Unbounded groups
+# [S] Unbounded groups
 
 ## Goal
 

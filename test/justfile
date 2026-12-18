@@ -307,6 +307,14 @@ soak backend="both":
 steady *args:
     ./steady/run.sh {{ args }}
 
+# Bulk 1:1 tracks beside a 4K live fanout through an origin and an edge relay, with an ample
+# and then a tight edge cache pool, reporting live join and stall figures, bulk throughput, pool
+# usage, and the edge's flights. See mixed-cache/README.md.
+
+# Live and bulk traffic sharing a relay chain's cache pool.
+mixed-cache *args:
+    ./mixed-cache/run.sh {{ args }}
+
 # A browser tab reads 300 live tracks of mixed priority through a Rust relay over WebTransport,
 # past its ~100-stream cap: the top priority gets every group and nothing hangs. Runs lite-07 and
 # lite-06 in Chromium and Firefox; `--version` and `--engine` pick one. See stream-credit/README.md.

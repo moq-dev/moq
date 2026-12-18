@@ -534,6 +534,7 @@ async fn drain_track(
 		min: Some(join_lag),
 		max: Some(max_delay),
 	})]);
+	let mut arrivals = Arrivals::new();
 	let mut track = source.subscribe(subscription).await?.ordered();
 	let mut sequence = Sequence::new(stats);
 	let mut learned_shape = false;
@@ -546,12 +547,13 @@ async fn drain_track(
 			track::Item::Group(group) => group,
 			track::Item::Gap { range, error, .. } => {
 				tracing::debug!(?range, %error, "groups given up");
+				arrivals.lost("gap");
 				continue;
 			}
 			_ => continue,
 		};
 		let mut number = None;
-		match read_group(&mut group, &mut learned_shape, &mut number, stats).await {
+		match read_group(&mut group, &mut arrivals, &mut learned_shape, &mut number, stats).await {
 			// Only a group read end to end counts as delivered.
 			Ok(()) => {
 				if established.is_none() {
@@ -569,6 +571,7 @@ async fn drain_track(
 					sequence.reached(number, false)?;
 				}
 				tracing::debug!(start = group.start, ?number, %err, "group ended early");
+				arrivals.lost("group");
 			}
 		}
 	}
@@ -579,12 +582,14 @@ async fn drain_track(
 /// group number lands in `sequence`.
 async fn read_group(
 	group: &mut group::Consumer,
+	arrivals: &mut Arrivals,
 	learned_shape: &mut bool,
 	sequence: &mut Option<u64>,
 	stats: &Stats,
 ) -> moq_net::Result<()> {
 	let mut first = true;
 	while let Some(frame) = group.read_frame().await? {
+		arrivals.frame(group.start);
 		// The first frame of every group is the JSON keyframe. Parse it once to
 		// learn the publisher's shape (we may be watching a peer, not ourselves).
 		if first && let Ok(header) = serde_json::from_slice::<RecvHeader>(&frame.payload) {
@@ -604,6 +609,56 @@ async fn read_group(
 		stats.frame_recv(frame.payload.len());
 	}
 	Ok(())
+}
+
+/// The log target of [`Arrivals`], off by default: enable it with `RUST_LOG=moq_bench::arrivals=debug`.
+const ARRIVALS: &str = "moq_bench::arrivals";
+
+/// A gap between two frames of one subscription a viewer would see as a stall: six frames
+/// at 60 fps.
+const STALL: Duration = Duration::from_millis(100);
+
+/// When one subscription's frames arrive, logged where a viewer would notice: how long it
+/// waited for its first (`first frame`), every later gap past [`STALL`] (`frame gap`), and any
+/// group it gave up or failed before its first frame (`lost before first frame`), which the
+/// sequence count misses since it starts at the first delivered keyframe. The keyframe latency
+/// samples miss a stall inside a group.
+struct Arrivals {
+	subscribed: kio::clock::Instant,
+	last: Option<kio::clock::Instant>,
+}
+
+impl Arrivals {
+	fn new() -> Self {
+		Self {
+			subscribed: kio::clock::now(),
+			last: None,
+		}
+	}
+
+	/// A gap or failed group: logged when no frame has arrived yet.
+	fn lost(&self, what: &str) {
+		if self.last.is_none() {
+			tracing::debug!(target: ARRIVALS, what, "lost before first frame");
+		}
+	}
+
+	fn frame(&mut self, group: u64) {
+		let now = kio::clock::now();
+		match self.last {
+			None => {
+				let ms = now.saturating_duration_since(self.subscribed).as_millis() as u64;
+				tracing::debug!(target: ARRIVALS, ms, group, "first frame");
+			}
+			Some(last) => {
+				let gap = now.saturating_duration_since(last);
+				if gap > STALL {
+					tracing::debug!(target: ARRIVALS, ms = gap.as_millis() as u64, group, "frame gap");
+				}
+			}
+		}
+		self.last = Some(now);
+	}
 }
 
 /// Counts one subscription's lost groups from the numbers their keyframe headers carry.
