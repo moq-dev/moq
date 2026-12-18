@@ -576,8 +576,6 @@ A missing result or `failed` count still needs measuring. For local inspection,
 add `--landing-report /tmp/kuic.json` to the count command and run
 `python3 bench/kuic_landing.py --dry-run /tmp/kuic.json` at the same commit.
 The dry run ignores GitHub allowances.
-
-
 `rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,

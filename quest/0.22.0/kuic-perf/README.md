@@ -1,4 +1,4 @@
-# kuic's cost is measured before a change merges
+# [S] kuic's cost is measured before a change merges
 
 ## Goal
 

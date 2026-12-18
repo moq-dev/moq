@@ -20,8 +20,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
 
 jobs:
   count:
@@ -50,6 +48,10 @@ jobs:
     if: always() && needs.count.result != 'skipped'
     runs-on: ubuntu-latest
     environment: bot
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,4 +72,4 @@ jobs:
       - name: Report risen rows and judge controls
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: python3 bench/kuic_landing.py "$RUNNER_TEMP/kuic.json"
+        run: just kuic-landing "$RUNNER_TEMP/kuic.json"

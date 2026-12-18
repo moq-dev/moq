@@ -21,6 +21,7 @@ on:
       - Docker
       - GStreamer CI image
       - Instructions
+      - kuic landing count
       - Interop
       - libmoq
       - moq-cli
