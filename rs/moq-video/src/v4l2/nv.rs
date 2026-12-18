@@ -174,4 +174,48 @@ mod tests {
 		}
 		assert!(super::lib().is_none());
 	}
+
+	/// The libraries are loaded at runtime, so no build depends on them: nothing this binary
+	/// links names `libnvv4l2` (whose soname is `libv4l2.so.0`) or NVIDIA's surface libraries.
+	#[test]
+	fn the_binary_needs_no_jetson_library() {
+		let needed = needed(&std::fs::read("/proc/self/exe").expect("read the test binary"));
+		assert!(!needed.is_empty(), "found no DT_NEEDED at all, so the reader is wrong");
+		for name in needed {
+			assert!(
+				!["libnvv4l2", "libv4l2", "libnvbufsurface", "libnvbufsurftransform"]
+					.iter()
+					.any(|library| name.starts_with(library)),
+				"the binary links {name}"
+			);
+		}
+	}
+
+	/// The `DT_NEEDED` names of a little-endian ELF64 file, read through its section headers:
+	/// `.dynamic` and the string table its `sh_link` names.
+	fn needed(elf: &[u8]) -> Vec<String> {
+		const SHT_DYNAMIC: u32 = 6;
+		const DT_NEEDED: u64 = 1;
+		let u16_at = |at: usize| u16::from_le_bytes(elf[at..at + 2].try_into().unwrap()) as usize;
+		let u32_at = |at: usize| u32::from_le_bytes(elf[at..at + 4].try_into().unwrap());
+		let u64_at = |at: usize| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap());
+		assert_eq!(&elf[..6], b"\x7fELF\x02\x01", "not a little-endian ELF64 file");
+
+		let (headers, size, count) = (u64_at(0x28) as usize, u16_at(0x3a), u16_at(0x3c));
+		let section = |index: usize| headers + index * size;
+		let Some(dynamic) = (0..count).map(section).find(|&at| u32_at(at + 4) == SHT_DYNAMIC) else {
+			return Vec::new();
+		};
+		let strings = u64_at(section(u32_at(dynamic + 0x28) as usize) + 0x18) as usize;
+		let (offset, length) = (u64_at(dynamic + 0x18) as usize, u64_at(dynamic + 0x20) as usize);
+
+		(offset..offset + length)
+			.step_by(16)
+			.filter(|&entry| u64_at(entry) == DT_NEEDED)
+			.map(|entry| {
+				let name = &elf[strings + u64_at(entry + 8) as usize..];
+				String::from_utf8_lossy(&name[..name.iter().position(|&b| b == 0).unwrap()]).into_owned()
+			})
+			.collect()
+	}
 }

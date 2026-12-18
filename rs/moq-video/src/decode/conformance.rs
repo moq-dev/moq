@@ -714,6 +714,20 @@ mod jetson {
 		}
 	}
 
+	/// With no backend named, a Jetson's decoder is the one chosen for every codec it decodes:
+	/// the NVIDIA backends ahead of it fail there and fall through to it.
+	#[test]
+	fn auto_chooses_the_jetson_decoder() {
+		if !std::path::Path::new("/dev/v4l2-nvdec").exists() {
+			return;
+		}
+		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+			let decoder =
+				backend::open(&codec.into(), &Config::new()).unwrap_or_else(|e| panic!("open {codec:?}: {e}"));
+			assert_eq!(decoder.name(), "v4l2", "{codec:?}");
+		}
+	}
+
 	#[test]
 	fn h265_matches_its_reference() {
 		check(
