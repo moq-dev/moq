@@ -49,7 +49,7 @@ rm -rf swift/.build swift/.swiftpm swift/Package.resolved \
     swift/Sources/MoqFFI/Generated.swift swift/MoqFFI.xcframework
 
 # Go: the gitignored bindings, native libs, and vendoring in go/.
-rm -rf go/ffi/moq/moq.go go/ffi/moq/moq.h go/ffi/moq/lib go/ffi/go.sum \
+rm -rf go/ffi/moq/moq.go go/ffi/moq/moq.h go/ffi/go.sum \
     go/ffi/vendor go/wrapper/go.sum go/wrapper/vendor
 
 # Rendered drafts and their reference cache.

@@ -603,6 +603,12 @@ tags = ["tooling"]
 paths = ["infra/maven/upload.test.py", "infra/maven/upload.py"]
 run = "python3 infra/maven/upload.test.py"
 
+[tests.tooling-go-upload]
+tier = "pr"
+tags = ["tooling"]
+paths = ["infra/go/upload.test.sh", "infra/go/upload.sh", "infra/go/r2.sh"]
+run = "infra/go/upload.test.sh"
+
 [tests.tooling-select]
 tier = "pr"
 tags = ["tooling"]
