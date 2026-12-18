@@ -7,7 +7,8 @@
  * change at the next render quantum, so a tone through it is what the destination would receive.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import type { Decoder } from "../../../../../js/watch/src/audio/decoder.ts";
 import { Emitter } from "../../../../../js/watch/src/audio/emitter.ts";
@@ -95,11 +96,6 @@ afterEach(() => {
 	else Reflect.deleteProperty(globalThis, "GainNode");
 });
 
-/** Let the emitter's effects run. */
-async function settle(): Promise<void> {
-	for (let i = 0; i < 10; i++) await yieldNow();
-}
-
 /**
  * Play a tone through the emitter for `seconds`, applying each change at its context time, and
  * return what the destination received.
@@ -109,9 +105,11 @@ async function render(seconds: number, changes: [number, (inputs: Inputs) => voi
 	const root = { context, connect: () => {} };
 	const decoder = { out: { root: new Signal(root) } } as unknown as Decoder;
 	const inputs: Inputs = { volume: new Signal(1), muted: new Signal(false), paused: new Signal(false) };
+	const clock = new Manual();
+	const installed = clock.install();
 	const emitter = new Emitter({ decoder, ...inputs });
 	try {
-		await settle();
+		await clock.advance(Duration.millis(0));
 		const gain = gains[0];
 		if (!gain) throw new Error("the emitter built no gain");
 		const input = tone(seconds, 440);
@@ -119,9 +117,10 @@ async function render(seconds: number, changes: [number, (inputs: Inputs) => voi
 		const pending = [...changes];
 		for (let start = 0; start < input.length; start += QUANTUM) {
 			context.currentTime = start / RATE;
+			if (start > 0) await clock.advance(Duration.secs(QUANTUM / RATE));
 			while (pending.length > 0 && pending[0][0] <= context.currentTime) {
 				pending.shift()?.[1](inputs);
-				await settle();
+				await clock.advance(Duration.millis(0));
 			}
 			if (!gain.connected(context.currentTime)) continue;
 			for (let i = start; i < Math.min(input.length, start + QUANTUM); i++)
@@ -130,6 +129,7 @@ async function render(seconds: number, changes: [number, (inputs: Inputs) => voi
 		return output;
 	} finally {
 		emitter.close();
+		installed.close();
 	}
 }
 
@@ -156,21 +156,21 @@ test("a volume change ramps without a click", async () => {
 	expect(clicks(output, 0.5, 2)).toBe(0);
 });
 
-// browser-playout.md: muting or pausing disconnects the output at once, while the 200 ms fade has
-// barely begun, so the tone steps to silence.
-test.failing("muting fades out before the output disconnects", async () => {
+test("muting fades out before the output disconnects", async () => {
 	const output = await render(2, [[1, (inputs) => inputs.muted.set(true)]]);
 	expect(clicks(output, 0.5, 2)).toBe(0);
+	expect(gains[0].connected(1.01)).toBe(false);
 });
 
-test.failing("pausing fades out before the output disconnects", async () => {
+test("pausing fades out before the output disconnects", async () => {
 	const output = await render(2, [[1, (inputs) => inputs.paused.set(true)]]);
 	expect(clicks(output, 0.5, 2)).toBe(0);
+	expect(gains[0].connected(1.01)).toBe(false);
 });
 
-test("the mute click is the disconnect, found where it happens", async () => {
-	// Guards the failing tests above against passing vacuously.
+test("mute silences an audible tone within ten milliseconds", async () => {
+	// Guard against a disconnected fixture and a long volume fade.
 	const output = await render(2, [[1, (inputs) => inputs.muted.set(true)]]);
-	expect(clicks(output, 0.5, 2)).toBe(1);
+	expect(Math.max(...output.subarray(0.5 * RATE, RATE))).toBeGreaterThan(0.45);
 	expect(output.subarray(1.01 * RATE).every((x) => x === 0)).toBe(true);
 });

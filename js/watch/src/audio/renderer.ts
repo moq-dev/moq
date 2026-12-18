@@ -1,10 +1,6 @@
 import { ComfortNoise } from "./comfort.ts";
 import type { AudioRingBuffer } from "./ring-buffer.ts";
 
-// Samples to fade over when playback stops or resumes short of a full quantum. A shortfall
-// otherwise steps straight to silence and back, which is an audible click on every underrun.
-const RAMP = 64;
-
 /**
  * The render worklet's per-quantum playout: the ring read, the fades around a shortfall or a
  * declared silence, and the comfort noise filling one. Free of worklet globals, so a replay renders
@@ -17,18 +13,30 @@ export class Renderer {
 	playing: boolean;
 	#comfort: ComfortNoise;
 	readonly #random: () => number;
-	// Whether the previous quantum ended short, so the next one fades back in.
-	#short = false;
+	// An underrun can start after the previous quantum went to the device. Crossfade
+	// forward from the last audible sample without delaying playback for lookahead.
+	readonly #last: Float32Array;
+	readonly #delta: Float32Array;
+	readonly #slope: Float32Array;
+	readonly #source: Float32Array;
+	readonly #ramp: number;
+	#left = 0;
+	#audio: boolean | undefined = false;
 
 	/** `random` draws the comfort noise: `Math.random` unless a replay needs it repeatable. */
 	constructor(ring: AudioRingBuffer, playing = true, random: () => number = Math.random) {
 		this.ring = ring;
+		this.#last = new Float32Array(ring.channels);
+		this.#delta = new Float32Array(ring.channels);
+		this.#slope = new Float32Array(ring.channels);
+		this.#source = new Float32Array(ring.channels);
+		this.#ramp = Math.max(2, Math.round(ring.rate / 500));
 		this.playing = playing;
 		this.#random = random;
 		this.#comfort = new ComfortNoise(ring.rate, random);
 	}
 
-	/** Forget the level heard so far, for a flushed timeline. */
+	/** Forget the noise floor, retaining the last output for the fade across the flush. */
 	reset(): void {
 		this.#comfort = new ComfortNoise(this.ring.rate, this.#random);
 	}
@@ -55,47 +63,56 @@ export class Renderer {
 
 	/** The rest of {@link render}: fade and fill around the `read` samples the ring supplied. */
 	shape(output: Float32Array[], read: number): void {
-		const ring = this.ring;
-		// A declared silence between two buffered utterances plays as comfort noise, faded like any other.
-		const quiet = this.playing ? ring.quiet : undefined;
-		if (quiet) {
-			const [from, to] = quiet;
-			this.#comfort.played(output, 0, from);
-			fadeOut(output, from);
-			fadeIn(output, to, read);
-			this.#comfort.fill(output, from, to);
-			this.#comfort.played(output, to, read);
-		} else {
-			this.#comfort.played(output, 0, read);
+		let at = 0;
+		if (this.playing) {
+			for (const { from, to, noise } of this.ring.transitions) {
+				this.#span(output, at, from, true);
+				if (from === to)
+					this.#audio = undefined; // Fade into either audio or silence after a cut.
+				else {
+					if (noise) this.#comfort.fill(output, from, to);
+					this.#span(output, from, to, false);
+				}
+				at = to;
+			}
 		}
-
+		this.#span(output, at, read, true);
 		if (read < output[0].length) {
-			// Fade the tail of what we did read down to the silence that follows it.
-			fadeOut(output, read);
-			// The publisher declared this silence, including the refill before its next utterance.
-			if (ring.silent) this.#comfort.fill(output, read);
-			this.#short = true;
-		} else {
-			// Fade back in from the silence the shortfall left behind.
-			if (this.#short) fadeIn(output, 0, read);
-			// A declared silence running to the end of the quantum fades the next one in.
-			this.#short = quiet !== undefined && quiet[1] === read;
+			if (this.playing && this.ring.silent) this.#comfort.fill(output, read);
+			this.#span(output, read, output[0].length, false);
 		}
 	}
-}
 
-// Fade `output` down over the samples just before `at`.
-function fadeOut(output: Float32Array[], at: number): void {
-	const ramp = Math.min(RAMP, at);
-	for (const channel of output) {
-		for (let i = 0; i < ramp; i++) channel[at - ramp + i] *= 1 - (i + 1) / ramp;
-	}
-}
-
-// Fade `output` up over the samples from `at`, short of `end`.
-function fadeIn(output: Float32Array[], at: number, end: number): void {
-	const ramp = Math.min(RAMP, end - at);
-	for (const channel of output) {
-		for (let i = 0; i < ramp; i++) channel[at + i] *= (i + 1) / ramp;
+	#span(output: Float32Array[], from: number, to: number, audio: boolean): void {
+		if (from >= to) return;
+		if (audio) this.#comfort.played(output, from, to);
+		if (audio !== this.#audio) {
+			this.#audio = audio;
+			this.#source.set(this.#last);
+			this.#slope.set(this.#delta);
+			this.#left = this.#ramp;
+		}
+		const count = Math.min(to - from, this.#left);
+		for (let c = 0; c < output.length; c++) {
+			const channel = output[c];
+			for (let i = 0; i < count; i++) {
+				const x = (this.#left - i - 1) / this.#ramp;
+				const t = this.#ramp - this.#left + i + 1;
+				const tangent = t * Math.max(0, 1 - (4 * t) / this.#ramp) ** 2;
+				const source = this.#source[c] + tangent * this.#slope[c];
+				channel[from + i] += (source - channel[from + i]) * x * x * (3 - 2 * x);
+			}
+			// Continue the slope at zero crossings, but never extrapolate beyond the
+			// recent peak. The tangent reaches its maximum of ramp/27 at t = ramp/12.
+			const last = channel[to - 1];
+			const delta = last - (to - from > 1 ? channel[to - 2] : this.#last[c]);
+			let peak = Math.abs(last);
+			for (let i = to - 2; i >= from && i >= to - this.#ramp / 4; i--)
+				peak = Math.max(peak, Math.abs(channel[i]));
+			const scale = 27 / this.#ramp;
+			this.#delta[c] = Math.max((-peak - last) * scale, Math.min((peak - last) * scale, delta));
+			this.#last[c] = last;
+		}
+		this.#left -= count;
 	}
 }

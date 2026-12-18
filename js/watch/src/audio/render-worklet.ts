@@ -10,7 +10,6 @@ type Observer = { [RENDERED]?: (frame: number, missing: number) => void };
 class Render extends AudioWorkletProcessor {
 	// Created by the main thread's init message.
 	#renderer?: Renderer;
-	#underflow = 0;
 	#stateCounter = 0;
 	#epoch = 0;
 	#playing = true;
@@ -26,7 +25,6 @@ class Render extends AudioWorkletProcessor {
 			if (msg.type === "init") {
 				this.#playing = msg.playing ?? true;
 				this.#renderer = new Renderer(new AudioRingBuffer(msg), this.#playing);
-				this.#underflow = 0;
 				this.#clock = undefined;
 			} else if (msg.type === "data") {
 				ring?.write(msg.timestamp, msg.data);
@@ -71,13 +69,6 @@ class Render extends AudioWorkletProcessor {
 		const samplesRead = renderer.render(output);
 		const missing = renderer.missing(output[0].length, samplesRead);
 		(globalThis as Observer)[RENDERED]?.(currentFrame, missing);
-
-		if (samplesRead < output[0].length) {
-			this.#underflow += missing;
-		} else if (this.#underflow > 0) {
-			console.debug(`audio underflow: ${Math.round((1000 * this.#underflow) / ring.rate)}ms`);
-			this.#underflow = 0;
-		}
 
 		// The main thread can't read worklet state directly, so ship it across periodically.
 		this.#stateCounter++;

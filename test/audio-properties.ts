@@ -37,6 +37,9 @@ function trace(seed: number) {
 		const frames = pick([31, 64, 80, 127, 128, 159, 240]);
 		const gap = written === 0 ? 0 : pick([0, 0, 0, 0, 12, 80, 160]);
 		const input = Float32Array.from({ length: frames }, (_, j) => samples[(written + gap + j) % samples.length]);
+		// Keep the first gap sample buffered. A drained ring re-anchors at the next
+		// timestamp, while a gap inside buffered audio must still read as zeros.
+		if (gap) ring.write(written * 125, [new Float32Array(1)]);
 		ring.write((written + gap) * 125, [input]);
 		written += frames + gap;
 		const pcm = new Float32Array(frames + gap);
