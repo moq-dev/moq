@@ -17,9 +17,15 @@ on:
     branches:
       - release
     paths:
-      - swift/**
-      - rs/moq-ffi/**
-      - .github/workflows/release-swift-lib.yml
+      - "swift/VERSION"
+      - "swift/Package.swift.template"
+      - "swift/Sources/Moq/**"
+      - "swift/Tests/**"
+      - "sh/swift/package.sh"
+      - "sh/swift/publish.sh"
+      - "sh/swift/verify.sh"
+      - ".github/workflows/release-swift-lib.yml"
+      - "sh/gh/release.sh"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -168,9 +174,6 @@ jobs:
     needs: [build, verify]
     runs-on: ubuntu-latest
     if: ${{ needs.build.outputs.publish == 'true' }}
-    concurrency:
-      group: release-swift-lib-publish
-      queue: max
     # The moq-bot key lives in the `bot` Environment, which only protected
     # refs can deploy to: `release` and `moq-ffi-v*`.
     environment: bot
