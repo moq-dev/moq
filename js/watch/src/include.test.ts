@@ -638,20 +638,17 @@ function stubTranscriptDom() {
 	};
 }
 
-it("renders a selected transcript from an include when the root has no text", async () => {
+it("renders late transcript revisions from an include without raising automatic A/V delay", async () => {
 	const origin = new Origin.Producer();
 	publish(origin, "room/main.hang");
 	const extra = publish(origin, "room/extra.hang");
 	const speech = defined(extra.createTrack("speech", { timescale: Time.Timescale.MILLI }));
-	new Json.Snapshot.Producer<Catalog.Root>({
+	const catalog = new Json.Snapshot.Producer<Catalog.Root>({
 		track: defined(extra.createTrack(Catalog.TRACK)),
 		deltas: false,
-	}).update(
-		Catalog.RootSchema.parse({
-			text: { renditions: { en: { ...caption, format: "transcript", track: "speech" } } },
-		}),
-		key(),
-	);
+	});
+	const en = { ...caption, format: "transcript", track: "speech" };
+	catalog.update(Catalog.RootSchema.parse({ text: { renditions: { en } } }), key());
 	const broadcast = new Broadcast({
 		origin,
 		name: Path.from("room/main.hang"),
@@ -661,6 +658,9 @@ it("renders a selected transcript from an include when the root has no text", as
 	const target = new Signal<string | undefined>(undefined);
 	const source = new Text.Source({ broadcast, target });
 	const sync = new Sync();
+	const targetDelay = Duration.millis(42);
+	const audio = sync.track({ target: new Signal(targetDelay) });
+	await waitFor(sync.out.maxDelay, (value) => value.eq(targetDelay));
 	sync.now = () => Duration.millis(500);
 
 	// Supply only the DOM operations the transcript overlay uses and drive one animation frame.
@@ -671,15 +671,31 @@ it("renders a selected transcript from an include when the root has no text", as
 		expect(speech.demand().wanted.peek()).toBe(false);
 		target.set("extra/en");
 		await waitFor(speech.demand().wanted, Boolean);
+		// A recognition result arrives 400 ms after the words ended.
 		speech.writeFrame({
 			timestamp: Time.Timestamp.fromMillis(0),
-			payload: new TextEncoder().encode(JSON.stringify({ id: 0, start: 0, end: 1, text: "Hello", final: true })),
+			payload: new TextEncoder().encode(
+				JSON.stringify({ id: 0, start: 0, end: 0.1, text: "Hello", final: true }),
+			),
 		});
 		await yieldNow();
 		dom.paint();
 		expect(dom.nodes.map((node) => node.data).join("")).toBe("Hello");
+		expect(sync.out.delay.peek()).toEqual(targetDelay);
+		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
+			live: { min: targetDelay, max: Duration.secs(3) },
+		});
+
+		// Retune the open subscription, clamping a shorter allowance to the live join.
+		catalog.update(Catalog.RootSchema.parse({ text: { renditions: { en: { ...en, delay: 10 } } } }), key());
+		await waitFor(source.out.config, (config) => config?.delay === 10);
+		await yieldNow();
+		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
+			live: { min: targetDelay, max: targetDelay },
+		});
 	} finally {
 		renderer.close();
+		audio.close();
 		dom.restore();
 		source.close();
 		sync.close();
