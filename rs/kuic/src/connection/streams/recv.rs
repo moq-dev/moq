@@ -41,7 +41,7 @@ impl Stream<'_> {
 		let (evicted, read_credits, stop_sending) = match stream.reader {
 			Reader::Evicted { .. } => {
 				stream.reader = Reader::Stopped;
-					(true, 0, true)
+				(true, 0, true)
 			}
 			_ => {
 				let (read_credits, stop_sending) = stream.stop()?;
