@@ -169,8 +169,6 @@ struct Expiry {
 	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
 	idle: kio::Bridge<Option<Box<Idle>>>,
-	scan_from: Option<u64>,
-	edge_key: Option<u64>,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -1790,9 +1788,6 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) {
 		let presentation = drift.edge.presentation(&state.read());
-		let edge_key = presentation
-			.map(|edge| edge.key)
-			.or_else(|| state.read().data.latest_group);
 		let mut expiry = self.expiry.take().unwrap_or_else(|| {
 			Box::new(Expiry {
 				track: kio::Watch::new(state.clone()),
@@ -1801,29 +1796,16 @@ impl Misses {
 				servable: drift.edge.servable.clone(),
 				wall: None,
 				idle: kio::Bridge::default(),
-				scan_from: None,
-				edge_key: None,
 			})
 		});
-		let previous = expiry.edge_key;
-		if expiry.budget != drift.budget || expiry.servable != drift.edge.servable {
+		if expiry.budget != drift.budget
+			|| expiry.presentation != presentation
+			|| expiry.servable != drift.edge.servable
+		{
 			expiry.budget = drift.budget.clone();
 			expiry.presentation = presentation;
 			expiry.servable = drift.edge.servable.clone();
-			expiry.scan_from = None;
-			expiry.edge_key = edge_key;
 			expiry.track.reset();
-		} else if expiry.presentation != presentation || expiry.edge_key != edge_key {
-			expiry.scan_from = match (previous, edge_key) {
-				(Some(old), Some(new)) if new > old => self
-					.wanted
-					.overlapping(&(0..new.saturating_add(1)))
-					.next_back()
-					.map(|run| run.start),
-				_ => None,
-			};
-			expiry.presentation = presentation;
-			expiry.edge_key = edge_key;
 		}
 		// Group and drop reads share the scan. Either can park on it before the
 		// other runs, and both must still wake when the same fill expires.
@@ -1840,8 +1822,7 @@ impl Misses {
 				let mut idle = Idle::start(slot, &task);
 				expiry.wall = None;
 				let reusable = idle.with_waiter(|parked| {
-					let (stale, arrived, reusable) =
-						self.expired(state, drift, parked, &mut expiry.wall, expiry.scan_from.take());
+					let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);
 					}
@@ -1892,7 +1873,6 @@ impl Misses {
 		drift: &Drift,
 		waiter: &kio::Waiter,
 		wall: &mut Option<crate::clock::Instant>,
-		scan_from: Option<u64>,
 	) -> (RangeSet<u64>, RangeSet<u64>, bool) {
 		let floor = drift.budget.floor(state.data.upstream.live_floor);
 		// A floor raised after this fill was asked can cut through its wanted run.
@@ -1906,7 +1886,7 @@ impl Misses {
 		let mut reusable = true;
 		let mut next = self
 			.wanted
-			.overlapping(&(scan_from.unwrap_or(floor).max(floor)..u64::MAX))
+			.overlapping(&(floor..u64::MAX))
 			.next()
 			.map(|run| run.start.max(floor));
 		while let Some(from) = next {
