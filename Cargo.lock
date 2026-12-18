@@ -4692,6 +4692,7 @@ dependencies = [
  "kla",
  "moq-net",
  "num_enum",
+ "parking_lot 0.13.0",
  "proptest",
  "rand 0.10.5",
  "rangemap",

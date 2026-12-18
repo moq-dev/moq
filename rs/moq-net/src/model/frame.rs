@@ -7,13 +7,14 @@
 //! reads one frame, sharing the group's channel rather than a per-frame one.
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Poll, ready};
 
 #[cfg(any(test, feature = "_fuzz"))]
 use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
+// Frame charges count locks inline. The standard mutex allocates separately on macOS.
+use parking_lot::Mutex;
 
 #[cfg(feature = "unsafe")]
 mod segment;
@@ -599,8 +600,7 @@ impl Shared {
 	}
 	pub(super) fn fork(&self) -> FrameBuf {
 		if !self.0.attached.load(Ordering::Acquire) {
-			self.0
-				.attach(&mut self.0.publication.lock().unwrap_or_else(PoisonError::into_inner));
+			self.0.attach(&mut self.0.publication.lock());
 		}
 		FrameBuf {
 			content: self.0.clone(),
@@ -625,7 +625,7 @@ impl Shared {
 		self.0.bill.get().map_or(0, cache::Extra::size)
 	}
 	pub(super) fn identify(&self, owner: Arc<group::Content>, key: group::ContentKey) -> bool {
-		let mut publication = self.0.publication.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut publication = self.0.publication.lock();
 		self.0.attach(&mut publication);
 		if self
 			.0
@@ -646,7 +646,7 @@ impl Shared {
 impl FrameContent {
 	fn bill_content(&self, bill: cache::Extra) {
 		let content = self;
-		let mut publication = content.publication.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut publication = content.publication.lock();
 		// Billing reads the published bytes, which the creator's lock-free writes would race.
 		content.attach(&mut publication);
 		content.bill.get_or_init(|| {
@@ -690,7 +690,7 @@ impl FrameContent {
 	/// Heap the storage holds besides the payload bytes, which are billed as written.
 	fn storage_heap(&self) -> usize {
 		match self.storage.get() {
-			Some(FrameStorage::Chain(segments)) => segments.lock().unwrap_or_else(PoisonError::into_inner).heap(),
+			Some(FrameStorage::Chain(segments)) => segments.lock().heap(),
 			// The segment, and the readers' owner of it that the frozen payload keeps.
 			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { .. } | FrameStorage::Growing(_)) => SEGMENT_HEAP + OWNER_HEAP,
@@ -718,7 +718,7 @@ impl FrameContent {
 		self.frozen
 			.get_or_init(|| match self.storage.get() {
 				Some(FrameStorage::Chain(segments)) => {
-					let segments = segments.lock().unwrap_or_else(PoisonError::into_inner);
+					let segments = segments.lock();
 					debug_assert!(segments.open.is_none(), "froze a frame mid-segment");
 					if let [whole] = segments.sealed.as_slice() {
 						return Payload::Whole(whole.clone());
@@ -750,16 +750,13 @@ impl FrameContent {
 			}
 			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { segment, shared }) => {
-				let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+				let mut shared = shared.lock();
 				share(&mut shared, segment, start..end, published)
 			}
 			#[cfg(feature = "unsafe")]
-			Some(FrameStorage::Growing(open)) => open
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.slice(start..end, published),
+			Some(FrameStorage::Growing(open)) => open.lock().slice(start..end, published),
 			Some(FrameStorage::Chain(segments)) => {
-				let mut segments = segments.lock().unwrap_or_else(PoisonError::into_inner);
+				let mut segments = segments.lock();
 				let index = start / SEGMENT;
 				let base = index * SEGMENT;
 				let range = start - base..end.min(base + SEGMENT) - base;
@@ -978,7 +975,7 @@ impl FrameBuf {
 	/// Complete canonical data is replayed without reserving memory again.
 	pub(super) fn admit(&self, budget: &Budget) -> Option<Admission> {
 		let content = &self.content;
-		let mut publication = content.publication.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut publication = content.publication.lock();
 		content.attach(&mut publication);
 		if self.shared_written(Ordering::Acquire) == self.size() {
 			return None;
@@ -1013,7 +1010,7 @@ impl FrameBuf {
 			}
 			Admission::Shared => None,
 		};
-		let mut publication = content.publication.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut publication = content.publication.lock();
 		publication.producers -= 1;
 		if publication.producers == 0 {
 			publication.reserved = None;
@@ -1026,12 +1023,7 @@ impl FrameBuf {
 	/// Whether the frame's active producers hold a share of the budget.
 	#[cfg(test)]
 	fn reserved(&self) -> bool {
-		self.content
-			.publication
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.reserved
-			.is_some()
+		self.content.publication.lock().reserved.is_some()
 	}
 
 	/// The frame's declared size.
@@ -1089,7 +1081,7 @@ impl FrameBuf {
 			}
 			content.writing.store(false, Ordering::Release);
 		}
-		let _publication = content.publication.lock().unwrap_or_else(PoisonError::into_inner);
+		let _publication = content.publication.lock();
 		let start = self.written(Ordering::Relaxed);
 		let end = start
 			.checked_add(chunk.as_ref().len())
@@ -1184,12 +1176,10 @@ impl FrameBuf {
 			FrameStorage::Fixed { segment, .. } => unsafe { segment.write(prev, src) },
 			#[cfg(feature = "unsafe")]
 			FrameStorage::Growing(open) => {
-				open.lock()
-					.unwrap_or_else(PoisonError::into_inner)
-					.append(prev, src, size);
+				open.lock().append(prev, src, size);
 			}
 			FrameStorage::Chain(segments) => {
-				let mut segments = segments.lock().unwrap_or_else(PoisonError::into_inner);
+				let mut segments = segments.lock();
 				let before = segments.heap();
 				segments.append(prev, src, size, grow);
 				grown += segments.heap() - before;
@@ -1225,9 +1215,9 @@ impl FrameBuf {
 			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { segment, .. }) => segment.capacity,
 			#[cfg(feature = "unsafe")]
-			Some(FrameStorage::Growing(open)) => open.lock().unwrap_or_else(PoisonError::into_inner).capacity(),
+			Some(FrameStorage::Growing(open)) => open.lock().capacity(),
 			Some(FrameStorage::Chain(segments)) => {
-				let segments = segments.lock().unwrap_or_else(PoisonError::into_inner);
+				let segments = segments.lock();
 				let sealed: usize = segments.sealed.iter().map(Bytes::len).sum();
 				sealed + segments.open.as_ref().map_or(0, Open::capacity)
 			}

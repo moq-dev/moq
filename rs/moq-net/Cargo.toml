@@ -55,6 +55,7 @@ hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
 kixel-net = { workspace = true, features = ["_wire"] }
 num_enum = { workspace = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 rangemap = { workspace = true }
 serde = { workspace = true }

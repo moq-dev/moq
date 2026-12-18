@@ -415,8 +415,8 @@ fn growing_buffer_reads_across_threads() {
 fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 	let segment = match buf.content.storage.get() {
 		Some(FrameStorage::Fixed { segment, .. }) => segment.clone(),
-		Some(FrameStorage::Growing(open)) => open.lock().unwrap().segment.clone(),
-		Some(FrameStorage::Chain(segments)) => segments.lock().unwrap().open.as_ref().unwrap().segment.clone(),
+		Some(FrameStorage::Growing(open)) => open.lock().segment.clone(),
+		Some(FrameStorage::Chain(segments)) => segments.lock().open.as_ref().unwrap().segment.clone(),
 		_ => panic!("no segment is being written"),
 	};
 	Arc::downgrade(&segment)
