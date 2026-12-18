@@ -149,6 +149,7 @@ pub struct Sink {
 	/// The stretch a [`playout`](crate::playout) opened it with, which each
 	/// [`playout::Sink::due`](crate::playout::Sink::due) applies.
 	pub(crate) stretch: Duration,
+	pub(crate) opening_latency: Duration,
 }
 
 impl Sink {
@@ -205,16 +206,11 @@ impl Sink {
 		};
 
 		let accepted_sample_frames = match channel.prod.push(pcm) {
-			// NotReady means the device has not read yet, so these samples are
-			// dropped rather than queued to play late.
 			Push::Ok => {
 				self.overflowing = false;
 				requested_sample_frames
 			}
-			Push::NotReady => {
-				self.overflowing = false;
-				0
-			}
+			Push::NotReady => unreachable!("device channels start with pre-roll"),
 			Push::Overflow { accepted } => {
 				// Once per spell, not once per write: a writer that stays ahead
 				// of the device would otherwise warn every frame for as long as
@@ -289,7 +285,7 @@ impl Sink {
 	/// with the clock [`due`](Self::due) anchors it to.
 	///
 	/// Must be non-zero, at most [`moq_mux::container::DELAY_MAX`], and fit in the current
-	/// ring. Each device open or rebuild allocates the then-current target plus
+	/// ring. Each device open or rebuild allocates the opening target plus
 	/// three seconds, less a 30 ms processing window reserved as headroom.
 	/// Does not resize or reset the device.
 	pub fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
@@ -505,7 +501,7 @@ impl Registration {
 		let mut current = self.channel.lock().unwrap();
 		let mut input = self.input.clone();
 		input.latency = current.prod.latency();
-		let (mut channel, cons) = channel(&input, rate, bus);
+		let (mut channel, cons) = channel(&input, rate, bus, self.input.latency);
 		channel.prod.carry(&current.prod);
 		*current = channel;
 		self.pending = Some(Box::new(cons));
@@ -525,7 +521,7 @@ pub(super) fn new(
 ) -> Result<(Sink, Registration), Error> {
 	input.validate()?;
 
-	let (channel, cons) = self::channel(&input, rate, bus);
+	let (channel, cons) = self::channel(&input, rate, bus, input.latency);
 	let channel = Arc::new(Mutex::new(channel));
 	let gain = Arc::new(Gain::new());
 
@@ -535,6 +531,7 @@ pub(super) fn new(
 		completion: completion.clone(),
 		drained,
 		id,
+		opening_latency: input.latency,
 		input,
 		channel: channel.clone(),
 		control: Control { gain: gain.clone() },
@@ -559,7 +556,7 @@ pub(super) fn new(
 
 /// The ring buffer between a writer and the audio thread, remixing the caller's
 /// layout to the device's and resampling its rate to the device's.
-fn channel(input: &Input, rate: u32, bus: Layout) -> (Channel, ring::Consumer) {
+fn channel(input: &Input, rate: u32, bus: Layout, opening: Duration) -> (Channel, ring::Consumer) {
 	let remix =
 		(input.layout != bus).then(|| Remix::new(input.layout, bus).expect("sink and bus layouts name their speakers"));
 
@@ -569,11 +566,13 @@ fn channel(input: &Input, rate: u32, bus: Layout) -> (Channel, ring::Consumer) {
 		rate,
 		ring::Config {
 			latency: input.latency,
-			capacity: input.latency + HEADROOM,
+			capacity: opening + HEADROOM,
 			correction: ring::Correction::Stretch,
 			comfort: true,
 		},
 	);
+	// The first callback can play from the bounded ring immediately.
+	cons.start();
 	(Channel { prod, remix }, cons)
 }
 
@@ -590,7 +589,7 @@ mod tests {
 				layout: Layout::SevenPointOne,
 				..Default::default()
 			};
-			let (_, stats) = crate::allocation::measure(|| channel(&input, 48_000, Layout::Stereo));
+			let (_, stats) = crate::allocation::measure(|| channel(&input, 48_000, Layout::Stereo, input.latency));
 			let baseline = *baseline.get_or_insert(stats.bytes);
 			assert!(
 				stats.bytes <= baseline,
@@ -905,7 +904,7 @@ mod tests {
 	}
 
 	#[test]
-	fn reports_output_not_ready_as_dropped() {
+	fn accepts_bounded_preroll_before_the_first_callback() {
 		let input = Input {
 			format: Format::S16,
 			..Default::default()
@@ -915,8 +914,8 @@ mod tests {
 		assert_eq!(
 			sink.write(&s16(10, 2)).unwrap(),
 			Write {
-				accepted_sample_frames: 0,
-				dropped_sample_frames: 10,
+				accepted_sample_frames: 10,
+				dropped_sample_frames: 0,
 			}
 		);
 	}
@@ -1040,9 +1039,11 @@ mod tests {
 			assert!(sink.set_latency(latency).is_err());
 			assert_eq!(sink.input().latency, LATENCY);
 		}
+		let room = crate::playout::Sink::room(&sink);
 		let latency = Duration::from_millis(120);
 		sink.set_latency(latency).unwrap();
 		assert_eq!(sink.input().latency, latency);
+		assert_eq!(crate::playout::Sink::room(&sink), room);
 		registration.rebuild(44_100, Layout::Mono);
 		assert_eq!(sink.channel.lock().unwrap().prod.latency(), latency);
 		assert!(registration.pending.as_ref().unwrap().available() == 0);
