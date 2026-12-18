@@ -36,12 +36,13 @@ impl Stream<'_> {
 		};
 		let stream = get_or_insert_recv(entry.get_mut(), self.state.initial_stream_receive_window);
 
-		// An eviction discarded the buffer. Notify the peer so the application can re-request
-		// an evicted stream even after its FIN was acknowledged.
+		// An eviction already discarded the buffer, leaving the peer and the bytes the reader
+		// took to this stop. Send STOP_SENDING if the final size is still unknown or if gaps
+		// existed before the evicted high-water mark (so the peer is still retransmitting).
 		let (evicted, read_credits, stop_sending) = match stream.reader {
-			Reader::Evicted { .. } => {
+			Reader::Evicted { has_gaps } => {
 				stream.reader = Reader::Stopped;
-				(true, 0, true)
+				(true, 0, stream.final_offset_unknown() || has_gaps)
 			}
 			_ => {
 				let (read_credits, stop_sending) = stream.stop()?;
