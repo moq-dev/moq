@@ -1689,3 +1689,63 @@ async fn a_change_of_above_moves_what_an_exact_filing_serves() {
 		assert!(served(&routed).is_empty());
 	}
 }
+
+#[kio::test]
+async fn initially_unavailable_filing_cannot_hide_a_covering_claim() {
+	let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+	let mut routed = asking(&subscriber, &Permit::default());
+	let identity = Identity::random();
+	let mut unavailable = claim(3);
+	unavailable.unavailable = true;
+	routed
+		.receive(started_as("room/a/b", &identity, unavailable.clone()))
+		.unwrap();
+	routed.receive(started_as("room", &identity, claim(1))).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+
+	routed.receive(Wire::Change { id: 0, claim: claim(3) }).unwrap();
+	routed
+		.receive(Wire::Change {
+			id: 0,
+			claim: unavailable,
+		})
+		.unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room"]);
+
+	// Revoking the filing forgets the run. Widening cannot take it again while unavailable.
+	routed.limit(&limited("elsewhere")).unwrap();
+	routed.limit(&Permit::default()).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+}
+
+#[kio::test]
+async fn looped_filing_cannot_displace_a_covering_claim() {
+	let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+	let mut routed = asking(&subscriber, &Permit::default());
+	let identity = Identity::random();
+	routed.receive(started_as("room", &identity, claim(1))).unwrap();
+	let mut looped = claim(3);
+	looped.chain.push(routed.me.relay);
+	routed
+		.receive(started_as("room/a/b", &identity, looped.clone()))
+		.unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+	routed.limit(&limited("elsewhere")).unwrap();
+	routed.limit(&Permit::default()).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+
+	let mut clean = claim(3);
+	clean.cost = 7;
+	routed.receive(Wire::Change { id: 1, claim: clean }).unwrap();
+	pump(&mut routed, &subscriber);
+	let deeper = (Path::from_static("room/a/b"), identity);
+	assert_eq!(held(&routed)[&deeper].2, crate::origin::Cost::new(8));
+	routed.receive(Wire::Change { id: 1, claim: looped }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+}

@@ -51,6 +51,13 @@ struct Editing {
 	add: Vec<u64>,
 }
 
+/// What triggered a new filing of a scoped claim.
+enum Refile<'a> {
+	Start,
+	Change(&'a Claim),
+	Permit,
+}
+
 /// One live claim the peer sent, by its Announce ID.
 struct WireClaim {
 	/// Absolute: the origin node keys every claim from the origin's root. `None` when
@@ -872,14 +879,14 @@ impl Routed {
 					self.unresolved.insert(id);
 				}
 				self.claims.insert(id, wire);
-				self.changed(id, None)?;
+				self.refile(id, Refile::Start)?;
 			}
 			Wire::Change { id, claim } => {
 				let wire = self.claims.get(&id).ok_or(Error::ProtocolViolation)?;
 				self.above(wire.relative.as_ref(), &claim)?;
 				let held = &mut self.claims.get_mut(&id).expect("checked above").claim;
 				let was = std::mem::replace(held, claim);
-				self.changed(id, Some(was))?;
+				self.refile(id, Refile::Change(&was))?;
 			}
 			Wire::End { id, lost } => {
 				let wire = self.retire(id)?;
@@ -961,33 +968,53 @@ impl Routed {
 		Ok(wire)
 	}
 
-	/// The claim with Announce ID `id` started, or changed from the claim `was`: a routing
-	/// neighbour's waits for its floor, and any other goes to the node at once.
-	fn changed(&mut self, id: u64, was: Option<Claim>) -> Result<(), Error> {
-		let fresh = was.is_none();
-		let wire = self.claims.get_mut(&id).expect("a live claim");
-		let broadcast = wire.path.clone().map(|path| (path, wire.identity.clone()));
-		let change = Change::Live(wire.claim.clone());
+	/// Routing neighbours wait for their floor. For scoped peers, apply the node's admission
+	/// rules to each announcement before combining overlapping filings.
+	fn refile(&mut self, id: u64, cause: Refile<'_>) -> Result<(), Error> {
 		if self.routing {
+			let wire = &self.claims[&id];
 			// Every forwarding node holds every path another does.
-			let broadcast = broadcast.ok_or(Error::ProtocolViolation)?;
-			self.pending.live(id, broadcast, change);
+			let path = wire.path.clone().ok_or(Error::ProtocolViolation)?;
+			self.pending
+				.live(id, (path, wire.identity.clone()), Change::Live(wire.claim.clone()));
 			return Ok(());
 		}
+		let wire = self.claims.get_mut(&id).expect("a live claim");
 		// A claim at no path this node can hold reaches no reader here.
-		let Some((path, identity)) = broadcast else {
+		let Some(path) = wire.path.clone() else {
 			return Ok(());
 		};
-		let filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
-		// Counted once per claim: as it starts, or as a change takes it out of scope.
-		if filing.is_empty() && (fresh || !wire.filed.is_empty()) {
-			self.origin.stats().refuse_route(RouteRefusal::Scope);
+		let mut filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
+		let was = match cause {
+			Refile::Change(previous) => Some(previous),
+			_ => None,
+		};
+		if filing.is_empty() {
+			if matches!(cause, Refile::Start) || (was.is_some() && !wire.filed.is_empty()) {
+				self.origin.stats().refuse_route(RouteRefusal::Scope);
+			}
+		} else if !relay::takes(&wire.claim.chain, self.me.relay, self.origin.proxy()) {
+			if !matches!(cause, Refile::Permit) {
+				self.origin.stats().refuse_route(RouteRefusal::Looped);
+			}
+			filing.clear();
+		} else if wire.claim.unavailable {
+			// Only a previously admitted run at this very place can turn unavailable. A permit
+			// widening cannot establish a new run, even if another announcement serves it.
+			if was.is_some_and(|previous| relay::precedence(&previous.item) != relay::precedence(&wire.claim.item)) {
+				filing.clear();
+			} else {
+				filing = merged(&wire.filed, &filing)
+					.filter(|(_, before, after)| *before && *after)
+					.map(|(at, _, _)| at.clone())
+					.collect();
+			}
 		}
 		let filed = std::mem::replace(&mut wire.filed, filing);
 		let wire = &self.claims[&id];
-		let was = (filed.as_slice(), was.as_ref().unwrap_or(&wire.claim));
+		let was = (filed.as_slice(), was.unwrap_or(&wire.claim));
 		let now = (wire.filed.as_slice(), &wire.claim);
-		let changes = self.reconcile(id, &identity, &path, was, now, &Change::Lost);
+		let changes = self.reconcile(id, &wire.identity, &path, was, now, &Change::Lost);
 		self.announce(changes)
 	}
 
@@ -1149,16 +1176,9 @@ impl Routed {
 			.flat_map(|region| region.reach(&self.by_relative))
 			.flat_map(|(_, ids)| ids.iter().copied())
 			.collect();
+		// One claim at a time, so each is judged against the others as the node holds them.
 		for id in moved {
-			let wire = self.claims.get_mut(&id).expect("indexed claims are held");
-			let Some(path) = wire.path.clone() else { continue };
-			let filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
-			let filed = std::mem::replace(&mut wire.filed, filing);
-			let wire = &self.claims[&id];
-			let (was, now) = ((filed.as_slice(), &wire.claim), (wire.filed.as_slice(), &wire.claim));
-			let changes = self.reconcile(id, &wire.identity, &path, was, now, &Change::Lost);
-			// One claim at a time, so each is judged against the others as the node holds them.
-			self.announce(changes)?;
+			self.refile(id, Refile::Permit)?;
 		}
 		self.stream.flush();
 		Ok(())
