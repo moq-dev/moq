@@ -2473,6 +2473,72 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 	}
 });
 
+// Audio captured for one audience must never reach another, such as after a page swaps the
+// connection an element borrows, which discards it. A new origin alone keeps it: a pooled connection
+// re-enabled after its linger hands out a fresh origin for the same audience.
+test.each([false, true])("audio retained across an origin switch (discard: %p)", async (discard) => {
+	using _webcodecs = installFakeWebCodecs();
+	const clock = new Manual();
+	const installed = clock.install();
+	const first = new Moq.Origin.Producer();
+	const second = new Moq.Origin.Producer();
+	const origin = new Signal<Moq.Origin.Producer | undefined>(first);
+	const broadcast = new Broadcast({
+		origin,
+		name: Moq.Path.from("swapped.hang"),
+		maxAge: Duration.millis(1000),
+	});
+	const feed = new Feed();
+	const configuring = configured();
+	const encoder = new Encoder("audio", { broadcast, enabled: true, capture: fakeCapture(feed) as never });
+	let late: Moq.Track.Subscriber | undefined;
+	try {
+		await configuring;
+		await settle();
+		const push = async (start: number, count: number) => {
+			for (let index = 0; index < count; index++) {
+				await feed.push({
+					timestamp: Duration.micros(start + index * 20_000),
+					channels: [new Float32Array(960)],
+				});
+				await feed.drain();
+				await clock.advance(Duration.millis(20));
+			}
+		};
+		await push(0, 4);
+		origin.set(undefined);
+		await settle();
+		origin.set(second);
+		if (discard) encoder.discard();
+		await settle();
+		await push(200_000, 3);
+		expect(encoder.out.stats.peek().frames).toBe(0);
+
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		late = net.track("audio").subscribe(within(1000));
+		await settle(20);
+		const reader = late.ordered();
+		const group = await reader.nextGroup();
+		if (!group) throw new Error("expected a group");
+		const timestamps: number[] = [];
+		for (;;) {
+			const frame = await Promise.race([group.readFrame(), settle().then(() => undefined)]);
+			if (!frame) break;
+			timestamps.push(Moq.Varint.decode(frame.payload)[0]);
+		}
+		group.close();
+		expect(timestamps).toEqual(discard ? [200_000, 220_000, 240_000] : [0, 20_000, 40_000, 60_000]);
+	} finally {
+		late?.close();
+		encoder.close();
+		broadcast.close();
+		first.close();
+		second.close();
+		installed.close();
+	}
+});
+
 // Re-enabled before anyone wanted it, the retained audio stays ahead of the break: all of it is
 // encoded before the marker, then the resumed audio starts a fresh epoch.
 test("audio retained across a disable and re-enable is served before the break", async () => {

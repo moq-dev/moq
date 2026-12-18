@@ -33,7 +33,8 @@ export default class extends HTMLElement {
 	set catalogFormat(value: CatalogFormat | undefined);
 	close(): void;
 	connectedCallback(): void;
-	readonly connection: Connection;
+	get connection(): Connection;
+	set connection(value: Connection | undefined);
 	readonly controls: {
 		audio: {
 			muted: Signal<boolean>;
