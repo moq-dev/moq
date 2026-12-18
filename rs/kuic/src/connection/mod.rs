@@ -3958,6 +3958,9 @@ impl<R: Route> Conn<R> {
 		packet: Packet,
 	) -> Result<(), Error> {
 		let now = time.now;
+		if matches!(self.state, State::Closed(_)) {
+			return self.process_closed_packet(packet);
+		}
 		let state = match &mut self.state {
 			State::Established => {
 				match packet.header.space() {
@@ -3969,35 +3972,7 @@ impl<R: Route> Conn<R> {
 				}
 				return Ok(());
 			}
-			State::Closed(closed) => {
-				let send_close = closed.send_close;
-				for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
-					let frame = match result {
-						Ok(frame) => frame,
-						Err(err) => {
-							debug!("frame decoding error: {err:?}");
-							continue;
-						}
-					};
-
-					if let Frame::Padding = frame {
-						continue;
-					};
-
-					self.stats.frame_rx.record(&frame);
-					if let Some(conn) = R::many(self) {
-						conn.route.frame_rx.record(&frame);
-					}
-
-					if let Frame::Close(_) = frame {
-						trace!("draining");
-						// A close still due goes out once more, as the draining state's one reply.
-						self.state = State::Draining { send_close };
-						break;
-					}
-				}
-				return Ok(());
-			}
+			State::Closed(_) => unreachable!(),
 			State::Draining { .. } | State::Drained => return Ok(()),
 			State::Handshake(state) => state,
 		};
@@ -4198,6 +4173,37 @@ impl<R: Route> Conn<R> {
 				unreachable!("short packets received during handshake are discarded in handle_packet")
 			}
 		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn process_closed_packet(&mut self, packet: Packet) -> Result<(), Error> {
+		let State::Closed(closed) = &self.state else {
+			unreachable!()
+		};
+		let send_close = closed.send_close;
+		for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
+			let frame = match result {
+				Ok(frame) => frame,
+				Err(err) => {
+					debug!("frame decoding error: {err:?}");
+					continue;
+				}
+			};
+			if let Frame::Padding = frame {
+				continue;
+			}
+			self.stats.frame_rx.record(&frame);
+			if let Some(conn) = R::many(self) {
+				conn.route.frame_rx.record(&frame);
+			}
+			if let Frame::Close(_) = frame {
+				trace!("draining");
+				self.state = State::Draining { send_close };
+				break;
+			}
+		}
+		Ok(())
 	}
 
 	/// Process an Initial or Handshake packet payload

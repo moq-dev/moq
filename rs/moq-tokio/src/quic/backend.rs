@@ -6,6 +6,7 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
+use futures::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
@@ -1037,93 +1038,95 @@ impl Closer {
 /// URL and validated mTLS identity (both captured before the response consumes the
 /// request), and the dialed authority (the CONNECT authority on WebTransport, the TLS
 /// SNI on raw QUIC). Raw QUIC carries no request URL (the path rides the SETUP instead).
-pub(crate) async fn accept(
+pub(crate) fn accept(
 	conn: driver::endpoint::Incoming,
 	alpns: Vec<&'static str>,
 	tls: crate::tls::Serve,
-) -> Result<crate::server::Accepted<web::Session>> {
-	let mut conn = conn.accept()?;
+) -> BoxFuture<'static, Result<crate::server::Accepted<web::Session>>> {
+	Box::pin(async move {
+		let mut conn = conn.accept()?;
 
-	let handshake = conn.handshake_data().await?;
-	let alpn = handshake.alpn.ok_or(Error::MissingAlpn)?;
-	let alpn = String::from_utf8(alpn)?;
-	let host = handshake.server_name.unwrap_or_default();
+		let handshake = conn.handshake_data().await?;
+		let alpn = handshake.alpn.ok_or(Error::MissingAlpn)?;
+		let alpn = String::from_utf8(alpn)?;
+		let host = handshake.server_name.unwrap_or_default();
 
-	let remote = conn.remote_address();
-	tracing::debug!(%host, ip = %remote, %alpn, "accepting");
+		let remote = conn.remote_address();
+		tracing::debug!(%host, ip = %remote, %alpn, "accepting");
 
-	let link = crate::server::Link {
-		remote: Some(remote),
-		local: None,
-		server_name: (!host.is_empty()).then(|| host.clone()),
-		alpn: None,
-	};
+		let link = crate::server::Link {
+			remote: Some(remote),
+			local: None,
+			server_name: (!host.is_empty()).then(|| host.clone()),
+			alpn: None,
+		};
 
-	match alpn.as_str() {
-		web::ALPN => {
-			// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
-			// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
-			// the response consumes it.
-			let conn = conn.into_half_rtt();
-			tracing::Span::current().record("id", conn.stable_id());
-			let request = web::Request::accept(conn)
-				.await
-				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
-			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
-			let url = Some(request.request().url.clone());
-			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
-			// The authority the client put in its CONNECT URL.
-			let authority = request
-				.request()
-				.url
-				.host_str()
-				.filter(|h| !h.is_empty())
-				.map(str::to_owned);
+		match alpn.as_str() {
+			web::ALPN => {
+				// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
+				// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
+				// the response consumes it.
+				let conn = conn.into_half_rtt();
+				tracing::Span::current().record("id", conn.stable_id());
+				let request = web::Request::accept(conn)
+					.await
+					.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
+				let url = Some(request.request().url.clone());
+				let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
+				// The authority the client put in its CONNECT URL.
+				let authority = request
+					.request()
+					.url
+					.host_str()
+					.filter(|h| !h.is_empty())
+					.map(str::to_owned);
 
-			let mut response = web::ConnectResponse::new(http::StatusCode::OK);
-			let mut link = link;
-			if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
-				response = response.with_protocol(protocol);
-				link.alpn = Some(protocol.clone());
+				let mut response = web::ConnectResponse::new(http::StatusCode::OK);
+				let mut link = link;
+				if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
+					response = response.with_protocol(protocol);
+					link.alpn = Some(protocol.clone());
+				}
+				let session = request
+					.respond(response)
+					.await
+					.map_err(|err| Error::Server(crate::error::message(err)))?;
+				Ok(crate::server::Accepted {
+					session,
+					url,
+					identity,
+					authority,
+					link,
+				})
 			}
-			let session = request
-				.respond(response)
-				.await
-				.map_err(|err| Error::Server(crate::error::message(err)))?;
-			Ok(crate::server::Accepted {
-				session,
-				url,
-				identity,
-				authority,
-				link,
-			})
+			// Recognize any moq ALPN this server actually offered (its configured versions),
+			// not the global default set. rustls only negotiates an ALPN the server offered, so
+			// this also covers versions omitted from `moq_net::ALPNS` but enabled
+			// in this server's configuration.
+			alpn if alpns.contains(&alpn) => {
+				let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+				tracing::Span::current().record("id", conn.stable_id());
+				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
+				let identity = conn.peer_identity().map(|chain| tls.peer(chain));
+				// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
+				// only authority the client can offer here, and it is optional.
+				let authority = (!host.is_empty()).then_some(host);
+				let session = web::Session::raw(conn);
+				Ok(crate::server::Accepted {
+					session,
+					url: None,
+					identity,
+					authority,
+					link: crate::server::Link {
+						alpn: Some(alpn.to_string()),
+						..link
+					},
+				})
+			}
+			_ => Err(Error::UnsupportedAlpn(alpn)),
 		}
-		// Recognize any moq ALPN this server actually offered (its configured versions),
-		// not the global default set. rustls only negotiates an ALPN the server offered, so
-		// this also covers versions omitted from `moq_net::ALPNS` but enabled
-		// in this server's configuration.
-		alpn if alpns.contains(&alpn) => {
-			let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
-			tracing::Span::current().record("id", conn.stable_id());
-			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
-			let identity = conn.peer_identity().map(|chain| tls.peer(chain));
-			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
-			// only authority the client can offer here, and it is optional.
-			let authority = (!host.is_empty()).then_some(host);
-			let session = web::Session::raw(conn);
-			Ok(crate::server::Accepted {
-				session,
-				url: None,
-				identity,
-				authority,
-				link: crate::server::Link {
-					alpn: Some(alpn.to_string()),
-					..link
-				},
-			})
-		}
-		_ => Err(Error::UnsupportedAlpn(alpn)),
-	}
+	})
 }
 
 // ── Forwarding ──────────────────────────────────────────────────────

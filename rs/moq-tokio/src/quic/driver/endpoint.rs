@@ -574,10 +574,20 @@ impl EndpointInner {
 		// without holding the lock.
 		let accepted = accepting.accept();
 
+		self.finish_accept(accepted, &mut response_buffer)
+	}
+
+	// Keep the connection-sized phase-3 locals out of the handshake caller's frame.
+	#[inline(never)]
+	fn finish_accept(
+		&self,
+		accepted: kuic::endpoint::Accepted,
+		response_buffer: &mut Vec<u8>,
+	) -> Result<Connecting, ConnectionError> {
 		// Phase 3: register the connection, or release the reservation, under the lock.
 		let mut state = self.state.lock();
 		state.pending_accepts -= 1;
-		let result = match state.inner.finish_accept(accepted, &mut response_buffer) {
+		let result = match state.inner.finish_accept(accepted, response_buffer) {
 			Ok((handle, conn)) => {
 				Ok(state
 					.recv_state
@@ -586,7 +596,7 @@ impl EndpointInner {
 			}
 			Err(error) => {
 				if let Some(transmit) = error.response {
-					respond(transmit, &response_buffer, &self.slot);
+					respond(transmit, response_buffer, &self.slot);
 				}
 				Err(error.cause)
 			}

@@ -971,41 +971,67 @@ impl Endpoint {
 		} = accepted;
 		guard.dismiss();
 
-		let mut conn = match result {
-			Ok(conn) => conn,
-			Err(cause) => {
-				debug!("handshake failed: {}", cause);
-				let response = match &cause {
-					ConnectionError::TransportError(e) => {
-						Some(self.initial_close(version, addresses, &crypto, src_cid, e.clone(), buf))
-					}
-					_ => None,
-				};
-				// Release the routes and buffer slot reserved by `start_accept`
-				self.index.remove_initial_incoming(&addresses, init_cid);
-				self.index.retire(loc_cid);
-				if let Some(cid) = pref_addr_cid {
-					self.index.retire(cid);
+		match result {
+			Ok(conn) => {
+				let incoming_buffer = self.remove_incoming_buffer(incoming_idx);
+				if init_cid.is_empty() {
+					self.index.incoming_attempt_remotes.remove(&addresses);
 				}
-				self.remove_incoming_buffer(incoming_idx);
-				return Err(Box::new(AcceptError { cause, response }));
+				let ch = ConnectionHandle(self.connections.vacant_key());
+				self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, Side::Server);
+				trace!(id = ch.0, icid = %init_cid, "new connection");
+				let mut conn = *conn;
+				for event in incoming_buffer.datagrams {
+					conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
+				}
+				Ok((ch, conn))
 			}
+			Err(cause) => self.finish_accept_error(
+				incoming_idx,
+				init_cid,
+				loc_cid,
+				pref_addr_cid,
+				addresses,
+				version,
+				src_cid,
+				crypto,
+				cause,
+				buf,
+			),
+		}
+	}
+
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "these values are the reserved accept state released together"
+	)]
+	fn finish_accept_error(
+		&mut self,
+		incoming_idx: usize,
+		init_cid: ConnectionId,
+		loc_cid: ConnectionId,
+		pref_addr_cid: Option<ConnectionId>,
+		addresses: FourTuple,
+		version: Version,
+		src_cid: ConnectionId,
+		crypto: Keys,
+		cause: ConnectionError,
+		buf: &mut Vec<u8>,
+	) -> Result<(ConnectionHandle, Connection), Box<AcceptError>> {
+		debug!("handshake failed: {}", cause);
+		let response = match &cause {
+			ConnectionError::TransportError(e) => {
+				Some(self.initial_close(version, addresses, &crypto, src_cid, e.clone(), buf))
+			}
+			_ => None,
 		};
-
-		let incoming_buffer = self.remove_incoming_buffer(incoming_idx);
-		if init_cid.is_empty() {
-			self.index.incoming_attempt_remotes.remove(&addresses);
+		self.index.remove_initial_incoming(&addresses, init_cid);
+		self.index.retire(loc_cid);
+		if let Some(cid) = pref_addr_cid {
+			self.index.retire(cid);
 		}
-		let ch = ConnectionHandle(self.connections.vacant_key());
-		// Re-points the routes reserved by `start_accept` at the connection
-		self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, Side::Server);
-		trace!(id = ch.0, icid = %init_cid, "new connection");
-
-		for event in incoming_buffer.datagrams {
-			conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
-		}
-
-		Ok((ch, conn))
+		self.remove_incoming_buffer(incoming_idx);
+		Err(Box::new(AcceptError { cause, response }))
 	}
 
 	/// Check if we should refuse an authenticated connection attempt by its header alone
@@ -2020,7 +2046,7 @@ impl Accepting {
 			.and_then(|tls| {
 				let mut conn = Connection::new(tls, args);
 				conn.handle_first_packet(now, remote, ecn, packet_number, packet, rest)
-					.map(|()| conn)
+					.map(|()| Box::new(conn))
 			});
 
 		Accepted {
@@ -2065,7 +2091,7 @@ pub struct Accepted {
 	version: Version,
 	src_cid: ConnectionId,
 	crypto: Keys,
-	result: Result<Connection, ConnectionError>,
+	result: Result<Box<Connection>, ConnectionError>,
 	guard: AcceptDropGuard,
 }
 
