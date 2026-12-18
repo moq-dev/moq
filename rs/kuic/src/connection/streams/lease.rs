@@ -784,11 +784,6 @@ impl StreamsState {
 			if recv.reader != Reader::Reading || recv.unread_credit() + recv.lease.held == 0 {
 				continue;
 			}
-			// A contiguous receive buffer with a known FIN already holds the complete
-			// stream. Evicting it would discard a GROUP_END the application can still read.
-			if !recv.final_offset_unknown() && recv.assembler.is_contiguous_to(recv.end) {
-				continue;
-			}
 			debug_assert!(
 				!unlooked(recv.unread_credit(), &recv.lease),
 				"{id} has data its reader has not looked at"
