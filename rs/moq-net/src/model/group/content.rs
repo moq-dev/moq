@@ -1,6 +1,6 @@
 //! Weak indexed identity; delivery records and streaming readers own the bytes.
 use super::*;
-use parking_lot::Mutex;
+use crate::util::InlineMutex as Mutex;
 use std::collections::hash_map::RandomState;
 use std::hash::Hash;
 use std::sync::atomic::AtomicU64;

@@ -531,3 +531,11 @@ async fn reordered_video_cuts_the_same_parts_live_and_after() {
 	assert_eq!(cut, whole);
 	assert_eq!(cut.iter().map(|part| samples(part)).sum::<usize>(), 49);
 }
+
+// A recording cursor and a parts handle stay unwind-safe, as before segments were cut into parts.
+#[test]
+fn cursors_stay_unwind_safe() {
+	fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	unwind_safe::<segments::Consumer>();
+	unwind_safe::<segments::Parts>();
+}
