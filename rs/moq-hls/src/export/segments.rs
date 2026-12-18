@@ -806,7 +806,7 @@ pub use moq_mux::container::fmp4::Part;
 /// Every reader of a segment shares one cut: whichever polls drives it, and each reads every part
 /// from the first.
 pub struct Parts {
-	cut: Arc<super::rendition::Cut>,
+	cut: Arc<super::rendition::SharedCut>,
 	/// The next part to read.
 	next: usize,
 	/// Whether the window listed the segment when the cursor opened.
@@ -815,7 +815,11 @@ pub struct Parts {
 }
 
 impl Parts {
-	pub(crate) fn new(cut: Arc<super::rendition::Cut>, listed: bool) -> Self {
+	fn cut(&self) -> &super::rendition::Cut {
+		self.cut.as_ref().borrow()
+	}
+
+	pub(crate) fn new(cut: Arc<super::rendition::SharedCut>, listed: bool) -> Self {
 		#[cfg(not(feature = "server"))]
 		let _ = listed;
 		Self {
@@ -828,7 +832,7 @@ impl Parts {
 
 	/// The identity whose segment this is.
 	pub(crate) fn owner(&self) -> &Arc<Rendition> {
-		self.cut.owner()
+		self.cut().owner()
 	}
 
 	/// Whether the window listed the segment when the cursor opened, so it will end whole unless
@@ -840,7 +844,7 @@ impl Parts {
 
 	/// The next part, or how the segment ended.
 	pub(crate) fn poll_cut(&mut self, waiter: &kio::Waiter) -> Poll<Result<Cutting>> {
-		let cutting = ready!(self.cut.poll_part(waiter, self.next))?;
+		let cutting = ready!(self.cut().poll_part(waiter, self.next))?;
 		if let Cutting::Part(_) = cutting {
 			self.next += 1;
 		}
@@ -855,7 +859,7 @@ impl Parts {
 			Cutting::Part(part) => Ok(Some(part)),
 			Cutting::Whole(_) => Ok(None),
 			Cutting::Unavailable => Err(crate::Error::SegmentUnavailable {
-				segment: self.cut.segment(),
+				segment: self.cut().segment(),
 			}),
 		})
 	}
@@ -863,7 +867,7 @@ impl Parts {
 	/// The rest of the segment, its parts back to back, once every part is cut, or `None` when no
 	/// more of it will be served. Every reader shares one copy of the segment.
 	pub(crate) fn poll_whole(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
-		self.cut.poll_whole(waiter, self.next)
+		self.cut().poll_whole(waiter, self.next)
 	}
 }
 

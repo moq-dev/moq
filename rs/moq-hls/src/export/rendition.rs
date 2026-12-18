@@ -619,7 +619,7 @@ pub struct Rendition {
 	build: Mutex<Option<Owner>>,
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
-	cuts: Mutex<HashMap<FetchKey, Weak<Cut>>>,
+	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
 }
 
 /// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
@@ -1892,7 +1892,7 @@ impl Rendition {
 
 	/// The cut of `fetch`'s segment already under way, else `fetch` itself, shared with every later
 	/// request for the segment until the last one reading it drops. A cut that failed is retried.
-	fn coalesce(self: &Arc<Self>, id: &segments::Id, fetch: Fetch) -> Arc<Cut> {
+	fn coalesce(self: &Arc<Self>, id: &segments::Id, fetch: Fetch) -> Arc<SharedCut> {
 		let key = (
 			id.generation.as_deref().map(Arc::from),
 			Arc::from(id.tag.as_str()),
@@ -1901,13 +1901,13 @@ impl Rendition {
 		);
 		let mut cuts = self.cuts.lock().expect("cuts lock poisoned");
 		if let Some(cut) = cuts.get(&key).and_then(Weak::upgrade)
-			&& !cut.failed()
+			&& !cut.as_ref().borrow().failed()
 		{
 			return cut;
 		}
 		// Forget the cuts nobody reads any more, so the map holds only those under way.
 		cuts.retain(|_, cut| cut.strong_count() > 0);
-		let cut = Arc::new(Cut::new(self.clone(), fetch, key.0.clone()));
+		let cut: Arc<SharedCut> = Arc::new(Cut::new(self.clone(), fetch, key.0.clone()));
 		cuts.insert(key, Arc::downgrade(&cut));
 		cut
 	}
@@ -2521,6 +2521,10 @@ struct Cutter {
 	/// Polls the fetch with the bridge's waker, held while it waits.
 	park: kio::Park,
 }
+
+/// Prove thread safety when sharing the cut so neither the weak cache nor a
+/// reader has to prove it through the fetch and back into the owning rendition.
+pub(crate) type SharedCut = dyn std::borrow::Borrow<Cut> + Send + Sync + std::panic::RefUnwindSafe;
 
 impl Cut {
 	fn new(rendition: Arc<Rendition>, fetch: Fetch, generation: Option<Arc<str>>) -> Self {
@@ -3905,7 +3909,9 @@ impl GroupTrack {
 /// A lookup of one group, by [`GroupTrack::lookup`].
 enum GroupLookup {
 	Fetch(moq_net::track::Fetching),
-	Subscribe(Box<Span>),
+	// Prove Send at the existing box so playlist init reads stop here instead
+	// of recursing through the ordered subscription.
+	Subscribe(Box<dyn std::borrow::BorrowMut<Span> + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>),
 }
 
 impl GroupLookup {
@@ -3923,7 +3929,7 @@ impl GroupLookup {
 				Err(err) if is_unservable(&err, broadcast) => Ok(Err(err)),
 				Err(err) => Err(err.into()),
 			}),
-			Self::Subscribe(span) => span.poll_group(waiter, sequence, broadcast),
+			Self::Subscribe(span) => span.as_mut().borrow_mut().poll_group(waiter, sequence, broadcast),
 		}
 	}
 }
