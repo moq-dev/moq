@@ -42,6 +42,8 @@ const PROBE_INITIAL = Duration.secs(10);
 /** The longest wait between WebTransport probes, before jitter. */
 const PROBE_MAX = Duration.secs(300);
 
+type Live = { connection: Opened; connected: Instant };
+
 /** A session the peer sent GOAWAY on, and the redirect its peer named while a replacement serves. */
 type Draining = { connection: Opened; next?: URL };
 
@@ -640,17 +642,13 @@ export class Reload {
 
 		// The session this run serves, ended with the run. A drained one leaves this slot
 		// for #draining, which outlives the run.
-		let current: Opened | undefined;
-		// Set once the session is live, so #retry can tell a healthy session that
-		// later dropped from a connect failure or a peer that flaps immediately.
-		let connected: Instant | undefined;
+		let current: Live | undefined;
 		effect.cleanup(() => {
-			// Both are set together once a session is live.
-			if (current && connected) {
+			if (current) {
 				// A session torn down while live, as on a page hide, may already have earned it.
-				this.#settle(href, current, connected);
-				this.#end(current);
-				if (this.established.peek() === current) this.#serve(undefined);
+				if (this.#established(current)) this.#establishedHref = href;
+				this.#end(current.connection);
+				if (this.established.peek() === current.connection) this.#serve(undefined);
 				current = undefined;
 			}
 			this.#setDialing(false);
@@ -732,9 +730,10 @@ export class Reload {
 						connection.abort();
 						return;
 					}
-					current = connection;
+					const connected = now();
+					const live = { connection, connected };
+					current = live;
 					this.#verdict.connected(connection);
-					connected = now();
 
 					// Serve only once the session is established: the peer accepted its credential or
 					// drained it with a GOAWAY. On a version that never answers (moq-lite-03/04),
@@ -751,11 +750,7 @@ export class Reload {
 						await effect.race(waits).finally(() => waiting.abort());
 						if (signal.aborted) return;
 					}
-					if (
-						acceptance.peek() ||
-						connection.draining.peek() !== undefined ||
-						(auth.silent && this.#healthy(connected))
-					) {
+					if (this.#established(live)) {
 						// The replacement serves now; a predecessor keeps draining its groups in flight.
 						this.#serve(connection);
 						this.#failure.set(undefined);
@@ -806,7 +801,7 @@ export class Reload {
 					} else {
 						ended = raced;
 					}
-					this.#settle(href, connection, connected);
+					if (this.#established(live)) this.#establishedHref = href;
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
@@ -824,15 +819,11 @@ export class Reload {
 						// A predecessor still draining serves again, so this is no outage.
 						if (this.established.peek() === connection) this.#serve(this.#draining?.connection);
 						this.#applyPending();
-						this.#retry(effect, connected, ended ?? undefined);
+						this.#retry(effect, live, ended ?? undefined);
 						return;
 					}
 
 					current = undefined;
-					// A peer's GOAWAY establishes the URL however soon it came: the peer accepted the
-					// session and asked us to move, which a refusal never does, so a page opened while
-					// its relay drains rides out the restart. Leaving the fallback is our own.
-					if (!reached) this.#establishedHref = href;
 					// A pinned WebSocket URL can win the race against the primary. Judge the
 					// redirect against that endpoint, not the primary we never reached.
 					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
@@ -847,7 +838,7 @@ export class Reload {
 					// served past the healthy bar still earns the healthy reset.
 					if (reached) {
 						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned), href);
-						this.#recover(connected);
+						this.#recover(live);
 						continue;
 					}
 					const after = this.#redirect.peek();
@@ -878,10 +869,10 @@ export class Reload {
 					// each new session until it goes; every one serves, so that is no failure either.
 					if (lived.lt(healthy)) {
 						if (ended.uri === "") this.#restart(effect);
-						else this.#retry(effect, connected, new Error("peer redirected immediately"));
+						else this.#retry(effect, live, new Error("peer redirected immediately"));
 						return;
 					}
-					this.#recover(connected);
+					this.#recover(live);
 				}
 			} catch (err) {
 				if (signal.aborted) return;
@@ -906,7 +897,7 @@ export class Reload {
 				// A redirect target that no longer answers is dropped: the redial returns to the
 				// configured URL, which may still answer. Rust's Reconnect follows the same rule.
 				if (action === "fallback") this.#redirect.set(undefined);
-				this.#retry(effect, connected, err);
+				this.#retry(effect, current, err);
 			}
 		});
 	}
@@ -1144,24 +1135,24 @@ export class Reload {
 		if (draining && this.#retire(draining)) this.#end(draining.connection);
 	}
 
-	// A session establishes its URL once the peer accepted its credential, which a closed
-	// session still reports, or, on a version that never answers the credential
-	// (moq-lite-03/04), once it stayed up past the healthy bar.
-	#settle(href: string, session: Opened, connected: Instant): void {
-		const auth = wireOf(session).auth;
-		if (auth.accepted.peek() || (auth.silent && this.#healthy(connected))) this.#establishedHref = href;
+	// A GOAWAY also proves the peer accepted this session. Only silent versions
+	// (moq-lite-03/04) can establish by staying up without a credential answer.
+	#established({ connection, connected }: Live): boolean {
+		const auth = wireOf(connection).auth;
+		return (
+			auth.accepted.peek() ||
+			connection.draining.peek() !== undefined ||
+			(auth.silent && this.#healthy(connected))
+		);
 	}
 
-	// Whether a session established at `connected` has stayed up past the healthy bar.
 	#healthy(connected: Instant): boolean {
 		return now().since(connected).ge(this.#pacing.healthy);
 	}
 
-	// A healthy session's end clears the backoff and starts a fresh retry window: a one-off
-	// drop should reconnect promptly. Anything shorter is a peer that accepts and soon
-	// severs, which has to keep escalating or we hammer it forever at the initial delay.
-	#recover(connected: Instant | undefined): void {
-		if (connected === undefined || !this.#healthy(connected)) return;
+	// A slow refusal can outlive the healthy bar without ever establishing the session.
+	#recover(live: Live | undefined): void {
+		if (!live || !this.#healthy(live.connected) || !this.#established(live)) return;
 		this.#delay = undefined;
 		this.#deadline = undefined;
 	}
@@ -1218,12 +1209,11 @@ export class Reload {
 
 	/**
 	 * Schedule the next connect attempt after the current backoff, or stop once the retry window
-	 * has expired. `connected` is when the dead session was established, if it ever was, and
-	 * `cause` the error that killed it, if it died with one.
+	 * has expired. Only the session that ended can earn a fresh window.
 	 */
-	#retry(effect: Effect, connected: Instant | undefined, cause?: unknown): void {
+	#retry(effect: Effect, live: Live | undefined, cause?: unknown): void {
 		this.#failure.set(cause === undefined ? new Error("connection closed") : error(cause));
-		this.#recover(connected);
+		this.#recover(live);
 
 		const at = now();
 		// A healthy session's end starts the window here.

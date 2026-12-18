@@ -1864,6 +1864,126 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 	}
 });
 
+const refusalBackoff = {
+	initial: Duration.millis(500),
+	multiplier: 1,
+	healthy: Duration.millis(1000),
+	timeout: Duration.millis(5000),
+};
+
+for (const transport of ["webtransport", "websocket"] as const) {
+	test(`retry window: slow refusals over ${transport} spend the original window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: WebTransport[] = [];
+		function dial(server: WebTransport) {
+			servers.push(server);
+			// Only the first session gets a SETUP accepting its credential.
+			if (servers.length === 1) void server.ready.then(() => accept(server, url));
+		}
+		stubTransport(function StubWebTransport() {
+			if (transport === "websocket") throw new Error("UDP blocked");
+			const pair = createMockTransportPair(Lite.ALPN_06);
+			dial(pair.server);
+			return pair.client;
+		});
+		const globals = globalThis as { WebSocketStream?: unknown };
+		const original = globals.WebSocketStream;
+		globals.WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+			dial(Qmux.accept(socket, { protocol }) as unknown as WebTransport);
+		});
+		const reload = new Reload({ url, versions: [Lite.ALPN_06], backoff: refusalBackoff });
+		try {
+			await elapse(clock, () => reload.established.peek() !== undefined);
+			expect(reload.established.peek()?.transport).toBe(transport);
+			await clock.advance(Duration.millis(1000));
+			defined(servers[0]).close();
+			await settle();
+			// Dial at 0.5 and 3 s, refuse at 2.5 and 5 s.
+			for (const index of [1, 2]) {
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 1);
+				await clock.advance(Duration.millis(2000));
+				expect(reload.established.peek()).toBeUndefined();
+				defined(servers[index]).close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+				await settle();
+			}
+			expect(reload.error.peek()).toBeDefined();
+			await clock.advance(Duration.millis(500));
+			expect(servers).toHaveLength(3);
+		} finally {
+			reload.close();
+			globals.WebSocketStream = original;
+		}
+	});
+}
+
+for (const version of [Lite.ALPN_06, Lite.ALPN_04] as const) {
+	test(`retry window: a healthy ${version} replacement starts a fresh window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: MockTransport[] = [];
+		stubTransport(function StubWebTransport() {
+			const pair = createMockTransportPair(version);
+			servers.push(pair.server);
+			void accept(pair.server, url);
+			return pair.client;
+		});
+		const reload = new Reload({ url, versions: [version], websocket: { enabled: false }, backoff: refusalBackoff });
+		try {
+			for (const index of [0, 1]) {
+				await settle();
+				// The replacement outlives the deadline started by the first drop.
+				await clock.advance(Duration.millis(index === 0 ? 1000 : 5000));
+				expect(reload.status.peek()).toBe("connected");
+				defined(servers[index]).close();
+				await settle();
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 2);
+			}
+		} finally {
+			reload.close();
+		}
+	});
+}
+
+test("retry window: a GOAWAY before SETUP establishes the URL and migrates immediately", async () => {
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+	const servers: MockTransport[] = [];
+	stubTransport(function StubWebTransport() {
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(pair.server);
+		return pair.client;
+	});
+	const reload = new Reload({
+		url: new URL("https://relay.example/room"),
+		websocket: { enabled: false },
+		backoff: refusalBackoff,
+	});
+	try {
+		await settle();
+		await clock.advance(Duration.millis(5000));
+		const stream = await Stream.open(defined(servers[0]), { version: Lite.Version.DRAFT_06 });
+		await stream.writer.u53(Lite.StreamId.Goaway);
+		await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_06);
+		await settle();
+		expect(servers).toHaveLength(2);
+		// The replacement fails after the old deadline. Only the drain earned a retry.
+		defined(servers[1]).close();
+		await settle();
+		await clock.advance(Duration.millis(500));
+		expect(servers).toHaveLength(3);
+	} finally {
+		reload.close();
+	}
+});
+
 // A healthy session ends at 0, then every attempt hangs until its 30 ms connect timeout. The
 // window counts from the end of that session, as moq-tokio's does, and no attempt starts once
 // it has passed.
