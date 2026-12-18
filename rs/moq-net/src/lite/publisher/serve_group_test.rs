@@ -1412,6 +1412,46 @@ async fn an_evicted_group_waiting_for_credit_leaves_at_once() {
 	);
 }
 
+/// A finished stream waiting for its acknowledgement holds credit no group can take over, so
+/// it doesn't rank the group waiting for credit: a newer group still outranks the late one
+/// waiting and takes its place, resetting the older stream still serving to make room.
+#[kio::test]
+async fn a_closing_stream_does_not_rank_a_waiting_group() {
+	let gate = kio::Producer::new(true);
+	let session = SinkSession::new(Log::default())
+		.with_unacked_fin()
+		.with_open_uni_gate(gate.consume());
+	let mut track = track_producer("test");
+	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
+	let (mut run, mut writer, _) = lite07_run(session.clone(), subscriber);
+
+	// Group 7 finishes, so its stream waits for the acknowledgement; group 10 keeps serving.
+	write_group(&mut track, 7, 7);
+	settle_run(&mut run, &mut writer).await;
+	let mut held = track.create_empty(group::Info { start: 10 }).unwrap();
+	held.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
+		.unwrap();
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 2);
+	assert!(session.log.resets().is_empty());
+
+	// Out of credit: the late group ranks above the closing stream but below the serving one.
+	*gate.write().ok().unwrap() = false;
+	write_group(&mut track, 8, 8);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(run.opening.as_ref().map(|opening| opening.key), Some(8));
+
+	write_group(&mut track, 11, 11);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(
+		run.opening.as_ref().map(|opening| opening.key),
+		Some(11),
+		"the newer group takes the late one's place"
+	);
+	assert_eq!(session.log.resets().len(), 1, "group 10 makes room for it");
+	drop(held);
+}
+
 /// After a stall, the credit goes to the live edge: the group parked when credit ran out
 /// expires, and the cursor skips the backlog the budget gave up on while it waited.
 #[kio::test]
@@ -3365,68 +3405,7 @@ async fn lite07_a_finished_track_answers_a_live_range_and_its_withheld_drops() {
 	);
 }
 
-/// An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START,
-/// names no wider a max age than the narrowest the subscription asked when it was given up:
-/// a widening since never judged it.
-#[kio::test]
-async fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
-	for (resolved, asked, retuned) in [
-		(true, Some(100), 1000),
-		(false, Some(100), 1000),
-		(true, None, 100),
-		(false, None, 100),
-	] {
-		let mut track = track_producer("test");
-		track.received();
-		track.await_edge();
-		track.request_start(Some(0)).unwrap();
-		let live = |max: Option<u64>| lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: Some(Duration::ZERO),
-				max: max.map(Duration::from_millis),
-			}),
-			..lite::Range::OPEN
-		};
-		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(asked)]);
-		write_group(&mut track, 0, 0);
-		track.give_up(1..2, crate::track::Hole::superseded());
-		// Resolved, the drop waits for the first START, which the unknown edge holds back;
-		// unresolved, it waits for delivery to resolve.
-		if resolved {
-			track.start_resolved(0).unwrap();
-		}
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		assert_eq!(starts(&responses(&mut writer, &log).await), [], "no range is answered");
-
-		run.update(lite::SubscribeUpdate {
-			wanted_group: None,
-			priority: 0,
-			max_delay: None,
-			ranges: lite::Applied::Edit {
-				retired: Vec::new(),
-				added: Vec::new(),
-				retuned: vec![(0, live(Some(retuned)))],
-			},
-			order: Order::Descending,
-		});
-		if !resolved {
-			track.start_resolved(0).unwrap();
-		}
-		track.finish_at(track::Position::group(2)).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		let answered = responses(&mut writer, &log).await;
-		let drop = answered.iter().find_map(|msg| match msg {
-			lite::SubscribeResponse::Old(old) if old.groups == (1..2) => Some(Some(old.max_age)),
-			lite::SubscribeResponse::Drop(drop) if drop.groups == (1..2) => Some(None),
-			_ => None,
-		});
-		assert_eq!(
-			drop,
-			Some(asked.map(Duration::from_millis)),
-			"resolved {resolved}: {answered:?}"
-		);
-	}
-}
+mod shed_model;
 
 /// A track that ends before its first group answers every range with its SUBSCRIBE_END at
 /// group 0, so none is left waiting on a start no group will resolve.

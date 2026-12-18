@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Decode and compare a closed-GOP H.264/AAC TS round trip using software FFmpeg."""
+"""Decode and compare a closed-GOP TS round trip using software FFmpeg.
+
+Covers H.264 or H.265 video beside AAC-LC, Opus or E-AC-3 audio. Decoded pictures and AAC samples
+are compared with the source's; Opus and E-AC-3, which the export carries frame for frame, are
+compared packet by packet, and their decode must still be clean and gapless.
+"""
 
 import argparse
 import json
@@ -12,6 +17,9 @@ from pathlib import Path
 import compliance
 
 TICK = Fraction(1, 90000)
+VIDEO_CODECS = {"h264", "hevc"}
+# Audio compared packet by packet rather than by its decoded samples.
+PACKET_AUDIO = {"opus", "eac3"}
 
 
 class Failure(Exception):
@@ -66,8 +74,9 @@ def decode(path, output):
     if len(video) != 1 or len(audio) != 1:
         raise Failure("streams", f"expected one video and one audio stream, got {len(video)} and {len(audio)}: {path}")
     video, audio = video[0], audio[0]
-    if video["codec_name"] != "h264" or audio["codec_name"] != "aac" or audio.get("profile") != "LC":
-        raise Failure("profile", f"only the closed-GOP H.264/AAC-LC profile is covered: {path}")
+    aac = audio["codec_name"] == "aac" and audio.get("profile") == "LC"
+    if video["codec_name"] not in VIDEO_CODECS or not (aac or audio["codec_name"] in PACKET_AUDIO):
+        raise Failure("profile", f"only closed-GOP H.264/H.265 with AAC-LC, Opus or E-AC-3 is covered: {path}")
 
     # Disable timestamp repair, frame duplication, hardware decode and tolerant
     # error handling. PCM is also retained so comparison is sample-aligned, not
@@ -119,9 +128,7 @@ def decode(path, output):
         f"0:{audio['index']}",
         "-c:a",
         "copy",
-        "-f",
-        "adts",
-        str(output / "audio.aac"),
+        *(["-f", "adts", str(output / "audio.aac")] if aac else ["-f", "framemd5", str(output / "packets.md5")]),
     ]
     (output / "command.json").write_text(json.dumps(command, indent=2) + "\n")
     run(command, output / "decode.log")
@@ -140,7 +147,16 @@ def decode(path, output):
             frames[index].append(Frame(int(pts) * timebases[index], int(duration), int(size), digest))
     if not all(frames):
         raise Failure("decode", f"a declared stream decoded no frames: {path}")
-    return video, audio, frames, (output / "audio.pcm").read_bytes()
+    packets = []
+    if not aac:
+        tb = None
+        for line in (output / "packets.md5").read_text().splitlines():
+            if line.startswith("#tb "):
+                tb = Fraction(line.split(": ")[1])
+            elif line and not line.startswith("#"):
+                _index, _dts, pts, duration, size, digest = [x.strip() for x in line.split(",")[:6]]
+                packets.append(Frame(int(pts) * tb, int(duration), int(size), digest))
+    return video, audio, frames, (output / "audio.pcm").read_bytes(), packets
 
 
 def audio_reference(output, samples, rate):
@@ -190,12 +206,24 @@ def audio_reference(output, samples, rate):
     return pcm
 
 
+def compare_packets(source, capture, offset):
+    """Audio the export carries frame for frame: the capture's packets are an intact suffix of the
+    source's, through its last, at the video's timestamp offset."""
+    start = len(source) - len(capture)
+    if start < 0 or [p.digest for p in source[start:]] != [p.digest for p in capture]:
+        raise Failure("audio-content", "audio packets are not an intact suffix of the source")
+    if any(abs(c.pts - s.pts - offset) > TICK for s, c in zip(source[start:], capture)):
+        raise Failure("audio-timing", "audio packets moved against the video")
+    return {"audio_packets": len(capture), "source_audio_packets": len(source), "startup_audio_packets": start}
+
+
 def compare(source, capture, output):
     """Compare the captured suffix, including its tail, with one shared A/V rebase."""
-    sv, sa, sf, spcm = decode(source, output / "source")
-    cv, ca, cf, cpcm = decode(capture, output / "capture")
+    sv, sa, sf, spcm, spackets = decode(source, output / "source")
+    cv, ca, cf, cpcm, cpackets = decode(capture, output / "capture")
     for keys, expected, actual in [
-        (("width", "height", "pix_fmt"), sv, cv),
+        (("codec_name", "width", "height", "pix_fmt"), sv, cv),
+        (("codec_name",), sa, ca),
         (("sample_rate", "channels", "channel_layout"), sa, ca),
     ]:
         if any(expected.get(k) != actual.get(k) for k in keys):
@@ -226,6 +254,17 @@ def compare(source, capture, output):
         if not samples or samples * stride != len(pcm):
             raise Failure("audio-content", f"{label} PCM length disagrees with decoded frame sizes")
 
+    if spackets:
+        return {
+            **compare_packets(spackets, cpackets, offset),
+            "profile": f"closed-gop-{sv['codec_name']}-{sa['codec_name']}",
+            "video_frames": len(cf[0]),
+            "source_video_frames": len(sf[0]),
+            "startup_video_frames": start,
+            "audio_samples": len(cpcm) // stride,
+            "timestamp_offset_seconds": float(offset),
+        }
+
     audio_start = (cf[1][0].pts - offset - sf[1][0].pts) * rate
     # PTS quantization and FFmpeg's sample timebase can differ by one sample.
     # Content, length and the common video rebase must all agree on that offset.
@@ -245,7 +284,7 @@ def compare(source, capture, output):
     if cpcm != reference:
         raise Failure("audio-content", "aligned decoded PCM samples differ from the source")
     return {
-        "profile": "closed-gop-h264-aac-lc",
+        "profile": f"closed-gop-{sv['codec_name']}-aac-lc",
         "video_frames": len(cf[0]),
         "source_video_frames": len(sf[0]),
         "startup_video_frames": start,

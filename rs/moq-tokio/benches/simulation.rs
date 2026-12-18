@@ -81,10 +81,11 @@ fn udp(case: Case) {
 			samples
 		}))
 		.await;
-		Outcomes {
+		let outcomes = Outcomes {
 			delivery: samples.into_iter().flatten().collect(),
 			..Default::default()
-		}
+		};
+		(outcomes, ())
 	});
 }
 
@@ -118,7 +119,7 @@ fn transfer(seed: u64, (server, client): Configs) {
 			outcomes.delivery.push(kio::clock::now() - start);
 		}
 		assert!(udp.totals().wire_bytes > 8000);
-		outcomes
+		(outcomes, ())
 	});
 }
 

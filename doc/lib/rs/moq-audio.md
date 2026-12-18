@@ -17,7 +17,7 @@ capture or playback is enabled.
 | --- | --- |
 | `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows; with `pipewire`, system and application audio on Linux too |
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On macOS and iOS, AudioToolbox adds AAC-LC in mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
-| `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
+| `decode` | Opus (up to 7.1), PCM, AAC-LC (mono or stereo), and AC-3 and E-AC-3 (up to 5.1) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
 | `filter` | Per-source chains of noise suppression (WebRTC's, then RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
@@ -64,8 +64,8 @@ A tap reads one source's own samples, stamped on the same clock, as they
 enter the bus before its sync delay, pan, gain, and mute, so a caller can time an
 event in that source (a clap, for a sync calibration) against the clock.
 
-A capture encodes for the whole publish unless `encode::Capture::on_demand` is set. Then,
-without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
+A capture encodes on demand by default (`encode::Capture::on_demand`; set it `false` to
+encode for the whole publish): without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
 up to the track's `max_age`, then encodes the part of that history within the
 subscribers want, from a live join's lag (its playout delay plus the codec's warmup)
 bounded by its max delay, before continuing live when someone subscribes. A join with

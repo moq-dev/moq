@@ -133,4 +133,8 @@ async function measure(protocol: string, groups: number, viewers: number) {
 	}
 }
 
-(globalThis as unknown as { measure: typeof measure }).measure = measure;
+declare global {
+	/** The entry serve-browser.ts drives, set once this page loads. */
+	var measureServe: typeof measure | undefined;
+}
+globalThis.measureServe = measure;

@@ -33,6 +33,7 @@ import {
 import * as Path from "./path.ts";
 import { admitted, bestAmong, type Filing, Ranking, Front as RouteFront } from "./ranking.ts";
 import { type Alternates, Front } from "./resume.ts";
+import { Judge, type Rival } from "./rival.ts";
 import { closeUnwanted } from "./util/announce.ts";
 import {
 	type Advertised,
@@ -554,6 +555,12 @@ class ServeState {
 	 */
 	publishes: (path: Path.Valid) => boolean = () => false;
 	/**
+	 * Whether an application's handler answers the claim's requests, starting a job: a judge never
+	 * watches it as its rival, since asking it would start that job while the path's winner may be
+	 * healthy. Mirrors the Rust `RouteEntry::answers_on_demand`.
+	 */
+	onDemand = false;
+	/**
 	 * The claim's cost while it is announced at its own {@link prefix}, where a job answering it
 	 * ranks in the claim's tier, cost first. See {@link Request.route}.
 	 */
@@ -752,6 +759,44 @@ function retire({ producer, front }: Created): void {
 	producer.close();
 }
 
+/**
+ * Whether a metadata probe through `row` costs no payload, so a judge may watch it as a rival or
+ * judge the identity it serves: a broadcast published here, or a route that carries the identity
+ * its publisher named (moq-lite-07). An identity a session minted came over an older hop, even when
+ * a lite-07 relay forwards it since, and that hop would fetch the payload a probe asks only the
+ * headers of. Mirrors the Rust `RouteEntry::probeable`.
+ */
+function probeable(row: Filing): boolean {
+	const { identity } = row.route;
+	return row.exact === true || (identity !== undefined && !Identity.isMinted(identity));
+}
+
+/**
+ * How specific `row`'s claim is: its depth less how far above its filing it was made. Only the
+ * most specific tier competes. Mirrors the Rust `RouteEntry::specificity`.
+ */
+function specificity(row: Filing): number {
+	return row.depth - Number(row.route.above ?? 0n);
+}
+
+/** Path-local wakeups for followers, counted by their users; see {@link OriginState.watchers}. */
+interface Watcher {
+	users: number;
+	version: Signal<number>;
+}
+
+/** A rival's verdict at a path: `silent` showed no progress while `live` advanced. */
+interface Demotion {
+	silent: Identity.Valid;
+	live: Identity.Valid;
+	/**
+	 * The newest epoch of `silent` among its routes announced at the path itself when it was proven
+	 * silent, the tier a judge serves: a newer one there, its publisher restarted, is heard afresh. A
+	 * claim covering the path from above keeps epochs of its own.
+	 */
+	epoch: bigint;
+}
+
 /** Reactive backing state shared by origin producers and consumers. */
 class OriginState {
 	created = new Map<Path.Valid, Created>();
@@ -845,6 +890,21 @@ class OriginState {
 			}
 		};
 		change(this.filed);
+		// A verdict binds routes filed at its path itself, so only this path's verdicts change, and
+		// the path lists anew below: a verdict falls back past a live identity a listing cannot see
+		// to one it can.
+		// A route withdrawn, moved to another identity, or announced from above in place leaves its
+		// identity's verdicts as a removal would.
+		if (
+			previous?.route.identity !== undefined &&
+			(previous.route.identity !== filing?.route.identity ||
+				specificity(previous) !== (filing && specificity(filing)))
+		)
+			this.#undemote(prefix, previous.route.identity);
+		// One announcing a newer epoch than its identity was proven silent at, its publisher
+		// restarted, is heard afresh, even while an older route of it lingers.
+		if (filing && filing.route.identity !== undefined && specificity(filing) === filing.depth)
+			this.#reheard(prefix, filing.route.identity, filing.route.epoch ?? 0n);
 		if (originated) {
 			change(this.offered);
 			this.originated.mutate((table) => table?.write(prefix, this.#advertisements(prefix)));
@@ -869,6 +929,7 @@ class OriginState {
 		this.local.clear();
 		this.filed.clear();
 		this.offered.clear();
+		this.demoted.clear();
 		this.#order = undefined;
 		this.#active.clear();
 		this.#below.clear();
@@ -883,18 +944,252 @@ class OriginState {
 	}
 
 	/**
-	 * A broadcast above the path can win the tier but cannot answer the request. One from a handle
-	 * limited to exact paths is no claim on a path outside them at all, as in Rust's
-	 * `RouteEntry::authorizes`: when the front puts one first, the best of the rest is found.
+	 * A broadcast above the path can win the tier but cannot answer the request. An exact
+	 * filing outside its scope cannot even win, including when replacing a demoted route.
 	 */
 	best(path: Path.Valid, identity?: Identity.Valid, table = this.filed): Source | undefined {
-		const front = table === this.filed ? this.front(path) : new RouteFront(path, table);
-		let row = identity === undefined ? front.best() : front.of(identity);
-		if (row && (!admitted(row, path) || (identity === undefined && front.hides))) {
-			const pinned = identity === undefined ? undefined : { id: identity };
-			row = bestAmong(path, table, (filing) => admitted(filing, path), undefined, pinned);
-		}
+		const row = this.#winner(path, identity, table);
 		return row?.exact && row.prefix !== path ? undefined : row?.key;
+	}
+
+	#winner(path: Path.Valid, identity?: Identity.Valid, table = this.filed) {
+		const front = table === this.filed ? this.front(path) : new RouteFront(path, table);
+		const of = (id: Identity.Valid) => {
+			const row = front.of(id);
+			return row && !admitted(row, path)
+				? bestAmong(path, table, (filing) => admitted(filing, path), undefined, { id })
+				: row;
+		};
+		if (identity !== undefined) return of(identity);
+		const best = (skip?: ReadonlySet<Identity.Valid | undefined>) => {
+			const row = front.best(skip);
+			return row && (!admitted(row, path) || front.hides)
+				? bestAmong(path, table, (filing) => !skip?.has(filing.route.identity) && admitted(filing, path))
+				: row;
+		};
+		return table === this.filed ? this.demoting(path, best, of) : best();
+	}
+
+	/**
+	 * What `best` picks at `path` past the verdicts in force there: a winner proven silent gives way
+	 * to the identity proven live in its place (as `of` picks its route), down a chain of verdicts,
+	 * or failing that to the best identity no verdict demoted, or stands when nothing else serves.
+	 * Mirrors the Rust `RouteTable::demoting`.
+	 */
+	demoting<R extends Filing>(
+		path: Path.Valid,
+		best: (skip?: ReadonlySet<Identity.Valid | undefined>) => R | undefined,
+		of: (identity: Identity.Valid) => R | undefined,
+	): R | undefined {
+		const winner = best();
+		const demotions = winner ? this.demotedAt(path) : [];
+		if (!winner || demotions.length === 0) return winner;
+		let replacement = winner.route.identity;
+		// Each verdict demotes the identity its live one replaced no more, so the chain ends.
+		for (let step = 0; step < demotions.length; step++) {
+			const next = demotions.find(({ silent }) => silent === replacement);
+			if (!next) break;
+			replacement = next.live;
+		}
+		if (replacement === winner.route.identity || replacement === undefined) return winner;
+		return of(replacement) ?? best(new Set(demotions.map(({ silent }) => silent))) ?? winner;
+	}
+
+	/**
+	 * Whether a judge of `identity` at `path` watches a rival: `identity` wins the path, through a
+	 * route a metadata probe costs no payload through. Mirrors the Rust judge's selection.
+	 */
+	#judged(path: Path.Valid, identity: Identity.Valid): boolean {
+		const winner = this.#winner(path);
+		return winner !== undefined && winner.route.identity === identity && probeable(winner);
+	}
+
+	/**
+	 * Whether `row`, filed at `path`, is a route a judge of `identity` there may watch as its rival:
+	 * another identity's route a metadata probe costs no payload through, announced at the path
+	 * itself. A claim covering it from above answers on demand, so asking one, even a tier-mate of a
+	 * winning claim such as another worker's of the same pool, would start a job. Only between
+	 * routes a probe costs no payload through, the winning one included: a broadcast published here,
+	 * or a route that carries the identity its publisher named (moq-lite-07). An identity a session
+	 * minted came over an older hop, even when a lite-07 relay forwards it since, and that hop would
+	 * fetch the payload a probe asks only the headers of. An application's claim at the path itself,
+	 * `key`, answers on demand too ({@link ServeState.onDemand}). Mirrors the Rust `RouteTable::rival_of`.
+	 */
+	#rivalOf(path: Path.Valid, identity: Identity.Valid, key: Source, row: Filing): boolean {
+		const id = row.route.identity;
+		return (
+			id !== undefined &&
+			id !== identity &&
+			specificity(row) === Path.parts(path).length &&
+			probeable(row) &&
+			!(key instanceof ServeState && key.onDemand)
+		);
+	}
+
+	/**
+	 * The route of `id` at `path` a judge of `identity` there may watch as its rival, its best one
+	 * there (the newest epoch of its most specific claim), if that is one: a lookup among that
+	 * identity's own routes, so a judge pays nothing for the other routes at the path changing.
+	 * Mirrors the Rust `RouteTable::rival`.
+	 */
+	rival(path: Path.Valid, identity: Identity.Valid, id: Identity.Valid): Rival | undefined {
+		return this.#judged(path, identity) ? this.#rivalRoute(path, identity, id) : undefined;
+	}
+
+	/**
+	 * Whether a judge of `identity` at `path` may still watch `rival`'s route: its filing there
+	 * still is one, at its identity's newest epoch of the tier. A lookup, so a judge pays nothing
+	 * for the other routes at the path changing, its rival's identity's other routes repricing
+	 * included. Mirrors the Rust `RouteTable::rival_at`.
+	 */
+	holdsRival(path: Path.Valid, identity: Identity.Valid, rival: Rival): boolean {
+		const ranking = this.filed.get(path);
+		const row = ranking?.get(rival.route as Source);
+		if (row?.route.identity !== rival.identity || !this.#rivalOf(path, identity, rival.route as Source, row))
+			return false;
+		// The identity's best copy there is its newest epoch of the most specific tier, this one's.
+		for (const best of ranking?.of(rival.identity, path) ?? []) {
+			if ((best.route.epoch ?? 0n) > (row.route.epoch ?? 0n)) return false;
+			break;
+		}
+		return this.#judged(path, identity);
+	}
+
+	/** {@link rival}, once the judge of `identity` is known to watch one. */
+	#rivalRoute(path: Path.Valid, identity: Identity.Valid, id: Identity.Valid): Rival | undefined {
+		for (const row of this.filed.get(path)?.of(id, path) ?? []) {
+			return this.#rivalOf(path, identity, row.key, row) ? { route: row.key, identity: id } : undefined;
+		}
+		return undefined;
+	}
+
+	/**
+	 * The other identities at `path` a judge of `identity` may watch as its rival, best first and
+	 * those a verdict {@link demote}d there last: the members of a pass, none unless `identity` wins
+	 * the path. One walk of the path's own ranking, taken only once a pass ends. Mirrors the Rust
+	 * `RouteTable::rival_identities`.
+	 */
+	rivalIdentities(path: Path.Valid, identity: Identity.Valid): Identity.Valid[] {
+		if (!this.#judged(path, identity)) return [];
+		const seen = new Set<Identity.Valid>();
+		const picked: Identity.Valid[] = [];
+		for (const row of this.filed.get(path)?.ranked() ?? []) {
+			const id = row.route.identity;
+			if (id === undefined || seen.has(id)) continue;
+			seen.add(id);
+			if (this.#rivalRoute(path, identity, id)) picked.push(id);
+		}
+		const demoted = this.demotedAt(path);
+		const last = (id: Identity.Valid) => demoted.some(({ silent }) => silent === id);
+		return picked.sort((a, b) => Number(last(a)) - Number(last(b)));
+	}
+
+	/**
+	 * The verdicts of rivals at each path, for unpinned requests, followers, and listings, each in
+	 * force while the identity found live serves the path itself, and kept while both identities
+	 * have a route announced there: see {@link demote}. Mirrors the Rust `RouteTable::demoted`.
+	 */
+	readonly demoted = new Map<Path.Valid, Demotion[]>();
+
+	/**
+	 * The verdicts {@link demoted} at `path`, each to the furthest replacement down its chain of
+	 * verdicts that still has an available route announced at the path itself, past any in between
+	 * that cannot reach it for now. One with none in reach is suspended, not forgotten. Mirrors the
+	 * Rust `RouteTable::demoted_at`.
+	 */
+	demotedAt(path: Path.Valid): readonly Demotion[] {
+		const demotions = this.demoted.get(path) ?? [];
+		const resolved: Demotion[] = [];
+		for (const demotion of demotions) {
+			let live = demotion.live;
+			let reached = this.#exact(path, live, true) ? live : undefined;
+			// Each verdict demotes the identity its live one replaced no more, so the chain ends.
+			for (let step = 0; step < demotions.length; step++) {
+				const next = demotions.find(({ silent }) => silent === live);
+				if (!next) break;
+				live = next.live;
+				if (this.#exact(path, live, true)) reached = live;
+			}
+			if (reached !== undefined)
+				resolved.push(reached === demotion.live ? demotion : { ...demotion, live: reached });
+		}
+		return resolved;
+	}
+
+	/**
+	 * Whether a route of `identity` announced at `path` itself, the tier a judge serves and watches,
+	 * stands there, and when `available`, can reach it. A claim covering the path from above answers
+	 * on demand, so it neither keeps a verdict nor proves anything. Mirrors the Rust
+	 * `RouteTable::exact`.
+	 */
+	#exact(path: Path.Valid, identity: Identity.Valid, available: boolean): boolean {
+		for (const row of this.filed.get(path)?.copies(identity) ?? []) {
+			if (specificity(row) !== row.depth) continue;
+			if (!available || row.route.available !== false) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Replace `silent` with `live` at `path` for unpinned requests, followers, and listings while
+	 * `live` has an available route announced at the path itself: a judge of `silent` saw it show no
+	 * progress while `live` advanced. A request pinned to `silent` still resolves it. Demoting `live`
+	 * in turn lifts its own demotion, as does either's last route at the path itself leaving, or
+	 * `silent` announcing a newer epoch there; readers leaving do not. Mirrors the Rust
+	 * `OriginState::demote`.
+	 */
+	demote(path: Path.Valid, silent: Identity.Valid, live: Identity.Valid): void {
+		// A verdict binds the two identities' routes at the path itself; one that left since proves nothing.
+		if (!this.#exact(path, silent, false) || !this.#exact(path, live, false)) return;
+		let epoch = 0n;
+		for (const row of this.filed.get(path)?.copies(silent) ?? []) {
+			if (specificity(row) === row.depth && (row.route.epoch ?? 0n) > epoch) epoch = row.route.epoch ?? 0n;
+		}
+		const kept = (this.demoted.get(path) ?? []).filter((d) => d.silent !== live && d.silent !== silent);
+		kept.push({ silent, live, epoch });
+		this.demoted.set(path, kept);
+		for (const pending of this.#listings) pending.add(path);
+		this.refresh(path);
+		this.routes.mutate(() => {});
+	}
+
+	/**
+	 * Forget the demotions naming `identity` at `path`, once no route of it announced there itself
+	 * remains: a demoted identity that announces again ranks as any other, and one demoted for an
+	 * identity that left serves again, unless that one was demoted in turn, when it gives way to its
+	 * own replacement instead: an identity proven silent stays out while the chain still ends in one
+	 * proven live. A verdict binds the two identities' routes at the path itself, so a route anywhere
+	 * else changes none. Mirrors the Rust `RouteTable::undemote`.
+	 */
+	#undemote(path: Path.Valid, identity: Identity.Valid): void {
+		const demotions = this.demoted.get(path);
+		if (!demotions?.some((d) => d.silent === identity || d.live === identity)) return;
+		if (this.#exact(path, identity, false)) return;
+		const onward = demotions.find((d) => d.silent === identity)?.live;
+		const kept: Demotion[] = [];
+		for (const d of demotions) {
+			if (d.silent === identity) continue;
+			if (d.live !== identity) kept.push(d);
+			else if (onward !== undefined && onward !== d.silent) kept.push({ ...d, live: onward });
+		}
+		if (kept.length > 0) this.demoted.set(path, kept);
+		else this.demoted.delete(path);
+	}
+
+	/**
+	 * Forget the verdicts that proved `identity` silent at `path`, when a route of it announced at
+	 * that path itself announces an `epoch` past the one it was proven silent at: its publisher
+	 * restarted, so it is heard afresh. Verdicts naming it live, and those for an alternate route at
+	 * the same epoch, stand; a claim covering the path from above, whose epochs are its own, never
+	 * gets here. Mirrors the Rust `RouteTable::reheard`.
+	 */
+	#reheard(path: Path.Valid, identity: Identity.Valid, epoch: bigint): void {
+		const demotions = this.demoted.get(path);
+		const stale = (d: Demotion) => d.silent === identity && d.epoch < epoch;
+		if (!demotions?.some(stale)) return;
+		const kept = demotions.filter((d) => !stale(d));
+		if (kept.length > 0) this.demoted.set(path, kept);
+		else this.demoted.delete(path);
 	}
 
 	// Originated advertisements sessions should forward: exact-path announces plus
@@ -931,7 +1226,12 @@ class OriginState {
 	// A counter rather than the identity: the identity is a plain object, so two routes with
 	// identical metadata compare equal, and a coalesced write could hide a takeover
 	// or the origin closing. Watchers read the table and `closed` themselves when woken.
-	watchers = new Map<Path.Valid, { users: number; version: Signal<number> }>();
+	watchers = new Map<Path.Valid, Watcher>();
+
+	/** Let go of one use of `watched`, the watcher of `path`. */
+	unwatch(path: Path.Valid, watched: Watcher): void {
+		if (--watched.users === 0 && this.watchers.get(path) === watched) this.watchers.delete(path);
+	}
 	/** Whether each logical front's read payload tracks keep a standby; see {@link ProducerOptions.standby}. */
 	standby = false;
 	/**
@@ -1361,7 +1661,69 @@ class OriginState {
 				if (closed) return;
 				closed = true;
 				unsubscribe();
-				if (--watched.users === 0 && this.watchers.get(path) === watched) this.watchers.delete(path);
+				this.unwatch(path, watched);
+			},
+		};
+	}
+
+	/** The judge of each identity at each path, shared by the logical fronts serving it, counted. */
+	readonly #judges = new Map<Path.Valid, Map<Identity.Valid, { judge: Judge; users: number; close: Dispose }>>();
+
+	/**
+	 * The judge of `identity` at `path`, for a logical front serving it to weigh its read payload
+	 * tracks with, until the returned `close`: one per path and identity, so every front serving
+	 * it shares the verdict. It watches the routes of the other identities there in turn while
+	 * `identity` wins the path; see `rival.ts`. Mirrors the Rust front driver's rival.
+	 */
+	rivals(path: Path.Valid, identity: Identity.Valid): { judge: Judge; close: Dispose } {
+		let judges = this.#judges.get(path);
+		if (!judges) {
+			judges = new Map();
+			this.#judges.set(path, judges);
+		}
+		let held = judges.get(identity);
+		if (!held) {
+			let watch = this.watchers.get(path);
+			if (!watch) {
+				watch = { users: 0, version: new Signal(0) };
+				this.watchers.set(path, watch);
+			}
+			watch.users++;
+			const watched = watch;
+			const judge = new Judge({
+				changed: watched.version,
+				holds: (rival) => this.holdsRival(path, identity, rival),
+				route: (id) => this.rival(path, identity, id),
+				identities: () => this.rivalIdentities(path, identity),
+				request: ({ route }, signal) => {
+					if (signal.aborted) return Promise.resolve(undefined);
+					if (route instanceof ServeState) return this.#requestThrough(path, route, signal);
+					return Promise.resolve(route instanceof broadcast.Consumer ? route : undefined);
+				},
+				demote: (rival) => {
+					if (this.holdsRival(path, identity, rival)) this.demote(path, identity, rival.identity);
+				},
+			});
+			const created = { judge, users: 0, close: () => {} };
+			created.close = () => {
+				judge.close();
+				this.unwatch(path, watched);
+			};
+			held = created;
+			judges.set(identity, held);
+		}
+		held.users++;
+		const used = held;
+		let closed = false;
+		return {
+			judge: used.judge,
+			close: () => {
+				if (closed) return;
+				closed = true;
+				if (--used.users > 0) return;
+				if (judges.get(identity) === used) judges.delete(identity);
+				if (judges.size === 0 && this.#judges.get(path) === judges) this.#judges.delete(path);
+				used.close();
 			},
 		};
 	}
@@ -1849,7 +2211,12 @@ export interface RouteOptions {
 	 * epoch wins over every older one of the identity, cheaper or not. Naming an identity grants
 	 * nothing: publishing still needs the path's grant.
 	 */
-	identity?: { id: Identity.Valid; epoch: bigint };
+	identity?: {
+		/** The stable identity to serve. */
+		id: Identity.Valid;
+		/** The restart counter, higher than every epoch this identity announced before. */
+		epoch: bigint;
+	};
 }
 
 /** Options for a new {@link Producer}. */
@@ -1869,6 +2236,26 @@ export interface ProducerOptions {
 	 * stall turns it on, a CDN tier leaves it off. Off, it costs nothing. Only a route that carries
 	 * the broadcast's identity (moq-lite-07) can be a standby. A reader that only fetches groups, or
 	 * only asks a track's info, gets no standby.
+	 *
+	 * On, while such a track is read, the origin also watches one other identity at its path, a
+	 * rival, through a metadata-only subscription per such track, judging the identity once for
+	 * every handle that reads it there. Once no track read from the identity an unpinned request for
+	 * the path resolves to shows a new frame for the readers' current budget while the rival reports
+	 * one, each such track's standby first sweeps its identity's other routes, watching each a full
+	 * budget, so a healthy route behind stalled ones keeps the path. Only if none delivers, and the
+	 * rival reports again, does the rival replace the silent identity at the path for unpinned
+	 * requests, followers, and listings: followers move to it as to any replacement. That holds,
+	 * readers or not, until the rival's last route at the path leaves or stops serving it, or the
+	 * silent identity's last route there leaves or announces a newer epoch. When neither shows a new
+	 * frame for a while, the next other identity takes its turn as the rival, each pass reaching every
+	 * one at the path when it began (one arriving since waits for the next), the patience doubling
+	 * after each pass until either shows a new frame again. Only a
+	 * local broadcast or a route that carries the identity its publisher named (moq-lite-07) and was
+	 * announced at the path itself is watched or judged: an older hop, even one a lite-07 relay
+	 * forwards since, would fetch the payload a metadata probe skips, and a claim covering the path
+	 * from above would start work on demand. Both quiet moves nothing, and a request pinned to the
+	 * silent identity still resolves it. The verdict is this origin's alone: the claims it forwards to
+	 * moq-lite-07 peers keep their order.
 	 */
 	standby?: boolean;
 }
@@ -2249,7 +2636,10 @@ export class Producer implements Table {
 		const server = new ServeState(this.#scope.root, prefix, route, this.#state.pending);
 		server.onChange = (path) => this.#state.refresh(path);
 		server.onReject = (path, err) => this.#state.refuse(path, server, err);
-		if (publishes) server.publishes = (path) => this.#state.publishes(path, server.route.identity);
+		if (publishes) {
+			server.publishes = (path) => this.#state.publishes(path, server.route.identity);
+			server.onDemand = true;
+		}
 		// With exact paths, a claim made here, or a peer's shown beneath the prefix it was made at,
 		// is filed at every exact path it covers, as Rust's `filed_exact` spreads it.
 		const spreads = (route: WireRoute) => originated || (route.above ?? 0n) > 0n;
@@ -2889,7 +3279,7 @@ export class Consumer implements Reader {
 			untrack();
 			cancel?.();
 			discover?.();
-			if (--watched.users === 0) this.#state.watchers.delete(absolute);
+			this.#state.unwatch(absolute, watched);
 			release();
 			active.set(undefined);
 			closed.set(error);
@@ -3115,7 +3505,7 @@ export class Consumer implements Reader {
 		let source: Resolution | undefined;
 		let handle: broadcast.Consumer | undefined;
 		let logical: Front | undefined;
-		// Stops following the routes the logical front's standbys watch.
+		// Stops following the routes the logical front's standbys watch, and its rival.
 		let closeAlternates: Dispose = () => {};
 		// Moves those routes onto a newer epoch of the identity the logical front serves.
 		let alternatesEpoch: (epoch: bigint | undefined) => void = () => {};
@@ -3153,10 +3543,25 @@ export class Consumer implements Reader {
 					front && carried && this.#state.standby
 						? this.#state.alternates(path, resolution.identity as Identity.Valid, resolution.epoch)
 						: undefined;
-				closeAlternates = alternates?.close ?? (() => {});
+				// The other identity at the path, for a front serving the one the path resolves to: a
+				// verdict moves the requests that resolve the path, not those naming another identity.
+				const rivals =
+					front &&
+					(carried || resolution?.claim) &&
+					this.#state.standby &&
+					pin === undefined &&
+					resolution?.identity !== undefined
+						? this.#state.rivals(path, resolution.identity)
+						: undefined;
+				closeAlternates = () => {
+					alternates?.close();
+					rivals?.close();
+				};
 				alternatesEpoch = alternates?.epoch ?? (() => {});
 				logical =
-					front && (carried || resolution?.claim) ? new Front(superseded, alternates?.alternates) : undefined;
+					front && (carried || resolution?.claim)
+						? new Front(superseded, alternates?.alternates, rivals?.judge)
+						: undefined;
 				logical?.serve(
 					front as broadcast.Consumer,
 					resolution?.local,
@@ -3420,12 +3825,19 @@ export class Consumer implements Reader {
 			const covers = path === root && coveringRoot;
 			const keep = path === root ? rooted : (filing: Filing) => above(path, filing);
 			const front = covers ? this.#state.front(root) : this.#state.filed.get(path);
-			let row = front?.best();
-			// The front puts the best route first, whoever reads it: past one this reader passes over,
-			// or while an identity's best copy is limited to exact paths and may hide a lower one, the
-			// best of the rest.
-			if (row && (!keep(row) || front?.limited))
-				row = bestAmong(path, this.#state.filed, keep, covers ? undefined : [path]);
+			if (!front) return undefined;
+			const prefixes = covers ? undefined : [path];
+			const row = this.#state.demoting<Filing & { readonly key: Source }>(
+				path,
+				(skip) => {
+					const first = front.best(skip);
+					// A limited copy may hide another filing this reader can see.
+					return first && (!keep(first) || front.limited)
+						? bestAmong(path, this.#state.filed, (f) => !skip?.has(f.route.identity) && keep(f), prefixes)
+						: first;
+				},
+				(id) => bestAmong(path, this.#state.filed, keep, prefixes, { id }),
+			);
 			return row && present(row);
 		};
 		return {

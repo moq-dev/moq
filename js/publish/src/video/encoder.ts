@@ -34,6 +34,7 @@ type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
  * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
+	/** The bitrate the encoder targets, in bits per second, absent while none is resolved. */
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
 };
 
@@ -91,26 +92,32 @@ export interface Config {
 
 /** Signals the encoder reads. */
 export type EncoderInput = {
-	// Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
-	// catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
-	// an idle track.
+	/**
+	 * Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
+	 * catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
+	 * an idle track.
+	 */
 	enabled: Getter<boolean>;
 
-	// The broadcast to register the rendition on. Undefined resolves the config for a local preview
-	// but has nowhere to publish.
+	/**
+	 * The broadcast to register the rendition on. Undefined resolves the config for a local preview
+	 * but has nowhere to publish.
+	 */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The capture pipeline supplying frames and the source track.
+	/** The capture pipeline supplying frames and the source track. */
 	capture: Getter<Capture | undefined>;
 
-	// The connection's bandwidth allocator. While a subscriber is attached, the encoder
-	// reserves its ceiling and follows the grant instead of the whole-session estimate.
+	/**
+	 * The connection's bandwidth allocator. While a subscriber is attached, the encoder
+	 * reserves its ceiling and follows the grant instead of the whole-session estimate.
+	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
 /** Constructor options: the wired inputs plus the live-editable {@link Config} tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	/** User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`. */
 	config?: Config | Signal<Config | undefined>;
 };
 
@@ -118,20 +125,28 @@ export type EncoderProps = Inputs<EncoderInput> & {
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
 	error: Getter<Error | undefined>;
-	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
-	// until one resolves.
+	/**
+	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
+	 * until one resolves.
+	 */
 	catalog: Getter<Catalog.VideoConfig | undefined>;
-	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
-	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	// constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
-	// can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
-	// frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	/**
+	 * The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
+	 * Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
+	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
+	 * can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
+	 * frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	 */
 	resolved: Getter<VideoEncoderConfig | undefined>;
-	// True while encoding: enabled and the rendition has a track, which with the broadcast's
-	// `onDemand: "all"` also takes a subscriber.
+	/**
+	 * True while encoding: enabled and the rendition has a track, which with the broadcast's
+	 * `onDemand: "all"` also takes a subscriber.
+	 */
 	active: Getter<boolean>;
-	// Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
-	// target bitrate.
+	/**
+	 * Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
+	 * target bitrate.
+	 */
 	stats: Getter<Stats>;
 };
 

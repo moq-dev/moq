@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/rust2: `quest/m4/zlib/publish.md` lands and publishes the zlib crate to crates.io (which also unblocks `rust2`'s `quest/m4/zlib/retire-flate2.md`); check `kixel-ai/rust2`'s `quest/m4/zlib/` directory.
+- kixel-ai/rust2: `quest/m3/verify-first-release-cut.md` completes the zlib cutover and publishes a usable `rust2-zlib` version to crates.io (check `kixel-ai/rust2`'s `quest/m3/verify-first-release-cut.md` and confirm `rust2-zlib` is actually available on crates.io before migrating).
 
 ## Closes
 

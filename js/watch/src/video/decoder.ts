@@ -85,7 +85,12 @@ export interface Stats {
 	stalled: Duration;
 
 	/** The newest received media timestamp and the wall time it arrived. */
-	arrival?: { timestamp: Duration; wall: Wall };
+	arrival?: {
+		/** The newest received media timestamp. */
+		timestamp: Duration;
+		/** The wall time it arrived. */
+		wall: Wall;
+	};
 }
 
 // The running totals before anything is counted.
@@ -111,17 +116,27 @@ export type DecoderOutput = {
 	 */
 	interlaced: Getter<boolean>;
 
-	// The timestamp of the current frame.
+	/** The timestamp of the current frame. */
 	timestamp: Getter<Duration | undefined>;
 
-	// The display size of the video in pixels, ideally sourced from the catalog.
-	display: Getter<{ width: number; height: number } | undefined>;
+	/** The display size of the video in pixels, ideally sourced from the catalog. */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
 
+	/** Whether playback is waiting on a picture: true until the first one paints, and again after half a second without a new one. */
 	stalled: Getter<boolean>;
 
-	// Whether the publisher finished the selected rendition and the clock reached its last picture.
+	/** Whether the publisher finished the selected rendition and the clock reached its last picture. */
 	ended: Getter<boolean>;
 
+	/** Cumulative decode counters, or undefined before any. */
 	stats: Getter<Stats | undefined>;
 
 	/**
@@ -131,7 +146,7 @@ export type DecoderOutput = {
 	 */
 	jitter: Getter<Duration | undefined>;
 
-	// Combined buffered ranges (network jitter + decode buffer)
+	/** Combined buffered ranges (network jitter + decode buffer) */
 	buffered: Getter<Container.BufferedRanges>;
 };
 

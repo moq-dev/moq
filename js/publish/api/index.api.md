@@ -167,6 +167,7 @@ export type BroadcastInput = {
 export type BroadcastOutput = {
 	active: Getter<import("@moq/net").Broadcast.Producer | undefined>;
 	join: Getter<Duration | undefined>;
+	renditions?: Getter<ReadonlyMap<string, RenditionInfo>>;
 };
 
 export type BroadcastProps = Inputs<BroadcastInput>;
@@ -239,6 +240,17 @@ export class Rendition<Config> {
 	}>;
 	readonly track: Getter<Track.Producer | undefined>;
 }
+
+export type RenditionInfo = { [K in Kind]: {
+	readonly config: Getter<undefined | {
+		audio: AudioConfig;
+		text: TextConfig;
+		video: VideoConfig;
+	}[K]>;
+	readonly kind: K;
+	readonly name: string;
+	readonly stats: Getter<Stats.RenditionInput | undefined>;
+} }[Kind];
 
 export * as Signals from "@moq/signals";
 

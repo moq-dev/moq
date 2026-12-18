@@ -1200,10 +1200,10 @@ impl Rendition {
 		&self.tag
 	}
 
-	/// List one segment, unless the bound sibling ended.
-	fn push(&self, row: segments::Row) {
-		if self.media.admits(&self.live) {
-			self.live.push(row, self.fanout.window());
+	/// List a burst of segments under one write lock, unless the bound sibling ended.
+	fn push_all(&self, rows: Vec<segments::Row>) {
+		if !rows.is_empty() && self.media.admits(&self.live) {
+			self.live.push_all(rows, self.fanout.window());
 			// Release the predecessors this push slid out, even with nobody rendering.
 			if self.previous().is_some() {
 				self.inherited(&self.live.window().segments);
@@ -3233,8 +3233,10 @@ impl Follow {
 			claim.theirs_at = claim.theirs_at.or(Some(at));
 		}
 		let theirs_at = claim.theirs_at;
+		let mut batch = Vec::new();
 		for slot in slots {
 			let Some(segment) = slot.segment() else {
+				batch.clear();
 				tracing::warn!(%track, "media timestamps went back; resetting the playlist window");
 				rendition.live.clear();
 				*broken = true;
@@ -3271,7 +3273,10 @@ impl Follow {
 						};
 						(slot, true)
 					}
-					_ => return Some(Ok(())),
+					_ => {
+						rendition.push_all(batch);
+						return Some(Ok(()));
+					}
 				},
 				slot => (slot, false),
 			};
@@ -3285,6 +3290,7 @@ impl Follow {
 				};
 				if !own {
 					if last {
+						rendition.push_all(batch);
 						return Some(Ok(()));
 					}
 					continue;
@@ -3298,12 +3304,14 @@ impl Follow {
 				row.original = Some(row.tag.clone());
 				row.tag = segments::cut(&row.tag, row.groups.last(), row.end).into();
 			}
-			rendition.push(row);
+			batch.push(row);
 			*broken = false;
 			if last {
+				rendition.push_all(batch);
 				return Some(Ok(()));
 			}
 		}
+		rendition.push_all(batch);
 		if claim.retired && grid.open_groups().is_some_and(|groups| theirs(groups.first())) {
 			return Some(Ok(()));
 		}

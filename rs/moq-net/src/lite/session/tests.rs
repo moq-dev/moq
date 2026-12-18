@@ -742,3 +742,5 @@ async fn legacy_session_info_ends() {
 		assert_eq!(SessionError::from(&err), SessionError::from(&expected));
 	}
 }
+
+mod lifecycle_model;

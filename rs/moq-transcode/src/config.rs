@@ -39,8 +39,10 @@ impl AudioRung {
 #[non_exhaustive]
 pub struct Config {
 	/// Candidate output renditions, lowest first. Never upscale. Rungs must
-	/// undercut the known source bitrate, and at equal size need a known
-	/// bitrate to undercut, except when converting fields to progressive video.
+	/// undercut the known source bitrate, and at equal size need a known bitrate
+	/// to undercut, except when converting fields to progressive video. A codec
+	/// fallback (see [`Rung::codec`](crate::Rung::codec)) is kept at the source's
+	/// size and any bitrate.
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
@@ -143,10 +145,14 @@ impl Config {
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation, device and
-	/// quantizers, scaling frames into the configured output on that same device.
-	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
-		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
+	/// The encoder for `rung`: its size, frame rate (30 fps when the source advertises none),
+	/// bitrate and codec, on the configured implementation, device and quantizers, scaling
+	/// frames into the configured output on that same device.
+	pub(crate) fn encoder(&self, rung: &crate::catalog::Resolved) -> moq_video::encode::Config {
+		let framerate = rung.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
+		let mut encoder = moq_video::encode::Config::new(rung.size.width, rung.size.height, framerate);
+		encoder.bitrate = Some(rung.bitrate);
+		encoder.codec = rung.codec;
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
 		encoder.qp = self.encoder.qp;

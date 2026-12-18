@@ -2,13 +2,13 @@
 
 ## Goal
 
-`moq-transcode` supports demand-driven audio transcoding (AAC <-> Opus and AC-3/E-AC-3 -> AAC/Opus, backed by pure-Rust codecs on Linux with zero FFmpeg linkage), same-resolution video codec compatibility rungs (such as HEVC/AV1 -> H.264), framerate halving (60 -> 30 fps), and auto-deinterlacing of 1080i broadcast feeds so any ingest reaches any gateway or browser. Non-goals: 10-bit HDR / tone-mapping (dropped), AV1/VP9 encoding (hardware-gated in `/quest/parked/nvenc-av1.md`), loudness normalization (LUFS), or FFmpeg dependencies.
+`moq-transcode` supports demand-driven audio transcoding (AAC <-> Opus and AC-3/E-AC-3 -> AAC/Opus, backed by pure-Rust codecs on Linux with zero FFmpeg linkage), same-resolution video codec compatibility rungs (such as HEVC/AV1 -> H.264), framerate halving (60 -> 30 fps), and auto-deinterlacing of 1080i broadcast feeds so any ingest reaches any gateway or browser. Non-goals: 10-bit HDR / tone-mapping (dropped), AV1/VP9 encoding (AV1 encoding tracked in `/quest/0.22.x/av1-encode/README.md`), loudness normalization (LUFS), or FFmpeg dependencies.
 
 ## Plan
 
 Decided 2026-12-07 (maintainer, `/quest-plan`):
 
-- ✅ Keep `moq-audio` and `moq-transcode` free of FFmpeg; build pure-Rust Linux AAC and AC-3/E-AC-3 support (updated 2026-12-09 in [pure-rust-aac-ac3](/quest/0.22.x/transcode-broadcast/pure-rust-aac-ac3.md): evaluate `rusty_aac` and `oxideav-ac3` after `moq-dev/kodecs#222` and `#223` were closed), while landing AAC -> Opus and core audio-rung plumbing immediately on existing `moq-audio` (rejected: linking FFmpeg `libavcodec`; linking `fdk-aac`; Opus-only Linux output).
+- ✅ Keep `moq-audio` and `moq-transcode` free of FFmpeg; build pure-Rust Linux AAC and AC-3/E-AC-3 support (updated 2026-12-09 in [pure-rust-aac-ac3](/quest/0.22.x/transcode-broadcast/pure-rust-aac-ac3.md): AC-3/E-AC-3 landed through `oxideav-ac3`, and AAC waits on a clean-room `kodecs-aac` after `rusty_aac` failed provenance), while landing AAC -> Opus and core audio-rung plumbing immediately on existing `moq-audio` (rejected: linking FFmpeg `libavcodec`; linking `fdk-aac`; Opus-only Linux output).
 - ✅ Extend `#[non_exhaustive]` `moq_transcode::Rung` additively with optional `codec` and `max_framerate`, plus `Config.audio` targets and `Config.deinterlace` (rejected: separate top-level `compat_h264` flag beside a single-codec ladder).
 - ✅ Milestone `0.22.x-later` as Wave 2 patch-safe additive work (rejected: `0.24.0`).
 

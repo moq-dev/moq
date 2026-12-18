@@ -75,8 +75,9 @@ Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
 and payloads survive storage.
-Run one recorder per prefix. Before restarting, ensure LIST sees the previous
-recorder's writes. A finishing recorder infers the end from the media it can see.
+Run one recorder per prefix. Resuming needs read-after-write LIST consistency:
+before restarting, ensure LIST sees the previous recorder's writes, or record to a
+fresh prefix when you cannot. A finishing recorder infers the end from the media it can see.
 The recorder writes `.info`, data objects and inferred ends
 create-only (`If-None-Match: *` on S3), so a collision with different content fails.
 A store without conditional create, such as Backblaze B2, refuses those writes:

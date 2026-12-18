@@ -1,0 +1,30 @@
+[package]
+name = "moq-android-test"
+description = "On-device Android tests, run by cargo-ndk and as JUnit cases in kt/android-test."
+repository = "https://github.com/moq-dev/moq"
+license = "MIT OR Apache-2.0"
+version = "0.0.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lib]
+# `lib` for `cargo ndk test` (`just rs android-test`), `cdylib` for the
+# instrumentation APK (`just kt android-test`), which loads it over JNI.
+crate-type = ["lib", "cdylib"]
+
+# Android only: on any other target the crate is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+hang = { workspace = true }
+jni = { workspace = true }
+moq-mux = { workspace = true }
+moq-net = { workspace = true }
+# OpenH264 in, as in the bindings, so automatic selection shows MediaCodec
+# ranking ahead of it.
+moq-video = { workspace = true, features = ["mediacodec", "openh264"] }
+
+[dev-dependencies]
+workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

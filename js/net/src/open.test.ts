@@ -7,6 +7,7 @@ import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { lines } from "./open.ts";
 import { Writer } from "./stream.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 
 const version = Version.DRAFT_07;
 const never = new Promise<void>(() => {});
@@ -226,10 +227,10 @@ test("an RTT of 0 reads as no sample, so an open still waits 100 ms", async () =
 function granted(): { quic: WebTransport; grant: () => void } {
 	const waiting: (() => void)[] = [];
 	const stream = () => ({ readable: new ReadableStream(), writable: new WritableStream() });
-	const quic = {
-		closed: never,
+	const quic = fakeTransport({
+		closed: new Promise(() => {}),
 		createBidirectionalStream: () => new Promise((resolve) => waiting.push(() => resolve(stream()))),
-	} as unknown as WebTransport;
+	});
 	return { quic, grant: () => waiting.shift()?.() };
 }
 

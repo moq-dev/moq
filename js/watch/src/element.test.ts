@@ -1,15 +1,32 @@
-import { expect, mock, test } from "bun:test";
+import { afterAll, expect, mock, spyOn, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
+import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
+import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 
-// Stand-ins for the only DOM globals the module body touches: the base class and the registry it
-// writes to. No element is constructed here, so nothing else is reached.
-const registry = new Map<string, CustomElementConstructor>();
-globalThis.HTMLElement = class {} as unknown as typeof HTMLElement;
-globalThis.customElements = {
-	define: (name: string, ctor: CustomElementConstructor) => {
-		registry.set(name, ctor);
+// Stand-ins for the DOM globals the element touches: the base class, the registry it writes to,
+// and, once constructed, the observers it attaches and the nodes it creates.
+class Observer {
+	observe() {}
+	disconnect() {}
+}
+const registry = new Registry();
+const globals = stubGlobals({
+	HTMLElement: class extends FakeElement {
+		style = {};
+		hasAttribute(_name: string): boolean {
+			return false;
+		}
+		getBoundingClientRect() {
+			return { width: 0, height: 0 };
+		}
+		appendChild(_node: unknown): void {}
 	},
-	get: (name: string) => registry.get(name),
-} as unknown as CustomElementRegistry;
+	customElements: registry,
+	document: { createElement: () => ({ style: {} }) },
+	MutationObserver: Observer,
+	ResizeObserver: Observer,
+});
+afterAll(() => globals[Symbol.dispose]());
 
 // The audio worklet is inlined by a bundler plugin, which the test runner has no equivalent for.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:worklet" }));
@@ -39,4 +56,84 @@ test("only an explicit DVR mode starts in history", () => {
 	expect(parseMode("live")).toBe("live");
 	expect(parseMode("dvr")).toBe("dvr");
 	expect(() => parseMode("")).toThrow("mode");
+});
+
+test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	const own = el.connection;
+	using first = new FakeConnection();
+	using second = new FakeConnection();
+	const probe = spyOn(first.probe, "subscribe");
+	const probeChanged = spyOn(first.probe, "changed");
+	try {
+		// Lent before the first mount.
+		el.connection = first;
+		el.url = "https://own.test/";
+		el.connectedCallback();
+		await yieldNow();
+		expect(el.connection).toBe(first);
+		expect(own.enabled.peek()).toBe(false);
+		expect(own.status.peek()).toBe("disconnected");
+		expect(el.broadcast.in.origin.peek()).toBe(first.origin.peek());
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		// The URL configures the element's own connection, not the lent one.
+		expect(own.url.peek()?.href).toBe("https://own.test/");
+		expect(first.url.peek()).toBeUndefined();
+		// No feedback is published, so nothing asks the lent connection for PROBE updates.
+		expect(probe).not.toHaveBeenCalled();
+		expect(probeChanged).not.toHaveBeenCalled();
+
+		// Swapped while mounted.
+		el.connection = second;
+		await yieldNow();
+		expect(el.broadcast.in.origin.peek()).toBe(second.origin.peek());
+		expect(own.enabled.peek()).toBe(false);
+
+		// Released: the element's own connection resumes.
+		el.url = undefined;
+		el.connection = undefined;
+		await yieldNow();
+		expect(el.connection).toBe(own);
+		expect(own.enabled.peek()).toBe(true);
+		expect(el.broadcast.in.origin.peek()).toBe(own.origin.peek());
+
+		// Lending again after mount, then tearing down, leaves the lent connection open.
+		el.connection = first;
+		await yieldNow();
+		expect(own.enabled.peek()).toBe(false);
+		el.disconnectedCallback();
+		el.close();
+		expect(own.closed.peek()).toBeNull();
+		expect(first.closed.peek()).toBeUndefined();
+		expect(second.closed.peek()).toBeUndefined();
+		expect(first.enabled.peek()).toBe(true);
+	} finally {
+		el.close();
+		probe.mockRestore();
+		probeChanged.mockRestore();
+	}
+});
+
+test("one lent connection drives several elements, and closing one leaves it to the rest", async () => {
+	const { default: MoqWatch } = await import("./element.ts");
+	using shared = new FakeConnection();
+	const a = new MoqWatch();
+	const b = new MoqWatch();
+	try {
+		a.connection = shared;
+		b.connection = shared;
+		a.connectedCallback();
+		b.connectedCallback();
+		await yieldNow();
+		a.close();
+		await yieldNow();
+		expect(shared.closed.peek()).toBeUndefined();
+		expect(b.connection).toBe(shared);
+		expect(b.broadcast.in.origin.peek()).toBe(shared.origin.peek());
+		expect(b.broadcast.in.enabled.peek()).toBe(true);
+	} finally {
+		a.close();
+		b.close();
+	}
 });

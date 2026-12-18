@@ -1615,7 +1615,9 @@ impl GroupState {
 	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
 	/// (a slice's DEFLATE overhead), plus its fields and slot, all bounded per frame.
 	///
-	/// Slots free a segment at a time, so each shed frame counts as one slot's worth.
+	/// Each shed frame credits the slots its eviction frees, which the log frees a segment
+	/// at a time (or, in the safe log, an entry at a time, with spare capacity once its
+	/// deques shrink), and an adopted head frees its slots once all of it goes.
 	///
 	/// A reflyable copy keeps its warm head, and once past the cap with nobody reading it any
 	/// more (a reader held it and every one left, `wanted` false) keeps only [`FLOOR`] of its
@@ -1632,15 +1634,45 @@ impl GroupState {
 		if tail.saturating_add(slots) <= cap {
 			return;
 		}
+		// A head due to be kept is kept before predicting the rest, since keeping it moves its
+		// frames' slots out of the log.
+		if let Some(warm) = self.warm_end()
+			&& self.entry(warm).is_some()
+		{
+			self.keep_warm(warm);
+			slots = self.slots();
+		}
 		let mut end = self.shed_start();
+		let base = self.log.base() as usize;
+		let heap = kio::log::Writer::<Entry>::HEAP;
+		let mut log = self.log.heap().saturating_sub(heap);
+		let mut evictions = self.log.evictions().peekable();
+		let warm = std::mem::size_of_val(self.warm());
 		while tail.saturating_add(slots) > cap
 			&& let Some(entry) = self.entry(end)
 		{
 			tail -= entry.frame_bytes();
-			slots = slots.saturating_sub(size_of::<Entry>() as u64);
 			end += 1;
+			// The log evicts only past its base; frames below it are the adopted head's.
+			while end > base
+				&& let Some(step) = evictions.next_if(|step| step.index <= end as u64)
+			{
+				log = step.heap_after.saturating_sub(heap);
+			}
+			let front = match end < base {
+				true => self.front.capacity() * size_of::<Entry>(),
+				false => 0,
+			};
+			slots = (log + front + warm) as u64;
 		}
+		drop(evictions);
 		self.shed_to(end);
+		// Crediting what each eviction frees predicts the slots left exactly.
+		debug_assert!(
+			self.slots() == slots,
+			"predicted {slots} slot bytes, left {}",
+			self.slots()
+		);
 	}
 
 	/// Shed whole frames from the front toward `debt`, freeing at most about `cap`, and
@@ -2961,7 +2993,7 @@ impl Producer {
 			let index = state.next_index as u64;
 			state.relayed(index, index, start, timestamp, self.handle.track.timescale.is_some());
 			// Make room first: a lone DEFLATE slice may exceed the plain frame cap.
-			state.trim(size, wanted);
+			state.trim_frame(size, wanted);
 			now = state.commit(entry);
 			state.next_index += 1;
 			stored += size;
@@ -4658,6 +4690,14 @@ impl Handle {
 		Some(self.consumer(state))
 	}
 
+	/// Create a consumer that counts as a reader only while it lives: unlike [`Self::consume`],
+	/// it marks the group held only once [`Consumer::hold`] says it was handed out, so a cursor
+	/// that parks and drops it first leaves the group owed to the cursors that admit it.
+	pub(crate) fn peek(&self) -> Consumer {
+		let state = self.state.consume();
+		self.consumer(state)
+	}
+
 	/// Mark the group held by a reader that already counts, so its readers all leaving means
 	/// nobody is owed the rest.
 	fn hold(&self) {
@@ -4699,6 +4739,7 @@ impl Handle {
 			stats: stats::Meter::default(),
 			expiry: None,
 			expired: false,
+			lapse: Lapse::Off,
 			adopted: false,
 			carry: None,
 			idle: None,
@@ -4963,6 +5004,9 @@ pub struct Consumer {
 	// hands it out, while its reader is waiting for the first or next frame.
 	expiry: Option<Arc<dyn Expiry>>,
 	expired: bool,
+	// Whether the budget giving up on the read under way waits for it to try another copy
+	// first; see [`Lapse`].
+	lapse: Lapse,
 	// A replacement copy was adopted and has not yet returned a frame that matches. Its
 	// ordinals match this group's only while its Object IDs do.
 	adopted: bool,
@@ -4973,6 +5017,27 @@ pub struct Consumer {
 	idle: Option<Box<Idle<()>>>,
 	// The last frame read parked with no gate set up yet.
 	parked: bool,
+}
+
+/// Whether the budget giving up on a read waits for the read to try another copy first: only a
+/// read in [`Consumer::poll_resumed`] can take one in the same poll, so every other wait, such as
+/// a publisher's or the wire's, keeps the budget's verdict.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Lapse {
+	#[default]
+	Off,
+	Armed,
+	/// The budget gave up on a read stalled on an ended track's serving copy.
+	Lapsed,
+}
+
+/// What a read in [`Consumer::poll_resumed`] needs from a copy to get on.
+#[derive(Clone, Copy)]
+enum Progress {
+	/// The next frame, or the group's end there.
+	Frame,
+	/// The group's end.
+	End,
 }
 
 /// Drop an end check's held copy once the reader moved to another copy itself.
@@ -5180,6 +5245,7 @@ impl Clone for Consumer {
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
+			lapse: Lapse::Off,
 			adopted: self.adopted,
 			carry: self.carry.as_deref().cloned().map(SendBox::new),
 			// A clone reads in parallel, so it parks for itself.
@@ -5342,7 +5408,7 @@ impl Consumer {
 		if self.index() != 0 {
 			return Poll::Ready(Err(Error::Lagged));
 		}
-		let head = ready!(self.poll_resumed(waiter, |group, waiter| {
+		let head = ready!(self.poll_resumed(waiter, Progress::Frame, |group, waiter| {
 			group.poll_flown(waiter, |group, _| {
 				let state = group.cursor.state.read();
 				Poll::Ready(state.check_read(0, group.cursor.raw).map(Some))
@@ -5546,13 +5612,34 @@ impl Consumer {
 	fn poll_resumed<T>(
 		&mut self,
 		waiter: &kio::Waiter,
+		progress: Progress,
 		mut read: impl FnMut(&mut Self, &kio::Waiter) -> Poll<Result<Option<T>>>,
 	) -> Poll<Result<Option<T>>> {
+		// Once no copy gave a lapsed read progress, the budget's verdict stands.
+		let mut arm = true;
 		loop {
 			if let Some(err) = self.carry.as_ref().and_then(|carry| carry.failed.clone()) {
 				return Poll::Ready(Err(err));
 			}
+			self.lapse = if arm { Lapse::Armed } else { Lapse::Off };
 			let res = read(self, waiter);
+			// A stall on an ended track's serving copy outlasted the budget: another copy that
+			// gives the read progress continues it, else the budget's verdict stands. Ordinals
+			// name the same frames across copies only on a dense group.
+			if std::mem::replace(&mut self.lapse, Lapse::Off) == Lapse::Lapsed {
+				let dense = !self.cursor.state.read().sparse();
+				match self.lapsed(progress).filter(|_| dense) {
+					Some(replacement) => {
+						let index = self.cursor.index;
+						if let Some(recover) = self.recover_mut() {
+							recover.recovering(index, &Cause::Stalled);
+						}
+						self.adopt(replacement);
+					}
+					None => arm = false,
+				}
+				continue;
+			}
 			// The reader's own budget gave up on it: that is no route's doing.
 			if self.expired {
 				return res;
@@ -5672,23 +5759,7 @@ impl Consumer {
 				}
 				Poll::Pending => return Poll::Pending,
 			};
-			let recover = (self.carry.as_mut().and_then(|carry| carry.recover.as_mut()))
-				.expect("a replacement comes from recovery");
-			// Same frames by index, so only the channel changes; read progress and the
-			// cap stay this cursor's.
-			let (index, end, raw) = (self.cursor.index, self.cursor.end, self.cursor.raw);
-			// Another read, such as `poll_finished`, may move the cursor while a frame read
-			// is parked on the old copy.
-			Idle::disarm(&mut self.idle);
-			recover.adopt(&replacement);
-			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
-			self.cursor = replacement.group.cursor;
-			self.cursor.index = index;
-			self.cursor.at(index);
-			self.cursor.end = end;
-			self.cursor.raw = raw;
-			self.adopted = true;
-			drop_finishing(&mut self.carry);
+			self.adopt(replacement);
 		}
 	}
 
@@ -5777,6 +5848,12 @@ impl Consumer {
 			&& (held || self.expiry_pending())
 			&& let Some(budget) = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter))
 		{
+			// A read stalled on an ended track's serving copy tries another copy first, in
+			// the same poll (see `poll_resumed`); it goes stale only if none gives it progress.
+			if self.lapse == Lapse::Armed && self.recover().is_some_and(|recover| recover.stalls_ended()) {
+				self.lapse = Lapse::Lapsed;
+				return false;
+			}
 			self.expired = true;
 			let _ = self.delivery.stale_under.set(budget);
 			// Another read, such as `poll_expired`, may judge a frame read parked before it.
@@ -5786,6 +5863,45 @@ impl Consumer {
 			}
 		}
 		self.expired
+	}
+
+	/// The copy that continues a read whose budget lapsed while it stalled on an ended track's
+	/// serving copy: one that gives `progress` at the cursor and can serve this read.
+	fn lapsed(&self, progress: Progress) -> Option<super::resume::Replacement> {
+		let index = self.cursor.index;
+		self.recover()?.held(index as u64, |group| {
+			let progressed = {
+				let state = group.cursor.state.read();
+				match (progress, &state.outcome) {
+					// A frame to read, or the group's declared end right there.
+					(Progress::Frame, Outcome::Finished(frames, Some(_)) | Outcome::Released(frames, Some(_), _)) => {
+						*frames == index || state.committed() > index
+					}
+					(Progress::Frame, _) => state.committed() > index,
+					// An end check resolves only on a copy that ended the group whole: an open
+					// one may stall too, leaving the check where it was.
+					(Progress::End, Outcome::Finished(frames, Some(_))) => *frames >= index,
+					(Progress::End, Outcome::Released(frames, Some(_), _)) => *frames == index,
+					(Progress::End, _) => false,
+				}
+			};
+			progressed && group.continues(self, index)
+		})
+	}
+
+	/// Continue the read on `replacement`, a copy of the same group: only the channel changes,
+	/// read progress and the cap stay this cursor's.
+	fn adopt(&mut self, replacement: super::resume::Replacement) {
+		let recover =
+			(self.carry.as_mut().and_then(|carry| carry.recover.as_mut())).expect("a replacement comes from recovery");
+		recover.adopt(&replacement);
+		self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
+		// A flight boarded for the copy left behind no longer feeds this read, which would
+		// otherwise wait on it before the copy adopted; only the frames still to drop carry over.
+		let skip = self.ride_mut().map_or(0, |ride| ride.skip);
+		self.set_ride((skip > 0).then(|| Ride::aboard(false, skip)));
+		self.adopt_copy(replacement.group);
+		self.adopted = true;
 	}
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
@@ -5798,6 +5914,11 @@ impl Consumer {
 	/// Whether expiry can still discard content or unblock a group that may grow.
 	fn expiry_pending(&self) -> bool {
 		self.cursor.expiry_pending()
+	}
+
+	/// Mark the group held, as [`Handle::consume`] does, once a [`Handle::peek`] is handed out.
+	pub(crate) fn hold(&self) {
+		self.cursor.state.read().held.store(true, Ordering::Relaxed);
 	}
 
 	/// Mark the group as still being read, so a slow batch drain does not expire it.
@@ -5960,7 +6081,7 @@ impl Consumer {
 				res => self.ended_on(res),
 			},
 			false => match (
-				self.poll_resumed(waiter, Self::poll_next_frame_once::<HEADER>),
+				self.poll_resumed(waiter, Progress::Frame, Self::poll_next_frame_once::<HEADER>),
 				self.recover(),
 			) {
 				// A frame read from a copy that may fail too carries on the same way.
@@ -6071,7 +6192,9 @@ impl Consumer {
 		let mut gate = self.idle.is_some().then(|| Idle::start(&mut self.idle, waiter));
 		let mut read = |read: &kio::Waiter| match !self.resumes() {
 			true => self.poll_read_frame_once(read, take),
-			false => self.poll_resumed(read, |this, waiter| this.poll_read_frame_once(waiter, take)),
+			false => self.poll_resumed(read, Progress::Frame, |this, waiter| {
+				this.poll_read_frame_once(waiter, take)
+			}),
 		};
 		let res = match &mut gate {
 			Some(gate) => gate.with_waiter(read),
@@ -6576,7 +6699,7 @@ impl Consumer {
 			// A reader at the end of a copy that closed the group short reads on from the route
 			// that replaced it, as a frame read does, so its end is that copy's.
 			false => self
-				.poll_resumed(waiter, |this, waiter| {
+				.poll_resumed(waiter, Progress::End, |this, waiter| {
 					this.poll_finished_once(waiter)
 						.map(|res| res.map(|index| (!this.closed_short()).then_some(index)))
 				})

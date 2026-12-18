@@ -12,12 +12,7 @@ between, in its own order.
 import argparse
 from pathlib import Path
 
-SIZE = 188
-NULL = 0x1FFF
-
-
-def pid(packet):
-    return ((packet[1] & 31) << 8) | packet[2]
+from tslib import NULL, SIZE, pid
 
 
 def drop(data, absorb):

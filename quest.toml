@@ -14,6 +14,13 @@ invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
 
+# `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
+# Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack
+# would change, since those carry upgrade intent or need a verified git revision.
+[land.generated]
+paths = ["rs/Cargo.nix"]
+command = ["nix", "run", ".#cargo-nix-land"]
+
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
 # them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
@@ -492,6 +499,12 @@ tags = ["tooling"]
 paths = ["sh/gh/dependabot.test.py", "sh/gh/dependabot.py"]
 run = "python3 sh/gh/dependabot.test.py"
 
+[tests.tooling-py-package]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/py/package.test.py", "sh/py/package.py", "py/moq-rs/pyproject.toml"]
+run = "python3 sh/py/package.test.py"
+
 [tests.tooling-install-formula]
 tier = "pr"
 tags = ["tooling"]
@@ -503,6 +516,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/gh/release.test.sh", "sh/gh/release.sh"]
 run = "sh/gh/release.test.sh"
+
+[tests.tooling-winget]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/winget.test.ts", "sh/gh/winget.sh", ".github/workflows/release-winget.yml", ".github/justfile"]
+run = "bun test ./sh/gh/winget.test.ts"
 
 [tests.tooling-breaks]
 tier = "pr"
@@ -584,6 +603,12 @@ tags = ["tooling"]
 paths = ["infra/maven/upload.test.py", "infra/maven/upload.py"]
 run = "python3 infra/maven/upload.test.py"
 
+[tests.tooling-go-upload]
+tier = "pr"
+tags = ["tooling"]
+paths = ["infra/go/upload.test.sh", "infra/go/upload.sh", "infra/go/r2.sh"]
+run = "infra/go/upload.test.sh"
+
 [tests.tooling-select]
 tier = "pr"
 tags = ["tooling"]
@@ -602,6 +627,12 @@ paths = [
     "rust-toolchain.toml",
 ]
 run = "python3 sh/rs/select.test.py"
+
+[tests.tooling-sort]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh"]
+run = "python3 sh/rs/sort.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"
@@ -704,6 +735,7 @@ paths = [
     "bench/lock.sh",
     "bench/legacy_fuzz.py",
     ".github/workflows/nightly.yml",
+    ".github/workflows/suite-kani.yml",
     "flake.lock",
     "Cargo.lock",
     "fuzz/",

@@ -8,19 +8,22 @@ Non-goals: loosening timeouts or `reach` assertions in `replace.ts`, retrying fa
 
 ## Plan
 
-Imported 2026-12-15 from [moq-dev/moq#12059](https://github.com/moq-dev/moq/issues/12059) (observed 2026-12-14 in `just test interop --all` during [moq-dev/moq#11837](https://github.com/moq-dev/moq/pull/11837), where only `track replacement js-native-node (websocket)` timed out without its completion marker while Node WebTransport and both Bun cells passed).
+Imported 2026-12-15 from [moq-dev/moq#12059](https://github.com/moq-dev/moq/issues/12059) (observed once on 2026-12-14 in `just test interop --all` during [moq-dev/moq#11837](https://github.com/moq-dev/moq/pull/11837), where only `track replacement js-native-node (websocket)` timed out without its completion marker while Node WebTransport and both Bun cells passed).
 
 Observed trace: the relay logged an absolute fetch of group 69 and an open time start at 68, served groups 66 and 67 to the new reader, requested both groups from frame 1 upstream, finished sending 68 to both readers, and started one-shot recovery for `0..68`; no group 69 appeared before teardown.
 
-Approach:
+Not reproduced on `main` (which includes #11837) as of 2026-12-16: the `--tail --subscribers js-native-node` lane, 60 sequential one-core-pinned runs against a local relay, JS runs that subscribe before writing the replacement's group (0/5/50 ms), and a one-off Rust sim run of the whole round through a relay under a link-latency sweep (not kept: it neither reproduced the ordering nor matched the JS concurrent frame reads) all passed, with no reader receiving more than one older group.
 
-1. **Check `main` vs PR #11837**: first check whether the two-older-group (`66`, `67`) / `0..68` recovery ordering without group `69` reproduces on `main` or depends on [moq-dev/moq#11837](https://github.com/moq-dev/moq/pull/11837)'s time-placement change.
-2. **Trace the observed ordering**:
-   - Inspect `test/interop/clients/js-native/replace.ts:83-87` (`reach`), which currently reads at most one older group (`if (frame && frame.group < sequence) frame = await ordered.readFrame();`) assuming the relay delivers at most one older group before `sequence`.
-   - Trace why both `66` and `67` were served, why `0..68` one-shot recovery started, whether either ordered reader stalled releasing its frame, and why group `69` never arrived before teardown (checking relay range/fill handling, JS ordered reader, and publisher fill responses).
-3. **Deterministic regression and root-cause fix**: force the exact observed relay/reader/fill ordering in a deterministic test (without host-clock sleeps or host CPU load), fix the root cause in the relay, JS reader, and/or test as proven by the trace, verify the regression fails before the fix and passes after, and run `just test interop --tail --subscribers js-native-node` against a real relay.
+`replace.ts` now logs each round, every fill its handler sees, each group the continuing and new readers return, the past-edge write, and the fetch's resolution and payload. A handler or early fetch failure fails the round at once, and any failure prints `replace: failed:` before teardown. On recurrence, read the cell's log with the relay log:
 
-Public API: none. Wire: none.
+1. A `replace: failed:` line names the broken assertion: two older groups before the replacement (`reach`) points at the relay's time placement; a fill past the replacement points at what the publisher was asked.
+2. Without one, the last `replace:` line shows which reader stalled and whether group 69 was written: trace that reader's wait through the relay's recovery and the JS ordered reader.
+
+Then force that ordering in a deterministic test in the responsible layer (without host-clock sleeps or host CPU load), fix the root cause, verify the test fails before the fix, and run `just test interop --tail --subscribers js-native-node`.
+
+## Waiting
+
+- moq-dev/moq: another failure of `track replacement js-native-node (websocket)` in an interop run, with the `replace:` progress lines; check recent interop runs' `replace-js-native-node-websocket.log` and relay log (scheduled-run artifacts are kept seven days).
 
 ## Closes
 

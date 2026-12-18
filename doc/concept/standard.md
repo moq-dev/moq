@@ -155,6 +155,14 @@ ending in the full nonempty catalog path on segment boundaries. They resolve
 other namespaces from their connection root. For example, `composition` on
 a catalog at `composition/composition` names the parent. Gateways still omit
 such renditions when publishing MSF because older readers play them as local tracks.
+The Rust readers (`moq-mux`, and so the CLI, HLS export, and native bindings)
+take draft-02's `maxGroupDuration` as the broadcast's
+[join interval](/concept/hang#catalog) when every audio and video track they
+list (those in a packaging they support) declares a positive one, which [HLS export](/bin/hls) needs; publishers don't write it yet.
+They list a caption or subtitle track in a packaging hang cannot carry, such as
+`eventtimeline`, with an unknown container that players skip, rather than
+refusing or dropping it. `@moq/watch` derives no join interval and skips such
+tracks.
 
 ## LOC
 

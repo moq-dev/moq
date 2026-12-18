@@ -200,7 +200,11 @@ impl Clock {
 	}
 
 	pub fn hevc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
-		let mut ctx = self.hevc_ctx.clone().unwrap_or_default();
+		// The assembly already bounds an access unit, so the parser needs no budget of its own.
+		let mut ctx = self
+			.hevc_ctx
+			.clone()
+			.unwrap_or_else(|| Arc::new(kodecs_h265::Parser::new(usize::MAX)));
 		let parsed = (|| {
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
 				params.cloned().collect()
@@ -215,7 +219,7 @@ impl Clock {
 					continue;
 				}
 				let failure = if kind.is_vcl() { Failure::Picture } else { Failure::Sets };
-				let nal = kodecs_h265::Nalu::new(&bytes).map_err(|err| failure(err.to_string()))?;
+				let nal = kodecs_h265::Nalu::new(&bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
 				let header = nal.header;
 				match header.type_ {
 					// Pictures are timed by their base layer, whose slices only reference its own sets.
@@ -729,14 +733,17 @@ mod tests {
 				.map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
 				.collect()
 		};
-		let mut ctx = kodecs_h265::Parser::default();
-		ctx.parse_vps(&kodecs_h265::Nalu::new(&hex(VPS)).unwrap()).unwrap();
-		ctx.parse_sps(&kodecs_h265::Nalu::new(&hex(SPS)).unwrap()).unwrap();
-		ctx.parse_pps(&kodecs_h265::Nalu::new(&hex(PPS)).unwrap()).unwrap();
+		let mut ctx = kodecs_h265::Parser::new(usize::MAX);
+		ctx.parse_vps(&kodecs_h265::Nalu::new(&hex(VPS), usize::MAX).unwrap())
+			.unwrap();
+		ctx.parse_sps(&kodecs_h265::Nalu::new(&hex(SPS), usize::MAX).unwrap())
+			.unwrap();
+		ctx.parse_pps(&kodecs_h265::Nalu::new(&hex(PPS), usize::MAX).unwrap())
+			.unwrap();
 
 		let first = hex(FIRST);
 		assert_eq!(
-			hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&first).unwrap())
+			hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&first, usize::MAX).unwrap())
 				.unwrap()
 				.0,
 			0
@@ -744,8 +751,11 @@ mod tests {
 
 		// The second slice parses, but carries a POC only by inheritance from the first.
 		let second = hex(SECOND);
-		assert!(ctx.parse_slice_header(kodecs_h265::Nalu::new(&second).unwrap()).is_ok());
-		assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second).unwrap()).is_err());
+		assert!(
+			ctx.parse_slice_header(kodecs_h265::Nalu::new(&second, usize::MAX).unwrap())
+				.is_ok()
+		);
+		assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second, usize::MAX).unwrap()).is_err());
 
 		// Neither an SEI with an invalid header (nuh_temporal_id_plus1 0) nor a truncated PPS of
 		// an id the picture does not use costs it its POC.

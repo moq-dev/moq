@@ -4215,6 +4215,8 @@ test("a SUBSCRIBE pauses without demand and resumes as a new subscriber", async 
 // The source here is a datagram-only name: one with a stream track of the same name answers with
 // that track alone, as its kinds are kept apart.
 test("a paused relay subscription reacquires its upstream datagrams", async () => {
+	// Held still, so a slow host never ages datagrams past MAX_AGE before they are sent.
+	using _clock = manual();
 	const source = new OriginProducer();
 	const route = source.route(Path.from("test"));
 	const datagrams = defined(route.broadcast.createDatagrams("audio", {}));
@@ -4286,6 +4288,7 @@ test("a paused relay subscription reacquires its upstream datagrams", async () =
 test.each(["writable", "createWritable"] as const)(
 	"concurrent IETF subscriptions share the %s datagram transport",
 	async (datagramWritable) => {
+		using _clock = manual();
 		const fx = fixture(V22, undefined, createMockTransportPair(ALPN.DRAFT_22, { datagramWritable }));
 		const producers = ["audio", "video"].map((name) => defined(fx.broadcast.createDatagrams(name, {})));
 		const received = fx.pair.client.datagrams.readable.getReader();
@@ -4322,6 +4325,7 @@ test.each(["writable", "createWritable"] as const)(
 );
 
 test("a paused IETF subscription leaves a blocked datagram write", async () => {
+	using _clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_22);
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -4398,6 +4402,7 @@ test.each([false, true])(
 );
 
 test("a resume looks its datagram track up again once its stream track aborted", async () => {
+	using _clock = manual();
 	const fx = fixture(V22);
 	const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
 	const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
@@ -4438,6 +4443,7 @@ test("a resume looks its datagram track up again once its stream track aborted",
 });
 
 test("a datagram-only SUBSCRIBE releases demand on pause and resumes", async () => {
+	using _clock = manual();
 	for (const startPaused of [false, true]) {
 		const fx = fixture(V22);
 		const datagrams = defined(fx.broadcast.createDatagrams("audio", {}));

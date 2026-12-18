@@ -1367,12 +1367,11 @@ test("a bidirectional stream of the Announce type is unknown to moq-lite-07", as
 	}
 });
 
-// FETCH (bidi 0x3) is served on no version: it resets only that stream with NOT_SUPPORTED, keeping
-// the session, and a fetch still gets the group (lite-05/06 through a copy's subscription, lite-07
-// through a one-shot SUBSCRIBE).
+// FETCH (bidi 0x3) is served only on lite-05/06 (see `fetch.test.ts`): elsewhere it resets only
+// that stream with NOT_SUPPORTED, keeping the session, and lite-07 still fetches the group through
+// a one-shot SUBSCRIBE.
 for (const [alpn, version] of [
-	[ALPN_05, Version.DRAFT_05],
-	[ALPN_06, Version.DRAFT_06],
+	[ALPN_04, Version.DRAFT_04],
 	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	test(`a bidirectional stream of FETCH's type 3 is refused with NOT_SUPPORTED: ${alpn}`, async () => {
@@ -1411,10 +1410,13 @@ for (const [alpn, version] of [
 			await settle();
 			expect(closed).toBe(false);
 
-			const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
-			const frame = await fetched.readFrame();
-			expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
-			fetched.close();
+			// Lite-04 has no way to fetch at all.
+			if (version === Version.DRAFT_07) {
+				const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
+				const frame = await fetched.readFrame();
+				expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
+				fetched.close();
+			}
 		} finally {
 			client.abort();
 			server.abort();

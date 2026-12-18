@@ -350,9 +350,41 @@ class SelectionTest(unittest.TestCase):
         self.write()
         calls = self.calls(None)
         self.assertEqual(calls.count(["bun", "js/common/api.ts", "check", "-"]), 1)
-        self.assertCountEqual([c[1] for c in calls if c[0] == "report"], ["js/core", "js/view", "js/libav"])
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertCountEqual(reports, ["js/core", "js/view", "js/libav"])
+        # A report follows its own build and its workspace dependencies', which it names.
+        # Exactly the dependencies a report reads, whatever else finished first.
+        self.assertEqual(reports["js/core"], [])
+        self.assertEqual(reports["js/view"], ["js/core"])
+
+    def test_a_report_names_only_published_builds(self):
+        # The report waits for its private dependency's build, but only published ones emit the
+        # declarations its cache can key on.
+        self.packages["js/view"]["scripts"]["release"] = "fixture"
+        self.write()
+        calls = self.calls(None)
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertEqual(reports["js/view"], [])
+
+    def test_a_report_builds_its_unselected_published_dependencies(self):
+        # Vite builds, so the Node check loads neither: only the report needs core's declarations.
         for directory in ("js/core", "js/view"):
-            self.assertLess(calls.index(["bun", "run", "build", directory]), calls.index(["report", directory]))
+            self.packages[directory]["scripts"].update(build="vite build", release="fixture")
+        self.write()
+        calls = self.calls(None, units=["@example/view"])
+        self.assertIn(["bun", "run", "build", "js/core"], calls)
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertEqual(reports, {"js/view": ["js/core"]})
+
+    def test_a_failed_dependency_build_leaves_its_dependents_unreported(self):
+        # Rendering a dependent against its failed dependency's sources would describe what no consumer installs.
+        for directory in ("js/core", "js/view", "test/browser"):
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.write()
+        with self.assertRaisesRegex(RuntimeError, "build failed in @example/core"):
+            self.calls(None, failing={("build", "js/core")})
+        reports = [c[1]["dir"] for c in self.ran if c[0] == "report"]
+        self.assertEqual(reports, ["test/browser"])
 
     def test_early_reporter_failure_preserves_build_errors(self):
         self.packages["js/core"]["scripts"]["release"] = "fixture"

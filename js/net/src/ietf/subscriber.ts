@@ -1231,16 +1231,19 @@ export class Subscriber {
 				ietf: this.#session.version,
 			});
 			producer = staged.producer;
-			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
+			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
+			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
 			const requests = producer.requests();
 			fills = this.#runFills(broadcast, producer, requests, signal);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
+			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
+			// only say what to ask upstream.
+			const wanted = producer.demand().wanted;
 			for (;;) {
 				if (hooks.trackReleased(producer).peek() !== undefined) return;
-				const subscription = hooks.requested(producer).peek();
-				if (!subscription) {
+				if (!wanted.peek()) {
 					hooks.releaseTrack(producer);
 					return;
 				}
@@ -1250,7 +1253,9 @@ export class Subscriber {
 					continue;
 				}
 				await untilAborted(
-					Promise.resolve(Signal.race(hooks.requested(producer), subscribing, hooks.trackReleased(producer))),
+					Promise.resolve(
+						Signal.race(hooks.requested(producer), subscribing, wanted, hooks.trackReleased(producer)),
+					),
 					signal,
 				);
 			}

@@ -7,13 +7,16 @@ const FADE = Duration.millis(200);
 
 /** Signals the emitter reads. */
 export type EmitterInput = {
+	/** The playback volume, from 0 to 1. */
 	volume: Getter<number>;
 
-	// Silences the audio and stops the download. Muted samples aren't worth the bandwidth,
-	// and the decoder keeps the AudioContext warm so unmuting is still instant.
+	/**
+	 * Silences the audio and stops the download. Muted samples aren't worth the bandwidth,
+	 * and the decoder keeps the AudioContext warm so unmuting is still instant.
+	 */
 	muted: Getter<boolean>;
 
-	// Pauses playback, which also stops the download.
+	/** Pauses playback, which also stops the download. */
 	paused: Getter<boolean>;
 };
 
@@ -25,7 +28,7 @@ export type EmitterProps = Inputs<EmitterInput> & {
 
 /** Signals the emitter derives. */
 export type EmitterOutput = {
-	// Whether audio should be downloaded. Wired into the decoder's `enabled` input by the owner.
+	/** Whether audio should be downloaded. Wired into the decoder's `enabled` input by the owner. */
 	enabled: Getter<boolean>;
 };
 

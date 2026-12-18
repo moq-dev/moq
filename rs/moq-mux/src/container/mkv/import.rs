@@ -936,6 +936,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					let keyframe = match frames.kind {
 						// Any audio frame can open a group; the join decides where one closes.
 						TrackKind::Audio => {
+							// A block a whole span past the open group's start can't continue it,
+							// so the group closes before it rather than taking the gap as a packet's
+							// spacing, which would estimate its end past this block. A block's laced
+							// frames stay in one group.
+							if let Media::Audio(audio) = &mut track.track
+								&& frames.index == 0 && !audio.needs_keyframe()
+								&& track.join.gaps(Timestamp::from_nanos(frames.pts_ns)?)
+							{
+								// A BlockDuration read after its block reached the join, not the producer.
+								let known = track.join.reach().map(|reach| self.timebase.shift(reach)).transpose()?;
+								audio.cut_before(timestamp, known)?;
+							}
 							let opens = track.track.needs_keyframe();
 							if opens {
 								track.join.reset();

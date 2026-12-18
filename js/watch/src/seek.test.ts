@@ -296,7 +296,7 @@ async function play(
 		paused,
 		video: { canvas: device.canvas, visible, backend: "2d" },
 		audio: { muted: !!options.muted },
-		text: options.captions ? { target: "cc", container: element() as unknown as HTMLElement } : undefined,
+		text: options.captions ? { target: "cc", container: document.createElement("div") } : undefined,
 	});
 	try {
 		await run({ clock, device, player, paused, visible, mode });
@@ -315,7 +315,7 @@ async function watch(clock: ReturnType<typeof manual>, device: ReturnType<typeof
 	for (let i = 0; i * QUANTUM_MS < duration; i++) {
 		const at = i * QUANTUM_MS;
 		if (device.quantum()?.some((sample) => sample !== 0)) audible.push(at);
-		const picture = device.refresh() as unknown as { timestamp: number; publisher: number } | undefined;
+		const picture = device.refresh();
 		if (picture && pictures.at(-1)?.timestamp !== picture.timestamp / 1000)
 			pictures.push({ at, timestamp: picture.timestamp / 1000, publisher: picture.publisher });
 		await clock.advance(Duration.millis(QUANTUM_MS));

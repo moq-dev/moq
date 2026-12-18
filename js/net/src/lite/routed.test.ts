@@ -11,6 +11,7 @@ import { Cost } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { coveringPrefixes } from "../internal.ts";
 import * as Path from "../path.ts";
+import { fakeTransport } from "../transport.test-util.ts";
 import { Slots } from "../util/limits.ts";
 import { type Claim, ownClaim } from "./announce.ts";
 import { type Request, Routed } from "./routed.ts";
@@ -81,7 +82,7 @@ function session() {
 	const goaway = new Once<Goaway>();
 	const liveness = new Signal<Liveness>("live");
 	const routed = new Routed({
-		quic: { close: () => {} } as unknown as WebTransport,
+		quic: fakeTransport({ close: () => {} }),
 		version: Version.DRAFT_07,
 		consumes: new BroadcastCache(),
 		slots: new Slots(1000, { reason: "announces" }),

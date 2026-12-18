@@ -429,6 +429,15 @@ class NightlyTest(unittest.TestCase):
                 ["moq-stats/bench,kuic/_fuzz,kuic/fuzz", "moq-stats/bench,kuic/_fuzz"],
             )
 
+    def test_simulated_relay_group_runs_relay_sim(self):
+        result, calls = self.run_group("rust-relay-sim", BENCH_JOB="Simulated relay benchmarks")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([base for base, _ in self.swole], [""])
+        self.assertEqual(
+            self.swole_cargo(calls),
+            [["--locked", "-p", "moq-relay", "--features", "test-support", "--bench", "relay_sim"]],
+        )
+
     def test_paired_base_applies_only_to_rust_bench_groups(self):
         for group in ("js", "rust-test", "rust-test-apps", "bindings"):
             result, calls = self.run_group(group, BENCH_BASE="HEAD")
@@ -495,6 +504,21 @@ class NightlyTest(unittest.TestCase):
             for job in jobs:
                 if "nix develop" in job and "runs-on: [self-hosted" not in job:
                     self.assertIn("uses: ./.github/actions/nix", job, job.splitlines()[0])
+
+    def test_kani_matrix_matches_the_recipe(self):
+        # A crate the recipe proves but the matrix omits never runs in Nightly; one the
+        # matrix names but the recipe lacks fails its job as unknown.
+        workflow = (ROOT / ".github/workflows/suite-kani.yml").read_text()
+        matrix = re.search(r"^ +crate: \[(.+)\]$", workflow, re.M)
+        self.assertIsNotNone(matrix)
+        justfile = (ROOT / "rs/justfile").read_text()
+        recipe = re.search(r"^ +crates=\((.+)\)$", justfile, re.M)
+        self.assertIsNotNone(recipe)
+        self.assertEqual([c.strip() for c in matrix[1].split(",")], recipe[1].split())
+        # Each listed crate has its own `prove` arm, and no arm is left unlisted.
+        body = justfile.split('\nkani crate="":\n', 1)[1].split("\n\n", 1)[0]
+        arms = re.findall(r"^ +([\w-]+)\) ", body, re.M)
+        self.assertEqual(sorted(arms), sorted(recipe[1].split()))
 
     def test_every_tla_leg_path_exists(self):
         # A leg naming a deleted config checks nothing and fails Nightly; an

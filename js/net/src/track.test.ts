@@ -5111,10 +5111,11 @@ test("a synchronous history refusal is reported before parking on an open group"
 	const producer = await openAfterEviction();
 	const reader = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
 	try {
+		// The refusal is judged before the open group folds the read cursor past it, as in Rust.
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 0n, end: 4n, reason: "drop" });
 		const current = hooks.tryRecvGroup(reader, true);
 		expect(current.kind).toBe("group");
 		if (current.kind === "group") current.group.close();
-		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 0n, end: 4n, reason: "drop" });
 	} finally {
 		reader.close();
 		producer.close();
@@ -5386,7 +5387,7 @@ test("partial refreshes bound expiry entries even for one received skip", async 
 	producer.close();
 });
 
-test("local cached groups keep their skips beyond the received window", () => {
+test("cached local groups do not extend the publisher skip window", () => {
 	const producer = new TrackProducer("test", { maxAge: null });
 	hooks.poolTrack(producer, new Pool());
 	for (let key = 0n; key <= 2050n; key += 2n) {
@@ -5394,7 +5395,9 @@ test("local cached groups keep their skips beyond the received window", () => {
 		hooks.skipTrackGroups(producer, key + 1n, key + 2n);
 	}
 	const reader = producer.subscribe();
-	expect(hooks.holeEnd(reader, 1n, false)).toBe(2n);
+	// Of 1,026 skips, only the newest 1,024 remain, starting at key 5.
+	expect(hooks.holeEnd(reader, 3n, false)).toBeUndefined();
+	expect(hooks.holeEnd(reader, 5n, false)).toBe(6n);
 	expect(hooks.holeEnd(reader, 2049n, false)).toBe(2050n);
 	reader.close();
 	producer.close();
@@ -7825,10 +7828,11 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 	}
 });
 
-// A local track keeps the skip directly above each cached group while that group stays, so a read
-// across two held groups never asks a fill for keys its publisher skipped; once the group below
-// leaves, its run expires like any other. Mirrors the Rust
-// `a_local_skip_between_held_groups_outlives_its_expiry`.
+// A local track with a history handler keeps the skip directly above each cached group while that
+// group stays, so a read across two held groups never asks a fill for keys its publisher skipped;
+// once the group below leaves, its run expires like any other, for the handler to answer again. The
+// Rust `a_local_skip_between_held_groups_outlives_its_expiry` covers a live-only track instead,
+// which keeps its skips.
 test("a local skip between held groups outlives its expiry", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
@@ -8310,6 +8314,37 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		reader.close();
 	} finally {
 		requests.close();
+		producer.close();
+	}
+});
+
+// A handler-less received copy refuses what its reader misses, once the feed stops waiting for it,
+// and an arrival read lets go of each refusal once it stops reading those keys, so a stale run per
+// stretch, each one wider than the verdict's budget so it settles nothing, keeps it bounded too.
+test("an arrival read of a handler-less copy holds refusals only within its budget", async () => {
+	const clock = new Manual();
+	installs.push(clock.install());
+	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	try {
+		putGroup(producer, 0n, 0);
+		const reader = producer.subscribe(latest(Duration.millis(100)));
+		expect(drainArrivals(reader)).toEqual([0n]);
+		let most = 0;
+		const groups = DEFAULT_EXPIRY.asMillis() / 20;
+		for (let ms = 20n; ms < 20n + BigInt(groups) * 20n; ms += 20n) {
+			hooks.dropTrackGroups(producer, ms - 19n, ms, staleHole(50));
+			putGroup(producer, ms, Number(ms));
+			await clock.advance(Duration.millis(20));
+			drainArrivals(reader);
+			while (hooks.tryDrop(reader));
+			most = Math.max(most, hooks.fillRuns(reader));
+		}
+		// One per stretch the 100 ms budget spans, plus the one its oldest group's successor still reaches
+		// into, each held both as given up and as refused.
+		expect(most).toBeLessThanOrEqual(2 * (100 / 20 + 1));
+		reader.close();
+	} finally {
 		producer.close();
 	}
 });

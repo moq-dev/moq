@@ -43,6 +43,23 @@ pub enum Container {
 	Unknown(UnknownContainer),
 }
 
+impl Container {
+	/// A container of `kind` this build does not recognize, such as another catalog's packaging
+	/// carried through a conversion. Consumers ignore its renditions.
+	///
+	/// `kind` should not be one this build recognizes: one that is reads back as that container.
+	pub fn unknown(kind: impl Into<String>) -> Self {
+		let kind = kind.into();
+		debug_assert!(
+			!matches!(kind.as_str(), "legacy" | "cmaf" | "loc" | "raw" | "cts"),
+			"`{kind}` is a recognized container"
+		);
+		let mut fields = serde_json::Map::new();
+		fields.insert("kind".to_string(), serde_json::Value::String(kind));
+		Self::Unknown(UnknownContainer(fields))
+	}
+}
+
 /// The raw JSON of a container whose `kind` is not recognized.
 ///
 /// Kept intact so a relay or transcoder that reparses and republishes a catalog round-trips
@@ -181,6 +198,19 @@ mod tests {
 		assert_eq!(unknown.fields().len(), 3);
 
 		assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+	}
+
+	#[test]
+	fn unknown_constructor_roundtrips() {
+		let container = Container::unknown("eventtimeline");
+		let Container::Unknown(unknown) = &container else {
+			panic!("expected unknown: {container:?}");
+		};
+		assert_eq!(unknown.kind(), "eventtimeline");
+
+		let json = serde_json::to_string(&container).unwrap();
+		assert_eq!(json, r#"{"kind":"eventtimeline"}"#);
+		assert_eq!(serde_json::from_str::<Container>(&json).unwrap(), container);
 	}
 
 	#[test]

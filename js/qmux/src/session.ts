@@ -21,6 +21,7 @@ import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
 import {
 	openWebSocketStream,
+	type Socket,
 	type WebSocketLike,
 	WebSocketStream,
 	type WebSocketStreamLike,
@@ -455,7 +456,9 @@ export interface SendStream extends WritableStream<Uint8Array> {
 
 /** A bidirectional stream whose send half is a {@link SendStream}. */
 export interface BidirectionalStream {
+	/** The receive half. */
 	readonly readable: ReceiveStream;
+	/** The send half. */
 	readonly writable: SendStream;
 }
 
@@ -550,7 +553,7 @@ const CLOSE_TIMEOUT = Duration.secs(3);
  *
  * A `WebSocketStream` (native or ponyfill) already has the shape; a plain
  * `WebSocket` gets wrapped, which takes ownership of its event handlers. */
-function toWebSocketStream(socket: WebSocketLike | WebSocketStreamLike, highWaterMark: number): WebSocketStreamLike {
+function toWebSocketStream(socket: Socket | WebSocketStreamLike, highWaterMark: number): WebSocketStreamLike {
 	return "opened" in socket ? socket : WebSocketStream.adopt(socket, { highWaterMark });
 }
 
@@ -647,7 +650,7 @@ export function resolveSubprotocols(
  * completing the handshake with no supported subprotocol is refused.
  *
  * @example
- * ```js
+ * ```ts
  * const protocol = selectSubprotocol(req.headers.get("sec-websocket-protocol"), {
  *   protocols: ["moq-transport-18"],
  *   versions: { "moq-transport-18": null },
@@ -849,7 +852,7 @@ export class Session {
 	 * subprotocol was chosen when you created it, so `options.protocols` and
 	 * `options.versions` are ignored. See {@link Session.accept} for the server role.
 	 */
-	constructor(source: string | URL | WebSocketLike | WebSocketStreamLike, options?: SessionOptions) {
+	constructor(source: string | URL | WebSocket | WebSocketLike | WebSocketStreamLike, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
 			throw new Error("not allowed to use WebSocket; requireUnreliable is true");
 		}
@@ -909,7 +912,7 @@ export class Session {
 						protocols: subprotocols,
 						highWaterMark: this.#sendBufferSize,
 					})
-				: toWebSocketStream(source as WebSocketLike | WebSocketStreamLike, this.#sendBufferSize),
+				: toWebSocketStream(source as Socket | WebSocketStreamLike, this.#sendBufferSize),
 		);
 	}
 
@@ -929,14 +932,14 @@ export class Session {
 	 * frame limit. The session refuses a larger message, but only once it is buffered.
 	 *
 	 * @example
-	 * ```js
+	 * ```ts
 	 * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
 	 * const session = Session.accept(socket, { protocol, config });
 	 * handle(session); // Return the upgrade response before waiting for session.ready.
 	 * return response;
 	 * ```
 	 */
-	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
 		const session = new Session(socket, options);
 		// Applied after construction, which is safe because both transports settle
 		// `opened` asynchronously: #startSession, every stream id, and every inbound
@@ -2081,9 +2084,13 @@ export class Session {
 		return "reliable-only" as const;
 	}
 
-	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is required by the W3C dictionary. */
+	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is always empty: no datagram stats are reported, but the W3C dictionary requires it. */
 	async getStats() {
-		return { datagrams: {}, ...this.#creditStats.snapshot() };
+		return {
+			/** Always empty: no datagram stats are reported, but the W3C dictionary requires it. */
+			datagrams: {},
+			...this.#creditStats.snapshot(),
+		};
 	}
 }
 

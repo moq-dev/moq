@@ -296,9 +296,150 @@ new='export class Producer {
 }'
 check break js "a narrowed parameter type"
 
+old='export class Element {
+	close(): void;
+	readonly connection: Connection;
+}'
+new='export class Element {
+	close(): void;
+	get connection(): Connection;
+	set connection(value: Connection | undefined);
+}'
+check additions js "a readonly property made a getter with a setter"
+
+new='export class Element {
+	close(): void;
+	get connection(): Connection | undefined;
+	set connection(value: Connection | undefined);
+}'
+check break js "a readonly property made a getter of a wider type"
+
+new='export class Element {
+	close(): void;
+	set connection(value: Connection | undefined);
+}'
+check break js "a readonly property made write-only"
+
+old='export interface Element {
+	connection: Connection;
+}'
+new='export interface Element {
+	get connection(): Connection;
+}'
+check break js "a mutable property made a getter"
+
+old='export class Element {
+	close(): void;
+	readonly connection: Connection;
+}'
+new='export class Element {
+	close(): void;
+}'
+check break js "a readonly property removed"
+
+old='export class Element {
+	static readonly connection: Connection;
+}'
+new='export class Element {
+	static get connection(): Connection;
+}'
+check break js "a static readonly property made a getter"
+
 old='export function decode(bytes: Uint8Array): Frame;'
 new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
 check additions js "an optional parameter appended to a function"
+
+old='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+new='export class Session {
+	constructor(source: URL | WebSocket | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check additions js "a member added to a constructor and a static method parameter union"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions, signal?: AbortSignal): Session;
+	close(): void;
+}'
+check additions js "a parameter union widened beside an appended optional parameter"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check break js "a member removed from a parameter union"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(stream: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check break js "a parameter union widened under a new name"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session | undefined;
+	close(): void;
+}'
+check break js "a member added to a return type union"
+
+old='export function decode(bytes: Uint8Array): Frame;'
+new='export function decode(bytes: ArrayBuffer | Uint8Array): Frame;'
+check additions js "a member added to a function parameter union"
+
+old='export class Track {
+	subscribe(handler: (frame: Frame) => void): void;
+}'
+new='export class Track {
+	subscribe(handler: (frame: Frame | Group) => void): void;
+}'
+check break js "a member added to a callback parameter union"
+
+old='export class Effect {
+	run(fn: (effect: Effect) => void): void;
+}'
+new='export class Effect {
+	run(fn: (effect: Effect) => void | Promise<void>): void;
+}'
+check break js "a member added to a callback return union"
+
+old='export class Effect {
+	run(fn: ((effect: Effect) => void) | Promise<void>): void;
+}'
+new='export class Effect {
+	run(fn: ((effect: Effect) => void) | Promise<void> | Signal<void>): void;
+}'
+check additions js "a member added beside a parenthesized callback"
+
+old='export interface Sink {
+	write(chunk: Uint8Array): void;
+}'
+new='export interface Sink {
+	write(chunk: string | Uint8Array): void;
+}'
+check break js "a member added to an interface method parameter union"
+
+old='export type Sink = {
+	write(chunk: Uint8Array): void;
+};'
+new='export type Sink = {
+	write(chunk: string | Uint8Array): void;
+};'
+check break js "a member added to an object type method parameter union"
+
+old='export abstract class Sink {
+	abstract write(chunk: Uint8Array): void;
+}'
+new='export abstract class Sink {
+	abstract write(chunk: string | Uint8Array): void;
+}'
+check break js "a member added to an abstract method parameter union"
 
 old='struct moq_origin_config {
 	bool hidden;

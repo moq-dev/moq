@@ -542,6 +542,21 @@ impl Remix {
 		})
 	}
 
+	/// A mix from channels feeding `input`'s speakers, in that order, into `output`,
+	/// for a codec whose channel arrangement no [`Layout`] names.
+	pub(crate) fn from_speakers(input: &[Speaker], output: Layout) -> Result<Self, Error> {
+		let to = output.speakers().ok_or_else(|| {
+			Error::Unsupported(format!(
+				"cannot mix {input:?} into {output:?} without speaker positions"
+			))
+		})?;
+		Ok(Self {
+			inputs: input.len(),
+			outputs: to.len(),
+			weights: weights(input, to),
+		})
+	}
+
 	/// Mix whole interleaved input frames into `output`, which holds as many
 	/// frames. Never allocates, so the audio thread can call it.
 	pub(crate) fn apply(&self, input: &[f32], output: &mut [f32]) {

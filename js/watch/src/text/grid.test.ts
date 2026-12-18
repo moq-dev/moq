@@ -22,11 +22,19 @@ class Node {
 	}
 }
 
+// Every node the stub document made, so a test reads back what the grid built.
+const created: Node[] = [];
 const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
 beforeAll(() => {
 	Object.defineProperty(globalThis, "document", {
 		configurable: true,
-		value: { createElement: (tag: string) => new Node(tag) },
+		value: {
+			createElement: (tag: string) => {
+				const node = new Node(tag);
+				created.push(node);
+				return node;
+			},
+		},
 	});
 });
 afterAll(() => {
@@ -35,7 +43,9 @@ afterAll(() => {
 });
 
 test("lays rows out on the 608 grid and writes the text as text", () => {
-	const grid = Grid.create() as unknown as Node;
+	created.length = 0;
+	const element = Grid.create();
+	const [grid] = created;
 	expect(grid.style.gridTemplateRows).toBe("repeat(15, 1fr)");
 
 	const caption: Caption = {
@@ -50,7 +60,7 @@ test("lays rows out on the 608 grid and writes the text as text", () => {
 			},
 		],
 	};
-	Grid.fill(grid as unknown as HTMLElement, caption);
+	Grid.fill(element, caption);
 
 	const [row] = grid.children;
 	expect(grid.children.length).toBe(1);
@@ -64,6 +74,6 @@ test("lays rows out on the 608 grid and writes the text as text", () => {
 	expect(row.children[1].style.fontStyle).toBe("italic");
 	expect(row.children[1].style.textDecoration).toBe("underline");
 
-	Grid.fill(grid as unknown as HTMLElement, { rows: [] });
+	Grid.fill(element, { rows: [] });
 	expect(grid.children).toEqual([]);
 });

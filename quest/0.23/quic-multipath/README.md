@@ -129,11 +129,11 @@ and an outside review of both):
   extension stays outside routes, and forward error correction's place is
   for its own quest (rejected: a chain adding a route per landed
   extension; one route per combination).
-- **Negotiated, one path open.** ✅ the many-path route, with its own
-  measured budget: 8% per packet and 8% per handshake over the paired
-  one-path row at a limit of one path (decided 2026-12-09 on
-  [the many-path route](https://github.com/moq-dev/moq/pull/11208);
-  rejected: 6% per packet and per handshake), and three fixes to PR 9897: one connection ID per
+- **Negotiated, one path open.** ✅ the many-path route, its rows counted
+  against the merge-base like every other row (decided 2026-12-17 by the
+  maintainer, removing the fixed budgets set on
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208) and
+  later PRs; rejected: keeping a fixed budget over the one-path row), and three fixes to PR 9897: one connection ID per
   unopened path, topped up when the path opens; no heap allocation per reset
   token; and the route taken at authenticated handshake completion
   on both sides, never on the server's first packet (rejected: holding
@@ -184,8 +184,8 @@ What that means for a deployment:
 Every child of this epic that changes kuic follows the Performance rule in
 `rs/kuic/AGENTS.md`, with the procedure in
 [the kuic-perf epic](/quest/0.22.0/kuic-perf/README.md). A connection that
-negotiated multipath is compared at the head against the one-path rows, on
-its own budget. In addition:
+negotiated multipath is counted against the merge-base like every other
+row. In addition:
 
 - **Real crypto.** A PR that touches packet protection or the TLS provider
   also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
@@ -281,8 +281,7 @@ Decided 2026-12-09 (maintainer, through the coordinator session after
 outside advice from gemini-4-neon, on
 [moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)), each
 recorded with its rejected alternatives in the piece that builds it: the
-many-path route decodes PATH_ACK_RECEIVE_TIMESTAMPS and proposes the
-negotiated budget from its own counts (measure first); failover and the
+many-path route decodes PATH_ACK_RECEIVE_TIMESTAMPS; failover and the
 public API publishes PR 9897's path API with one `path::Error`,
 `Open::new`, and the other changes listed there, and adds `Transmit::local`
 with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
@@ -299,9 +298,8 @@ answers first, then a live one, then available over backup, keeping the
 current path within the best tier and picking a new one by smoothed RTT
 (rejected: strict RTT order, keeping the incumbent only on exact ties);
 keeps no path ID spare, so `open_path` returns `Limit` with every slot held
-(rejected: reserving a slot); and holds its new row with two paths open,
-one an idle backup, to the same 8% per-packet budget against its one-path
-row (rejected: measure first).
+(rejected: reserving a slot); and counts a new row with two paths open,
+one an idle backup.
 
 The remaining children, in merge order (their `Required` links say what
 waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208),

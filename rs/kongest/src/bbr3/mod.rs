@@ -449,7 +449,8 @@ pub(crate) struct Bbr3 {
     /// entering ProbeRTT, where competing BBR flows converge.
     probe_rtt_skip_app_limited: bool,
     /// Set once loss or CE signalled congestion since BBR.min_rtt_stamp last moved, holding the
-    /// lowest RTT sample since the latest signal. Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
+    /// lowest RTT sample since the latest signal. While set, it rules out duplicate probe fill.
+    /// Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
     /// denies a skip: the flow shares a full queue whose delay only ProbeRTT re-measures, and
     /// beside a loss-based flow, skipping would hold BBR.min_rtt below the queue that flow keeps
     /// and yield to it. Persistent loss with a queue thus never postpones ProbeRTT.
@@ -1969,7 +1970,13 @@ impl Bbr3 {
             BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill,
             _ => false,
         };
-        if !probing || self.min_rtt == Duration::from_secs(u64::MAX) {
+        // A competing flow can inflate even the minimum RTT, making a full queue
+        // look like spare inflight capacity. After loss or CE, leave probing to
+        // real traffic until the min RTT filter restarts or the loss is undone.
+        if !probing
+            || self.min_rtt == Duration::from_secs(u64::MAX)
+            || self.probe_rtt_congested.is_some()
+        {
             return None;
         }
         let bw = self.bw.min(self.aged_bw());

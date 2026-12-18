@@ -11,7 +11,7 @@ Run the ordinary Rust tests with `just rs test -p kixel-net --lib`. To isolate t
 models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots)'`.
 The three larger, ignored meshes run in `just test route-sweep`.
 These are bounded checks of the Rust machines. The unbounded route algebra
-has a [separate proof](../moq-net/verify/route-algebra/README.md).
+has a [separate proof](verify/route-algebra/README.md).
 
 - `multicast_search` explores all orders of FIFO delivery, per-router flush
   and reader timeout. The initial interest exchange travels with the flush.

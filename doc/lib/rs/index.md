@@ -59,6 +59,7 @@ missing required CPU feature before starting transport cryptography.
 | [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
 | [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
+| [kixel-net](https://docs.rs/kixel-net) | Media-agnostic networking primitives (paths, identities, grants, GOAWAY), the poll transport traits, and the sans-IO path-vector router that `moq-net` builds on. |
 | [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://docs.rs/moq-rtsp), [moq-webrtc](https://docs.rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
 | [moq-ffi](https://docs.rs/moq-ffi), [libmoq](/lib/c/) | The UniFFI core behind the language bindings, and the C ABI. |
 | [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The relay and the `moq` command. You can also [embed the relay](/bin/relay/#embed). |

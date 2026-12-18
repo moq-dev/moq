@@ -31,7 +31,7 @@ Cause, from AOSP `media/codec2/components/avc/C2SoftAvcEnc.cpp`: an end-of-strea
 it set, so every later work item is encoded as the last one. Only a new codec instance
 recovers. Hardware encoders are expected to resume after a flush, as the NDK documents.
 
-Test: extend `encodes_a_keyframe_with_parameter_sets_inline` (or add a sibling) to encode one
+Test: extend `keyframe_carries_parameter_sets` or `encodes_again_after_a_flush` in `rs/moq-android-test/src/video.rs` (or add a sibling there) to encode one
 frame, flush, then encode one more frame with a cut and flush, asserting each group opens with a
 keyframe carrying its parameter sets. It fails on the emulator today.
 

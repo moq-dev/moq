@@ -42,6 +42,13 @@ resource URL tears a session down per the RFC. Each WHIP session publishes
 under a fresh [identity](/concept/moq-lite#publisher-identities), so a publisher that
 reconnects while its stale session lingers replaces it at once.
 
+FFmpeg's `whip` muxer (FFmpeg 8 and newer) publishes to `import webrtc --listen` too:
+
+```bash
+ffmpeg -re -i input.mp4 -c:v libx264 -profile:v baseline -bf 0 -c:a libopus -ar 48000 \
+  -f whip http://host:8080/<broadcast>
+```
+
 An export stays on the publisher it started with. A replacement publisher never
 reaches its session, so timestamps and codec state never reset mid-session.
 Once the original publisher leaves, the session ends with an error, and the

@@ -43,6 +43,9 @@ struct Context {
 	/// [`Sources::named`]).
 	named: bool,
 	window: Duration,
+	/// The catalog every include is read from, else the one its name picks (see
+	/// [`Config::catalog_format`](super::Config::catalog_format)).
+	catalog_format: Option<moq_mux::catalog::CatalogFormat>,
 	/// The root's grid, which an include's renditions are numbered on too.
 	grid: super::Grid,
 	spawner: driver::Spawner,
@@ -92,7 +95,13 @@ impl Drop for Identity {
 }
 
 impl Producer {
-	pub fn new(sources: Sources, window: Duration, grid: super::Grid, spawner: driver::Spawner) -> Self {
+	pub fn new(
+		sources: Sources,
+		window: Duration,
+		grid: super::Grid,
+		catalog_format: Option<moq_mux::catalog::CatalogFormat>,
+		spawner: driver::Spawner,
+	) -> Self {
 		Self {
 			state: kio::Producer::default(),
 			context: Context {
@@ -100,6 +109,7 @@ impl Producer {
 				named: sources.named,
 				window,
 				grid,
+				catalog_format,
 				spawner,
 				root: kio::Producer::default(),
 			},
@@ -293,6 +303,7 @@ impl Context {
 		let id = identity.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone());
+		let format = super::catalog_format(self.catalog_format, &broadcast);
 		let owner = self.spawner.lead(super::WatchCatalog::new(
 			source,
 			broadcast,
@@ -301,6 +312,7 @@ impl Context {
 				root: self.root.consume(),
 				grid: self.grid.clone(),
 			},
+			format,
 			None,
 		));
 		Current::Online(Arc::new(Identity {
@@ -387,6 +399,7 @@ mod tests {
 			},
 			Duration::from_secs(16),
 			super::super::Grid::new(None),
+			None,
 			spawner,
 		);
 		include.clear();
@@ -432,6 +445,7 @@ mod tests {
 			},
 			Duration::from_secs(16),
 			super::super::Grid::new(None),
+			None,
 			spawner,
 		);
 		include.sync(&source, &catalog);

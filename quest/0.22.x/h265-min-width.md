@@ -16,13 +16,11 @@ AMD's VCN 5 (radeonsi, Mesa `si_get.c`) does not encode H.265 narrower than
 384. moq-video has no software H.265 encoder, so on an AMD-only host an
 H.265 encode below that fails to open.
 
-moq-transcode cannot hit this yet: its `Config` has no output codec, and
-`catalog::rung_entry` (`rs/moq-transcode/src/catalog.rs`) and `Rung::encode`
-(`rs/moq-transcode/src/rung.rs`) leave `encode::Config` at its H.264
-default. Adding an H.265 output to the ladder is out of this quest's scope.
-Whoever adds it applies the probe's minimum per rung (the default 240p rung
-is 320 wide for a 4:3 source), and a failed rung probe must fail only that
-rung: today `Pipeline::new` propagates it and aborts the whole transcode.
+moq-transcode can now hit this through `Rung::codec` (an H.265 rung). A rung
+whose probe fails is left out of the ladder, and only a ladder whose every
+probe fails aborts the transcode (`Pipeline::resolve` in
+`rs/moq-transcode/src/pipeline.rs`), as an H.265-only ladder on an AMD-only host
+would. Learning the minimum there is a follow-up outside this quest.
 
 Decided 2026-11-06 (maintainer, /quest-unblock): ✅ an S quest in m3. Not
 chosen: folding it into the radeonsi quest (since completed), or dropping it.

@@ -5,8 +5,10 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {
-	// Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
-	// so construct an enabled screen source during a user gesture or start it later with a live input.
+	/**
+	 * Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
+	 * so construct an enabled screen source during a user gesture or start it later with a live input.
+	 */
 	enabled: Getter<boolean>;
 };
 
@@ -20,9 +22,9 @@ export interface ScreenProps extends Inputs<ScreenInput> {
 
 /** Signals the screen capture derives. */
 export type ScreenOutput = {
-	// The share's phase.
+	/** The share's phase. */
 	state: Getter<State>;
-	// The captured surface while live, otherwise undefined.
+	/** The captured surface while live, otherwise undefined. */
 	source: Getter<Media | undefined>;
 };
 

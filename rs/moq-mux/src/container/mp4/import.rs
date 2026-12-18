@@ -1156,6 +1156,34 @@ mod tests {
 		}
 	}
 
+	/// The audio `mdhd` language publishes as a BCP-47 tag, as `import fmp4` publishes it.
+	#[tokio::test(start_paused = true)]
+	async fn audio_publishes_its_mdhd_language() {
+		// Patch each track's packed ISO 639-2 language in place (ISO/IEC 14496-12 8.4.2), so the
+		// chunk offsets hold.
+		let mut data = include_bytes!("test_data/faststart.mp4").to_vec();
+		let ger = b"ger".iter().fold(0u16, |packed, c| packed << 5 | u16::from(c - 0x60));
+		let boxes: Vec<_> = data
+			.windows(4)
+			.enumerate()
+			.filter(|(_, w)| *w == b"mdhd")
+			.map(|(at, _)| at)
+			.collect();
+		assert!(!boxes.is_empty());
+		for at in boxes {
+			// After the type: version and flags, then two times, timescale and duration, 32 or 64 bits.
+			let language = at + 4 + 4 + if data[at + 4] == 1 { 28 } else { 16 };
+			data[language..language + 2].copy_from_slice(&ger.to_be_bytes());
+		}
+
+		let (mut import, catalog, _consumer) = import();
+		import.decode(&data).unwrap();
+		let snapshot = catalog.snapshot();
+		let audio = snapshot.audio.renditions.values().next().expect("the audio rendition");
+		assert_eq!(audio.lang.as_deref(), Some("de"));
+		let _finished = import.finish().unwrap();
+	}
+
 	/// With the `moov` last, nothing publishes until it arrives.
 	#[tokio::test(start_paused = true)]
 	async fn a_moov_last_file_holds_its_media_until_the_moov() {

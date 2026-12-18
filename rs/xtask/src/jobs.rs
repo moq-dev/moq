@@ -91,11 +91,7 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");
-				lint(
-					r#"paths=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
-mapfile -t manifests <<<"$paths"
-cargo sort --check --no-format . "${manifests[@]}""#,
-				);
+				lint("bash sh/rs/sort.sh --check");
 				lint(
 					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
 				);

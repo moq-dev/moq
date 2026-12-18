@@ -26,4 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Evaluate and adopt rusty_aac and oxideav-ac3 in moq-audio for Linux audio transcoding](/quest/0.22.x/transcode-broadcast/pure-rust-aac-ac3.md) - software AAC decoding evaluation
+- [Pure-Rust AAC in moq-audio for Linux audio transcoding](/quest/0.22.x/transcode-broadcast/pure-rust-aac-ac3.md) - software AAC decoding

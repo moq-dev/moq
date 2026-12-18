@@ -1510,7 +1510,10 @@ impl Cursor {
 		if probe && self.filter.refused.is_none() {
 			// From where the reader reads next: an ordered one asks nothing below what it took.
 			let from = self.next_key.max(self.floor());
-			self.probe(from, false, waiter);
+			// A window its last sync moved may miss more: this poll goes again to judge it.
+			if self.probe(from, false, waiter).1 {
+				waiter.waker().wake_by_ref();
+			}
 		}
 		// The window settled, or a fill was asked or answered, on this poll's waiter rather
 		// than the one the group read parked on: that read, and every gate it nests in, reads
@@ -2229,7 +2232,7 @@ impl Cursor {
 		self.filter.proven = proven;
 		let (key, taken, rank) = best?;
 		let consumer = match taken {
-			Taken::Owed | Taken::Filled => state.data.lookup.get(&key)?.serving().consume(),
+			Taken::Owed | Taken::Filled => state.data.lookup.get(&key)?.serving().peek(),
 			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
 		};
 		Some((consumer, taken, rank))
@@ -2375,7 +2378,7 @@ impl Cursor {
 			.into_iter()
 			.flatten()
 			.min_by_key(|group| group.start)
-			.map(|group| group.consume());
+			.map(|group| group.peek());
 		let head = self
 			.heads
 			.as_ref()
@@ -2614,6 +2617,10 @@ impl Cursor {
 				let Some(owed) = self.unanswered(state, run) else {
 					continue;
 				};
+				// Parked first, so a successor's first frame, which wakes only landing waiters,
+				// judges it again. As a held group: never cached, it may lie below the oldest
+				// group cached, where landing waiters are forgotten.
+				state.cache.wakes().watch_held(owed, waiter);
 				if state.poll_drifted(owed, &drift.edge.servable, budget, None, waiter) {
 					continue;
 				}
@@ -2718,6 +2725,8 @@ impl Cursor {
 			return;
 		};
 		let state = self.state.read();
+		// Parked first, as for an owed group: a successor's first frame wakes only landing waiters.
+		let _ = state.cache.wakes().watch_landing(key, waiter);
 		state.poll_drifted(key, &drift.edge.servable, drift.budget.at(key), None, waiter);
 	}
 
@@ -2775,7 +2784,7 @@ impl Cursor {
 	fn hand_out_with(&mut self, key: u64, ordered: bool, logical: Option<(&mut Delivered, FoldTerms<'_>)>) {
 		if ordered {
 			self.record.skipped.forget(0..key + 1);
-			self.record.delivered.forget_below(key);
+			self.record.delivered.pass_below(key);
 		}
 		self.record.delivered.insert(key);
 		let mut delivered = std::mem::take(&mut self.record.delivered);
@@ -2956,6 +2965,8 @@ impl Cursor {
 	/// A group missing its head reads it as [`Error::Lagged`], which a route copy recovers
 	/// from another.
 	pub(super) fn deliver(&self, group: group::Consumer) -> group::Consumer {
+		// Peeked, so held only now: see [`group::Handle::peek`].
+		group.hold();
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
 			reading: Reading::new(self.state.clone(), self.cache.clone()),
@@ -3141,11 +3152,13 @@ impl Cursor {
 
 	/// Ask fills for what this cursor misses from `from`, and take in what they answered,
 	/// parking `waiter` on the fills still out. Whatever it gives up goes to the drop cursor.
+	/// Returns whether its last sync moved the window, which the misses it judged predate: the
+	/// read probes again rather than walk a window it never asked fills for.
 	///
 	/// A live reader that takes each group as it arrives never misses one, so most probes
 	/// find nothing to ask and hold no fill: those skip the fills, the subscription, and
 	/// the answers entirely, paying only for the judgement that the new groups arrived.
-	fn probe(&mut self, from: u64, reoffer: bool, waiter: &kio::Waiter) -> Drift {
+	pub(super) fn probe(&mut self, from: u64, reoffer: bool, waiter: &kio::Waiter) -> (Drift, bool) {
 		let _ = self.subscription.poll_ref(waiter, |_| Poll::<()>::Pending);
 		self.let_go_kept_out();
 		let mut given_up = Vec::new();
@@ -3224,12 +3237,11 @@ impl Cursor {
 				DropCursor::give_up(&mut self.record, run, hole);
 			}
 		}
-		// A refusal taken in may move a time end walking history past it, widening what
-		// is missed: the read goes again to ask for it.
-		if !self.filter.window.is_settled() && self.sync() {
-			waiter.waker().wake_by_ref();
-		}
-		drift
+		// A refusal taken in may move a time end walking history past it, or the track's end
+		// landing meanwhile place a waiting join, widening what is missed: the read probes again
+		// to ask for it.
+		let moved = !self.filter.window.is_settled() && self.sync();
+		(drift, moved)
 	}
 
 	/// Judge again what this cursor's misses gave up as stale that `drift` no longer settles,
@@ -3328,7 +3340,7 @@ impl Cursor {
 		let Some(taken) = arrival else {
 			return self.advance_key(group);
 		};
-		self.advance_arrival(group.start, taken);
+		self.advance_arrival(&group, taken);
 		self.record.skipped.remove(group.start);
 		// Taking is the cache access a peek is not.
 		group.cache_refresh();
@@ -3345,10 +3357,13 @@ impl Cursor {
 
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
 			let revision = self.filter.revision;
-			let mut drift = self.probe(self.floor(), true, waiter);
+			let (mut drift, moved) = self.probe(self.floor(), true, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));
+			}
+			if moved {
+				continue;
 			}
 			// Or answered, moving the window over groups the walk passed while it read nothing,
 			// which nothing wakes it for once the window settles.
@@ -3392,7 +3407,7 @@ impl Cursor {
 			// A newest-first read settles stale gaps before handing out anything newer.
 			if held && order == Order::Descending {
 				while let Some((group, taken, Some(stale))) = self.pick_arrival(Order::Ascending, &drift, true) {
-					self.advance_arrival(group.start, taken);
+					self.advance_arrival(&group, taken);
 					self.write_off_stale(group.start, group.content(), &drift, stale);
 				}
 			}
@@ -3405,7 +3420,7 @@ impl Cursor {
 			};
 			if let Some((consumer, taken, rank)) = ranked {
 				if self.lacks_head(&consumer) {
-					self.advance_arrival(consumer.start, taken);
+					self.advance_arrival(&consumer, taken);
 					self.ask_head(consumer.start, waiter);
 					continue;
 				}
@@ -3477,12 +3492,12 @@ impl Cursor {
 			// Drop a group the drift budget has given up on and keep scanning, so one
 			// poll walks a whole backlog off rather than handing it out group by group.
 			if let Some(stale) = stale {
-				self.advance_arrival(consumer.start, taken);
+				self.advance_arrival(&consumer, taken);
 				self.write_off_stale(consumer.start, consumer.content(), &drift, stale);
 				continue;
 			}
 			if self.lacks_head(&consumer) {
-				self.advance_arrival(consumer.start, taken);
+				self.advance_arrival(&consumer, taken);
 				self.ask_head(consumer.start, waiter);
 				continue;
 			}
@@ -3527,8 +3542,8 @@ impl Cursor {
 			return None;
 		}
 		let consumer = match taken {
-			Taken::Owed => owed?.consume(),
-			Taken::Filled => filled?.consume(),
+			Taken::Owed => owed?.peek(),
+			Taken::Filled => filled?.peek(),
 			Taken::Head => head?,
 		};
 		Some((consumer, taken, stale))
@@ -3621,7 +3636,11 @@ impl Cursor {
 
 	/// Move the arrival read past a group it read: out of the owed spans, the fills
 	/// answered, or the heads asked.
-	pub(super) fn advance_arrival(&mut self, key: u64, taken: Taken) {
+	pub(super) fn advance_arrival(&mut self, group: &group::Consumer, taken: Taken) {
+		// Committed past, handed out or not: this read no longer owes it, so pacing waits only
+		// on the readers still holding it. See [`group::Handle::peek`].
+		group.hold();
+		let key = group.start;
 		match taken {
 			Taken::Owed => self.filter.owed.remove(key..=key),
 			Taken::Filled => {
@@ -3811,7 +3830,7 @@ impl Cursor {
 	pub(super) fn pass_end(&mut self, end: u64) {
 		self.commit_seek_stale(end);
 		self.skip_ordered(end);
-		self.record.delivered.forget_below(end);
+		self.record.delivered.pass_below(end);
 	}
 
 	/// Let go of the heads asked below `next`, which an ordered read never goes back for:
@@ -3835,10 +3854,13 @@ impl Cursor {
 			let floor = next.max(self.floor());
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
 			let revision = self.filter.revision;
-			let mut drift = self.probe(floor, false, waiter);
+			let (mut drift, moved) = self.probe(floor, false, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));
+			}
+			if moved {
+				continue;
 			}
 			// An answer the probe took in placed a span under its own range's budget, which the
 			// walk judges its groups by, not the one the window had before.
@@ -3955,7 +3977,8 @@ impl Cursor {
 			{
 				return Poll::Pending;
 			}
-			let group = producer.consume();
+			// Held only once handed out: a check below may park and drop it first.
+			let group = producer.peek();
 
 			// The first group to arrive places a live join, which may land above it, and a
 			// later one may settle where a time end falls.
@@ -4052,6 +4075,7 @@ impl Cursor {
 						Some(head) => head.clone(),
 						// Given up: past it, as past any group no fill can serve.
 						None if self.misses.as_ref().is_some_and(|misses| misses.gone(key).is_some()) => {
+							group.hold();
 							floor = key.saturating_add(1);
 							continue;
 						}

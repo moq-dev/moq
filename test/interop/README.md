@@ -463,8 +463,10 @@ bugs and real Firefox transport negotiation still require manual evidence.
 
 Nightly runs Firefox in both roles against Chromium. Reproduce the publisher run
 with `just test media --media-publisher firefox --media-engines chromium`.
-Firefox captures the pattern with `canvas.captureStream()` and starts with
-VP9 because its AVC encoder can buffer dozens of frames in realtime mode.
+Firefox captures the pattern with `canvas.captureStream()`. Both publishers use
+`@moq/publish`'s default codec selection, which skips Firefox's AVC encoders (High
+and Main reorder; Baseline buffers dozens of frames in realtime mode) for VP8, so
+the rename case resizes that VP8 track first and then renames it onto VP9.
 Chromium takes frames directly from the canvas to avoid leaking an in-flight
 processor frame on teardown. Its camera case covers the window processor.
 
@@ -521,10 +523,11 @@ Each run covers, against a real local relay:
   within 1.5s of the fixture's painted frame within 2s, both bounds about twice
   the worst seen in looped runs under CPU load. A rejoin and a reattach cross
   the same demand gap, so they must reach live the same way.
-- **codec identity and coded-size changes** - switching from AVC or VP9 to VP8 keeps the
+- **codec identity and coded-size changes** - switching codecs (onto VP8, or from
+  VP8 onto VP9 when the publisher's default is already VP8, as on Firefox) keeps the
   broadcast and rendition ID while moving to a fresh track. Playback must keep
-  advancing and in sync through the change. A VP8 resize doubles the presented
-  dimensions on the same track. The pixels carry a source generation, so old
+  advancing and in sync through the change. A VP8 resize, run before the
+  switch when the default is VP8, doubles the presented dimensions on the same track. The pixels carry a source generation, so old
   pictures cannot reappear after the new generation starts presenting.
 - **audio format changes** - the fixture moves its capture from 48 kHz to 24 kHz,
   then from mono to stereo. Each change re-mints the audio rendition's track; the

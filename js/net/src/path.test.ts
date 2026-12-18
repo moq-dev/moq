@@ -320,6 +320,32 @@ test("normalizeRelative refuses empty segments", () => {
 	}
 });
 
+// Replays `rs/kixel-net/fixtures/relative-path.json`, which kixel-net's `Relative::new` replays
+// too, so Rust and JS agree on normalization and raw MAX_BYTES bounds.
+const relativeCases = (await Bun.file(
+	new URL("../../../rs/kixel-net/fixtures/relative-path.json", import.meta.url),
+).json()) as {
+	name: string;
+	raw: string;
+	normalized: string | null;
+}[];
+
+test("normalizeRelative matches Rust parity fixtures", () => {
+	for (const { name, raw, normalized } of relativeCases) {
+		if (normalized === null) {
+			expect(() => Path.normalizeRelative(raw), name).toThrow();
+		} else {
+			expect(Path.normalizeRelative(raw), name).toBe(asRel(normalized));
+		}
+	}
+});
+
+test("relative returns undefined when the reference exceeds MAX_BYTES", () => {
+	const base = Path.from("a/b/c");
+	const target = Path.from("z".repeat(Path.MAX_BYTES));
+	expect(Path.relative(target, base)).toBeUndefined();
+});
+
 test("parts splits a path into its components", () => {
 	expect(Path.parts(Path.from(""))).toEqual([]);
 	expect(Path.parts(Path.from("foo"))).toEqual(["foo"]);

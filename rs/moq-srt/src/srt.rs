@@ -85,6 +85,8 @@ pub(crate) struct Connection {
 	send: mpsc::Sender<(Instant, Bytes)>,
 	received: mpsc::Receiver<(Instant, Bytes)>,
 	statistics: watch::Receiver<SocketStatistics>,
+	/// Ends the connection at once instead of draining it; see [`abort`](Self::abort).
+	abort: oneshot::Sender<()>,
 }
 
 impl Connection {
@@ -101,6 +103,7 @@ impl Connection {
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
 		let (report, statistics) = watch::channel(SocketStatistics::default());
+		let (abort, aborted) = oneshot::channel();
 		let task = Task {
 			connection: DuplexConnection::new(connection),
 			clock,
@@ -111,6 +114,7 @@ impl Connection {
 			outgoing,
 			released,
 			report,
+			aborted,
 		};
 		tokio::spawn(async move {
 			let (held, released) = task.run().await;
@@ -125,7 +129,15 @@ impl Connection {
 			send,
 			received,
 			statistics,
+			abort,
 		}
+	}
+
+	/// Shut the connection down now: send the peer a shutdown, stop reading what it sends, and
+	/// report the final statistics, rather than waiting, as dropping does, for a peer that may
+	/// never stop sending.
+	pub fn abort(self) {
+		let _ = self.abort.send(());
 	}
 
 	/// What the handshake settled on, including each direction's TSBPD latency.
@@ -259,20 +271,6 @@ async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> Receiv
 	Ok((packet, from))
 }
 
-/// The reason a handshake refusal carries: SRT puts it in the handshake type field, a big-endian
-/// `i32` 36 bytes in (16 of header, then version, encryption and extension, sequence number,
-/// MSS, and flow window), which kodecs-srt doesn't expose on its packets.
-fn refusal(packet: &Packet) -> Option<RejectReason> {
-	let mut bytes = Vec::new();
-	packet.serialize(&mut bytes);
-	// A handshake is control type 0.
-	if bytes.get(..2)? != [0x80, 0] {
-		return None;
-	}
-	let shake = i32::from_be_bytes(bytes.get(36..40)?.try_into().ok()?);
-	RejectReason::try_from(shake).ok()
-}
-
 /// The task behind a [`Connection`].
 struct Task {
 	connection: DuplexConnection,
@@ -286,6 +284,8 @@ struct Task {
 	outgoing: mpsc::Receiver<(Instant, Bytes)>,
 	released: mpsc::Sender<(Instant, Bytes)>,
 	report: watch::Sender<SocketStatistics>,
+	/// Fires when the handle aborts, or fails once the handle is gone without aborting.
+	aborted: oneshot::Receiver<()>,
 }
 
 impl Task {
@@ -300,6 +300,7 @@ impl Task {
 		let mut sending = true;
 		// A payload TSBPD released, waiting for room in `released`.
 		let mut held = None;
+		let mut abort = false;
 		loop {
 			let now = self.clock.now();
 			if self.connection.should_close(now) {
@@ -341,11 +342,30 @@ impl Task {
 					let data = data.map(|(at, payload)| (self.clock.to_srt(at), payload));
 					self.connection.handle_data_input(self.clock.now(), data);
 				}
+				aborted = &mut self.aborted, if !self.aborted.is_terminated() => {
+					if aborted.is_ok() {
+						abort = true;
+					}
+				}
+			}
+			if abort {
+				self.abort().await;
+				break;
 			}
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
 		(held, self.released)
+	}
+
+	/// Send the peer a shutdown and stop. kodecs-srt has no public abort, and its idle timeout
+	/// is the public way to queue a shutdown and stop taking the peer's packets.
+	async fn abort(&mut self) {
+		let now = self.clock.now();
+		self.connection.on_peer_idle_timeout(now);
+		while let Some(packet) = self.connection.next_packet(now) {
+			let _ = self.socket.send(&mut self.buffer, &packet, self.local).await;
+		}
 	}
 }
 
@@ -460,7 +480,7 @@ impl Listener {
 		let (responses_tx, responses) = mpsc::unbounded_channel();
 		let clock = Clock::start();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(clock.now(), local_addr, settings),
+			listener: MultiplexListener::new(clock.now(), local_addr, settings, &mut rand::rng()),
 			clock,
 			socket,
 			requests: requests_tx,
@@ -533,17 +553,11 @@ impl ListenerTask {
 						}
 					}
 				}
-				Action::RejectConnection(session, packet) => {
-					let reason = packet.as_ref().and_then(|(packet, _)| refusal(packet));
-					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session)
-						&& let Some(reason) = reason
-					{
+				Action::RejectConnection(session, reason, packet) => {
+					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(Err(reason));
 					}
-					match packet {
-						Some(packet) => self.socket.send(&mut out, &packet, local).await.map_err(drop),
-						None => Ok(()),
-					}
+					self.socket.send(&mut out, &packet, local).await.map_err(drop)
 				}
 				Action::OpenConnection(session, opened) => {
 					let (packet, connection) = *opened;
@@ -683,7 +697,7 @@ async fn handshake(
 	let local = socket.local_addr()?;
 	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 	let clock = Clock::start();
-	let connect = Connect::new(remote, local.ip(), settings, stream_id);
+	let connect = Connect::new(remote, local.ip(), settings, stream_id, &mut rand::rng());
 
 	let ipv6 = local.is_ipv6();
 	let sender = Socket::Udp(socket.clone(), ipv6);
@@ -718,7 +732,7 @@ async fn handshake(
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(TICK);
-					let _ = sender.send(&mut out, &conclusion.retransmit(), None).await;
+					let _ = sender.send(&mut out, &conclusion.retransmit(clock.now()), None).await;
 				}
 				packet = receive(socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
 					ConclusionStep::Connected(connection) => return Ok(connection),

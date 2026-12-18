@@ -247,6 +247,30 @@ test("preserves delay through decode and encode", () => {
 	expect(wireTracks[0].delay).toBe(200);
 });
 
+test("preserves maxGroupDuration through decode and encode", () => {
+	for (const maxGroupDuration of [0, 2000, 2000.5, Number.MAX_SAFE_INTEGER]) {
+		const catalog = decode(
+			encodeJson({
+				version: "draft-01",
+				tracks: [{ name: "video0", packaging: "loc", role: "video", codec: "avc1.640028", maxGroupDuration }],
+			}),
+		);
+		expect(catalog.tracks[0].maxGroupDuration).toBe(maxGroupDuration);
+
+		const wireTracks = decodeJson(encode(catalog)).tracks as { maxGroupDuration?: number }[];
+		expect(wireTracks[0].maxGroupDuration).toBe(maxGroupDuration);
+	}
+});
+
+test("rejects an out-of-range maxGroupDuration", () => {
+	for (const maxGroupDuration of [-1, Number.MAX_SAFE_INTEGER + 1, 1e300, "2000", null]) {
+		const track = { name: "video0", packaging: "loc", codec: "avc1.640028", maxGroupDuration };
+		expect(() => decode(encodeJson({ version: "draft-01", tracks: [track] }))).toThrow();
+		// biome-ignore lint/suspicious/noExplicitAny: deliberately malformed input
+		expect(() => encode({ tracks: [track as any] })).toThrow();
+	}
+});
+
 test("rejects a negative delay", () => {
 	const raw = encodeJson({
 		version: "draft-01",

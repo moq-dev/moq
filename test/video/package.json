@@ -21,6 +21,6 @@
 		"hls.js": "1.7.5",
 		"playwright": "1.64.1",
 		"typescript": "7.1.1-rc",
-		"vite": "^8.4.1"
+		"vite": "^8.4.3"
 	}
 }

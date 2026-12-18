@@ -545,8 +545,8 @@ impl Server {
 			if self.inner.config.named && !named(&broadcast) {
 				return Err(Unserved::Minted);
 			}
-			let mut subscribing =
-				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+			let format = crate::export::catalog_format(self.inner.config.export.catalog_format, &broadcast);
+			let mut subscribing = moq_mux::catalog::Subscribing::<()>::new(&broadcast, format);
 			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
 			match answer {
 				Ok(Ok(catalog)) => break Some(crate::export::InitialCatalog::Ready(Box::new(catalog))),

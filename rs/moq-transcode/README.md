@@ -58,7 +58,7 @@ moq_transcode::run(source, route.broadcast().clone(), config).await?;
 Rung sizes measure the coded frame's short side: a 1080x1920 source produces
 720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
 upscale. A same-size rung must undercut a known source bitrate or convert
-interlaced video to progressive video.
+interlaced video to progressive video, unless it is a codec fallback (below).
 
 `Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
@@ -78,10 +78,43 @@ config.ladder = moq_transcode::Ladder::new([
 ```
 
 It ranks them by bitrate, lowest first, so every rung above the lowest has a next lower
-rendition. A ladder with no such ranking is an error rather than a guess: two
-rungs sharing a bitrate have no lower one, and a rung that costs more without
+rendition in its codec. A ladder with no such ranking is an error rather than a guess: two
+rungs in one codec sharing a bitrate have no lower one, and a rung that costs more without
 having a larger short side means bitrate and resolution disagree about which rendition is
 below which. Filtering against the source drops rungs but never reorders them.
+
+A rung can set `codec` (H.264 by default, or H.265) and `max_framerate`:
+
+```rust
+let mut compat = moq_transcode::Rung::new(1080, moq_net::bandwidth::Rate::from_bps(8_000_000));
+compat.codec = Some(moq_video::encode::Codec::H264);
+let mut low = moq_transcode::Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000));
+low.max_framerate = Some(moq_video::FrameRate::new(30, 1)?);
+config.ladder = moq_transcode::Ladder::new([compat, low])?;
+```
+
+Setting `codec` on any rung makes the ladder codec-aware: every rung in a codec
+other than the source's, rungs with no codec included for H.264, is a fallback
+for players that can't decode the source. Fallbacks skip the bitrate rules, so an H.264
+rung can sit at an HEVC source's size and cost more, and they share one
+`preference` tier below the source. A ladder that sets no codec, like the
+default, keeps all its rungs in the source's tier and under its bitrate. A source
+faster than `max_framerate` is divided by the smallest whole number that fits
+(60 to 30, 50 to 25 fps): the rung keeps one in that many source frames at its
+source timestamp, live and fetched alike. Each group opens on its keyframe, then
+keeps every n-th frame in step with the source frame grid, placed by its distance
+from the first frame the rung encoded, the keyframe standing in for the next grid
+frame when it falls between two. So the rate holds across groups of any length
+that span at least that many frames. A source whose longest group
+(`sync.interval`, across every track) is shorter leaves the rung out, retiring it at once if it was
+serving, and every `active` handle for it, a renamed one included, then reports
+no frame rate. Shorter video groups under a longer interval, such as one audio
+sets, still run above the cap. Frames are counted, not timed, so a source delivering below its
+advertised rate is divided again. A capped rung waits for a source that
+advertises its frame rate (zero means unknown), and retires at once if the
+source's rate changes out from under it. Rungs
+are named past the IDs the derivative passes the source through under: a source
+rendition called `video/720p` puts the 720p rung at `video/720p.2`.
 
 Use `config.ladder.resolve(&catalog.video)` to preview a fresh transcode without
 subscribing or opening codecs. The plan names the source rendition and lists

@@ -224,32 +224,40 @@ export type CatalogFormat = (typeof CATALOG_FORMATS)[number];
  * another component whose output is wired in) does the writing.
  */
 export type BroadcastInput = {
-	// The read-side origin to borrow. Independent of any connection: whichever sessions feed
-	// the origin resolve the broadcast, and the handle spans their reconnects.
-	// Unset reads "connecting", like an origin with no session attached, never "offline".
+	/**
+	 * The read-side origin to borrow. Independent of any connection: whichever sessions feed
+	 * the origin resolve the broadcast, and the handle spans their reconnects.
+	 * Unset reads "connecting", like an origin with no session attached, never "offline".
+	 */
 	origin: Getter<Moq.Origin.Reader | undefined>;
 
-	// Whether to start downloading the broadcast. Defaults to true.
+	/** Whether to start downloading the broadcast. Defaults to true. */
 	enabled: Getter<boolean>;
 
-	// The broadcast name.
+	/** The broadcast name. */
 	name: Getter<Moq.Path.Valid>;
 
-	// Whether to follow the broadcast's announcements (`Origin.follow`), waiting for one before
-	// subscribing and moving to each restart. Defaults to true; pass false to request it once
-	// (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
+	/**
+	 * Whether to follow the broadcast's announcements (`Origin.follow`), waiting for one before
+	 * subscribing and moving to each restart. Defaults to true; pass false to request it once
+	 * (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
+	 */
 	follow: Getter<boolean>;
 	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
 	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 
-	// Which catalog format to use. When `undefined` (the default), the format is
-	// auto-detected from the broadcast name extension (`.hang`, `.msf`), falling
-	// back to `"hang"` if the name has no recognized extension. Set to a
-	// specific value to override auto-detection.
+	/**
+	 * Which catalog format to use. When `undefined` (the default), the format is
+	 * auto-detected from the broadcast name extension (`.hang`, `.msf`), falling
+	 * back to `"hang"` if the name has no recognized extension. Set to a
+	 * specific value to override auto-detection.
+	 */
 	catalogFormat: Getter<CatalogFormat | undefined>;
 
-	// The manual-mode catalog source. Used directly when catalogFormat is "manual";
-	// ignored otherwise. Read `output.catalog` for the effective catalog in any mode.
+	/**
+	 * The manual-mode catalog source. Used directly when catalogFormat is "manual";
+	 * ignored otherwise. Read `output.catalog` for the effective catalog in any mode.
+	 */
 	catalog: Getter<Catalog.Root | undefined>;
 
 	/**
@@ -302,21 +310,26 @@ export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "
 export type BroadcastOutput = {
 	/** Where the broadcast stands. */
 	status: Getter<Status>;
+	/** The broadcast being read, or undefined until it is. */
 	active: Getter<Moq.Broadcast.Consumer | undefined>;
 
-	// Why the broadcast or all its media were refused. A new catalog can restore media.
-	// A broadcast refusal requires a fresh request.
+	/**
+	 * Why the broadcast or all its media were refused. A new catalog can restore media.
+	 * A broadcast refusal requires a fresh request.
+	 */
 	error: Getter<Error | undefined>;
 
-	// The effective catalog: the fetched one, or a copy of input.catalog in manual mode, minus
-	// any rendition this consumer can't use (see `#runFiltered`). A rendition referencing another
-	// broadcast appears once that broadcast is announced, so this can change without a new catalog.
-	//
-	// It selects every include the catalog lists, as an HLS master does: it reads each include's
-	// catalog and lists its video, audio and text renditions alongside its own as `<include>/<id>`, with a
-	// `broadcast` reference to where the media lives, so one selection spans them all. Only the
-	// selected rendition subscribes to media. One reading media already listed, such as the source
-	// an include relists, is left out, and an include's own `include` is never expanded.
+	/**
+	 * The effective catalog: the fetched one, or a copy of input.catalog in manual mode, minus
+	 * any rendition this consumer can't use. A rendition referencing another
+	 * broadcast appears once that broadcast is announced, so this can change without a new catalog.
+	 *
+	 * It selects every include the catalog lists, as an HLS master does: it reads each include's
+	 * catalog and lists its video, audio and text renditions alongside its own as `<include>/<id>`, with a
+	 * `broadcast` reference to where the media lives, so one selection spans them all. Only the
+	 * selected rendition subscribes to media. One reading media already listed, such as the source
+	 * an include relists, is left out, and an include's own `include` is never expanded.
+	 */
 	catalog: Getter<Catalog.Root | undefined>;
 };
 

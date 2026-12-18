@@ -25,6 +25,10 @@ import { checkName } from "./util/utf8.ts";
 /** A routed recovery can skip a prefix already read from a known plain track. */
 export interface FetchOptions extends track.FetchGroupOptions {
 	frameStart?: number;
+	/** The last frame (inclusive) the caller serves, for a lite-05/06 FETCH that names one. */
+	frameEnd?: number;
+	/** Serve only a cached group, asking no fill. */
+	cached?: boolean;
 	/** Keep judging the group's Max Age through transport acknowledgement, until this aborts. */
 	drain?: AbortSignal;
 	/** Continue a delivery already held by this reader despite an untyped drop. */

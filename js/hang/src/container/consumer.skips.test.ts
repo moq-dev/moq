@@ -257,3 +257,100 @@ test("a blocking group ages out past an unstamped successor", async () => {
 		warn.mockRestore();
 	}
 });
+
+// The scenario of Rust's `a_late_tail_within_the_lag_plays_whole_and_one_late_past_the_max_is_given_up_at_it`,
+// which gives up on the wall-clock bound, checked here on the media-time bound: a layer 400 ms behind with a max of its lag plus 100 ms, 100 ms frames, and the next group starting
+// during an outage and landing first. A tail recovered within the lag plays whole, since the newest
+// content is then less than the lag past where the next group starts. A tail lost past the max is
+// given up once the newest content is the max past that start, no sooner; what of it landed late
+// before then still plays, and what lands after never does.
+test("a late tail within the lag plays whole, and one late past the max is given up at it", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const open = () => {
+		const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
+		// An unserved fill owes the groups in flight, as a session's feed would.
+		track.requests();
+		const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
+			format: new Format("data"),
+			delay: { min: Duration.millis(400), max: Duration.millis(500) },
+		});
+		return { track, consumer };
+	};
+	const write = (group: ReturnType<typeof hooks.createEmpty>, ms: number) =>
+		group.writeFrame({ payload: Varint.encode(ms * 1000), timestamp: Time.Timestamp.fromMicros(ms * 1000) });
+	const label = (read: Awaited<ReturnType<Consumer["next"]>>) =>
+		read?.kind === "frame" ? read.frame.timestamp.asMillis() : read?.kind;
+	const range = (from: number, to: number) => Array.from({ length: (to - from) / 100 + 1 }, (_, i) => from + i * 100);
+	// Group 0 up to `upto` ms, each frame read as it lands.
+	const lead = async (track: Track.Producer, consumer: Consumer, upto: number) => {
+		const group0 = hooks.createEmpty(track, 0n);
+		for (const ms of range(0, upto)) {
+			write(group0, ms);
+			expect(label(await consumer.next())).toBe(ms);
+		}
+		return group0;
+	};
+	const settled = async (read: Promise<unknown>) => {
+		let done = false;
+		void read.then(() => {
+			done = true;
+		});
+		await flush();
+		return done;
+	};
+
+	try {
+		// Recovered within the lag: group 1's first frames land before group 0's tail.
+		{
+			const { track, consumer } = open();
+			try {
+				const group0 = await lead(track, consumer, 800);
+				const group1 = hooks.createEmpty(track, 1n);
+				for (const ms of range(1000, 1200)) write(group1, ms);
+				const next = consumer.next();
+				expect(await settled(next)).toBe(false);
+				write(group0, 900);
+				group0.finish();
+				const reads = [await next];
+				for (let i = 0; i < 3; i++) reads.push(await consumer.next());
+				expect(reads.map(label)).toEqual(range(900, 1200));
+				group1.finish();
+			} finally {
+				consumer.close();
+				track.finish();
+				track.close();
+			}
+		}
+
+		// Lost past the max: frame 800 lands late, at the lag, and plays; frame 900 lands only after
+		// the newest content reached 1500 ms, the max past group 1's start, and never plays.
+		{
+			const { track, consumer } = open();
+			try {
+				const group0 = await lead(track, consumer, 700);
+				const group1 = hooks.createEmpty(track, 1n);
+				for (const ms of range(1000, 1200)) write(group1, ms);
+				write(group0, 800);
+				expect(label(await consumer.next())).toBe(800);
+				for (const ms of [1300, 1400, 1499]) write(group1, ms);
+				const next = consumer.next();
+				expect(await settled(next)).toBe(false);
+				write(group1, 1500);
+				const reads = [await next];
+				for (let i = 0; i < 7; i++) reads.push(await consumer.next());
+				expect(reads.map(label)).toEqual(["gap", ...range(1000, 1400), 1499, 1500]);
+				write(group0, 900);
+				group0.finish();
+				write(group1, 1600);
+				expect(label(await consumer.next())).toBe(1600);
+				group1.finish();
+			} finally {
+				consumer.close();
+				track.finish();
+				track.close();
+			}
+		}
+	} finally {
+		warn.mockRestore();
+	}
+});

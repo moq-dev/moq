@@ -14,17 +14,43 @@ use rustls::{
 use crate::crypto::{self, CryptoError};
 
 /// HMAC-SHA256 under a fixed key, such as the stateless reset key.
-pub(crate) struct HmacKey {
-	sha: Sha256,
-	/// At most 64 bytes, so the provider takes it as is.
-	key: Box<[u8]>,
+pub(crate) enum HmacKey {
+	/// rind's key, which hashed the padded key into its inner and outer midstates when built, so
+	/// each signature hashes two blocks rather than four.
+	Rind(rind::hmac::Key),
+	/// Another provider's HMAC, which offers no precomputed key, so it pads the key on every call.
+	Provider {
+		sha: Sha256,
+		/// At most 64 bytes, so the provider takes it as is.
+		key: Box<[u8]>,
+	},
 }
 
 impl HmacKey {
-	/// Sign with `key`, which must fit SHA-256's 64-byte block.
-	pub(crate) fn new(sha: Sha256, key: &[u8]) -> Self {
+	/// Sign with `key` on `provider`, which must fit SHA-256's 64-byte block.
+	pub(crate) fn new(provider: &CryptoProvider, sha: Sha256, key: &[u8]) -> Self {
 		debug_assert!(key.len() <= 64, "a longer key would be hashed first");
-		Self { sha, key: key.into() }
+		match runs_on_rind(provider) {
+			true => Self::Rind(rind::hmac::Key::new(&rind::hmac::HMAC_SHA256, key)),
+			false => Self::Provider { sha, key: key.into() },
+		}
+	}
+}
+
+/// Whether the SHA-256 suite [`Sha256::new`] picks from `provider` is rind's, whose HKDF is a
+/// rind static that any provider built from rind-rustls shares, however its suites were filtered.
+fn runs_on_rind(provider: &CryptoProvider) -> bool {
+	let hkdf = |provider: &CryptoProvider| {
+		provider
+			.cipher_suites
+			.iter()
+			.filter_map(|suite| suite.tls13())
+			.find(|suite| suite.common.hash_provider.algorithm() == rustls::crypto::hash::HashAlgorithm::SHA256)
+			.map(|suite| suite.hkdf_provider)
+	};
+	match (hkdf(provider), hkdf(&moq_crypto::provider::rind())) {
+		(Some(ours), Some(rind)) => std::ptr::addr_eq(ours, rind),
+		_ => false,
 	}
 }
 
@@ -36,7 +62,10 @@ const _: () = assert!(crate::RESET_TOKEN_SIZE <= SIGNATURE_LEN && SIGNATURE_LEN 
 
 impl crypto::HmacKey for HmacKey {
 	fn sign(&self, data: &[u8], out: &mut [u8]) {
-		out.copy_from_slice(&self.sha.hmac(&self.key, data));
+		match self {
+			Self::Rind(key) => out.copy_from_slice(rind::hmac::sign(key, data).as_ref()),
+			Self::Provider { sha, key } => out.copy_from_slice(&sha.hmac(key, data)),
+		}
 	}
 
 	fn signature_len(&self) -> usize {
@@ -131,15 +160,78 @@ mod tests {
 		assert!(key.open(&mut expected, b"other").is_err());
 	}
 
+	/// rind with its initial suite's HKDF wrapped, as a provider other than rind would be, that
+	/// still signs as rind does.
+	fn wrapped_rind() -> CryptoProvider {
+		use rustls::{
+			CipherSuiteCommon, Tls13CipherSuite,
+			crypto::{
+				hmac,
+				tls13::{Hkdf, OkmBlock},
+			},
+		};
+
+		struct Wrapped(&'static dyn Hkdf);
+
+		impl Hkdf for Wrapped {
+			fn extract_from_zero_ikm(&self, salt: Option<&[u8]>) -> Box<dyn HkdfExpander> {
+				self.0.extract_from_zero_ikm(salt)
+			}
+			fn extract_from_secret(&self, salt: Option<&[u8]>, secret: &[u8]) -> Box<dyn HkdfExpander> {
+				self.0.extract_from_secret(salt, secret)
+			}
+			fn expander_for_okm(&self, okm: &OkmBlock) -> Box<dyn HkdfExpander> {
+				self.0.expander_for_okm(okm)
+			}
+			fn hmac_sign(&self, key: &OkmBlock, message: &[u8]) -> hmac::Tag {
+				self.0.hmac_sign(key, message)
+			}
+		}
+
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		for suite in &mut provider.cipher_suites {
+			if suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256 {
+				let rind = suite.tls13().unwrap();
+				let wrapped = Tls13CipherSuite {
+					common: CipherSuiteCommon {
+						suite: rind.common.suite,
+						hash_provider: rind.common.hash_provider,
+						confidentiality_limit: rind.common.confidentiality_limit,
+					},
+					hkdf_provider: Box::leak(Box::new(Wrapped(rind.hkdf_provider))),
+					aead_alg: rind.aead_alg,
+					quic: rind.quic,
+				};
+				*suite = rustls::SupportedCipherSuite::Tls13(Box::leak(Box::new(wrapped)));
+			}
+		}
+		provider
+	}
+
+	/// Whichever signer a provider gets, reset tokens match rind's HMAC byte for byte, so
+	/// endpoints of two releases sharing a reset secret recognize each other's resets.
 	#[test]
 	fn hmac_matches_rind() {
 		use rind::hmac;
 
-		let sha = Sha256::new(&moq_crypto::provider::rind()).unwrap();
-		let mut out = [0; 32];
-		HmacKey::new(sha, &[6; 64]).sign(b"cid", &mut out);
-		let expected = hmac::sign(&hmac::Key::new(&hmac::HMAC_SHA256, &[6; 64]), b"cid");
-		assert_eq!(out, expected.as_ref());
+		// A fresh rind-rustls provider, as `moq_crypto::provider::provider` installs, is a
+		// distinct handle from `moq_crypto::provider::rind`.
+		let fresh = rind_rustls::default_provider();
+		let wrapped = wrapped_rind();
+		let providers: [(&CryptoProvider, bool); 3] =
+			[(&moq_crypto::provider::rind(), true), (&fresh, true), (&wrapped, false)];
+		for key in [&[6u8; 64][..], &[1; 32], &[]] {
+			let expected = hmac::Key::new(&hmac::HMAC_SHA256, key);
+			for (provider, precomputed) in providers {
+				let signer = HmacKey::new(provider, Sha256::new(provider).unwrap(), key);
+				assert_eq!(matches!(signer, HmacKey::Rind(_)), precomputed);
+				for cid in [&b"cid"[..], &[0; 20], &[]] {
+					let mut out = [0; 32];
+					signer.sign(cid, &mut out);
+					assert_eq!(out, hmac::sign(&expected, cid).as_ref());
+				}
+			}
+		}
 	}
 
 	#[test]

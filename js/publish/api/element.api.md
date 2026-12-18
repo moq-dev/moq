@@ -31,7 +31,8 @@ export default class extends HTMLElement {
 	readonly broadcast: Broadcast;
 	close(): void;
 	connectedCallback(): void;
-	readonly connection: Connection;
+	get connection(): Connection;
+	set connection(value: Connection | undefined);
 	readonly controls: {
 		announce: Signal<AnnounceMode>;
 		audio: {

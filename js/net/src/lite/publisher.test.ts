@@ -7089,6 +7089,9 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	const watching = track.demand().wanted.subscribe((value) => wanted.push(value));
 	const live: boolean[] = [];
 	const watchingLive = track.subscription.subscribe((value) => live.push(value !== undefined));
+	// The wire's aggregate, which a requested track's handler reads, leaves those fetches out too.
+	const requested: boolean[] = [];
+	const watchingRequested = hooks.requested(track).subscribe((value) => requested.push(value !== undefined));
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const serveBidi = (async () => {
 		const reader = pair.server.incomingBidirectionalStreams.getReader();
@@ -7159,11 +7162,13 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(served).toEqual([0n, 1n]);
 		expect(wanted).not.toContain(true);
 		expect(live).not.toContain(true);
+		expect(requested).not.toContain(true);
 
 		// 2) Group 2, past the newest, waits for live production, and asks for it.
 		const past = fetch(2n, 2n);
 		for (let i = 0; i < 5; i++) await yieldNow();
 		expect(track.demand().wanted.peek()).toBe(true);
+		expect(hooks.requested(track).peek()).toBeDefined();
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
 		// The group stream can still be in flight once its subscribe stream ends.
@@ -7172,6 +7177,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	} finally {
 		watching();
 		watchingLive();
+		watchingRequested();
 		pair.client.close();
 		pair.server.close();
 		await serveBidi;

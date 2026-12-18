@@ -53,33 +53,40 @@ const DEFAULT_SAMPLE_RATE = 48_000;
 
 /** Signals the capture reads. */
 export type CaptureInput = {
-	// The track or decoded samples to pump PCM off.
+	/** The track or decoded samples to pump PCM off. */
 	source: Getter<Source | undefined>;
 
-	// Whether to hold the capture device. Defaults to true. Decoded samples ignore this: there's no device to release,
-	// and their stream is one-shot, so dropping it would mean never reading it again.
+	/**
+	 * Whether to hold the capture device. Defaults to true. Decoded samples ignore this: there's no device to release,
+	 * and their stream is one-shot, so dropping it would mean never reading it again.
+	 */
 	enabled: Getter<boolean>;
 };
 
 /** Constructor options: the wired inputs plus the live-editable format knobs. */
 export type CaptureProps = Inputs<CaptureInput> & {
-	// Seed a value or wire a Signal; also live-editable via the matching field.
+	/** The sample rate to request, in Hz. Seed a value or wire a Signal; also live-editable via the matching field. */
 	sampleRate?: number | Signal<number | undefined>;
+	/** The channel count to request. Seed a value or wire a Signal; also live-editable via the matching field. */
 	channelCount?: number | Signal<number | undefined>;
 };
 
 /** Signals the capture derives. */
 export type CaptureOutput = {
-	// The PCM to encode, replaced whenever the source changes. Subscribe for a stream of your own:
-	// several renditions share one capture, and each needs every frame rather than the newest.
+	/**
+	 * The PCM to encode, replaced whenever the source changes. Subscribe for a stream of your own:
+	 * several renditions share one capture, and each needs every frame rather than the newest.
+	 */
 	frames: Getter<Fanout<AudioFrame> | undefined>;
 
-	// The format the frames arrive in, or undefined while there's no capture.
+	/** The format the frames arrive in, or undefined while there's no capture. */
 	format: Getter<Format | undefined>;
 
-	// The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
-	// On Windows and desktop Linux, its context renders to no device where the browser supports
-	// `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
+	/**
+	 * The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
+	 * On Windows and desktop Linux, its context renders to no device where the browser supports
+	 * `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
+	 */
 	root: Getter<AudioNode | undefined>;
 };
 

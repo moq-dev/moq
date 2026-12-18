@@ -2149,7 +2149,9 @@ mod tests {
 				roots.add(cert.unwrap()).unwrap();
 			}
 		}
-		let client = rustls::ClientConfig::builder()
+		let client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
@@ -2233,7 +2235,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 		// Both clients share one session store, as a browser-like client would.
-		let base = rustls::ClientConfig::builder()
+		let base = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		let client = |alpn: &[u8]| {
@@ -2405,7 +2409,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 
-		let mut config = rustls::ClientConfig::builder()
+		let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		// The listener advertises h2 first, and this speaks HTTP/1.1 by hand.
@@ -2667,7 +2673,9 @@ mod tests {
 		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
 			roots.add(cert.unwrap()).unwrap();
 		}
-		let mut client = rustls::ClientConfig::builder()
+		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		client.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -2750,7 +2758,9 @@ mod tests {
 		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
 			roots.add(cert.unwrap()).unwrap();
 		}
-		let mut client = rustls::ClientConfig::builder()
+		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		client.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -2790,7 +2800,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 		let connector = |alpn: &[&[u8]]| {
-			let mut config = rustls::ClientConfig::builder()
+			let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+				.with_safe_default_protocol_versions()
+				.unwrap()
 				.with_root_certificates(roots.clone())
 				.with_no_client_auth();
 			config.alpn_protocols = alpn.iter().map(|alpn| alpn.to_vec()).collect();
@@ -3432,7 +3444,9 @@ mod tests {
 					for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 						roots.add(cert.unwrap()).unwrap();
 					}
-					let mut config = rustls::ClientConfig::builder()
+					let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+						.with_safe_default_protocol_versions()
+						.unwrap()
 						.with_root_certificates(roots)
 						.with_no_client_auth();
 					config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -3565,7 +3579,9 @@ mod tests {
 			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 				roots.add(cert.unwrap()).unwrap();
 			}
-			let mut client = rustls::ClientConfig::builder()
+			let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+				.with_safe_default_protocol_versions()
+				.unwrap()
 				.with_root_certificates(roots)
 				.with_no_client_auth();
 			client.alpn_protocols = vec![b"h2".to_vec()];

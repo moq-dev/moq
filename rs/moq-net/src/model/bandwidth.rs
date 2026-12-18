@@ -447,7 +447,7 @@ impl Divider {
 			registry.generation += 1;
 			registry.reserved += u128::from(max.as_bps());
 			registry.entries.insert(id, Entry { demand, priority, max });
-			(id, registry.grants.clone())
+			(id, registry.grants.get_or_insert_default().clone())
 		};
 
 		Ok(Claim {
@@ -1014,8 +1014,9 @@ struct Registry {
 	/// Bumped whenever an entry is added, moved or removed, so a [`Plan`] knows the
 	/// entries it divided are still the registry's.
 	generation: u64,
-	/// The division every share of this registry reads.
-	grants: Arc<Grants>,
+	/// The division every share of this registry reads, made by the first claim: a
+	/// session's registries mostly never see one.
+	grants: Option<Arc<Grants>>,
 }
 
 impl Registry {

@@ -1,27 +1,21 @@
-# [M] Remeasure TS and SRT egress order on narrow paths
+# [M] Remeasure TS and SRT egress order and switch skipping() if ascending wins
 
 ## Goal
 
-TS and SRT egress order compared oldest first against newest first on the slow
-paths of [the export order comparison](https://github.com/moq-dev/moq/pull/11871),
-now that an oldest-first backlog no longer ends the export as source clock drift
-([#12261](https://github.com/moq-dev/moq/pull/12261)). The results decide
-[#12300](https://github.com/moq-dev/moq/issues/12300).
+Remeasure MPEG-TS, MPEG-TS `--passthrough`, and SRT egress oldest-first against newest-first across the full narrow-path, outage, and short-delay matrix now that an oldest-first backlog no longer ends the export as source clock drift ([#12261](https://github.com/moq-dev/moq/pull/12261)), and switch `skipping()` to playback-budget-derived oldest-first delivery in the same PR if ascending keeps its advantage (or document why descending stays if not).
 
 ## Plan
 
-Measure TS **and** SRT egress, each oldest first and newest first, with the
-9.95 Mb/s multiplex at a 5.75 s delay, 100 ms RTT, through a 6 Mb/s FIFO of 96
-packets and an 8 Mb/s FIFO of 128 packets. Report, per cell, whether the export
-completes, seconds of the 36 s clip's video lost, and skips. `test/ts/run.sh`
-has `--rate` and `--queue` but no RTT setting (moq-shaper runs 25 ms each way),
-no SRT egress, and no switch for the delivery order that `skipping()` in
-`rs/moq-mux/src/container/ts/export.rs` sets, so add those first.
+Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12300](https://github.com/moq-dev/moq/issues/12300)): ✅ fold `#12300` into this quest to run its full narrow-path, outage, short-delay SRT, and `--passthrough` matrix and switch `skipping()` to playback-budget-derived oldest-first delivery if ascending retains its advantage, or document why descending stays (rejected: separate quest, Close for now).
 
-#12261 measured only TS at 50 ms RTT, through userspace moq-shaper with a
-192 ms queue (about 96 and 128 packets), one run per cell
-(`test/ts/run.sh --hrd --duration 36 --rate {6,8}000000 --queue 192ms --delay 5.75s`).
-Seconds of the 36 s of source video missing from the capture:
+Measurement matrix (both oldest-first and newest-first):
+- Repeat [#11871](https://github.com/moq-dev/moq/pull/11871)'s narrow paths with the 9.95 Mb/s multiplex at 100 ms RTT: 6 Mb/s FIFO (96 packets) and 8 Mb/s FIFO (128 packets) at 5.75 s delay, plus 11.71 s delay at 8 Mb/s.
+- Measure the 9–14 s outage at 2 s, 5.75 s, and 11.71 s delays.
+- Cover short-delay SRT (~1 s) and `--passthrough` (which uses the same `skipping()`).
+- Report per cell: startup loss, later video loss (seconds of the 36 s clip), skips, and failures separately.
+- `test/ts/run.sh` currently has `--rate` and `--queue` (moq-shaper runs 25 ms each way) but no RTT setting, no SRT egress, and no delivery-order switch for `skipping()` in `rs/moq-mux/src/container/ts/export.rs`, so add those first.
+
+Prior baseline from #12261 (TS only, 50 ms RTT, userspace moq-shaper 192 ms queue, one run per cell via `test/ts/run.sh --hrd --duration 36 --rate {6,8}000000 --queue 192ms --delay 5.75s`, seconds of the 36 s clip missing):
 
 | Order | 6 Mb/s | 8 Mb/s |
 |---|---|---|
@@ -29,9 +23,15 @@ Seconds of the 36 s of source video missing from the capture:
 | oldest first, before #12261 | 13.0 s | failed: `-171879.4 ppm off ours` |
 | oldest first, with #12261 (head 1b0808a) | 13.0 s | 2.0 s |
 
-The newest-first capture starts 6 s later (8.48 s against 2.48 s), since
-newest first strands the joined group.
+Newest-first started 6 s later (8.48 s vs 2.48 s) because it strands the joined group.
 
-## Related
+Switch if ascending keeps its advantage:
+- Derive delivery order from the effective playback budget in `rs/moq-mux/src/container/source.rs` instead of the explicit override in `delivery` (`skipping()` in `rs/moq-mux/src/container/ts/export.rs`).
+- Keep zero-delay descending, live-edge joins, replay bounds, and resume cursors intact, and update the subscription assertions in `rs/moq-mux/src/container/ts/export_test.rs`.
+- If descending wins on part of the matrix, keep descending and record the full table and rationale in the PR and code comment.
 
-- [#12300](https://github.com/moq-dev/moq/issues/12300) - switches TS and SRT to oldest first once this and its other paths are measured
+Public API: none. Wire: none.
+
+## Closes
+
+- [#12300](https://github.com/moq-dev/moq/issues/12300)

@@ -361,6 +361,11 @@ async function fetchGroup(
 	meta = false,
 ): Promise<GroupConsumer> {
 	options.signal?.throwIfAborted();
+	// A cache-only read of a group nobody holds is a miss now, before a subscription asks upstream.
+	if (options.cached) {
+		const producer = lookup(state, name, meta && state.meta);
+		if (!producer || !hooks.producerHoldsGroup(producer, key)) throw new NotFound(`group ${key}`);
+	}
 	const range: track.Range = { start: key, end: key };
 	if (options.priority !== undefined) range.priority = options.priority;
 	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
@@ -369,10 +374,10 @@ async function fetchGroup(
 		// Judged in this turn when the track is known, so a cached group is taken before anything
 		// else can change it. A track requested on demand opens its handler once accepted, so its
 		// miss is judged then.
-		let asked = hooks.askFetch(subscriber, key);
+		let asked = hooks.askFetch(subscriber, key, options.cached);
 		if (asked === "pending") {
 			await untilAborted(subscriber.info(), options.signal);
-			asked = hooks.askFetch(subscriber, key);
+			asked = hooks.askFetch(subscriber, key, options.cached);
 		}
 		if (asked !== true) throw new NotFound(`group ${key}`);
 		for (;;) {
@@ -589,7 +594,14 @@ export class Producer {
 		return trackOf(name, this);
 	}
 
-	/** End the broadcast for good: serve no new tracks. Idempotent. */
+	/**
+	 * Take the broadcast offline for good: serve no new tracks. Idempotent.
+	 *
+	 * This ends no content: a broadcast has no finished state. To end it cleanly,
+	 * {@link track.Producer.finish | finish} each track first, so its readers drain to its end; a
+	 * track closed without an end aborts for its readers instead. Tracks already handed out carry
+	 * on until their producers close them.
+	 */
 	close(): void {
 		closeState(this.#state);
 	}

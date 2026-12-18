@@ -38,7 +38,12 @@ export class SendCreditStats {
 		this.#since = undefined;
 	}
 
-	snapshot(): { creditStalls?: number; creditStalled?: Duration } {
+	snapshot(): {
+		/** How many times sending stalled on the peer's MAX_DATA. */
+		creditStalls?: number;
+		/** How long sending has stalled in total, including an ongoing wait. */
+		creditStalled?: Duration;
+	} {
 		return {
 			creditStalls: this.#count,
 			creditStalled: this.#since ? this.#total.add(now().since(this.#since)) : this.#total,

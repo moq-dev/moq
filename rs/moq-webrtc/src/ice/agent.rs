@@ -112,6 +112,9 @@ pub struct Agent {
 	/// Whether the UDP socket needs IPv4 destinations mapped.
 	socket_v6: bool,
 	driver: Driver<Event>,
+	/// The peer's ICE password, to complete its answers to checks that leave out
+	/// XOR-MAPPED-ADDRESS (see [`super::answer`]).
+	peer_password: Option<String>,
 }
 
 /// The part of the drive loop that needs neither an Rtc nor a socket.
@@ -303,6 +306,7 @@ impl Agent {
 			driver: Driver::new(now, socket.sender.route.is_some()),
 			socket,
 			socket_v6,
+			peer_password: None,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
 		// it a side that hears no checks, such as one facing an ICE-lite peer, would never
@@ -313,6 +317,12 @@ impl Agent {
 			agent.driver.fail(Error::rtc(err));
 		}
 		Ok(agent)
+	}
+
+	/// Accept the peer's answers that leave out XOR-MAPPED-ADDRESS, once signed with
+	/// `password`, its ICE password from signaling.
+	pub fn set_peer_password(&mut self, password: Option<String>) {
+		self.peer_password = password;
 	}
 
 	/// The connection being driven, read only.
@@ -521,6 +531,7 @@ impl Agent {
 			src,
 			dst_ip,
 			signed,
+			copy,
 		} = packet;
 		let data = data.as_slice();
 		// ICE can learn peer-reflexive candidates from incoming connectivity checks.
@@ -530,6 +541,7 @@ impl Agent {
 		// On a reused address the previous session can still send an encrypted
 		// ACK. Until a Hello selects the version, dimpl cannot decrypt a DTLS
 		// 1.3 unified record (RFC 9147 §4.1) and mistakes it for the first response.
+		// Remove once dimpl's auto mode discards such records during version selection.
 		if matches!(data.first(), Some(32..=63)) && self.rtc.direct_api().dtls_protocol_version().is_none() {
 			return;
 		}
@@ -541,6 +553,10 @@ impl Agent {
 			.copied()
 			.find(|addr| Some(addr.ip()) == reached)
 			.unwrap_or_else(|| pick_local(&self.socket.locals, src));
+		// Count the bytes that arrived, not the answer rebuilt from them.
+		let received = data.len();
+		let completed = self.complete(data, local);
+		let data = completed.as_deref().unwrap_or(data);
 		// Anything can arrive on a public socket, so a datagram that is not STUN,
 		// DTLS, or RTP is noise, not a failure.
 		let Ok(receive) = Receive::new(Protocol::Udp, src, local, data) else {
@@ -566,8 +582,8 @@ impl Agent {
 			},
 			_ => true,
 		};
-		if ours {
-			self.socket.received(data.len());
+		if ours && !copy {
+			self.socket.received(received);
 		}
 		if learn && let (Some(route), Some(ip)) = (&mut self.socket.sender.route, dst_ip) {
 			route.learn(src, local, ip);
@@ -578,6 +594,18 @@ impl Agent {
 		if let Err(err) = result {
 			self.driver.fail(Error::rtc(err));
 		}
+	}
+
+	/// The answer str0m needs to a check, rebuilt from one the peer signed without
+	/// XOR-MAPPED-ADDRESS. It names the candidate the answer reached, where the check
+	/// left from, so str0m learns no peer-reflexive candidate from it.
+	fn complete(&self, data: &[u8], local: SocketAddr) -> Option<Vec<u8>> {
+		let password = self.peer_password.as_deref()?;
+		let answer = super::answer::Unmapped::parse(data)?;
+		let hmac = rind_str0m::default_provider().sha1_hmac_provider;
+		answer
+			.verify(password, hmac)
+			.then(|| answer.complete(local, password, hmac))
 	}
 }
 

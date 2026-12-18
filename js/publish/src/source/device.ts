@@ -2,8 +2,10 @@ import { Derived, type Dispose, Effect, type Getter, getter, type Inputs, type R
 
 /** Signals the device list reads. */
 export type DeviceInput = {
-	// Whether to discover devices. Defaults to true. When false the device and permission listeners
-	// are removed and the outputs keep their last values.
+	/**
+	 * Whether to discover devices. Defaults to true. When false the device and permission listeners
+	 * are removed and the outputs keep their last values.
+	 */
 	enabled: Getter<boolean>;
 };
 
@@ -15,17 +17,21 @@ export interface DeviceProps extends Inputs<DeviceInput> {
 
 /** Signals the device list derives. */
 export type DeviceOutput = {
-	// The enumerated devices, or undefined when their identities are unavailable.
-	// An empty inventory can be reported before capture permission is granted.
+	/**
+	 * The enumerated devices, or undefined when their identities are unavailable.
+	 * An empty inventory can be reported before capture permission is granted.
+	 */
 	available: Getter<MediaDeviceInfo[] | undefined>;
-	// The device the platform names as its default, or undefined when it names none.
-	// Informational only: it never pins a capture.
+	/**
+	 * The device the platform names as its default, or undefined when it names none.
+	 * Informational only: it never pins a capture.
+	 */
 	default: Getter<string | undefined>;
-	// The device to pin the next capture to, or undefined to let the browser choose.
+	/** The device to pin the next capture to, or undefined to let the browser choose. */
 	requested: Getter<string | undefined>;
-	// The device backing the live capture, as reported by the owner via capture().
+	/** The device backing the live capture, as reported by the owner via capture(). */
 	active: Getter<string | undefined>;
-	// Whether capture permission has been established.
+	/** Whether capture permission has been established. */
 	permission: Getter<boolean>;
 };
 

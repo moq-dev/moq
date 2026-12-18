@@ -26,6 +26,10 @@ async = ["kio/async", "kio/runtime"]
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
 _fuzz = ["async", "kio/sim"]
 
+# `identity::wire` constructors, private to MoQ wire sessions (moq-net). Off by default
+# and left out of docs.rs.
+_wire = []
+
 # Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
 test-support = []
 

@@ -593,7 +593,7 @@ Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 
 Fixed in this triage's PR:
 - `Nightly (JS audit)`: `ws` below 8.23.0 (GHSA-37g9-w4hg-h9qr, high), pinned exactly by miniflare (even its newest beta) under wrangler in all eight Bun projects, plus the root's minimatch, glob, and terser advisories. Each project now overrides `ws@8`, the root's minimatch and glob overrides start past their advisories, and terser updated within its range.
-- `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large subscribe configs now run in two legs of their own, `SubscribeDedupThree` alone since its CI time is only estimated.
+- `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large configs ran in two separate legs until [the Rust subscription checks](https://github.com/moq-dev/moq/pull/12197) replaced them.
 - Release FFI's Kotlin publish ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905) called it without `secrets: inherit`), which kept `moq-ffi` 0.4.29 off maven.moq.dev and failed Smoke's Kotlin cells. Decided (maintainer): ✅ republish 0.4.29 now (rejected: Kotlin only; skipping 0.4.29): `release-kt-ffi.yml` dispatched on `release` with `tag=moq-ffi-v0.4.29`, and the 0.4.29 run's Go bindings job, which hung 50 minutes in `cargo install uniffi-bindgen-go` with no log, re-run. The `release` port landed as [moq-dev/moq#10393](https://github.com/moq-dev/moq/pull/10393).
 
 New children (outside m0, by the questline's routing):
@@ -845,7 +845,7 @@ Owned elsewhere:
   design until [sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) land; `quic_sim::one_relay` was
   added to [moq-dev/moq#12052](https://github.com/moq-dev/moq/issues/12052).
 - `Tests (rs quic-sim)`: `competing_cubic`, [moq-dev/moq#12060](https://github.com/moq-dev/moq/issues/12060) and
-  [its quest](/quest/0/kuic-probe-competing-cubic.md).
+  its quest.
 - `x11 / SHM and GetImage`: the unfulfilled `large_enum_variant` expectation on `PipelinedState`, changed to `allow`
   by [moq-dev/moq#12254](https://github.com/moq-dev/moq/pull/12254).
 - `Media (Firefox player and publisher)`: the channel-count switch's 20.3 ms gap, added to

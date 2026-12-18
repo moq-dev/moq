@@ -46,7 +46,10 @@ export type Routed = Omit<Announce, "route"> & { route: WireRoute };
  *
  * @public
  */
-export type Event = { kind: "present" | "absent" } & Announce;
+export type Event = {
+	/** Whether a route now covers the path (`present`) or no longer does (`absent`). */
+	kind: "present" | "absent";
+} & Announce;
 
 /**
  * How the route covering a prefix changed, as {@link Routes} reports it.
@@ -60,7 +63,10 @@ export type Event = { kind: "present" | "absent" } & Announce;
  *
  * @public
  */
-export type RouteEvent = { kind: "start" | "update" | "restart" | "end" | "offline" } & Announce;
+export type RouteEvent = {
+	/** How the route covering the prefix changed, as listed above. */
+	kind: "start" | "update" | "restart" | "end" | "offline";
+} & Announce;
 
 /**
  * Coalesced changes to a route as the origin and sessions carry them, for code that forwards or

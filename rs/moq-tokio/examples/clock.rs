@@ -51,7 +51,12 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-	let config = Config::parse();
+	// Rendered through `answer` rather than the generated `parse()`, which would echo a
+	// malformed `--connect` URL whole.
+	let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+	let argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+	let config = Config::parse_from(&argv)
+		.unwrap_or_else(|err| moq_tokio::cli::answer(Config::spec(), Config::command(), &argv, err).exit());
 	config.log.init()?;
 
 	let url = config.client.target.url.clone().context("--connect is required")?;

@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use kio::clock::Wall;
 use moq_net::frame::Frame;
 use std::collections::HashSet;
@@ -291,14 +292,15 @@ async fn produce_track(
 	ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
 
 	let mut sequence = 0u64;
-	let mut previous = None;
+	let mut last_frame: Option<u64> = None;
 	loop {
 		// Keyframe: the JSON header describing this connection's rolled parameters.
 		ticker.tick().await;
-		// A group starts at its keyframe, in the track's milliseconds. Starts strictly increase,
-		// so one landing in the same millisecond as the last starts a millisecond later.
-		let start = previous.map_or(millis(), |previous: u64| millis().max(previous + 1));
-		previous = Some(start);
+		// A group starts at its keyframe, in the track's milliseconds. Starts must
+		// strictly follow the previous group's final frame timestamp, so one landing
+		// in the same millisecond starts a millisecond later.
+		let start = last_frame.map_or(millis(), |last| millis().max(last.saturating_add(1)));
+		let mut latest = start;
 		let mut header = GroupHeader {
 			connection,
 			broadcast: path,
@@ -324,20 +326,39 @@ async fn produce_track(
 			payload = serde_json::to_vec(&header)?;
 		}
 		let header = Bytes::from(payload);
-		let mut group = track.append_group(Frame::new(moq_net::Timestamp::from_millis(start)?, header.clone()))?;
+		let mut group = track
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(start)?, header.clone()))
+			.with_context(|| {
+				format!(
+					"failed to open group {sequence} at {start}ms on broadcast {path} track {}",
+					track.name()
+				)
+			})?;
 		stats.frame_sent(header.len());
 
 		// The remaining frames in the group are zeroed payload.
-		for _ in 0..rolled.group_size {
+		for frame in 1..=rolled.group_size {
 			ticker.tick().await;
-			group.write_frame(Frame::new(
-				moq_net::Timestamp::from_millis(millis().max(start))?,
-				zeros.clone(),
-			))?;
+			let at = millis().max(latest);
+			latest = at;
+			group
+				.write_frame(Frame::new(moq_net::Timestamp::from_millis(at)?, zeros.clone()))
+				.with_context(|| {
+					format!(
+						"failed to write frame {frame} at {at}ms in group {sequence} on broadcast {path} track {}",
+						track.name()
+					)
+				})?;
 			stats.frame_sent(zeros.len());
 		}
 
-		group.finish()?;
+		group.finish().with_context(|| {
+			format!(
+				"failed to finish group {sequence} on broadcast {path} track {}",
+				track.name()
+			)
+		})?;
+		last_frame = Some(latest);
 		if sequence == 0 {
 			published.establish();
 		}
@@ -897,6 +918,61 @@ mod tests {
 
 		assert!(stats.frames_sent.load(Ordering::Relaxed) >= 3);
 		task.abort();
+	}
+
+	/// A new group's keyframe must start strictly after the previous group's final frame,
+	/// not only after the previous group's start. When a high frame rate finishes group 0
+	/// and opens group 1 in the same millisecond, flooring only against group 0's start
+	/// collides with group 0's final frame and fails `append_group`.
+	#[kio::test]
+	async fn produce_next_group_starts_after_previous_group_last_frame() {
+		let stats = Arc::new(Stats::default());
+		let broadcast = broadcast::Info::new().produce();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
+		let consumer = broadcast.consume();
+
+		// 2000fps (0.5ms/frame) with 2 payload frames per group:
+		// group 0 ticks at 0.0ms (0ms), 0.5ms (0ms), 1.0ms (1ms);
+		// group 1 opens at 1.5ms (still 1ms on the millisecond clock).
+		let producer = kio::clock::sim::spawn(produce(
+			0,
+			"bench/test".into(),
+			rolled(2_000, 4, 2),
+			track,
+			Published::new(stats.clone()),
+		));
+
+		let mut sub = consumer
+			.track(TRACK)
+			.unwrap()
+			.subscribe(replay())
+			.await
+			.unwrap()
+			.ordered();
+
+		let mut prev_last_ts = None;
+		for expected_group in 0..4u64 {
+			let mut group = sub.next_group().await.unwrap().expect("group");
+			let keyframe = group.read_frame().await.unwrap().expect("keyframe");
+			if let Some(prev) = prev_last_ts {
+				assert!(
+					keyframe.timestamp > prev,
+					"group {expected_group} start ({:?}) must strictly exceed previous group's final frame ({prev:?})",
+					keyframe.timestamp,
+				);
+			}
+			let mut last_ts = keyframe.timestamp;
+			let mut count = 1;
+			while let Some(frame) = group.read_frame().await.unwrap() {
+				assert!(frame.timestamp >= last_ts);
+				last_ts = frame.timestamp;
+				count += 1;
+			}
+			assert_eq!(count, 3, "keyframe plus two payload frames");
+			prev_last_ts = Some(last_ts);
+		}
+
+		drop(producer);
 	}
 
 	/// `group_size = 0` is the documented edge case: each group is a lone keyframe.

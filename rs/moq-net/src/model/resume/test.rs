@@ -3581,6 +3581,10 @@ fn a_fronts_held_group_waits_for_a_time_start_that_may_place_at_it() {
 
 /// A front's key-order reader reports a run its copy gave up before the group above it,
 /// even when both land before the next read, exactly as a reader of the copy itself does.
+/// On a copy whose wire reports where each range starts, the upstream places the time start
+/// first. A received stale verdict that does not settle the reader is unknown to it, and with
+/// no fill to ask, the reader gives the run up itself. Mirrored by the JS "a front's ordered
+/// read reports a drop landing with the group above it", which reads an anchored copy.
 #[test]
 fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
 	// Every item a key-order reader hands out right now.
@@ -3595,36 +3599,74 @@ fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
 		items
 	}
 	let holes = [track::Hole::Drop, track::Hole::stale(HOUR), track::Hole::superseded()];
-	// The copy's own lowest group, if any, and where the read starts.
-	for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
-		for hole in &holes {
-			let case = format!("{hole:?}, {below:?} from {from}");
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = received_copy();
-			if let Some(key) = below {
-				write(&a, key);
+	for anchored in [false, true] {
+		// The copy's own lowest group, if any, and where the read starts.
+		for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
+			for hole in &holes {
+				let case = format!("anchored {anchored}, {hole:?}, {below:?} from {from}");
+				let routes = Producer::new();
+				let logical = logical(&routes);
+				let a = received_copy();
+				if anchored {
+					a.anchored();
+				}
+				if let Some(key) = below {
+					write(&a, key);
+				}
+				routes.serve(a.consume());
+				let subscription = Subscription::default()
+					.with_ranges([track::Range::groups(from..)])
+					.with_max(HOUR);
+				let front = logical.consume().subscribe(subscription.clone());
+				let mut front = front.now_or_never().unwrap().unwrap().ordered();
+				let plain = a.consume().subscribe(subscription);
+				let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
+				// The upstream places time `from` at the group below it, else at `from` itself. A
+				// copy resolving starts against what it holds places it there itself.
+				if anchored {
+					assert_eq!(read(&mut front), Vec::<String>::new(), "front: {case}");
+					assert_eq!(read(&mut plain), Vec::<String>::new(), "plain: {case}");
+					a.time_starts([(from, Some(below.unwrap_or(from)))]);
+				}
+				let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
+				assert_eq!(read(&mut front), first, "front: {case}");
+				assert_eq!(read(&mut plain), first, "plain: {case}");
+				a.give_up(from..4, hole.clone());
+				write(&a, 4);
+				let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
+				let (front, plain) = (read(&mut front), read(&mut plain));
+				assert_eq!(front, plain, "front vs plain: {case}");
+				assert_eq!(front, expected, "front: {case}");
 			}
-			routes.serve(a.consume());
-			let subscription = Subscription::default()
-				.with_ranges([track::Range::groups(from..)])
-				.with_max(HOUR);
-			let front = logical.consume().subscribe(subscription.clone());
-			let mut front = front.now_or_never().unwrap().unwrap().ordered();
-			let plain = a.consume().subscribe(subscription);
-			let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
-			// A time start at `from` places at the group below it, when the copy holds one.
-			let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
-			assert_eq!(read(&mut front), first, "front: {case}");
-			assert_eq!(read(&mut plain), first, "plain: {case}");
-			a.give_up(from..4, hole.clone());
-			write(&a, 4);
-			let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
-			let (front, plain) = (read(&mut front), read(&mut plain));
-			assert_eq!(front, plain, "front vs plain: {case}");
-			assert_eq!(front, expected, "front: {case}");
 		}
 	}
+}
+
+/// A copy whose wire reports where each range starts, holding nothing below a time start,
+/// places it only where its upstream answers: a later drop and group leave the read waiting,
+/// since the upstream may place the start below them. Mirrored by the JS "a sparse received
+/// copy waits for its upstream to place a time start".
+#[test]
+fn a_sparse_anchored_copy_waits_for_its_upstream_to_place_a_time_start() {
+	let a = received_copy();
+	a.anchored();
+	let subscription = Subscription::default()
+		.with_ranges([track::Range::groups(1..)])
+		.with_max(HOUR);
+	let ordered = a.consume().subscribe(subscription);
+	let mut ordered = ordered.now_or_never().unwrap().unwrap().ordered();
+	a.drop_groups(1..4);
+	write(&a, 4);
+	assert!(ordered.poll_next_item(&kio::Waiter::noop()).is_pending());
+	a.time_starts([(1, Some(1))]);
+	let Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) = ordered.poll_next_item(&kio::Waiter::noop()) else {
+		panic!("expected a gap");
+	};
+	assert_eq!(range, 1..4);
+	let Poll::Ready(Ok(Some(track::Item::Group(group)))) = ordered.poll_next_item(&kio::Waiter::noop()) else {
+		panic!("expected group 4");
+	};
+	assert_eq!(group.start, 4);
 }
 
 /// A front's held group with no end of its own is bounded by the next key its copies hold,
@@ -6803,7 +6845,8 @@ fn a_parked_group_wakes_when_the_route_changes() {
 	let mut reading = recv(&mut sub);
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	assert!(reading.poll_read_frame(&waiter).is_pending());
+	let first = reading.poll_read_frame(&waiter);
+	assert!(first.is_pending(), "{first:?}");
 	let b = copy();
 	routes.serve(b.consume());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
@@ -7526,7 +7569,8 @@ fn a_fetched_group_wakes_when_the_route_changes() {
 		.unwrap();
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	assert!(reading.poll_read_frame(&waiter).is_pending());
+	let first = reading.poll_read_frame(&waiter);
+	assert!(first.is_pending(), "{first:?}");
 	routes.serve(copy().consume());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
 }
@@ -9836,6 +9880,304 @@ fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 		assert_eq!(
 			reading.next_header().now_or_never().unwrap().unwrap().unwrap().size,
 			size
+		);
+	}
+}
+
+/// The reader's budget in [`ended_stall`].
+const STALL_BUDGET: Duration = Duration::from_secs(2);
+
+/// A read of group 0 stalled on the copy `b` it was fetched from, at frame 2, after the track
+/// ended cleanly: no standby is left to move it off the stall. `a`, the copy the track moved
+/// off, still has group 0 open, holding its first frame.
+struct EndedStall {
+	_sub: track::Subscriber,
+	reading: group::Consumer,
+	a: group::Producer,
+	_keep: (
+		group::Producer,
+		group::Producer,
+		track::Finished,
+		track::Producer,
+		Producer,
+		track::RouteProducer,
+	),
+}
+
+fn ended_stall() -> EndedStall {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, STALL_BUDGET);
+
+	let mut old = a.create_empty(group::Info { start: 0 }).unwrap();
+	old.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	// Group 1's header raises the switch's boundary past group 0, which `a` may still finish.
+	let header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	// The track moves to `b`, whose subscription starts past group 0, so the stalled read
+	// fetches the rest from it.
+	let b = copy();
+	let requests = b.requests();
+	routes.serve(b.consume());
+	assert!(reading.poll_read_frame(&kio::Waiter::noop()).is_pending());
+	let Poll::Ready(request) = requests.poll_requested_fill_group(&kio::Waiter::noop()) else {
+		panic!("the stalled read asked for the rest");
+	};
+	let request = request.unwrap();
+	assert_eq!(request.frame_start(), 1);
+	let mut rest = request.accept(None).unwrap().expect("a fresh group");
+	rest.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+
+	// `b` stalls on the group and the track ends past it.
+	write(&b, 1);
+	let finished = b.finish().unwrap();
+	routes.end(Ok(()));
+	assert_eq!(recv(&mut sub).start, 1);
+	EndedStall {
+		_sub: sub,
+		reading,
+		a: old,
+		_keep: (rest, header, finished, a, routes, logical),
+	}
+}
+
+/// A read stalled on an ended track's serving copy, with no standby left to move it, waits out
+/// the reader's budget and then reads on from a copy the track moved off that holds the next
+/// frame, even one still open, rather than going stale (moq-dev/moq#10339).
+#[kio::test]
+async fn an_ended_tracks_stalled_read_moves_once_its_budget_lapses() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	assert!(
+		reading.poll_read_frame(&kio::Waiter::noop()).is_pending(),
+		"within the budget"
+	);
+
+	kio::clock::sleep(STALL_BUDGET).await;
+	let Poll::Ready(frame) = reading.poll_read_frame(&kio::Waiter::noop()) else {
+		panic!("ready at the budget");
+	};
+	assert_eq!(frame.unwrap().map(|frame| frame.payload.to_vec()), Some(b"c".to_vec()));
+	// Whole, as a copy received with its GROUP_END is.
+	a.finish_at(1).unwrap();
+	assert_eq!(read(&mut reading), None);
+}
+
+/// A read waiting out the end of a group it read every frame of ends, once its budget lapses,
+/// with a copy the track moved off that ended the group whole there.
+#[kio::test]
+async fn an_ended_tracks_stalled_end_finishes_on_a_whole_copy() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.finish_at(1).unwrap();
+	assert!(
+		reading.poll_finished(&kio::Waiter::noop()).is_pending(),
+		"within the budget"
+	);
+
+	kio::clock::sleep(STALL_BUDGET).await;
+	let end = reading.poll_finished(&kio::Waiter::noop());
+	assert!(matches!(end, Poll::Ready(Ok(2))), "{end:?}");
+}
+
+/// With no copy holding more, a stalled read of an ended track still goes stale at its budget.
+#[kio::test]
+async fn an_ended_tracks_stalled_read_without_a_copy_holding_more_goes_stale() {
+	let EndedStall {
+		mut reading,
+		a: _a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	kio::clock::sleep(STALL_BUDGET).await;
+	let res = reading.poll_read_frame(&kio::Waiter::noop());
+	assert!(
+		matches!(res, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+		"{res:?}"
+	);
+}
+
+/// An end check stalled on an ended track goes stale at its budget even with a copy holding
+/// more frames, as that copy is still open: moving there would leave the check where it was.
+#[kio::test]
+async fn an_ended_tracks_stalled_end_ignores_an_open_copy() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	kio::clock::sleep(STALL_BUDGET).await;
+	let end = reading.poll_finished(&kio::Waiter::noop());
+	assert!(
+		matches!(end, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+		"{end:?}"
+	);
+}
+
+/// A publisher's own expiry check, which cannot take another copy, keeps the budget's verdict
+/// on a group stalled on an ended track, so the stream it holds is released.
+#[kio::test]
+async fn an_ended_tracks_stalled_group_still_expires_for_its_publisher() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	assert!(!reading.poll_expired(&kio::Waiter::noop()), "within the budget");
+	kio::clock::sleep(STALL_BUDGET).await;
+	assert!(reading.poll_expired(&kio::Waiter::noop()));
+}
+
+/// A front's held group whose only range is a live join never placed, once the logical
+/// track closes, ends the read from the track's own end: the group refused past it keeps
+/// the serving copy from draining, so waiting on the copy would park the read for good.
+#[test]
+#[cfg(feature = "async")]
+fn a_closed_front_ends_a_read_holding_a_group_its_join_never_placed() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let consumer = logical.consume();
+	let sub = consumer
+		.subscribe(Subscription::default().with_max(None))
+		.now_or_never()
+		.unwrap()
+		.unwrap();
+	let mut ordered = sub.ordered();
+	// Fetched, so they set no live edge, and a live join places nothing.
+	for key in [0, 2, 4] {
+		let mut group = a.create_fetched(key).unwrap();
+		group.write_frame(Frame::new(ts(key), b"x".as_ref())).unwrap();
+		group.finish().unwrap();
+	}
+	a.drop_groups(1..2);
+	let next = |ordered: &mut track::Ordered| match ordered.poll_next_item(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(track::Item::Group(group)))) => Some(format!("group {}", group.start)),
+		Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) => Some(format!("gap {range:?}")),
+		Poll::Ready(Ok(None)) => Some("end".to_string()),
+		Poll::Pending => None,
+		Poll::Ready(Err(err)) => Some(format!("error ({err})")),
+	};
+	assert_eq!(next(&mut ordered).as_deref(), Some("group 0"));
+	assert_eq!(next(&mut ordered).as_deref(), Some("gap 1..2"));
+	let join = track::Range::from(crate::track::Start::Live {
+		min: Some(Duration::from_secs(60)),
+		max: None,
+	});
+	ordered
+		.update(Subscription::default().with_ranges([join]).with_max(None))
+		.unwrap();
+	logical.finish();
+	assert!(matches!(
+		ordered.poll_next_item(&kio::Waiter::noop()),
+		Poll::Ready(Ok(None))
+	));
+	// Kept through the end, so ranges widened back over it read it ahead of group 4.
+	ordered
+		.update(
+			Subscription::default()
+				.with_ranges([track::Range::from(crate::track::Start::Oldest)])
+				.with_max(None),
+		)
+		.unwrap();
+	let mut items = Vec::new();
+	while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+		items.push(match item {
+			track::Item::Group(group) => format!("group {}", group.start),
+			track::Item::Gap { range, .. } => format!("gap {range:?}"),
+		});
+	}
+	assert_eq!(items.first().map(String::as_str), Some("group 2"), "{items:?}");
+	assert!(items.contains(&"group 4".to_string()), "{items:?}");
+}
+
+/// An arrival reader read in key order afterwards never goes back: the history its live
+/// join folded unjudged below the groups it read is passed with the first group the
+/// ordered read hands out, or the first gap it returns, so a range added later over that
+/// history, served by a replacement, offers none of it below what the read returned. A
+/// group the read holds behind its gap goes out next.
+#[test]
+#[cfg(feature = "async")]
+fn an_ordered_read_never_goes_back_over_folded_history() {
+	for held in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let latest = Subscription::default().with_ranges([track::Range::from(crate::track::Start::LATEST)]);
+		let mut sub = logical.consume().subscribe(latest).now_or_never().unwrap().unwrap();
+		write(&a, 10);
+		assert_eq!(drain(&mut sub, false), [10]);
+		write(&a, 11);
+		assert_eq!(drain(&mut sub, false), [11]);
+		assert!(sub.record().delivered.is_unjudged(5));
+		let mut ordered = sub.ordered();
+		let next = |ordered: &mut track::Ordered| match ordered.poll_next_item(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(track::Item::Group(group)))) => Some(format!("group {}", group.start)),
+			Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) => Some(format!("gap {range:?}")),
+			Poll::Pending => None,
+			other => panic!("ended: {:?}", other.map(|res| res.map(|_| ()))),
+		};
+		a.drop_groups(12..13);
+		// Group 13 is handed out of the cursor and held behind the gap below it, or the read
+		// returns the gap alone.
+		let after = match held {
+			true => {
+				write(&a, 13);
+				13
+			}
+			false => 14,
+		};
+		while next(&mut ordered).is_some_and(|item| item != "gap 12..13") {}
+
+		let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
+		routes.serve(b.consume());
+		a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		let history = track::Range {
+			start: crate::track::Start::Time(5),
+			end: Some(9),
+			..Default::default()
+		};
+		ordered
+			.update(Subscription::default().with_ranges([track::Range::from(crate::track::Start::LATEST), history]))
+			.unwrap();
+		let mut b = b.accept(crate::track::Info::timed());
+		b.received();
+		b.anchored();
+		b.start_at(11).unwrap();
+		write(&b, after);
+		write(&b, 4);
+		b.skip_groups(5..6);
+		b.drop_groups(6..7);
+		write(&b, 7);
+		let items: Vec<String> = std::iter::from_fn(|| next(&mut ordered)).collect();
+		assert_eq!(
+			items,
+			[format!("group {after}")],
+			"held={held}: nothing below what the read returned"
 		);
 	}
 }

@@ -102,7 +102,10 @@ export const Cost = {
 const brand = Symbol("incarnation");
 
 /** An opaque stream identity and epoch. Compare with `===` or use as a map key. */
-export type Incarnation = { readonly [brand]: true };
+export type Incarnation = {
+	/** Brands the type, so only an incarnation the library minted is accepted. */
+	readonly [brand]: true;
+};
 
 // Signals compare class instances by identity, but plain objects by their string keys.
 class Token implements Incarnation {

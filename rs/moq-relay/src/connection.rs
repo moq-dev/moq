@@ -1,6 +1,6 @@
 use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use futures::FutureExt as _;
 use tracing::Instrument;
@@ -176,7 +176,7 @@ impl<R: Incoming> Serving<R> {
 	fn begin(
 		self,
 	) -> (
-		Lifecycle,
+		Arc<Lifecycle>,
 		Option<tokio::runtime::Handle>,
 		Pin<Box<impl std::future::Future<Output = anyhow::Result<Supervision>>>>,
 	) {
@@ -186,12 +186,17 @@ impl<R: Incoming> Serving<R> {
 			pacer,
 		} = self;
 		let shared = request.shared().cloned();
+		let lifecycle = Arc::new(lifecycle);
 		let start = Box::pin(Self::start(request, lifecycle.clone(), pacer));
 		(lifecycle, shared, start)
 	}
 
 	/// Admit the request and answer its SETUP, returning the session's supervision.
-	async fn start(mut request: R, lifecycle: Lifecycle, pacer: Option<auth::Pacer>) -> anyhow::Result<Supervision> {
+	async fn start(
+		mut request: R,
+		lifecycle: Arc<Lifecycle>,
+		pacer: Option<auth::Pacer>,
+	) -> anyhow::Result<Supervision> {
 		// Only this relay's origin holds its identity, so a session declaring it is this
 		// relay dialing itself under a spelling its self filter missed. Every route
 		// from it would be dropped as reflected, so refuse it rather than serve it.
@@ -356,8 +361,9 @@ impl Lifecycle {
 		self
 	}
 
-	/// Start the session, then serve it on `shared` when given.
-	async fn start_then_serve<F>(self, shared: Option<tokio::runtime::Handle>, start: Pin<Box<F>>)
+	/// Start the session, then serve it on `shared` when given. The startup shares this
+	/// lifecycle, so the task holds no copy of its own for the session's whole life.
+	async fn start_then_serve<F>(self: Arc<Self>, shared: Option<tokio::runtime::Handle>, start: Pin<Box<F>>)
 	where
 		F: std::future::Future<Output = anyhow::Result<Supervision>> + ?Sized,
 	{
@@ -369,7 +375,7 @@ impl Lifecycle {
 
 	/// Supervise a started session, on `runtime` when given, then log its close there: a
 	/// worker stopped at shutdown drops its tasks, and the close line with them.
-	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
+	async fn serve(self: &Arc<Self>, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
 		match runtime {
 			Some(runtime) => {
 				let lifecycle = self.clone();
@@ -571,6 +577,8 @@ pub fn supervise(
 	// as a local, and this future lives as long as the session.
 	// The arguments above are bound when this is called, not on the first poll: any setup that
 	// can panic belongs inside the block, where the caller's isolation catches it.
+	// The drains are boxed: they run once, at the session's end, and inline they would size
+	// every session's future for them.
 	async move {
 		let reported = lease.reported();
 		let result = loop {
@@ -590,7 +598,7 @@ pub fn supervise(
 							// the grant's expiry.
 							tracing::info!("lease asks the session to reconnect; draining session");
 							let drain = serving.reconnect(&session);
-							draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect).await
+							Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect)).await
 						}
 						auth::Ended::Close(why) => {
 							tracing::info!(?why, "lease ended, closing session");
@@ -607,7 +615,7 @@ pub fn supervise(
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
-					let why = draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown).await;
+					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
 					lease.conclude(why, session_bytes(&session));
 					break Ok(());
 				}
@@ -711,7 +719,7 @@ mod tests {
 			)]
 			Ok::<_, anyhow::Error>(())
 		};
-		lifecycle
+		Arc::new(lifecycle)
 			.serve(Some(&tokio::runtime::Handle::current()), supervision.boxed())
 			.await;
 		logs.wait_for("connection closed").await;

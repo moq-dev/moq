@@ -5,15 +5,21 @@ import { countSchema, renditions } from "./section.ts";
 
 /** A complete image per group. Readers skip media types they cannot decode. */
 export const ThumbnailConfigSchema = z.object({
+	/** Another broadcast publishing this track, relative to the one serving the catalog; absent means the same broadcast. */
 	broadcast: z.optional(RelativeBroadcastSchema),
+	/** The track's name in its broadcast, when it differs from this entry's ID. Resolve it with `track`. */
 	track: z.optional(z.string()),
+	/** The image's media type, such as `image/jpeg`. */
 	mime: z.string(),
+	/** The image width in pixels. */
 	width: countSchema,
+	/** The image height in pixels. */
 	height: countSchema,
 });
 
 /** Alternative still image sizes and formats keyed by rendition ID. */
 export const ThumbnailSchema = z.object({
+	/** The thumbnail renditions, keyed by ID. */
 	renditions: renditions(ThumbnailConfigSchema),
 });
 
@@ -23,7 +29,12 @@ export type Thumbnail = z.infer<typeof ThumbnailSchema>;
 export type ThumbnailConfig = z.infer<typeof ThumbnailConfigSchema>;
 
 /** The pixel box a still is shown in. A missing side is unconstrained. */
-export type Box = { width?: number; height?: number };
+export type Box = {
+	/** The box's width in pixels. */
+	width?: number;
+	/** The box's height in pixels. */
+	height?: number;
+};
 
 /**
  * Choose the rendition of a `thumbnail` section to show in `box`, among those whose `mime` the

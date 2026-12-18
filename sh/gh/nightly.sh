@@ -2,7 +2,7 @@
 # Keep benchmark builds together while unrelated weekly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-gateways|rust-extra|rust-standalone|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-relay-burst|rust-relay-sim|rust-gateways|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
@@ -11,7 +11,7 @@ fi
 # unmeasured smoke check (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
+    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-relay-burst | rust-relay-sim | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -159,7 +159,7 @@ case "$1" in
             --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
-            --bench edges --bench standby --bench fill
+            --bench edges --bench standby --bench fill --bench rivals
         swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
@@ -179,7 +179,19 @@ case "$1" in
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
-        swole relay -p moq-relay --features test-support --bench session --bench relay_endpoints
+        RECONNECT_BURST_CLIENTS=100 swole relay -p moq-relay --features test-support \
+            --bench session --bench relay_endpoints --bench relay_reconnect_burst
+        ;;
+    # The larger reconnect-burst fleets, timed alone: a 10,000-client call takes half a minute
+    # and 4 GiB, which a paired run's samples cannot fit in the hour.
+    rust-relay-burst)
+        RECONNECT_BURST_CLIENTS=1000,10000 swole relay-burst -p moq-relay --features test-support \
+            --bench relay_reconnect_burst
+        ;;
+    # Relays on simulated QUIC, every call a whole seeded run of seconds, so it takes its own
+    # hour and times its head alone: a paired run outgrows it.
+    rust-relay-sim)
+        swole relay-sim -p moq-relay --features test-support --bench relay_sim
         ;;
     rust-gateways)
         swole hls -p moq-hls --bench hls_export

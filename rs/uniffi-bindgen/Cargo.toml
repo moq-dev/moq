@@ -23,7 +23,7 @@ cli = ["dep:uniffi"]
 [dependencies]
 # Generator-only fork of UniFFI 0.32.2. moq-ffi stays on crates.io so its
 # published package has no git dependencies.
-uniffi = { git = "https://github.com/kixelated/uniffi-rs", rev = "a9921d39b", features = ["cli"], optional = true }
+uniffi = { git = "https://github.com/kixelated/uniffi-rs", rev = "a9921d39bdd132f41f7e8764cc8ebb67dff1dd00", features = ["cli"], optional = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }

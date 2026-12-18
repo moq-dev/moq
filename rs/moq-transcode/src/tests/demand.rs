@@ -101,3 +101,42 @@ async fn retirement_waits_for_an_unclaimed_fetch() {
 	assert!(fetched.finished().await.unwrap() > 0);
 	task.abort();
 }
+
+/// A publisher may finish its media before its catalog. The live path then ends the rung
+/// with the catalog still live, and a fetch it accepted beforehand still gets its group.
+#[tokio::test]
+async fn a_media_finish_before_the_catalog_drains_a_fetch() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut source = source_catalog(320, 240);
+	let source_fetches = source._track.requests();
+	let (rung, _catalogs, task) = serve(&source).await;
+	let mut viewer = rung.subscribe(None).await.unwrap();
+	assert!(source._track.subscription_changed().await.unwrap().is_some());
+
+	let fetching = rung.fetch_group(7, None);
+	let request = source_fetches.requested_fill().await.unwrap().unwrap();
+	assert_eq!(request.start().group, 7);
+
+	// The source's last group, live, then the media track's end, the catalog left open.
+	media_group(&source._track, Open::Create(&source_fetches), frames(1, 1))
+		.finish()
+		.unwrap();
+	drop(source._track.clone().finish().unwrap());
+	let mut live = viewer.recv_group().await.unwrap().expect("the live group");
+	while live.read_frame().await.unwrap().is_some() {}
+	live.finished().await.unwrap();
+	// Let the rung act on the media's end before the source answers the fetch.
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+
+	let mut group = request.accept(7, None).unwrap().expect("a fresh group");
+	write_keyframe(&mut group);
+	group.finish().unwrap();
+	let mut fetched = fetching
+		.await
+		.expect("the media's end cancelled a fetch it had accepted");
+	while fetched.read_frame().await.unwrap().is_some() {}
+	assert!(fetched.finished().await.unwrap() > 0);
+	task.abort();
+}

@@ -14,6 +14,8 @@ pub struct Packet {
 	pub src: SocketAddr,
 	pub dst_ip: Option<IpAddr>,
 	pub signed: bool,
+	/// Another session also received this datagram and counted its bytes.
+	pub copy: bool,
 }
 
 impl Packet {
@@ -23,6 +25,7 @@ impl Packet {
 			src,
 			dst_ip: None,
 			signed: false,
+			copy: false,
 		}
 	}
 }
@@ -73,6 +76,9 @@ pub(crate) struct Sender {
 	pub(crate) udp: Arc<UdpSocket>,
 	pub(super) route: Option<crate::server::Route>,
 	meter: Option<Meter>,
+	/// DTLS ClientHello flights sent, so a test can tell a retransmit happened.
+	#[cfg(test)]
+	client_hellos: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Sender {
@@ -81,6 +87,8 @@ impl Sender {
 			udp,
 			route,
 			meter: None,
+			#[cfg(test)]
+			client_hellos: Default::default(),
 		}
 	}
 
@@ -102,6 +110,12 @@ impl Sender {
 		}
 		if let Some(meter) = &self.meter {
 			meter.totals.sent.fetch_add(data.len() as u64, Relaxed);
+		}
+		// A DTLS handshake record (type 22) whose message, after the 13-byte record
+		// header, is a ClientHello (type 1).
+		#[cfg(test)]
+		if data.first() == Some(&22) && data.get(13) == Some(&1) {
+			self.client_hellos.fetch_add(1, Relaxed);
 		}
 		Ok(())
 	}
@@ -143,6 +157,12 @@ impl Socket {
 		if let Some(meter) = &self.sender.meter {
 			meter.totals.received.fetch_add(len as u64, Relaxed);
 		}
+	}
+
+	/// The count of DTLS ClientHello flights this socket sends.
+	#[cfg(test)]
+	pub(crate) fn client_hellos(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+		self.sender.client_hellos.clone()
 	}
 
 	/// The advertised host candidates, which are never empty.

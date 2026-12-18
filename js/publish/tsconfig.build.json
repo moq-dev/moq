@@ -4,5 +4,5 @@
 	// `tsc --noEmit` still uses tsconfig.json, so tests stay type-checked.
 	"extends": "./tsconfig.json",
 	"compilerOptions": { "rootDir": "./src" },
-	"exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
+	"exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.test-util.ts"]
 }

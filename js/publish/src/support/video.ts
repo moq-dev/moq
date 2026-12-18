@@ -51,7 +51,8 @@ async function detect(codec: string, hardwareAcceleration: HardwareAcceleration)
 	}
 }
 
-// Firefox can reorder High and Main frames in software while Baseline works.
+// Each profile is probed, since one can fail where another works: Firefox's software H.264 reorders
+// High and Main frames and buffers Baseline's, so it reports none usable for realtime.
 async function supported(codecs: string[], preference: HardwareAcceleration): Promise<boolean | undefined> {
 	let unknown = false;
 	for (const codec of codecs) {

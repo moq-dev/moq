@@ -108,11 +108,8 @@ class Bounds(unittest.TestCase):
         self.assertFalse(kuic.bench_only([]))
 
 
-NEGOTIATED = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated"
 NEGOTIATED4 = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated4"
 LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
-LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
-LEASE_NEGOTIATED4 = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4[read/streams_1/packets_2]"
 LEASE_BACKUP = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"
 
 
@@ -120,82 +117,45 @@ class Negotiated(unittest.TestCase):
     def judge(self, rows):
         return {kuic.row_id(r.name): r for r in kuic.rows(report(rows), set())}
 
+    def test_a_negotiated_row_that_rose_is_reported_against_its_base(self):
+        # Far over the one-path row it once had to stay within, and still only reported
+        result = self.judge({HANDSHAKE: (1000, 950), NEGOTIATED4: (1000, 2000), LEASE_BACKUP: (1000, 1200)})
+        for name in map(kuic.row_id, (NEGOTIATED4, LEASE_BACKUP)):
+            self.assertEqual(result[name].bound, "reported")
+            self.assertFalse(result[name].miss)
+            self.assertEqual(kuic.row_verdict(result[name]), "rose")
+
+    def test_a_negotiated_row_without_a_one_path_row_counts(self):
+        result = self.judge({NEGOTIATED4: (None, 1100)})
+        self.assertEqual(result["endpoint_handshake::plaintext_negotiated4"].bound, "head only")
+        self.assertIsNone(result["endpoint_handshake::plaintext_negotiated4"].paired)
+
+    def test_a_cheaper_one_path_row_widens_the_ratio_without_a_miss(self):
+        # moq-dev/moq#12293: the one-path row fell and the negotiated row held, so the ratio rose
+        # past the old 8% budget, which read as a miss
+        counted = kuic.rows(report({LEASE: (1000, 972), LEASE_BACKUP: (1050, 1050)}), set())
+        self.assertEqual([r.moved for r in counted], [True, False])
+        self.assertFalse(any(r.miss for r in counted))
+        self.assertEqual(kuic.pct(kuic.change(counted[1].paired.head, counted[1].head)), "+8.02%")
+
     def test_one_path_names(self):
-        self.assertEqual(kuic.one_path(NEGOTIATED), HANDSHAKE)
         self.assertEqual(kuic.one_path(NEGOTIATED4), HANDSHAKE)
-        self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
-        self.assertEqual(kuic.one_path(LEASE_NEGOTIATED4), LEASE)
         self.assertEqual(kuic.one_path(LEASE_BACKUP), LEASE)
         self.assertIsNone(kuic.one_path(HANDSHAKE))
         self.assertIsNone(kuic.one_path(LEASE))
 
-    def test_the_four_path_handshake_has_its_own_budget(self):
-        # Within its own budget, over the one every other negotiated row shares
-        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1300)})
-        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
-        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1351)})
-        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
-
-    def test_a_count_exactly_at_its_budget_is_inside_it(self):
-        # 35% of this one-path count is a whole number, which a float product lands just under
-        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155803)})
-        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
-        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155804)})
-        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
-
-    def test_a_four_path_packet_row_keeps_the_per_packet_budget(self):
-        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1081)})
-        self.assertTrue(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
-        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1080)})
-        self.assertFalse(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
-
-    def test_a_row_with_a_backup_open_keeps_the_per_packet_budget(self):
-        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1081)})
-        self.assertTrue(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
-        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1080)})
-        self.assertFalse(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
-
-    def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
-        result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})
-        row = result["endpoint_handshake::plaintext_negotiated"]
-        self.assertEqual(row.paired.head, 1005)
-        self.assertEqual(row.bound, "paired (below)")
-        self.assertFalse(row.miss)
-        self.assertIsNone(result["endpoint_handshake::plaintext"].paired)
-
-    def test_a_negotiated_row_is_held_to_its_pair_not_the_merge_base(self):
-        # Ten times its base, and within the budget of its pair at the head
-        result = self.judge({LEASE: (1000, 10_000), LEASE_NEGOTIATED: (1000, 10_800)})
-        self.assertFalse(result["receive_lease_counted_negotiated[read/streams_1/packets_2]"].miss)
-
-    def test_a_negotiated_row_over_the_budget_misses(self):
-        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1081)})
-        self.assertTrue(result["endpoint_handshake::plaintext_negotiated"].miss)
-        self.assertFalse(result["endpoint_handshake::plaintext"].miss)
-
-    def test_a_negotiated_row_without_its_pair_is_refused(self):
-        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
-            self.judge({NEGOTIATED: (None, 1100)})
-        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
-            self.judge({HANDSHAKE: (1000, None), NEGOTIATED: (None, 1100)})
-
-    def test_a_removed_negotiated_row_reads_removed(self):
-        rows = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (1100, None)})
-        row = rows["endpoint_handshake::plaintext_negotiated"]
-        self.assertEqual(row.bound, "removed")
-        self.assertIsNone(row.paired)
-        self.assertFalse(row.miss)
-
-    def test_the_table_reports_each_ratio(self):
-        counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
+    def test_the_ratio_table_is_information_only(self):
+        counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED4: (1000, 2000)}), set())
+        self.assertEqual(kuic.row_id(counted[1].name), "endpoint_handshake::plaintext_negotiated4")
+        self.assertEqual(counted[1].paired, counted[0])
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
-        # The host line reads /proc/cpuinfo, which only Linux has
         with mock.patch.object(kuic, "host", return_value="host"):
             text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
-        self.assertIn(
-            "| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% | ≤ +8.00% | ok |", text
-        )
+        self.assertIn("| endpoint: endpoint_handshake::plaintext_negotiated4 | 1000 | 2000 | +100.00% |\n", text)
+        self.assertNotIn("miss", text)
 
+
+class Table(unittest.TestCase):
     def test_the_table_flags_a_row_that_rose(self):
         counted = kuic.rows(report({STREAMS: (1000, 1100)}), set())
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)

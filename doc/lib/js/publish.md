@@ -46,6 +46,15 @@ suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/publish) lists types and defaults.
 Removing the element only suspends it, so a reattached element resumes; call
 `el.close()` to release its connection and media for good.
+To share a connection the page owns, such as one whose `tokens` renew across
+redials, assign it: `el.connection = new Moq.Connection({ url, tokens })`. The
+element then publishes over it and suspends its own, never dialing, configuring,
+or closing the assigned one; `url` and `versions` keep configuring only the
+element's own. The assigned connection's `enabled` governs the element:
+disabling a shared connection suspends every element using it, releasing camera
+and microphone, and assigning an enabled one resumes the element, capture
+included. Assigning `undefined` resumes the element's own connection under its
+own `enabled`.
 A nested `<video>` gets the raw capture stream; a `<canvas>` is drawn by the
 element. `<moq-publish-support>` shows what the browser can encode.
 
@@ -63,7 +72,8 @@ busy, and the target bitrate. Its `transport` carries uptime, PROBE round-trip
 time, and any send rate and counters WebTransport supplies. The encoders'
 `out.stats` and the stats panel read the same counters, and a custom producer
 reports through its rendition's `stats` signal. The `Broadcast` takes the same
-options as `stats`, `probe`, and `echoPath` inputs.
+options as `stats`, `probe`, and `echoPath` inputs, and `broadcast.out.renditions`
+lists each registered rendition's kind, config and `stats`, read-only.
 
 `echo-path` only asks for feedback: a `<moq-watch echo="alice">` that reads the
 catalog publishes `room/viewers/alice.echo`, and `moq export echo` or a dashboard

@@ -383,6 +383,63 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		}
 	});
 
+	// The real presentation, with admission controlled: the peer withholds stream credit until the
+	// withdrawal, or admits the stream just as the token is withdrawn.
+	test.each([
+		["while its stream waits for credit", false],
+		["as its stream is admitted", true],
+	])("a token withdrawn %s never reaches the peer", async (_, admitted) => {
+		const { client, server } = await connect({ protocol });
+		const requests = server.auth.requests();
+		const setup = await requests.next();
+		if (!setup) throw new Error("missing setup token");
+		const initial = setup.accept(grant([], []));
+		const original = Stream.tryOpen;
+		let withdraw = () => {};
+		const opened: Stream[] = [];
+		const queued = Promise.withResolvers<void>();
+		const open = spyOn(Stream, "tryOpen").mockImplementation(async (quic, options) => {
+			if (!admitted) {
+				queued.resolve();
+				// No credit: the open waits in line until the presentation leaves it.
+				await new Promise((resolve) => options.signal.addEventListener("abort", resolve, { once: true }));
+				return undefined;
+			}
+			const stream = await original.call(Stream, quic, options);
+			if (stream) opened.push(stream);
+			// Withdrawn after the line handed the stream over, before the presenter resumes.
+			withdraw();
+			return stream;
+		});
+		try {
+			const waiting = client.auth.add("waiting");
+			withdraw = () => waiting.close();
+			if (!admitted) {
+				await queued.promise;
+				withdraw();
+			}
+			await expect(answered(waiting)).rejects.toThrow();
+			open.mockRestore();
+			// An admitted stream is reset before any byte of the token.
+			for (const stream of opened) await expect(stream.writer.closed).rejects.toThrow();
+			expect(opened.length).toBe(admitted ? 1 : 0);
+			// The next token the peer hears is a later one.
+			const live = answered(client.auth.add("live"));
+			live.catch(() => void 0);
+			const request = await requests.next();
+			if (!request) throw new Error("live token missing");
+			expect(new TextDecoder().decode(request.token)).toBe("live");
+			request.accept(grant([], []));
+			(await live).close();
+			await request.closed;
+		} finally {
+			open.mockRestore();
+			initial.close();
+			client.abort();
+			server.abort();
+		}
+	});
+
 	test("a revoked grant withdraws its broadcasts without closing the session", async () => {
 		using clock = manual();
 		const origin = new OriginProducer();
@@ -1412,7 +1469,8 @@ test("withdrawn queued tokens are pruned before the next application decision", 
 		setup.accept(grant(["a"], []));
 		const wire = new LiteAuthWire(transport, Lite.Version.DRAFT_07);
 		for (let index = 0; index < 3; index++) {
-			const stream = await wire.present(new TextEncoder().encode("withdrawn"));
+			const stream = await wire.present(new TextEncoder().encode("withdrawn"), new AbortController().signal);
+			if (!stream) throw new Error("present gave up");
 			await stream.writer.close();
 			await stream.reader.closed;
 		}
@@ -1483,9 +1541,9 @@ describe.each([Lite.ALPN_07])("AUTH violations %s", (protocol) => {
 		const streams: Stream[] = [];
 		const prototype = LiteAuthWire.prototype;
 		const original = prototype.present;
-		const spy = spyOn(prototype, "present").mockImplementation(async function (this: LiteAuthWire, token) {
-			const stream = await original.call(this, token);
-			streams.push(stream);
+		const spy = spyOn(prototype, "present").mockImplementation(async function (this: LiteAuthWire, token, signal) {
+			const stream = await original.call(this, token, signal);
+			if (stream) streams.push(stream);
 			return stream;
 		});
 		let pair: Pair | undefined;

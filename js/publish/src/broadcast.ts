@@ -8,7 +8,7 @@ import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { Order } from "./order.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
-import type { Kind, Rendition } from "./rendition.ts";
+import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
@@ -20,32 +20,46 @@ const VIDEO_REFRESH = { ratio: 2 };
  * whose output is wired in, e.g. a Video.Capture's `display`) does the writing.
  */
 export type BroadcastInput = {
-	// The origin to publish into. Independent of any connection: whichever sessions serve the
-	// origin announce the broadcast, and it survives their reconnects.
+	/**
+	 * The origin to publish into. Independent of any connection: whichever sessions serve the
+	 * origin announce the broadcast, and it survives their reconnects.
+	 */
 	origin: Getter<Moq.Origin.Table | undefined>;
 
-	// Whether to create the broadcast. Defaults to true.
+	/** Whether to create the broadcast. Defaults to true. */
 	enabled: Getter<boolean>;
 
-	// Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
-	// see or subscribe to it. The flip rather than a gate on creating it: tracks can be
-	// populated while this is false, then announced once ready. The catalog is served from the
-	// first announce, so its first snapshot is the one current at announce time.
-	// Turning it off withdraws the route, and turning it back on continues the same stream.
+	/**
+	 * Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
+	 * see or subscribe to it. The flip rather than a gate on creating it: tracks can be
+	 * populated while this is false, then announced once ready. The catalog is served from the
+	 * first announce, so its first snapshot is the one current at announce time.
+	 * Turning it off withdraws the route, and turning it back on continues the same stream.
+	 */
 	announce: Getter<boolean>;
 
-	// The broadcast name.
+	/** The broadcast name. */
 	name: Getter<Moq.Path.Valid>;
 
-	// The captured picture size, shared by all video renditions. Usually wired from a
-	// Video.Capture's `display` output. The catalog display swaps it for a quarter-turn `rotation`,
-	// since it is the size to render at. Omitted from the catalog when undefined.
-	display: Getter<{ width: number; height: number } | undefined>;
+	/**
+	 * The captured picture size, shared by all video renditions. Usually wired from a
+	 * Video.Capture's `display` output. The catalog display swaps it for a quarter-turn `rotation`,
+	 * since it is the size to render at. Omitted from the catalog when undefined.
+	 */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
 
-	// Whether the video should be flipped horizontally on playback. Catalog video-section metadata.
+	/** Whether the video should be flipped horizontally on playback. Catalog video-section metadata. */
 	flip: Getter<boolean>;
 
-	// Clockwise video rotation in degrees. Catalog video-section metadata.
+	/** Clockwise video rotation in degrees. Catalog video-section metadata. */
 	rotation: Getter<number>;
 
 	/**
@@ -109,6 +123,13 @@ export type BroadcastOutput = {
 	 * broadcast, so an encoder holds its groups within it. Undefined until declared.
 	 */
 	join: Getter<Duration | undefined>;
+
+	/**
+	 * The registered renditions keyed by catalog ID, replaced on every registration and removal.
+	 * Read-only views: their producers keep writing config and stats and own their teardown.
+	 * Always present on a broadcast; optional for existing implementations.
+	 */
+	renditions?: Getter<ReadonlyMap<string, RenditionInfo>>;
 };
 
 /**
@@ -161,12 +182,17 @@ export class Broadcast {
 	 */
 	readonly catalog = new CatalogProducer();
 
+	// Replaced on add/remove so signal subscribers see every registry change.
+	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
+
 	readonly #out = {
 		active: new Signal<Moq.Broadcast.Producer | undefined>(undefined),
 		join: new Signal<Duration | undefined>(undefined),
+		// Every Rendition is the RenditionInfo of its own kind, which the map's erased config hides.
+		renditions: this.#renditions as Getter<ReadonlyMap<string, RenditionInfo>>,
 	};
 
-	/** The network broadcast and the group length it declared, read-only. */
+	/** The network broadcast, the group length it declared, and the registered renditions, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	/**
@@ -174,9 +200,6 @@ export class Broadcast {
 	 * catalog `delay` against. Per broadcast, so a swapped one starts fresh.
 	 */
 	readonly order = new Order();
-
-	// Replaced on add/remove so signal subscribers see every registry change.
-	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
 
 	// The writable signals backing each Rendition's read-only `track` and `slot`, keyed by name.
 	// A static network track is exposed here while it is open. On-demand gates non-audio tracks

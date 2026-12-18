@@ -32,11 +32,19 @@ function manual(): Manual {
 	return clock;
 }
 
-/** Run `standby` against `copy`, reading its verdict so far. */
-function judge(standby: Standby, copy: () => track.Producer | undefined): () => Verdict | undefined | "pending" {
+/** Run `standby` against `copy`, reporting quiet no sooner than `settle`, reading its verdict so far. */
+function judge(
+	standby: Standby,
+	copy: () => track.Producer | undefined,
+	settle?: Instant,
+): () => Verdict | undefined | "pending" {
 	let verdict: Verdict | undefined | "pending" = "pending";
 	void standby
-		.verdict(copy, () => BUDGET)
+		.verdict(
+			copy,
+			() => BUDGET,
+			() => settle,
+		)
 		.then((v) => {
 			verdict = v;
 		});
@@ -143,6 +151,20 @@ test("a standby without a feed reports quiet however the copy progresses", async
 		expect(verdict()).toBe("pending");
 	}
 	await clock.advance(Duration.millis(100));
+	expect(verdict()).toBe("quiet");
+});
+
+test("a standby a sweep waits on reports quiet no sooner than its setup allows", async () => {
+	const clock = manual();
+	const copy = new Copy();
+	const verdict = judge(
+		new Standby(undefined, BUDGET, 0),
+		() => copy.track,
+		Instant.ZERO.saturatingAdd(Duration.secs(3)),
+	);
+	await clock.advance(Duration.millis(2_999));
+	expect(verdict()).toBe("pending");
+	await clock.advance(Duration.millis(1));
 	expect(verdict()).toBe("quiet");
 });
 

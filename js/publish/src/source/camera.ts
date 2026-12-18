@@ -6,7 +6,7 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the camera reads. */
 export type CameraInput = {
-	// Whether to hold the camera open. Defaults to true. When false the track is stopped and `out.state` turns `off`.
+	/** Whether to hold the camera open. Defaults to true. When false the track is stopped and `out.state` turns `off`. */
 	enabled: Getter<boolean>;
 };
 
@@ -20,12 +20,14 @@ export interface CameraProps extends Inputs<CameraInput> {
 
 /** Signals the camera derives. */
 export type CameraOutput = {
-	// The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device.
+	/** The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device. */
 	state: Getter<State>;
-	// The live camera track, otherwise undefined.
+	/** The live camera track, otherwise undefined. */
 	source: Getter<Media | undefined>;
-	// Clockwise turn a landscape picture needs to appear upright on this screen: 90 or 270 while the
-	// screen is portrait, otherwise 0. Feed it to a Video.Capture, which checks the live frames.
+	/**
+	 * Clockwise turn a landscape picture needs to appear upright on this screen: 90 or 270 while the
+	 * screen is portrait, otherwise 0. Feed it to a Video.Capture, which checks the live frames.
+	 */
 	orientation: Getter<number>;
 };
 

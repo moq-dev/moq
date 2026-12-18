@@ -22,10 +22,27 @@ pub(super) struct Production {
 	/// One past the last `append_group`: every key below it arrived, was given up, or was
 	/// skipped.
 	pub(super) appended: Option<u64>,
+	/// A history read asks its handler again. Only write admission remembers these
+	/// skips, failing open outside the bounded window so old groups remain writable.
+	pub(super) retired_skips: RangeSet<u64>,
+	pub(super) retired_fresh: drops::Fresh,
 	/// The span of keys at or above `appended` this track's own publisher dropped through a fill,
 	/// kept as one span rather than per run, so readers asking disjoint keys cost no state. The
 	/// cache may forget those drops, so settling the head or a released handle reports what in
 	/// it nothing produced or gave up not found rather than skipped: whether it existed is not
 	/// known.
 	pub(super) dropped_span: Option<ops::Range<u64>>,
+}
+
+impl Production {
+	pub(super) fn trim_retired(&mut self, now: crate::clock::Instant) {
+		self.retired_fresh.prune(now);
+		while self.retired_skips.len() > MAX_FINAL_RUNS {
+			let runs = self.retired_skips.overlapping(self.retired_fresh.scan_from..u64::MAX);
+			let Some(run) = self.retired_fresh.victim(runs, u64::MAX, None) else {
+				break;
+			};
+			self.retired_skips.remove(run);
+		}
+	}
 }

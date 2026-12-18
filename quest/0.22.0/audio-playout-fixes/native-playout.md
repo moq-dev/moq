@@ -6,10 +6,10 @@ Fix the verified native Rust audio ring, startup PCM, resampler, click,
 backlog/missing-group, and `cpal` timestamp bugs in `rs/moq-audio`, align
 native `libopus` 100 ms PLC with `doc/concept/audio-jitter.md`, and enable
 zero-click regression checks on controlled Rust fixtures. Non-goals: changing
-`playout::Config::default()` stretch (keep `Duration::ZERO` for `Mix` callers),
-changing `playout/output.rs:54`'s public `Sink::write` signature, restarting
+`playout::Config::default()` stretch (200 ms `DEFAULT_STRETCH`; `Mix` callers
+wanting exact placement set `Duration::ZERO`), changing `playout/output.rs:54`'s public `Sink::write` signature, restarting
 automatically rerouted `DeviceChanged` streams, adding generic cross-crate
-native-parity APIs, or FFI/mobile playout exposure (`/quest/0.24/mobile-sdk/watch-crate.md`).
+native-parity APIs, or FFI/mobile playout exposure (`/quest/0.22.x/media-transport-bench/watch-crate.md`).
 
 ## Plan
 
@@ -32,7 +32,7 @@ Fixes and tests:
   - Only set `shared.pushed = true` after `shared.read` is set (`ring.rs:351-355`), and preserve still-due startup PCM via bounded pre-roll or readiness at the device adapter without changing `playout/output.rs:54`'s public `Sink::write` return type, keeping genuine full-ring overflow observable (`trimmed`/`late`).
   - Reuse the existing anti-aliased sinc conversion implementation in `ring::Convert` (replacing unfiltered `rubato::PolynomialDegree::Cubic` at `ring.rs:531-538`) and include `convert.owed()` in `Producer::heard_in()`.
   - Separate physical ring capacity from target latency across `Sink::set_latency` and `Registration::rebuild()` (`sink.rs:295-307, 504-512`, `playout/output.rs:146-148`).
-  - Include `padded` offset in `Consumer::fill()` `decision()` (`ring.rs:737-738, 956, 988`), skip excess comfort-noise cushion on behind-clock resume (`ring.rs:318-320, 827, 920-938`), preserve remaining callback demand for refill (`ring.rs:698, 948`) while passing the full device period to `stretch::decide` (`mixer.rs:357-383`), keep `playout::Config::default()` stretch at `Duration::ZERO` (preserving `Mix` exact placement at `playout/mix.rs:55`), and fix the double-silence `PENDING` race (`ring.rs:321-339`) and 1-sample hole-fill loop (`playout.rs:756-767`).
+  - Include `padded` offset in `Consumer::fill()` `decision()` (`ring.rs:737-738, 956, 988`), skip excess comfort-noise cushion on behind-clock resume (`ring.rs:318-320, 827, 920-938`), preserve remaining callback demand for refill (`ring.rs:698, 948`) while passing the full device period to `stretch::decide` (`mixer.rs:357-383`), keep `playout::Config::default()` stretch at `DEFAULT_STRETCH` (`Mix` callers set `Duration::ZERO` for exact placement at `playout/mix.rs:55`), and fix the double-silence `PENDING` race (`ring.rs:321-339`) and 1-sample hole-fill loop (`playout.rs:756-767`).
   - Guard inverted `cpal` timestamps (`playback < callback` at `driver.rs:900-910`) and transient latency spikes without latching `Peak` for 5 s, and preserve existing `cpal::ErrorKind::DeviceChanged` handling (`driver.rs:1006-1010`).
 - **Demonstrated backlog, observation, & hole fixes (`decode/consumer.rs`, `playout.rs`):**
   - Separate arrival observation (`delay + 2s`) from playback missing-group deadline so a single missing group does not stall native playback for `delay + 2s`.
@@ -48,4 +48,4 @@ Public API: none. Wire: none.
 
 - [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - shared `moq_mux::sync` deadband and underflow fixes
 - [Enforce the A/V bufferbloat budgets and the native pulse rows](/quest/0.22.0/audio-bufferbloat-av.md) - native `pulse` audio-quality enforcement
-- [Extract reusable rs/moq-watch synced player crate](/quest/0.24/mobile-sdk/watch-crate.md) - FFI/mobile playout exposure
+- [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - FFI/mobile playout exposure

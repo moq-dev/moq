@@ -656,6 +656,18 @@ impl FillState {
 		owed
 	}
 
+	/// Prefer keeping all the fragments of one answer until the reader can take them.
+	pub(super) fn answer_span(&self, groups: &ops::Range<u64>) -> ops::Range<u64> {
+		let mut span = groups.clone();
+		for (_, id) in self.covers.overlapping(groups) {
+			if let Some(pending) = self.pending.get(id) {
+				span.start = span.start.min(pending.start.group);
+				span.end = span.end.max(pending.end);
+			}
+		}
+		span
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -1231,6 +1243,11 @@ impl FillGroups {
 	/// (at its End once the time is past that group's span), or past the time when the floor is
 	/// 0. A [refusal](Self::refuse_groups) fails the reader
 	/// with its error until its ranges change.
+	///
+	/// A time end asks no such lookup: group keys are their start times, so it bounds the keys
+	/// read, and the history answers the groups below it as ordinary misses. A bounded read
+	/// costs per group delivered what an open one from the same start does (moq-archive's
+	/// `archive_consumer` bench, `span` bounded against open).
 	pub fn floor(&self) -> u64 {
 		self.inner.floor.unwrap_or(self.inner.start.group)
 	}
@@ -1288,9 +1305,15 @@ impl FillGroups {
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
 	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
+		// A handler writes the group whole from its start: a reader's frame cap only bounds
+		// what that reader serves, never what the source may write.
+		let frames = group::Bounds {
+			start: self.inner.bounds(key).start,
+			end: None,
+		};
 		Ok(self
 			.inner
-			.accept(key, info.into().map(Info::authored))?
+			.accept_from(key, info.into().map(Info::authored), frames)?
 			.map(group::Producer::keyed))
 	}
 
@@ -1793,10 +1816,6 @@ impl Inner {
 		}
 	}
 
-	fn accept(&self, key: u64, info: Option<Info>) -> Result<Option<group::Producer>> {
-		self.accept_from(key, info, self.bounds(key))
-	}
-
 	fn accept_from(&self, key: u64, info: Option<Info>, frames: group::Bounds) -> Result<Option<group::Producer>> {
 		if !self.contains(key) {
 			return Err(Error::InvalidRange);
@@ -1894,7 +1913,7 @@ impl Inner {
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			for groups in groups.iter() {
-				state.drop_unfed(groups.clone(), hole.clone());
+				state.drop_unfed(groups.clone(), hole.clone(), &(self.start.group..self.end));
 			}
 		}
 		self.answer(groups, err, Some(hole));
@@ -2038,7 +2057,7 @@ impl Drop for Inner {
 			{
 				// Unanswered is a miss downstream, as an explicit `drop_groups` would say.
 				for groups in left.iter() {
-					state.drop_unfed(groups.clone(), super::Hole::Drop);
+					state.drop_unfed(groups.clone(), super::Hole::Drop, &(self.start.group..self.end));
 				}
 			}
 			if let Ok(mut outcome) = self.result.write() {
@@ -2077,8 +2096,9 @@ impl Drop for Inner {
 
 impl TrackState {
 	/// Record `groups` as dropped, as a fill's source answered, except what the cache holds
-	/// or the live feed may still deliver: a fill refused is no verdict on the feed.
-	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole) {
+	/// or the live feed may still deliver: a fill refused is no verdict on the feed. `answer`
+	/// is the fill's span, whose other verdicts trimming spares until its readers take them.
+	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole, answer: &ops::Range<u64>) {
 		// Until the serving session resolves where the feed starts, it may deliver anything.
 		if matches!(self.data.upstream.start, super::FeedStart::Pending(_)) {
 			return;
@@ -2099,7 +2119,7 @@ impl TrackState {
 			if hole.stale_budget().is_none() {
 				self.record_lost(groups.clone());
 			}
-			self.drop_groups(groups.clone(), hole.clone());
+			self.drop_from(groups.clone(), hole.clone(), super::state::Source::Answer(answer));
 		}
 		// The runs are billed, so a source refusing fills in fragments pays for them.
 		if !dropped.is_empty() {
@@ -2192,7 +2212,8 @@ impl GroupFill {
 	/// Insert the group into the cache, as [`FillGroups::accept`].
 	#[cfg(test)]
 	pub(crate) fn accept(self, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		self.inner.accept(self.key, info.into())
+		self.inner
+			.accept_from(self.key, info.into(), self.inner.bounds(self.key))
 	}
 
 	/// Refuse the group with the source's answer, for the readers waiting now. Only

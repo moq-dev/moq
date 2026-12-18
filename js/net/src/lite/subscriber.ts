@@ -323,8 +323,7 @@ interface SubscribeEntry {
 }
 
 type GroupRead =
-	| { key: bigint; stop: (cause: Error) => void }
-	| { key: bigint; producer: netGroup.Producer; lost: Error };
+	{ key: bigint; stop: (cause: Error) => void } | { key: bigint; producer: netGroup.Producer; lost: Error };
 
 // The group a lite-07 one-shot fetch delivers into.
 interface FetchTarget {
@@ -3378,7 +3377,6 @@ export class Subscriber {
 			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
 			// marks where those joins end, it counts as due.
 			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
-			const current = hooks.requested(track).peek();
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
 			const joins = hasRanges(this.version) ? hooks.requested(track).joins() : [];
@@ -3387,6 +3385,12 @@ export class Subscriber {
 			// fills'.
 			const fills = entry.fills?.ask;
 			const fillGroups = fills?.groups ?? [];
+			// Demand leaving while fills are out, as when only fetches apart from it still read the copy,
+			// keeps what it last asked until they are answered, rather than retire the live feed's ranges
+			// under a subscription that still runs. Mirrors the Rust `begin_subscription`.
+			const current =
+				hooks.requested(track).peek() ??
+				(hasRanges(this.version) && fillGroups.length > 0 ? lastSent : undefined);
 			const demandPolicy = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges);
 			const priority = Math.max(demandPolicy.priority, fills?.priority ?? -128);
 			if (
@@ -4328,7 +4332,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 			},
 			// On lite-07, fetchGroup deduplicates onto an active SUBSCRIBE when it covers or caches
 			// `key`, else opens a one-shot bounded SUBSCRIBE + FIN. On lite-05/06 it reads a copy, whose
-			// fill asks a missing group on a SUBSCRIBE of its own. Older drafts have no fill to ask.
+			// fill asks a missing whole group on a SUBSCRIBE of its own; part of a group, which that
+			// wire cannot ask, is served only from the cache, as in Rust. Older drafts have no fill.
 			fetchGroup: hasRanges(subscriber.version)
 				? (name, key, options) => {
 						if (baseFetchGroup && subscriber.canDeduplicateFetch(path, consumed, name, key)) {
@@ -4336,8 +4341,13 @@ class ConsumeBroadcast extends broadcast.Consumer {
 						}
 						return subscriber.fetchGroup(path, name, key, options, consumed);
 					}
-				: hasTrackStream(subscriber.version)
-					? baseFetchGroup
+				: hasTrackStream(subscriber.version) && baseFetchGroup
+					? (name, key, options) =>
+							baseFetchGroup(
+								name,
+								key,
+								options?.frameEnd === undefined ? options : { ...options, cached: true },
+							)
 					: undefined,
 		});
 		this.#subscriber = subscriber;

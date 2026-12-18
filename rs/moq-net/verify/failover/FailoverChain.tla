@@ -23,7 +23,7 @@
 (*    and nothing a replaced copy may still deliver is missing             *)
 (*    (`OnceEach`, `CleanEndIsComplete`, `EndWaitsForReplaced` there).     *)
 (*  - A group's delivery over a hop is the subscribe model's accounting    *)
-(*    with an hour's budget (`verify-subscribe`): a group handed out       *)
+(*    with an hour's budget (Rust `accounting_model`): a group handed out  *)
 (*    arrives unless its session dies, and nothing is dropped as stale.    *)
 (*                                                                         *)
 (* What this model adds is frames: a group is F frames, and a group whose  *)
@@ -388,8 +388,13 @@ Frame(e, g) ==
 
 \* A short group whose copy failed continues on any other copy holding it, and
 \* one whose copy stalls while a newer route serves continues on the serving
-\* copy, both at the same frame (`Recover::poll`). Nothing continues across a
-\* stalled hop.
+\* copy, both at the same frame (`Recover::poll`). Once the track ended, no
+\* standby moves it off a stall, so one stalled on the serving copy continues,
+\* once the stall outlasts the reader's budget, on any other copy holding a
+\* frame past the reader's (`Consumer::lapsed`, `Recover::stalls_ended`). The
+\* budget runs from a newer group landing on the stalled copy, as a group's
+\* expiry does, and its length is abstract, as `Lag`'s is. Nothing continues
+\* across a stalled hop.
 Recover(e, g, s) ==
     LET u == e[2] IN
     /\ u # "O"
@@ -401,6 +406,10 @@ Recover(e, g, s) ==
     /\ \/ SrcDead(u, cp[e].src[g], g)
        \/ SrcStopped(u, cp[e].src[g], g)
        \/ cp[e].src[g] # front[u].cur /\ s = front[u].cur
+       \/ /\ front[u].end = "ok"
+          /\ cp[e].src[g] = front[u].cur
+          /\ \E h \in Groups : h > g /\ SrcFr(u, cp[e].src[g], h) >= 0
+          /\ SrcFr(u, s, g) > cp[e].fr[g]
     /\ cp' = [cp EXCEPT ![e].src[g] = s]
     /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 

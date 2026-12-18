@@ -12,8 +12,12 @@ use moq_net::Timestamp;
 /// timestamp on the contract that the caller delivers the bytes at the time the
 /// stamp asserts. That matters most for MPEG-TS, where the byte stream itself
 /// carries no per-frame timing: [`ts::Export`](crate::container::ts::Export)
-/// stamps each run at its position on the PCR grid. With a delay, the TS export
-/// already hands each run over at its time on a clock that follows the source's.
+/// stamps each run at its position on the PCR grid. Pace TS runs on
+/// [`ts::Export::clock`](crate::container::ts::Export::clock) instead of the stamp:
+/// a stream presenting from zero sends its first runs before the media's zero,
+/// which all stamp at zero, while the clock keeps counting through them. With a
+/// delay, the TS export already hands each run over at its time on a clock that
+/// follows the source's.
 /// "Deliver" is up to the transport: a paced sink sleeps until the returned
 /// instant before writing, while a transport with receiver-side buffering (e.g.
 /// SRT's TSBPD) stamps the payload with it and sends immediately.

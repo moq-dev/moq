@@ -36,6 +36,7 @@ export class Roster {
 	 * announced alias stays selected until withdrawn.
 	 */
 	readonly out: {
+		/** Each remote participant by room-relative identity, with its camera and screen broadcast paths. */
 		readonly participants: Getter<ReadonlyMap<Moq.Path.Valid, Readonlys<Pick<RemoteInput, Kind>>>>;
 	} = { participants: this.#participants };
 

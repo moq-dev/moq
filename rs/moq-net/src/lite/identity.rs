@@ -98,7 +98,7 @@ fn encode(w: &mut Encoder<'_>, identity: &Identity) -> Result<(), EncodeError> {
 
 fn decode(bytes: &[u8], minted: bool) -> Result<Identity, DecodeError> {
 	// Checked before the UTF-8 scan, so an oversized one costs nothing to refuse.
-	if bytes.len() > crate::identity::MAX_LEN {
+	if bytes.len() > kixel_net::identity::MAX_LEN {
 		return Err(DecodeError::InvalidValue);
 	}
 	let text = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidValue)?;

@@ -224,6 +224,17 @@ export class Delivered {
 		for (const run of held) this.remove(run.start, run.end);
 	}
 
+	/**
+	 * Count every key below `floor` as handed out and judged, as an ordered read handing out `floor`
+	 * passes them: it never goes back, so no range added later owes one again. Mirrors the Rust
+	 * `Delivered::pass_below`.
+	 */
+	passBelow(floor: bigint): void {
+		if (floor <= 0n) return;
+		this.forgetBelow(floor);
+		this.#unjudged?.remove(0n, floor);
+	}
+
 	/** Count every key below `floor` as handed out. */
 	forgetBelow(floor: bigint): void {
 		if (floor <= 0n) return;

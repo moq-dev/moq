@@ -35,7 +35,7 @@ in sync at the latency you ask for.
 | `delay` | How far playback trails the live edge: `"auto"` (the default, sized from how late frames arrive, at most 10 s; see [audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` to paint video as it decodes, with no audio. |
 | `lookahead` | How far ahead of the live edge media may run; see [buffered playback](#buffered-playback). |
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
-| `captions` | The caption track to show: any `vtt`, `utf8`, `transcript`, or `cea608` text rendition, such as the CC1 track an importer extracts from the video's CEA-608 captions. A `cea608` track keeps its caption state across pauses between captions only over moq-lite-07 or moq-transport, which declare the groups a pause skipped; over moq-lite-06 every pause reads as a loss, so the screen clears and roll-up captions start over. |
+| `captions` | The caption track to show (`vtt`, `utf8`, `transcript`, or `cea608`); see [captions](#captions). A `cea608` track keeps its caption state across pauses only over moq-lite-07 or moq-transport, which declare skipped groups; over moq-lite-06 every pause reads as a loss, clearing the screen and restarting roll-up captions. |
 | `visible` | Only download video while the element is on screen (or near it). |
 | `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |
@@ -49,6 +49,14 @@ suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
 Removing the element only suspends it, so a reattached element resumes; call
 `el.close()` to release its connection and media for good.
+To share a connection the page owns, such as one whose `tokens` renew across
+redials, assign it: `el.connection = new Moq.Connection({ url, tokens })`. The
+element then plays over it and suspends its own, never dialing, configuring, or
+closing the assigned one; `url` and `versions` keep configuring only the
+element's own. The assigned connection's `enabled` governs the element:
+disabling a shared connection suspends every element using it, and assigning an
+enabled one resumes the element. Assigning `undefined` resumes the element's own
+connection under its own `enabled`.
 The overlay adds play/pause, volume, fullscreen, a quality selector, a
 buffering indicator, and a stats panel.
 
@@ -127,6 +135,13 @@ also counts `skips`, each jump that dropped buffered audio rather than playing
 it faster, which the stats panel shows and the feedback track leaves out. The token must allow
 publishing under the echo path.
 
+A health overlay reads the same numbers without publishing: `player.feedback()`
+returns the counters the feedback track would report, keyed by rendition ID.
+Parse them with `Hang.Report.transport("receive", ...)` through
+`Hang.Echo.SnapshotSchema`, and grade two consecutive snapshots with
+`Hang.Health.viewer`. `player.out.grant` is the viewer claim's grant, and
+`player.audio.out.jitter` is the arrival jitter measured on the playing audio.
+
 ## Binding from a framework
 
 `import "@moq/watch/element"` registers `<moq-watch>` when the module
@@ -140,6 +155,28 @@ await import("@moq/watch/element");
 await customElements.whenDefined("moq-watch");
 el.broadcast.out.catalog.subscribe(handler);
 ```
+
+## Captions
+
+Captions are opt-in and can appear after playback starts (for example, when a
+parent catalog later adds an `include` carrying a transcript). Watch
+`el.text.out.available` and select an advertised ID instead of guessing a
+broadcast path or retrying on a timer:
+
+```ts
+// Run after "@moq/watch/element" has loaded and <moq-watch> has mounted.
+const el = document.querySelector("moq-watch");
+if (!el) throw new Error("Missing <moq-watch> element");
+
+const dispose = el.signals.run((effect) => {
+    if (el.captions) return;
+    const available = effect.get(el.text.out.available);
+    const [id] = Object.entries(available).find(([, config]) => config.format === "transcript") ?? [];
+    if (id) el.captions = id;
+});
+```
+
+Call `dispose()` on unmount.
 
 ## Custom tracks
 

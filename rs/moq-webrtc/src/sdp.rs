@@ -33,12 +33,40 @@ pub enum Lines {
 	FirstOfKind,
 }
 
+/// An offer as str0m takes it, and what the gateway needs from it beside str0m.
+pub struct Offer {
+	pub sdp: str0m::change::SdpOffer,
+	pub refused: Refused,
+	/// The offerer's ICE password, which str0m keeps to itself.
+	pub password: Option<String>,
+}
+
 /// Parse an `application/sdp` body as an offer, setting aside its data channels and any
 /// media section `lines` refuses.
-pub fn parse_offer(body: &str, lines: Lines) -> Result<(str0m::change::SdpOffer, Refused)> {
+pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 	let (body, refused) = refuse(body, lines);
-	let offer = str0m::change::SdpOffer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-	Ok((offer, refused))
+	let sdp = str0m::change::SdpOffer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
+	let password = ice_password(&body).map(str::to_string);
+	Ok(Offer { sdp, refused, password })
+}
+
+/// The ICE password `sdp` gives, resolved as str0m resolves it: from the first section
+/// of the BUNDLE group (any section without one) whose ufrag and password are each its
+/// own or the session's.
+fn ice_password(sdp: &str) -> Option<&str> {
+	let (session, sections) = split_sections(sdp, "\n");
+	fn find<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
+		lines.iter().find_map(|line| line.trim_end().strip_prefix(key))
+	}
+	let (ufrag, password) = (find(&session, "a=ice-ufrag:"), find(&session, "a=ice-pwd:"));
+	let first = find(&session, "a=group:BUNDLE").and_then(|group| group.split_whitespace().next());
+	sections
+		.iter()
+		.filter(|section| first.is_none_or(|first| find(section, "a=mid:") == Some(first)))
+		.find_map(|section| {
+			find(section, "a=ice-ufrag:").or(ufrag)?;
+			find(section, "a=ice-pwd:").or(password)
+		})
 }
 
 /// The attributes of the transport a BUNDLE group shares. A max-bundle offer can carry
@@ -344,12 +372,40 @@ mod tests {
 
 	/// Answer `offer` as the WHIP server does, with one local candidate.
 	fn answer(offer: &str) -> String {
-		let (offer, refused) = parse_offer(offer, super::Lines::Every).unwrap();
+		let offer = parse_offer(offer, super::Lines::Every).unwrap();
 		let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Opus]);
 		let candidate = Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap();
 		rtc.add_local_candidate(candidate);
-		let answer = rtc.sdp_api().accept_offer(offer).unwrap();
-		render_answer(&answer, &refused)
+		let answer = rtc.sdp_api().accept_offer(offer.sdp).unwrap();
+		render_answer(&answer, &offer.refused)
+	}
+
+	/// An offer gives the password its offerer signs ICE answers with, even from a refused
+	/// section, and from where str0m takes the transport: the BUNDLE group's first section,
+	/// with the session's lines filling in.
+	#[test]
+	fn an_offer_gives_its_ice_password() {
+		let now = kio::clock::now().into_std();
+		let creds = str0m::IceCreds::new();
+		let mut offerer = crate::session::rtc_config()
+			.set_local_ice_credentials(creds.clone())
+			.build(now);
+		let mut api = offerer.sdp_api();
+		api.add_channel("chat".into());
+		api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+		let (offer, _) = api.apply().unwrap();
+		let offer = parse_offer(&offer.to_sdp_string(), super::Lines::Every).unwrap();
+		assert_eq!(offer.password, Some(creds.pass));
+
+		let password = |sdp: &str| parse_offer(sdp, super::Lines::Every).unwrap().password;
+		let session = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n";
+		let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\na=sendonly\r\na=rtcp-mux\r\na=setup:actpass\r\na=fingerprint:sha-256 00:00\r\n";
+		let inherited = format!("{session}a=ice-pwd:session\r\n{audio}a=mid:0\r\na=ice-ufrag:own\r\n");
+		assert_eq!(password(&inherited).as_deref(), Some("session"));
+		let bundled = format!(
+			"{session}a=group:BUNDLE 1 0\r\n{audio}a=mid:0\r\na=ice-ufrag:a\r\na=ice-pwd:first\r\n{audio}a=mid:1\r\na=ice-ufrag:b\r\na=ice-pwd:bundled\r\n"
+		);
+		assert_eq!(password(&bundled).as_deref(), Some("bundled"));
 	}
 
 	/// The gateway carries no data channels, so an offered one is answered rejected and
@@ -471,10 +527,10 @@ mod tests {
 		let video = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
 		let (offer, pending) = api.apply().unwrap();
 
-		let (offer, refused) = parse_offer(&offer.to_sdp_string(), super::Lines::Every).unwrap();
+		let offer = parse_offer(&offer.to_sdp_string(), super::Lines::Every).unwrap();
 		let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Vp8]);
 		rtc.add_local_candidate(Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap());
-		let answer = render_answer(&rtc.sdp_api().accept_offer(offer).unwrap(), &refused);
+		let answer = render_answer(&rtc.sdp_api().accept_offer(offer.sdp).unwrap(), &offer.refused);
 
 		let sections: Vec<&str> = answer.split("m=").skip(1).collect();
 		assert!(sections[0].starts_with("audio 0 "), "{answer}");
@@ -510,10 +566,10 @@ mod tests {
 		let offer = offer.to_sdp_string();
 
 		let answer = |lines| {
-			let (offer, refused) = parse_offer(&offer, lines).unwrap();
+			let offer = parse_offer(&offer, lines).unwrap();
 			let mut rtc = crate::session::rtc_with_codecs(&[Codec::Opus, Codec::Vp8]);
 			rtc.add_local_candidate(Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap());
-			render_answer(&rtc.sdp_api().accept_offer(offer).unwrap(), &refused)
+			render_answer(&rtc.sdp_api().accept_offer(offer.sdp).unwrap(), &offer.refused)
 		};
 		let ports = |answer: &str| -> Vec<String> {
 			(answer.split("\r\nm=").skip(1))

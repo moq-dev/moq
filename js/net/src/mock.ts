@@ -212,6 +212,7 @@ function deliver(held: Held): void {
 /** A fake {@link WebTransport} backed by in-memory streams, paired with a peer. */
 export class MockTransport implements WebTransport {
 	#uniWrites?: Written[];
+	#bidiWrites?: Written[];
 	readonly protocol: string;
 	readonly ready: Promise<undefined>;
 	readonly closed: Promise<WebTransportCloseInfo>;
@@ -405,7 +406,12 @@ export class MockTransport implements WebTransport {
 		if (!peer) throw new Error("no peer");
 
 		// One stream for each direction
-		const c2s = newStream(this.#streams, this.#held, this.#latency);
+		let written: Written | undefined;
+		if (this.#bidiWrites) {
+			written = { bytes: 0 };
+			this.#bidiWrites.push(written);
+		}
+		const c2s = newStream(this.#streams, this.#held, this.#latency, written);
 		const s2c = newStream(this.#streams, peer.#held, this.#latency);
 
 		// Local side: writes to c2s, reads from s2c
@@ -427,6 +433,12 @@ export class MockTransport implements WebTransport {
 		}
 
 		return local;
+	}
+
+	/** Record the first byte and size of what this side writes on bidi streams it opens from now on. */
+	recordBidiWrites(): readonly Written[] {
+		this.#bidiWrites ??= [];
+		return this.#bidiWrites;
 	}
 
 	/** Record the first byte and payload size of outgoing uni streams opened from now on. */

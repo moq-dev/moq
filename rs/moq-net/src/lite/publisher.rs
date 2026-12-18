@@ -1,4 +1,5 @@
 use crate::driver::Transport;
+use crate::path::Rejoin as _;
 use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
@@ -32,7 +33,7 @@ use super::{Version, error::protocol_violation};
 use crate::coding::{Recv as Received, ResetKind};
 
 #[cfg(test)]
-mod accounting_model;
+pub(super) mod accounting_model;
 pub(super) mod routed;
 #[cfg(feature = "_fuzz")]
 pub use routed::{GrantBench, RequestBench};
@@ -226,14 +227,12 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.and_then(|via| {
+		Poll::Ready(via.map(|via| {
 			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
 				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
-				// A way this build cannot follow reaches nothing.
-				_ => return None,
 			};
-			Some(origin.with_node(filter))
+			origin.with_node(filter)
 		}))
 	}
 
@@ -429,6 +428,7 @@ enum ControlState {
 	},
 	Announce(AnnounceServe),
 	Subscribe(RequestServe<SubscribeServe>),
+	Fetch(RequestServe<FetchServe>),
 	TrackInfo(RequestServe<TrackInfoServe>),
 	Tracks(RequestServe<TracksServe>),
 	Datagrams(RequestServe<DatagramServe>),
@@ -467,8 +467,8 @@ impl Control {
 						ready!(stream.reader.poll_recv_with(waiter, |r| r.varint())).required(&self.shared.session)?;
 					let kind = lite::ControlType::try_from(kind).ok();
 					let version = self.shared.version;
-					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, and the Auth and
-					// Tracks Streams lite-07+.
+					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, FETCH lite-05/06
+					// only, and the Auth and Tracks Streams lite-07+.
 					let kind = kind.filter(|kind| match kind {
 						// Lite-07 says everything about routing on a unidirectional stream.
 						lite::ControlType::Announce => !version.has_routes(),
@@ -478,6 +478,7 @@ impl Control {
 								&& (!version.has_setup_stream() || self.shared.probe != lite::ProbeLevel::None)
 						}
 						lite::ControlType::Goaway => version.has_goaway(),
+						lite::ControlType::Fetch => version.has_fetch(),
 						lite::ControlType::Track => version.has_track_stream(),
 						lite::ControlType::Auth => version.has_auth(),
 						lite::ControlType::Tracks => version.has_tracks(),
@@ -501,6 +502,7 @@ impl Control {
 						lite::ControlType::Subscribe => {
 							ControlState::Subscribe(RequestServe::new(self.shared.clone(), stream))
 						}
+						lite::ControlType::Fetch => ControlState::Fetch(RequestServe::new(self.shared.clone(), stream)),
 						lite::ControlType::Track => {
 							ControlState::TrackInfo(RequestServe::new(self.shared.clone(), stream))
 						}
@@ -522,6 +524,7 @@ impl Control {
 				}
 				ControlState::Announce(serve) => return serve.poll(waiter),
 				ControlState::Subscribe(serve) => return serve.poll(waiter),
+				ControlState::Fetch(serve) => return serve.poll(waiter),
 				ControlState::TrackInfo(serve) => return serve.poll(waiter),
 				ControlState::Tracks(serve) => return serve.poll(waiter),
 				ControlState::Datagrams(serve) => return serve.poll(waiter),
@@ -3231,6 +3234,261 @@ impl SubscribeServe {
 			id: msg.id,
 			priority,
 			send: None,
+		}
+	}
+}
+
+/// Answers a lite-05/06 FETCH stream: one group, or a slice of its frames, streamed in
+/// order and closed with a bare FIN.
+#[allow(
+	clippy::large_enum_variant,
+	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+)]
+enum FetchServe {
+	/// Waiting for the fetched group, from the cache or upstream.
+	Fetch {
+		msg: lite::Fetch<'static>,
+		fetching: track::Fetching,
+	},
+	/// Streaming the group's frames in order, their times counted from 0.
+	Serve {
+		group: group::Consumer,
+		/// Where the reply ranks against the session's group streams, held until it ends.
+		rank: FetchRank,
+		stamp: Option<Stamp>,
+		clock: lite::Clock,
+		frame: Option<frame::Consumer>,
+		chunk: Option<crate::frame::Payload>,
+		batch: Box<Objects>,
+		batch_pos: usize,
+	},
+}
+
+impl Request for FetchServe {
+	const KIND: &'static str = "fetch";
+	// The response carries no header, so a run cut short would read as whole. Released
+	// clients keep their side open until the reply ends, so a FIN reads as leaving.
+	const GRACEFUL: bool = false;
+	const DATA: bool = true;
+	const HOLDS: bool = false;
+	type Message = lite::Fetch<'static>;
+	type Update = NoUpdate;
+
+	fn decode(r: &mut Decoder<'_>, version: Version) -> Result<Self::Message, DecodeError> {
+		lite::Fetch::decode(r, version).map(lite::Fetch::into_owned)
+	}
+
+	fn target(msg: &Self::Message) -> (&crate::Path, &str) {
+		(&msg.broadcast, &msg.track)
+	}
+
+	fn take_track(msg: &mut Self::Message) -> Cow<'static, str> {
+		std::mem::take(&mut msg.track)
+	}
+
+	fn identity(_: &Self::Message) -> Option<&crate::Identity> {
+		None
+	}
+
+	fn node(_: &Self::Message) -> Option<crate::route::NodeName> {
+		None
+	}
+
+	fn start(
+		_: &Shared,
+		msg: Self::Message,
+		track: &str,
+		broadcast: crate::broadcast::Consumer,
+	) -> Result<Self, Error> {
+		let fetching = broadcast
+			.track(track)?
+			.fetch_range(
+				msg.group,
+				track::FetchOptions {
+					options: group::Fetch {
+						priority: msg.priority,
+						frame_start: msg.start_frame,
+					},
+					end: msg.end_frame.and_then(|end| end.checked_add(1)),
+				},
+			)
+			.into_inner();
+		Ok(Self::Fetch { msg, fetching })
+	}
+
+	fn update(&mut self, update: NoUpdate) {
+		match update {}
+	}
+
+	fn stale(self) -> Option<group::Consumer> {
+		match self {
+			Self::Fetch { .. } => None,
+			Self::Serve { group, .. } => Some(group),
+		}
+	}
+
+	fn poll(
+		&mut self,
+		shared: &Shared,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<ControlFlow<()>, Error>> {
+		loop {
+			match self {
+				Self::Fetch { msg, fetching } => {
+					// A cache hit or a fill from upstream may hand back a cursor at frame 0, so
+					// position it before checking it starts where the request does.
+					let group = ready!(kio::Task::poll(fetching, waiter))?.with_range(msg.start_frame..);
+					// The response carries no header, so a run starting elsewhere would read as
+					// the one requested: serve only a range this cursor covers exactly.
+					if group.index() != msg.start_frame {
+						return Poll::Ready(Err(Error::Lagged));
+					}
+					// The end caps only what this reply serves; the cached group stays whole for
+					// anyone else.
+					let mut group = group.with_end(msg.end_frame.and_then(|end| end.checked_add(1)));
+					writer.bill(group.delegate());
+					let rank = FetchRank::new(shared, writer, msg);
+					// Matches the timescale TRACK_INFO declared for the track.
+					let stamp = Stamp::new(shared.version, group.timescale());
+					let clock = lite::Clock::new(shared.version, group.start, msg.start_frame);
+					*self = Self::Serve {
+						group,
+						rank,
+						stamp,
+						clock,
+						frame: None,
+						chunk: None,
+						batch: Box::default(),
+						batch_pos: 0,
+					};
+				}
+				Self::Serve {
+					group,
+					rank,
+					stamp,
+					clock,
+					frame,
+					chunk,
+					batch,
+					batch_pos,
+				} => loop {
+					rank.poll(writer, waiter);
+					// Parked on the transport, the group's budget still applies, as it does to a
+					// subscription's Group Stream: flow control must not pin a stale reply.
+					let Poll::Ready(flushed) = writer.poll_flush(waiter) else {
+						return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+					};
+					flushed?;
+					if let Some(pending) = chunk {
+						let Poll::Ready(written) = writer.poll_write(waiter, pending) else {
+							return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+						};
+						written?;
+						if !bytes::Buf::has_remaining(pending) {
+							*chunk = None;
+						}
+					} else if let Some(pending) = frame {
+						match ready!(pending.poll_read_chunk(waiter))? {
+							Some(next) => *chunk = Some(next.into()),
+							None => *frame = None,
+						}
+					} else if *batch_pos < batch.len() {
+						let batched = &mut batch[*batch_pos];
+						if let Some(fields) = &batched.fields {
+							crate::ietf::flate::egress_object(&fields.properties, group.ietf(), false)?;
+						}
+						buffer_frame_info(
+							writer,
+							shared.version,
+							batched.frame.timestamp,
+							Body::new(false, batched.frame.payload.len() as u64, batched.inflated),
+							*stamp,
+							clock,
+						)?;
+						let payload = std::mem::take(&mut batched.frame.payload);
+						if !payload.is_empty() {
+							*chunk = Some(payload);
+						}
+						*batch_pos += 1;
+						group.keep_alive();
+					} else {
+						match group.poll_read_objects(waiter, batch) {
+							Poll::Ready(Ok(count)) if count > 0 => {
+								*batch_pos = 0;
+								return Poll::Ready(Ok(ControlFlow::Continue(())));
+							}
+							// The group, or the slice the request names, ended: the FIN follows.
+							Poll::Ready(Ok(_)) => return Poll::Ready(Ok(ControlFlow::Break(()))),
+							Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+							Poll::Pending if !group.saw_partial() => return Poll::Pending,
+							Poll::Pending => {}
+						}
+						// A frame still arriving streams in chunks rather than waiting whole.
+						match ready!(group.poll_next_frame(waiter))? {
+							Some(next) => {
+								if let Some(fields) = &next.fields {
+									crate::ietf::flate::egress_object(&fields.properties, group.ietf(), false)?;
+								}
+								buffer_frame_info(
+									writer,
+									shared.version,
+									next.timestamp,
+									Body::new(false, next.size, next.inflated),
+									*stamp,
+									clock,
+								)?;
+								*frame = Some(next);
+								return Poll::Ready(Ok(ControlFlow::Continue(())));
+							}
+							None => return Poll::Ready(Ok(ControlFlow::Break(()))),
+						}
+					}
+				},
+			}
+		}
+	}
+}
+
+/// Where a FETCH reply ranks: the accepted stream starts at control priority, which would
+/// let a history fetch starve live media, so it moves beside the session's group streams.
+enum FetchRank {
+	/// In a send group at the request's priority, as a subscription's groups are.
+	Group { _group: GroupOf<Transport> },
+	/// In the session-wide queue, on a transport without send groups.
+	Queue(PriorityHandle),
+}
+
+impl FetchRank {
+	fn new(
+		shared: &Shared,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		msg: &lite::Fetch<'static>,
+	) -> Self {
+		// A FETCH carries no publisher priority or subscription; it ranks as subscription 0's
+		// group would, which only matters against a tie.
+		match shared.session.send_group(crate::priority::group(msg.priority, 0)) {
+			Some(group) => {
+				writer.set_group(&group);
+				writer.set_priority(crate::priority::in_group(msg.group, msg.start_frame, Order::Descending));
+				Self::Group { _group: group }
+			}
+			None => {
+				let mut handle = shared
+					.priority
+					.insert(Priority::new(msg.priority, 0, msg.group).with_start(msg.start_frame));
+				writer.set_priority(handle.send_order().into());
+				Self::Queue(handle)
+			}
+		}
+	}
+
+	/// Follow the queue as other streams join or leave it.
+	fn poll(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>, waiter: &kio::Waiter) {
+		if let Self::Queue(handle) = self {
+			while let Poll::Ready(rank) = handle.poll_next(waiter) {
+				writer.set_priority(PriorityHandle::send_order_of(rank).into());
+			}
 		}
 	}
 }

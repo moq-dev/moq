@@ -344,6 +344,29 @@ test("a group the relay evicted while the publisher holds it is filled for a new
 test("a group the relay evicted while the publisher holds it is filled for a widened reader", () =>
 	relayEvicted(["widened"]));
 
+test("publisher skip boundary reaches late direct and relayed readers", async () => {
+	using clock = manual();
+	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
+	const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+	hooks.poolTrack(chained.track, pool);
+	for (const key of [0, 3]) {
+		chained.track.appendGroup({ timestamp: Timestamp.fromMillis(key), payload: new Uint8Array(1) }).finish();
+	}
+	await clock.advance(Duration.secs(3));
+	pool.sweep();
+	const history = withMax({ ranges: [{ start: 0n, end: 3n }], delay: { max: null }, order: "ascending" });
+	for (const reader of [chained.track.subscribe(history), chained.remote.track("video").subscribe(history)]) {
+		const ordered = reader.ordered();
+		const gap = await clock.drive(ordered.nextItem());
+		expect(gap).toMatchObject({ kind: "gap", start: 0n, end: 1n });
+		if (gap?.kind === "gap") expect(toStreamCode(gap.error)).toBe(StreamCode.NotFound);
+		expect((await clock.drive(ordered.nextGroup()))?.start).toBe(3n);
+		expect(ordered.tryNextSkip()).toEqual({ start: 1n, end: 3n });
+		reader.close();
+	}
+	await chained.close();
+});
+
 // Mirrors Rust `an_origin_eviction_drop_is_forwarded_final` in
 // rs/moq-net/tests/integration/drop_record.rs.
 test("an origin's dropped groups reach a relay reader not found, and no update re-offers them", async () => {

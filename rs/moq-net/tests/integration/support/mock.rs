@@ -180,6 +180,9 @@ enum Bidi {
 	Started(Arc<History>, u8),
 }
 
+/// Every byte written on one stream, shared with the session that opened it.
+type WriteLog = Arc<Mutex<Vec<u8>>>;
+
 /// A send stream with the knobs of the side that holds it.
 pub struct MockSendStream {
 	inner: memory::SendStream,
@@ -197,9 +200,9 @@ pub struct MockSendStream {
 	bidi: Option<Bidi>,
 	/// Re-polling the same blocked write is not another stall.
 	blocked: bool,
-	/// Where to log every byte written, for a uni stream (see
-	/// [`MockSession::uni_writes`]).
-	log: Option<Arc<Mutex<Vec<u8>>>>,
+	/// Where to log every byte written (see [`MockSession::uni_writes`] and
+	/// [`MockSession::bidi_writes`]).
+	log: Option<WriteLog>,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -511,7 +514,9 @@ struct Side {
 	withhold_bidi_fins: Arc<AtomicBool>,
 	history: Arc<History>,
 	/// What this side wrote on each uni stream it opened.
-	uni_writes: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
+	uni_writes: Mutex<Vec<WriteLog>>,
+	/// What this side wrote on each bidi stream it opened since [`MockSession::record_bidi_writes`].
+	bidi_writes: Mutex<Option<Vec<WriteLog>>>,
 	/// Stream resets sent by this side.
 	resets: Resets,
 	/// What [`poll::Session::metrics`] reports.
@@ -635,6 +640,11 @@ impl poll::Session for MockSession {
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			send.bidi = Some(Bidi::New(self.side.history.clone()));
+		}
+		if let Some(logs) = self.side.bidi_writes.lock().unwrap().as_mut() {
+			let log = Arc::new(Mutex::new(Vec::new()));
+			logs.push(log.clone());
+			send.log = Some(log);
 		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
@@ -1024,7 +1034,25 @@ impl MockSession {
 	/// What this side wrote, after the stream type, on each uni stream it opened whose
 	/// first byte is `kind`.
 	pub fn uni_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		let streams = self.side.uni_writes.lock().unwrap();
+		Self::writes(&self.side.uni_writes.lock().unwrap(), kind)
+	}
+
+	/// Log what this side writes on each bidi stream it opens from now on (see
+	/// [`Self::bidi_writes`]).
+	pub fn record_bidi_writes(&self) {
+		self.side.bidi_writes.lock().unwrap().get_or_insert_default();
+	}
+
+	/// What this side wrote, after the stream type, on each bidi stream it opened since
+	/// [`Self::record_bidi_writes`] whose first byte is `kind`.
+	pub fn bidi_writes(&self, kind: u8) -> Vec<Vec<u8>> {
+		Self::writes(
+			self.side.bidi_writes.lock().unwrap().as_deref().unwrap_or_default(),
+			kind,
+		)
+	}
+
+	fn writes(streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
 		streams
 			.iter()
 			.map(|stream| stream.lock().unwrap().clone())
@@ -1089,6 +1117,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			withhold_bidi_fins: Default::default(),
 			history: Default::default(),
 			uni_writes: Default::default(),
+			bidi_writes: Default::default(),
 			resets: Default::default(),
 			stats: Default::default(),
 			stats_reads: Default::default(),

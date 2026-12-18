@@ -13,7 +13,7 @@ Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 
 Implementation guidance:
 
-- Add `#[cfg(kani)]` harnesses relying on root `Cargo.toml`'s `[workspace.lints.rust]` `cfg(kani)` entry from [kani-matrix](/quest/0.22.0/ci/kani-matrix.md) so `rs/kuic-sock/Cargo.toml` and `rs/moq-uring/Cargo.toml` keep `[lints] workspace = true`:
+- Add `#[cfg(kani)]` harnesses relying on root `Cargo.toml`'s `[workspace.lints.rust]` `cfg(kani)` entry so `rs/kuic-sock/Cargo.toml` and `rs/moq-uring/Cargo.toml` keep `[lints] workspace = true`:
   1. **`kuic-sock` `Iter` termination and bounds safety (`rs/kuic-sock/src/udp/cmsg/mod.rs`):** Construct an `Aligned<[u8; N]>` buffer filled with `kani::any()` bytes and symbolic `msg_controllen <= N`, build `libc::msghdr`, and iterate `Iter::new(&hdr)` to completion. Check Linux `libc::CMSG_NXTHDR`'s behavior on extreme `cmsg_len` values (constraining or stubbing `CMSG_ALIGN` overflow inside `libc` only if `libc` itself overflows before `Iter::next`'s guard runs) and prove:
      - The loop terminates within a bounded number of steps without revisiting a header.
      - Every yielded `CMsg` header and decoded payload (`CMsg::decode::<c_int>`, `libc::in_pktinfo`, `libc::in6_pktinfo`, etc.) stays strictly inside the control buffer without UB, overflow, or invalid pointer arithmetic.
@@ -25,10 +25,6 @@ Implementation guidance:
 - Verify the harnesses have teeth on Linux by confirming scratch mutants fail (such as removing `len > self.end - current.addr().get()` in `Iter::next`, shrinking `LEN`/`CONTROL_LEN` below the worst-case send combination, or dropping the `message_len < header_len` check in `RecvMeta::parse`).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Split Nightly Kani into a per-crate matrix](/quest/0.22.0/ci/kani-matrix.md) - provides the per-crate matrix and `just rs kani <crate>` entry point
 
 ## Related
 

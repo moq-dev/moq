@@ -733,9 +733,10 @@ struct SessionAccept {
 	close: Arc<CloseReason>,
 
 	// We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates
-	// them. Again, this is just so they don't get closed until we drop the session.
-	qpack_encoder: Option<crate::quic::driver::recv::Stream>,
-	qpack_decoder: Option<crate::quic::driver::recv::Stream>,
+	// them. Again, this is just so they don't get closed until we drop the session. Boxed, so
+	// a session whose peer opens neither keeps no room for them.
+	qpack_encoder: Option<Box<crate::quic::driver::recv::Stream>>,
+	qpack_decoder: Option<Box<crate::quic::driver::recv::Stream>>,
 
 	conn: crate::quic::driver::connection::Connection,
 	uni_park: kio::Park,
@@ -861,10 +862,10 @@ impl SessionAccept {
 					log_header_error(Error::UnknownSession, "unidirectional");
 				}
 				StreamUni::QPACK_DECODER => {
-					self.qpack_decoder = Some(recv);
+					self.qpack_decoder = Some(Box::new(recv));
 				}
 				StreamUni::QPACK_ENCODER => {
-					self.qpack_encoder = Some(recv);
+					self.qpack_encoder = Some(Box::new(recv));
 				}
 				_ => {
 					// ignore unknown streams

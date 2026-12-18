@@ -89,6 +89,26 @@ Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/0.23/kixel-n
 routing and failover run over `kixel-00-wip` or custom `moq-lite-08-wip` routers
 (rejected: maintaining a bespoke IETF extension for metadata-only subscriptions).
 
+New on 2026-12-16 ([moq-dev/moq#12326](https://github.com/moq-dev/moq/pull/12326),
+from [moq-dev/moq#11261](https://github.com/moq-dev/moq/issues/11261)): the same opt-in also
+covers a silent publisher. While a read payload track of the identity the path resolves to has a
+reader, the opted-in origin watches one other identity at the path, its rival, through a
+metadata subscription per such track, and once none of those tracks shows progress for the
+readers' budget while the rival reports a frame, the rival replaces the silent identity at the
+path for unpinned requests, followers, and listings, readers or not, until the rival's route at
+the path leaves or stops serving it, or the silent identity's route there is withdrawn or
+announces a newer epoch. When neither shows progress for the patience, the probe moves to the
+next identity in turn, every one at the path when the pass began, the patience doubling after
+each pass, back to one budget once either shows progress. Only local broadcasts and lite-07 routes announced at the
+path itself under an identity their publisher named are probed or judged: a claim covering the
+path from above would start a job on demand, and an identity a session minted crossed an older
+hop. Evidence stays
+comparison (both quiet moves nothing), each silent track's standby first sweeps its identity's
+other routes, watching each a full budget, so a healthy route behind stalled ones keeps the path,
+patience follows the readers' current budget, and the verdict stays local: the lite-07 claims a
+relay forwards keep their order. In both languages every handle's
+front serving the identity at the path shares one verdict.
+
 New on 2026-11-15, from the prior art this is closest to:
 
 - The standby is a route whose path does not name this node, and one that
@@ -101,10 +121,6 @@ New on 2026-11-15, from the prior art this is closest to:
   candidates. Metadata-only subscriptions supply the frame evidence for a
   move. A warm offer and its data path belong to the post-lite-07
   [cache-aware routing proposal](/quest/0.23/cache-routing/select.md).
-
-## Required
-
-- [Recover a stalled read on an ended track](/quest/0.22.0/ended-track-stall.md) - finish local copy recovery before validating failover
 
 ## Related
 

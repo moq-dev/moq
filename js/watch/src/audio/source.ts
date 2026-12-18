@@ -19,9 +19,10 @@ export type Target = {
 
 /** Signals the source reads. */
 export type SourceInput = {
+	/** The broadcast to read audio from. */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The desired audio rendition or language.
+	/** The desired audio rendition or language. */
 	target: Getter<Target | undefined>;
 };
 
@@ -30,14 +31,20 @@ export type SourceProps = Inputs<SourceInput>;
 
 /** Signals the source derives. */
 export type SourceOutput = {
+	/** The catalog's audio section, or undefined when it has none. */
 	catalog: Getter<Catalog.Audio | undefined>;
+	/** The renditions this browser can decode, keyed by ID. */
 	available: Getter<Record<string, Catalog.AudioConfig>>;
 
-	// Why no rendition can be chosen, or undefined while healthy or still probing. A
-	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	/**
+	 * Why no rendition can be chosen, or undefined while healthy or still probing. A
+	 * `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	 */
 	error: Getter<Error | undefined>;
 
+	/** The active rendition's ID. */
 	track: Getter<string | undefined>;
+	/** The active rendition's config. */
 	config: Getter<Catalog.AudioConfig | undefined>;
 
 	/**

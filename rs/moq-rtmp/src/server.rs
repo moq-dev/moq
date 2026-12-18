@@ -513,7 +513,7 @@ impl<S: Stream> Request<S> {
 	/// does. `peer` is the remote address, used for logging and [`Request::peer`].
 	///
 	/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
-	/// `play`. The handshake must finish in five seconds; wrap the call in
+	/// `play`, or withdraws it in the same read. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
 		accept_until_request(stream, peer, advertised_connect_properties)
@@ -1594,7 +1594,7 @@ fn event_kind(event: &ServerSessionEvent) -> &'static str {
 }
 
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
-/// once the client issues `publish` or `play` (or `None` if it disconnects first).
+/// once the client issues `publish` or `play` (or `None` if it disconnects or withdraws it first).
 async fn accept_until_request<S: Stream>(
 	mut stream: S,
 	peer: SocketAddr,
@@ -1621,6 +1621,11 @@ async fn accept_until_request<S: Stream>(
 
 	let mut buffer = [0u8; READ_BUFFER];
 	loop {
+		// A publish or play withdrawn in the input that requested it completes the session,
+		// so it is never handed out.
+		if session.is_completed() {
+			return Ok(None);
+		}
 		while let Some(result) = work.pop_front() {
 			match result {
 				ServerSessionResult::OutboundResponse(packet) => {
@@ -2532,6 +2537,47 @@ mod tests {
 			})
 			.await
 			.unwrap();
+	}
+
+	/// A publish withdrawn (`deleteStream`) in the same read as its request is no request.
+	#[tokio::test(start_paused = true)]
+	async fn a_publish_withdrawn_in_one_read_is_no_request() {
+		let (mut client, server) = tokio::io::duplex(64 * 1024);
+		let client = tokio::spawn(async move {
+			let remaining = client_handshake(&mut client).await;
+			let mut session = ClientSession::new(ClientSessionConfig::new());
+			let mut work: VecDeque<ClientSessionResult> = session.handle_input(&remaining).unwrap().into();
+			work.push_back(session.request_connection("live".to_string()).unwrap());
+			let mut buffer = [0u8; 4096];
+			loop {
+				let mut out = Vec::new();
+				while let Some(result) = work.pop_front() {
+					match result {
+						ClientSessionResult::OutboundResponse(packet) => out.extend_from_slice(&packet.bytes),
+						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
+							.push_back(
+								session
+									.request_publishing("cam0".to_string(), PublishMode::Live)
+									.unwrap(),
+							),
+						_ => {}
+					}
+				}
+				// Only once `publish` is queued can it be withdrawn, in the same write.
+				if let Ok(packet) = session.stop_publishing() {
+					out.extend_from_slice(&packet.bytes);
+				}
+				client.write_all(&out).await.unwrap();
+				match client.read(&mut buffer).await {
+					Ok(0) | Err(_) => return,
+					Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
+				}
+			}
+		});
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let request = Request::handshake(server, peer).await.unwrap();
+		assert!(request.is_none(), "a withdrawn publish was handed out");
+		client.await.unwrap();
 	}
 
 	/// Encoders carry tokens in `app`, `tcUrl`, and the stream key, so no

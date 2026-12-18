@@ -101,7 +101,9 @@ mod tests {
 		let (cert, key) = ca.leaf("127.0.0.1");
 		let root = dir.path().join("mesh.pem");
 		std::fs::write(&root, ca.cert.pem()).unwrap();
-		let server = rustls::ServerConfig::builder()
+		let server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_no_client_auth()
 			.with_single_cert(
 				vec![cert.der().clone()],
@@ -293,10 +295,13 @@ mod tests {
 		let api_root = write("api.pem", api.cert.pem());
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(mesh.cert.der().clone()).unwrap();
-		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-			.build()
-			.unwrap();
-		let server = rustls::ServerConfig::builder()
+		let verifier =
+			rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), moq_tokio::crypto::provider())
+				.build()
+				.unwrap();
+		let server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(
 				vec![server_cert.der().clone()],
@@ -328,10 +333,13 @@ mod tests {
 		// Rebuild the same mTLS listener with a mesh-issued server certificate.
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(mesh.cert.der().clone()).unwrap();
-		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-			.build()
-			.unwrap();
-		let mesh_server = rustls::ServerConfig::builder()
+		let verifier =
+			rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), moq_tokio::crypto::provider())
+				.build()
+				.unwrap();
+		let mesh_server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(
 				vec![mesh_server_cert.der().clone()],

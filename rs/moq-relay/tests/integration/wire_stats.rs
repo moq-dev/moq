@@ -15,7 +15,7 @@ fn presence(registry: &Registry) -> Presence {
 		.map_or(Presence::default(), |(_, value)| value)
 }
 
-async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
+async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 	kio::clock::host_time(); // a real relay on real sockets
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
@@ -45,7 +45,7 @@ async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.mode = Some(mode);
+	config.stats.mode = mode;
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.stats.interval = Some(Duration::from_secs(3600).into());
 	config.drain_timeout = Some(Duration::ZERO.into());
@@ -55,6 +55,11 @@ async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
 		config.runtime.io_uring = true;
 	}
 	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	// An internal listener with no chosen mode resolves to aggregate.
+	assert_eq!(
+		relay.config().stats.mode,
+		Some(mode.unwrap_or(moq_relay::stats::Mode::Aggregate))
+	);
 	let addr = relay.quic_addr().unwrap();
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
@@ -156,12 +161,18 @@ async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
 
 #[tokio::test]
 async fn native_sessions_supply_direct_wire_counters() {
-	wire_sources(false, moq_relay::stats::Mode::Full).await;
+	wire_sources(false, Some(moq_relay::stats::Mode::Full)).await;
 }
 
 #[tokio::test]
 async fn aggregate_sessions_supply_direct_wire_counters() {
-	wire_sources(false, moq_relay::stats::Mode::Aggregate).await;
+	wire_sources(false, Some(moq_relay::stats::Mode::Aggregate)).await;
+}
+
+/// An internal listener with an untouched `[stats]` collects aggregate totals.
+#[tokio::test]
+async fn internal_listen_defaults_to_aggregate_counters() {
+	wire_sources(false, None).await;
 }
 
 #[cfg(uring)]
@@ -175,5 +186,5 @@ async fn uring_sessions_supply_direct_wire_counters() {
 		}
 		Err(error) => panic!("io_uring worker setup failed: {error}"),
 	}
-	wire_sources(true, moq_relay::stats::Mode::Full).await;
+	wire_sources(true, Some(moq_relay::stats::Mode::Full)).await;
 }

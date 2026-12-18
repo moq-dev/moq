@@ -2206,7 +2206,12 @@ export class Consumer {
 	}
 
 	/** Like {@link tryReadFrame} but also reports the frame's index within the group. */
-	tryReadFrameIndex(): ({ index: number } & Frame) | undefined {
+	tryReadFrameIndex():
+		| ({
+				/** The frame's position within the group, from 0. */
+				index: number;
+		  } & Frame)
+		| undefined {
 		if (this.#verdict.peek()) return undefined;
 		const read = this.#readBufferedFrame();
 		if (!read) return undefined;
@@ -2258,7 +2263,13 @@ export class Consumer {
 	 * Reads the next frame along with its index within the group.
 	 * Treat the returned frame bytes as read-only; they are shared with other consumers.
 	 */
-	async readFrameIndex(options?: ReadOptions): Promise<({ index: number } & Frame) | undefined> {
+	async readFrameIndex(options?: ReadOptions): Promise<
+		| ({
+				/** The frame's position within the group, from 0. */
+				index: number;
+		  } & Frame)
+		| undefined
+	> {
 		const read = await this.#readFrame(options?.from ?? 0);
 		if (!read) return undefined;
 		return { index: read.index, ...read.frame };

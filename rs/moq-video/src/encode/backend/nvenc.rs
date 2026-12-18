@@ -418,7 +418,10 @@ impl Backend for Nvenc {
 				.map()
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC map CUDA input: {e}")))?;
 			let submission = match self.session.encode_picture(mapped, output, params) {
-				Ok(submission) => submission,
+				Ok(Some(submission)) => submission,
+				// Only lookahead or B-frames make the driver hold a picture, and this session
+				// enables neither; the session refuses every later picture, so fail it.
+				Ok(None) => return Err(Error::codec(anyhow::anyhow!("NVENC held a picture for more input"))),
 				Err(rejected) => {
 					// The driver never took the picture, so the output is reusable. The
 					// target is dropped with the rest of the failure paths.
@@ -458,16 +461,16 @@ impl Backend for Nvenc {
 				.lock()
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock input: {e}")))?;
 			let pitch = lock.pitch() as usize;
-			// SAFETY: offsets stay within the pitch*height*3/2 NV12 buffer and
-			// each source plane is exactly row_bytes * rows.
-			unsafe {
-				lock.write_rows(0, pitch, i420.y(), w, h);
-				lock.write_rows(pitch * h, pitch, &uv, w, h / 2);
-			}
+			lock.write_rows(0, pitch, i420.y(), w, h)
+				.and_then(|()| lock.write_rows(pitch * h, pitch, &uv, w, h / 2))
+				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC write input: {e}")))?;
 			drop(lock);
 
 			let submission = match self.session.encode_picture(input, output, params) {
-				Ok(submission) => submission,
+				Ok(Some(submission)) => submission,
+				// Only lookahead or B-frames make the driver hold a picture, and this session
+				// enables neither; the session refuses every later picture, so fail it.
+				Ok(None) => return Err(Error::codec(anyhow::anyhow!("NVENC held a picture for more input"))),
 				Err(rejected) => {
 					// The driver never took the picture, so both buffers are reusable.
 					self.input = Some(rejected.input);

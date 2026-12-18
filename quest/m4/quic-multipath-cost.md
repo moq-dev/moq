@@ -2,21 +2,21 @@
 
 ## Goal
 
-A connection that negotiated multipath costs well under the first-pass
-budget of 8% more instructions per packet than one that did not, so the
-budget `bench/kuic.py` holds the `*_negotiated` rows to can tighten. At
-[failover](https://github.com/moq-dev/moq/pull/11395)'s head the one-stream
-receive of two packets reads 5.90% over the one-path row at a limit of one
-path, 5.91% at four, and 7.95% with an idle backup open, about 1,600
-instructions under the budget, leaving the next feature on the many-path
-route almost no room.
+A connection that negotiated multipath costs less per packet, measured
+against the one-path row of the same workload. Single path is the primary
+focus, so the many-path rows hold no fixed budget over it (the maintainer
+removed those on 2026-12-17); this quest cuts the gap where it is cheap to.
 
-The merge-base of [moq-dev/moq#11516](https://github.com/moq-dev/moq/pull/11516)
-already exceeds the budget on
-`receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]`
-(3,273,428 instructions against 3,030,709, +8.01%). Use the Callgrind
-per-function comparison against the one-path row to bring
-`just bench-kuic count` back under budget.
+At [failover](https://github.com/moq-dev/moq/pull/11395)'s head the
+one-stream receive of two packets read 5.90% over the one-path row at a
+limit of one path, 5.91% at four, and 7.95% with an idle backup open.
+[moq-dev/moq#12293](https://github.com/moq-dev/moq/pull/12293) frees the
+one-path route's discarded handshake spaces, which takes 2.8% off the
+one-path two-packet row (2,996,407 to 2,911,984) and leaves the negotiated
+rows slightly below its base, so the gap widens to +8.19% at a limit of
+one path, +8.18% at four, and +10.29% with the backup open. On that row,
+`poll_timeout`'s fold over paths alone costs about 69,000 instructions
+more than the one-path route's.
 
 ## Plan
 
@@ -39,14 +39,6 @@ after each and keeping only what earns its cost:
 - Inline into `many()` the forwards whose bodies are smaller than the call,
   and count the one-path rows to check the inlining costs `Conn<One>`
   nothing.
-
-Then propose a tighter budget from the counts reached.
-
-## Waiting
-
-- Maintainer: once the counts land, what budget do the `*_negotiated` rows hold?
-  - The counts reached plus a point of headroom (Recommended) - keeps the series honest and leaves room for the next feature
-  - Keep 8% - no gate change, but regressions up to it go unnoticed
 
 ## Related
 

@@ -464,3 +464,42 @@ fn unwinding_a_transport_poll_releases_the_head() {
 	credit.lock().unwrap().grant(1);
 	assert!(next.poll(&lines, &credit));
 }
+
+/// An open behind the head gives up on the same deadline whether or not something polls it
+/// while another open is admitted, since nothing wakes it for that admission.
+#[kio::test]
+async fn a_stall_ignores_polls_nothing_woke() {
+	let lines = Arc::new(Lines::default());
+	let credit = Mutex::new(Credit::default());
+	let clock = crate::clock::sim();
+	let mut head = Opener::new(3);
+	let mut polled = Opener::new(1);
+	let mut unpolled = Opener::new(1);
+	let mut stalls = [Stall::default(), Stall::default()];
+	for open in [&mut head, &mut polled, &mut unpolled] {
+		assert!(!open.poll(&lines, &credit));
+	}
+	for (stall, open) in stalls.iter_mut().zip([&polled, &unpolled]) {
+		assert!(stall.poll(&open.open, &clock, &open.waiter).is_pending());
+	}
+
+	kio::clock::sim::advance(STALL / 2).await;
+	credit.lock().unwrap().grant(1);
+	assert!(head.poll(&lines, &credit));
+	assert!(!unpolled.woken(), "the admission wakes only the new head");
+	assert!(stalls[0].poll(&polled.open, &clock, &polled.waiter).is_pending());
+
+	// Each stall's first deadline sees the admission and re-arms; its second gives up.
+	let mut gave_up = Vec::new();
+	for _ in 0..4 {
+		kio::clock::sim::advance(STALL / 2).await;
+		for (stall, open) in stalls.iter_mut().zip([&polled, &unpolled]) {
+			gave_up.push(stall.poll(&open.open, &clock, &open.waiter).is_ready());
+		}
+	}
+	assert_eq!(
+		gave_up,
+		[false, false, false, false, true, true, true, true],
+		"both give up two STALLs after arming"
+	);
+}

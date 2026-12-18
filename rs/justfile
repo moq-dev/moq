@@ -55,7 +55,7 @@ fix *args:
     rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
     cargo shear --fix
     cargo hakari generate
-    cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
+    bash sh/rs/sort.sh
 
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
@@ -241,10 +241,12 @@ android *args:
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
     dynamic="$(readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$dynamic" | grep -q 'libc++_shared'
     undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-android-test --all-targets "$@" -- -D warnings
 
-# Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
-# reaches. Needs an NDK, like `android`, and adb;
-# android.yml's `emulator` job runs it on an x86_64 emulator.
+# Run rs/moq-android-test's MediaCodec tests on the Android device or emulator
+# adb reaches, as a shell process. Needs an NDK, like `android`, and adb, both
+# in `nix develop .#android-test`; `just kt android-test` runs them in an app.
+# android.yml's `emulator` job runs both on an x86_64 emulator.
 [positional-arguments]
 android-test *args:
     sh/rs/android-test.sh "$@"
@@ -517,13 +519,29 @@ tsan suite="all":
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Needs `cargo install --locked
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
-# finishing in minutes is narrowed, never given a longer timeout.
-kani:
-    cargo kani -p kongest --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    cargo kani -p kuic --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    kani rs/moq-auth/verify/path.rs
-    cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    cargo kani -p kixel-net --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+# finishing in minutes is narrowed, never given a longer timeout. Pass a crate to prove only
+# it (Nightly runs one matrix job per crate); a new crate registers here and in suite-kani.yml.
+[positional-arguments]
+kani crate="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    crates=(kongest kuic moq-auth moq-net kixel-net)
+    target="${CARGO_TARGET_DIR:-target}/kani"
+    prove() {
+        case "$1" in
+            kongest) cargo kani -p kongest --target-dir "$target" ;;
+            kuic) cargo kani -p kuic --target-dir "$target" ;;
+            moq-auth) kani rs/moq-auth/verify/path.rs ;;
+            moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
+            kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
+            *) echo "unknown Kani crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
+        esac
+    }
+    if [ -n "${1:-}" ]; then
+        prove "$1"
+    else
+        for crate in "${crates[@]}"; do prove "$crate"; done
+    fi
 
 # Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:

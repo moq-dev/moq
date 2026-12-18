@@ -156,7 +156,7 @@ impl Writer<'_> {
 		}
 		// A skip says the key will never be produced, so it is final. A drop is not: a
 		// publisher may re-create a group it cut or aborted.
-		if state.skipped(info.start) {
+		if state.refuse_skipped(info.start) {
 			return Err(Error::Skipped);
 		}
 		let (start, content) = match admit {
@@ -224,7 +224,13 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
-		let cached = state.skip_groups(groups);
+		let cached = match self.1 {
+			Some(_) => {
+				let span = state.data.fills.read().answer_span(&groups);
+				state.skip_from(groups, state::Source::Answer(&span))
+			}
+			None => state.skip_groups(groups),
+		};
 		state.charge_debt();
 		let deferred = state.deferred();
 		drop(state);
@@ -501,6 +507,15 @@ impl Producer {
 		self.writer().create_unopened(group)
 	}
 
+	/// Create group `key` as a fill brings it: fetched, so it sets no live edge.
+	#[cfg(test)]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn create_fetched(&self, key: u64) -> Result<group::Producer> {
+		self.modify()?
+			.insert_group_request(key, group::Bounds::default(), None)?
+			.ok_or(Error::Duplicate)
+	}
+
 	/// [`Self::create_empty`], unless another live group already holds the start.
 	#[cfg(test)]
 	pub(crate) fn claim_empty(&self, group: group::Info) -> Result<Option<group::Producer>> {
@@ -610,7 +625,7 @@ impl Producer {
 		{
 			return Err(Error::Closed);
 		}
-		if state.skipped(start) {
+		if state.refuse_skipped(start) {
 			return Err(Error::Skipped);
 		}
 		// Below the head an append settled: the producer said it will not go back.

@@ -357,7 +357,7 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let (ordered_done, arrival_done) = tokio::join!(
+	let (ordered_done, arrival_done) = futures::join!(
 		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
 		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
 	);
@@ -737,8 +737,8 @@ async fn expired_groups_read_as_the_source() {
 		until: None,
 		before: &[Step::Append(1), Step::Append(3), Step::Expire],
 		after: &[Step::Finish],
-		early: &["gap 0..3 not found", "group 3"],
-		ordered: &["gap 0..3 not found", "group 3", "end"],
+		early: &["gap 1..2 not found", "group 3"],
+		ordered: &["gap 1..2 not found", "group 3", "end"],
 		join: None,
 	})
 	.await;
