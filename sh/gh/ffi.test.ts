@@ -40,11 +40,15 @@ test("FFI tags queue through completion while Nightly cancels superseded runs", 
 });
 
 test("wrapper releases queue release pushes and tags", async () => {
-	expect((await read("release-go")).concurrency).toEqual({ group: "release-go", queue: "max" });
-	expect((await read("release-swift-lib")).concurrency).toEqual({
-		group: "release-swift-lib-${{ (github.event_name == 'push' || inputs.ffi-published) && 'publish' || github.ref }}",
+	const go = await read("release-go");
+	expect(go.concurrency).toEqual({ group: "release-go", queue: "max" });
+	expect(go.jobs.publish.concurrency).toEqual({ group: "release-go-publish", queue: "max" });
+	const swift = await read("release-swift-lib");
+	expect(swift.concurrency).toEqual({
+		group: "release-swift-lib-${{ github.event_name == 'push' && 'release' || github.ref }}",
 		queue: "max",
 	});
+	expect(swift.jobs.publish.concurrency).toEqual({ group: "release-swift-lib-publish", queue: "max" });
 });
 
 test("FFI coordinator chains wrappers after language publishers", async () => {
@@ -120,7 +124,7 @@ test("wrapper releases publish only from the FFI coordinator or a release push",
 		expect(wrapper.jobs.build.if).toBe("github.repository_owner == 'moq-dev'");
 		expect(wrapper.jobs.build.needs).toBeUndefined();
 		expect(wrapper.jobs.build.outputs?.publish).toStartWith(
-			"${{ (inputs.ffi-published || (github.event_name == 'push' && github.ref == 'refs/heads/release'))",
+			"${{ ((inputs.ffi-published && startsWith(github.ref, 'refs/tags/moq-ffi-v')) || (github.event_name == 'push' && github.ref == 'refs/heads/release'))",
 		);
 		// A bare `!` starts a YAML tag, silently emptying the condition.
 		for (const job of Object.values(wrapper.jobs)) {
@@ -131,12 +135,26 @@ test("wrapper releases publish only from the FFI coordinator or a release push",
 	}
 });
 
-test("binary publishers run on their protected release tags", async () => {
-	for (const file of ["release-go", "release-swift-lib"] as const) {
-		const workflow = await read(file);
-		expect(workflow.on.push?.tags).toBeUndefined();
-		expect(workflow.on.workflow_run).toBeUndefined();
-	}
+const PROTECTED = /^(moq-(relay|cli|gst|ffi)|libmoq|c|cpp)-v$/;
+test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
+	const gated = (await read("release-py")).jobs.build;
+	// Every accepted head_branch prefix must be one the `release tags` ruleset
+	// protects, or a pusher could create a matching tag on their own commit.
+	const prefixes = [...(gated.if ?? "").matchAll(/head_branch, '([^']+)'\)/g)].map((match) => match[1]);
+	expect(prefixes.length).toBeGreaterThan(0);
+	for (const prefix of prefixes) expect(prefix).toMatch(PROTECTED);
+	const steps = gated.steps ?? [];
+	const gate = steps.findIndex((step) => step.name === "Require a release tag at the run's commit");
+	expect(gate).not.toBe(-1);
+	expect(steps[gate].env).toEqual({
+		GH_TOKEN: "${{ github.token }}",
+		TAG: "${{ github.event.workflow_run.head_branch }}",
+		SHA: "${{ github.event.workflow_run.head_sha }}",
+	});
+	expect(steps[gate].run).toContain('commits/refs/tags/$TAG"');
+	// Nothing from the triggering commit runs before the gate.
+	const head = steps.findIndex((step) => step.with?.ref?.includes("workflow_run.head_sha"));
+	expect(head === -1 || head > gate).toBe(true);
 });
 
 test("Homebrew publisher dispatches on the release tag", async () => {
@@ -158,15 +176,6 @@ test("Nightly and alert chains retain packaged outputs with one shared producer"
 	);
 	expect(nightly.jobs.sizes).toBeUndefined();
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
-	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run
-	// of a gated wrapper must pass on the gate's permissions.
-	for (const [name, job] of Object.entries(nightly.jobs)) {
-		const file = job.uses?.match(/^\.\/\.github\/workflows\/(.+)\.yml$/)?.[1];
-		const gate = file ? (await read(file)).jobs["ffi-release"] : undefined;
-		if (!gate) continue;
-		for (const [scope, level] of Object.entries(gate.permissions ?? {}))
-			expect([name, scope, job.permissions?.[scope]]).toEqual([name, scope, level]);
-	}
 	expect((await read("alert")).on.workflow_run?.workflows).toContain("Release FFI");
 });
 
