@@ -23,5 +23,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bound kuic unacknowledged packet-number distance](/quest/0.22.0/kuic-packet-number-distance.md) - removes the 1 real `kuic` panic site (`PacketNumber::new`)
 - [Enable clippy::allow_attributes across the Rust workspace](/quest/0.22.x/clippy-allow-attributes.md) - enforces `#[expect]` over `#[allow]`

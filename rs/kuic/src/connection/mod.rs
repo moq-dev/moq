@@ -2995,7 +2995,9 @@ impl<R: Route> Conn<R> {
 		// Only path 0 runs the handshake
 		let numbers = &self.paths[R::ZERO].spaces[SpaceId::Handshake];
 		let crypto = self.spaces[SpaceId::Handshake].crypto.as_ref().unwrap();
-		let pn = PacketNumber::new(numbers.next_packet_number, numbers.largest_acked_packet.unwrap_or(0)).len();
+		// A number too far ahead to encode closes the connection before it is sent
+		let pn = PacketNumber::new(numbers.next_packet_number, numbers.largest_acked_packet.unwrap_or(0))
+			.map_or(4, PacketNumber::len);
 		// flags + version + dcid len + dcid + scid len + scid + length + pn
 		let header = 1 + 4 + 1 + self.cids[R::ZERO].remote().active().len() + 1 + self.handshake_cid.len() + 2 + pn;
 		let frames = (crypto.header.local.sample_size() + 4)
@@ -6211,7 +6213,8 @@ impl<R: Route> Conn<R> {
 		let p = &self.paths[path];
 		let numbers = &p.spaces[SpaceId::Data];
 		let pn = p.packet_number_filter.peek(numbers);
-		let pn_len = PacketNumber::new(pn, numbers.largest_acked_packet.unwrap_or(0)).len();
+		// A number too far ahead to encode closes the connection before it is sent
+		let pn_len = PacketNumber::new(pn, numbers.largest_acked_packet.unwrap_or(0)).map_or(4, PacketNumber::len);
 		self.spaces.data.overhead_1rtt(cid_len, pn_len)
 	}
 
