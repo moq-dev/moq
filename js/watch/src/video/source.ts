@@ -9,16 +9,37 @@ import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./con
 import { choose, enabledRenditions, MARGIN, price, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
 
-// The rate each rendition's media was measured to need, by name, on the broadcast path it was read
-// from: a name means the same media only within one path.
-type Observed = { path: Moq.Path.Valid; rates: ReadonlyMap<string, number> };
+// The media a rendition reads: its track, in the broadcast its catalog entry names.
+type Media = Pick<Catalog.VideoConfig, "broadcast" | "track">;
+
+// A rate a rendition's media was measured to need, and that media: the rendition's ID may later
+// name other media.
+type Measured = { media: Media; rate: number };
+
+// What was measured of each rendition, by ID, on the broadcast path whose catalog listed it.
+type Observed = { path: Moq.Path.Valid; rates: ReadonlyMap<string, Measured> };
 
 // No rendition observed.
 const NONE: ReadonlyMap<string, number> = new Map();
 
-// The rates `observed` on `path`.
-function observedOn(path: Moq.Path.Valid | undefined, observed: Observed | undefined): ReadonlyMap<string, number> {
-	return observed !== undefined && observed.path === path ? observed.rates : NONE;
+// Whether the rendition `available` lists as `id` still reads `media`: a track name keeps its
+// content, so only a different track or broadcast makes a measurement stale.
+function reads(available: Record<string, Catalog.VideoConfig>, id: string, media: Media): boolean {
+	if (!Object.hasOwn(available, id)) return false;
+	const config = available[id];
+	return config.broadcast === media.broadcast && Catalog.track(config, id) === Catalog.track(media, id);
+}
+
+// The rates `observed` on `path` of the media the renditions `available` lists still read.
+function observedOn(
+	path: Moq.Path.Valid | undefined,
+	observed: Observed | undefined,
+	available: Record<string, Catalog.VideoConfig>,
+): ReadonlyMap<string, number> {
+	if (observed === undefined || observed.path !== path) return NONE;
+	const rates = new Map<string, number>();
+	for (const [id, { media, rate }] of observed.rates) if (reads(available, id, media)) rates.set(id, rate);
+	return rates;
 }
 
 /** What the viewer wants from the video rendition; the source picks the best one within it. */
@@ -42,11 +63,12 @@ export type Target = {
 	height?: number;
 
 	/**
-	 * Maximum desired bitrate in bits per second, a cap rather than a hint: selection picks the
-	 * best rendition within it, and `0` picks the lowest-priced rendition. A rendition's price is its
-	 * declared bitrate, else the larger of what its coded size typically costs
+	 * Desired bitrate budget in bits per second: selection picks the best rendition priced within it,
+	 * or the lowest-priced rendition when none fits (so `0` picks the lowest). A rendition's price is
+	 * its declared bitrate, else the larger of what its coded size typically costs
 	 * (`Catalog.Video.expectedBitrate`) and the rate its media was measured to need while it played.
-	 * `name` overrides it. Omit it to select from the `rate` input instead.
+	 * Not a guarantee: `name` overrides it, orientation and preference narrow the candidates first, and
+	 * a size budget's ranking wins where they conflict. Omit it to select from the `rate` input instead.
 	 */
 	bitrate?: number;
 };
@@ -172,7 +194,7 @@ export class Source {
 		// Snapshot the initial ranking. Rate and target changes steer selection without restarting probes.
 		const target = this.in.target.peek();
 		const rate = this.in.rate.peek() ?? this.#rate;
-		const observed = observedOn(broadcast?.in.name.peek(), this.#observed.peek());
+		const observed = observedOn(broadcast?.in.name.peek(), this.#observed.peek(), renditions);
 		const order = Catalog.Video.ranked(renditions).map(([name]) => name);
 		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
 		this.#probe.run(
@@ -190,7 +212,8 @@ export class Source {
 		const target = effect.get(this.in.target);
 		// Read the rate only when it steers selection, so a pinned choice doesn't rerun with it.
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
-		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate, this.#observing(effect));
+		const observed = this.#observing(effect, available);
+		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate, observed);
 		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
@@ -205,7 +228,7 @@ export class Source {
 	#runCeiling(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
 		const target = effect.get(this.in.target);
-		const observed = this.#observing(effect);
+		const observed = this.#observing(effect, available);
 		// An unlimited rate picks the best rendition bandwidth could ever buy.
 		const best = choose(effect.get(this.#out.catalog), available, target, Number.POSITIVE_INFINITY, observed);
 		// Priced as selection prices it, so the ceiling reaches a source that declares no bitrate.
@@ -217,28 +240,30 @@ export class Source {
 	}
 
 	/**
-	 * Record the rate, in bits per second, the media of the rendition `key` names was measured to
-	 * need, which selection never prices it below while it declares no bitrate.
+	 * Record the rate, in bits per second, `media` was measured to need when read as the rendition
+	 * `key` names, which selection never prices that rendition below while it declares no bitrate and
+	 * still reads that media.
 	 *
 	 * @internal Fed by the decoder reading the rendition.
 	 */
-	observe(key: Key, rate: number): void {
+	observe(key: Key, media: Media, rate: number): void {
 		// Another broadcast's, such as an outgoing one still read during a switch, is other media.
 		if (key.path !== this.in.broadcast.peek()?.in.name.peek()) return;
 		const observed = this.#observed.peek();
 		const rates = new Map(observed?.path === key.path ? observed.rates : undefined);
-		if (rates.get(key.id) === rate) return;
-		rates.set(key.id, rate);
-		// Only renditions still offered, so a catalog that keeps renaming its own can't grow it.
+		const last = rates.get(key.id);
+		if (last?.rate === rate && last.media.broadcast === media.broadcast && last.media.track === media.track) return;
+		rates.set(key.id, { media, rate });
+		// Only media still offered, so a catalog that keeps renaming its own can't grow it.
 		const available = this.#out.available.peek();
-		for (const id of rates.keys()) if (!Object.hasOwn(available, id)) rates.delete(id);
+		for (const [id, measured] of rates) if (!reads(available, id, measured.media)) rates.delete(id);
 		this.#observed.set({ path: key.path, rates });
 	}
 
-	// The rates observed on the broadcast selection reads now.
-	#observing(effect: Effect): ReadonlyMap<string, number> {
+	// The rates observed on the broadcast selection reads now, of the media `available` still reads.
+	#observing(effect: Effect, available: Record<string, Catalog.VideoConfig>): ReadonlyMap<string, number> {
 		const broadcast = effect.get(this.in.broadcast);
-		return observedOn(broadcast && effect.get(broadcast.in.name), effect.get(this.#observed));
+		return observedOn(broadcast && effect.get(broadcast.in.name), effect.get(this.#observed), available);
 	}
 
 	/** Stop and release everything this holds. */

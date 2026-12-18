@@ -444,7 +444,7 @@ export class Decoder {
 			stats: this.#out.stats,
 			tally: this.#tally,
 			key: feedback,
-			observe: (rate) => this.source.observe(feedback, rate),
+			observe: (rate) => this.source.observe(feedback, playback, rate),
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
@@ -1239,6 +1239,7 @@ class Rendition {
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
 		this.clock.reset();
+		this.#meter.reset();
 		this.#resetPending = true;
 	}
 

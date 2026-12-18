@@ -194,14 +194,14 @@ function manualAt(ms: number) {
 		[Symbol.dispose]: installed.close,
 	};
 }
-function sample(group: bigint, timestamp: number, keyframe = true): Read {
+function sample(group: bigint, timestamp: number, keyframe = true, bytes = 1): Read {
 	return {
 		kind: "frame",
 		group,
 		frame: {
 			arrival: now(),
 			timestamp: Duration.micros(timestamp),
-			payload: new Uint8Array([1]),
+			payload: new Uint8Array(bytes).fill(1),
 			keyframe,
 		},
 	};
@@ -918,6 +918,27 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.outputs).toEqual([0, 0]);
 			expect(playback.resets).toBe(1);
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(0));
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A declared restart may reuse the last timeline's timestamps, so its media is measured on its own.
+	it(`${kind} measures a restarted timeline apart from the one it replaced`, async () => {
+		// 10 kB pictures every 500 ms, a group each second: 160 kb/s.
+		const picture = (group: bigint, ms: number, keyframe = true) => sample(group, ms * 1000, keyframe, 10_000);
+		const playback = await guardedPlayback(kind, [
+			picture(1n, 0),
+			picture(1n, 500, false),
+			marker(1n, 1_000_000),
+			picture(2n, 0),
+			picture(2n, 500, false),
+			picture(3n, 1000),
+		]);
+		const ceiling = playback.decoder.source.out.ceiling;
+		try {
+			await waitFor(ceiling, (value) => value !== undefined && value > 100_000);
+			expect(ceiling.peek()).toBe(Math.ceil(160_000 / 0.8));
 		} finally {
 			playback.close();
 		}

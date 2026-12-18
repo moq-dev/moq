@@ -732,7 +732,7 @@ describe("Source viewer ceiling", () => {
 			expect(source.out.track.peek()).toBe("source");
 
 			// It sends 15 Mb/s, which the link can't carry: the rung, and a ceiling that affords the source.
-			source.observe({ path: Path.from("live"), id: "source" }, 15_000_000);
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000);
 			await waitFor(source.out.track, (value) => value === "720p");
 			expect(source.out.track.peek()).toBe("720p");
 			expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
@@ -761,16 +761,42 @@ describe("Source viewer ceiling", () => {
 			await waitFor(source.out.track, (value) => value === "720p");
 			await waitFor(source.out.ceiling, (value) => value === sized);
 			// A declared bitrate is the encoder's ceiling, which a measurement never raises.
-			source.observe({ path: Path.from("live"), id: "720p" }, 5_000_000);
-			source.observe({ path: Path.from("live"), id: "source" }, 7_000_000);
+			source.observe({ path: Path.from("live"), id: "720p" }, {}, 5_000_000);
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 7_000_000);
 			await waitFor(source.out.ceiling, (value) => value === Math.ceil(7_000_000 / 0.8));
 			await yieldNow();
 			expect(source.out.track.peek()).toBe("720p");
 
 			// The same name on another broadcast is other media.
-			source.observe({ path: Path.from("other"), id: "source" }, 50_000_000);
+			source.observe({ path: Path.from("other"), id: "source" }, {}, 50_000_000);
 			await yieldNow();
 			expect(source.out.ceiling.peek()).toBe(Math.ceil(7_000_000 / 0.8));
+		} finally {
+			source.close();
+		}
+	});
+
+	it("forgets a measurement once its rendition reads other media", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		const rung = config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 });
+		const { broadcast, catalog } = mutableBroadcast({ source: source1080, "720p": rung });
+		const source = new Source({ broadcast, rate: 10_000_000 });
+		try {
+			await waitFor(source.out.track, (value) => value === "source");
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			// A new label names the same media, still too costly for the link.
+			catalog.set({ video: { renditions: { source: { ...source1080, label: "Source" }, "720p": rung } } });
+			await waitFor(source.out.available, (value) => value.source?.label === "Source");
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
+
+			// Another track under the same ID is priced at its size again, which fits.
+			catalog.set({ video: { renditions: { source: { ...source1080, track: "new" }, "720p": rung } } });
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
 		} finally {
 			source.close();
 		}

@@ -525,7 +525,7 @@ enum Price {
 	/// The catalog's bitrate: its encoder's ceiling, which nothing measured raises.
 	Declared(u64),
 	/// No bitrate declared: video at what its coded size typically costs, if known, else the kind's
-	/// default, and never below what the segments served needed (see [`Rendition::bandwidth`]).
+	/// default, and never below the peak segment rate served (see [`Rendition::bandwidth`]).
 	Estimated(Option<u64>),
 }
 
@@ -568,24 +568,6 @@ impl From<&VideoConfig> for Metadata {
 	}
 }
 
-/// The whole segments this edge served of a rendition: their bytes over their presentation time.
-#[derive(Default)]
-struct Served {
-	bytes: u64,
-	duration: Duration,
-}
-
-impl Served {
-	/// Their rate in bits per second, or zero before any.
-	fn rate(&self) -> u64 {
-		let nanos = self.duration.as_nanos();
-		if nanos == 0 {
-			return 0;
-		}
-		u64::try_from(u128::from(self.bytes) * 8 * 1_000_000_000 / nanos).unwrap_or(u64::MAX)
-	}
-}
-
 /// A single HLS rendition: master-playlist metadata, its window over its media track's groups
 /// numbered on the broadcast's grid (which renders its media playlist), and on-demand segment
 /// fetching.
@@ -619,8 +601,9 @@ pub struct Rendition {
 	target_duration: u64,
 	/// Segments listed past the target duration, counted to rate-limit their warning.
 	overruns: AtomicU64,
-	/// What this edge served, which floors an undeclared [`bandwidth`](Self::bandwidth).
-	served: Mutex<Served>,
+	/// The peak rate, in bits per second, of the whole segments this edge served, which floors an
+	/// undeclared [`bandwidth`](Self::bandwidth); zero before any.
+	served: AtomicU64,
 	/// Payload group lookups made for indexing, apart from delivery to clients.
 	pub(super) probes: AtomicU64,
 	/// The catalog's `sync.clock`: the wall anchor segment times map through. Absent when the
@@ -855,28 +838,26 @@ impl Rendition {
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`: the catalog's bitrate, else for video what its coded size typically
 	/// costs ([`VideoConfig::expected_bitrate`]), else a per-kind default. An undeclared one never
-	/// advertises less than the whole segments this edge served needed, so a source sending more
-	/// than its size's typical cost isn't offered to a player that can't carry it.
+	/// advertises less than the peak segment rate this edge served, as HLS defines `BANDWIDTH`, so a
+	/// source sending more than its size's typical cost isn't offered to a player that can't carry it.
 	pub fn bandwidth(&self) -> u64 {
 		let price = self.metadata().price;
 		match price {
 			Price::Declared(bitrate) => bitrate,
 			Price::Estimated(estimate) => {
-				let served = self
-					.served
-					.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.rate();
+				let served = self.served.load(Ordering::Relaxed);
 				estimate.unwrap_or(default_bandwidth(self.kind)).max(served)
 			}
 		}
 	}
 
-	/// Count a whole segment this edge served: `bytes` of media presenting for `duration`.
+	/// Count a whole segment this edge served: `bytes` of media presenting for `duration`. It is
+	/// measured over at least the segment length, so a segment a break cut short can't spike the
+	/// peak, which only ever rises.
 	fn serve(&self, bytes: usize, duration: Duration) {
-		let mut served = self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		served.bytes = served.bytes.saturating_add(bytes as u64);
-		served.duration = served.duration.saturating_add(duration);
+		let nanos = duration.max(self.segment).as_nanos().max(1);
+		let rate = u64::try_from(bytes as u128 * 8 * 1_000_000_000 / nanos).unwrap_or(u64::MAX);
+		self.served.fetch_max(rate, Ordering::Relaxed);
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
@@ -959,7 +940,7 @@ impl Rendition {
 			config: Config::Video(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
-			served: Mutex::default(),
+			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
@@ -1004,7 +985,7 @@ impl Rendition {
 			config: Config::Audio(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
-			served: Mutex::default(),
+			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),

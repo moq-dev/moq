@@ -35,6 +35,12 @@ export class Meter {
 		return rate;
 	}
 
+	/** Forget the open window, as at a new timeline whose group starts need not precede it. */
+	reset(): void {
+		this.#start = undefined;
+		this.#bytes = 0;
+	}
+
 	#restart(start: Duration, bytes: number): void {
 		this.#start = start;
 		this.#bytes = bytes;
