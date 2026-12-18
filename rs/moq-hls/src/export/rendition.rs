@@ -519,9 +519,19 @@ struct At {
 	media: moq_net::Timestamp,
 }
 
+/// What a rendition is advertised at, from its catalog config.
+#[derive(Clone, Copy)]
+enum Price {
+	/// The catalog's bitrate: its encoder's ceiling, which nothing measured raises.
+	Declared(u64),
+	/// No bitrate declared: video at what its coded size typically costs, if known, else the kind's
+	/// default, and never below what the segments served needed (see [`Rendition::bandwidth`]).
+	Estimated(Option<u64>),
+}
+
 /// Catalog hints that can change without replacing the media or its window.
 pub(super) struct Metadata {
-	bitrate: Option<u64>,
+	price: Price,
 	framerate: Option<f64>,
 	enabled: bool,
 	lang: Option<String>,
@@ -531,7 +541,7 @@ pub(super) struct Metadata {
 impl From<&AudioConfig> for Metadata {
 	fn from(config: &AudioConfig) -> Self {
 		Self {
-			bitrate: config.bitrate,
+			price: config.bitrate.map_or(Price::Estimated(None), Price::Declared),
 			framerate: None,
 			enabled: config.enabled,
 			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
@@ -546,12 +556,33 @@ impl From<&VideoConfig> for Metadata {
 			// A sized rendition that declares no bitrate, such as a transcoder's copy of its
 			// source, is advertised at what a typical encoder caps its size at, so it still ranks
 			// above smaller rungs that declare theirs.
-			bitrate: config.expected_bitrate(),
+			price: match config.bitrate {
+				Some(bitrate) => Price::Declared(bitrate),
+				None => Price::Estimated(config.expected_bitrate()),
+			},
 			framerate: config.framerate,
 			enabled: config.enabled,
 			lang: None,
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
 		}
+	}
+}
+
+/// The whole segments this edge served of a rendition: their bytes over their presentation time.
+#[derive(Default)]
+struct Served {
+	bytes: u64,
+	duration: Duration,
+}
+
+impl Served {
+	/// Their rate in bits per second, or zero before any.
+	fn rate(&self) -> u64 {
+		let nanos = self.duration.as_nanos();
+		if nanos == 0 {
+			return 0;
+		}
+		u64::try_from(u128::from(self.bytes) * 8 * 1_000_000_000 / nanos).unwrap_or(u64::MAX)
 	}
 }
 
@@ -588,6 +619,8 @@ pub struct Rendition {
 	target_duration: u64,
 	/// Segments listed past the target duration, counted to rate-limit their warning.
 	overruns: AtomicU64,
+	/// What this edge served, which floors an undeclared [`bandwidth`](Self::bandwidth).
+	served: Mutex<Served>,
 	/// Payload group lookups made for indexing, apart from delivery to clients.
 	pub(super) probes: AtomicU64,
 	/// The catalog's `sync.clock`: the wall anchor segment times map through. Absent when the
@@ -820,10 +853,26 @@ impl Rendition {
 	}
 
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
-	/// and the DASH `bandwidth`. Video without one estimates it from its coded size
-	/// ([`VideoConfig::expected_bitrate`]); unsized video and audio fall back to a per-kind default.
+	/// and the DASH `bandwidth`: the catalog's bitrate, else for video what its coded size typically
+	/// costs ([`VideoConfig::expected_bitrate`]), else a per-kind default. An undeclared one never
+	/// advertises less than the whole segments this edge served needed, so a source sending more
+	/// than its size's typical cost isn't offered to a player that can't carry it.
 	pub fn bandwidth(&self) -> u64 {
-		self.metadata().bitrate.unwrap_or(default_bandwidth(self.kind))
+		let price = self.metadata().price;
+		match price {
+			Price::Declared(bitrate) => bitrate,
+			Price::Estimated(estimate) => {
+				let served = self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate();
+				estimate.unwrap_or(default_bandwidth(self.kind)).max(served)
+			}
+		}
+	}
+
+	/// Count a whole segment this edge served: `bytes` of media presenting for `duration`.
+	fn serve(&self, bytes: usize, duration: Duration) {
+		let mut served = self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		served.bytes = served.bytes.saturating_add(bytes as u64);
+		served.duration = served.duration.saturating_add(duration);
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
@@ -852,6 +901,7 @@ impl Rendition {
 
 	/// Take the language and label from the same catalog update.
 	pub(super) fn audio_variant(&self, uri: String, include: Option<&str>) -> super::master::LiveAudio {
+		let bandwidth = self.bandwidth();
 		let metadata = self.metadata();
 		let name = metadata.label.clone().unwrap_or_else(|| match include {
 			Some(id) => format!("{id}/{}", self.name),
@@ -861,7 +911,7 @@ impl Rendition {
 			variant: super::master::AudioVariant {
 				name,
 				uri,
-				bandwidth: metadata.bitrate.unwrap_or(DEFAULT_AUDIO_BITRATE),
+				bandwidth,
 				codec: self.codec.clone(),
 			},
 			lang: metadata.lang.clone(),
@@ -905,6 +955,7 @@ impl Rendition {
 			config: Config::Video(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
+			served: Mutex::default(),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
@@ -949,6 +1000,7 @@ impl Rendition {
 			config: Config::Audio(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
+			served: Mutex::default(),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
@@ -2336,6 +2388,7 @@ impl Fetch {
 			part.bytes = body.slice(offset..offset + len);
 			offset += len;
 		}
+		rendition.serve(body.len(), row.duration);
 		Ok(Fetching::Whole(body))
 	}
 

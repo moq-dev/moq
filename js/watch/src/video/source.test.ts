@@ -27,6 +27,7 @@ function mockBroadcast(renditions: Record<string, Catalog.VideoConfig>): Broadca
 	return {
 		in: {
 			connection: new Signal(undefined),
+			name: new Signal(Path.from("live")),
 		},
 		out: {
 			catalog: new Signal({ video: { renditions } }),
@@ -43,7 +44,7 @@ function mutableBroadcast(renditions: Record<string, Catalog.VideoConfig>): {
 	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
 	return {
 		broadcast: {
-			in: { connection: new Signal(undefined) },
+			in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
 			out: { catalog },
 			origin: new Signal(undefined),
 			snapshot: new Signal(undefined),
@@ -555,7 +556,7 @@ describe("rotated renditions", () => {
 			[180, "360p"],
 		] as const) {
 			const broadcast = {
-				in: { connection: new Signal(undefined) },
+				in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
 				out: { catalog: new Signal({ video: { renditions, rotation } }) },
 				origin: new Signal(undefined),
 				snapshot: new Signal(undefined),
@@ -711,6 +712,65 @@ describe("Source viewer ceiling", () => {
 			rate.set(ceiling);
 			await waitFor(source.out.track, (value) => value === "source");
 			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("never prices an unlabelled source below the rate it was measured to need", async () => {
+		const rate = new Signal<number | undefined>(10_000_000);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				source: config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 }),
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+			}),
+			rate,
+		});
+		try {
+			// Priced at its size's typical cost, about 6 Mb/s, the source fits a 10 Mb/s link.
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+
+			// It sends 15 Mb/s, which the link can't carry: the rung, and a ceiling that affords the source.
+			source.observe({ path: Path.from("live"), id: "source" }, 15_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
+
+			// A link that carries what it measured selects it again.
+			rate.set(20_000_000);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps a declared bitrate, and ignores rates measured on another broadcast", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		const sized = Math.ceil((Catalog.Video.expectedBitrate(source1080) ?? 0) / 0.8);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
+				source: source1080,
+			}),
+			rate: 3_500_000,
+		});
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			await waitFor(source.out.ceiling, (value) => value === sized);
+			// A declared bitrate is the encoder's ceiling, which a measurement never raises.
+			source.observe({ path: Path.from("live"), id: "720p" }, 5_000_000);
+			source.observe({ path: Path.from("live"), id: "source" }, 7_000_000);
+			await waitFor(source.out.ceiling, (value) => value === Math.ceil(7_000_000 / 0.8));
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// The same name on another broadcast is other media.
+			source.observe({ path: Path.from("other"), id: "source" }, 50_000_000);
+			await yieldNow();
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(7_000_000 / 0.8));
 		} finally {
 			source.close();
 		}

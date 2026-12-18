@@ -93,22 +93,34 @@ function byDimensions(width: number | undefined, height: number | undefined, rot
 }
 
 /**
- * Filter and rank renditions by a maximum bitrate budget.
- * A rendition's bitrate is the one it declares, else what its coded size typically costs
- * ({@link Catalog.Video.expectedBitrate}), so a transcoder's unlabelled source is still priced.
+ * What selection pays for a rendition, in bits per second: the bitrate it declares, else the larger
+ * of what its coded size typically costs ({@link Catalog.Video.expectedBitrate}) and the rate its
+ * media was `observed` to need, so a transcoder's unlabelled source is priced before it plays and
+ * never below what it sends once it has. Undefined for an unsized rendition never observed.
+ */
+export function price(config: Catalog.VideoConfig, observed: number | undefined): number | undefined {
+	if (config.bitrate !== undefined) return config.bitrate;
+	const expected = Catalog.Video.expectedBitrate(config);
+	if (expected === undefined || observed === undefined) return expected ?? observed;
+	return Math.max(expected, observed);
+}
+
+/**
+ * Filter and rank renditions by a maximum bitrate budget, each at its {@link price} given the rates
+ * `observed` by rendition name.
  * Returns renditions within budget, best first as {@link Catalog.Video.ranked} orders them (largest
  * picture, then highest bitrate), so a wider budget never trades a larger picture for a smaller one
  * that costs more, such as an AV1 source for an H.264 rung.
- * Over-budget renditions, and unsized ones that declare no bitrate, are excluded.
+ * Over-budget renditions, and unpriced ones, are excluded.
  * If nothing is within budget, falls back to the single lowest-bitrate rendition.
  */
-function byBitrate(target: number): RenditionFilter {
+function byBitrate(target: number, observed: ReadonlyMap<string, number>): RenditionFilter {
 	return (entries) => {
 		const within: [string, Catalog.VideoConfig][] = [];
 		const rest: { name: string; bitrate: number }[] = [];
 
 		for (const [name, config] of entries) {
-			const bitrate = Catalog.Video.expectedBitrate(config);
+			const bitrate = price(config, observed.get(name));
 			if (bitrate === undefined) continue;
 			if (bitrate <= target) {
 				within.push([name, config]);
@@ -173,12 +185,14 @@ export function steers(available: Record<string, Catalog.VideoConfig>, target: T
 	return !(target?.name && Object.hasOwn(available, target.name)) && target?.bitrate === undefined;
 }
 
-// Pick among the enabled renditions, given the receive rate if known.
+// Pick among the enabled renditions, given the receive rate if known and the rates each rendition's
+// media was observed to need, by name.
 export function choose(
 	section: Catalog.Video | undefined,
 	available: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
 	rate: number | undefined,
+	observed: ReadonlyMap<string, number>,
 ): string | undefined {
 	if (target?.name && Object.hasOwn(available, target.name)) return target.name;
 	if (Object.keys(available).length === 0) return undefined;
@@ -189,7 +203,12 @@ export function choose(
 
 	// Orientation first, so a lower preference ranks a broadcast's secondary orientation
 	// rather than dropping it as a decode fallback.
-	return select(preferredRenditions(orientedRenditions(section, available, target)), target, section?.rotation);
+	return select(
+		preferredRenditions(orientedRenditions(section, available, target)),
+		target,
+		section?.rotation,
+		observed,
+	);
 }
 
 /**
@@ -205,6 +224,7 @@ function select(
 	renditions: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
 	rotation: number | undefined,
+	observed: ReadonlyMap<string, number>,
 ): string | undefined {
 	const entries = Object.entries(renditions);
 	if (entries.length === 0) return undefined;
@@ -232,7 +252,7 @@ function select(
 	}
 
 	if (target?.bitrate != null) {
-		return byBitrate(target.bitrate)(eligible)[0];
+		return byBitrate(target.bitrate, observed)(eligible)[0];
 	}
 	// No budget: the same rank as Rust's single-rendition egresses.
 	return Catalog.Video.ranked(Object.fromEntries(eligible))[0][0];

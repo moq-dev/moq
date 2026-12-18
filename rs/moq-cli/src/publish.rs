@@ -746,9 +746,14 @@ async fn capture(
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
 ) -> anyhow::Result<()> {
-	// The gate passes to the video, which releases it once the capture driver holds the catalog
-	// itself until its renditions register, so they open it together with the audio.
-	let video_gate = video.is_some().then_some(gate);
+	// The gate holds the first catalog until the capture's tracks register, so it lists them
+	// together with their join interval. The video releases it once its capture driver holds the
+	// catalog itself until its renditions register; audio alone releases it once its track
+	// registers.
+	let (video_gate, audio_gate) = match video {
+		Some(_) => (Some(gate), None),
+		None => (None, Some(gate)),
+	};
 	let has_video = video.is_some();
 	// Kept to end the content once the devices stop: the encoders finish their own tracks.
 	let mut ending = catalog.clone();
@@ -782,7 +787,7 @@ async fn capture(
 	});
 	let mut audio_fut = crate::boxed(|| async move {
 		match audio {
-			Some(audio) => publish_audio(broadcast, catalog, audio).await,
+			Some(audio) => publish_audio(broadcast, catalog, audio, audio_gate).await,
 			None => Ok(Ok(())),
 		}
 	});
@@ -831,12 +836,13 @@ async fn capture(
 ///
 /// A first open or publication that fails is a setup problem, such as a wrong device id or a
 /// denied permission, so it fails the whole publish at once: the outer error. The inner one ends
-/// only the audio.
+/// only the audio. `gate`, when given, is released once the first track registers.
 #[cfg(feature = "capture")]
 async fn publish_audio(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
 	(config, encode, on_demand): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
+	mut gate: Option<moq_mux::catalog::Reserved>,
 ) -> anyhow::Result<anyhow::Result<()>> {
 	let mut reopen = Reopen::default();
 	let mut published = false;
@@ -851,6 +857,7 @@ async fn publish_audio(
 			let (_publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
+			drop(gate.take());
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {

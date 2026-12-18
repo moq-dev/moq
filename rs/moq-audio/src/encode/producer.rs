@@ -238,13 +238,8 @@ struct Terminal {
 	codec_rate: u32,
 }
 
-/// A published track whose PCM layout is not known yet.
-///
-/// The track exists in the broadcast immediately, so its name and subscriber
-/// state are available, while the catalog rendition waits for
-/// [`encode`](Self::encode) to supply the layout it describes. Unlike a catalog
-/// [`Reserved`](moq_mux::catalog::Reserved) this does not withhold the catalog:
-/// subscribers see the broadcast without this rendition until it resolves.
+/// A published track and its catalog rendition, waiting for [`encode`](Self::encode) to spend it
+/// on an encoder.
 struct Reserved {
 	track: moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 }
@@ -261,8 +256,11 @@ impl Reserved {
 		// Lite05 subscribers know what scale to expect and the model layer accepts
 		// Frame::timestamp on append, plus whatever max age the catalog declared.
 		let track = create(catalog.track_info(hang::catalog::PRIORITY.audio))?;
-		// A rendition the catalog refuses drops the track unfinished.
-		let mut track = catalog.audio(
+		// Registered with its longest group, so a broadcast whose tracks all know theirs declares
+		// `sync.interval` in its first catalog rather than waiting for this track to write a window,
+		// which on-demand audio never does without a viewer. A rendition the catalog refuses drops
+		// the track unfinished.
+		let mut track = catalog.reserve().with_interval(registered.interval).audio(
 			track,
 			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
 			None,
@@ -316,6 +314,11 @@ impl Registered {
 
 		let group_samples = options.join.as_nanos() * u128::from(encoder.codec_rate());
 		let group_samples = u64::try_from(group_samples.div_ceil(1_000_000_000)).unwrap_or(u64::MAX);
+		// The packet reaching `group_samples` closes the group, so the longest is that many whole packets.
+		let frame_size = encoder.frame_size() as u128;
+		let longest = u128::from(group_samples).div_ceil(frame_size) * frame_size;
+		let nanos = (longest * 1_000_000_000).div_ceil(u128::from(encoder.codec_rate()));
+		let interval = std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
 
 		Ok(Self {
 			encoder,
@@ -324,6 +327,7 @@ impl Registered {
 			resampler,
 			drift,
 			group_samples,
+			interval,
 			config: catalog,
 		})
 	}
@@ -394,6 +398,9 @@ struct Registered {
 	resampler: Option<Resampler>,
 	drift: Option<Drift>,
 	group_samples: u64,
+	/// The longest group [`group_samples`](Self::group_samples) cuts: the whole packets that reach
+	/// it, which the catalog's `sync.interval` covers.
+	interval: std::time::Duration,
 	config: hang::catalog::AudioConfig,
 }
 
@@ -1515,6 +1522,7 @@ mod tests {
 
 	#[cfg(feature = "capture")]
 	mod capture;
+	mod interval;
 
 	/// The catalog's stats follow the encoder's target from the first rendition on.
 	#[tokio::test(start_paused = true)]

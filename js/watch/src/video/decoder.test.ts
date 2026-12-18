@@ -1317,9 +1317,9 @@ for (const kind of ["legacy", "cmaf"] as const) {
 }
 
 // A legacy container frame: the media timestamp, then one payload byte.
-function legacyFrame(media: Duration): Moq.Group.Frame {
+function legacyFrame(media: Duration, bytes = 1): Moq.Group.Frame {
 	const timestamp = Moq.Varint.encode(media.asMicros());
-	const payload = new Uint8Array(timestamp.byteLength + 1);
+	const payload = new Uint8Array(timestamp.byteLength + bytes);
 	payload.set(timestamp, 0);
 	return { payload, timestamp: Moq.Time.Timestamp.fromMicros(media.asMicros()) };
 }
@@ -1826,6 +1826,32 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	} finally {
 		effect.close();
 		group.finish();
+		playback.close();
+		clock.installed.close();
+	}
+});
+
+// A rendition that declares no bitrate is priced at what its size typically costs until it plays,
+// then never below what its media was measured to need, so the viewer's ceiling rises to afford it.
+it("video tells its source the rate an unlabelled rendition's media needs", async () => {
+	const clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true);
+	const track = defined(playback.track);
+	const ceiling = playback.decoder.source.out.ceiling;
+	try {
+		// A 16x16 picture typically costs a few kb/s.
+		const sized = defined(ceiling.peek());
+		expect(sized).toBeLessThan(10_000);
+		// A 10 kB picture every 100 ms, each its own group: 800 kb/s.
+		for (let ms = 0; ms <= 1000; ms += 100) {
+			const group = hooks.createEmpty(track, BigInt(ms / 100));
+			group.writeFrame(legacyFrame(Duration.millis(ms), 10_000));
+			group.finish();
+			await clock.advance(100);
+		}
+		await waitFor(ceiling, (value) => value !== sized);
+		expect(ceiling.peek()).toBe(Math.ceil(800_000 / 0.8));
+	} finally {
 		playback.close();
 		clock.installed.close();
 	}

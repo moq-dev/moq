@@ -1854,6 +1854,60 @@ mod tests {
 		assert!(master.contains("BANDWIDTH=2500000,RESOLUTION=1280x720"), "{master}");
 	}
 
+	/// A rendition that declares no bitrate is advertised at what its picture typically costs until
+	/// this edge serves its segments, then never below what they needed, so a player that can't
+	/// carry a source sending past its size's cost isn't offered it at that cost.
+	#[tokio::test(start_paused = true)]
+	async fn a_source_without_a_bitrate_advertises_at_least_what_its_segments_needed() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::hidden())
+			.expect("publish allowed");
+		let config = video_config();
+		let typical = config.expected_bitrate().expect("a sized picture");
+		let catalog = hls_catalog(&mut broadcast.broadcast().clone());
+		let mut media = video(&catalog, broadcast.broadcast(), "video0", config);
+		// A 500 kB delta in each 2 s GOP: about 2 Mb/s, several times a 320x240 picture's cost.
+		let mut delta = vec![0x31, 0x00, 0x00];
+		delta.resize(500_000, 0);
+		for gop in 0..3_u64 {
+			media.write(vp8_frame(gop * 2_000_000, true)).unwrap();
+			let frame = moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(gop * 2_000_000 + 1_000_000).unwrap(),
+				bytes::Bytes::from(delta.clone()),
+			);
+			media.write(frame).unwrap();
+		}
+		media.write(vp8_frame(6_000_000, true)).unwrap();
+		broadcast.announce().unwrap();
+		settle().await;
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		broadcaster.ready().await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
+		assert_eq!(rendition.bandwidth(), typical, "nothing served yet");
+
+		let mut cursor = rendition.segments();
+		let segment = cursor.next().await.unwrap().expect("completed segment");
+		let bytes = segment.media.expect("media, not a gap").len() as u128;
+		let needed = u64::try_from(bytes * 8 * 1_000_000_000 / segment.duration.as_nanos()).unwrap();
+		assert!(needed > 3 * typical, "{needed} b/s served against {typical}");
+		assert_eq!(rendition.bandwidth(), needed);
+		let master = broadcaster.master_playlist(None);
+		assert!(master.contains(&format!("BANDWIDTH={needed},")), "{master}");
+
+		// A declared bitrate is its encoder's ceiling, which nothing served raises.
+		let mut declared = media.modify().unwrap();
+		declared.bitrate = Some(1_000_000);
+		declared.commit().unwrap();
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while rendition.bandwidth() != 1_000_000 {
+				kio::clock::sleep(Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.expect("the declared bitrate is advertised");
+	}
+
 	/// A disabled rendition leaves the master playlist but keeps its window and media playlist,
 	/// so a re-enable lists it again without resetting `EXT-X-MEDIA-SEQUENCE`. The master's
 	/// long-poll wakes for a re-enable even though the rendition set is unchanged.
