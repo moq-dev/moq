@@ -274,7 +274,7 @@ function logical(
 	if (!state.served) {
 		// Answer through the track rather than throwing, so a peer's subscribe is refused with
 		// the code instead of an unhandled error.
-		hooks.abortTrack(producer, new NotFound(`track ${name}`));
+		hooks.absentTrack(producer);
 		return { producer, requested: false };
 	}
 
@@ -319,14 +319,18 @@ async function resolveTrackInfo(
 	name: string,
 	hold?: AbortSignal,
 	meta = false,
-): Promise<track.Info> {
+): Promise<track.Info | undefined> {
 	hold?.throwIfAborted();
 	const { producer, requested } = logical(state, name, meta, { kind: "info" });
 	const lookups = state.lookups.get(producer);
 	if (lookups && requested) lookups.opened = true;
 	const unhold = hooks.holdTrack(producer);
 
-	const info = producer.info();
+	// A name its source has no track of is an answer, not a failure.
+	const info = producer.info().catch((err: unknown) => {
+		if (hooks.trackAbsent(producer)) return undefined;
+		throw err;
+	});
 	let answered = false;
 	let ended = false;
 	const release = () => {

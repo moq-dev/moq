@@ -63,6 +63,19 @@ fn serving_subscription(subscriber_priority: u8) -> Subscription {
 	}
 }
 
+/// A track of its own describing the datagram track `name` with `info`, through which a
+/// datagram-only name is answered as this draft answers any track.
+fn datagram_answer(name: &str, info: &crate::datagram::Info) -> track::Producer {
+	crate::broadcast::Producer::new(crate::broadcast::Info::default())
+		.create_track(
+			name,
+			track::Info::default()
+				.with_timescale(info.timescale)
+				.with_priority(info.priority),
+		)
+		.expect("a fresh broadcast holds no track")
+}
+
 /// Resolve the name's datagram half, holding demand only on a local publication.
 fn serving_datagrams(
 	request: &SubscribeRequest,
@@ -1589,7 +1602,7 @@ impl SubscribeRequest {
 }
 
 /// Why subscribing to a track failed, with the Retry Interval an upstream refusal asked for.
-type Failed = (Error, Option<Duration>);
+type Failed = track::Refusal;
 
 /// An admitted SUBSCRIBE's serve, which ends however its authority does: dropping it
 /// releases everything it holds upstream.
@@ -1622,7 +1635,7 @@ struct Resolved {
 enum ResolvedStep {
 	/// Subscribing to the track (initial SUBSCRIBE or resuming after pause).
 	Subscribe {
-		track: Result<track::Consumer, Error>,
+		track: Result<track::Consumer, crate::broadcast::Unserved>,
 		subscribe: SubscribeTrack,
 		datagrams: Option<crate::datagram::Consumer>,
 		/// Why subscribing to the track failed.
@@ -1703,7 +1716,7 @@ impl Serving {
 							Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
 						};
 					let datagrams = serving_datagrams(request, &broadcast);
-					let track = broadcast.track(&request.msg.track_name);
+					let track = broadcast.lookup(&request.msg.track_name, false);
 					self.step = ServingStep::Resolved(Resolved {
 						broadcast,
 						step: ResolvedStep::Subscribe {
@@ -1731,11 +1744,29 @@ impl Serving {
 								Ok(track) => subscribe
 									.poll(waiter, &request.publisher, stream, track, &request.msg)
 									.map(|res| res.map(|res| res.map(|(serve, edge)| (serve, edge, track.clone())))),
-								Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
+								Err(unserved) => Poll::Ready(Some(Err((*unserved).into()))),
 							};
 							match result {
 								Poll::Ready(Some(Ok(found))) => Some(found),
 								Poll::Ready(Some(Err(err))) => {
+									// A relayed name's datagram track is asked for only once its stream
+									// track is not found at a source that keeps the kinds apart, as a
+									// lite-05/06 publisher does. A source that carries both kinds on one
+									// subscription already refused both, and any other refusal stands.
+									let broadcast = &resolved.broadcast;
+									if !broadcast.has_local_datagrams() {
+										*datagrams = None;
+										if err.is_absent()
+											&& broadcast.distinguishes_kinds()
+											&& request.publisher.session.max_datagram_size() > 0
+											&& let Ok(mut asked) = broadcast.datagrams(&request.msg.track_name)
+										{
+											asked.set_priority(super::priority::from_wire(
+												request.msg.subscriber_priority,
+											));
+											*datagrams = Some(asked);
+										}
+									}
 									*stream_error = Some(err);
 									None
 								}
@@ -1750,25 +1781,33 @@ impl Serving {
 							}
 						};
 						let broadcast = &resolved.broadcast;
-						let datagram_only =
-							broadcast.has_local_datagrams() && !broadcast.publishes_track(&request.msg.track_name);
+						// A local name's datagram track answers once no producer serves its stream
+						// track; a relayed one's only after the stream track was not found.
+						let datagram_only = match broadcast.has_local_datagrams() {
+							true => !broadcast.publishes_track(&request.msg.track_name),
+							// Only a not-found stream track left a reader to answer with.
+							false => stream_error.is_some(),
+						};
 						if !datagram_only && stream_error.is_some() {
 							*datagrams = None;
 						}
 						if selected.is_none()
 							&& datagram_only && let Some(dg) = datagrams.as_ref()
 						{
-							match dg.poll_info(waiter) {
-								Poll::Ready(Ok(info)) => {
-									let local = crate::broadcast::Producer::new(crate::broadcast::Info::default());
-									let producer = local
-										.create_track(
-											request.msg.track_name.as_ref(),
-											track::Info::default()
-												.with_timescale(info.timescale)
-												.with_priority(info.priority),
-										)
-										.expect("a fresh broadcast holds no track");
+							let fin_cancels = super::request_stream::fin_cancels(version);
+							let info = request
+								.publisher
+								.poll_until_withdrawn(stream, fin_cancels, waiter, |waiter| dg.poll_info(waiter));
+							match info {
+								Poll::Ready(None) => {
+									return Poll::Ready(Ok(if resuming {
+										Subscribed::Served(Served::Track(Ok(())), request.opened())
+									} else {
+										Subscribed::Withdrawn
+									}));
+								}
+								Poll::Ready(Some(Ok(info))) => {
+									let producer = datagram_answer(&request.msg.track_name, &info);
 									let cache = producer.consume();
 									let mut serve = TrackServe::new(
 										request.publisher.session.clone(),
@@ -1782,19 +1821,20 @@ impl Serving {
 									serve.datagram_track = Some(producer);
 									selected = Some((serve, LiveEdge::default(), cache));
 								}
-								Poll::Ready(Err(_)) => *datagrams = None,
+								Poll::Ready(Some(Err(_))) => *datagrams = None,
 								Poll::Pending => {}
 							}
 						}
 						let Some((mut serve, edge, cache)) = selected else {
 							if datagrams.is_none()
-								&& let Some((err, retry)) = stream_error
+								&& let Some(refusal) = stream_error
 							{
+								let (err, retry) = (refusal.error().clone(), refusal.retry());
 								if resuming {
-									resolved.step = Self::resume_failed(request, err.clone(), *retry)?;
+									resolved.step = Self::resume_failed(request, err, retry)?;
 									continue;
 								}
-								return Poll::Ready(Ok(refused(err.clone(), request.msg.rendezvous, true, *retry)));
+								return Poll::Ready(Ok(refused(err, request.msg.rendezvous, true, retry)));
 							}
 							return Poll::Pending;
 						};
@@ -1807,7 +1847,9 @@ impl Serving {
 						if let Some(datagrams) = datagrams
 							&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
 						{
-							serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
+							// A datagram-only answer's reader is this subscription's own demand.
+							let demand = broadcast.has_local_datagrams() || serve.datagram_track.is_some();
+							serve = serve.with_datagrams(datagrams, demand);
 						}
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
@@ -1949,7 +1991,7 @@ impl Serving {
 						}
 						let broadcast = &resolved.broadcast;
 						let datagrams = serving_datagrams(request, broadcast);
-						let track = broadcast.track(&request.msg.track_name);
+						let track = broadcast.lookup(&request.msg.track_name, false);
 						resolved.step = ResolvedStep::Subscribe {
 							track,
 							subscribe: SubscribeTrack::new(),
@@ -2146,7 +2188,7 @@ impl SubscribeTrack {
 		// as a live join would; the resolved range trims below.
 		let fixed: ServeRange = match filter_range(msg.filter, LiveEdge::default()) {
 			Ok(fixed) => fixed,
-			Err(err) => return Poll::Ready(Some(Err((err, None)))),
+			Err(err) => return Poll::Ready(Some(Err(err.into()))),
 		};
 		match fixed.start {
 			Some(start) => ServeRange {
@@ -2172,7 +2214,7 @@ impl SubscribeTrack {
 		let mut subscribed: track::Subscriber = match answer {
 			// A peer reads the end of the subscription as the track's.
 			Some(Ok(found)) => found.parked(),
-			Some(Err(err)) => return Poll::Ready(Some(Err((err, subscribing.retry())))),
+			Some(Err(err)) => return Poll::Ready(Some(Err(subscribing.refusal().unwrap_or_else(|| err.into())))),
 			None => return Poll::Ready(None),
 		};
 
@@ -2195,7 +2237,7 @@ impl SubscribeTrack {
 		let edge = live_edge(track);
 		// Refused above, before subscribing, as anything else that counts groups back.
 		let Ok(mut range) = filter_range(msg.filter, edge) else {
-			return Poll::Ready(Some(Err((Error::Stream(StreamError::NotSupported), None))));
+			return Poll::Ready(Some(Err(Error::Stream(StreamError::NotSupported).into())));
 		};
 		let fill = msg
 			.fill
@@ -5500,10 +5542,19 @@ enum TrackStatusState {
 	/// The requester abandoning the request is owed nothing. The track is held until the
 	/// request ends.
 	Info {
+		broadcast: crate::broadcast::Consumer,
 		query: kio::Pending<track::Resolving>,
 		finished: bool,
 		messages: super::request_stream::Messages,
 		track: track::Consumer,
+	},
+	/// The name has no stream track: waiting on its datagram track's info instead, refusing
+	/// with the stream track's `missing` should that fail too.
+	Datagrams {
+		datagrams: crate::datagram::Consumer,
+		missing: Error,
+		finished: bool,
+		messages: super::request_stream::Messages,
 	},
 	/// Waiting on the peer's SETUP, which says whether it reads compressed tracks.
 	Setup {
@@ -5585,6 +5636,28 @@ impl TrackStatusServe {
 }
 
 impl TrackStatusOpen {
+	/// Answer from the name's datagram track once a source that keeps the kinds apart has no
+	/// stream track of it, as a SUBSCRIBE is served, or `None` to refuse as `refusal` says.
+	fn datagrams(
+		&self,
+		broadcast: &crate::broadcast::Consumer,
+		refusal: &track::Refusal,
+		finished: bool,
+		messages: super::request_stream::Messages,
+	) -> Option<TrackStatusState> {
+		// Without datagrams on this session, a SUBSCRIBE could not be served from it either.
+		if !refusal.is_absent() || !broadcast.distinguishes_kinds() || self.publisher.session.max_datagram_size() == 0 {
+			return None;
+		}
+		let datagrams = broadcast.datagrams_lookup(&self.track_name).ok()?;
+		Some(TrackStatusState::Datagrams {
+			datagrams,
+			missing: refusal.error().clone(),
+			finished,
+			messages,
+		})
+	}
+
 	/// Refuse the TRACK_STATUS with `err`, delivered on the following polls.
 	fn reject(&mut self, err: &Error) -> Poll<Result<TrackStatusEnd, Error>> {
 		let (kind, reason) = (request::Kind::TrackStatus, err.to_string());
@@ -5632,17 +5705,19 @@ impl TrackStatusOpen {
 							return self.reject(track_failure(&err));
 						}
 					};
-					let track = match broadcast.track(&self.track_name) {
-						Ok(track) => track,
-						Err(err) => {
-							return self.reject(track_failure(&err));
-						}
-					};
-					self.state = TrackStatusState::Info {
-						query: track.info(),
-						finished: false,
-						messages: super::request_stream::Messages::new(self.publisher.session.clone()),
-						track,
+					let messages = super::request_stream::Messages::new(self.publisher.session.clone());
+					self.state = match broadcast.lookup(&self.track_name, false) {
+						Ok(track) => TrackStatusState::Info {
+							broadcast,
+							query: track.info(),
+							finished: false,
+							messages,
+							track,
+						},
+						Err(unserved) => match self.datagrams(&broadcast, &unserved.into(), false, messages) {
+							Some(state) => state,
+							None => return self.reject(track_failure(&unserved.error())),
+						},
 					};
 				}
 				TrackStatusState::Info {
@@ -5658,12 +5733,52 @@ impl TrackStatusOpen {
 						return self.reject(&Error::Stream(StreamError::Unauthorized));
 					}
 					let info = ready!(query.poll_ok(waiter));
-					let TrackStatusState::Info { track, .. } =
-						std::mem::replace(&mut self.state, TrackStatusState::Done)
+					let refusal = query.refusal();
+					let TrackStatusState::Info {
+						broadcast,
+						finished,
+						messages,
+						track,
+						..
+					} = std::mem::replace(&mut self.state, TrackStatusState::Done)
 					else {
 						unreachable!("querying");
 					};
-					self.state = TrackStatusState::Setup { info, track };
+					self.state = match info {
+						Err(err) => {
+							let refusal = refusal.unwrap_or_else(|| err.clone().into());
+							match self.datagrams(&broadcast, &refusal, finished, messages) {
+								Some(state) => state,
+								None => TrackStatusState::Setup { info: Err(err), track },
+							}
+						}
+						info => TrackStatusState::Setup { info, track },
+					};
+				}
+				TrackStatusState::Datagrams {
+					datagrams,
+					missing,
+					finished,
+					messages,
+				} => {
+					if super::request_stream::poll_cancel(stream, finished, messages, fin_cancels, waiter).is_ready() {
+						return Poll::Ready(Ok(TrackStatusEnd::Done));
+					}
+					if self.gate.auth.poll_denied(waiter).is_ready() {
+						return self.reject(&Error::Stream(StreamError::Unauthorized));
+					}
+					let info = match ready!(datagrams.poll_info(waiter)) {
+						Ok(info) => info,
+						Err(_) => {
+							let missing = missing.clone();
+							return self.reject(track_failure(&missing));
+						}
+					};
+					let track = datagram_answer(&self.track_name, &info);
+					self.state = TrackStatusState::Setup {
+						info: Ok(track.info().clone()),
+						track: track.consume(),
+					};
 				}
 				TrackStatusState::Setup { .. } => {
 					let negotiated = ready!(self.publisher.peer_setup.poll_get(waiter)).flate;

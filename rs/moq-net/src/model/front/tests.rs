@@ -108,7 +108,6 @@ fn serve_on(front: Front, candidate: Candidate, source: u64) -> Front {
 			source,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -183,7 +182,6 @@ fn moved() -> Front {
 			source: 200,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -260,8 +258,7 @@ fn a_refused_move_returns_to_the_copy_it_left() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::NotSupported)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotSupported).into()),
 		}),
 		&[
 			Action::Unwatch { track: name("video") },
@@ -436,8 +433,7 @@ fn a_refused_second_move_returns_to_the_alternate_it_left() {
 		track: name("video"),
 		source: 300,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::NotSupported)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::NotSupported).into()),
 	});
 	assert!(
 		!refused
@@ -488,7 +484,10 @@ fn a_detour_ending_on_a_content_verdict_aborts_the_track() {
 		actions.iter().any(|action| matches!(
 			action,
 			Action::Abort {
-				err: Error::Stream(crate::StreamError::NotSupported),
+				refusal: track::Refusal::Failed {
+					err: Error::Stream(crate::StreamError::NotSupported),
+					..
+				},
 				..
 			}
 		)),
@@ -524,7 +523,6 @@ fn an_unanswered_query_moves_to_the_standby() {
 			source: 100,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[],
 	);
@@ -534,7 +532,6 @@ fn an_unanswered_query_moves_to_the_standby() {
 			source: 200,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -632,6 +629,25 @@ fn better_route_takes_over_and_resplices() {
 	assert_eq!(front.serving, Some((200, remote(2))));
 }
 
+/// The serving source having no track of the name aborts the logical track as absent, so a
+/// reader tells it from any other refusal without reading the error.
+#[test]
+fn a_serving_sources_absence_aborts_the_track_as_absent() {
+	let mut front = querying(remote(1), 100);
+	assert_actions(
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(track::Refusal::Absent),
+		}),
+		&[Action::Abort {
+			track: name("video"),
+			refusal: track::Refusal::Absent,
+		}],
+	);
+}
+
 #[test]
 fn a_closing_source_answers_while_another_route_is_resolving() {
 	let mut front = querying(remote(1), 100);
@@ -647,7 +663,6 @@ fn a_closing_source_answers_while_another_route_is_resolving() {
 			source: 100,
 			closing: true,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -825,7 +840,6 @@ fn a_closed_claim_resumes_on_the_session_that_serves_it_next() {
 			source: 200,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -855,12 +869,10 @@ fn a_closed_claims_next_session_refusing_ends_with_its_verdict() {
 			source: 200,
 			closing: false,
 			result: Ok(info().with_compression(track::Compression::Deflate)),
-			retry: None,
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::NotSupported),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::NotSupported).into(),
 		}],
 	);
 }
@@ -929,7 +941,6 @@ fn a_copy_spliced_after_its_claim_closed_dying_waits_for_the_detour() {
 			source: 100,
 			closing: true,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -989,7 +1000,6 @@ fn late_copy_died_while_asking() -> Front {
 			source: 100,
 			closing: true,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -1043,13 +1053,11 @@ fn a_late_copy_dying_while_asking_yields_to_a_track_refusal() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::NotSupported)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotSupported).into()),
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::NotSupported),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::NotSupported).into(),
 		}],
 	);
 }
@@ -1155,13 +1163,11 @@ fn a_source_refusing_a_track_aborts_it_and_nothing_else() {
 			track: name("audio"),
 			source: 100,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::NotFound)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 		}),
 		&[Action::Abort {
 			track: name("audio"),
-			err: Error::Stream(crate::StreamError::NotFound),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::NotFound).into(),
 		}],
 	);
 	assert_eq!(front.tracks[&name("video")].state, TrackState::Spliced { source: 100 });
@@ -1180,8 +1186,7 @@ fn a_closing_source_refusal_is_not_a_verdict() {
 			track: name("audio"),
 			source: 100,
 			closing: true,
-			result: Err(Error::Stream(crate::StreamError::NotFound)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 		}),
 		&[],
 	);
@@ -1246,8 +1251,7 @@ fn a_closing_source_reset_reports_the_loss() {
 			track: name("video"),
 			source: 100,
 			closing: true,
-			result: Err(reset()),
-			retry: None,
+			result: Err(reset().into()),
 		});
 		(front, actions)
 	};
@@ -1271,13 +1275,11 @@ fn a_closing_source_reset_reports_the_loss() {
 				track: name("video"),
 				source: 200,
 				closing: false,
-				result: Err(Error::Stream(crate::StreamError::NotFound)),
-				retry: None,
+				result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: reset(),
-				retry: None,
+				refusal: reset().into(),
 			}],
 		);
 
@@ -1323,13 +1325,11 @@ fn a_refused_resplice_reports_the_loss() {
 			track: name("video"),
 			source: 100,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::NotFound)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Dropped,
-			retry: None,
+			refusal: Error::Dropped.into(),
 		}],
 	);
 }
@@ -1355,8 +1355,7 @@ fn a_copy_verdict_aborts_without_querying_again() {
 				}),
 				&[Action::Abort {
 					track: name("video"),
-					err,
-					retry: None,
+					refusal: err.into(),
 				}],
 			);
 			assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
@@ -1398,8 +1397,7 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 			track: name("video"),
 			source: 100,
 			closing: false,
-			result: Err(err.clone()),
-			retry: None,
+			result: Err(err.clone().into()),
 		};
 		assert_actions(front.step(refused), &[]);
 		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
@@ -1431,8 +1429,7 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(err.clone()),
-			retry: None,
+			result: Err(err.clone().into()),
 		});
 		assert_actions(
 			front.step(Event::Selected {
@@ -1461,16 +1458,14 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 			};
 			let abort = [Action::Abort {
 				track: name("video"),
-				err: err.clone(),
-				retry: None,
+				refusal: err.clone().into(),
 			}];
 			let mut front = querying(candidate, 100);
 			let refused = Event::TrackInfo {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(err.clone()),
-				retry: None,
+				result: Err(err.clone().into()),
 			};
 			assert_actions(front.step(refused), &abort);
 			if local {
@@ -1509,8 +1504,7 @@ fn a_minted_claim_strands_and_asks_again_on_unroutable() {
 		track: name("video"),
 		source: 100,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::Unroutable)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
 	};
 	let query = [Action::Query {
 		track: name("video"),
@@ -1548,8 +1542,7 @@ fn a_minted_claim_strands_and_asks_again_on_unroutable() {
 		front.step(same(true)),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::Unroutable),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::Unroutable).into(),
 		}],
 	);
 }
@@ -1571,8 +1564,7 @@ fn a_loss_after_the_table_moved_asks_again_at_once() {
 		track: name("video"),
 		source: 100,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::Unroutable)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
 	};
 	let query = [Action::Query {
 		track: name("video"),
@@ -1660,13 +1652,11 @@ fn a_superseded_claims_refusal_ends_the_track() {
 		track: name("video"),
 		source: 100,
 		closing: false,
-		result: Err(Error::from(crate::StreamError::Unroutable)),
-		retry: None,
+		result: Err(Error::from(crate::StreamError::Unroutable).into()),
 	};
 	let abort = [Action::Abort {
 		track: name("video"),
-		err: Error::from(crate::StreamError::Unroutable),
-		retry: None,
+		refusal: Error::from(crate::StreamError::Unroutable).into(),
 	}];
 
 	// Refused while it still wins, then the table moves to another identity's win.
@@ -1747,8 +1737,7 @@ fn a_superseded_claims_refusal_ends_the_track() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::Unroutable)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
 		}),
 		&[],
 	);
@@ -1767,8 +1756,7 @@ fn a_superseded_claims_refusal_ends_the_track() {
 		track: name("video"),
 		source: 100,
 		closing: false,
-		result: Err(Error::from(crate::StreamError::Unroutable)),
-		retry: None,
+		result: Err(Error::from(crate::StreamError::Unroutable).into()),
 	};
 	assert_actions(front.step(refused()), &[Action::Conclude { track: name("video") }]);
 
@@ -1803,8 +1791,7 @@ fn a_superseded_identity_lets_a_draining_copy_run_out() {
 		track: name("video"),
 		source: 200,
 		closing: false,
-		result: Err(Error::from(crate::StreamError::Unroutable)),
-		retry: None,
+		result: Err(Error::from(crate::StreamError::Unroutable).into()),
 	});
 	assert_actions(
 		front.step(Event::Selected {
@@ -1824,8 +1811,7 @@ fn a_superseded_identity_lets_a_draining_copy_run_out() {
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::App(7)),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::App(7)).into(),
 		}],
 	);
 }
@@ -1908,8 +1894,7 @@ fn a_stranded_track_still_draining_asks_again_when_the_table_moves() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::from(crate::StreamError::Unroutable)),
-			retry: None,
+			result: Err(Error::from(crate::StreamError::Unroutable).into()),
 		};
 		assert_actions(front.step(refused), &[]);
 		front
@@ -1932,7 +1917,6 @@ fn a_stranded_track_still_draining_asks_again_when_the_table_moves() {
 			source: 200,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -1952,8 +1936,7 @@ fn a_stranded_track_still_draining_asks_again_when_the_table_moves() {
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::App(7)),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::App(7)).into(),
 		}],
 	);
 	front.step(Event::TrackAssigned {
@@ -1985,8 +1968,7 @@ fn a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing() {
 		track: name("video"),
 		source: 200,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::NotFound)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 	};
 	assert_actions(front.step(refused), &[]);
 	assert_actions(
@@ -1999,8 +1981,7 @@ fn a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing() {
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Stream(crate::StreamError::NotFound),
-			retry: None,
+			refusal: Error::Stream(crate::StreamError::NotFound).into(),
 		}],
 	);
 }
@@ -2024,8 +2005,7 @@ fn a_drained_copy_lost_as_unroutable_waits_on_the_serving_source() {
 		track: name("video"),
 		source: 200,
 		closing: false,
-		result: Err(unroutable()),
-		retry: None,
+		result: Err(unroutable().into()),
 	};
 	assert_actions(front.step(refused), &[]);
 	let drained = Event::TrackEnded {
@@ -2073,8 +2053,7 @@ fn a_copy_dying_under_a_minted_identity_ends_the_track() {
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::Stream(crate::StreamError::App(7)),
-				retry: None,
+				refusal: Error::Stream(crate::StreamError::App(7)).into(),
 			}],
 		);
 		// A returning reader is not re-spliced either.
@@ -2159,7 +2138,6 @@ fn a_copy_of_a_closed_source_failing_during_a_switch_waits_for_it() {
 			source: 100,
 			closing: true,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -2274,8 +2252,7 @@ fn a_copy_dying_before_delivering_is_a_refusal() {
 		}),
 		&[Action::Abort {
 			track: name("video"),
-			err: Error::Dropped,
-			retry: None,
+			refusal: Error::Dropped.into(),
 		}],
 	);
 }
@@ -2330,7 +2307,6 @@ fn incompatible_copy_is_refused() {
 				source: 200,
 				closing: false,
 				result: Ok(other),
-				retry: None,
 			}),
 			&[],
 		);
@@ -2345,8 +2321,7 @@ fn incompatible_copy_is_refused() {
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::Stream(crate::StreamError::NotSupported),
-				retry: None,
+				refusal: Error::Stream(crate::StreamError::NotSupported).into(),
 			}],
 		);
 	}
@@ -2582,7 +2557,6 @@ fn a_finished_track_lingers_then_is_forgotten() {
 			source: 200,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		}),
 		&[Action::Splice {
 			track: name("video"),
@@ -2647,12 +2621,11 @@ fn a_finished_track_splices_only_a_matching_copy_from_the_serving_source() {
 			route: 2,
 			result: Ok(200),
 		});
-		let answer = |source, closing, result| Event::TrackInfo {
+		let answer = |source, closing, result: Result<track::Info, Error>| Event::TrackInfo {
 			track: name("video"),
 			source,
 			closing,
-			result,
-			retry: None,
+			result: result.map_err(track::Refusal::from),
 		};
 
 		// From a source the front no longer serves from, a closing one's refusal, or a
@@ -2743,8 +2716,7 @@ fn a_local_routes_unroutable_answer_concludes_a_finished_track() {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::Unroutable)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
 		}),
 		&[Action::Conclude { track: name("video") }],
 	);
@@ -2939,7 +2911,6 @@ fn deadline_index_matches_scan_across_track_transitions() {
 					source: 100,
 					closing: false,
 					result: Ok(info()),
-					retry: None,
 				},
 			}
 		};
@@ -3005,14 +2976,12 @@ fn bounded_keys_hold_the_invariants() {
 			source: 100,
 			closing: false,
 			result: Ok(info()),
-			retry: None,
 		},
 		Event::TrackInfo {
 			track: name("v"),
 			source: 100,
 			closing: false,
-			result: Err(Error::Stream(crate::StreamError::NotFound)),
-			retry: None,
+			result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 		},
 		Event::TrackEnded {
 			track: name("v"),
@@ -3131,8 +3100,7 @@ fn a_new_source_queries_a_track_draining_an_older_one() {
 		track: name("video"),
 		source: 200,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::NotFound)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 	});
 	front.step(Event::Selected {
 		best: Some(remote(3)),
@@ -3176,8 +3144,7 @@ fn an_unread_track_lets_go_of_the_copy_it_drains() {
 		track: name("video"),
 		source: 200,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::NotFound)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 	});
 	let t0 = Instant::now();
 	assert_actions(
@@ -3206,8 +3173,7 @@ fn an_unread_track_lets_go_of_the_copy_it_drains() {
 		track: name("video"),
 		source: 300,
 		closing: false,
-		result: Err(Error::Stream(crate::StreamError::NotFound)),
-		retry: None,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
 	});
 	assert_ne!(
 		front.tracks[&name("video")].state,

@@ -66,8 +66,12 @@ export interface Broadcast {
 	requestedDatagrams(): Promise<datagram.Request | undefined>;
 	/** Subscribe `name`, counted in `audience` (a session's connection) while it lasts. */
 	subscribe(name: string, options?: track.Subscription, audience?: Audience): track.Subscriber;
-	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
-	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
+	/**
+	 * The track's properties, or `undefined` when its source has no track of the name; `hold` keeps
+	 * the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the
+	 * answer abandons the lookup.
+	 */
+	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined>;
 	/** The largest cached wire object, including a timed group's end when known. */
 	largest(name: string, timescale?: Timescale): MessageLocation | undefined;
 	/**

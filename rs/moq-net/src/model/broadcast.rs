@@ -1281,6 +1281,34 @@ impl Requests {
 	}
 }
 
+/// Why a broadcast serves no lookup of a track now.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Unserved {
+	/// The broadcast ended.
+	Ended,
+	/// Nothing publishes the track and no handler would serve a request for it.
+	Absent,
+}
+
+impl Unserved {
+	/// The error a lookup reports.
+	pub(crate) fn error(self) -> Error {
+		match self {
+			Self::Ended => Error::Stream(crate::StreamError::Unroutable),
+			Self::Absent => Error::Stream(crate::StreamError::NotFound),
+		}
+	}
+}
+
+impl From<Unserved> for track::Refusal {
+	fn from(unserved: Unserved) -> Self {
+		match unserved {
+			Unserved::Ended => unserved.error().into(),
+			Unserved::Absent => Self::Absent,
+		}
+	}
+}
+
 /// Subscribe to arbitrary broadcast/tracks.
 ///
 /// Its close signal means this broadcast object ended, not that the path went
@@ -1351,7 +1379,7 @@ impl Consumer {
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, false)
+		self.lookup(name, false).map_err(Unserved::error)
 	}
 
 	/// Get a lazy handle to a track's metadata: its groups and each frame's header, without
@@ -1366,17 +1394,18 @@ impl Consumer {
 	/// broadcast's handler serves one apart, as a lite-07 session does with a metadata
 	/// subscription upstream, and otherwise the payload copy, whose headers the reader takes.
 	pub(crate) fn track_meta(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, true)
+		self.lookup(name, true).map_err(Unserved::error)
 	}
 
-	fn lookup(&self, name: &str, meta: bool) -> Result<track::Consumer, Error> {
+	/// [`Self::track`], or [`Self::track_meta`] with `meta`, saying why it serves no lookup.
+	pub(crate) fn lookup(&self, name: &str, meta: bool) -> Result<track::Consumer, Unserved> {
 		let (key, current) = {
 			let mut state = self.state.lock();
 			// An ended broadcast serves nothing new, not even a track it still has:
 			// the lookup answers what a fresh `request` for the path would.
 			// Tracks already handed out are untouched.
 			if state.closing {
-				return Err(Error::Stream(crate::StreamError::Unroutable));
+				return Err(Unserved::Ended);
 			}
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
@@ -1385,7 +1414,7 @@ impl Consumer {
 				&& !state.requests.has_handlers()
 				&& BroadcastState::live_track(&mut state, &key).is_none()
 			{
-				return Err(Error::Stream(crate::StreamError::NotFound));
+				return Err(Unserved::Absent);
 			}
 			(key, current)
 		};
@@ -1531,13 +1560,13 @@ impl Consumer {
 		&self,
 		key: &track::Key,
 		read: track::Read<'_>,
-	) -> Result<(track::Active, Option<track::Preferences>), Error> {
+	) -> Result<(track::Active, Option<track::Preferences>), Unserved> {
 		let subscription = read.subscription();
 		let mut state = loop {
 			let mut state = self.state.lock();
 
 			if state.closing {
-				return Err(Error::Stream(crate::StreamError::Unroutable));
+				return Err(Unserved::Ended);
 			}
 
 			// Reuse a live producer if one is already publishing the track. A closed entry
@@ -1576,9 +1605,7 @@ impl Consumer {
 			Backend::Cached(queue) => {
 				let request = track::Request::new(self.info.clone(), key.clone()).homed(Home(self.state.clone()));
 				let resolved = request.peek().join(subscription);
-				queue
-					.insert(key.clone(), request)
-					.map_err(|_| Error::Stream(crate::StreamError::NotFound))?;
+				queue.insert(key.clone(), request).map_err(|_| Unserved::Absent)?;
 				Ok(resolved)
 			}
 			Backend::Routed(queue) => {
@@ -1587,7 +1614,7 @@ impl Consumer {
 				let resolved = request.peek().join(subscription);
 				queue
 					.insert(key.clone(), (request, routes))
-					.map_err(|_| Error::Stream(crate::StreamError::NotFound))?;
+					.map_err(|_| Unserved::Absent)?;
 				Ok(resolved)
 			}
 		}

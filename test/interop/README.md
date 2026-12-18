@@ -269,6 +269,10 @@ The in-tree control lanes also run with `--tail`:
   sending begins, then acknowledges each packet, so this checks framing and bytes
   rather than best-effort burst capacity. The publisher stays open until the read is
   acknowledged, keeping a reliable track end from overtaking the datagrams.
+  The `auto` pass also sends them from a moq-lite-07 Rust publisher to a
+  moq-transport-22 subscriber (Rust and each native JS runtime), which the relay
+  serves from the datagram track it asks its lite-07 upstream for once the stream
+  track is not found. These mixed-hop cells skip the version-log check.
 - A JS wire requester gets the Rust publisher's exact largest location through
   TRACK\_STATUS on every draft. Rust also queries the JS publisher's
   non-default priority before subscribing, when the answer can describe a track.

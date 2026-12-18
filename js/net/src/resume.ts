@@ -222,11 +222,24 @@ function compatible(a: track.Info, b: track.Info): boolean {
 	});
 }
 
+/** {@link lookup}, refusing a name the source has no track of with `NotFound`. */
+async function ask(source: Source, name: string, retired: AbortSignal, hold?: AbortSignal): Promise<track.Info> {
+	const info = await lookup(source, name, retired, hold);
+	if (info === undefined) throw new NotFound(`track ${name}`);
+	return info;
+}
+
 /**
- * Ask `source` what track `name` is, abandoning the question once `retired` aborts. A caller's
- * `hold` keeps the track wanted until it or `retired` aborts; without one, only until the answer.
+ * Ask `source` what track `name` is, or `undefined` when it has no track of the name, abandoning
+ * the question once `retired` aborts. A caller's `hold` keeps the track wanted until it or
+ * `retired` aborts; without one, only until the answer.
  */
-function ask(source: Source, name: string, retired: AbortSignal, hold?: AbortSignal): Promise<track.Info> {
+function lookup(
+	source: Source,
+	name: string,
+	retired: AbortSignal,
+	hold?: AbortSignal,
+): Promise<track.Info | undefined> {
 	if (hold) return source.wire.resolveTrackInfo(name, AbortSignal.any([hold, retired]));
 	const query = new AbortController();
 	const onRetire = () => query.abort(retired.reason);
@@ -2346,8 +2359,12 @@ class Reader implements ResumeSource {
 				);
 			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
-			// A refusal from a route that still serves is the track's answer.
-			if (!routeFailed(ended)) return this.#fail(ended);
+			// A refusal from a route that still serves is the track's answer, and a name its source
+			// has no track of is that here too.
+			if (!routeFailed(ended)) {
+				if (serving && hooks.trackAbsent(serving.sub)) return this.#absent(ended);
+				return this.#fail(ended);
+			}
 			if (route.refusal) return this.#fail(route.refusal);
 			// The route that failed it still serves and is not going away, so no move replaces
 			// the copy. As in the Rust front, a received route that lost the content judged the
@@ -2448,6 +2465,12 @@ class Reader implements ResumeSource {
 
 	#fail(error: Error): Recv & { kind: "error" } {
 		this.#shell.close(error);
+		return { kind: "error", error };
+	}
+
+	/** {@link #fail} with a copy's `error` saying its source has no track of the name. */
+	#absent(error: Error): Recv & { kind: "error" } {
+		this.#shell.absent(error);
 		return { kind: "error", error };
 	}
 
@@ -4951,6 +4974,19 @@ export class Front {
 		this.#record(name, info, served);
 	}
 
+	async #lookupServed(name: string, source: Source, retired: AbortSignal): Promise<void> {
+		const served = this.#routes.get(name)?.served;
+		if (this.#info.has(name) || !served || served === source) return;
+		let info: track.Info | undefined;
+		try {
+			info = await lookup(served, name, retired);
+		} catch (err) {
+			if (routeFailed(err instanceof Error ? err : new Error(String(err)))) return;
+			throw err;
+		}
+		if (info !== undefined) this.#record(name, info, served);
+	}
+
 	#record(name: string, info: track.Info, source: Source): void {
 		if (!this.#info.has(name)) this.#info.set(name, { info, source: source.id });
 	}
@@ -5009,7 +5045,7 @@ export class Front {
 		return until(Signal.race(this.#changed, this.#moves), signal);
 	}
 
-	async resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info> {
+	async resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined> {
 		for (;;) {
 			const source = this.#source;
 			if (!source) {
@@ -5020,10 +5056,10 @@ export class Front {
 			source.retain();
 			const retired = this.#retire.signal;
 			const asked = this.#moves.peek();
-			let info: track.Info;
+			let info: track.Info | undefined;
 			try {
-				await this.#askServed(name, source, retired);
-				info = await ask(source, name, retired, hold);
+				await this.#lookupServed(name, source, retired);
+				info = await lookup(source, name, retired, hold);
 			} catch (err) {
 				// Another route took over before this one answered: ask it instead.
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
@@ -5043,6 +5079,12 @@ export class Front {
 				continue;
 			} finally {
 				source.release();
+			}
+			// The serving source has no track of the name, which is the track's answer as a refusal is,
+			// unless another route took over before the answer arrived: ask it instead.
+			if (info === undefined) {
+				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
+				return undefined;
 			}
 			const recorded = this.#info.get(name);
 			// One logical track has one set of properties, whichever route answers.

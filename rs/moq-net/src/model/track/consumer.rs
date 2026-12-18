@@ -229,11 +229,11 @@ impl Consumer {
 			Source::Track(state) => state.clone(),
 			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), read) {
 				Ok(resolved) => return resolved,
-				Err(Error::Stream(StreamError::Unroutable)) if let Some(current) = current => current.clone(),
-				Err(err) => {
+				Err(broadcast::Unserved::Ended) if let Some(current) = current => current.clone(),
+				Err(unserved) => {
 					let request = Request::new(self.broadcast.clone(), self.key());
 					let state = request.peek();
-					request.reject(err);
+					request.refuse(unserved.into());
 					state
 				}
 			},
@@ -1339,10 +1339,10 @@ impl Subscribing {
 		}
 	}
 
-	/// How long the upstream that refused the track asked to wait before asking again.
+	/// Why the track was refused or aborted, if it was.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn retry(&self) -> Option<Duration> {
-		dispatch!(&self.state, |channel| channel.read().outcome.retry())
+	pub(crate) fn refusal(&self) -> Option<Refusal> {
+		dispatch!(&self.state, |channel| channel.read().outcome.refusal().cloned())
 	}
 
 	/// Poll until the peer confirms the subscription, yielding the [`Subscriber`].
@@ -1433,10 +1433,10 @@ pub struct Resolving {
 }
 
 impl Resolving {
-	/// How long the upstream that refused the track asked to wait before asking again.
+	/// Why the track was refused or aborted, if it was.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn retry(&self) -> Option<Duration> {
-		dispatch!(&self.state, |channel| channel.read().outcome.retry())
+	pub(crate) fn refusal(&self) -> Option<Refusal> {
+		dispatch!(&self.state, |channel| channel.read().outcome.refusal().cloned())
 	}
 
 	/// A handle on the track instance this resolves, whatever its broadcast serves later.

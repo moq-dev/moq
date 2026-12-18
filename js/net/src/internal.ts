@@ -730,6 +730,8 @@ export interface ResumeShell {
 	commit(info: Info): void;
 	/** End the logical track: cleanly, or with `abort`. */
 	close(abort?: Error): void;
+	/** End the logical track with a copy's `error` as a name its source has no track of. */
+	absent(error: Error): void;
 }
 
 /** A drift policy a handed-out group keeps applying; see `hooks.expireGroup`. */
@@ -1141,6 +1143,14 @@ interface Hooks {
 	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
 	 */
 	abortTrack: (producer: Producer, error: Error) => void;
+	/**
+	 * Refuse a track as a name its broadcast has no track of: its readers fail with `error`, the
+	 * handler's `NotFound` or a generic one, and {@link trackAbsent} says so without reading the
+	 * error. Assigned by `track.ts`.
+	 */
+	absentTrack: (producer: Producer, error?: Error) => void;
+	/** Whether the track was refused as absent; see {@link absentTrack}. Assigned by `track.ts`. */
+	trackAbsent: (track: Producer | Subscriber) => boolean;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
@@ -2059,7 +2069,11 @@ interface Hooks {
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.
 	 */
-	resolveHeld: (broadcast: BroadcastConsumer, name: string, hold?: AbortSignal) => Promise<Info> | undefined;
+	resolveHeld: (
+		broadcast: BroadcastConsumer,
+		name: string,
+		hold?: AbortSignal,
+	) => Promise<Info | undefined> | undefined;
 	/**
 	 * Serve a broadcast's metadata lookups from a metadata copy apart from the payload one, which
 	 * its request handler fills with frame headers alone: set only by a handler that can, a lite-07

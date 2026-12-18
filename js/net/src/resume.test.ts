@@ -4281,6 +4281,32 @@ test("a properties request lost after the table moved asks the route again at on
 	a.close();
 });
 
+test("a route-failed served lookup does not block a healthy replacement", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const aConsumer = a.consume();
+	const original = wireOf(aConsumer).resolveTrackInfo;
+	overrideBroadcastWire(aConsumer, {
+		resolveTrackInfo: async (name, signal) => {
+			await original(name, signal);
+			throw new StreamError(StreamCode.Unroutable);
+		},
+	});
+	defined(b.createTrack("seq", INFO));
+	const track = front.consumer.track("seq");
+	front.serve(aConsumer);
+	const sub = track.subscribe();
+	copy(a).write(0n);
+	await settle();
+	front.serve(b.consume());
+	expect(await track.info()).toMatchObject(INFO);
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
 // Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
 // the table moving toward a cheaper route that has yet to answer is no news for the stranded one.
 for (const answers of [true, false]) {
@@ -8879,6 +8905,8 @@ test("routed metadata receives a refusal without polling a group cursor", async 
 		);
 		await clock.advance(Duration.ZERO);
 		expect(outcome).toBeInstanceOf(NotFound);
+		// Nothing publishes the name, which the refusal says without reading the error.
+		expect(hooks.trackAbsent(subscriber)).toBe(true);
 		subscriber.close();
 		request.close();
 	}

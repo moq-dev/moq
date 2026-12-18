@@ -20,6 +20,7 @@ import {
 import { type Hop, toHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
+import { ALPN_07 } from "../lite/version.ts";
 import { createMockTransportPair, manual, SessionBroadcast, settlesWithin } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -273,6 +274,73 @@ test("TRACK_STATUS is answered on every draft without subscribing", async () => 
 			expect(ok.properties).toEqual(expected);
 			origin.close();
 		}
+	}
+});
+
+// A name with only a datagram track is answered from it, published here or relayed from a
+// lite-07 upstream that answers the stream track's lookup with NOT_FOUND.
+test("TRACK_STATUS answers a datagram-only name", async () => {
+	for (const relayed of [false, true]) {
+		using _clock = manual();
+		const version = Version.DRAFT_22;
+		const pair = createMockTransportPair(ALPNS[version]);
+		const session = new NativeSession(pair.server, version, true);
+		const { pub, origin } = publisher(pair.server, { session });
+		const source = relayed ? new OriginProducer() : origin;
+		const path = Path.from("room");
+		const route = relayed ? source.route(path, { hidden: true }) : source.route(path);
+		defined(route.broadcast.createDatagrams("video", { timescale: Timescale.MILLI, priority: 2 }));
+		const cleanup: (() => Promise<void> | void)[] = [];
+		if (relayed) {
+			route.announce();
+			const upstream = createMockTransportPair(ALPN_07);
+			const url = new URL("https://localhost/room");
+			const peers = await Promise.all([
+				connect({ url, transport: upstream.client }),
+				accept({ url, transport: upstream.server, publish: source.consume() }),
+			]);
+			const requests = origin.claim(path);
+			const cursor = requests.requested();
+			const routing = (async () => {
+				for await (const request of cursor) request.serve(wireOf(peers[0]).consume(path));
+			})();
+			cleanup.push(async () => {
+				requests.close();
+				await routing;
+				for (const peer of peers) await peer.close();
+				source.close();
+			});
+		}
+		try {
+			const { stream, wire } = requestStream(version);
+			await pub.runTrackStatusRequest(trackStatus("room"), stream);
+			const r = wire();
+			expect(await r.u53()).toBe(TrackStatusOk.id);
+			const ok = await TrackStatusOk.decode(r, version);
+			expect(ok.largest).toBeUndefined();
+			expect(ok.properties.timescale).toBe(Timescale.MILLI);
+			expect(ok.properties.priority).toBe(toWire(2));
+		} finally {
+			for (const step of cleanup) await step();
+			origin.close();
+		}
+	}
+});
+
+// A session that cannot carry datagrams could not SUBSCRIBE to a datagram-only name, so its
+// TRACK_STATUS keeps the stream track's refusal instead of advertising the datagram track.
+test("TRACK_STATUS refuses a datagram-only name on a session without datagrams", async () => {
+	const version = Version.DRAFT_22;
+	const pair = createMockTransportPair(ALPNS[version], { datagrams: false });
+	const session = new NativeSession(pair.server, version, true);
+	const { pub, origin } = publisher(pair.server, { session });
+	defined(origin.route(Path.from("room")).broadcast.createDatagrams("video", { timescale: Timescale.MILLI }));
+	try {
+		const { stream, wire } = requestStream(version);
+		await pub.runTrackStatusRequest(trackStatus("room"), stream);
+		expect(await refusalCode(wire(), version)).toBe(toRequestCode("does_not_exist", "track_status", version));
+	} finally {
+		origin.close();
 	}
 });
 

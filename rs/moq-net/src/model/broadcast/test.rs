@@ -1101,6 +1101,38 @@ async fn rejecting_a_reserved_request_carries_the_reason() {
 	producer.close();
 }
 
+/// A request rejected with `NotFound` refuses as a name the broadcast has no track of: readers
+/// fail with `NotFound`, and the refusal says so typed. Any other rejection is a failure.
+#[test]
+fn a_not_found_rejection_reads_as_absent() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let noop = kio::Waiter::noop();
+
+	let absent = producer.reserve_track("absent").unwrap();
+	let query = consumer.track("absent").unwrap().info();
+	absent.reject(Error::Stream(crate::StreamError::NotFound));
+	assert!(matches!(
+		query.poll_ok(&noop),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+	));
+	assert!(query.refusal().is_some_and(|refusal| refusal.is_absent()));
+
+	let rejected = producer.reserve_track("rejected").unwrap();
+	let query = consumer.track("rejected").unwrap().info();
+	rejected.reject(Error::Stream(crate::StreamError::NotSupported));
+	assert!(matches!(
+		query.poll_ok(&noop),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)))
+	));
+	assert!(query.refusal().is_some_and(|refusal| !refusal.is_absent()));
+
+	// Nothing serves a name with no handler, which a lookup knows at once.
+	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Absent)));
+	producer.close();
+	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Ended)));
+}
+
 /// The interleave every unused-driven teardown has to survive: a wire subscriber
 /// observes zero consumers, and a viewer looks the track up again before the
 /// teardown commits. The returning viewer keeps the track alive, and once it

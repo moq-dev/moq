@@ -3051,21 +3051,21 @@ impl Request {
 	}
 
 	/// Reject the request, waking all waiting subscribers with `err`.
+	///
+	/// `Error::Stream(StreamError::NotFound)` says the broadcast has no track of this name, so
+	/// a session offering the name as another kind, such as a datagram track, may answer with
+	/// that instead.
 	pub fn reject(self, err: Error) {
-		if let Ok(mut state) = self.state.write() {
-			state.reject(err, None);
-			// Closed here rather than by the last handle: a `Requests` taken from this request
-			// keeps none open, so its fill loop ends and the name frees.
-			state.close();
-		}
+		self.refuse(err.into());
 	}
 
-	/// Reject the request as an upstream refusal that asked to be tried again after `retry`.
+	/// Refuse the request, closing it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn refuse(self, err: Error, retry: Duration) {
+	pub(crate) fn refuse(self, refusal: Refusal) {
 		if let Ok(mut state) = self.state.write() {
-			state.reject(err, Some(retry));
-			// As in `reject`: a `Requests` taken from this request keeps the track open no longer.
+			state.reject(refusal);
+			// Closed here rather than by the last handle: a `Requests` taken from this request
+			// keeps none open, so its fill loop ends and the name frees.
 			state.close();
 		}
 	}

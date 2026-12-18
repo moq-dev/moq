@@ -28,12 +28,11 @@ impl TrackState {
 }
 
 impl RoutedState {
-	pub(super) fn reject(&mut self, err: Error, retry: Option<Duration>) {
+	pub(super) fn reject(&mut self, refusal: Refusal) {
 		self.outcome = Outcome::Aborted {
-			err,
+			refusal,
 			end: None,
 			resume: None,
-			retry,
 			edge: 0,
 		};
 	}
@@ -110,12 +109,12 @@ impl RouteRequest {
 	}
 
 	pub(in super::super) fn reject(self, err: Error) {
-		self.refuse(err, None);
+		self.refuse(err.into());
 	}
 
-	pub(in super::super) fn refuse(self, err: Error, retry: Option<Duration>) {
+	pub(in super::super) fn refuse(self, refusal: Refusal) {
 		if let Ok(mut state) = self.state.write() {
-			state.reject(err, retry);
+			state.reject(refusal);
 			state.close();
 		}
 	}

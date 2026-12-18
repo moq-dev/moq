@@ -5,7 +5,7 @@ import { type Dispose, Once } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -294,7 +294,7 @@ test("an info lookup joining a subscription's request is answered after the subs
 	expect(hooks.demandSubscribed(request.demand())).toBe(false);
 
 	request.accept({ timescale: Timescale.MILLI, priority: 2 });
-	expect((await info).priority).toBe(2);
+	expect((await info)?.priority).toBe(2);
 	broadcast.close();
 });
 
@@ -1088,6 +1088,28 @@ test("aborting a fetch rejects with the signal's reason", async () => {
 	broadcast.close();
 });
 
+test("a NotFound rejection answers a lookup as absent, where another rejection fails it", async () => {
+	const broadcast = new BroadcastProducer();
+
+	const absent = wireOf(broadcast).requested();
+	const missing = wireOf(broadcast).resolveTrackInfo("missing");
+	const subscriber = broadcast.consume().track("missing").subscribe();
+	defined(await absent).reject(new NotFound("camera offline"));
+	expect(await missing).toBeUndefined();
+	// A reader still fails with the handler's NotFound, and says why without reading the error.
+	await expect(subscriber.info()).rejects.toThrow("camera offline");
+	expect(hooks.trackAbsent(subscriber)).toBe(true);
+
+	const rejected = wireOf(broadcast).requested();
+	const failing = wireOf(broadcast).resolveTrackInfo("rejected");
+	const refused = broadcast.consume().track("rejected").subscribe();
+	defined(await rejected).reject(new StreamError(StreamCode.NotSupported));
+	await expect(failing).rejects.toBeInstanceOf(StreamError);
+	await expect(refused.info()).rejects.toBeInstanceOf(StreamError);
+	expect(hooks.trackAbsent(refused)).toBe(false);
+	broadcast.close();
+});
+
 test("a pending track info query is answered by its request, and closing rejects it", async () => {
 	const broadcast = new BroadcastProducer();
 
@@ -1100,7 +1122,7 @@ test("a pending track info query is answered by its request, and closing rejects
 	expect(request.demand().wanted.peek()).toBe(true);
 	expect(hooks.demandSubscribed(request.demand())).toBe(false);
 	request.accept({ timescale: Timescale.MILLI, priority: 2 });
-	expect((await info).priority).toBe(2);
+	expect((await info)?.priority).toBe(2);
 
 	const rejected = wireOf(broadcast).resolveTrackInfo("audio");
 	broadcast.close();

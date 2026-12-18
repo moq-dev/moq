@@ -7682,10 +7682,10 @@ async fn a_relay_forwards_a_resume_refusal_s_retry_interval() {
 				futures::future::Either::Right((res, _)) => panic!("{version}: ended before the resume: {res:?}"),
 			}
 		};
-		request.refuse(
-			Error::Stream(StreamError::NotFound),
-			std::time::Duration::from_millis(5000),
-		);
+		request.refuse(crate::track::Refusal::Failed {
+			err: Error::Stream(StreamError::NotFound),
+			retry: Some(std::time::Duration::from_millis(5000)),
+		});
 		let _ = kio::clock::timeout(std::time::Duration::from_secs(1), serve)
 			.await
 			.unwrap_or_else(|_| panic!("{version}: outlived its refusal"));

@@ -2219,9 +2219,9 @@ impl Request for TrackInfoServe {
 		broadcast: crate::broadcast::Consumer,
 	) -> Result<Self, Error> {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
-		match broadcast.track(track) {
+		match broadcast.lookup(track, false) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
-			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?)),
+			Err(unserved) => Ok(Self::Datagrams(Legacy::datagrams(legacy, unserved.into())?)),
 		}
 	}
 
@@ -2238,7 +2238,10 @@ impl Request for TrackInfoServe {
 		let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
 		if let Self::Track(querying, legacy, _) = self {
 			match querying.poll_ok(waiter) {
-				Poll::Ready(Err(err)) => *self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?),
+				Poll::Ready(Err(err)) => {
+					let refusal = querying.refusal().unwrap_or_else(|| err.into());
+					*self = Self::Datagrams(Legacy::datagrams(legacy.take(), refusal)?);
+				}
 				Poll::Ready(Ok(_)) => {}
 				Poll::Pending => {
 					if let Poll::Ready(consumer) = Legacy::poll_datagrams(legacy, waiter) {
@@ -2461,13 +2464,9 @@ impl Request for SubscribeServe {
 			Legacy::new(shared.version, &broadcast, track).map(|legacy| legacy.adopting(&shared.held_datagrams));
 		// A metadata subscription reads the copy apart for it where the broadcast keeps one,
 		// so payload crosses no hop for it.
-		let track = match msg.meta {
-			true => broadcast.track_meta(track),
-			false => broadcast.track(track),
-		};
-		let track = match track {
+		let track = match broadcast.lookup(track, msg.meta) {
 			Ok(track) => track,
-			Err(err) => return Ok(Self::datagrams(Legacy::datagrams(legacy, err)?, &msg, None)),
+			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
 		let latest = track.latest_key();
 		let bounds = Bounds::new(&msg.ranges, Bounds::legacy(shared.version, msg.max_delay));
@@ -2525,7 +2524,7 @@ impl Request for SubscribeServe {
 				} => {
 					let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
 					let track = match subscribing.poll_ok(waiter) {
-						Poll::Ready(track) => track,
+						Poll::Ready(track) => track.map_err(|err| subscribing.refusal().unwrap_or_else(|| err.into())),
 						Poll::Pending => {
 							let consumer = ready!(Legacy::poll_datagrams(legacy, waiter));
 							let Self::Confirm { msg, update, .. } = std::mem::replace(
@@ -2561,8 +2560,8 @@ impl Request for SubscribeServe {
 					};
 					let mut track = match track {
 						Ok(track) => track,
-						Err(err) => {
-							*self = Self::datagrams(Legacy::datagrams(legacy, err)?, &msg, update);
+						Err(refusal) => {
+							*self = Self::datagrams(Legacy::datagrams(legacy, refusal)?, &msg, update);
 							continue;
 						}
 					};
@@ -2809,20 +2808,17 @@ impl Legacy {
 		}
 	}
 
-	/// The datagram track to serve instead when the stream track's lookup failed with `err`,
-	/// or `err` itself.
-	fn datagrams(legacy: Option<Box<Self>>, err: Error) -> Result<datagram::Consumer, Error> {
-		let Some(mut legacy) = legacy else {
-			return Err(err);
+	/// The datagram track to serve instead when the stream track's lookup was refused as
+	/// `refusal` says: only a name with no stream track has one. The refusal's error otherwise.
+	fn datagrams(legacy: Option<Box<Self>>, refusal: track::Refusal) -> Result<datagram::Consumer, Error> {
+		let Some(mut legacy) = legacy.filter(|_| refusal.is_absent()) else {
+			return Err(refusal.error().clone());
 		};
-		if !matches!(err, Error::Stream(StreamError::NotFound)) {
-			return Err(err);
-		}
 		let asked = match legacy.datagrams.take() {
 			Some(asked) => asked,
 			None => legacy.broadcast.datagrams_lookup(&legacy.name).ok(),
 		};
-		Ok(legacy.adopt(asked.ok_or(err)?))
+		Ok(legacy.adopt(asked.ok_or_else(|| refusal.error().clone())?))
 	}
 }
 

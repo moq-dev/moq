@@ -20,7 +20,15 @@ import {
 	Subscriptions,
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
-import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
+import {
+	NotFound,
+	ProtocolViolation,
+	Skipped,
+	StreamCode,
+	StreamError,
+	TimestampMismatch,
+	toStreamCode,
+} from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -644,10 +652,17 @@ export class Request {
 		};
 	}
 
-	/** Reject the request with the error its subscribers receive. */
+	/**
+	 * Reject the request with the error its subscribers receive. `NotFound` says the broadcast has
+	 * no track of this name, so a session offering the name as another kind, such as a datagram
+	 * track, may answer with that instead.
+	 */
 	reject(err: Error): void {
 		this.#pending.delete(this);
-		hooks.abortTrack(this.#producer, err);
+		// The one place a refusal's error is read, so every lookup, local or relayed, reports
+		// absence the same way.
+		if (err instanceof StreamError && err.code === StreamCode.NotFound) hooks.absentTrack(this.#producer, err);
+		else hooks.abortTrack(this.#producer, err);
 	}
 }
 
@@ -723,12 +738,17 @@ export class Consumer {
 	 */
 	info(options?: InfoOptions): Promise<Info> {
 		const signal = options?.signal;
-		if (!signal) return this.#broadcast.resolveTrackInfo(this.name);
+		const found = (info: Info | undefined) => {
+			if (info === undefined) throw new NotFound(`track ${this.name}`);
+			return info;
+		};
+		if (!signal) return this.#broadcast.resolveTrackInfo(this.name).then(found);
 		if (signal.aborted) return Promise.reject(signal.reason);
 		// Held only until the answer, so the signal abandons the lookup but never keeps the track.
 		const answered = new AbortController();
 		return this.#broadcast
 			.resolveTrackInfo(this.name, AbortSignal.any([signal, answered.signal]))
+			.then(found)
 			.finally(() => answered.abort());
 	}
 
@@ -991,6 +1011,9 @@ class TrackState {
 	// end does not end readers yet. Mirrors the Rust `awaits_tail`.
 	owed = new Signal(false);
 	closed = new Once<Error | null>();
+	// Refused as a name its broadcast has no track of, which `closed` reports as `NotFound`.
+	// Mirrors the Rust `Refusal::Absent`, so nothing reads the error to tell.
+	absent = false;
 	// The abort that closed the track after its declared end settled, which ends readers cleanly:
 	// it still says the route failed, so a group it closed short may hold more on another route.
 	// Mirrors the Rust `Outcome::Aborted` keeping its error past a settled end.
@@ -1190,6 +1213,7 @@ let expireUnfed: (producer: Producer, key: bigint, opened: Instant) => boolean;
 // Whether a group may still land on the producer's live feed; assigned in its static block.
 let mayLand: (producer: Producer, land: Land) => boolean;
 let provenOf: (producer: Producer) => boolean;
+let absentOf: (producer: Producer) => boolean;
 // Take a sink that just became a fetch out of the producer's live aggregate; assigned in its
 // static block.
 let unlive: (producer: Producer, sink: TrackState) => void;
@@ -2534,8 +2558,14 @@ export class Producer {
 			producer.#arrivals.prove();
 		};
 		provenOf = (producer) => producer.#proven;
+		absentOf = (producer) => producer.#state.absent;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.abortTrack = (producer, error) => producer.#close(error);
+		hooks.absentTrack = (producer, error) => {
+			if (producer.#state.closed.peek() !== undefined) return;
+			producer.#state.absent = true;
+			producer.#close(error ?? new NotFound(`track ${producer.name}`));
+		};
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
@@ -7385,6 +7415,12 @@ export class Subscriber {
 
 	static {
 		makeSubscriber = (name, state) => new Subscriber(name, state);
+		// A sink reads its producer's verdict; a logical track's reader holds its own.
+		hooks.trackAbsent = (track) => {
+			if (!(track instanceof Subscriber)) return absentOf(track);
+			const producer = track.#state.producer;
+			return producer ? absentOf(producer) : track.#state.absent;
+		};
 		hooks.subscriberEnd = (subscriber) =>
 			subscriber.#resume ? subscriber.#resume.end() : subscriber.#state.end.peek()?.at;
 		hooks.subscriberHoldings = (subscriber) => subscriber.#holdings();
@@ -7848,6 +7884,11 @@ export class Subscriber {
 				},
 				close: (abort) => {
 					closeTrackState(state, abort);
+				},
+				absent: (error) => {
+					if (state.closed.peek() !== undefined) return;
+					state.absent = true;
+					closeTrackState(state, error);
 				},
 			});
 			return subscriber;

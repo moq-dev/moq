@@ -1929,6 +1929,7 @@ export class Subscriber {
 		// may never finish.
 		const fitted = await this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed));
 		const info = this.#trackInfo(msg.broadcast, msg, msg.track, state.cancel.signal, deadline).then((answered) => {
+			if (answered === undefined) throw new NotFound(`track ${msg.track}`);
 			state.track = answered.stream;
 			// Cancelled as it was answered: the caller may already have left.
 			if (state.cancel.signal.aborted) answered.stream.close();
@@ -2156,20 +2157,30 @@ export class Subscriber {
 	}
 
 	// Opens a TRACK stream and reads the single TRACK_INFO. Lite-05+ only. The stream
-	// stays open, as interest in the track, until the caller closes it.
+	// stays open, as interest in the track, until the caller closes it. `undefined` when the
+	// publisher resets it with the not-found code, having no track of the name.
 	async #trackInfo(
 		broadcast: Path.Valid,
 		{ identity }: Pin,
 		track: string,
 		signal: AbortSignal | undefined,
 		deadline: Deadline,
-	): Promise<{ info: TrackInfo; stream: Stream }> {
+	): Promise<{ info: TrackInfo; stream: Stream } | undefined> {
 		return this.#exchange(
 			{ version: this.version },
 			async (stream) => {
 				await stream.writer.u53(StreamId.Track);
 				await new TrackMessage(broadcast, track, identity).encode(stream.writer, this.version);
-				const info = await TrackInfo.decode(stream.reader, this.version);
+				let info: TrackInfo;
+				try {
+					info = await TrackInfo.decode(stream.reader, this.version);
+				} catch (err) {
+					// The reader decoded the peer's reset into its stream code, the wire's answer.
+					if (!(err instanceof StreamError && err.code === StreamCode.NotFound && !signal?.aborted))
+						throw err;
+					stream.close();
+					return undefined;
+				}
 				return { info, stream };
 			},
 			signal,
@@ -2234,7 +2245,7 @@ export class Subscriber {
 		track: string,
 		pin: Pin = {},
 		hold?: AbortSignal,
-	): Promise<track.Info> {
+	): Promise<track.Info | undefined> {
 		if (!hasTrackStream(this.version)) {
 			throw new Error("track info requires moq-lite-05 or newer");
 		}
@@ -2242,7 +2253,9 @@ export class Subscriber {
 		hold?.throwIfAborted();
 		if (this.#denied(broadcast, pin)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
-		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
+		const answered = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
+		if (answered === undefined) return undefined;
+		const { info, stream } = answered;
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });
 		else stream.close();
 		return this.#toModelInfo(info);
@@ -2368,7 +2381,10 @@ export class Subscriber {
 			void group.closed.then((err) => cancel.abort(err ?? new StreamError(StreamCode.Cancel)));
 			const signal = valid ? AbortSignal.any([valid, cancel.signal]) : cancel.signal;
 			const deadline = new Deadline();
-			const answered = this.#trackInfo(broadcast, consumed, trackName, signal, deadline);
+			const answered = this.#trackInfo(broadcast, consumed, trackName, signal, deadline).then((answered) => {
+				if (answered === undefined) throw new NotFound(`track ${trackName}`);
+				return answered;
+			});
 			answered.then(
 				({ stream: trackStream }) => trackStream.close(),
 				(err: unknown) => cancel.abort(error(err)),

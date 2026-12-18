@@ -28,7 +28,6 @@ import {
 	sessionClosed,
 	TimestampMismatch,
 	TooFarBehind,
-	toStreamCode,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
@@ -267,7 +266,8 @@ function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage 
 
 /** A track's cached TRACK_INFO, and the request behind it while requesters hold it. */
 interface TrackInfoEntry {
-	info: Promise<TrackInfoMessage>;
+	/** `undefined` when the broadcast has no track of the name. */
+	info: Promise<TrackInfoMessage | undefined>;
 	/** The requesters holding the request: open TRACK streams. */
 	holders: number;
 	/** Lets the request go once its last holder leaves, abandoning it if still unanswered. */
@@ -1459,9 +1459,10 @@ export class Publisher {
 				info = await untilAborted(track.info(), left.signal);
 			} catch (err) {
 				if (
+					!left.signal.aborted &&
 					hasDatagrams(this.version) &&
 					!hasDatagramTracks(this.version) &&
-					toStreamCode(error(err)) === StreamCode.NotFound
+					hooks.trackAbsent(track)
 				) {
 					track.close();
 					await this.#serveLegacyDatagrams(front, msg, stream, left.signal);
@@ -1725,7 +1726,10 @@ export class Publisher {
 				front = await this.#resolve(msg, holding);
 				if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 				// The timescale is immutable, so serve exactly what TRACK_INFO advertised.
-				info = await this.#resolveTrackInfo(front, msg.track, holding);
+				const found = await this.#resolveTrackInfo(front, msg.track, holding);
+				// FETCH reads a stream group, so a name with only a datagram track has nothing to serve.
+				if (!found) throw new NotFound(`track ${msg.track}`);
+				info = found;
 			} finally {
 				hold.abort();
 			}
@@ -3059,17 +3063,13 @@ export class Publisher {
 			const front = await this.#resolve(msg, hold.signal);
 			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 
-			let info: TrackInfoMessage;
+			let info = await this.#resolveTrackInfo(front, msg.track, hold.signal);
 			let datagrams: datagram.Consumer | undefined;
-			try {
-				info = await this.#resolveTrackInfo(front, msg.track, hold.signal);
-			} catch (err) {
-				if (
-					!hasDatagrams(this.version) ||
-					hasDatagramTracks(this.version) ||
-					toStreamCode(error(err)) !== StreamCode.NotFound
-				)
-					throw err;
+			// Lite-05/06: a name with no stream track is answered for its datagram track.
+			if (info === undefined) {
+				if (!hasDatagrams(this.version) || hasDatagramTracks(this.version)) {
+					throw new NotFound(`track ${msg.track}`);
+				}
 				const asked = front.datagrams(msg.track);
 				try {
 					info = trackInfoMessage(
@@ -3195,7 +3195,11 @@ export class Publisher {
 	// fixed for the track's lifetime. Rejects if the track is unavailable, or once `hold`
 	// aborts. Each requester holds the lookup until `hold` aborts, and the lookup ends with
 	// its last holder, answered or not, so the next requester asks again.
-	#resolveTrackInfo(front: broadcast.Consumer, track: string, hold: AbortSignal): Promise<TrackInfoMessage> {
+	#resolveTrackInfo(
+		front: broadcast.Consumer,
+		track: string,
+		hold: AbortSignal,
+	): Promise<TrackInfoMessage | undefined> {
 		hold.throwIfAborted();
 		let tracks = this.#trackInfo.get(front);
 		if (!tracks) {
@@ -3206,14 +3210,21 @@ export class Publisher {
 		let entry = tracks.get(track);
 		if (!entry) {
 			const release = new AbortController();
-			const info = (async () =>
-				trackInfoMessage(await wireOf(front).resolveTrackInfo(track, release.signal), this.version))();
+			const info = (async () => {
+				const found = await wireOf(front).resolveTrackInfo(track, release.signal);
+				return found && trackInfoMessage(found, this.version);
+			})();
 
 			const created: TrackInfoEntry = { info, holders: 0, release };
-			// Don't poison the cache on failure: a later request may succeed.
-			info.catch(() => {
-				if (tracks.get(track) === created) tracks.delete(track);
-			});
+			// Don't poison the cache on failure or absence: a later request may succeed.
+			info.then(
+				(found) => {
+					if (found === undefined && tracks.get(track) === created) tracks.delete(track);
+				},
+				() => {
+					if (tracks.get(track) === created) tracks.delete(track);
+				},
+			);
 			tracks.set(track, created);
 			entry = created;
 		}

@@ -3511,7 +3511,7 @@ fn a_refusal_releases_the_live_edge_a_fill_cached() {
 		.unwrap()
 		.expect("a fresh group");
 	assert!(guard.protects(0));
-	guard.reject(Error::Stream(StreamError::NotFound), None);
+	guard.reject(Refusal::Absent);
 	assert!(!guard.protects(0));
 	assert!(
 		guard.data.eviction.order.iter().any(|(key, _)| *key == 0),
@@ -30782,8 +30782,11 @@ fn routed_track_drop_does_not_renew_a_readers_routes() {
 		panic!("fresh request")
 	};
 	let retry = Some(Duration::from_secs(2));
-	request.refuse(Error::Stream(StreamError::NotFound), retry);
-	assert_eq!(next.retry(), retry);
+	request.refuse(Refusal::Failed {
+		err: Error::Stream(StreamError::NotFound),
+		retry,
+	});
+	assert_eq!(next.refusal().and_then(|refusal| refusal.retry()), retry);
 	assert!(matches!(
 		kio::Task::poll(&mut *next, &noop),
 		Poll::Ready(Err(Error::Stream(StreamError::NotFound)))

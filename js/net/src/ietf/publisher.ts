@@ -61,7 +61,7 @@ import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import { encodeFetchEnd, FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
-import { Parameters } from "./parameters.ts";
+import { type MessageLocation, Parameters } from "./parameters.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -611,6 +611,33 @@ export class Publisher {
 			return (key, options) => fetchGroup(msg.trackName, key, options);
 		};
 
+		// A relayed name's datagram track is asked for only once its stream track is not found
+		// at a source that keeps the kinds apart, as a lite-05/06 publisher does: one carrying
+		// both kinds on a subscription already refused both. The stream track's refusal stands
+		// when the datagram track fails too.
+		const relayedDatagrams = async (err: unknown) => {
+			if (
+				// Withdrawn while the stream track resolved: nothing is owed, so nothing is asked.
+				left.signal.aborted ||
+				!hooks.trackAbsent(track) ||
+				wireOf(broadcast).localDatagrams ||
+				!wireOf(broadcast).distinguishesKinds ||
+				DatagramStream.maxDatagramSize(this.#quic) === 0
+			)
+				throw err;
+			datagrams?.close();
+			datagrams = undefined;
+			try {
+				const asked = broadcast.datagrams(msg.trackName);
+				datagrams = asked;
+				asked.setPriority(fromWire(msg.subscriberPriority));
+				return { kind: "datagram" as const, info: await untilAborted(asked.info(), left.signal) };
+			} catch {
+				datagrams?.close();
+				datagrams = undefined;
+				throw err;
+			}
+		};
 		let datagramTrack: TrackProducer | undefined;
 		const resolve = async () => {
 			// A relay learns both halves from the same stream response. Only local
@@ -627,7 +654,7 @@ export class Publisher {
 						]).catch(() => streamInfo)
 					: streamInfo,
 				left.signal,
-			);
+			).catch((err: unknown) => relayedDatagrams(err));
 			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
 				suppressed = true;
 				datagrams?.close();
@@ -663,7 +690,8 @@ export class Publisher {
 				info,
 				streams,
 				datagrams,
-				datagramDemand: wireOf(broadcast).localDatagrams,
+				// A datagram-only answer's reader is this subscription's own demand.
+				datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 				datagramTrack,
 				fetch: datagramTrack ? undefined : fetchOf(broadcast),
 			});
@@ -705,7 +733,7 @@ export class Publisher {
 					streams,
 					answer,
 					datagrams,
-					datagramDemand: wireOf(broadcast).localDatagrams,
+					datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 					datagramTrack,
 					fetch: datagramTrack ? undefined : fetchOf(broadcast),
 				});
@@ -1914,7 +1942,9 @@ export class Publisher {
 				const bounds = fetchBounds(type);
 				if ("condition" in bounds) return request.refuse("fetch", bounds);
 				const wire = wireOf(await this.#resolve(name, stop.signal));
-				info = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				const found = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				if (found === undefined) throw new NotFound(`track ${type.trackName}`);
+				info = found;
 				source = wire.cached?.(type.trackName);
 				const state = source && hooks.fetchState(source);
 				const selected = selectFetch(bounds, state);
@@ -2834,9 +2864,30 @@ export class Publisher {
 			let answer: TrackStatusOk;
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
-				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const timescale = info.timescale ?? undefined;
-				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
+				let info: Info;
+				let largest: MessageLocation | undefined;
+				const found = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
+				if (found !== undefined) {
+					info = found;
+					largest = wireOf(broadcast).largest(msg.trackName, info.timescale ?? undefined);
+				} else {
+					// A name with no stream track at a source that keeps the kinds apart is answered
+					// from its datagram track, as a SUBSCRIBE is served; the stream track's refusal
+					// stands when that fails too.
+					const missing = new NotFound(`track ${msg.trackName}`);
+					// Without datagrams on this session, a SUBSCRIBE could not be served from it either.
+					if (!wireOf(broadcast).distinguishesKinds || DatagramStream.maxDatagramSize(this.#quic) === 0)
+						throw missing;
+					let asked: datagram.Consumer | undefined;
+					try {
+						asked = broadcast.datagrams(msg.trackName);
+						info = datagramTrackInfo(await untilAborted(asked.info(), hold.signal));
+					} catch {
+						throw missing;
+					} finally {
+						asked?.close();
+					}
+				}
 				answer = new TrackStatusOk({
 					largest,
 					properties: trackProperties(info, msg.propertiesWanted),

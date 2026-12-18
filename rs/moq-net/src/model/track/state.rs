@@ -3102,18 +3102,17 @@ impl TrackState {
 		ledger::grace(max_delay)
 	}
 
-	/// Refuse a request nobody published with `err`, waking the subscribes waiting on it.
-	/// No producer ever wrote to it, so there is nothing to tear down, but a fill answered
-	/// before the refusal may have cached the live edge, which nothing protects anymore.
-	pub(super) fn reject(&mut self, err: Error, retry: Option<Duration>) {
+	/// Refuse a request nobody published, waking the subscribes waiting on it. No producer
+	/// ever wrote to it, so there is nothing to tear down, but a fill answered before the
+	/// refusal may have cached the live edge, which nothing protects anymore.
+	pub(super) fn reject(&mut self, refusal: Refusal) {
 		self.release_ingress();
 		let released = self.outcome.is_released();
 		let edge = self.settled_edge();
 		self.outcome = Outcome::Aborted {
-			err,
+			refusal,
 			end: None,
 			resume: None,
-			retry,
 			edge,
 		};
 		if !released {

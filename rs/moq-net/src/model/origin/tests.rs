@@ -187,7 +187,7 @@ async fn a_finished_logical_track_does_not_warn() {
 			sweep: Sweeping::new(&crate::clock::sim()),
 		};
 		let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
-		io.end(Ok(()), None);
+		io.end(Ok(()));
 
 		let mut group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 		assert_eq!(group.start, 7);

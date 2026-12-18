@@ -570,8 +570,10 @@ plan_pass() {
         record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07
     done
     record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07
+    record "not run" case="datagram from moq-lite-07" publisher=rust subscriber=rust version=moq-transport-22
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        record "not run" case="datagram from moq-lite-07" publisher=rust subscriber="$runtime" version=moq-transport-22
         record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07
         record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07
         for version in "${COMPRESS_VERSIONS[@]}"; do
@@ -2094,10 +2096,10 @@ run_tail_subscriber() {
 }
 
 run_tail_pair() {
-    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pid subscriber_pid started=$SECONDS from read
-    local name="${kind// /-}-$1-$2${4:+-$4}" label="$kind${4:+ $4}"
+    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pub_version="${5:-}" pid subscriber_pid started=$SECONDS from read
+    local name="${kind// /-}-$1-$2${4:+-$4}${5:+-$5}" label="$kind${5:+ $5 ->}${4:+ $4}"
     local fifo="$LOGS/tail-ack" broadcast="$name-$$-$RANDOM" mode="" want='tail clean end=4 groups=0,1,2,3 bytes=1048576'
-    local cell=(case="$kind" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
+    local cell=(case="$kind${5:+ from $5}" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
     # A tail reads from group 0, the relay's history.
     if [[ -z "$version" && "$kind" == tail ]]; then
         version=$(history_version)
@@ -2127,6 +2129,8 @@ run_tail_pair() {
         want='tail meta clean end=4 groups=0,1,2,3 frames=4'
     fi
     [[ -z "${4:-}" ]] || cell+=(version="$version")
+    # A mixed-hop cell publishes on its own version, which the relay translates.
+    [[ -n "$pub_version" ]] || pub_version="$version"
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  $label $pub -> $sub (client unavailable)"
         record fail "${cell[@]}" detail="client unavailable"
@@ -2138,7 +2142,7 @@ run_tail_pair() {
     exec 9<>"$fifo"
     from=$(relay_next_line)
     # Each side's token grants this broadcast alone, like a media round's.
-    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$version" "$mode"
+    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$pub_version" "$mode"
     pid="$HARNESS_PID"
     if [[ "$mode" == datagram ]]; then
         # Subscription metadata confirms the alias is bound. An acknowledgement per datagram
@@ -2165,7 +2169,7 @@ run_tail_pair() {
     if read=$(grep -xE "$want" "$LOGS/$name-sub.log") && { [[ "$mode" != status ]] || grep -qx "track status answered" "$LOGS/$name-sub.log"; }; then
         printf 'clean end\n' >&9
         harness_wait "$pid" || true
-        if [[ -n "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
+        if [[ -n "$version" && "$pub_version" == "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
             record fail "${cell[@]}" seconds=$((SECONDS - started)) detail="a relay connection negotiated another version"
             overall=1
         elif grep -qx 'tail acknowledged' "$LOGS/$name-pub.log"; then
@@ -2862,8 +2866,11 @@ run_tails() {
         run_lite07_pair "$runtime" rust
     done
     run_tail_pair rust rust meta moq-lite-07
+    # A lite-07 datagram-only track reaches a moq-transport subscriber through the relay.
+    run_tail_pair rust rust datagram moq-transport-22 moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        run_tail_pair rust "$runtime" datagram moq-transport-22 moq-lite-07
         run_replacement_case "$runtime" websocket
         run_replacement_case "$runtime" webtransport
         for version in "${COMPRESS_VERSIONS[@]}"; do

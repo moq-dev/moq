@@ -6240,7 +6240,7 @@ impl TrackServeRun {
 						None => Poll::Pending,
 					};
 					let res = match (started, failed, fetched) {
-						(Err(err), _, _) | (_, Poll::Ready(err), _) => Err(err),
+						(Err(err), _, _) | (_, Poll::Ready(err), _) => Err(err.into()),
 						(_, _, Poll::Ready(res)) => res,
 						(_, _, Poll::Pending) => {
 							let _ = fetches.poll(waiter);
@@ -6276,7 +6276,8 @@ impl TrackServeRun {
 							known.resolve(Ok(info));
 							self.state = TrackRunState::Serve(serve_loop);
 						}
-						Err(err) => {
+						Err(refusal) => {
+							let err = refusal.error().clone();
 							let broadcast = self.serve.subscriber.log_path(&self.serve.path);
 							tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed");
 							// The fetches sent alongside fail with it, resetting their streams.
@@ -6292,7 +6293,7 @@ impl TrackServeRun {
 								pipelined.abort(&self.serve, &err);
 							}
 							self.serve.close_if_ending();
-							request.reject(err);
+							request.refuse(refusal);
 							return Poll::Ready(());
 						}
 					}
@@ -6523,7 +6524,7 @@ impl TrackInfoFetch {
 		serve: &TrackServe,
 		subscribed: bool,
 		waiter: &kio::Waiter,
-	) -> Poll<Result<(track::Info, HeldTrack), Error>> {
+	) -> Poll<Result<(track::Info, HeldTrack), track::Refusal>> {
 		#[every_poll]
 		if subscribed && matches!(self.state, TrackInfoState::Read(..) | TrackInfoState::Properties(..)) {
 			// The request is on the wire: withdrawal leaves it to its answer, just like
@@ -6532,7 +6533,7 @@ impl TrackInfoFetch {
 		} else {
 			self.validity.check(waiter)?;
 			if withdrawn(serve, waiter) {
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable).into()));
 			}
 		}
 
@@ -6550,10 +6551,10 @@ impl TrackInfoFetch {
 
 		let (ietf, info) = wait!(Read => {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
-				return Poll::Ready(Err(Error::from_transport(err)));
+				return Poll::Ready(Err(Error::from_transport(err).into()));
 			}
 			match serve.subscriber.peer_setup.poll_ietf(waiter) {
-				Poll::Ready(ietf) => stream.reader.poll_recv::<lite::TrackInfo>(waiter).map(|msg| msg.required(&serve.subscriber.session)).map_ok(|info| (ietf, info)),
+				Poll::Ready(ietf) => stream.reader.poll_recv::<lite::TrackInfo>(waiter).map(|msg| msg.required(&serve.subscriber.session).map_err(track::Refusal::from)).map_ok(|info| (ietf, info)),
 				Poll::Pending => Poll::Pending,
 			}
 		})?;
@@ -6570,13 +6571,13 @@ impl TrackInfoFetch {
 		// Reading the TRACK_PROPERTIES the `ietf` extension sends after TRACK_INFO.
 		let properties = wait!(Properties => {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
-				return Poll::Ready(Err(Error::from_transport(err)));
+				return Poll::Ready(Err(Error::from_transport(err).into()));
 			}
 			stream.reader.poll_recv::<lite::ietf::TrackProperties>(waiter).map(|msg| msg.required(&serve.subscriber.session))
 		})?;
 		// Refused as moq-transport ingress refuses it.
 		if let Some(refusal) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
-			return Poll::Ready(Err(refusal.into()));
+			return Poll::Ready(Err(Error::from(refusal).into()));
 		}
 		info.properties = properties.0;
 		Poll::Ready(Ok((info, HeldTrack(stream))))

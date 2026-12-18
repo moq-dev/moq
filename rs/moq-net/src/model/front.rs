@@ -95,9 +95,7 @@ pub(super) enum Event {
 		track: track::Key,
 		source: u64,
 		closing: bool,
-		result: Result<track::Info, Error>,
-		/// The Retry Interval an upstream refusal asked for, kept with the refusal.
-		retry: Option<Duration>,
+		result: Result<track::Info, track::Refusal>,
 	},
 	/// The spliced copy of a track ended: completed, or died. `delivered` is
 	/// whether it was written past every copy of the track that failed before it; a
@@ -179,13 +177,8 @@ pub(super) enum Action {
 	Conclude { track: track::Key },
 	/// The logical track completed.
 	Finish { track: track::Key },
-	/// The logical track failed for good, with the Retry Interval of the upstream refusal it
-	/// carries, if any.
-	Abort {
-		track: track::Key,
-		err: Error,
-		retry: Option<Duration>,
-	},
+	/// The logical track failed for good, with the refusal it carries.
+	Abort { track: track::Key, refusal: track::Refusal },
 	/// Arm (or clear) the deadline the front wants to be woken at.
 	Arm { at: Option<Instant> },
 	/// Nothing needs the front: close its broadcast unless a consumer took hold of it
@@ -251,9 +244,8 @@ struct Track {
 	/// for it again while it stands. By route, since standbys detach an alternate's source and
 	/// ask it afresh as they come and go.
 	shunned: BTreeSet<u64>,
-	/// The most recent refusal, reported when every source has refused, with the Retry
-	/// Interval an upstream refusal asked for.
-	refusal: Option<(Error, Option<Duration>)>,
+	/// The most recent refusal, reported when every source has refused.
+	refusal: Option<track::Refusal>,
 	/// Why the serving copy died mid-serve, or what a closing source answered, while a
 	/// re-splice is awaited. A refusal of that re-splice, or the front ending first, reports
 	/// this instead: the source closing is what ended the track.
@@ -539,8 +531,7 @@ impl Front {
 				source,
 				closing,
 				result,
-				retry,
-			} => self.track_info(track, source, closing, result.map_err(|err| (err, retry)), &mut actions),
+			} => self.track_info(track, source, closing, result, &mut actions),
 			Event::TrackEnded {
 				track,
 				source,
@@ -829,11 +820,17 @@ impl Front {
 		name: track::Key,
 		source: u64,
 		closing: bool,
-		result: Result<track::Info, (Error, Option<Duration>)>,
+		result: Result<track::Info, track::Refusal>,
 		actions: &mut Vec<Action>,
 	) {
 		if self.alternate_route(source).is_some() {
-			self.alternate_info(name, source, closing, result.map_err(|(err, _)| err), actions);
+			self.alternate_info(
+				name,
+				source,
+				closing,
+				result.map_err(|refusal| refusal.error().clone()),
+				actions,
+			);
 			return;
 		}
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
@@ -855,7 +852,7 @@ impl Front {
 			let verdict = match result {
 				Ok(info) if self.info.get(&name) == Some(&info) => Ok(()),
 				Ok(_) => Err(Error::Stream(crate::StreamError::NotSupported)),
-				Err((err, _)) => Err(err),
+				Err(refusal) => Err(refusal.error().clone()),
 			};
 			match verdict {
 				Ok(()) => {
@@ -882,7 +879,7 @@ impl Front {
 			// A copy of the same identity claims identical content, so any difference
 			// in its metadata is refused rather than reinterpreted.
 			Ok(info) => match self.info.get(&name) {
-				Some(expected) if *expected != info => Err((Error::Stream(crate::StreamError::NotSupported), None)),
+				Some(expected) if *expected != info => Err(Error::Stream(crate::StreamError::NotSupported).into()),
 				Some(_) => Ok(()),
 				None => {
 					self.info.insert(name.clone(), info);
@@ -1027,12 +1024,11 @@ impl Front {
 				track.ended = Some(Ended::Aborted);
 				actions.push(Action::Abort {
 					track: name,
-					err,
-					retry: None,
+					refusal: err.into(),
 				});
 			}
 			// Died before producing anything: a refusal.
-			Err(err) => self.refuse(name, source, closing, (err, None), actions),
+			Err(err) => self.refuse(name, source, closing, err.into(), actions),
 		}
 	}
 
@@ -1043,7 +1039,7 @@ impl Front {
 		name: track::Key,
 		source: u64,
 		closing: bool,
-		refusal: (Error, Option<Duration>),
+		refusal: track::Refusal,
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
@@ -1059,7 +1055,7 @@ impl Front {
 		// replacement is asked afresh. It is still what ended the track if nothing replaces
 		// the source, unless an earlier loss did.
 		if closing {
-			track.lost.get_or_insert(refusal.0);
+			track.lost.get_or_insert_with(|| refusal.error().clone());
 			return;
 		}
 		// A route that lost the content says nothing of the track: wait for another of its
@@ -1068,7 +1064,7 @@ impl Front {
 		// Unless the claim's identity lost the path: a claim's refusal is final, and nothing
 		// else of the identity answers for it. A track that delivered still waits, as
 		// [`Self::refuse_stranded`] leaves it.
-		if refusal.0.unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
+		if refusal.error().unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
 			if let Some(draining) = track.draining {
 				track.state = TrackState::Spliced { source: draining };
 				track.detour = back;
@@ -1085,7 +1081,7 @@ impl Front {
 		}
 		track.refused.insert(source);
 		track.refusal = Some(match track.lost.take() {
-			Some(lost) => (lost, None),
+			Some(lost) => lost.into(),
 			None => refusal,
 		});
 		// A source being replaced still serves it: keep reading that copy, and the
@@ -1145,16 +1141,9 @@ impl Front {
 			return;
 		}
 		if track.refused.contains(&source) {
-			let (err, retry) = track
-				.refusal
-				.clone()
-				.unwrap_or((Error::Stream(crate::StreamError::NotFound), None));
+			let refusal = track.refusal.clone().unwrap_or(track::Refusal::Absent);
 			track.ended = Some(Ended::Aborted);
-			actions.push(Action::Abort {
-				track: name,
-				err,
-				retry,
-			});
+			actions.push(Action::Abort { track: name, refusal });
 			return;
 		}
 		if self.serving_closing && source == serving {
@@ -1200,7 +1189,7 @@ impl Front {
 			track.refused.insert(source);
 			track
 				.refusal
-				.get_or_insert((Error::Stream(crate::StreamError::Unroutable), None));
+				.get_or_insert_with(|| Error::Stream(crate::StreamError::Unroutable).into());
 			if track.state == TrackState::Idle {
 				idle.push(name.clone());
 			}
@@ -1503,8 +1492,7 @@ impl Front {
 				track.ended = Some(Ended::Aborted);
 				actions.push(Action::Abort {
 					track: name,
-					err,
-					retry: None,
+					refusal: err.into(),
 				});
 			}
 			Err(_) => {
@@ -1844,7 +1832,6 @@ impl StandbyBench {
 			source: 1,
 			closing: false,
 			result: Ok(track::Info::timed()),
-			retry: None,
 		});
 		name
 	}

@@ -5189,7 +5189,7 @@ impl Watching {
 			.map(|source| {
 				(sources.get(&source))
 					.ok_or(Error::Stream(crate::StreamError::Unroutable))
-					.and_then(|source| source_track(source, &meta))
+					.and_then(|source| source_track(source, &meta).map_err(broadcast::Unserved::error))
 			})
 			.transpose();
 		super::standby::Standby::new(copy, budget, self.patience, timers)
@@ -5670,7 +5670,10 @@ impl Judge<'_> {
 							name: Arc::clone(name),
 							meta: true,
 						};
-						super::rival::Watch::new(source_track(source, &meta), *budget)
+						super::rival::Watch::new(
+							source_track(source, &meta).map_err(broadcast::Unserved::error),
+							*budget,
+						)
 					});
 					ready |= (watch.poll(&mut rival.silence, *budget, now, waiter)).is_ready();
 				}
@@ -5798,9 +5801,8 @@ impl TrackIo {
 	}
 
 	/// End the track: cleanly with `Ok`, or failed for good. Readers drain what the
-	/// serving copy still holds. A request still waiting is refused with `retry`, the Retry
-	/// Interval an upstream refusal asked for, when there is one.
-	fn end(&mut self, result: Result<(), Error>, retry: Option<Duration>) {
+	/// serving copy still holds. A request still waiting is refused as the failure says.
+	fn end(&mut self, result: Result<(), track::Refusal>) {
 		self.ready.wake_by_ref();
 		self.query = None;
 		self.staged = None;
@@ -5809,11 +5811,12 @@ impl TrackIo {
 		match std::mem::replace(&mut self.logical, Logical::Ended) {
 			// Ended before any route served it: nothing to read, nor to fetch.
 			Logical::Requested(request) => {
-				self.routes.end(result.clone());
-				let err = result.err().unwrap_or(Error::Stream(crate::StreamError::NotFound));
-				request.refuse(err, retry);
+				self.routes
+					.end(result.clone().map_err(|refusal| refusal.error().clone()));
+				request.refuse(result.err().unwrap_or(track::Refusal::Absent));
 			}
 			Logical::Accepted(accepted) => {
+				let result = result.map_err(|refusal| refusal.error().clone());
 				match &result {
 					Ok(()) => accepted.finish(),
 					// A failed track refuses newcomers too, so they ask afresh.
@@ -5821,7 +5824,7 @@ impl TrackIo {
 				};
 				self.routes.end(result);
 			}
-			Logical::Ended => self.routes.end(result),
+			Logical::Ended => self.routes.end(result.map_err(|refusal| refusal.error().clone())),
 		}
 	}
 }
@@ -6050,14 +6053,14 @@ impl kio::Task for FrontServeRun {
 					Poll::Ready(Ok(info)) => io.logical.accept(info),
 					Poll::Ready(Err(err)) => {
 						// No metadata ever arrived: a lost route cannot answer the request.
-						let err = match err.retryable() {
-							true => io.end.clone(),
-							false => err,
+						let refusal = match err.retryable() {
+							true => io.end.clone().into(),
+							false => io.query.refusal().unwrap_or_else(|| err.into()),
 						};
+						io.routes.end(Err(refusal.error().clone()));
 						if let Logical::Requested(request) = std::mem::replace(&mut io.logical, Logical::Ended) {
-							request.reject(err.clone());
+							request.refuse(refusal);
 						}
-						io.routes.end(Err(err));
 						continue;
 					}
 					Poll::Pending => {}
@@ -6299,11 +6302,8 @@ struct FrontServe {
 
 /// The copy of `key` a front's source serves: its metadata copy where it keeps one apart,
 /// and otherwise its payload copy, whose headers a metadata reader takes.
-fn source_track(source: &broadcast::Consumer, key: &track::Key) -> Result<track::Consumer, Error> {
-	match key.meta {
-		true => source.track_meta(&key.name),
-		false => source.track(&key.name),
-	}
+fn source_track(source: &broadcast::Consumer, key: &track::Key) -> Result<track::Consumer, broadcast::Unserved> {
+	source.lookup(&key.name, key.meta)
 }
 
 impl FrontServe {
@@ -7013,12 +7013,11 @@ impl kio::Task for FrontServe {
 										sub,
 									});
 								}
-								Some(Err(err)) => self.events.push_back(Event::TrackInfo {
+								Some(Err(unserved)) => self.events.push_back(Event::TrackInfo {
 									track: name,
 									source,
 									closing,
-									result: Err(err),
-									retry: None,
+									result: Err(unserved.into()),
 								}),
 								None => {}
 							}
@@ -7035,13 +7034,12 @@ impl kio::Task for FrontServe {
 								Some(Ok(lookup)) => lookup,
 								// Refused before any lookup, as a query would be: the front judges
 								// it the same way, so a held fetch is not left waiting on it.
-								Some(Err(err)) => {
+								Some(Err(unserved)) => {
 									self.events.push_back(Event::TrackInfo {
 										track: name,
 										source,
 										closing,
-										result: Err(err),
-										retry: None,
+										result: Err(unserved.into()),
 									});
 									continue;
 								}
@@ -7112,17 +7110,13 @@ impl kio::Task for FrontServe {
 						}
 						Action::Finish { track: name } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
-								io.end(Ok(()), None);
+								io.end(Ok(()));
 							}
 						}
-						Action::Abort {
-							track: name,
-							err,
-							retry,
-						} => {
+						Action::Abort { track: name, refusal } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
-								tracing::debug!(name = %name, %err, "aborting track");
-								io.end(Err(err), retry);
+								tracing::debug!(name = %name, err = %refusal.error(), "aborting track");
+								io.end(Err(refusal));
 							}
 						}
 						Action::Arm { at } => self.deadline.set(at),
@@ -7184,7 +7178,7 @@ impl kio::Task for FrontServe {
 										// A track that already ended keeps its copy, which subscribes
 										// nothing any more, so a fetch still reads what it cached.
 										let ended = io.routes.ended();
-										io.end(Err(err.clone()), None);
+										io.end(Err(err.clone().into()));
 										// An unread track the front has not parked yet still holds
 										// its copy, which would keep its source subscribed.
 										if !wanted && !ended {
@@ -7349,17 +7343,18 @@ impl kio::Task for FrontServe {
 				FrontStep::Info(name, source, result) => {
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					let Some(asked) = io.query.take() else { continue };
-					let retry = asked.query.retry();
 					// An aborted copy with history still splices, so its readers drain that
 					// history before the outcome, as local readers do. One reaching no further
 					// than the copies that already failed here, nothing at all on a fresh track,
-					// is a refusal, which leaves a draining incumbent serving.
+					// is a refusal, which leaves a draining incumbent serving. The refusal the
+					// copy holds says whether its source has no such track.
+					let refused = |err: Error| asked.query.refusal().unwrap_or_else(|| err.into());
 					let result = match result {
 						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(Err(err)) if asked.copy.written() <= io.reached => Err(err),
+							Poll::Ready(Err(err)) if asked.copy.written() <= io.reached => Err(refused(err)),
 							_ => Ok(info),
 						},
-						Err(err) => Err(err),
+						Err(err) => Err(refused(err)),
 					};
 					// Read after the copy's outcome: a subscriber closes a source before it fails
 					// that source's copies, so a failure seen above is already reflected here.
@@ -7379,7 +7374,6 @@ impl kio::Task for FrontServe {
 						track: name,
 						source,
 						closing,
-						retry: result.as_ref().err().and(retry),
 						result,
 					}
 				}

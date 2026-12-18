@@ -4609,10 +4609,8 @@ impl SubscribeOnce {
 			Err((err, retry)) => {
 				tracing::debug!(%err, "subscribe response error");
 				// Refuse before waiting on the peer to acknowledge the cancellation.
-				match (this.take_pending(request_id), retry) {
-					(Some(pending), Some(retry)) => pending.refuse(err.clone(), retry),
-					(Some(pending), None) => pending.reject(err.clone()),
-					(None, _) => {}
+				if let Some(pending) = this.take_pending(request_id) {
+					pending.refuse(crate::track::Refusal::new(err.clone(), retry));
 				}
 				this.remove_subscribe(request_id);
 				// A held subscription that the publisher ended before answering ends its

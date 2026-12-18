@@ -2662,7 +2662,7 @@ impl TrackWeak {
 			if state.publication != Publication::Pending || state.outcome.aborted().is_some() {
 				return false;
 			}
-			state.reject(err, None);
+			state.reject(err.into());
 			state.close();
 			true
 		})
@@ -2804,7 +2804,7 @@ impl TrackWeak {
 				let Some(producer) = front.upgrade() else { return true };
 				match producer.write_unwanted() {
 					kio::Unwanted::Idle(mut guard) => {
-						guard.reject(err, None);
+						guard.reject(err.into());
 						guard.close();
 						true
 					}

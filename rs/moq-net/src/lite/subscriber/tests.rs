@@ -5972,7 +5972,13 @@ async fn an_in_flight_track_info_keeps_its_identity() {
 			let result = fetch.poll_fetch(&run.serve, true, &waiter);
 			if replace {
 				assert!(
-					matches!(result, Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))),
+					matches!(
+						result,
+						Poll::Ready(Err(crate::track::Refusal::Failed {
+							err: Error::Stream(crate::StreamError::Unroutable),
+							..
+						}))
+					),
 					"{version}"
 				);
 			} else {

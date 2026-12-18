@@ -567,21 +567,83 @@ enum Outcome {
 	},
 	/// Aborted, or refused before anyone published it.
 	Aborted {
-		err: Error,
+		refusal: Refusal,
 		/// The end declared before the abort. Readers reaching it get the clean end only if it
 		/// had settled first ([`End::settled`]); otherwise a group below it was still open, and
-		/// they get `err`.
+		/// they get the refusal's error.
 		end: Option<End>,
 		/// Where production stopped when the open groups went.
 		resume: Option<Position>,
-		/// How long the upstream refusing the request asked to wait before asking again, kept
-		/// so a relay refuses its own readers with the same interval rather than deriving one.
-		#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-		retry: Option<Duration>,
 		/// One past every group the track held or gave up when it aborted, as for
-		/// [`Self::Dropped`]: a read capped at or below it ends cleanly instead of with `err`.
+		/// [`Self::Dropped`]: a read capped at or below it ends cleanly instead of with the
+		/// refusal's error.
 		edge: u64,
 	},
+}
+
+/// Why a track was refused or aborted, kept typed so a caller tells a name its source has no
+/// track of from any other failure without inspecting the error.
+#[derive(Clone, Debug)]
+pub(crate) enum Refusal {
+	/// The source has no track of the name, as a lookup answered `StreamError::NotFound`
+	/// without inviting a retry says. Readers fail with that error.
+	Absent,
+	/// Any other refusal or abort.
+	Failed {
+		err: Error,
+		/// How long the upstream refusing the request asked to wait before asking again, kept
+		/// so a relay refuses its own readers with the same interval rather than deriving one.
+		retry: Option<Duration>,
+	},
+}
+
+/// The error readers of an [`Refusal::Absent`] track get.
+static ABSENT: Error = Error::Stream(crate::StreamError::NotFound);
+
+impl Refusal {
+	/// The error readers get.
+	pub(crate) fn error(&self) -> &Error {
+		match self {
+			Self::Absent => &ABSENT,
+			Self::Failed { err, .. } => err,
+		}
+	}
+
+	/// How long the upstream refusing the request asked to wait before asking again.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn retry(&self) -> Option<Duration> {
+		match self {
+			Self::Absent => None,
+			Self::Failed { retry, .. } => *retry,
+		}
+	}
+
+	/// Whether the source has no track of the name.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn is_absent(&self) -> bool {
+		matches!(self, Self::Absent)
+	}
+
+	/// The refusal of a lookup answered `err`. One inviting a retry after `retry` is a failure,
+	/// since the name may yet resolve.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn new(err: Error, retry: Option<Duration>) -> Self {
+		match retry {
+			None => err.into(),
+			retry => Self::Failed { err, retry },
+		}
+	}
+}
+
+impl From<Error> for Refusal {
+	/// A lookup answered `NotFound` has no track of the name: the one place a refusal's error
+	/// is read, so every lookup, local or relayed, reports absence the same way.
+	fn from(err: Error) -> Self {
+		match err {
+			Error::Stream(StreamError::NotFound) => Self::Absent,
+			err => Self::Failed { err, retry: None },
+		}
+	}
 }
 
 /// A track's declared end.
@@ -656,8 +718,13 @@ impl Outcome {
 
 	/// The abort's error.
 	fn aborted(&self) -> Option<&Error> {
+		self.refusal().map(Refusal::error)
+	}
+
+	/// Why the track was refused or aborted.
+	fn refusal(&self) -> Option<&Refusal> {
 		match self {
-			Self::Aborted { err, .. } => Some(err),
+			Self::Aborted { refusal, .. } => Some(refusal),
 			_ => None,
 		}
 	}
@@ -665,7 +732,7 @@ impl Outcome {
 	/// The abort's error, if it cut the track off before its declared end settled.
 	fn cut_off(&self) -> Option<&Error> {
 		match self {
-			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(err),
+			Self::Aborted { refusal, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(refusal.error()),
 			_ => None,
 		}
 	}
@@ -675,16 +742,7 @@ impl Outcome {
 	fn cut(&self) -> Option<(u64, Error)> {
 		match self {
 			Self::Dropped { edge, .. } => Some((*edge, Error::Dropped)),
-			Self::Aborted { err, edge, .. } => self.cut_off().map(|_| (*edge, err.clone())),
-			_ => None,
-		}
-	}
-
-	/// How long the upstream refusing the track asked to wait before asking again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn retry(&self) -> Option<Duration> {
-		match self {
-			Self::Aborted { retry, .. } => *retry,
+			Self::Aborted { edge, .. } => self.cut_off().map(|err| (*edge, err.clone())),
 			_ => None,
 		}
 	}
