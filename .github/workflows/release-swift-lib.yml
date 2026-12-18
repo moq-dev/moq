@@ -35,7 +35,7 @@ jobs:
   ffi-release:
     name: Check FFI publisher
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'moq-dev' && (inputs.ffi-published || github.event_name == 'push' || github.event_name == 'workflow_call') }}
+    if: github.repository_owner == 'moq-dev'
     permissions:
       contents: read
       actions: read
@@ -49,7 +49,7 @@ jobs:
       - uses: ./.github/actions/just
       - name: Accept FFI coordinator result
         id: ready
-        if: inputs.ffi-published || github.event_name == 'workflow_call'
+        if: inputs.ffi-published
         run: echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Check independent publisher
         id: publisher
@@ -154,7 +154,7 @@ jobs:
 
       - name: Check FFI mirror tag
         id: ffi
-        if: needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_call' && !inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
+        if: needs.build.outputs.publish == 'true' || (github.event_name != 'push' && !inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         # Treat a missing mirror repo / unreachable remote as "not published"
@@ -181,7 +181,7 @@ jobs:
         run: echo "::notice::moq-ffi has unreleased changes; skipping the published-package cross-resolve and deferring wrapper publication to the FFI release chain."
 
       - name: Unpublished FFI notice
-        if: (needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_call' && !inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
+        if: (needs.build.outputs.publish == 'true' || (github.event_name != 'push' && !inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         run: echo "::notice::moq-swift-ffi ${FFI_VERSION} not published yet; skipping cross-package resolve."

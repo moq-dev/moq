@@ -46,7 +46,7 @@ jobs:
   ffi-release:
     name: Check FFI publisher
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'moq-dev' && (inputs.ffi-published || github.event_name == 'push' || github.event_name == 'workflow_call') }}
+    if: github.repository_owner == 'moq-dev'
     permissions:
       contents: read
       actions: read
@@ -60,7 +60,7 @@ jobs:
       - uses: ./.github/actions/just
       - name: Accept FFI coordinator result
         id: ready
-        if: inputs.ffi-published || github.event_name == 'workflow_call'
+        if: inputs.ffi-published
         run: echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Check independent publisher
         id: publisher
