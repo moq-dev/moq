@@ -711,10 +711,24 @@ async function observeWebSocket<T>(server: Bun.Server<unknown>, props: DialOptio
 		...props,
 		signal: controller.signal,
 	});
+	let settled = false;
+	const mark = () => {
+		settled = true;
+	};
+	observed.then(mark, mark);
 	try {
-		const unexpected = attempt.then(() => {
-			throw new Error("unexpected WebSocket connection");
-		});
+		const unexpected = attempt.then(
+			() => {
+				throw new Error("unexpected WebSocket connection");
+			},
+			async (err: unknown) => {
+				// Let a settling observation win over a handshake rejection (e.g. HTTP 400),
+				// while still failing fast when the dial errors before any request arrives.
+				if (!settled) await yieldNow();
+				if (settled) return await observed;
+				throw err;
+			},
+		);
 		return await Promise.race([observed, unexpected]);
 	} finally {
 		controller.abort();
