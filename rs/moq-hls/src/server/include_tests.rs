@@ -966,6 +966,66 @@ async fn included_resources_name_both_catalog_and_referenced_media() {
 	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
 }
 
+/// An include named `.msf` is read from its MSF catalog alone, segmented on the root's grid.
+#[tokio::test(start_paused = true)]
+async fn an_msf_include_is_read_from_its_msf_catalog() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.include.clear();
+	value.include.insert(
+		"rung/a".into(),
+		Include::new(moq_net::path::Relative::new("./ladder.msf").unwrap()),
+	);
+	let parent = publish(&origin, "room/live", &Identity::random(), &value);
+	frames(&parent.video, 0);
+
+	let route = origin
+		.route(
+			"room/ladder.msf",
+			moq_net::origin::RouteOptions::hidden().with_identity(Identity::random(), 0),
+		)
+		.unwrap();
+	let publication = route.broadcast();
+	let mut requests = publication.requests();
+	let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let asking = asked.clone();
+	tokio::spawn(async move {
+		while let Ok(track) = requests.requested_track().await {
+			asking.lock().unwrap().push(track.name().to_string());
+		}
+	});
+	let mut track = moq_msf::Track::new("same", moq_msf::Packaging::Legacy);
+	track.role = Some(moq_msf::Role::Video);
+	track.codec = Some("vp8".into());
+	track.width = Some(320);
+	track.height = Some(240);
+	// No maxGroupDuration: an include takes the root's grid whatever it declares.
+	let json = moq_msf::Catalog::new(vec![track]).to_json().unwrap();
+	let catalog = publication
+		.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	catalog
+		.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from(json)))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let video = publication
+		.create_track("same", hang::container::track_info(1))
+		.unwrap();
+	frames(&video, 0);
+	route.announce().unwrap();
+
+	let server = Server::new(origin.consume(), Default::default());
+	let body = master(&server, "include/rung%2Fa/video/same/", true).await;
+	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert_eq!(
+		*asked.lock().unwrap(),
+		Vec::<String>::new(),
+		"the Hang catalog is never asked for"
+	);
+}
+
 /// A root listing only includes numbers them on its fallback grid, and keeps that grid once its
 /// catalog lists its own media and declares another interval.
 #[tokio::test(start_paused = true)]

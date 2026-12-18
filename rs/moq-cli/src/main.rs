@@ -1011,7 +1011,8 @@ fn spawn_export(
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
-				tasks.spawn(hls::export(origin.consume(), args, name, stop));
+				let catalog = export.catalog_format.map(Into::into);
+				tasks.spawn(hls::export(origin.consume(), args, name, catalog, stop));
 			}
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.into();

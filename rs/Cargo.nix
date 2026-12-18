@@ -19008,6 +19008,10 @@ rec {
             target = { target, features }: (target."unix" or false);
           }
           {
+            name = "moq-msf";
+            packageId = "moq-msf";
+          }
+          {
             name = "moq-relay";
             packageId = "moq-relay";
             usesDefaultFeatures = false;
@@ -19862,6 +19866,10 @@ rec {
           {
             name = "moq-json";
             packageId = "moq-json";
+          }
+          {
+            name = "moq-msf";
+            packageId = "moq-msf";
           }
           {
             name = "moq-net";

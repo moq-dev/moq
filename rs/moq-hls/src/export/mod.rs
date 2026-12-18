@@ -182,6 +182,11 @@ pub struct Config {
 	/// retains.
 	pub window: Duration,
 
+	/// The catalog to read for every broadcast, its includes too. `None` (the default) picks it
+	/// from each broadcast's name: MSF for a `.msf` suffix, else Hang. Only that catalog is ever
+	/// subscribed to.
+	pub catalog_format: Option<catalog::CatalogFormat>,
+
 	/// See [`set_fallback_interval`](Self::set_fallback_interval).
 	fallback_interval: Option<Duration>,
 }
@@ -218,9 +223,21 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			window: Duration::from_secs(16),
+			catalog_format: None,
 			fallback_interval: None,
 		}
 	}
+}
+
+/// The catalog to read for `broadcast`: `format` when set, else the one its name's suffix names,
+/// else Hang.
+pub(crate) fn catalog_format(
+	format: Option<catalog::CatalogFormat>,
+	broadcast: &moq_net::broadcast::Consumer,
+) -> catalog::CatalogFormat {
+	format
+		.or_else(|| catalog::CatalogFormat::detect(broadcast.info().path.as_str()))
+		.unwrap_or(catalog::CatalogFormat::Hang)
 }
 
 /// The token naming `identity` in an `@{token}` URL or key segment: a hash of whether a session
@@ -381,8 +398,15 @@ impl Broadcaster {
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let renditions = renditions::Producer::new(config.window, spawner.clone());
 		let grid = Grid::new(config.fallback_interval);
-		let include =
-			includes.map(|sources| include::Producer::new(sources, config.window, grid.clone(), spawner.clone()));
+		let include = includes.map(|sources| {
+			include::Producer::new(
+				sources,
+				config.window,
+				grid.clone(),
+				config.catalog_format,
+				spawner.clone(),
+			)
+		});
 		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
 		let watcher = spawner.lead(WatchCatalog::new(
@@ -393,6 +417,7 @@ impl Broadcaster {
 				include: include.clone().map(Box::new),
 				grid,
 			},
+			catalog_format(config.catalog_format, &broadcast),
 			catalog,
 		));
 		Self {
@@ -840,6 +865,8 @@ struct WatchCatalog {
 	/// The source's catalog broadcast, the one its token names and its source holds for good, so
 	/// the catalog, the media subscriptions, and the closed check all refer to it.
 	broadcast: moq_net::broadcast::Consumer,
+	/// The one catalog track it reads.
+	format: catalog::CatalogFormat,
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
 	state: Watch,
@@ -867,6 +894,7 @@ impl WatchCatalog {
 		broadcast: moq_net::broadcast::Consumer,
 		renditions: renditions::Producer,
 		role: Role,
+		format: catalog::CatalogFormat,
 		catalog: Option<InitialCatalog>,
 	) -> Self {
 		let state = match catalog {
@@ -875,21 +903,17 @@ impl WatchCatalog {
 				latest: None,
 			},
 			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
-			None => Self::subscribe(&broadcast),
+			None => Watch::Subscribing(catalog::Subscribing::new(&broadcast, format)),
 		};
 		Self {
 			source,
 			renditions,
 			role,
 			broadcast,
+			format,
 			delay: CATALOG_RETRY_MIN,
 			state,
 		}
-	}
-
-	/// Subscribe to the broadcast's hang catalog track.
-	fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Watch {
-		Watch::Subscribing(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang))
 	}
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
@@ -978,7 +1002,7 @@ impl kio::Task for WatchCatalog {
 						return Poll::Ready(());
 					}
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-					self.state = Self::subscribe(&self.broadcast);
+					self.state = Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
 				}
 				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
 					Ok(Some(catalog)) => self.sync(catalog),
@@ -1000,6 +1024,7 @@ impl kio::Task for WatchCatalog {
 mod tests {
 	#[path = "../../../tests/fixtures/avc.rs"]
 	mod avc;
+	mod catalog_format;
 	mod cursor;
 	mod metadata;
 	mod parts;
