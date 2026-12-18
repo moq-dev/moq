@@ -68,7 +68,7 @@ impl Id {
 
 /// The producing side of a rendition's segment window.
 ///
-/// The media watcher appends rows via [`push`](Self::push) and marks the stream
+/// The media watcher appends bursts of rows via [`push_all`](Self::push_all) and marks the stream
 /// [`end`](Self::end)ed. Cheap to share behind an `Arc`; the window state lives in a
 /// [`kio::Producer`] so a [`Consumer`] can await changes without a separate signal.
 pub(crate) struct Producer {
@@ -340,6 +340,54 @@ impl State {
 		})
 	}
 
+	fn push(&mut self, row: Row, window: Duration) {
+		if let Some(back) = self.rows.back() {
+			// A backward jump in pts or segment number means the publisher restarted its timeline;
+			// the old window can't be stitched onto the new one, so start over.
+			if super::span(row.pts) < super::span(back.pts) || row.segment <= back.segment {
+				tracing::warn!("HLS segments jumped backwards; resetting the playlist window");
+				self.reset();
+			}
+		}
+
+		if !row.stop {
+			self.media_count += 1;
+			self.media_duration += row.duration;
+		}
+		self.discontinuity = row.discontinuity;
+		self.rows.push_back(row);
+		self.produced += 1;
+
+		loop {
+			let rest = match self.rows.get(1) {
+				Some(second) => self.rows.back().unwrap().end.saturating_sub(super::span(second.pts)),
+				None => Duration::ZERO,
+			};
+			if !evicts(window, self.rows.len(), rest) {
+				break;
+			}
+			let at = self.produced - self.rows.len() as u64;
+			let expired = self.rows.pop_front().unwrap();
+			if !expired.stop {
+				self.retained.push_back((at, expired));
+			}
+		}
+
+		// A whole playlist of gaps can arrive in the same burst as the preceding media.
+		// Only newer media can evict that segment from a recording.
+		while let Some((at, oldest)) = self.retained.front() {
+			let rest = self.media_duration - oldest.duration;
+			if !evicts(window, self.media_count, rest) {
+				break;
+			}
+			self.lost_before = at + 1;
+			self.media_count -= 1;
+			self.media_duration = rest;
+			self.retained.pop_front();
+		}
+		self.sequence = self.rows.front().unwrap().segment;
+	}
+
 	fn failure(&self) -> Option<crate::Error> {
 		match &self.phase {
 			Phase::Failed(err) => Some(err.clone()),
@@ -369,61 +417,30 @@ impl Producer {
 		}
 	}
 
-	/// Append a row, evicting the front of the window past `window` (see [`evicts`]). A window
-	/// that ended, failed, or was cut lists nothing more.
+	/// Append a single row, evicting the front of the window past `window` (see [`evicts`]).
+	#[cfg(test)]
 	pub fn push(&self, row: Row, window: Duration) {
+		self.push_all(std::iter::once(row), window);
+	}
+
+	/// Append every row in `rows` under one write lock, evicting the front of the window past
+	/// `window` (see [`evicts`]). A reader snapshots either before or after the whole burst,
+	/// never mid-burst across a post-pause gap jump. A window that ended, failed, or was cut
+	/// lists nothing more.
+	pub fn push_all(&self, rows: impl IntoIterator<Item = Row>, window: Duration) {
+		let mut rows = rows.into_iter().peekable();
+		if rows.peek().is_none() {
+			return;
+		}
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
 		if !state.live() {
 			return;
 		}
-
-		if let Some(back) = state.rows.back() {
-			// A backward jump in pts or segment number means the publisher restarted its timeline;
-			// the old window can't be stitched onto the new one, so start over.
-			if super::span(row.pts) < super::span(back.pts) || row.segment <= back.segment {
-				tracing::warn!("HLS segments jumped backwards; resetting the playlist window");
-				state.reset();
-			}
+		for row in rows {
+			state.push(row, window);
 		}
-
-		if !row.stop {
-			state.media_count += 1;
-			state.media_duration += row.duration;
-		}
-		state.discontinuity = row.discontinuity;
-		state.rows.push_back(row);
-		state.produced += 1;
-
-		loop {
-			let rest = match state.rows.get(1) {
-				Some(second) => state.rows.back().unwrap().end.saturating_sub(super::span(second.pts)),
-				None => Duration::ZERO,
-			};
-			if !evicts(window, state.rows.len(), rest) {
-				break;
-			}
-			let at = state.produced - state.rows.len() as u64;
-			let expired = state.rows.pop_front().unwrap();
-			if !expired.stop {
-				state.retained.push_back((at, expired));
-			}
-		}
-
-		// A whole playlist of gaps can arrive in the same burst as the preceding media.
-		// Only newer media can evict that segment from a recording.
-		while let Some((at, oldest)) = state.retained.front() {
-			let rest = state.media_duration - oldest.duration;
-			if !evicts(window, state.media_count, rest) {
-				break;
-			}
-			state.lost_before = at + 1;
-			state.media_count -= 1;
-			state.media_duration = rest;
-			state.retained.pop_front();
-		}
-		state.sequence = state.rows.front().unwrap().segment;
 	}
 
 	/// Clear every retained row, after the media timestamps went back or a new publisher run
@@ -1121,6 +1138,9 @@ impl Consumer {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
