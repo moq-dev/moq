@@ -469,7 +469,7 @@ files = [
 license = "Apache-2.0"
 files = [
     { path = "LICENSE.txt", checksum = "240b8a39fdfd2bd3b3539c02e34466334884fc84b056b57f06e9da35323ecd97" },
-    { path = "NOTICE.txt", checksum = "db0ba6e84734d37277ceae9dcca1ffbbb2f8e80e9c1db34e3788100792458c63" },
+    { path = "NOTICE.txt", checksum = "1db0b824a8ebef8fae188c729f03ea91d1a05ff38e600d719de1bf701d225d9e" },
 ]
 
 [rcgen.clarify]
