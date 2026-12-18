@@ -33,7 +33,6 @@ Public API: additive (`moq_video::encode::Codec::Av1`, `MoqVideoCodec::av1()` + 
 ## Required
 
 - [An Ada NVIDIA GPU is available](/quest/0.22.x/ada-gpu.md) - Ada+ hardware to verify AV1 NVENC encoding
-- [Same-resolution codec compatibility rungs and framerate halving in moq-transcode](/quest/0.22.x/transcode-broadcast/video-codec-and-fps.md) - per-rung `codec` selection (in flight in PR #12377)
 
 ## Related
 
