@@ -85,7 +85,6 @@ class Landing(unittest.TestCase):
             with (
                 mock.patch("sys.argv", ["landing", str(path)]),
                 mock.patch("subprocess.check_output", return_value="head\nparent\nTitle (#42)\n"),
-                mock.patch("subprocess.run"),
                 mock.patch.dict("os.environ", GITHUB_STEP_SUMMARY=str(Path(directory) / "summary")),
                 mock.patch.object(landing, "allowances", return_value={}),
                 mock.patch.object(landing, "post") as post,

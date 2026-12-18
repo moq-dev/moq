@@ -99,7 +99,6 @@ def main():
             "",
             *(lines or ["No row rose or missed its bound."]),
             "",
-            "(Written by GPT 6.3 Astra with medium effort)",
         ]
     )
     print(body)
@@ -108,10 +107,6 @@ def main():
             print(body, file=summary)
         if pr:
             post(f"issues/{pr}/comments", body)
-        if result in ("failed", "regression"):
-            subprocess.run(
-                ["gh", "issue", "create", "--title", f"quest/0: kuic landing {result}", "--body", body], check=True
-            )
     return result in ("failed", "regression")
 
 
