@@ -14,7 +14,7 @@ Implementation steps:
   - Expose `moq_audio::aec::{Config, Processor, Stats, Stream}` through the `rust2-ffi` `web/` shared `.wasm` module with `+simd128` enabled and zero per-quantum heap allocations inside `AudioWorkletGlobalScope`.
 - **Far-end reference tap & capture worklet integration (`@moq/watch` + `@moq/publish`):**
   - Expose an opt-in far-end render tap on `@moq/watch` `Emitter` (or shared `AudioContext` worklet bus) delivering 10 ms 48 kHz render reference frames to the AEC worklet in lockstep with playback.
-  - Wire the Sonora AEC3 worklet into `@moq/publish`'s audio capture pipeline, with an explicit config enum choosing between `wasm` (Sonora AEC3, default when paired with a far-end tap), `system` (`getUserMedia` `echoCancellation: "all"`), and `off` (headsets/benchmarks).
+  - Wire the Sonora AEC3 worklet into `@moq/publish`'s audio capture pipeline, with an explicit behavior-oriented config enum choosing between `"builtin"` (Sonora AEC3, default when paired with a far-end tap), `"system"` (`getUserMedia` `echoCancellation: "all"`), and `"off"` (headsets/benchmarks), avoiding target-coupled names like `"wasm"`.
   - Surface live `aec::Stats` (ERLE, delay estimate) through reactive `@moq/signals` outputs matching `js/AGENTS.md`.
 - **Synthetic-RIR double-talk verification:**
   - Add an automated browser test (Chromium, Firefox, WebKit) that convolves `@moq/watch`'s far-end speech output through a deterministic room impulse response + speaker-to-mic delay, mixes it with near-end user speech, feeds it into `@moq/publish`, and asserts ERLE gain and near-zero false barge-in triggers.
