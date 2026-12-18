@@ -13,7 +13,7 @@ import { fresh } from "./mint.ts";
 import { type Claim, Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Examined, Judge, patience, Seen, Silence, Sweep, setup, Watch } from "./rival.ts";
-import { DEFAULT_BUDGET, live, MAX_DOUBLINGS } from "./standby.ts";
+import { live, MAX_DOUBLINGS } from "./standby.ts";
 import { Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -97,7 +97,7 @@ function fixture(budgets: Duration[] = [BUDGET]) {
 		let widest = Duration.ZERO;
 		for (const t of tracks) {
 			widest = widest.max(t.budget);
-			if (t.watch?.poll(silence, t.budget, at)) ready = true;
+			if (t.watch?.poll(silence, at)) ready = true;
 		}
 		return ready && silence.silent(at, widest);
 	};
@@ -290,8 +290,8 @@ test("a standby examines each route for a budget", () => {
 	const accepted = { route: 3, sent: at(13_000), accepted: at(16_000) };
 	expect(slow.step([2, 3], accepted, false, BUDGET, at(17_000))).toEqual(at(18_000));
 	expect(slow.step([2, 3], accepted, false, BUDGET, at(18_000))).toBe("done");
-	// The setup is never shorter than the default budget, however narrow the readers' budget.
-	expect(setup(Duration.millis(300)).eq(DEFAULT_BUDGET)).toBe(true);
+	// The setup is twice the standby timeout.
+	expect(setup(Duration.millis(300)).eq(Duration.millis(600))).toBe(true);
 });
 
 /** A stand-in session announcing `path` under `identity` at `cost`, serving `source`. */
@@ -310,7 +310,7 @@ function serve(origin: Producer, identity: Identity.Valid, source: BroadcastProd
  */
 async function publishers(standby: boolean, alternate = false) {
 	const clock = manual();
-	const origin = new Producer({ standby });
+	const origin = new Producer({ standby: standby ? BUDGET : undefined });
 	cleanups.push(() => origin.close());
 	const a = new Copy();
 	const b = new Copy();
@@ -592,11 +592,6 @@ class Follower {
 		this.#payload = [];
 	}
 
-	/** Ask `max` of every payload subscription from here on, as a reader editing its budget does. */
-	narrow(max: Duration): void {
-		for (const sub of this.#payload) sub.update({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
-	}
-
 	/** Stop reading, still following. */
 	pause(): void {
 		this.#paused = true;
@@ -640,7 +635,7 @@ class Follower {
 /** Publishers of the path at an origin, each its own identity, and followers, with time in hand. */
 async function stage(standby = true) {
 	const clock = manual();
-	const origin = new Producer({ standby });
+	const origin = new Producer({ standby: standby ? BUDGET : undefined });
 	cleanups.push(() => origin.close());
 	const followers: Follower[] = [];
 	let tick = 0n;
@@ -1083,14 +1078,12 @@ test("a healthy route behind stalled ones keeps the path", async () => {
 	expect(reader.since(stalled).map(({ name }) => name)).toEqual(["A"]);
 });
 
-test("a narrowed budget moves the probe on sooner", async () => {
+test("reader max age does not delay standby failover", async () => {
 	const { publisher, follower, run } = await stage();
-	// B never writes: once A goes silent the probe of B moves on to C after the patience the
-	// reader's budget asks now, not the 30 s it asked before it narrowed it.
+	// B never writes: once A goes silent the probe of B moves on to C after the configured
+	// standby timeout, not the reader's 30 s max age.
 	const [a, b, c] = [publisher("A", 1n), publisher("B", 50n), publisher("C", 100n)];
 	const reader = follower(["video"], "payload", Duration.secs(30));
-	await run(3_000, [a, c]);
-	reader.narrow(BUDGET);
 	await run(3_000, [a, c]);
 	const stopped = now();
 	await run(15_000, [c]);
@@ -1162,7 +1155,7 @@ test("an idle judge keeps only its current change listener", async () => {
 		subscribe: (fn) => counted(signal.subscribe(fn)),
 		watch: (fn) => counted(signal.watch(fn)),
 	};
-	const judge = new Judge({
+	const judge = new Judge(BUDGET, {
 		changed,
 		holds: () => false,
 		route: () => undefined,
@@ -1311,7 +1304,7 @@ test("a long quiet backs the probe off", async () => {
 	expect(moved.gt(BUDGET.mul(3))).toBe(true);
 });
 
-test("a narrowed budget cuts a sweep short", async () => {
+test("a sweep uses the configured standby timeout regardless of reader max age", async () => {
 	const { origin, follower, run } = await stage();
 	const identity = Identity.random();
 	// Three routes of one identity, each a copy of its own, all stalling together.
@@ -1324,18 +1317,11 @@ test("a narrowed budget cuts a sweep short", async () => {
 	b.route(100n);
 	const reader = follower(["video"], "payload", Duration.secs(30));
 	await run(3_000, routes);
-	// Both quiet a long while: the standby's own patience doubles turn after turn.
-	await run(210_000, []);
-	// B advances: a 30 s budget later the judge asks the standby to sweep each route for 30 s.
-	await run(40_000, [b]);
-	expect(reader.identity()).toBe(identity);
-	// The reader narrowing its budget mid-sweep counts the route watched for long enough at once.
-	reader.narrow(BUDGET);
-	const narrowed = now();
-	await run(10_000, [b]);
-	const read = reader.since(narrowed);
+	const stalled = now();
+	await run(15_000, [b]);
+	const read = reader.since(stalled);
 	expect(read.map(({ name }) => name)).toEqual(["B"]);
-	expect(defined(read[0]).at.since(narrowed).le(BUDGET)).toBe(true);
+	expect(defined(read[0]).at.since(stalled).le(BUDGET.mul(4))).toBe(true);
 });
 
 test("a restarted publisher is heard afresh", async () => {

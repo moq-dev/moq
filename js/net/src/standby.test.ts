@@ -6,10 +6,10 @@ import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
+import { hooks, staleHole } from "./internal.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { budget, DEFAULT_BUDGET, live, Standby, type Verdict } from "./standby.ts";
+import { live, Standby, type Verdict } from "./standby.ts";
 import { Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -40,11 +40,7 @@ function judge(
 ): () => Verdict | undefined | "pending" {
 	let verdict: Verdict | undefined | "pending" = "pending";
 	void standby
-		.verdict(
-			copy,
-			() => BUDGET,
-			() => settle,
-		)
+		.verdict(copy, () => settle)
 		.then((v) => {
 			verdict = v;
 		});
@@ -185,18 +181,13 @@ test("before the track has a copy, every report is owed", async () => {
 test("closing a standby resolves its verdict undefined", async () => {
 	manual();
 	const standby = new Standby(undefined, BUDGET, 0);
-	const verdict = standby.verdict(
-		() => undefined,
-		() => BUDGET,
-	);
+	const verdict = standby.verdict(() => undefined);
 	standby.close();
 	expect(await verdict).toBeUndefined();
 });
 
-test("the budget is the widest max age, or the default", () => {
-	expect(budget(NO_MAX_DELAY)).toEqual(DEFAULT_BUDGET);
-	expect(budget(0)).toEqual(DEFAULT_BUDGET);
-	expect(budget(5_000).eq(Duration.secs(5))).toBe(true);
+test("zero standby duration is rejected", () => {
+	expect(() => new Producer({ standby: Duration.ZERO })).toThrow(RangeError);
 });
 
 /** A stand-in session announcing `path` under the shared identity at `cost`, serving `source`. */
@@ -210,7 +201,7 @@ function serve(origin: Producer, source: BroadcastProducer, cost: bigint): () =>
 
 /** Two routes of one identity, the cheaper serving, each with its copy of the track. */
 async function routes(
-	standby: boolean,
+	standby: Duration | undefined,
 	prefs: track.Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] },
 ) {
 	const clock = manual();
@@ -241,8 +232,8 @@ async function routes(
 	return { clock, origin, cheap, pricey, sub, read, routes: closers };
 }
 
-test("a stalled route yields the track to its standby once a reported frame is owed past the budget", async () => {
-	const { clock, cheap, pricey, read } = await routes(true);
+test("a stalled route yields the track to its standby once a reported frame is owed past the timeout", async () => {
+	const { clock, cheap, pricey, read } = await routes(BUDGET);
 	// Both routes deliver the first group.
 	cheap.write(0n);
 	pricey.write(0n);
@@ -262,8 +253,26 @@ test("a stalled route yields the track to its standby once a reported frame is o
 	expect(await read()).toEqual(["2:2"]);
 });
 
-test("a default reader moves after two seconds even as stalled groups go stale", async () => {
-	const { clock, cheap, pricey, read } = await routes(true, {});
+test("standby timeout is independent of reader max age", async () => {
+	const { clock, cheap, pricey, read } = await routes(Duration.secs(1), {
+		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.secs(30) } } }],
+	});
+	cheap.write(0n);
+	pricey.write(0n);
+	cheap.finish(0n);
+	pricey.finish(0n);
+	await clock.advance(Duration.millis(100));
+	expect(await read()).toEqual(["0:0"]);
+
+	pricey.write(1n);
+	await clock.advance(Duration.millis(900));
+	expect(await read()).toEqual([]);
+	await clock.advance(Duration.millis(200));
+	expect(await read()).toEqual(["1:1"]);
+});
+
+test("a default reader moves after the standby timeout even as stalled groups go stale", async () => {
+	const { clock, cheap, pricey, read } = await routes(BUDGET, {});
 	cheap.write(0n);
 	pricey.write(0n);
 	cheap.finish(0n);
@@ -287,7 +296,7 @@ test("a default reader moves after two seconds even as stalled groups go stale",
 });
 
 test("a route that keeps up keeps the track", async () => {
-	const { clock, cheap, pricey, read } = await routes(true);
+	const { clock, cheap, pricey, read } = await routes(BUDGET);
 	const seen: string[] = [];
 	for (let key = 0n; key < 10n; key++) {
 		pricey.write(key);
@@ -304,7 +313,7 @@ test("a route that keeps up keeps the track", async () => {
 });
 
 test("without the opt-in a stalled route keeps the track", async () => {
-	const { clock, cheap, pricey, read } = await routes(false);
+	const { clock, cheap, pricey, read } = await routes(undefined);
 	cheap.write(0n);
 	pricey.write(0n);
 	await clock.advance(Duration.millis(100));
@@ -317,7 +326,7 @@ test("without the opt-in a stalled route keeps the track", async () => {
 });
 
 test("a moved track stays while its new route delivers, and returns once that route ends", async () => {
-	const { clock, cheap, pricey, read, routes: closers } = await routes(true);
+	const { clock, cheap, pricey, read, routes: closers } = await routes(BUDGET);
 	cheap.write(0n);
 	pricey.write(0n);
 	await clock.advance(Duration.millis(100));
@@ -347,7 +356,7 @@ test("a moved track stays while its new route delivers, and returns once that ro
 });
 
 test("a stalled route still yields to its standby once the publisher's epoch moves", async () => {
-	const { clock, origin, cheap, pricey, read, routes: closers } = await routes(true);
+	const { clock, origin, cheap, pricey, read, routes: closers } = await routes(BUDGET);
 	cheap.write(0n);
 	pricey.write(0n);
 	await clock.advance(Duration.millis(100));

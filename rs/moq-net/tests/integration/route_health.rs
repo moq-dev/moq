@@ -43,8 +43,8 @@ const KILLED_AT: u64 = 3;
 /// interval, the cadence these tests sample arrivals at.
 const HANDOVER: Duration = Duration::from_millis(300);
 
-/// A relay of the diamond, keeping a standby when `standby`.
-fn relay(hop: u64, standby: bool) -> origin::Producer {
+/// A relay of the diamond, keeping a standby when `standby` is `Some`.
+fn relay(hop: u64, standby: Option<Duration>) -> origin::Producer {
 	let mut config = origin::Config::new(NonZeroU64::new(hop).unwrap());
 	config.proxy = true;
 	config.standby = standby;
@@ -94,13 +94,13 @@ struct Killed {
 /// the idle timeout, and `E` notices `detect` after the kill and resumes on the cold `M2`,
 /// unless its standby on `M2` moved the track first. `M2`'s route reaches `E` after the
 /// reader subscribes, or before when `early`.
-async fn silent_kill(budget: Duration, detect: Duration, standby: bool, early: bool) -> Killed {
+async fn silent_kill(budget: Duration, detect: Duration, standby: Option<Duration>, early: bool) -> Killed {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e) = (
-		relay(1, false),
-		relay(2, false),
-		relay(3, false),
-		relay(4, false),
+		relay(1, None),
+		relay(2, None),
+		relay(3, None),
+		relay(4, None),
 		relay(5, standby),
 	);
 	let broadcast = p.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
@@ -207,7 +207,7 @@ async fn silent_kill_loses_what_detection_outlasts() {
 		(Duration::from_secs(2), Duration::from_millis(500), vec![]),
 	];
 	for (budget, detect, expected) in cases {
-		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, detect, false, false))
+		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, detect, None, false))
 			.await
 			.expect("timed out");
 		assert_eq!(killed.lost, expected, "budget {budget:?}, detection {detect:?}");
@@ -218,18 +218,22 @@ async fn silent_kill_loses_what_detection_outlasts() {
 #[kio::test]
 async fn a_default_reader_recovers_a_payload_stall_within_two_seconds() {
 	const SPAN: Duration = Duration::from_secs(6);
+	const STANDBY: Duration = Duration::from_secs(2);
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
 		let Stalled { e, gap, .. } = kio::clock::timeout(
 			TEST_TIMEOUT,
-			payload_stall(stall, SPAN, track::Subscription::default(), true, After::Nothing),
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default(),
+				Some(STANDBY),
+				After::Nothing,
+			),
 		)
 		.await
 		.expect("timed out");
 		assert!(!e.ended, "{stall:?}: E's subscription ended");
-		assert!(
-			gap <= Duration::from_secs(2) + HANDOVER,
-			"{stall:?}: E went {gap:?} without a frame"
-		);
+		assert!(gap <= STANDBY + HANDOVER, "{stall:?}: E went {gap:?} without a frame");
 		for group in 4..2 + SPAN.as_secs() {
 			for frame in 0..FRAMES {
 				assert!(
@@ -245,40 +249,44 @@ async fn a_default_reader_recovers_a_payload_stall_within_two_seconds() {
 /// loses nothing and reads on within one handover.
 #[kio::test]
 async fn a_clean_close_moves_at_once() {
-	for standby in [false, true] {
+	for standby in [None, Some(Duration::from_secs(2))] {
 		let killed = kio::clock::timeout(
 			TEST_TIMEOUT,
 			silent_kill(Duration::from_secs(2), Duration::ZERO, standby, false),
 		)
 		.await
 		.expect("timed out");
-		assert_eq!(killed.lost, Vec::<u64>::new(), "standby {standby}");
+		assert_eq!(killed.lost, Vec::<u64>::new(), "standby {standby:?}");
 		assert!(
 			killed.gap <= HANDOVER,
-			"standby {standby}: the reader went {:?} without a frame",
+			"standby {standby:?}: the reader went {:?} without a frame",
 			killed.gap
 		);
 	}
 }
 
-/// With a standby on `M2`, `E` moves the track once a frame `M2` reported is a budget late,
-/// so a silent kill loses nothing however long the session takes to time out, and the reader
-/// goes without a frame for the budget plus one handover.
+/// With a standby on `M2`, `E` moves the track once a frame `M2` reported is past the configured
+/// standby timeout, independent of the reader's `max_age`.
 #[kio::test]
-async fn a_standby_recovers_a_silent_kill_within_its_budget() {
-	for budget in [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)] {
-		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, IDLE_TIMEOUT, true, false))
-			.await
-			.expect("timed out");
-		assert_eq!(killed.lost, Vec::<u64>::new(), "budget {budget:?}");
+async fn a_standby_recovers_a_silent_kill_within_its_timeout() {
+	// Reader asks a 10 s cache age, while standby timeout varies independently.
+	let reader_max_age = Duration::from_secs(10);
+	for timeout in [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)] {
+		let killed = kio::clock::timeout(
+			TEST_TIMEOUT,
+			silent_kill(reader_max_age, IDLE_TIMEOUT, Some(timeout), false),
+		)
+		.await
+		.expect("timed out");
+		assert_eq!(killed.lost, Vec::<u64>::new(), "timeout {timeout:?}");
 		assert!(
-			killed.gap <= budget + HANDOVER,
-			"budget {budget:?}: the reader went {:?} without a frame",
+			killed.gap <= timeout + HANDOVER,
+			"timeout {timeout:?}: the reader went {:?} without a frame",
 			killed.gap
 		);
 		assert!(
-			killed.gap >= budget,
-			"budget {budget:?}: moved before the budget ran out"
+			killed.gap >= timeout,
+			"timeout {timeout:?}: moved before the timeout ran out"
 		);
 	}
 }
@@ -287,13 +295,13 @@ async fn a_standby_recovers_a_silent_kill_within_its_budget() {
 /// table never changes after the front resolves.
 #[kio::test]
 async fn a_standby_watches_a_route_known_before_the_reader() {
-	let budget = Duration::from_secs(2);
-	let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, IDLE_TIMEOUT, true, true))
+	let timeout = Duration::from_secs(2);
+	let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(timeout, IDLE_TIMEOUT, Some(timeout), true))
 		.await
 		.expect("timed out");
 	assert_eq!(killed.lost, Vec::<u64>::new());
 	assert!(
-		killed.gap <= budget + HANDOVER,
+		killed.gap <= timeout + HANDOVER,
 		"the reader went {:?} without a frame",
 		killed.gap
 	);
@@ -424,17 +432,17 @@ async fn payload_stall(
 	stall: Stall,
 	span: Duration,
 	prefs: track::Subscription,
-	standby: bool,
+	standby: Option<Duration>,
 	after: After,
 ) -> Stalled {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
-		relay(1, false),
-		relay(2, false),
-		relay(3, false),
-		relay(4, false),
+		relay(1, None),
+		relay(2, None),
+		relay(3, None),
+		relay(4, None),
 		relay(5, standby),
-		relay(6, false),
+		relay(6, None),
 	);
 	let broadcast = p.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
@@ -540,7 +548,7 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 				stall,
 				SPAN,
 				track::Subscription::default().with_max(Duration::from_secs(2)),
-				false,
+				None,
 				After::Nothing,
 			),
 		)
@@ -588,7 +596,7 @@ async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 				stall,
 				SPAN,
 				track::Subscription::default().with_max(BUDGET),
-				true,
+				Some(BUDGET),
 				After::Nothing,
 			),
 		)
@@ -629,7 +637,7 @@ async fn a_clean_close_ends_a_payload_stall() {
 				stall,
 				SPAN,
 				track::Subscription::default().with_max(BUDGET),
-				false,
+				None,
 				After::Close,
 			),
 		)
@@ -668,7 +676,7 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 			Stall::Held,
 			SPAN,
 			track::Subscription::default().with_max(BUDGET),
-			true,
+			Some(BUDGET),
 			After::Relapse,
 		),
 	)
@@ -713,11 +721,11 @@ impl Diamond {
 	async fn new() -> Self {
 		let version: Version = "moq-lite-07".parse().unwrap();
 		let (p, o, m1, m2, e) = (
-			relay(1, false),
-			relay(2, false),
-			relay(3, false),
-			relay(4, false),
-			relay(5, true),
+			relay(1, None),
+			relay(2, None),
+			relay(3, None),
+			relay(4, None),
+			relay(5, Some(Duration::from_secs(2))),
 		);
 		let broadcast = p.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let track = broadcast.broadcast().create_track("video", timed()).unwrap();
@@ -776,7 +784,7 @@ async fn an_info_only_reader_opens_no_standby() {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let diamond = Diamond::new().await;
 	// `D` reads through `O` and stands by on `E`.
-	let d = relay(6, true);
+	let d = relay(6, Some(Duration::from_secs(2)));
 	let _o_d = link(version, &diamond.o, &d).await;
 	let e_d = priced_link(version, &diamond.e, &d, Some(1_000)).await;
 	settle().await;

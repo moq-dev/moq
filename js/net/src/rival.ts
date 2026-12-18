@@ -33,13 +33,14 @@
  *
  * @module
  */
-import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
+import type { Duration, Instant } from "@moq/clock";
+import { now, sleepUntil } from "@moq/clock";
 import { type Getter, race, Signal } from "@moq/signals";
 import type * as broadcast from "./broadcast.ts";
 import type * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
 import type * as Meta from "./meta.ts";
-import { DEFAULT_BUDGET, Feed, live, MAX_DOUBLINGS } from "./standby.ts";
+import { Feed, live, MAX_DOUBLINGS } from "./standby.ts";
 import type * as track from "./track.ts";
 
 /** What the serving identity, and the rival, showed across the probes. Mirrors the Rust `Silence`. */
@@ -110,18 +111,18 @@ export class Seen {
 /** One probe's watch on the rival's copy of its track. */
 export class Watch {
 	readonly #feed: Feed;
-	#budget: Duration;
+	readonly #timeout: Duration;
 	/** Whether the rival reported a frame since the last {@link poll}. */
 	#reported = false;
 
 	/**
 	 * A watch reading `feed`, a metadata subscription on the rival's copy of the track (undefined
-	 * when there is none) at the live edge as far back as `budget`. `wake` runs on each report and
+	 * when there is none) at the live edge as far back as `timeout`. `wake` runs on each report and
 	 * once the feed is accepted.
 	 */
-	constructor(feed: Meta.Subscriber | undefined, budget: Duration, wake: () => void) {
+	constructor(feed: Meta.Subscriber | undefined, timeout: Duration, wake: () => void) {
 		this.#feed = new Feed(feed);
-		this.#budget = budget;
+		this.#timeout = timeout;
 		void this.#feed.read(() => {
 			this.#reported = true;
 			wake();
@@ -129,21 +130,17 @@ export class Watch {
 	}
 
 	/**
-	 * Take what the rival reported under the readers' `budget` at `at`, after `silence` heard what
-	 * the serving identity showed: true once the rival reported a frame a full budget into a window
-	 * in which `silence` heard nothing.
+	 * Take what the rival reported at `at`, after `silence` heard what the serving identity showed:
+	 * true once the rival reported a frame a full timeout into a window in which `silence` heard
+	 * nothing.
 	 */
-	poll(silence: Silence, budget: Duration, at: Instant): boolean {
-		if (!budget.eq(this.#budget)) {
-			this.#budget = budget;
-			this.#feed.update(budget);
-		}
+	poll(silence: Silence, at: Instant): boolean {
 		const reported = this.#reported;
 		this.#reported = false;
 		if (reported) silence.active = at;
 		const since = this.#feed.since;
 		if (!reported || since === undefined) return false;
-		return since.max(silence.heard).saturatingAdd(budget).le(at);
+		return since.max(silence.heard).saturatingAdd(this.#timeout).le(at);
 	}
 
 	/** Close the rival's subscription. Idempotent. */
@@ -194,12 +191,12 @@ export class Sweep<K> {
 export type Examine = "done" | "move" | "wait" | Instant;
 
 /**
- * How long a sweep waits for a route to accept the standby's feed: twice the readers' `budget`, and
- * no less than {@link DEFAULT_BUDGET}, whatever the standby's own backed-off patience. A route slower
- * than that to answer is passed over. Mirrors the Rust `rival::setup`.
+ * How long a sweep waits for a route to accept the standby's feed: twice the standby `timeout`,
+ * whatever the standby's own backed-off patience. A route slower than that to answer is passed
+ * over. Mirrors the Rust `rival::setup`.
  */
-export function setup(budget: Duration): Duration {
-	return budget.mul(2).max(DEFAULT_BUDGET);
+export function setup(timeout: Duration): Duration {
+	return timeout.mul(2);
 }
 
 /**
@@ -271,8 +268,6 @@ export interface Probe {
 	copy(): track.Producer | undefined;
 	/** Whether the track's own standby reported a frame the copy still owes. */
 	owes(): boolean;
-	/** The readers' budget. */
-	budget(): Duration;
 	/** Ask the track's standby to sweep the identity's other routes, by generation; 0 calls it off. */
 	sweep(generation: number): void;
 	/** The latest sweep the track's standby finished, or 0. */
@@ -321,6 +316,7 @@ export interface Rivals {
  * Mirrors the Rust front driver's rival steps.
  */
 export class Judge {
+	readonly #standby: Duration;
 	readonly #rivals: Rivals;
 	readonly #probes = new Set<Probe>();
 	/** The rival in turn, watched through the same route while that one still is one. */
@@ -346,7 +342,8 @@ export class Judge {
 	#closed = false;
 	readonly #closedOnce = Promise.withResolvers<void>();
 
-	constructor(rivals: Rivals) {
+	constructor(standby: Duration, rivals: Rivals) {
+		this.#standby = standby;
 		this.#rivals = rivals;
 		void this.#run();
 	}
@@ -506,27 +503,24 @@ export class Judge {
 				}
 				// A source that closed reports nothing until the rival moves on.
 				const source = from?.closed.peek() === undefined ? from : undefined;
-				let widest = Duration.ZERO;
 				let ready = false;
 				const before = silence.active;
 				for (const probe of active) {
-					const budget = probe.budget();
-					widest = widest.max(budget);
 					let watch = watches.get(probe);
 					if (!watch && source) {
 						let feed: Meta.Subscriber | undefined;
 						try {
-							feed = source.meta(probe.name).subscribe(live(budget));
+							feed = source.meta(probe.name).subscribe(live(this.#standby));
 						} catch {
 							// A closing source has no feed: the track's watch reports nothing.
 						}
-						watch = new Watch(feed, budget, () => this.wake());
+						watch = new Watch(feed, this.#standby, () => this.wake());
 						watches.set(probe, watch);
 					}
-					if (watch?.poll(silence, budget, at)) ready = true;
+					if (watch?.poll(silence, at)) ready = true;
 				}
 				if (progress || !silence.active.eq(before)) this.#doublings = 0;
-				if (ready && silence.silent(at, widest)) {
+				if (ready && silence.silent(at, this.#standby)) {
 					if (!this.#sweep) {
 						const generation = ++this.#sweeps;
 						this.#sweep = new Sweep(generation, active);
@@ -543,7 +537,7 @@ export class Judge {
 						}
 					}
 				}
-				const wait = patience(widest, this.#doublings);
+				const wait = patience(this.#standby, this.#doublings);
 				if (silence.quiet(at, wait)) return "quiet";
 				// Backed off, the judged identity's return wakes the judge, so its patience comes back to
 				// one budget at once rather than once the doubled one runs out.

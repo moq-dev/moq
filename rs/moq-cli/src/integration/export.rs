@@ -1106,9 +1106,9 @@ async fn switched(export: &mut Export, version: u8) {
 }
 
 /// A publisher whose source freezes while its session stays up yields, for an export run with
-/// `--cluster-standby`, to the other publisher at the path once its frames stop for the readers'
-/// budget while the other's advance: one program switch back. An export without it stays on the
-/// silent publisher.
+/// `--cluster-standby`, to the other publisher at the path once its frames stop for the configured
+/// standby timeout while the other's advance: one program switch back. An export without it stays
+/// on the silent publisher.
 #[tokio::test]
 #[ignore = "real-time process test: just rs cli-export"]
 async fn a_silent_publisher_yields_to_a_live_one_with_cluster_standby() {
@@ -1119,7 +1119,11 @@ async fn a_silent_publisher_yields_to_a_live_one_with_cluster_standby() {
 	let mut live = redundant_import(&relay, &feed, &[]);
 	let first = next_identity(&mut announced).await;
 	let flags = ["--stitch", "--follow", "10s", "--delay", "3s"];
-	let mut standby = export_with(&relay, &["--cluster-standby", "--connect-version", LITE_07], &flags);
+	let mut standby = export_with(
+		&relay,
+		&["--cluster-standby", "2s", "--connect-version", LITE_07],
+		&flags,
+	);
 	let mut plain = export_with(&relay, &["--connect-version", LITE_07], &flags);
 	for export in [&mut standby, &mut plain] {
 		export.output_past(0).await;

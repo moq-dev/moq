@@ -89,7 +89,7 @@ impl Fixture {
 		let mut rivaled = false;
 		for index in woken {
 			let track = &mut self.tracks[*index];
-			let poll = (track.watch).poll(&mut self.silence, track.budget, self.now, &kio::Waiter::noop());
+			let poll = (track.watch).poll(&mut self.silence, self.now, &kio::Waiter::noop());
 			rivaled |= poll.is_ready();
 		}
 		let widest = (self.tracks.iter()).map(|track| track.budget).max().unwrap_or_default();
@@ -225,7 +225,7 @@ fn a_rival_with_no_feed_proves_nothing() {
 	let mut silence = Silence::new(Instant::ZERO);
 	for tick in 0..100u64 {
 		let now = Instant::ZERO.saturating_add(Duration::from_secs(tick));
-		let poll = watch.poll(&mut silence, BUDGET, now, &kio::Waiter::noop());
+		let poll = watch.poll(&mut silence, now, &kio::Waiter::noop());
 		assert!(poll.is_pending(), "tick {tick}");
 	}
 }
@@ -427,6 +427,6 @@ fn a_standby_examines_each_route_for_a_budget() {
 		examined.step(&[2, 3], Some(accepted), false, BUDGET, at(18_000)),
 		Examine::Done
 	);
-	// The setup is never shorter than the default budget, however narrow the readers' budget.
-	assert_eq!(setup(Duration::from_millis(300)), super::super::standby::DEFAULT_BUDGET);
+	// The setup is twice the configured standby timeout.
+	assert_eq!(setup(Duration::from_millis(300)), Duration::from_millis(600));
 }

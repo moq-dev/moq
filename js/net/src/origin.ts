@@ -10,6 +10,7 @@
  *
  * @module
  */
+import { Duration } from "@moq/clock";
 import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import { RouteCursor, RouteTable } from "./advertisements.ts";
 import type * as Announce from "./announce.ts";
@@ -1060,8 +1061,8 @@ class OriginState {
 	unwatch(path: Path.Valid, watched: Watcher): void {
 		if (--watched.users === 0 && this.watchers.get(path) === watched) this.watchers.delete(path);
 	}
-	/** Whether each logical front's read payload tracks keep a standby; see {@link ProducerOptions.standby}. */
-	standby = false;
+	/** Standby failover timeout for each logical front's read payload tracks; see {@link ProducerOptions.standby}. */
+	standby?: Duration;
 	/**
 	 * The requests standbys hold open through a route other than the one a path resolves to, by
 	 * path and route, counted: neither {@link forget} nor {@link closeUnheld} lets them go.
@@ -1500,7 +1501,7 @@ class OriginState {
 	 * it shares the verdict. It watches the routes of the other identities there in turn while
 	 * `identity` wins the path; see `rival.ts`. Mirrors the Rust front driver's rival.
 	 */
-	rivals(path: Path.Valid, identity: Identity.Valid): { judge: Judge; close: Dispose } {
+	rivals(path: Path.Valid, identity: Identity.Valid, standby: Duration): { judge: Judge; close: Dispose } {
 		let judges = this.#judges.get(path);
 		if (!judges) {
 			judges = new Map();
@@ -1515,7 +1516,7 @@ class OriginState {
 			}
 			watch.users++;
 			const watched = watch;
-			const judge = new Judge({
+			const judge = new Judge(standby, {
 				changed: watched.version,
 				holds: (rival) => this.holdsRival(path, identity, rival),
 				route: (id) => this.rival(path, identity, id),
@@ -2034,42 +2035,43 @@ export interface RouteOptions {
 /** Options for a new {@link Producer}. */
 export interface ProducerOptions {
 	/**
-	 * Whether a track read here watches a second route to the same broadcast and moves to it once
-	 * its own stalls: off (the default) or on. Mirrors the Rust `origin::Config::standby`.
+	 * How long a track read here waits before moving to a second route (or another publisher at the
+	 * path) once its own stalls: omitted (the default) turns standbys off. Mirrors the Rust
+	 * `origin::Config::standby`.
 	 *
-	 * On, each track a reader here subscribes to for its payload holds a metadata-only
-	 * subscription, a standby, on the next-best route to the same broadcast identity. When a frame
-	 * the standby reported is still missing from the route the track reads after the readers'
-	 * budget (the widest max age they ask, or 2 s), that track alone moves to the standby's route,
-	 * resuming from its first missing frame, and the route it left serves it again only once that
-	 * one stops. This recovers a route that died without a close before the transport's idle
-	 * timeout, and one whose session stays up while its media stalls. A standby about doubles a
-	 * track's subscription state and sends its headers down a second path: a node on links that
-	 * stall turns it on, a CDN tier leaves it off. Off, it costs nothing. Only a route that carries
-	 * the broadcast's identity (moq-lite-07) can be a standby. A reader that only fetches groups, or
-	 * only asks a track's info, gets no standby.
+	 * When set to a positive duration, each track a reader here subscribes to for its payload holds
+	 * a metadata-only subscription, a standby, on the next-best route to the same broadcast
+	 * identity. When a frame the standby reported is still missing from the route the track reads
+	 * after this duration, that track alone moves to the standby's route, resuming from its first
+	 * missing frame, and the route it left serves it again only once that one stops. This acts as a
+	 * media-layer keep-alive independent of reader cache age: it recovers a route that died without
+	 * a close before the transport's idle timeout, and one whose session stays up while its media
+	 * stalls. A standby about doubles a track's subscription state and sends its headers down a
+	 * second path: a node on links that stall turns it on, a CDN tier leaves it off. Off, it costs
+	 * nothing. Only a route that carries the broadcast's identity (moq-lite-07) can be a standby. A
+	 * reader that only fetches groups, or only asks a track's info, gets no standby.
 	 *
-	 * On, while such a track is read, the origin also watches one other identity at its path, a
-	 * rival, through a metadata-only subscription per such track, judging the identity once for
-	 * every handle that reads it there. Once no track read from the identity an unpinned request for
-	 * the path resolves to shows a new frame for the readers' current budget while the rival reports
-	 * one, each such track's standby first sweeps its identity's other routes, watching each a full
-	 * budget, so a healthy route behind stalled ones keeps the path. Only if none delivers, and the
-	 * rival reports again, does the rival replace the silent identity at the path for unpinned
-	 * requests, followers, and listings: followers move to it as to any replacement. That holds,
-	 * readers or not, until the rival's last route at the path leaves or stops serving it, or the
-	 * silent identity's last route there leaves or announces a newer epoch. When neither shows a new
-	 * frame for a while, the next other identity takes its turn as the rival, each pass reaching every
+	 * While such a track is read, the origin also watches one other identity at its path, a rival,
+	 * through a metadata-only subscription per such track, judging the identity once for every
+	 * handle that reads it there. Once no track read from the identity an unpinned request for the
+	 * path resolves to shows a new frame for this duration while the rival reports one, each such
+	 * track's standby first sweeps its identity's other routes, watching each for this duration, so
+	 * a healthy route behind stalled ones keeps the path. Only if none delivers, and the rival
+	 * reports again, does the rival replace the silent identity at the path for unpinned requests,
+	 * followers, and listings: followers move to it as to any replacement. That holds, readers or
+	 * not, until the rival's last route at the path leaves or stops serving it, or the silent
+	 * identity's last route there leaves or announces a newer epoch. When neither shows a new frame
+	 * for a while, the next other identity takes its turn as the rival, each pass reaching every
 	 * one at the path when it began (one arriving since waits for the next), the patience doubling
-	 * after each pass until either shows a new frame again. Only a
-	 * local broadcast or a route that carries the identity its publisher named (moq-lite-07) and was
-	 * announced at the path itself is watched or judged: an older hop, even one a lite-07 relay
-	 * forwards since, would fetch the payload a metadata probe skips, and a claim covering the path
-	 * from above would start work on demand. Both quiet moves nothing, and a request pinned to the
-	 * silent identity still resolves it. The verdict is this origin's alone: the claims it forwards to
-	 * moq-lite-07 peers keep their order.
+	 * after each pass until either shows a new frame again. Only a local broadcast or a route that
+	 * carries the identity its publisher named (moq-lite-07) and was announced at the path itself
+	 * is watched or judged: an older hop, even one a lite-07 relay forwards since, would fetch the
+	 * payload a metadata probe skips, and a claim covering the path from above would start work on
+	 * demand. Both quiet moves nothing, and a request pinned to the silent identity still resolves
+	 * it. The verdict is this origin's alone: the claims it forwards to moq-lite-07 peers keep
+	 * their order.
 	 */
-	standby?: boolean;
+	standby?: Duration;
 }
 
 /** Options for resolving one publisher identity with {@link Consumer.request}. */
@@ -2126,7 +2128,10 @@ export class Producer implements Table {
 
 	/** An origin; see {@link ProducerOptions}. */
 	constructor(options: ProducerOptions = {}) {
-		this.#state.standby = options.standby ?? false;
+		if (options.standby?.le(Duration.ZERO)) {
+			throw new RangeError("standby must be greater than 0");
+		}
+		this.#state.standby = options.standby;
 		const thisProducer = this;
 		registerWire(this, {
 			receive: (prefix, route) => this.#receive(prefix, route),
@@ -3296,8 +3301,9 @@ export class Consumer implements Reader {
 				// updates and debounces, so it still uses a logical front (without standbys or
 				// mid-serve resubscribe on non-unroutable failures).
 				closeAlternates();
+				const standby = this.#state.standby;
 				const alternates =
-					front && carried && this.#state.standby
+					front && carried && standby
 						? this.#state.alternates(path, resolution.identity as Identity.Valid, resolution.epoch)
 						: undefined;
 				// The other identity at the path, for a front serving the one the path resolves to: a
@@ -3305,10 +3311,10 @@ export class Consumer implements Reader {
 				const rivals =
 					front &&
 					(carried || resolution?.claim) &&
-					this.#state.standby &&
+					standby &&
 					pin === undefined &&
 					resolution?.identity !== undefined
-						? this.#state.rivals(path, resolution.identity)
+						? this.#state.rivals(path, resolution.identity, standby)
 						: undefined;
 				closeAlternates = () => {
 					alternates?.close();
@@ -3317,7 +3323,7 @@ export class Consumer implements Reader {
 				alternatesEpoch = alternates?.epoch ?? (() => {});
 				logical =
 					front && (carried || resolution?.claim)
-						? new Front(superseded, alternates?.alternates, rivals?.judge)
+						? new Front(superseded, alternates?.alternates, rivals?.judge, standby)
 						: undefined;
 				logical?.serve(
 					front as broadcast.Consumer,

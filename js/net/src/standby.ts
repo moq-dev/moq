@@ -15,18 +15,16 @@
  *
  * @module
  */
-import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
+import type { Duration, Instant } from "@moq/clock";
+import { now, sleepUntil } from "@moq/clock";
 import { race } from "@moq/signals";
-import { hooks, NO_MAX_DELAY } from "./internal.ts";
+import { hooks } from "./internal.ts";
 import type * as Meta from "./meta.ts";
 import type * as track from "./track.ts";
 
-/** The budget a reader asking no max age, or a zero one, gets. */
-export const DEFAULT_BUDGET = Duration.secs(2);
-
 /**
- * The owed frames reported within this fraction of the budget of each other share an entry, so a
- * standby reporting frames fast costs a bounded number of entries per budget.
+ * The owed frames reported within this fraction of the timeout of each other share an entry, so a
+ * standby reporting frames fast costs a bounded number of entries per timeout.
  */
 const GRANULARITY = 64;
 
@@ -42,18 +40,9 @@ const MAX_GROUPS = 8;
 /** The most the patience doubles, so it never overflows. */
 export const MAX_DOUBLINGS = 16;
 
-/**
- * The staleness budget a lag is judged against, from the widest max age the readers ask in
- * milliseconds ({@link NO_MAX_DELAY} for no limit): {@link DEFAULT_BUDGET} for readers asking none
- * or zero.
- */
-export function budget(widest: number): Duration {
-	return widest === 0 || widest >= NO_MAX_DELAY ? DEFAULT_BUDGET : Duration.millis(widest);
-}
-
-/** The live edge only, as far back as `budget`: an older frame says nothing of lag. */
-export function live(budget: Duration): track.Subscription {
-	return { ranges: [{ start: { live: { min: null, max: budget } } }] };
+/** The live edge only, as far back as `timeout`: an older frame says nothing of lag. */
+export function live(timeout: Duration): track.Subscription {
+	return { ranges: [{ start: { live: { min: null, max: timeout } } }] };
 }
 
 /**
@@ -74,20 +63,20 @@ interface Owed {
 	latest: Instant;
 }
 
-/** What the standby reported that the copy lacks, against the readers' budget. */
+/** What the standby reported that the copy lacks, against the standby timeout. */
 class Evidence {
 	owed: Owed[] = [];
-	budget: Duration;
+	readonly timeout: Duration;
 	/** How many frames the standby reported. */
 	reports = 0;
 
-	constructor(budget: Duration) {
-		this.budget = budget;
+	constructor(timeout: Duration) {
+		this.timeout = timeout;
 	}
 
 	/** When a frame reported at `at` lags. */
 	due(at: Instant): Instant {
-		return at.saturatingAdd(this.budget);
+		return at.saturatingAdd(this.timeout);
 	}
 
 	/** The standby reported `frame` of `group` at `at`: owed if `copy` lacks it, or if there is no copy. */
@@ -97,7 +86,7 @@ class Evidence {
 			const lacking = hooks.cachedOwed(copy, group, frame);
 			if (lacking === undefined || lacking > frame) return;
 		}
-		const window = this.budget.div(GRANULARITY);
+		const window = this.timeout.div(GRANULARITY);
 		const last = this.owed.at(-1);
 		if (last && last.group === group && last.last + 1 === frame && at.since(last.at).le(window)) {
 			last.last = frame;
@@ -145,11 +134,6 @@ export class Feed {
 	constructor(subscriber: Meta.Subscriber | undefined) {
 		this.#subscriber = subscriber;
 		this.over = subscriber === undefined;
-	}
-
-	/** Ask for the live edge as far back as `budget`. */
-	update(budget: Duration): void {
-		this.#subscriber?.update(live(budget));
 	}
 
 	/**
@@ -240,12 +224,11 @@ export class Standby {
 	/**
 	 * A standby reading `feed`, a metadata subscription on an alternate's copy of the track
 	 * (undefined while its route is still asked, or when there is none, either leaving it nothing to
-	 * report), against the readers' `budget`, reporting quiet after `patience` doublings of it
-	 * without progress.
+	 * report), against `timeout`, reporting quiet after `patience` doublings of it without progress.
 	 */
-	constructor(feed: Meta.Subscriber | undefined, budget: Duration, patience: number) {
+	constructor(feed: Meta.Subscriber | undefined, timeout: Duration, patience: number) {
 		this.#feed = new Feed(feed);
-		this.#evidence = new Evidence(budget);
+		this.#evidence = new Evidence(timeout);
 		this.#doublings = patience;
 		this.#progress = { at: now(), reports: 0 };
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -263,18 +246,16 @@ export class Standby {
 
 	/** How long it waits for progress before reporting quiet. */
 	#patience(): Duration {
-		return this.#evidence.budget.mul(2 ** Math.min(this.#doublings, MAX_DOUBLINGS));
+		return this.#evidence.timeout.mul(2 ** Math.min(this.#doublings, MAX_DOUBLINGS));
 	}
 
 	/**
 	 * Resolve with a verdict, comparing what the standby reports with `copy()`, the copy the track
-	 * reads now, under the readers' budget as `budget()` has it. Resolves undefined once closed. A
-	 * frame keeps the time it was first reported when the budget moves. It reports quiet no sooner
-	 * than `settle()`, while a sweep waits for its route to answer. Runs once per standby.
+	 * reads now. Resolves undefined once closed. It reports quiet no sooner than `settle()`, while a
+	 * sweep waits for its route to answer. Runs once per standby.
 	 */
 	async verdict(
 		copy: () => track.Producer | undefined,
-		budget: () => Duration,
 		settle: () => Instant | undefined = () => undefined,
 	): Promise<Verdict | undefined> {
 		const reading = this.#read(copy);
@@ -282,17 +263,12 @@ export class Standby {
 		try {
 			for (;;) {
 				if (this.#closed) return undefined;
-				const current = budget();
-				if (!current.eq(this.#evidence.budget)) {
-					this.#evidence.budget = current;
-					this.#feed.update(current);
-				}
 				const at = now();
 				const floor = settle();
 				const held = copy();
 				if (held) this.#evidence.settle(held);
 				const seen = { copy: held && hooks.cachedProgress(held), reports: this.#evidence.reports };
-				// Payload progress or a full budget without debt ends the carried stall.
+				// Payload progress or a full timeout without debt ends the carried stall.
 				if (
 					(seen.copy !== undefined && seen.copy !== this.#progress.copy) ||
 					(stall?.cleared && this.#evidence.due(stall.cleared).le(at))
@@ -361,11 +337,6 @@ export class Standby {
 	/** Whether a frame it reported is still owed: the copy has yet to deliver it. */
 	owes(): boolean {
 		return this.#evidence.owed.length > 0;
-	}
-
-	/** Judge again now, as after the readers' budget moved. */
-	wake(): void {
-		this.#wake?.();
 	}
 
 	/** Close the standby's subscription; a pending {@link verdict} resolves undefined. Idempotent. */
