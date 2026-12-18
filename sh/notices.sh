@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The workspace crates published as native artifacts.
-ARTIFACTS=(moq-ffi libmoq moq-gst moq-cli moq-relay moq-boy)
+ARTIFACTS=(moq-ffi libmoq moq-gst moq-cli moq-relay moq-boy moq-bench)
 
 # TODO(migration): the moq-ffi releases whose libraries were staged without notices, which
 # `collect --from-tag` regenerates from the tag as `cargo build-ffi` built each: with

@@ -13,7 +13,7 @@ readme = "py/moq-ffi/README.md"
 license = "MIT OR Apache-2.0"
 # Binary redistributions must carry the notices of the third-party code the wheel links,
 # which release-py-ffi.yml generates for each wheel's target before building it.
-license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES"]
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.11"
 authors = [{ name = "Luke Curley", email = "kixelated@gmail.com" }]
 keywords = ["quic", "http3", "webtransport", "media", "live", "streaming"]
@@ -48,7 +48,10 @@ module-name = "moq_ffi._uniffi"
 # Cargo resolves disabled optional path dependencies too, while Maturin only
 # follows enabled features. Include the Rust workspace so new optional crates
 # and the UniFFI generator are available when installing from source.
-include = [{ path = "rs/**/*", format = "sdist" }]
+include = [
+    { path = "rs/**/*", format = "sdist" },
+    { path = "THIRD-PARTY-NOTICES", format = "sdist" },
+]
 # `maturin develop` writes the bindings into the source tree, where a later wheel build
 # would pick them up again and fail on the duplicate. The build regenerates them anyway.
 exclude = [

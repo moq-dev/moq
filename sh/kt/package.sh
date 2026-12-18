@@ -83,7 +83,7 @@ mkdir -p "$OUTPUT_DIR"
 
 # Clean staging dirs.
 rm -rf "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
-rm -rf "$KT_DIR/moq-ffi/src/androidMain/resources"
+rm -rf "$KT_DIR/moq-ffi/src/main/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
@@ -162,7 +162,7 @@ done
 # libs link: the JAR and the AAR each ship those of their own libraries, under a
 # path of their own so a fat JAR merging several META-INF directories keeps them.
 notices() {
-    local dir="$KT_DIR/moq-ffi/src/$1/resources/META-INF/moq-ffi"
+    local dir="$KT_DIR/moq-ffi/src/main/resources/META-INF/moq-ffi"
     shift
     mkdir -p "$dir"
     "$KT_DIR/../sh/notices.sh" collect --version "$VERSION" ${FROM_TAG[@]+"${FROM_TAG[@]}"} \
