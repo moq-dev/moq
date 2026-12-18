@@ -116,7 +116,6 @@ jobs:
             --bin "$BIN" \
             --binary "target/${TARGET}/release/${BIN}" \
             --features "$FEATURES" \
-            --bare \
             --version "$VERSION" \
             --target "$TARGET" \
             --output dist
@@ -129,8 +128,10 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.deb }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
-          NOTICES_PATH: dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.THIRD-PARTY-NOTICES.txt
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
         run: |
+          tar -xOzf "dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.tar.gz" \
+            "${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}/THIRD-PARTY-NOTICES" > "$NOTICES_PATH"
           just rs package-nfpm "packaging/$CRATE/nfpm.yaml" deb dist/
           if [[ -f "packaging/$CRATE/transition.yaml" ]]; then
             just rs package-nfpm "packaging/$CRATE/transition.yaml" deb dist/
@@ -143,7 +144,7 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.rpm }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
-          NOTICES_PATH: dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.THIRD-PARTY-NOTICES.txt
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
         run: just rs package-nfpm "packaging/$CRATE/nfpm.yaml" rpm dist/
 
       - name: Upload artifacts

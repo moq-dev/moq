@@ -81,9 +81,7 @@ command.
 
 Every release archive and `.deb`/`.rpm` package carries a `THIRD-PARTY-NOTICES`
 file with the license text of the code it links (Nix outputs, and so the Docker
-images, hold it under `share/doc/<crate>/`). A bare Linux executable has its own beside
-it on the release (`<name>.THIRD-PARTY-NOTICES.txt`), which must travel with it
-when you redistribute the executable.
+images, hold it under `share/doc/<crate>/`).
 
 Every archive, binary, and package attached to a `moq` or `moq-relay` release
 carries a build provenance attestation; older releases have none.

@@ -88,8 +88,17 @@ let
         cp -r ${noticesSource} source
         chmod -R u+w source
         for manifest in $(find source/rs -name Cargo.toml); do
+          # Notices resolve dependencies only. Remove target declarations whose
+          # source files are intentionally absent from the filtered source tree.
+          awk '
+            /^\[\[(bench|example|test|bin)\]\]$/ { skip = 1; next }
+            /^\[\[/ { skip = 0 }
+            /^\[[^[]/ { skip = 0 }
+            !skip { print }
+          ' "$manifest" >"$manifest.tmp"
+          mv "$manifest.tmp" "$manifest"
           mkdir -p "$(dirname "$manifest")/src"
-          touch "$(dirname "$manifest")/src/lib.rs"
+          touch "$(dirname "$manifest")/src/lib.rs" "$(dirname "$manifest")/src/main.rs"
         done
         export CARGO_HOME=$PWD/cargo-home CARGO_NET_OFFLINE=true
         mkdir -p "$CARGO_HOME"
@@ -99,15 +108,6 @@ let
           sed -e '/^\[source\.crates-io\]$/,/^$/d' -e 's|vendored-sources|vendored-git|' \
             -e 's|^directory = "cargo-vendor-dir"$|directory = "${gitVendor}"|' ${gitVendor}/.cargo/config.toml
         } >"$CARGO_HOME/config.toml"
-        # The source filter omits code, but cargo-about still asks Cargo for
-        # metadata for every workspace target. Create empty files at the paths
-        # Cargo reports so explicit benches, examples, tests, and binaries stay
-        # discoverable without making source edits rebuild notices.
-        (cd source && cargo metadata --locked --offline --no-deps --format-version 1) > metadata.json
-        tr ',' '\n' < metadata.json | sed -n 's/.*"src_path":"\([^"]*\)".*/\1/p' | while read -r path; do
-          mkdir -p "$(dirname "$path")"
-          touch "$path"
-        done
         bash source/sh/notices.sh generate --crate ${crate.crateName} \
           --features ${lib.escapeShellArg (lib.concatStringsSep "," features)} \
           --target ${rustTarget} --output $out

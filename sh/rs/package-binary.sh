@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build and package a workspace binary for release.
 # Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH] [--features LIST]
-#   [--bare] [--target TARGET] [--version VERSION] [--output DIR]
+#   [--target TARGET] [--version VERSION] [--output DIR]
 #
 # --bin overrides the binary/command name when it differs from the crate (e.g.
 # the `moq-cli` crate ships its binary as `moq`); it defaults to the crate name.
@@ -12,9 +12,7 @@ set -euo pipefail
 # --binary supplies an existing build, whose Cargo features --features names. Produces
 # <output>/<crate>-v<version>-<target>.tar.gz, named after the release tag so
 # a URL rewritten from one tag to the next still resolves; the layout matches
-# the Homebrew tap templates in .github/homebrew/Formula/. With --bare, also
-# produces an extensionless executable beside the archive, and its
-# <name>.THIRD-PARTY-NOTICES.txt.
+# the Homebrew tap templates in .github/homebrew/Formula/.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RS_DIR="$(cd "$SCRIPT_DIR/../../rs" && pwd)"
@@ -24,7 +22,6 @@ CRATE=""
 BIN=""
 BINARY=""
 FEATURES=""
-BARE=false
 TARGET=""
 VERSION=""
 OUTPUT_DIR="dist"
@@ -47,12 +44,8 @@ while [[ $# -gt 0 ]]; do
             esac
             shift 2
             ;;
-        --bare)
-            BARE=true
-            shift
-            ;;
         -h | --help)
-            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--features LIST] [--bare] [--target TARGET] [--version VERSION] [--output DIR]"
+            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--features LIST] [--target TARGET] [--version VERSION] [--output DIR]"
             exit 0
             ;;
         *)
@@ -166,22 +159,9 @@ else
 fi
 
 mkdir -p "$OUTPUT_DIR"
-if [[ "$BARE" == true ]]; then
-    BARE_FILE="$OUTPUT_DIR/$NAME"
-    if [[ -d "$BARE_FILE" ]]; then
-        echo "Error: bare output path is a directory: $BARE_FILE" >&2
-        exit 1
-    fi
-    cp "$PACKAGE_DIR/bin/$BIN" "$BARE_FILE"
-    cp "$PACKAGE_DIR/THIRD-PARTY-NOTICES" "$BARE_FILE.THIRD-PARTY-NOTICES.txt"
-fi
 
 ARCHIVE="$OUTPUT_DIR/$NAME.tar.gz"
 tar -C "$BUILD_TMP" -czvf "$ARCHIVE" "$NAME"
 
 echo ""
-if [[ "$BARE" == true ]]; then
-    echo "Created: $BARE_FILE"
-    echo "Created: $BARE_FILE.THIRD-PARTY-NOTICES.txt"
-fi
 echo "Created: $ARCHIVE"
