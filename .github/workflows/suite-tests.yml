@@ -203,7 +203,7 @@ jobs:
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady). `test steady --semantic` demultiplexes it instead, its PMT and SDT
-        # revised every 25 s, on jemalloc and then on the system allocator's resident set.
+        # revised every 10 s, on jemalloc and then on the system allocator's resident set.
         include:
           - recipe: test drill-sensitivity
             shell: .#rs
@@ -211,8 +211,7 @@ jobs:
             shell: .#rs
           - recipe: test steady
             shell: .#rs
-          # TODO(#12394): drop --revision-period once the relay keeps nothing per revision.
-          - recipe: test steady --semantic --revision-period 25
+          - recipe: test steady --semantic
             shell: .#rs
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.

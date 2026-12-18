@@ -6006,31 +6006,35 @@ impl TrackRun {
 					if self.poll_forward_drop(false, writer, waiter)? {
 						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					}
+					// An empty track's SUBSCRIBE_END at 0 answers every range on its own.
+					// A relay waiting for an upstream START here would never see one.
+					let end = if self.ctx.version.keeps_subscribe_open() {
+						self.track.poll_finished(&kio::Waiter::noop()).map_ok(final_key)
+					} else {
+						Poll::Pending
+					};
+					if self.answer.is_unresolved()
+						&& let Poll::Ready(Ok(0)) = end
+					{
+						self.answer_empty();
+					}
 					// A relay's copy places a range only as its upstream would, so one its upstream
 					// has yet to answer may start below every group held: nothing it owes is final
 					// until then.
-					if self.awaits_upstream(waiter) {
+					if !matches!(end, Poll::Ready(Ok(0))) && self.awaits_upstream(waiter) {
 						return match forwarded {
 							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
 							false => Poll::Pending,
 						};
 					}
-					// Lite-07 sends no FIN to say nothing was served, so a track that ended
-					// before any group resolved the start still says where delivery starts,
-					// and the drops below then account for every group. One that ended before
-					// its first group is answered by its SUBSCRIBE_END at 0 alone.
+					// Lite-07 sends no FIN to say nothing was served, so name the start
+					// before accounting for all unserved groups below a nonempty end.
 					let mut answered = false;
-					if self.ctx.version.keeps_subscribe_open()
-						&& self.answer.is_unresolved()
-						&& let Poll::Ready(Ok(fin)) = self.track.poll_finished(&kio::Waiter::noop())
+					if self.answer.is_unresolved()
+						&& let Poll::Ready(Ok(fin)) = end
 					{
-						match final_key(fin) {
-							0 => self.answer_empty(),
-							fin => {
-								self.resolve_held(self.floor, Some(fin), writer)?;
-								answered = true;
-							}
-						}
+						self.resolve_held(self.floor, Some(fin), writer)?;
+						answered = true;
 					}
 					// Nothing arrives to resolve a range still waiting on the live feed.
 					let started = self.report_started(true, writer, waiter)?;

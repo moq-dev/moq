@@ -862,3 +862,46 @@ async fn a_lite07_subscription_after_its_info_fails_once_credit_stops_returning(
 	let result = lite.first_group(1).await;
 	assert!(refused(&result), "{:?}", result.err());
 }
+
+/// Each catalog revision replaces an empty auxiliary track. The relay must return the
+/// viewer's SUBSCRIBE credit even though the publisher never sent a SUBSCRIBE_START.
+#[kio::test]
+async fn lite07_empty_revisions_return_stream_credit() {
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let publisher = origin(1);
+	let relay = origin(2);
+	let viewer = origin(3);
+	let broadcast = publisher.route("live", origin::RouteOptions::default()).unwrap();
+	let mut upstream = MockConnectOptions::new(version);
+	upstream.server_publish = Some(publisher.consume());
+	upstream.client_subscribe = Some(relay.clone());
+	let _upstream = connect_mock(upstream).await;
+	let mut downstream = MockConnectOptions::new(version);
+	// AUTH plus exactly one TRACK and SUBSCRIBE pair.
+	downstream.transport.max_concurrent_bi_streams = Some(3);
+	downstream.server_publish = Some(relay.consume());
+	downstream.client_subscribe = Some(viewer.clone());
+	let _downstream = connect_mock(downstream).await;
+	let remote = viewer
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+
+	for revision in 0..4 {
+		let name = format!("{revision}.ts");
+		let info = track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let track = broadcast.broadcast().create_track(name.clone(), info).unwrap();
+		let join = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: Some(WAITING),
+			max: Some(WAITING),
+		})]);
+		let mut sub = remote.track(&name).unwrap().subscribe(join).await.unwrap();
+		crate::support::harness::subscribed(&track).await;
+		let _finished = track.finish().unwrap();
+		assert!(sub.recv_group().await.unwrap().is_none());
+	}
+}

@@ -620,7 +620,7 @@ const slow = [
 	"test drill-sensitivity",
 	"test route-bench",
 	"test steady",
-	"test steady --semantic --revision-period 25",
+	"test steady --semantic",
 ];
 assert.deepEqual(recipes("weekly").sort(), slow);
 assert.ok(recipes("tests").includes("rs uring"));
