@@ -17,8 +17,7 @@ newtype with an opaque `Debug`. Move that newtype next to `Merge`, expose only
 `phase = "breaking"` because callers can name the released `Resolved` type
 or read values the wrapper would hide.
 
-## Waiting
-
-- Maintainer: In the next breaking phase, should `moq_tokio::cli::Merge::apply` return a redacting provenance type in place of `Resolved`?
-  - Add it (Recommended) - one redacting type replaces a copy in every binary, and a new binary cannot forget it
-  - Keep per-binary wrappers - no new public API, at the cost of each binary remembering to wrap
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ have `moq_tokio::cli::Merge::apply`
+return a redacting provenance type in place of `Resolved` in the next breaking phase
+(rejected: keeping per-binary wrappers). Moved to `quest/0.23/` so the `0.23` epic
+gates it on `version.json` `"phase": "breaking"`.
