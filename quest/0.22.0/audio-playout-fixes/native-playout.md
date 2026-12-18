@@ -9,7 +9,7 @@ zero-click regression checks on controlled Rust fixtures. Non-goals: changing
 `playout::Config::default()` stretch (200 ms `DEFAULT_STRETCH`; `Mix` callers
 wanting exact placement set `Duration::ZERO`), changing `playout/output.rs:54`'s public `Sink::write` signature, restarting
 automatically rerouted `DeviceChanged` streams, adding generic cross-crate
-native-parity APIs, or FFI/mobile playout exposure (`/quest/0.24/mobile-sdk/watch-crate.md`).
+native-parity APIs, or FFI/mobile playout exposure (`/quest/0.22.x/media-transport-bench/watch-crate.md`).
 
 ## Plan
 
@@ -48,4 +48,4 @@ Public API: none. Wire: none.
 
 - [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - shared `moq_mux::sync` deadband and underflow fixes
 - [Enforce the A/V bufferbloat budgets and the native pulse rows](/quest/0.22.0/audio-bufferbloat-av.md) - native `pulse` audio-quality enforcement
-- [Extract reusable rs/moq-watch synced player crate](/quest/0.24/mobile-sdk/watch-crate.md) - FFI/mobile playout exposure
+- [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - FFI/mobile playout exposure
