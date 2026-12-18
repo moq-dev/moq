@@ -601,6 +601,43 @@ it("keeps root text IDs and lists each included caption track once", async () =>
 	}
 });
 
+function stubTranscriptDom() {
+	const nodes: { data: string }[] = [];
+	const element = () => ({ style: {}, append: () => {}, appendChild: () => {}, remove: () => {} });
+	let paint: FrameRequestCallback | undefined;
+	const globals = ["document", "requestAnimationFrame", "cancelAnimationFrame"].map(
+		(name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+	);
+	Object.assign(globalThis, {
+		document: {
+			createElement: element,
+			createTextNode: (data: string) => {
+				const node = { data };
+				nodes.push(node);
+				return node;
+			},
+		},
+		requestAnimationFrame: (callback: FrameRequestCallback) => {
+			paint = callback;
+			return 1;
+		},
+		cancelAnimationFrame: () => {
+			paint = undefined;
+		},
+	});
+	return {
+		container: element() as unknown as HTMLElement,
+		nodes,
+		paint: () => defined(paint)(0),
+		restore: () => {
+			for (const [name, descriptor] of globals) {
+				if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+				else Reflect.deleteProperty(globalThis, name);
+			}
+		},
+	};
+}
+
 it("renders a selected transcript from an include when the root has no text", async () => {
 	const origin = new Origin.Producer();
 	publish(origin, "room/main.hang");
@@ -627,30 +664,8 @@ it("renders a selected transcript from an include when the root has no text", as
 	sync.now = () => Duration.millis(500);
 
 	// Supply only the DOM operations the transcript overlay uses and drive one animation frame.
-	const nodes: { data: string }[] = [];
-	const element = () => ({ style: {}, append: () => {}, appendChild: () => {}, remove: () => {} });
-	let paint: FrameRequestCallback | undefined;
-	const globals = ["document", "requestAnimationFrame", "cancelAnimationFrame"].map(
-		(name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
-	);
-	Object.assign(globalThis, {
-		document: {
-			createElement: element,
-			createTextNode: (data: string) => {
-				const node = { data };
-				nodes.push(node);
-				return node;
-			},
-		},
-		requestAnimationFrame: (callback: FrameRequestCallback) => {
-			paint = callback;
-			return 1;
-		},
-		cancelAnimationFrame: () => {
-			paint = undefined;
-		},
-	});
-	const renderer = new Text.Renderer({ source, sync, container: element() as unknown as HTMLElement });
+	const dom = stubTranscriptDom();
+	const renderer = new Text.Renderer({ source, sync, container: dom.container });
 	try {
 		await waitFor(source.out.available, (value) => !!value["extra/en"]);
 		expect(speech.demand().wanted.peek()).toBe(false);
@@ -661,18 +676,82 @@ it("renders a selected transcript from an include when the root has no text", as
 			payload: new TextEncoder().encode(JSON.stringify({ id: 0, start: 0, end: 1, text: "Hello", final: true })),
 		});
 		await yieldNow();
-		defined(paint)(0);
-		expect(nodes.map((node) => node.data).join("")).toBe("Hello");
+		dom.paint();
+		expect(dom.nodes.map((node) => node.data).join("")).toBe("Hello");
 	} finally {
 		renderer.close();
-		for (const [name, descriptor] of globals) {
-			if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-			else Reflect.deleteProperty(globalThis, name);
-		}
+		dom.restore();
 		source.close();
 		sync.close();
 		broadcast.close();
 		extra.close();
+		origin.close();
+	}
+});
+
+it("selects and renders a transcript when the include arrives after the first catalog", async () => {
+	const origin = new Origin.Producer();
+	const main = publish(origin, "room/main.hang");
+	const mainCatalog = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(main.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	mainCatalog.update(Catalog.RootSchema.parse({}), key());
+
+	const broadcast = new Broadcast({ origin, name: Path.from("room/main.hang") });
+	const target = new Signal<string | undefined>(undefined);
+	const source = new Text.Source({ broadcast, target });
+	const sync = new Sync();
+	sync.now = () => Duration.millis(500);
+
+	const dom = stubTranscriptDom();
+	const renderer = new Text.Renderer({ source, sync, container: dom.container });
+	const picker = new Effect();
+	picker.run((effect) => {
+		if (target.peek()) return;
+		const available = effect.get(source.out.available);
+		const [id] = Object.entries(available).find(([, config]) => config.format === "transcript") ?? [];
+		if (id) target.set(id);
+	});
+	let extra: ReturnType<typeof publish> | undefined;
+	try {
+		await waitFor(broadcast.out.catalog, Boolean);
+		expect(source.out.available.peek()).toEqual({});
+		expect(target.peek()).toBeUndefined();
+
+		extra = publish(origin, "room/extra.hang");
+		const speech = defined(extra.createTrack("speech", { timescale: Time.Timescale.MILLI }));
+		new Json.Snapshot.Producer<Catalog.Root>({
+			track: defined(extra.createTrack(Catalog.TRACK)),
+			deltas: false,
+		}).update(
+			Catalog.RootSchema.parse({
+				text: { renditions: { en: { ...caption, format: "transcript", track: "speech" } } },
+			}),
+			key(),
+		);
+		mainCatalog.update(Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }), key());
+
+		await waitFor(target, (value) => value === "extra/en");
+		await waitFor(speech.demand().wanted, Boolean);
+		speech.writeFrame({
+			timestamp: Time.Timestamp.fromMillis(0),
+			payload: new TextEncoder().encode(
+				JSON.stringify({ id: 0, start: 0, end: 1, text: "Late captions", final: true }),
+			),
+		});
+		await yieldNow();
+		dom.paint();
+		expect(dom.nodes.map((node) => node.data).join("")).toBe("Late captions");
+	} finally {
+		picker.close();
+		renderer.close();
+		dom.restore();
+		source.close();
+		sync.close();
+		broadcast.close();
+		extra?.close();
+		main.close();
 		origin.close();
 	}
 });
