@@ -380,7 +380,7 @@ impl Mixer {
 				// it unmutes. The status only reports under/overflow, which the
 				// channel has already corrected for.
 				entry.cons.heard(*heard);
-				let status = entry.cons.read_at(&mut scratch[..samples], now, total - done);
+				let status = entry.cons.read_at(&mut scratch[..samples], now, total - done, total);
 				if !matches!(status, Read::NotReady | Read::Underflow { frames: 0 }) {
 					entry.played_at = played_at;
 				}

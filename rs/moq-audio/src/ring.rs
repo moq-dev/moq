@@ -711,20 +711,20 @@ impl Consumer {
 	/// Fill `output` with queued interleaved frames, and silence past them.
 	pub(crate) fn read(&mut self, output: &mut [f32]) -> Read {
 		let demand = output.len() / self.channels;
-		self.read_at(output, host(), demand)
+		self.read_at(output, host(), demand, demand)
 	}
 
 	/// [`read`](Self::read), starting at `now`, with `demand` frames left in
 	/// the device's callback from there, which may outlast `output`: a refill
 	/// after an underrun waits until they are queued.
-	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize) -> Read {
+	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize, period: usize) -> Read {
 		let now = clock_frames(now.saturating_duration_since(self.base), self.rate);
-		self.read_at_frame(output, now, demand)
+		self.read_at_frame(output, now, demand, period)
 	}
 
 	/// [`read_at`](Self::read_at) on the frame clock [`Producer::due_frame`] counts.
-	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
-		self.period = demand;
+	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize, period: usize) -> Read {
+		self.period = period;
 		self.read_period(output, now, demand)
 	}
 	fn read_period(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
