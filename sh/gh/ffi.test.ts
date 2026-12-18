@@ -72,7 +72,10 @@ test("shared default builds cover each consumer exactly once", async () => {
 });
 
 test("wrapper releases run from protected FFI tags", async () => {
-	for (const [file, language, first] of [["go", "go", "build"], ["swift-lib", "swift", "build"]]) {
+	for (const [file, language, first] of [
+		["go", "go", "build"],
+		["swift-lib", "swift", "build"],
+	]) {
 		const wrapper = await read(`release-${file}`);
 		expect(wrapper.on.push?.tags).toEqual(["moq-ffi-v*"]);
 		expect(wrapper.on.workflow_run).toBeUndefined();
@@ -86,7 +89,10 @@ test("wrapper releases run from protected FFI tags", async () => {
 });
 
 test("binary publishers run on their protected release tags", async () => {
-	for (const [file, tags] of [["release-go", ["moq-ffi-v*"]], ["release-swift-lib", ["moq-ffi-v*"]]] as const) {
+	for (const [file, tags] of [
+		["release-go", ["moq-ffi-v*"]],
+		["release-swift-lib", ["moq-ffi-v*"]],
+	] as const) {
 		const workflow = await read(file);
 		expect(workflow.on.push?.tags).toEqual(tags);
 		expect(workflow.on.workflow_run).toBeUndefined();
