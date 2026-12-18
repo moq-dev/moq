@@ -5,7 +5,7 @@
  */
 import * as z from "zod/mini";
 import { u53Schema } from "./catalog/integers.ts";
-import { durationMeasurementSchema, measurementSchema, renditionsSchema, toWire } from "./snapshot.ts";
+import { durationMeasurementSchema, idMapSchema, measurementSchema, toWire } from "./snapshot.ts";
 
 /** The publisher snapshot track a broadcast names in its catalog's `stats` section. */
 export const TRACK = "stats.json";
@@ -54,7 +54,7 @@ export const SnapshotSchema = z.looseObject({
 	/** Connection measurements; unavailable fields remain absent. */
 	transport: z.optional(TransportSchema),
 	/** Empty entries retain a rendition ID whose counters are all zero. */
-	renditions: z.optional(renditionsSchema(RenditionSchema)),
+	renditions: z.optional(idMapSchema("rendition", RenditionSchema)),
 });
 /** One publisher report, with application or container sections flattened beside it. */
 export type Snapshot = z.infer<typeof SnapshotSchema>;

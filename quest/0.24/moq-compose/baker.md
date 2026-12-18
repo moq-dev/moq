@@ -17,7 +17,6 @@ Public API: new `rs/moq-compose` crate (additive). Wire: none.
 
 ## Required
 
-- [Specify compose.json](/quest/0.22.x/layers/spec.md) - provides `hang::compose`
 - [Composed broadcasts](/quest/0.22.x/layers/README.md) - shared fixture and layout selection contract
 
 ## Related

@@ -47,7 +47,3 @@ Follow the 2026-12-02 replan decisions in
   [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)).
 - Prove placement, animation, audio mixing, and timing against the epic's shared
   fixture.
-
-## Required
-
-- [Specify compose.json in draft-lcurley-moq-compose and hang::compose](/quest/0.22.x/layers/spec.md) - what `moq play` reads

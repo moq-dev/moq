@@ -31,6 +31,8 @@ pub mod health;
 /// The catalog is used to describe the available media tracks and codecs.
 pub mod catalog;
 
+pub mod compose;
+
 /// The container is the contents of each media track.
 pub mod container;
 

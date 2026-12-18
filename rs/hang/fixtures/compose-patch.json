@@ -1,0 +1,606 @@
+[
+	{
+		"name": "drift, layout, mute, and audio-only patches",
+		"frames": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"sources": {
+					"guest": {
+						"offset": -3000
+					}
+				}
+			},
+			{
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"sources": {
+					"guest": {
+						"sound": {
+							"muted": true
+						}
+					}
+				}
+			},
+			{
+				"sources": {
+					"main": {
+						"sound": null
+					}
+				},
+				"layouts": null
+			}
+		],
+		"states": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -3000,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -3000,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -3000,
+						"sound": {
+							"gain": 0.5,
+							"muted": true
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": ""
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -3000,
+						"sound": {
+							"gain": 0.5,
+							"muted": true
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"name": "a patch removing a pictured source is refused",
+		"frames": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"sources": {
+					"guest": null
+				}
+			}
+		],
+		"states": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			}
+		],
+		"refused": "malformed"
+	},
+	{
+		"name": "a patch emptying layouts is refused",
+		"frames": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"layouts": []
+			}
+		],
+		"states": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			}
+		],
+		"refused": "malformed"
+	},
+	{
+		"name": "a patch changing the version is refused",
+		"frames": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			},
+			{
+				"version": 2
+			}
+		],
+		"states": [
+			{
+				"version": 1,
+				"start": 1000000,
+				"sources": {
+					"main": {
+						"broadcast": "",
+						"sound": {
+							"gain": 1.0
+						}
+					},
+					"guest": {
+						"broadcast": "guest.hang",
+						"offset": -2500,
+						"sound": {
+							"gain": 0.5
+						}
+					}
+				},
+				"layouts": [
+					{
+						"canvas": {
+							"width": 1920,
+							"height": 1080
+						},
+						"pictures": [
+							{
+								"source": "main",
+								"rect": {
+									"x": 0,
+									"y": 0,
+									"width": 1920,
+									"height": 1080
+								}
+							},
+							{
+								"source": "guest",
+								"rect": {
+									"x": 1440,
+									"y": 780,
+									"width": 400,
+									"height": 225
+								}
+							}
+						]
+					}
+				]
+			}
+		],
+		"refused": "version"
+	}
+]

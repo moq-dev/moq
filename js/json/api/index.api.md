@@ -36,6 +36,7 @@ export namespace Snapshot {
 		constructor(config: Snapshot.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<T>>;
 		close(): void;
+		info(): Promise<Track.Info | undefined>;
 		latest(): Promise<Timed<T> | undefined>;
 		next(): Promise<Timed<T> | undefined>;
 	}
