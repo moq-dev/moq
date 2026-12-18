@@ -4,7 +4,18 @@ use super::*;
 /// without them. Their frames stay in NVMM from the decoder through the VIC's scaling into
 /// the encoder.
 fn jetson_config() -> Option<Config> {
-	if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+	if !["/dev/v4l2-nvdec", "/dev/v4l2-nvenc"]
+		.iter()
+		.all(|node| std::path::Path::new(node).exists())
+	{
+		return None;
+	}
+	// The nodes are only placeholders: the codecs behind them need NVIDIA's libraries, which a
+	// container can lack while it mounts the nodes. Opening the encoder needs all of them.
+	let mut probe = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
+	probe.backend = moq_video::encode::Backend::Named("v4l2".into());
+	if let Err(err) = moq_video::encode::Encoder::new(&probe) {
+		eprintln!("skipping: the Jetson's encoder does not open: {err}");
 		return None;
 	}
 	let mut config = Config::default();

@@ -41,9 +41,15 @@ pub(super) struct Lib {
 }
 
 /// The process's `libnvv4l2`, loaded on first use, or `None` where it is absent.
+///
+/// JetPack is aarch64 only, and the structs [`super::nvbuf`] mirrors are its layouts, so no other
+/// target looks for the library.
 pub(super) fn lib() -> Option<&'static Lib> {
 	static LIB: OnceLock<Option<Lib>> = OnceLock::new();
-	LIB.get_or_init(|| match Lib::load() {
+	if !cfg!(target_arch = "aarch64") {
+		return None;
+	}
+	LIB.get_or_init(|| match Lib::load(&LIBRARY) {
 		Ok(lib) => Some(lib),
 		Err(err) => {
 			tracing::debug!(%err, "libnvv4l2 not loaded");
@@ -54,11 +60,12 @@ pub(super) fn lib() -> Option<&'static Lib> {
 }
 
 impl Lib {
-	fn load() -> Result<Self, libloading::Error> {
+	/// Load the first of `candidates` that loads.
+	fn load(candidates: &[&str]) -> Result<Self, libloading::Error> {
 		// SAFETY: loading runs the library's initializers, which for libnvv4l2 only set up its
 		// plugin table; nothing else in the process depends on the order they run in.
 		let mut library = Err(libloading::Error::DlOpenUnknown);
-		for name in LIBRARY {
+		for &name in candidates {
 			library = unsafe { libloading::Library::new(name) };
 			if library.is_ok() {
 				break;
@@ -166,17 +173,16 @@ fn pin(before: &[CString]) {
 #[cfg(test)]
 mod tests {
 	/// Wherever the library is absent, loading it fails quietly rather than taking the process
-	/// down, and its nodes are never opened.
+	/// down.
 	#[test]
-	fn an_absent_library_is_none() {
-		if std::path::Path::new("/dev/v4l2-nvdec").exists() {
-			return;
-		}
-		assert!(super::lib().is_none());
+	fn an_absent_library_is_an_error() {
+		assert!(super::Lib::load(&["libmoq-video-absent-nvv4l2.so"]).is_err());
 	}
 
 	/// The libraries are loaded at runtime, so no build depends on them: nothing this binary
 	/// links names `libnvv4l2` (whose soname is `libv4l2.so.0`) or NVIDIA's surface libraries.
+	/// The reader below takes ELF64, which every target that looks for them builds.
+	#[cfg(target_pointer_width = "64")]
 	#[test]
 	fn the_binary_needs_no_jetson_library() {
 		let needed = needed(&std::fs::read("/proc/self/exe").expect("read the test binary"));
@@ -193,6 +199,7 @@ mod tests {
 
 	/// The `DT_NEEDED` names of a little-endian ELF64 file, read through its section headers:
 	/// `.dynamic` and the string table its `sh_link` names.
+	#[cfg(target_pointer_width = "64")]
 	fn needed(elf: &[u8]) -> Vec<String> {
 		const SHT_DYNAMIC: u32 = 6;
 		const DT_NEEDED: u64 = 1;

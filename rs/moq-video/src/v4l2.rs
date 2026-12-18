@@ -212,10 +212,10 @@ pub(crate) fn open(role: &Role, named: Option<&Path>) -> Result<Device, Error> {
 	let mut nodes = kodecs_v4l::context::enum_devices();
 	nodes.sort_by_key(kodecs_v4l::context::Node::index);
 	// A Jetson's codec nodes are named, not numbered, and only `libnvv4l2` reaches them, so they
-	// are tried first where it loads and never where it does not.
-	let jetson = match nv::lib() {
-		Some(_) => nv::NODES.iter().map(Path::new).filter(|path| path.exists()).collect(),
-		None => Vec::new(),
+	// are tried first where it and the surface libraries load and never where they do not.
+	let jetson = match jetson_lib() {
+		Ok(_) => nv::NODES.iter().map(Path::new).filter(|path| path.exists()).collect(),
+		Err(_) => Vec::new(),
 	};
 	let paths = jetson
 		.into_iter()
@@ -252,6 +252,23 @@ pub(crate) fn name(code: u32) -> String {
 	String::from_utf8_lossy(&code.to_le_bytes()).into_owned()
 }
 
+/// `libnvv4l2`, where it and the surface libraries a Jetson node's pictures go through all
+/// load, or which is missing. A node opened without the surface libraries would fail only at its
+/// first picture, after an `Auto` backend search had settled on it.
+fn jetson_lib() -> Result<&'static nv::Lib, &'static str> {
+	let lib = nv::lib().ok_or("libnvv4l2 is not loaded")?;
+	nvbuf::lib().ok_or("libnvbufsurface or libnvbufsurftransform is not loaded")?;
+	Ok(lib)
+}
+
+/// Whether this host has a Jetson's codecs: both nodes, and the libraries that reach them. The
+/// hardware tests skip without them; `a_jetson_opens_its_decoder` alone holds a host that has
+/// the decoder's node to opening it, so a library that stops loading still fails somewhere.
+#[cfg(test)]
+pub(crate) fn jetson_codecs() -> bool {
+	jetson_lib().is_ok() && nv::NODES.iter().all(|node| Path::new(node).exists())
+}
+
 /// An open V4L2 M2M device node.
 pub(crate) struct Device {
 	node: Node,
@@ -273,13 +290,10 @@ impl Device {
 		// instead of parking the caller's thread. Waiting is explicit, through
 		// `wait`, and always bounded.
 		let jetson = nv::NODES.iter().any(|node| Path::new(node) == path);
-		let node = match (jetson, nv::lib()) {
-			(true, Some(lib)) => nv::Fd::open(lib, path, libc::O_RDWR | libc::O_NONBLOCK).map(Node::Jetson),
+		let node = match (jetson, jetson_lib()) {
+			(true, Ok(lib)) => nv::Fd::open(lib, path, libc::O_RDWR | libc::O_NONBLOCK).map(Node::Jetson),
 			// Without the library the node is a stand-in for `/dev/null`, which answers no ioctl.
-			(true, None) => Err(std::io::Error::new(
-				std::io::ErrorKind::Unsupported,
-				"libnvv4l2 is not loaded",
-			)),
+			(true, Err(missing)) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, missing)),
 			(false, _) => std::fs::OpenOptions::new()
 				.read(true)
 				.write(true)
