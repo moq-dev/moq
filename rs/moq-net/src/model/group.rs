@@ -417,6 +417,10 @@ pub(super) struct GroupState {
 	// so a read guard sets it without waking every consumer.
 	held: AtomicBool,
 
+	// One count per cursor that gave this copy back unread. Independent of the group
+	// channel so waiting for another hand-out never pins the copy in the cache.
+	returned: OnceLock<kio::Producer<()>>,
+
 	// The last frame index whose moq-timestamp Object ID was derived from frame 0, and that ID,
 	// so each join's Largest Object resumes the derivation instead of redoing it (see
 	// [`Consumer::last_object_edge`]). A frame's ID never changes once derived: frames are
@@ -1626,7 +1630,11 @@ impl GroupState {
 		let mut tail = self.tail().saturating_add(extra);
 		let mut slots = self.slots();
 		self.overflowed |= tail.saturating_add(slots) > MAX_CACHE_BYTES;
-		let floor = self.overflowed && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
+		let floor = self.overflowed
+			&& self.reflies()
+			&& self.held.load(Ordering::Relaxed)
+			&& !wanted
+			&& !self.returned.get().is_some_and(kio::Producer::wanted);
 		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
 			false => MAX_CACHE_BYTES,
@@ -2639,6 +2647,7 @@ impl Producer {
 			adopted: None,
 			pace: pace.clone(),
 			held: AtomicBool::new(false),
+			returned: OnceLock::new(),
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
@@ -4273,6 +4282,7 @@ impl Handle {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_unwanted(&self, err: Error) -> bool {
 		match self.state.write_unwanted() {
+			kio::Unwanted::Idle(guard) if guard.returned.get().is_some_and(kio::Producer::wanted) => false,
 			kio::Unwanted::Idle(guard) => {
 				self.commit_abort(guard, err);
 				true
@@ -4832,19 +4842,46 @@ impl Handle {
 		}
 	}
 
-	/// Poll for the group becoming unwanted (every consumer dropped).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// Wait until neither an active reader nor an unread return needs this group.
 	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.state.poll_wanted_changed(waiter, true).map(drop)
+		loop {
+			if ready!(self.state.poll_wanted_changed(waiter, true)).is_err() {
+				return Poll::Ready(());
+			}
+			// A cursor takes the reader before dropping its return. Check both under
+			// the lock that admits the first reader, just as in `owed`.
+			let state = self.state.read();
+			if let Some(returned) = state.returned.get()
+				&& returned.poll_wanted_changed(waiter, true).is_pending()
+			{
+				drop(state);
+				return self.state.poll_closed(waiter);
+			}
+			if !self.state.wanted() {
+				return Poll::Ready(());
+			}
+		}
 	}
 
-	/// Whether a reader is owed the rest of the group: one holds it, or none has yet and some
-	/// cursor of its track admits it.
+	/// Keep this copy owed until the cursor takes it again or passes it.
+	#[cfg(feature = "async")]
+	pub(super) fn give_back(&self) -> kio::Consumer<()> {
+		self.state
+			.read()
+			.returned
+			.get_or_init(|| kio::Producer::new(()))
+			.consume()
+	}
+
+	/// Whether a reader holds the group, gave it back unread, or may still take it first.
 	fn owed(&self) -> bool {
-		// Held before counted: a reader is marked only once it counts, so seeing the mark first
-		// means its count shows too, unless it already left.
-		let held = self.held();
-		self.state.wanted() || (!held && self.cache.admits().admits(self.info.start))
+		let state = self.state.read();
+		if state.returned.get().is_some_and(kio::Producer::wanted) || self.state.wanted() {
+			return true;
+		}
+		let held = state.held.load(Ordering::Relaxed);
+		drop(state);
+		!held && self.cache.admits().admits(self.info.start)
 	}
 
 	/// Ready once the group's outcome is final, finished included, or no reader is owed the
@@ -4858,9 +4895,8 @@ impl Handle {
 		self.poll_unowed(waiter)
 	}
 
-	/// Poll until no reader is owed the rest of the group: none holds it, and either one did
-	/// and left, or none has yet and no cursor of its track admits it, the track gone or
-	/// closed included. Ready once the group closes too.
+	/// Wait for all readers and unread returns to leave. Before the first hand-out,
+	/// wait for every cursor to pass the group too. Closing the group ends either wait.
 	///
 	/// A group not yet handed out is owed to the cursors that admit it, since a session ingests
 	/// only groups some reader asked for, and the first to pick it up reads from the start:
@@ -4868,15 +4904,8 @@ impl Handle {
 	/// One every cursor passes over, outside its ranges or past its cap, is owed to nobody.
 	fn poll_unowed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
-			// Read before the count, as in `owed`.
 			let held = self.held();
-			if self.state.wanted() {
-				match self.state.poll_wanted_changed(waiter, true) {
-					Poll::Pending => return Poll::Pending,
-					Poll::Ready(Ok(_)) => continue,
-					Poll::Ready(Err(_)) => return Poll::Ready(()),
-				}
-			}
+			ready!(self.poll_unwanted(waiter));
 			if held {
 				return Poll::Ready(());
 			}
@@ -4896,11 +4925,9 @@ impl Handle {
 				// A reader that arrived and left before that registered shows only here.
 				// One that arrived since is still counted, and its arrival wakes `waiter`.
 				Poll::Pending => {
-					return if self.held() && !self.state.wanted() {
-						Poll::Ready(())
-					} else {
-						Poll::Pending
-					};
+					if !self.held() {
+						return Poll::Pending;
+					}
 				}
 			}
 		}

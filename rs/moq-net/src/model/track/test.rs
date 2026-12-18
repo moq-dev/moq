@@ -5077,6 +5077,77 @@ fn a_group_an_ordered_read_parks_before_stays_owed() {
 	);
 }
 
+#[test]
+#[cfg(feature = "async")]
+fn given_back_group_stays_paced() {
+	let producer = received_producer(None);
+	let mut reader = producer.subscribe(replay());
+	let group = framed(&producer, 0, 2);
+	let waiting = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	reader.give_back(waiting.start);
+	drop(waiting);
+
+	let (wake, waiter) = Flag::waiter();
+	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
+	assert!(!group.handle().abort_unwanted(Error::Stream(StreamError::Cancel)));
+	assert!(group.handle().poll_unwanted(&waiter).is_pending());
+	assert_eq!(group.room(0, 1), Some(0));
+	let mut again = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	assert!(matches!(again.read_frame().now_or_never(), Some(Ok(Some(_)))));
+	drop(again);
+	assert!(wake.take());
+	assert!(group.poll_paced(&waiter, 0, 1).is_ready());
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn given_back_group_stays_paced_after_another_reader_leaves() {
+	let producer = received_producer(None);
+	let mut first = producer.subscribe(replay());
+	let mut second = producer.subscribe(replay());
+	let mut group = framed(&producer, 0, 1);
+	let mut read = first.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	assert!(matches!(read.read_frame().now_or_never(), Some(Ok(Some(_)))));
+	drop(read);
+	for _ in 0..2 {
+		group
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
+			.unwrap();
+	}
+	let waiting = second.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	second.give_back(waiting.start);
+	drop(waiting);
+
+	let (wake, waiter) = Flag::waiter();
+	assert_eq!(group.room(0, 1), Some(0));
+	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
+	drop(second);
+	assert!(wake.take());
+	assert!(group.poll_paced(&waiter, 0, 1).is_ready());
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn given_back_group_waits_for_each_returning_reader() {
+	let producer = received_producer(None);
+	let mut first = producer.subscribe(replay());
+	let mut second = producer.subscribe(replay());
+	let group = framed(&producer, 0, 2);
+	for reader in [&mut first, &mut second] {
+		let waiting = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+		reader.give_back(waiting.start);
+	}
+
+	let (wake, waiter) = Flag::waiter();
+	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
+	drop(first.recv_group().now_or_never().unwrap().unwrap().unwrap());
+	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
+	wake.take();
+	second.set_range(1..);
+	assert!(wake.take());
+	assert!(group.poll_paced(&waiter, 0, 1).is_ready());
+}
+
 /// A group an arrival read skips as stale is owed to no reader that passed it: ingest stops
 /// pacing on it rather than waiting for a read that will never come.
 #[test]

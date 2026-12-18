@@ -3907,6 +3907,8 @@ async fn lite07_a_waiting_group_gives_way_with_no_stream_of_its_own_serving() {
 		"group 30 goes next"
 	);
 
+	assert!(open[0].handle().poll_released(&waiter).is_pending());
+
 	*gate.write().ok().unwrap() = true;
 	for group in open {
 		group.finish().unwrap();
