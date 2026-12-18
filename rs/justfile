@@ -536,12 +536,14 @@ tsan suite="all":
 kani crate="":
     #!/usr/bin/env bash
     set -euo pipefail
-    crates=(kongest kuic moq-auth moq-net kixel-net)
+    crates=(kongest kuic kuic-sock moq-uring moq-auth moq-net kixel-net)
     target="${CARGO_TARGET_DIR:-target}/kani"
     prove() {
         case "$1" in
             kongest) cargo kani -p kongest --target-dir "$target" ;;
             kuic) cargo kani -p kuic --target-dir "$target" ;;
+            kuic-sock) cargo kani -p kuic-sock --target-dir "$target" ;;
+            moq-uring) cargo kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
             moq-auth) kani rs/moq-auth/verify/path.rs ;;
             moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
             kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
