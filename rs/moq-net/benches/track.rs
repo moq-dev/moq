@@ -1478,7 +1478,10 @@ impl Sparse {
 		// Fill beyond the cache queue's initial power-of-two capacity outside timing.
 		// Its amortized growth is independent of how many ledger gaps remain open.
 		if gaps != 0 {
-			sparse.advance();
+			// Leave the newest group live with a gap above it. The first-park setup
+			// must measure the transition into a pending expiry, not a clean memo.
+			sparse.hand_out(sparse.next);
+			sparse.next += 2;
 		}
 		sparse
 	}

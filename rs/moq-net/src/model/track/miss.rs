@@ -169,6 +169,10 @@ struct Expiry {
 	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
 	idle: kio::Bridge<Option<Box<Idle>>>,
+	/// Keys whose structural verdicts need another evaluation.
+	dirty: RangeSet<u64>,
+	/// Number of cache changes incorporated by the last pass.
+	changes_seen: usize,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -1796,6 +1800,8 @@ impl Misses {
 				servable: drift.edge.servable.clone(),
 				wall: None,
 				idle: kio::Bridge::default(),
+				dirty: RangeSet::new(),
+				changes_seen: 0,
 			})
 		});
 		if expiry.budget != drift.budget
@@ -1822,6 +1828,12 @@ impl Misses {
 				let mut idle = Idle::start(slot, &task);
 				expiry.wall = None;
 				let reusable = idle.with_waiter(|parked| {
+					state.cache.watch_changes(parked);
+					let changes = state.cache.changes();
+					if changes.count != expiry.changes_seen {
+						expiry.dirty.insert(0..u64::MAX);
+						expiry.changes_seen = changes.count;
+					}
 					let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);
@@ -2018,7 +2030,7 @@ impl Misses {
 		if !runs.is_empty()
 			&& let Some(expiry) = &mut self.expiry
 		{
-			expiry.track.reset();
+			expiry.dirty.extend(runs.iter().cloned());
 		}
 		for run in runs.iter() {
 			self.wanted.insert(run.clone());

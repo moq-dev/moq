@@ -1482,6 +1482,9 @@ pub(super) struct Track {
 
 	// A failed successor can restart the clock below it without taking the track's write lock.
 	loosened: Mutex<Changes>,
+	/// Readers waiting for a structural change in this track.
+	change_waiters: Mutex<kio::WaiterList>,
+	change_has_waiters: AtomicBool,
 
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
@@ -1568,7 +1571,7 @@ impl Largest {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Changes {
 	pub(super) count: usize,
-	pub(super) keys: [u64; 8],
+	pub(super) keys: [u64; 16],
 }
 
 impl Track {
@@ -1714,6 +1717,8 @@ impl Track {
 			edges,
 			moves: AtomicU64::new(0),
 			loosened: Mutex::default(),
+			change_waiters: Mutex::default(),
+			change_has_waiters: AtomicBool::new(false),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1939,11 +1944,42 @@ impl Track {
 	}
 
 	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
-	pub(super) fn group_loosened(&self, key: u64) {
+	pub(super) fn record_change(&self, key: u64) {
 		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
 		let at = changes.count % changes.keys.len();
 		changes.keys[at] = key;
 		changes.count = changes.count.wrapping_add(1);
+		drop(changes);
+		if self.change_has_waiters.swap(false, Ordering::AcqRel) {
+			self.change_waiters
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.wake();
+		}
+	}
+
+	/// Record a change whose affected keys cannot be represented by the ring.
+	pub(super) fn record_reset(&self) {
+		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+		changes.count = changes.count.wrapping_add(changes.keys.len());
+		drop(changes);
+		if self.change_has_waiters.swap(false, Ordering::AcqRel) {
+			self.change_waiters
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.wake();
+		}
+	}
+
+	/// Register a reader until the next structural cache change.
+	pub(super) fn watch_changes(&self, waiter: &kio::Waiter) {
+		self.change_has_waiters.store(true, Ordering::Release);
+		waiter.register(&mut self.change_waiters.lock().unwrap_or_else(PoisonError::into_inner));
+	}
+
+	/// Compatibility name for callers that record a loosened group.
+	pub(super) fn group_loosened(&self, key: u64) {
+		self.record_change(key);
 	}
 
 	/// Snapshot before judging, never holding this lock while consulting a group.

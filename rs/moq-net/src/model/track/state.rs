@@ -581,6 +581,7 @@ impl TrackState {
 	/// lowest one gone between two cached groups shadows any above it, keeping the lowest
 	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
+		self.cache.record_change(key);
 		if !slot.is_shown() {
 			// A header starts the clock below it even when it leaves before its first frame.
 			if slot.succeeds() {
@@ -602,6 +603,7 @@ impl TrackState {
 		let first = self.started_at(slot).map(|stamp| (key, stamp));
 		if let Some((_, lower)) = self.data.eviction.departed.range_mut(below..key).next() {
 			lower.keep_lowest(first);
+			self.cache.record_change(below);
 			return;
 		}
 		self.data.eviction.departed.insert(
@@ -628,11 +630,14 @@ impl TrackState {
 		let Some(&shadowed) = shadowed.map(|(key, _)| key) else {
 			return;
 		};
-		let departed = &mut self.data.eviction.departed;
-		let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
-		if let Some((_, shadow)) = departed.range_mut(..=key).next_back() {
-			shadow.keep_lowest(gone);
-		}
+		{
+			let departed = &mut self.data.eviction.departed;
+			let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
+			if let Some((_, shadow)) = departed.range_mut(..=key).next_back() {
+				shadow.keep_lowest(gone);
+			}
+		};
+		self.cache.record_change(shadowed);
 	}
 
 	/// The live group gone just above `key` in `servable`, when the cache let it go below
@@ -2877,6 +2882,7 @@ impl TrackState {
 	/// every unfinished copy, cached or not, to abort once the track lock is released, so a
 	/// reader that already pulled one ends with `err` too and its writer fails.
 	pub(super) fn tear_down(&mut self, err: Error) -> (Option<Position>, OpenGroups) {
+		self.cache.record_reset();
 		self.release_ingress();
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
@@ -3099,6 +3105,7 @@ impl TrackState {
 impl<B> State<B> {
 	/// A fill without publisher metadata needs provisional info for the cache only.
 	fn install(&mut self, info: Option<Info>) {
+		self.cache.record_reset();
 		#[cfg(debug_assertions)]
 		if let (Some(check), Some(info)) = (self.reuse.get(), &info) {
 			check.info(info);
@@ -4634,6 +4641,7 @@ impl TrackState {
 			return Ok(());
 		}
 		let err = Error::MalformedTrack;
+		self.cache.record_reset();
 		let keys: Vec<u64> = self.data.lookup.keys().copied().collect();
 		for key in keys {
 			self.evict_group(key, err.clone());
