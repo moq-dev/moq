@@ -18,10 +18,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Prove moq-hls export grid, segment window, and driver invariants with kla](/quest/0.22.x/kla-non-core/hls-export.md) - adds the base `grid` and `segments` `kla` models ([moq-dev/moq#12359](https://github.com/moq-dev/moq/pull/12359))
-
 ## Closes
 
 - [#12431](https://github.com/moq-dev/moq/issues/12431)

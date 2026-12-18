@@ -20010,6 +20010,10 @@ rec {
             packageId = "async-trait";
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-archive";
             packageId = "moq-archive";
           }
