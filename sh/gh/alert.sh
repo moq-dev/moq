@@ -28,10 +28,47 @@ WORKFLOWS_DIR="$(cd "$SCRIPT_DIR/../../.github/workflows" && pwd)"
 # Marks the issues `issue` files, so it finds them again.
 ISSUE_LABEL=release-failure
 
-# Post a red embed naming the workflow, what it was reacting to, and a link.
+# Deliver to kixel.quest's T3 alert receiver first when ALERT_TOKEN is set;
+# fall back to Discord if the token is missing or the receiver fails.
 # jq builds the body so a commit subject with quotes or newlines can't produce
 # malformed JSON.
 discord() {
+    local t3_url="${ALERT_T3_URL:-https://kixel.quest/alerts}"
+    if [[ -n "${ALERT_TOKEN:-}" ]]; then
+        local t3_payload
+        t3_payload=$(jq --binary -cn \
+            --arg repo "${RUN_REPO:-moq-dev/moq}" \
+            --arg workflow "${RUN_NAME:-workflow}" \
+            --arg conclusion "${RUN_CONCLUSION:-failed}" \
+            --arg title "${RUN_NAME:-workflow} ${RUN_CONCLUSION:-failed}" \
+            --arg url "${RUN_URL:-}" \
+            --arg body "${RUN_TITLE:-}" \
+            --arg ref "${RUN_REF:-unknown}" \
+            --arg event "${RUN_EVENT:-unknown}" \
+            --arg actor "${RUN_ACTOR:-unknown}" \
+            '{
+                source: "ci",
+                repo: $repo,
+                workflow: $workflow,
+                conclusion: $conclusion,
+                ref: $ref,
+                event: $event,
+                actor: $actor,
+                url: $url,
+                title: $title,
+                body: $body
+            }')
+        if printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' "$t3_url" "$ALERT_TOKEN" |
+            curl -sS --fail-with-body -X POST \
+                --connect-timeout 5 --max-time 30 \
+                -H "Content-Type: application/json" \
+                -d "$t3_payload" \
+                -K -; then
+            return 0
+        fi
+        echo "warning: t3-alerts delivery failed; falling back to Discord" >&2
+    fi
+
     : "${DISCORD_WEBHOOK:?DISCORD_WEBHOOK is required}"
 
     local payload

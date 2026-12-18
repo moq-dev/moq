@@ -184,3 +184,52 @@ test("a further failure on the same workflow and ref comments on its open issue"
 	]);
 	expect(calls.some((call) => call.startsWith("issue create"))).toBe(false);
 });
+
+test("t3-alerts delivery skips Discord on success and falls back on failure", async () => {
+	const root = mkdtempSync(join(tmpdir(), "moq-alert-t3-"));
+	try {
+		const log = join(root, "calls");
+		writeFileSync(
+			join(root, "curl"),
+			`#!/usr/bin/env bash
+url=""
+if [[ "$*" == *"-K -"* ]]; then
+	cfg=$(cat)
+	url=$(printf '%s\\n' "$cfg" | sed -n 's/^url = "\\(.*\\)"$/\\1/p')
+else
+	url="\${!#}"
+fi
+printf '%s\\n' "$url" >> ${JSON.stringify(log)}
+if [[ "\${FAIL_T3:-0}" == 1 && "$url" == *"/alerts" ]]; then
+	exit 22
+fi
+`,
+			{ mode: 0o755 },
+		);
+		const baseEnv = {
+			...process.env,
+			PATH: `${root}:${process.env.PATH}`,
+			ALERT_TOKEN: "test-alert-token",
+			DISCORD_WEBHOOK: "https://discord.invalid/hook",
+			RUN_REPO: "moq-dev/moq",
+			RUN_NAME: "Nightly",
+			RUN_CONCLUSION: "failure",
+			RUN_REF: "main",
+			RUN_EVENT: "schedule",
+			RUN_URL: "https://github.com/moq-dev/moq/actions/runs/1",
+		};
+		const ok = Bun.spawnSync(["bash", "sh/gh/alert.sh", "discord"], { env: baseEnv });
+		expect(ok.exitCode).toBe(0);
+		expect((await Bun.file(log).text()).trim().split("\n")).toEqual(["https://kixel.quest/alerts"]);
+
+		writeFileSync(log, "");
+		const fallback = Bun.spawnSync(["bash", "sh/gh/alert.sh", "discord"], { env: { ...baseEnv, FAIL_T3: "1" } });
+		expect(fallback.exitCode).toBe(0);
+		expect((await Bun.file(log).text()).trim().split("\n")).toEqual([
+			"https://kixel.quest/alerts",
+			"https://discord.invalid/hook",
+		]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
