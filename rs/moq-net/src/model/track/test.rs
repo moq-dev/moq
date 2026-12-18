@@ -13915,6 +13915,8 @@ fn fetching_is_unwind_safe() {
 	fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 	assert_unwind_safe::<Fetching>();
 	assert_unwind_safe::<group::Consumer>();
+	assert_unwind_safe::<crate::frame::Consumer>();
+	assert_unwind_safe::<crate::frame::Producer>();
 }
 
 /// A fetch that hits the cache holds the group until polled, so a handler that aborts

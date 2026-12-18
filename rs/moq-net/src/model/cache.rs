@@ -60,7 +60,7 @@
 //! [`DEFAULT_EXPIRY`], while a relay creates one configured pool and shares it across
 //! every origin so the whole process caches into a single policy.
 
-use crate::util::SendCell;
+use crate::util::{InlineMutex, SendCell};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -2594,7 +2594,7 @@ impl Footprint {
 /// whole. While a fill holds one, a consumer pins one, or a floor keeps one, they all are, for
 /// the same reason.
 #[derive(Default)]
-pub(super) struct Siblings(parking_lot::Mutex<Vec<Sibling>>);
+pub(super) struct Siblings(InlineMutex<Vec<Sibling>>);
 
 struct Sibling {
 	track: Arc<Track>,
