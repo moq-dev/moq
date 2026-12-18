@@ -216,6 +216,13 @@ export interface Established {
 	 * keeps serving.
 	 */
 	leave(): void;
+	/**
+	 * Call `fn` once the peer is leaving its Announce Stream, so its routes end before the
+	 * session's close does: `finished` when it finished the stream while the session stays up,
+	 * otherwise it reset or stopped it, as a server closing the session does first. Called
+	 * synchronously before those routes end, or at once if it already left.
+	 */
+	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.

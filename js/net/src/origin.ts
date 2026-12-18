@@ -2158,10 +2158,18 @@ export class Producer implements Table {
 				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
-			snapshot: (prefix, kind = "session") =>
-				this.#borrowed?.closed
-					? () => {}
-					: this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix), kind)),
+			snapshot: (prefix, kind = "session") => {
+				if (this.#borrowed?.closed) return () => {};
+				// A narrowed handle holds only the subtrees it lists, not other handles' siblings.
+				this.#scope.prefix(prefix);
+				const holds = this.#scope
+					.listed(prefix)
+					.toArray()
+					.map((member) => this.#state.addSnapshot(member.text as Path.Valid, kind));
+				return this.#hold(() => {
+					for (const release of holds) release();
+				});
+			},
 			get requests() {
 				if (thisProducer.#scope === Scope.all) return thisProducer.#state.requests;
 				thisProducer.#requests ??= new Derived([thisProducer.#state.requests], (requests) =>

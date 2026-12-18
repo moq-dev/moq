@@ -253,6 +253,8 @@ export class Connection implements Session {
 			consume: (path) => this.#subscriber.consume(path),
 			// SOLICIT only governs unsolicited advertisements.
 			exclusive: true,
+			// No message ends the peer's routes before its close.
+			onPeerLeaving: () => () => {},
 			leave: () => {
 				if (this.#phase.kind !== "open") return;
 				this.#phase = { kind: "leaving" };

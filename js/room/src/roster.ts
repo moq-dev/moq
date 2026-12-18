@@ -1,17 +1,25 @@
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Readonlys, Signal } from "@moq/signals";
-import { aliases, reconcile } from "./flow.ts";
+import { type Alias, aliases, confirm, reconcile } from "./flow.ts";
 import { type Kind, parse } from "./path.ts";
 import type { RemoteInput } from "./remote.ts";
 import type { RoomInput, RoomProps } from "./room.ts";
 
 class Slot {
-	#aliases: Moq.Path.Valid[] = [];
+	#aliases: Alias<Moq.Path.Valid>[] = [];
 	readonly path = new Signal<Moq.Path.Valid | undefined>(undefined);
 
-	update(event: Moq.Announce.Event) {
-		this.#aliases = aliases(this.#aliases, event.prefix, event.kind === "present");
-		this.path.set(this.#aliases[0]);
+	update(event: Moq.Announce.Event, synced: boolean) {
+		this.#set(aliases(this.#aliases, event.prefix, event.kind === "present", synced));
+	}
+
+	confirm() {
+		this.#set(confirm(this.#aliases));
+	}
+
+	#set(next: Alias<Moq.Path.Valid>[]) {
+		this.#aliases = next;
+		this.path.set(next[0]?.path);
 	}
 }
 
@@ -33,7 +41,9 @@ export class Roster {
 	/**
 	 * Observe participants for joins and leaves. Each room-relative identity has
 	 * separate camera and screen signals with origin-relative paths. The first
-	 * announced alias stays selected until withdrawn.
+	 * announced alias stays selected until withdrawn. A reconnect withdraws nothing listed
+	 * before it that the new connection still announces, on versions that report an
+	 * initial set.
 	 */
 	readonly out: {
 		/** Each remote participant by room-relative identity, with its camera and screen broadcast paths. */
@@ -63,6 +73,11 @@ export class Roster {
 				local = next;
 				if (previous) this.#reconcile(previous, next);
 				if (next) this.#reconcile(next, next);
+			});
+			// A reconnect retracts every path until its initial set lands: keep the aliases live
+			// before then, and drop only those it never confirmed.
+			effect.watch(announced.synced, (synced) => {
+				if (synced) this.#confirm(local);
 			});
 			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
 			effect.cleanup(() => {
@@ -96,10 +111,22 @@ export class Roster {
 				slots = { camera: new Slot(), screen: new Slot() };
 				this.#slots.set(parsed.identity, slots);
 			}
-			slots[parsed.kind].update(update);
-			if (!slots.camera.path.peek() && !slots.screen.path.peek()) this.#slots.delete(parsed.identity);
-			this.#reconcile(parsed.identity, local());
+			slots[parsed.kind].update(update, announced.synced.peek());
+			this.#settle(parsed.identity, slots, local());
 		}
+	}
+
+	#confirm(local: Moq.Path.Valid | undefined) {
+		for (const [identity, slots] of [...this.#slots]) {
+			slots.camera.confirm();
+			slots.screen.confirm();
+			this.#settle(identity, slots, local);
+		}
+	}
+
+	#settle(identity: Moq.Path.Valid, slots: Slots, local: Moq.Path.Valid | undefined) {
+		if (!slots.camera.path.peek() && !slots.screen.path.peek()) this.#slots.delete(identity);
+		this.#reconcile(identity, local);
 	}
 
 	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {

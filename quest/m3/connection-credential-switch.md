@@ -51,9 +51,8 @@ refuses.
 - Verify from a second client that the broadcast stays announced through the
   handover.
 
-Related: [room participants survive your own connection
-blip](/quest/0.22.0/room-keep-through-blip.md) keeps remotes on screen through a
-blip, but not your own broadcast as others see it.
+Remotes already stay on screen through your own connection blip (`js/room`),
+but not your own broadcast as others see it.
 [Rust tokens carry the credential in the URL](/quest/m4/tokens-url-auth.md) is
 the Rust side of replacing a credential on redial.
 

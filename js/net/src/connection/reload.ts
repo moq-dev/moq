@@ -1,5 +1,5 @@
 import { Duration, type Instant, now, sleep } from "@moq/clock";
-import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import { Derived, type Dispose, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
 import { ended, revision } from "../auth_session.ts";
@@ -29,6 +29,9 @@ import type { Opened } from "./session.ts";
 import { estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
+
+// The serving session's peer finished its Announce Stream while the session stays up.
+const Finished = Symbol("finished announcing");
 
 /**
  * The wait before a session on the WebSocket fallback first probes WebTransport, before jitter.
@@ -389,6 +392,9 @@ export class Reload {
 
 	// Sessions this loop ended that are still draining, each until its close settles.
 	#ending = new Map<Opened, Promise<void>>();
+	// Sessions whose peer finished announcing, still delivering what they owe until they close.
+	// Not in #ending: only the loop's close ends one gracefully, moving it there.
+	#lingering = new Set<Opened>();
 
 	// The current run of migrations. A redirect back to an endpoint that already sent us away is
 	// a loop, however healthy each session looked. Reset when a session ends without a GOAWAY,
@@ -466,15 +472,34 @@ export class Reload {
 		if (props?.consume) {
 			const consume = wireOf(props.consume);
 			let hold = this.enabled.peek() ? consume.snapshot(Path.empty(), "offline") : undefined;
+			// A serving session whose peer leaves retracts its routes before it closes, as a server
+			// closing a lite-07 session resets its Announce Stream first: that says nothing of
+			// whether their origin ended them, so hold from the departure until another session
+			// serves or the loop stops.
+			let departed: { from: Opened; release: Dispose } | undefined;
 			this.#signals.run((effect) => {
-				if (effect.get(this.enabled) && !effect.get(this.established)) {
+				const serving = effect.get(this.established);
+				if (effect.get(this.enabled) && !serving) {
 					hold ??= consume.snapshot(Path.empty(), "offline");
 				} else {
 					hold?.();
 					hold = undefined;
 				}
+				// After the hold above, so the listings never sync between the two.
+				if (departed && departed.from !== serving) {
+					departed.release();
+					departed = undefined;
+				}
+				if (!serving) return;
+				const unleave = wireOf(serving).onPeerLeaving(() => {
+					departed ??= { from: serving, release: consume.snapshot(Path.empty(), "offline") };
+				});
+				effect.cleanup(unleave);
 			});
-			this.#signals.cleanup(() => hold?.());
+			this.#signals.cleanup(() => {
+				hold?.();
+				departed?.release();
+			});
 		}
 
 		this.error = this.#error;
@@ -514,6 +539,7 @@ export class Reload {
 				if (!effect.get(this.#suspended)) return;
 				for (const connection of this.#ending.keys()) connection.abort();
 				this.#ending.clear();
+				this.#abortLingering();
 			});
 		}
 
@@ -581,6 +607,9 @@ export class Reload {
 		effect.get(this.#tick);
 
 		const href = effect.get(this.enabled) ? effect.get(this.#url) : undefined;
+		// What a lingering session still owes went to the relay the configured URL named. Once the
+		// URL changes or goes, nothing should reach that relay, such as a broadcast started after.
+		if (!href || href !== this.#sequence?.href) this.#abortLingering();
 		if (!href) {
 			this.#resetSequence(undefined);
 			this.#redirect.set(undefined);
@@ -735,30 +764,48 @@ export class Reload {
 
 					// A cancelled effect resolves undefined, so the sentinel tells the session
 					// closing (null for clean, an Error otherwise) apart from this run being
-					// torn down. Anything else is the peer's GOAWAY, or WebTransport reachable
-					// again under a session on the WebSocket fallback.
+					// torn down. Anything else is the peer's GOAWAY, its finished Announce Stream,
+					// or WebTransport reachable again under a session on the WebSocket fallback.
 					const probing = new AbortController();
 					const probe = this.#probe(connection, dialing, probing.signal);
+					// A peer that finishes its Announce Stream while the session stays up has nothing
+					// more to announce on it: the loop retries as for any close, and the departure
+					// hold keeps the consume origin's listings unsynced until a replacement serves.
+					const finished = Promise.withResolvers<typeof Finished>();
+					const unleave = wireOf(connection).onPeerLeaving((clean) => {
+						if (clean) finished.resolve(Finished);
+					});
 					const first = await effect
-						.race([connection.closed, connection.draining, probe])
-						.finally(() => probing.abort());
-					// The peer's GOAWAY wins over a probe that got through in the same turn, so its
-					// redirect is never lost.
+						.race([connection.closed, connection.draining, probe, finished.promise])
+						.finally(() => {
+							probing.abort();
+							unleave();
+						});
+					// The peer's GOAWAY wins over a probe that got through, or an Announce Stream it
+					// finished, in the same turn, so its redirect is never lost.
 					const drain = connection.draining.peek();
-					const raced = first instanceof Reached && drain !== undefined ? drain : first;
+					const raced =
+						(first instanceof Reached || first === Finished) && drain !== undefined ? drain : first;
 					// A probe the race did not take still holds an open WebTransport session.
 					void probe.then((left) => {
 						if (left !== raced) left.transport.close();
 					});
 					if (raced === undefined) return;
-					// Leaving the fallback is a GOAWAY of our own: the session drains as the
-					// predecessor while the replacement finishes its handshake over the probe.
+					let ended: Goaway | Error | null;
 					if (raced instanceof Reached) {
+						// Leaving the fallback is a GOAWAY of our own: the session drains as the
+						// predecessor while the replacement finishes its handshake over the probe.
 						console.info("WebTransport reachable again; leaving the WebSocket fallback");
 						wireOf(connection).leave();
 						reached = raced;
+						ended = { uri: "" };
+					} else if (raced === Finished) {
+						console.info("peer finished announcing; reconnecting");
+						this.#linger(connection);
+						ended = null;
+					} else {
+						ended = raced;
 					}
-					const ended = raced instanceof Reached ? { uri: "" } : raced;
 					this.#settle(href, connection, connected);
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
@@ -1032,6 +1079,29 @@ export class Reload {
 		void ending.then(() => this.#ending.delete(connection));
 	}
 
+	/**
+	 * Stop serving `connection`, whose peer finished announcing while it stays up, but let it
+	 * deliver what it still owes: a publisher closing gracefully finishes its Announce Stream
+	 * before its last groups. Our GOAWAY frees the auth handle to back the replacement. The
+	 * session ends once the peer closes it, at the handover cap, when the configured URL changes
+	 * or goes, or with the loop, which closes it gracefully.
+	 */
+	#linger(connection: Opened): void {
+		wireOf(connection).leave();
+		this.#lingering.add(connection);
+		const disarm = after(handover(this.#goaway.handover), () => connection.abort());
+		void Promise.resolve(connection.closed).then(() => {
+			disarm();
+			this.#lingering.delete(connection);
+		});
+	}
+
+	/** Abort every lingering session, for a relay the loop no longer targets or a page going away. */
+	#abortLingering(): void {
+		for (const connection of this.#lingering) connection.abort();
+		this.#lingering.clear();
+	}
+
 	/** Serve `connection`, or nothing. */
 	#serve(connection: Opened | undefined): void {
 		this.established.set(connection);
@@ -1238,6 +1308,8 @@ export class Reload {
 	close(abort?: Error) {
 		this.#signals.close();
 		this.#endDraining();
+		for (const connection of this.#lingering) this.#end(connection);
+		this.#lingering.clear();
 		// No session will present the tokens again, so they end with the loop, once the sessions
 		// still draining no longer need their grants or a page hide to cut them short.
 		const err = abort ?? new Error("connection closed");

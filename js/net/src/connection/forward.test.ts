@@ -79,6 +79,7 @@ class FakeSession {
 			consume: (path, identity) => this.consume(path, identity),
 			exclusive,
 			leave: () => {},
+			onPeerLeaving: () => () => {},
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {

@@ -175,6 +175,10 @@ export class Connection implements Session {
 	#setupSeen = false;
 	// Lite-07: the peer opened its one Announce Stream.
 	#announceSeen = false;
+	// Lite-07: told once the peer leaves its Announce Stream, before its routes end, and whether
+	// it finished the stream cleanly.
+	#onPeerLeaving = new Set<(finished: boolean) => void>();
+	#peerLeft: { finished: boolean } | undefined;
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
 
@@ -286,7 +290,7 @@ export class Connection implements Session {
 		if (hasRoutes(version)) {
 			void AnnounceStream.of(quic, version).broken.then((err) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
-				if (peerEnded(quic, err)) return this.#subscriber.announceFinished();
+				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
 				this.#fail(error(err));
@@ -332,6 +336,14 @@ export class Connection implements Session {
 			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
 			leave: () => this.#leave(),
+			onPeerLeaving: (fn) => {
+				if (this.#peerLeft) {
+					fn(this.#peerLeft.finished);
+					return () => {};
+				}
+				this.#onPeerLeaving.add(fn);
+				return () => this.#onPeerLeaving.delete(fn);
+			},
 			auth: this.#auth,
 		});
 
@@ -677,6 +689,7 @@ export class Connection implements Session {
 	// The peer leaves by finishing the stream, or, on native WebTransport, resetting it with no
 	// code of its own.
 	async #runAnnounce(stream: Reader) {
+		let finished = true;
 		for (;;) {
 			const pause = announceBudget.poll();
 			if (pause !== undefined) await pause;
@@ -690,7 +703,10 @@ export class Connection implements Session {
 				// application's 0. Any other reset, a message cut short, or one that does not decode
 				// lost what the peer said.
 				if (this.#transportClosed || this.#phase.kind === "closed") throw err;
-				if (peerEnded(this.#quic, err)) break;
+				if (peerEnded(this.#quic, err)) {
+					finished = false;
+					break;
+				}
 				throw new ProtocolViolation("Announce Stream broke", { cause: err });
 			}
 			if (!msg) break;
@@ -701,6 +717,15 @@ export class Connection implements Session {
 			if (msg.status === "request") this.#publisher.request(msg.more, msg.remove, msg.add);
 		}
 		// The peer is leaving: its routes end, and what it asked for is still answered.
+		this.#announceFinished(finished);
+	}
+
+	#announceFinished(finished: boolean): void {
+		if (!this.#peerLeft) {
+			this.#peerLeft = { finished };
+			for (const fn of this.#onPeerLeaving) fn(finished);
+			this.#onPeerLeaving.clear();
+		}
 		this.#subscriber.announceFinished();
 	}
 
