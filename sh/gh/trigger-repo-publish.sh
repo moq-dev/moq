@@ -20,6 +20,9 @@ set -euo pipefail
 
 TAG="${TAG:?TAG must be set}"
 
+echo "Dispatching release-brew.yml on $TAG..."
+gh workflow run release-brew.yml --ref "$TAG"
+
 echo "Dispatching apt-repo.yml on release for tag $TAG..."
 gh workflow run apt-repo.yml --ref release -f "tag=$TAG"
 
