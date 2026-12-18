@@ -8,6 +8,9 @@ use moq_net::{Timestamp, broadcast, frame::Frame, track};
 use moq_transcode::{AudioRung, Config, Transcoder};
 
 const AAC: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/aac-44100-stereo.mp4");
+/// 5.1 tones, one per speaker: FL 400 Hz, FR 700, FC 1000, LFE 80, SL 1300, and SR 1600.
+const AC3: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/ac3-surround.ts");
+const EAC3: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/eac3-surround.ts");
 
 fn config() -> Config {
 	let mut config = Config::default();
@@ -121,6 +124,72 @@ async fn audio_only_aac_to_opus() {
 				};
 				assert!(power(hz) > power(2800.0));
 			}
+		}
+		assert!(output.active.try_next().is_none());
+	}
+}
+
+/// Power of `hz` in `channel` of interleaved stereo, over 2400 frames from `start`.
+fn power(samples: &[f32], channel: usize, start: usize, hz: f32) -> f32 {
+	let (mut re, mut im) = (0.0, 0.0);
+	for n in 0..2400 {
+		let (sin, cos) = (std::f32::consts::TAU * hz * n as f32 / 48_000.0).sin_cos();
+		let sample = samples[(start + n) * 2 + channel];
+		re += sample * cos;
+		im += sample * sin;
+	}
+	re * re + im * im
+}
+
+/// Broadcast 5.1 AC-3 and E-AC-3 from MPEG-TS transcode to stereo Opus on every host,
+/// each side keeping its own speakers' tones.
+#[tokio::test(start_paused = true)]
+async fn audio_only_dolby_to_opus() {
+	for (ts, codec) in [(AC3, AudioCodec::Ac3), (EAC3, AudioCodec::Ec3)] {
+		let mut input = broadcast::Info::new().produce();
+		let source = input.consume();
+		let catalog = moq_mux::catalog::Producer::new(&mut input, Default::default()).unwrap();
+		let mut import = moq_mux::container::ts::Import::new(input, catalog.reserve());
+		// Start listening in the first group. A late live join deliberately skips history.
+		let split = 188 * 34;
+		import.decode_at(&ts[..split], None).unwrap();
+		let mut output = Output::new(source, config());
+		let audio = output.audio().await;
+		let (name, entry) = audio.enabled().next().unwrap();
+		assert_eq!(entry.codec, AudioCodec::Opus, "{codec}");
+		assert_eq!((entry.sample_rate, entry.channel_count), (48_000, 2), "{codec}");
+		let mut options = decode::Options::default();
+		options.delay.max = None;
+		let mut playback = decode::Consumer::new(&output.broadcast, entry, name, options)
+			.await
+			.unwrap();
+		let mut samples = Vec::new();
+		let first = playback.read().await.unwrap().unwrap();
+		let decode::Read::Frame(first) = first else { panic!() };
+		samples.extend_from_slice(&moq_audio::Format::F32.as_interleaved_f32(&first.data, 2).unwrap());
+		import.decode_at(&ts[split..], None).unwrap();
+		let _held = import.finish().unwrap();
+		while let Some(event) = playback.read().await.unwrap() {
+			match event {
+				decode::Read::Frame(frame) => {
+					samples.extend_from_slice(&moq_audio::Format::F32.as_interleaved_f32(&frame.data, 2).unwrap())
+				}
+				decode::Read::End { .. } => {}
+				other => panic!("{codec}: unexpected audio event: {other:?}"),
+			}
+		}
+		// Seven 1536-frame syncframes.
+		assert_eq!(samples.len() / 2, 7 * 1536, "{codec}");
+		// Left takes FL and SL, right FR and SR, each at least 20 dB over the other side.
+		for (left, right) in [(400.0, 700.0), (1300.0, 1600.0)] {
+			assert!(
+				power(&samples, 0, 4800, left) > 100.0 * power(&samples, 1, 4800, left),
+				"{codec}"
+			);
+			assert!(
+				power(&samples, 1, 4800, right) > 100.0 * power(&samples, 0, 4800, right),
+				"{codec}"
+			);
 		}
 		assert!(output.active.try_next().is_none());
 	}

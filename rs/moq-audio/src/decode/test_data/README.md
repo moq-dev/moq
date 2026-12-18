@@ -2,12 +2,13 @@
 
 These short encoded inputs and little-endian interleaved `f32` references exercise
 AAC-LC mono/stereo at 44.1/48 kHz, Opus pre-skip, real speech, stepped frequencies,
-and family-one 5.1 channel order, plus what only a platform decoder opens: HE-AAC
-v1 and v2 signaled explicitly, backward-compatibly, and only in band, AAC-LC 5.1
-with a distinct tone per speaker, 5.1 AC-3 and E-AC-3, MP3, and FLAC. Tests compare
+family-one 5.1 channel order, and 5.1 AC-3 and E-AC-3 with a distinct tone per
+speaker, plus what only a platform decoder opens: HE-AAC v1 and v2 signaled
+explicitly, backward-compatibly, and only in band, AAC-LC 5.1 with a distinct tone
+per speaker, MP3, and FLAC. Tests compare
 every sample and the exact sample count against FFmpeg's independent native
 decoders. Tests need no FFmpeg installation or network. Every compiled backend
-participates: Symphonia AAC and the Rust libopus port everywhere, AudioToolbox on
+participates: Symphonia AAC, oxideav AC-3 and E-AC-3, and the Rust libopus port everywhere, AudioToolbox on
 macOS and iOS for every vector but Opus, and Media Foundation on Windows for the
 HE-AAC its config signals and the 5.1 AAC-LC, leaving mono and stereo AAC-LC (and
 HE-AAC signaled only in band, whose core it plays) to Symphonia. Each vector names
@@ -90,6 +91,10 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | Opus 5.1 tones | 8.162e-5 | 2.347e-3 | 2^-13 | 2^-8 |
 | Media Foundation AAC-LC (speech, tones, 5.1) | 1.336e-3 | 1.086e-2 | 2^-9 | 2^-6 |
 | Media Foundation HE-AAC v1 and v2 | 2.687e-6 | 3.464e-5 | 2^-18 | 2^-14 |
+| oxideav AC-3 and E-AC-3 5.1 tones | 6.311e-5 | 6.184e-4 | 2^-13 | 2^-10 |
+
+oxideav is an independent A/52 implementation. It is sample-aligned with FFmpeg
+from the first frame, and its error is the size of AudioToolbox's, below.
 
 Media Foundation rows were measured on Windows 11 (x86-64), its AAC-LC row
 before mono and stereo AAC-LC moved to Symphonia alone. Its AAC-LC output

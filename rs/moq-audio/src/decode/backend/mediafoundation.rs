@@ -7,7 +7,7 @@
 //! less error and no held packet, and never loads `mfplat.dll`. AC-3 and E-AC-3 go
 //! through whatever Dolby decoder the host registers: Windows 11 registers one that
 //! only passes the bitstream through, which offers no PCM output, so it refuses
-//! the track at open and the codec has no decoder there.
+//! the track at open and oxideav decodes it in software.
 //!
 //! MP3 and FLAC are not tried: the inbox MP3 decoder merges the first two packets'
 //! output and drops the decoder delay, and the inbox FLAC decoder blocks in

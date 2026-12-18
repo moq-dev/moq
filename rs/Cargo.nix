@@ -18229,6 +18229,14 @@ rec {
             ];
           }
           {
+            name = "oxideav-ac3";
+            packageId = "oxideav-ac3";
+          }
+          {
+            name = "oxideav-core";
+            packageId = "oxideav-core";
+          }
+          {
             name = "pipewire";
             packageId = "pipewire";
             optional = true;
@@ -40190,6 +40198,50 @@ rec {
           "std"
           "variable-fonts"
         ];
+      };
+      "oxideav-ac3" = rec {
+        crateName = "oxideav-ac3";
+        version = "0.0.13";
+        edition = "2024";
+        sha256 = "1l56y5qmffbldkj2dfrh0jph7gnkdfgdcv0ny4s1kvj4kcc9p6zf";
+        libName = "oxideav_ac3";
+        authors = [
+          "Mark Karpeles"
+        ];
+        dependencies = [
+          {
+            name = "oxideav-core";
+            packageId = "oxideav-core";
+          }
+        ];
+
+      };
+      "oxideav-core" = rec {
+        crateName = "oxideav-core";
+        version = "0.1.44";
+        edition = "2024";
+        sha256 = "1nhh9h7833m5gsgwfns7fxxdk9ykcjplrq60mkw2pf3mgaaadcn7";
+        libName = "oxideav_core";
+        authors = [
+          "Mark Karpeles"
+        ];
+        dependencies = [
+          {
+            name = "bytemuck";
+            packageId = "bytemuck";
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "default" ];
       };
       "parking" = rec {
         crateName = "parking";

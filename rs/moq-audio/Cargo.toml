@@ -105,6 +105,12 @@ moq-net = { workspace = true }
 # on recorded noise, behind sonora's statistical suppressor. Without the
 # default `bin`/`dasp` features, which only serve its command line tool.
 nnnoiseless = { version = "0.5.2", default-features = false }
+# Pure-Rust AC-3 and E-AC-3 decoder written from ATSC A/52 (MIT), the software
+# tier for broadcast Dolby audio on hosts without a platform decoder (Linux, and
+# Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
+# packet, and frame types it is driven with.
+oxideav-ac3 = "0.0.13"
+oxideav-core = "0.1.44"
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.
