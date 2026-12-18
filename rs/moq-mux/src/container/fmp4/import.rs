@@ -551,7 +551,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// bounded: a `moov` or `moof` body larger than 2 MiB, or a text sample larger than the
 	/// transport's 32 MiB frame bound, is
 	/// refused before it is held. A fragment's final text sample with no duration is held until
-	/// its track's next fragment ends it, so it is refused above 128 KiB. A `moof` declaring more than 131,072 samples, or more than its
+	/// its track's next fragment ends it, so it is refused above 128 KiB. An unwrapped AV1 sync
+	/// sample holds back at most its first 64 KiB to find where its sequence header goes; one whose
+	/// leading OBUs run longer publishes as it came. A `moof` declaring more than 131,072 samples, or more than its
 	/// size accepts, is refused before they are planned, and a `moov` declaring more than 256
 	/// tracks before any is created.
 	///
@@ -1804,7 +1806,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 }
 
-/// Open one sample's frame without retaining its payload in the importer.
 /// Open `pending`'s sample `index`, writing the bytes staging held back and any header it restores,
 /// and record that the track has published into `segment`.
 fn open_staged<E: crate::catalog::hang::CatalogExt>(
@@ -1835,6 +1836,7 @@ fn open_staged<E: crate::catalog::hang::CatalogExt>(
 	Ok(())
 }
 
+/// Open one sample's frame without retaining its payload in the importer.
 fn open_sample<E: crate::catalog::hang::CatalogExt>(
 	output: &mut Output<E>,
 	pending: &PendingTrack,
@@ -1905,8 +1907,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					.any(|run| !run.samples.is_empty())
 			}) {
 			// A sync sample still held to read its AV1 lead opens with the bytes that arrived, as
-			// it would have without the hold, so the group before it closes whole.
-			self.open_held()?;
+			// it would have without the hold, so the group before it closes whole. The input's
+			// truncation is the error to report either way.
+			if let Err(err) = self.open_held() {
+				tracing::warn!(%err, "could not open the AV1 sample held when input ended");
+			}
 			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
 		self.buffer = BytesMut::new();
@@ -2001,10 +2006,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			if track.kind == Kind::Video {
 				track.orphaned = true;
 			}
-			// What the gap carried is unknown, a new sequence header included, so restoration waits
-			// for a sample that carries one.
+			// What the gap carried is unknown, a new sequence header included, so restoration falls
+			// back to the av1C's until a sample carries one.
 			if let Some(av1) = &mut track.av1 {
-				av1.forget();
+				av1.reset();
 			}
 			media!(&mut track.output, producer => producer.cut(None)?, passthrough => passthrough.rejoin()?);
 		}

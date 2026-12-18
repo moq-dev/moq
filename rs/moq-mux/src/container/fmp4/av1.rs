@@ -3,8 +3,9 @@
 //! An fMP4 source may carry its sequence header only in `av1C`'s `configOBUs` and the first
 //! keyframe. Every group the import publishes is joined on its own, so each sync sample without a
 //! header gets the one held: the `av1C`'s, then the latest in band, since a new one starts a new
-//! coded sequence. A sync sample whose header cannot be read or held may start a new sequence, so
-//! it ends the held header's use until a later sample carries one again.
+//! coded sequence. When the latest in band can no longer be trusted (a sync sample whose header
+//! cannot be read or held, or a rejoin across a gap), the held header falls back to the `av1C`'s,
+//! the track's declared configuration, until a later sample carries one again.
 
 use bytes::{Bytes, BytesMut};
 
@@ -20,6 +21,9 @@ const MAX_RESTORED: usize = 32 * 1024 * 1024 - 1024;
 
 /// An AV1 track's held sequence header.
 pub(super) struct Av1 {
+	/// The `av1C`'s whole sequence header, the fallback when the one in band is unknown.
+	config: Option<Bytes>,
+	/// The header restored to sync samples that lack one.
 	held: Option<Bytes>,
 }
 
@@ -41,14 +45,16 @@ impl Staged {
 impl Av1 {
 	/// Hold the sequence header in an `av1C`'s `configOBUs`, if there is a whole one.
 	pub fn new(config_obus: &[u8]) -> Self {
+		let config = find_sequence_header(config_obus).filter(|header| whole(header));
 		Self {
-			held: find_sequence_header(config_obus).filter(|header| whole(header)),
+			held: config.clone(),
+			config,
 		}
 	}
 
-	/// Drop the held header, after a gap that may have carried a new one.
-	pub fn forget(&mut self) {
-		self.held = None;
+	/// Fall back to the `av1C`'s header, after a gap that may have carried a new one in band.
+	pub fn reset(&mut self) {
+		self.held = self.config.clone();
 	}
 
 	/// Hold `chunk` of a sync sample of `len` bytes behind the bytes `held` already has, until they
@@ -67,16 +73,19 @@ impl Av1 {
 				}
 				Lead::Carries(range) => {
 					let header = &held[range];
-					self.held = whole(header).then(|| Bytes::copy_from_slice(header));
+					match whole(header) {
+						true => self.held = Some(Bytes::copy_from_slice(header)),
+						false => self.reset(),
+					}
 					break None;
 				}
 				Lead::Lacks(at) => {
 					let fits = |header: &Bytes| len.checked_add(header.len()).is_some_and(|len| len <= MAX_RESTORED);
 					break self.held.clone().filter(fits).map(|header| (at, header));
 				}
-				// Whatever header this sample carries, the held one may no longer be current.
+				// Whatever header this sample carries, the one held from band may no longer be current.
 				Lead::Short(_) | Lead::Unreadable => {
-					self.held = None;
+					self.reset();
 					break None;
 				}
 			}
@@ -109,8 +118,8 @@ mod tests {
 		assert_eq!(Av1::new(&header[..header.len() - 1]).held, None);
 	}
 
-	/// A sync sample whose lead cannot be read ends the held header's use, and a sample that would
-	/// outgrow a frame with it publishes as it came.
+	/// A sync sample whose lead cannot be read ends the use of the header held from band, falling
+	/// back to the av1C's, and a sample that would outgrow a frame with it publishes as it came.
 	#[test]
 	fn a_header_is_added_only_while_current_and_fitting() {
 		let key = crate::codec::av1::fixtures::RESIZED_KEY;
@@ -121,12 +130,31 @@ mod tests {
 				.header
 		};
 
+		let modelled_key = crate::codec::av1::fixtures::MODELLED_KEY;
+		let modelled = &modelled_key[2..36];
 		let mut av1 = Av1::new(&key[2..15]);
 		assert!(stage(&mut av1, &headerless, MAX_RESTORED - 13).is_some());
 		assert!(stage(&mut av1, &headerless, MAX_RESTORED - 12).is_none());
+		assert!(stage(&mut av1, modelled_key, modelled_key.len()).is_none());
+		assert_eq!(
+			av1.held.as_deref(),
+			Some(modelled),
+			"a new header in band replaces the av1C's"
+		);
 		assert!(stage(&mut av1, &[0x80], 1).is_none());
-		assert!(stage(&mut av1, &headerless, headerless.len()).is_none());
-		assert!(stage(&mut av1, key, key.len()).is_none());
+		assert_eq!(
+			av1.held.as_deref(),
+			Some(&key[2..15]),
+			"an unreadable lead falls back to the av1C's"
+		);
 		assert!(stage(&mut av1, &headerless, headerless.len()).is_some());
+
+		let mut bare = Av1::new(&[]);
+		assert!(stage(&mut bare, key, key.len()).is_none());
+		assert!(stage(&mut bare, &[0x80], 1).is_none());
+		assert!(
+			stage(&mut bare, &headerless, headerless.len()).is_none(),
+			"no av1C header, nothing to fall back to"
+		);
 	}
 }

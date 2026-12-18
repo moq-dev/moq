@@ -5252,23 +5252,24 @@ async fn av1_published(
 	frames
 }
 
-/// A rejoin may skip a new sequence header, so the header held from before it is not restored to
-/// the keyframe after it.
+/// A rejoin may skip a new sequence header, so the one held from band is dropped and the keyframe
+/// after it gets the av1C's, as a source sending headers only there (NVENC) needs on every
+/// generation an HLS reader rejoins.
 #[tokio::test(start_paused = true)]
-async fn av1_a_rejoin_forgets_the_held_header() {
+async fn av1_a_rejoin_falls_back_to_the_av1c_header() {
 	let Av1Units {
 		delimiter,
-		headers: [header, _],
-		frames: [frame, _],
+		headers: [config, in_band],
+		frames: [frame, in_band_frame],
 	} = AV1_UNITS;
-	let keyed = [delimiter, header, frame].concat();
+	let keyed = [delimiter, in_band, in_band_frame].concat();
 	let headerless = [delimiter, frame].concat();
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut importer = super::Import::new(broadcast, catalog.reserve());
-	importer.decode(&av1_init(header)).unwrap();
+	importer.decode(&av1_init(config)).unwrap();
 	importer.decode(&payload_fragment(0, 3000, &[(0, 0, &keyed)])).unwrap();
 	importer.rejoin().unwrap();
 	importer
@@ -5277,7 +5278,10 @@ async fn av1_a_rejoin_forgets_the_held_header() {
 	let _finished = importer.finish().unwrap();
 
 	let frames = av1_published(av1_subscribe(&consumer, &catalog).await).await;
-	assert_eq!(frames, [(true, keyed.into()), (true, headerless.into())]);
+	assert_eq!(
+		frames,
+		[(true, keyed.into()), (true, [delimiter, config, frame].concat().into())]
+	);
 }
 
 /// Input that ends while a keyframe's leading OBUs are still held closes the group before it whole,
