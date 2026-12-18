@@ -1825,17 +1825,23 @@ fn a_concluded_tracks_group_ends_once_the_serving_route_refuses_the_rest() {
 		}
 		routes.conclude();
 		open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-		assert!(
-			fetched.read_frame().now_or_never().is_none(),
-			"dropped={dropped}: the fetch of the rest is unanswered"
-		);
+		if dropped {
+			assert!(matches!(
+				fetched.read_frame().now_or_never(),
+				Some(Err(Error::Stream(StreamError::NotFound)))
+			));
+		} else {
+			assert!(
+				fetched.read_frame().now_or_never().is_none(),
+				"dropped={dropped}: the fetch of the rest is unanswered"
+			);
+		}
 
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-		request.reject(Error::Stream(StreamError::Cancel));
-		let res = fetched.read_frame().now_or_never();
-		match dropped {
-			true => assert!(matches!(res, Some(Err(Error::Stream(StreamError::Cancel)))), "{res:?}"),
-			false => assert!(res.is_none(), "b's subscription may still deliver it: {res:?}"),
+		if !dropped {
+			let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+			request.reject(Error::Stream(StreamError::Cancel));
+			let res = fetched.read_frame().now_or_never();
+			assert!(res.is_none(), "b's subscription may still deliver it: {res:?}");
 		}
 	}
 }

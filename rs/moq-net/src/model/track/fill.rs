@@ -1418,7 +1418,8 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
-		self.inner.drop_groups(&owed, Error::Skipped, super::Hole::Skip);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::Skip), super::Hole::Skip);
 	}
 
 	/// Poll until no reader waits on this fill: it is withdrawn, so stop serving it.
@@ -2344,6 +2345,7 @@ impl GroupFill {
 	/// over it without recording a loss.
 	pub(crate) fn skip(self) {
 		let owed = self.inner.owed(self.key..self.key + 1);
-		self.inner.drop_groups(&owed, Error::Skipped, super::Hole::Skip);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::Skip), super::Hole::Skip);
 	}
 }

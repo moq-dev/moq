@@ -2461,6 +2461,13 @@ impl TrackState {
 			return Poll::Ready(Err(err.clone()));
 		}
 
+		// A stale verdict belongs to a previous read. A fetch can still refill that key.
+		match self.data.drops.map.get(&key) {
+			Some(Hole::Drop) => return Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
+			Some(Hole::Skip) => return Poll::Ready(Err(Error::Stream(StreamError::Skip))),
+			Some(Hole::Old { .. }) | None => {}
+		}
+
 		// Past the final key: the group can never exist.
 		if self.limit_key().is_some_and(|fin| key >= fin) {
 			return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));

@@ -3094,7 +3094,7 @@ export class Producer {
 	 *
 	 * While one is open, each run of misses queues a {@link FillGroups}, which readers missing the same
 	 * groups share; with none open, a miss is given up and {@link Consumer.fetchGroup} of an
-	 * uncached group fails with `NotFound`. A reader only asks for what its budget still wants,
+	 * uncached group fails with `NotFound` for a drop or `StreamCode.Skip` for a declared skip. A reader only asks for what its budget still wants,
 	 * so a reader at the live edge never asks. The track stays one track: answered groups land
 	 * in its cache, and every reader of it sees them.
 	 *
@@ -6935,6 +6935,9 @@ export class Subscriber {
 		if (!producer) return false;
 		if (this.#state.info.peek() === undefined && this.#state.closed.peek() === undefined) return "pending";
 		if (cachedHolds(producer, key) && !this.#expires(key)) return true;
+		// Let the receive path report a known drop or skip without opening another fill.
+		const hole = this.#state.drops.at(key);
+		if (hole && hole.reason !== "old") return true;
 		if (cached) return false;
 		// Joins a fill already bringing it, handler or not; asks a new one only while one is open.
 		const asked = fillsOf(producer).ask(key, key + 1n, this.#askerOf());
@@ -8559,7 +8562,7 @@ export class Subscriber {
 		}
 		// A recovery asks for just this key. Its own fill decides it, even if
 		// the subscription that lost the delivery still reports OLD to siblings.
-		if (this.#fetch === "recovery" && legacyDrop(drops.at(start), this.#state.producer)) {
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start), producer)) {
 			const own = dropAt(refused.peek(), start);
 			return own && this.#report(start, start + 1n, own);
 		}

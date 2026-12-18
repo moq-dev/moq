@@ -356,6 +356,7 @@ function refusedAs(err: Error): RequestCondition {
 			case StreamCode.GoingAway:
 				return "going_away";
 			case StreamCode.NotFound:
+			case StreamCode.Skip:
 			case StreamCode.Unroutable:
 				return "does_not_exist";
 		}

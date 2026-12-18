@@ -421,7 +421,7 @@ export class LegacyDrop extends StreamError {
 export function holeError(hole: Hole): Error {
 	switch (hole.reason) {
 		case "skip":
-			return new StreamError(StreamCode.NotFound, { message: "group never produced" });
+			return new StreamError(StreamCode.Skip, { message: "group was skipped" });
 		case "drop":
 			return new NotFound("group");
 		case "old":

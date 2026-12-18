@@ -50,3 +50,29 @@ fn ordered_span_yields() {
 		}
 	});
 }
+
+#[kio::test]
+async fn fetch_group_retry_given_up() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let track = broadcast.create_track("video", info).unwrap();
+	let requests = track.requests();
+	let source = GroupTrack {
+		broadcast: broadcast.consume(),
+		track: track.consume(),
+		timed: true,
+	};
+	let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), Bytes::from_static(b"x"));
+	let group = track.append_group(frame).unwrap();
+	let mut read = GroupRead::read(&source, source.track.fetch_group(0, None).await.unwrap());
+	group.abort();
+	let mut size = Size::default();
+	let mut poll = || read.poll_size(&kio::Waiter::noop(), &source.broadcast, &mut size);
+	assert!(poll().is_pending());
+	let _unanswered = requests.requested_fill().await.unwrap().unwrap();
+	requests.drop_groups(0..1).unwrap();
+	assert!(matches!(
+		poll(),
+		Poll::Ready(Ok(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))))
+	));
+}
