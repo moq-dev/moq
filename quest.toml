@@ -622,6 +622,12 @@ paths = [
 ]
 run = "python3 sh/rs/select.test.py"
 
+[tests.tooling-sort]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh"]
+run = "python3 sh/rs/sort.test.py"
+
 [tests.tooling-lock-seeds]
 tier = "pr"
 tags = ["tooling"]

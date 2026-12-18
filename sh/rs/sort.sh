@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# cargo sort over the workspace root and each crate but workspace-hack, one argument per
+# directory so paths with spaces survive. Extra arguments (such as --check) pass through.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+metadata=$(cargo metadata --locked --no-deps --format-version 1)
+# Windows reports manifest paths with backslashes, and its jq ends lines with CRLF.
+paths=$(jq --binary -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | sub("[/\\\\]Cargo\\.toml$"; "")' <<<"$metadata")
+mapfile -t dirs <<<"$paths"
+exec cargo sort "$@" --no-format . "${dirs[@]}"

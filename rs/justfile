@@ -55,7 +55,7 @@ fix *args:
     rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
     cargo shear --fix
     cargo hakari generate
-    cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
+    bash sh/rs/sort.sh
 
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
