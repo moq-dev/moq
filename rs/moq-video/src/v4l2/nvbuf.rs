@@ -12,7 +12,10 @@
 //! either and behaves as before wherever they are absent. The structs below mirror
 //! `nvbufsurface.h` and `nvbufsurftransform.h` from the JetPack 7 (L4T r39.2) Multimedia API;
 //! the assertions after each pin the sizes and offsets a compiler on an Orin reported for them.
+//! JetPack 6 (r36.4) declares every field read here at the same offset; some of its structs end
+//! sooner, so the padding JetPack 7 added reaches that library only as zeros it never reads.
 
+use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::mem::{offset_of, size_of};
@@ -56,6 +59,14 @@ const FLIP_NONE: c_int = 0;
 const INTER_NEAREST: c_int = 0;
 /// `NvBufSurfTransformInter_Default`, the VIC's own choice of filter for scaling.
 const INTER_DEFAULT: c_int = 6;
+/// `NvBufSurfTransformCompute_Default`, the VIC on a Jetson.
+const COMPUTE_DEFAULT: c_int = 0;
+/// `NvBufSurfTransformCompute_GPU`.
+const COMPUTE_GPU: c_int = 1;
+/// The newest L4T major release whose VIC is not exact in an unscaled copy (JetPack 6).
+const INEXACT_VIC_RELEASE: u32 = 36;
+/// Where L4T records its release, as `# R36 (release), REVISION: 4.3, ...`.
+const TEGRA_RELEASE: &str = "/etc/nv_tegra_release";
 
 /// `NvBufSurfacePlaneParams`.
 #[repr(C)]
@@ -219,8 +230,22 @@ type Destroy = unsafe extern "C" fn(*mut Surface) -> c_int;
 type Map = unsafe extern "C" fn(*mut Surface, c_int, c_int, c_int) -> c_int;
 type UnMap = unsafe extern "C" fn(*mut Surface, c_int, c_int) -> c_int;
 type SyncForCpu = unsafe extern "C" fn(*mut Surface, c_int, c_int) -> c_int;
+/// `NvBufSurfTransformConfigParams`. JetPack 6's ends at `cuda_stream`; the library reads no
+/// further than that, so the padding JetPack 7 added is only ever extra zeros there.
+#[repr(C)]
+struct ConfigParams {
+	compute_mode: c_int,
+	gpu_id: i32,
+	cuda_stream: *mut c_void,
+	_reserved: [*mut c_void; PADDING],
+}
+
+const _: () = assert!(size_of::<ConfigParams>() == 48);
+const _: () = assert!(offset_of!(ConfigParams, cuda_stream) == 8);
+
 type FromFd = unsafe extern "C" fn(c_int, *mut *mut c_void) -> c_int;
 type Transform = unsafe extern "C" fn(*mut Surface, *mut Surface, *mut TransformParams) -> c_int;
+type SetSessionParams = unsafe extern "C" fn(*mut ConfigParams) -> c_int;
 
 /// The entry points of `libnvbufsurface` and `libnvbufsurftransform`, kept alongside the
 /// libraries that back them.
@@ -232,6 +257,8 @@ pub(crate) struct Lib {
 	sync_for_cpu: SyncForCpu,
 	from_fd: FromFd,
 	transform: Transform,
+	/// Set only where unscaled copies go to the GPU: see [`Lib::choose_engine`].
+	set_session: Option<SetSessionParams>,
 	_transform_library: libloading::Library,
 	_surface_library: libloading::Library,
 }
@@ -247,6 +274,16 @@ pub(crate) fn lib() -> Option<&'static Lib> {
 		}
 	})
 	.as_ref()
+}
+
+/// Whether this is an L4T release whose VIC is not exact in an unscaled copy, read from
+/// [`TEGRA_RELEASE`]. Anything unreadable is taken as a newer release, which keeps the VIC.
+fn copies_on_gpu() -> bool {
+	let release = std::fs::read_to_string(TEGRA_RELEASE).ok().and_then(|text| {
+		let rest = text.strip_prefix("# R")?;
+		rest[..rest.find(|c: char| !c.is_ascii_digit())?].parse::<u32>().ok()
+	});
+	matches!(release, Some(major) if major <= INEXACT_VIC_RELEASE)
 }
 
 /// Open the first of `names` that loads.
@@ -272,6 +309,13 @@ impl Lib {
 				sync_for_cpu: *surface.get::<SyncForCpu>(b"NvBufSurfaceSyncForCpu\0")?,
 				from_fd: *surface.get::<FromFd>(b"NvBufSurfaceFromFd\0")?,
 				transform: *transform.get::<Transform>(b"NvBufSurfTransform\0")?,
+				set_session: match copies_on_gpu() {
+					true => transform
+						.get::<SetSessionParams>(b"NvBufSurfTransformSetSessionParams\0")
+						.ok()
+						.map(|f| *f),
+					false => None,
+				},
 				_transform_library: transform,
 				_surface_library: surface,
 			})
@@ -286,6 +330,45 @@ impl Lib {
 		match surface.is_null() {
 			true => Err(io::Error::other("NvBufSurfaceFromFd returned no surface")),
 			false => Ok(surface.cast()),
+		}
+	}
+
+	/// Point this thread's transforms at the engine for a copy that is `unscaled` or not.
+	///
+	/// The VIC, except for an unscaled copy on JetPack 6: there it rounds the chroma of a
+	/// block-linear surface it copies to pitch-linear (luma exact, chroma a mean of 1 to 3.5 off
+	/// the reference decode on R36.4.3, whatever the filter or flags), so a decoded picture would
+	/// not be the one in the stream. Its GPU path is exact, as JetPack 7's VIC is. The library
+	/// keeps the engine per thread, so the last choice made on each is remembered to skip the
+	/// call when it has not changed.
+	fn choose_engine(&self, unscaled: bool) {
+		let Some(set_session) = self.set_session else {
+			return;
+		};
+		thread_local! {
+			static ENGINE: Cell<Option<c_int>> = const { Cell::new(None) };
+		}
+		let mode = match unscaled {
+			true => COMPUTE_GPU,
+			false => COMPUTE_DEFAULT,
+		};
+		if ENGINE.get() == Some(mode) {
+			return;
+		}
+		let mut config = ConfigParams {
+			compute_mode: mode,
+			gpu_id: 0,
+			cuda_stream: ptr::null_mut(),
+			_reserved: [ptr::null_mut(); PADDING],
+		};
+		// SAFETY: a whole `NvBufSurfTransformConfigParams`, read during the call.
+		match check("NvBufSurfTransformSetSessionParams", unsafe {
+			set_session(&mut config)
+		}) {
+			Ok(()) => ENGINE.set(Some(mode)),
+			// The copy still happens on whichever engine the thread had, a little off in chroma
+			// at worst, which is better than no picture.
+			Err(err) => tracing::warn!(%err, mode, "could not choose the NvBufSurfTransform engine"),
 		}
 	}
 
@@ -308,6 +391,7 @@ impl Lib {
 			_reserved: [ptr::null_mut(); PADDING],
 		};
 		let (mut src_rect, mut dst_rect) = (rect(src), rect(dst));
+		self.choose_engine(src.size == dst.size);
 		let mut params = TransformParams {
 			transform_flag: TRANSFORM_FILTER | TRANSFORM_CROP_SRC | TRANSFORM_CROP_DST,
 			transform_flip: FLIP_NONE,

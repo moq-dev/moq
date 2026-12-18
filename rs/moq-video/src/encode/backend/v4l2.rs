@@ -515,6 +515,13 @@ impl Backend for V4l2 {
 		}
 
 		if cut {
+			// `libnvv4l2` applies the request to the next frame its engine picks up, not the next
+			// one queued: with a frame still waiting the key lands a frame early (seen on JetPack 6).
+			// Taking everything already queued first makes it this frame. A group boundary has
+			// just flushed anyway, so this waits on nothing there.
+			if self.device.jetson() && self.phase == Phase::Streaming {
+				self.wait_out()?;
+			}
 			// A button control: the value is ignored, the write is the request. It
 			// applies to the next frame queued, so it goes in ahead of this one, and
 			// before a raw buffer is taken so a refusal strands none. Open already
