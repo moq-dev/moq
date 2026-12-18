@@ -9,7 +9,7 @@
 //! The library is loaded at runtime, the way the NVDEC, NVENC and VA-API backends load theirs,
 //! so a build carries no `NEEDED libnvv4l2` and behaves as before wherever the library is absent.
 
-use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -89,10 +89,14 @@ impl Fd {
 	pub(super) fn open(lib: &'static Lib, path: &Path, flags: c_int) -> io::Result<Self> {
 		let path =
 			CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+		let before = loaded();
 		// SAFETY: a NUL-terminated path, and flags with no `O_CREAT`, so no mode is read.
 		match unsafe { (lib.open)(path.as_ptr(), flags) } {
 			-1 => Err(io::Error::last_os_error()),
-			fd => Ok(Self { lib, fd }),
+			fd => {
+				pin(&before);
+				Ok(Self { lib, fd })
+			}
 		}
 	}
 
@@ -114,6 +118,48 @@ impl Drop for Fd {
 	fn drop(&mut self) {
 		// SAFETY: this descriptor came from `v4l2_open` and is closed once, here.
 		unsafe { (self.lib.close)(self.fd) };
+	}
+}
+
+/// The shared objects the process has loaded, by the path each was loaded from.
+fn loaded() -> Vec<CString> {
+	unsafe extern "C" fn collect(info: *mut libc::dl_phdr_info, _size: usize, names: *mut c_void) -> c_int {
+		// SAFETY: `dl_iterate_phdr` passes a valid entry, and `names` is the vector below, which
+		// outlives the iteration.
+		unsafe {
+			let name = (*info).dlpi_name;
+			if !name.is_null() && *name != 0 {
+				(*names.cast::<Vec<CString>>()).push(CStr::from_ptr(name).to_owned());
+			}
+		}
+		0
+	}
+	let mut names = Vec::<CString>::new();
+	// SAFETY: the callback only reads each entry while the loader holds it, and the pointer it
+	// is handed is to `names`, live for the call.
+	unsafe { libc::dl_iterate_phdr(Some(collect), (&raw mut names).cast()) };
+	names
+}
+
+/// Keep every shared object loaded since `before` in the process for good.
+///
+/// `v4l2_open` loads `libnvv4l2`'s codec plugin, and with it libraries such as `libEGL` that
+/// register per-thread destructors, then `v4l2_close` unloads the plugin and everything only it
+/// held. On JetPack 6 that leaves the destructor pointing into unmapped code, and the next
+/// thread to exit that had touched it crashes. Pinned, they outlive every descriptor, as they
+/// would in a process that linked them.
+fn pin(before: &[CString]) {
+	for name in loaded() {
+		if before.contains(&name) {
+			continue;
+		}
+		// SAFETY: `RTLD_NOLOAD` only looks the object up, so no initializer runs; the handle it
+		// returns holds a reference that is deliberately never released, and `RTLD_NODELETE`
+		// keeps the object mapped even past that.
+		let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE) };
+		if handle.is_null() {
+			tracing::debug!(library = ?name, "could not pin a library libnvv4l2 loaded");
+		}
 	}
 }
 
