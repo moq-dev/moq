@@ -732,7 +732,7 @@ impl Publish {
 				grant,
 				audio,
 				gate,
-			} => crate::boxed(|| capture(broadcast, catalog, (video, grant), audio, gate, self.report)).await,
+			} => crate::boxed(|| capture(broadcast, catalog, (video, grant), audio, gate, self.report, stop)).await,
 		}
 	}
 }
@@ -747,6 +747,7 @@ async fn capture(
 	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
+	stop: CancellationToken,
 ) -> anyhow::Result<()> {
 	drop(gate);
 	let has_video = video.is_some();
@@ -759,13 +760,23 @@ async fn capture(
 	// subscribed and audio retains raw PCM until then.
 	// Built on the heap: see `crate::boxed`.
 	let mut video_fut = crate::boxed(|| {
+		let stop = stop.clone();
 		let broadcast = broadcast.clone();
 		let catalog = catalog.clone();
 		async move {
 			match video {
 				Some(options) => {
-					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
-					let run = crate::boxed(|| driver.run());
+					let (publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
+					let run = crate::boxed(|| async move {
+						let mut run = crate::boxed(|| driver.run());
+						tokio::select! {
+							result = &mut run => result,
+							() = stop.cancelled() => {
+								publication.finish();
+								run.await
+							}
+						}
+					});
 					let result = match grant {
 						#[cfg(all(target_os = "linux", feature = "pipewire"))]
 						Some(grant) => grant.keep(run).await,
@@ -781,7 +792,7 @@ async fn capture(
 	});
 	let mut audio_fut = crate::boxed(|| async move {
 		match audio {
-			Some(audio) => publish_audio(broadcast, catalog, audio).await,
+			Some(audio) => publish_audio(broadcast, catalog, audio, stop).await,
 			None => Ok(Ok(())),
 		}
 	});
@@ -836,22 +847,29 @@ async fn publish_audio(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
 	(config, encode, on_demand): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
+	stop: CancellationToken,
 ) -> anyhow::Result<anyhow::Result<()>> {
 	let mut reopen = Reopen::default();
 	let mut published = false;
 	let result = loop {
 		let mut live = None;
 		let attempt = async {
-			let capture = crate::boxed(|| moq_audio::capture::Producer::open(config.clone())).await?;
+			let open = crate::boxed(|| moq_audio::capture::Producer::open(config.clone()));
+			let Some(capture) = stop.run_until_cancelled(open).await else { return Ok(()) };
+			let capture = capture?;
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
 			options.encode = encode.clone();
 			options.on_demand = on_demand;
-			let (_publication, driver) =
+			let (publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
+				() = stop.cancelled() => {
+					publication.finish();
+					publish.await
+				}
 				result = capture.run() => {
 					// The capture's failure reaches the driver, which drops its track before the reopen.
 					let _ = publish.await;
@@ -870,7 +888,7 @@ async fn publish_audio(
 		match reopen.failed(live, kio::clock::Instant::now()) {
 			Some(wait) => {
 				tracing::warn!(error = %format_args!("{err:#}"), ?wait, "audio capture failed; reopening");
-				kio::clock::sleep(wait).await;
+				if stop.run_until_cancelled(kio::clock::sleep(wait)).await.is_none() { break Ok(()); }
 			}
 			None => break Err(err.context(format!("audio capture kept failing for {:?}", Reopen::BUDGET))),
 		}
