@@ -29,7 +29,3 @@ peer idle timeout aborts it.
   ([moq-dev/kodecs#354](https://github.com/moq-dev/kodecs/issues/354)), in a
   published release. Check: crates.io lists a `kodecs-srt` whose `Connection`
   exposes the close cause.
-
-## Required
-
-- [kodecs-srt 0.5](/quest/0.22.0/kodecs-srt-0-5.md) - moq-srt moves to the 0.5 line the close cause lands on

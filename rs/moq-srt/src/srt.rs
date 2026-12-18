@@ -40,8 +40,8 @@ const PACKET_QUEUE: usize = 1024;
 /// dropped and its caller retries.
 const REQUEST_QUEUE: usize = 64;
 
-/// How often the listener expires sessions and the caller repeats its handshake, as libsrt.
-const TICK: Duration = Duration::from_millis(100);
+/// How often the caller repeats its handshake, as libsrt.
+const HANDSHAKE_RETRY: Duration = Duration::from_millis(100);
 
 /// The largest UDP payload, so no datagram is ever truncated into a different packet.
 const MAX_DATAGRAM: usize = 65_535;
@@ -521,7 +521,6 @@ impl ListenerTask {
 	async fn run(mut self) {
 		let mut buffer = Vec::new();
 		let mut out = Vec::new();
-		let mut tick = Instant::now();
 		let mut input = Input::Timer;
 		// The local address the datagram in `input` arrived on, which every packet sent in
 		// answer to it leaves from.
@@ -608,6 +607,7 @@ impl ListenerTask {
 					if self.idle() {
 						break;
 					}
+					let deadline = self.listener.next_timer(self.clock.now());
 					input = tokio::select! {
 						biased;
 						// kodecs-srt applies no answer that outlived its handshake.
@@ -617,8 +617,7 @@ impl ListenerTask {
 							Input::AccessResponse(Some((response.session, response.answer)))
 						}
 						// Ahead of the socket, so sustained traffic can't starve it.
-						_ = clock::sleep_until(tick) => {
-							tick = Instant::now().saturating_add(TICK);
+						_ = clock::sleep_until(self.clock.to_kio(deadline)) => {
 							self.open.retain(|_, packets| !packets.is_closed());
 							local = None;
 							Input::Timer
@@ -706,11 +705,11 @@ async fn handshake(
 		let mut out = Vec::new();
 		let (mut induction, packet) = connect.start();
 		let _ = sender.send(&mut out, &packet, None).await;
-		let mut tick = Instant::now().saturating_add(TICK);
+		let mut tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 		let mut conclusion = loop {
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(TICK);
+					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 					let _ = sender.send(&mut out, &induction.retransmit(), None).await;
 				}
 				packet = receive(socket, ipv6, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
@@ -727,11 +726,11 @@ async fn handshake(
 				},
 			}
 		};
-		tick = Instant::now().saturating_add(TICK);
+		tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 		loop {
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(TICK);
+					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 					let _ = sender.send(&mut out, &conclusion.retransmit(clock.now()), None).await;
 				}
 				packet = receive(socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
