@@ -465,6 +465,19 @@ impl Publish {
 		self.handshake(import.passphrase.as_ref()).await?.serve(import).await
 	}
 
+	/// Accept a publish and finish it cleanly when `stop` resolves.
+	pub async fn accept_until<F: std::future::Future<Output = ()> + Send>(
+		self,
+		import: Import<'_>,
+		stop: F,
+	) -> Result<()> {
+		import.selection()?;
+		self.handshake(import.passphrase.as_ref())
+			.await?
+			.serve_until(import, stop)
+			.await
+	}
+
 	/// Reject the publish with a verdict the client can distinguish on the wire.
 	///
 	/// This hands the verdict to the listener, which sends it even if the [`Server`] has
@@ -503,6 +516,15 @@ impl Published {
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn serve(self, import: Import<'_>) -> Result<()> {
+		self.serve_until(import, std::future::pending()).await
+	}
+
+	/// Serve the publish until the peer disconnects or `stop` resolves.
+	pub async fn serve_until<F: std::future::Future<Output = ()> + Send>(
+		self,
+		import: Import<'_>,
+		stop: F,
+	) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -510,7 +532,7 @@ impl Published {
 		} = self;
 		let latency = socket.settings().recv_tsbpd_latency;
 		tracing::info!(%peer, path = %import.broadcast, ?latency, encrypted, "SRT publish accepted");
-		serve_publish(socket, import).await
+		serve_publish_until(socket, import, stop).await
 	}
 }
 
@@ -719,11 +741,19 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 ///
 /// A failed ingest, past its cap or with media that won't demux, aborts the connection rather
 /// than draining it, so a publisher that keeps sending can't hold the verdict back.
-pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
+pub(crate) async fn serve_publish(socket: Connection, import: Import<'_>) -> Result<()> {
+	serve_publish_until(socket, import, std::future::pending()).await
+}
+
+pub(crate) async fn serve_publish_until<F: std::future::Future<Output = ()> + Send>(
+	mut socket: Connection,
+	import: Import<'_>,
+	stop: F,
+) -> Result<()> {
 	let path = import.broadcast.clone();
 	let linger = import.ingest.linger;
 	settled(socket.statistics(), import.wire.clone(), async move {
-		let publisher = match ingest(&mut socket, import).await {
+		let publisher = match ingest(&mut socket, import, stop).await {
 			Ok(publisher) => publisher,
 			Err(err) => {
 				socket.abort();
@@ -741,7 +771,12 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 
 /// Demux what the publisher sends into `import` until it ends the connection, failing past
 /// the cap or on media that won't demux.
-async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
+async fn ingest<F: std::future::Future<Output = ()> + Send>(
+	socket: &mut Connection,
+	import: Import<'_>,
+	stop: F,
+) -> Result<crate::ts::Publisher> {
+	let mut stop = std::pin::pin!(stop);
 	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
 	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
@@ -754,6 +789,7 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 				meter.set(cap, Instant::now());
 				continue;
 			}
+			() = &mut stop => return Ok(publisher),
 			next = socket.recv() => next,
 		};
 		let Some((sent, bytes)) = next else {

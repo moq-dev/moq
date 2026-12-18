@@ -730,7 +730,15 @@ fn spawn_stages(
 						ingest.report = Some(reports);
 					}
 				}
-				if let Some(mut publish) = spawn_import(origin, import, name, identity.clone(), ingest, tasks)? {
+				if let Some(mut publish) = spawn_import(
+					origin,
+					import,
+					name,
+					identity.clone(),
+					ingest,
+					tasks,
+					recordings.finish.clone(),
+				)? {
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
@@ -844,6 +852,7 @@ fn spawn_import(
 	identity: moq_net::Identity,
 	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
+	stop: CancellationToken,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
@@ -892,7 +901,7 @@ fn spawn_import(
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
 					let name = require_broadcast(name, "import rtmp --listen")?;
-					tasks.spawn(rtmp::listen_import(target(name), addr));
+					tasks.spawn(rtmp::listen_import(target(name), addr, stop.clone()));
 				} else if let Some(url) = rtmp.connect {
 					tasks.spawn(rtmp::connect_import(target(name), url));
 				}
@@ -900,7 +909,7 @@ fn spawn_import(
 			ImportSource::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt));
+					tasks.spawn(srt::listen_import(target(name), addr, srt, stop.clone()));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
 					tasks.spawn(srt::connect_import(target(name), url, srt));
 				}

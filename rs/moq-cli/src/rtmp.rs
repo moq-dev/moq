@@ -65,35 +65,43 @@ impl ExportArgs {
 }
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).
-pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
+pub async fn listen_import(target: ImportTarget, addr: SocketAddr, stop: CancellationToken) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr).await?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
+	let mut sessions = tokio::task::JoinSet::new();
 
 	loop {
-		match server.accept().await {
+		let request = tokio::select! {
+			() = stop.cancelled() => break,
+			request = server.accept() => request,
+		};
+		match request {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
-				tokio::spawn(async move {
+				let stop = stop.clone();
+				sessions.spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
-					if let Err(err) = publish.accept(import).await {
+					if let Err(err) = publish.accept_until(import, stop.cancelled_owned()).await {
 						tracing::warn!(%name, %err, "RTMP ingest ended with error");
 					}
 				});
 			}
 			Request::Play(play) => {
-				tokio::spawn(async move {
+				sessions.spawn(async move {
 					let _ = play.reject("this is an import listener; it does not serve plays").await;
 				});
 			}
 			_ => {}
 		}
 	}
+	while sessions.join_next().await.is_some() {}
+	Ok(())
 }
 
 /// Serve RTMP plays of `name` from the Origin; reject publishes (export).

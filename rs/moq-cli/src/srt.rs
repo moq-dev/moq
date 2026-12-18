@@ -137,7 +137,12 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 }
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
-pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
+pub async fn listen_import(
+	target: ImportTarget,
+	addr: SocketAddr,
+	args: ImportArgs,
+	stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
@@ -145,23 +150,29 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
-	while let Some(publish) = server.accept_publish(&name).await {
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(publish) = tokio::select! {
+		() = stop.cancelled() => None,
+		publish = server.accept_publish(&name) => publish,
+	} {
 		let origin = origin.clone();
 		let name = name.clone();
 		let ingest = ingest.clone();
 		let passphrase = args.endpoint.passphrase.clone();
-		tokio::spawn(async move {
+		let stop = stop.clone();
+		sessions.spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
 			import.program = program;
 			import.passphrase = passphrase;
 			import.passthrough = args.passthrough;
-			if let Err(err) = publish.accept(import).await {
+			if let Err(err) = publish.accept_until(import, stop.cancelled_owned()).await {
 				let err = suggest_program(err);
 				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
 			}
 		});
 	}
+	while sessions.join_next().await.is_some() {}
 
 	Ok(())
 }

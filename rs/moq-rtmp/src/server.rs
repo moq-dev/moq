@@ -620,6 +620,16 @@ impl<S: Stream> Publish<S> {
 			.await
 	}
 
+	/// Accept a publish and finish it cleanly when `stop` resolves.
+	pub async fn accept_until<F: std::future::Future<Output = ()> + Send>(
+		self,
+		import: Import<'_>,
+		stop: F,
+	) -> Result<()> {
+		self.ingest_until(import, None::<std::future::Ready<Result<Forward<Conn>>>>, stop)
+			.await
+	}
+
 	/// Accept the publish like [`accept`](Self::accept), and relay every message the
 	/// client publishes to the remote [`Forward`] as it arrives: audio, video, and AMF0 data
 	/// (`onMetaData`, cue points, captions), each with its payload and timestamp as sent,
@@ -676,9 +686,18 @@ impl<S: Stream> Publish<S> {
 	}
 
 	async fn ingest<R: Stream>(
+		self,
+		import: Import<'_>,
+		dial: Option<impl Future<Output = Result<Forward<R>>>>,
+	) -> Result<()> {
+		self.ingest_until(import, dial, std::future::pending()).await
+	}
+
+	async fn ingest_until<R: Stream, F: std::future::Future<Output = ()> + Send>(
 		mut self,
 		import: Import<'_>,
 		dial: Option<impl Future<Output = Result<Forward<R>>>>,
+		stop: F,
 	) -> Result<()> {
 		let Import {
 			publisher: origin,
@@ -744,6 +763,7 @@ impl<S: Stream> Publish<S> {
 			forward.as_mut(),
 			&early,
 			self.peer,
+			stop,
 		)
 		.await;
 
@@ -1739,7 +1759,9 @@ async fn pump<S: Stream, R: Stream>(
 	mut forward: Option<&mut Forward<R>>,
 	early: &[u8],
 	peer: SocketAddr,
+	stop: impl std::future::Future<Output = ()> + Send,
 ) -> anyhow::Result<End> {
+	let mut stop = std::pin::pin!(stop);
 	// What the client sent before its publish was accepted, handled as if read just now.
 	if !early.is_empty() {
 		let results = session
@@ -1828,6 +1850,7 @@ async fn pump<S: Stream, R: Stream>(
 		// Only the reads race, since they are cancel-safe; a write cut short would corrupt
 		// its peer's chunk stream.
 		let n = tokio::select! {
+			() = &mut stop => return Ok(End::Unpublished),
 			res = stream.read(&mut buffer) => Some(res?),
 			res = remote_read(forward.as_deref_mut()) => {
 				res?;
@@ -2191,7 +2214,8 @@ mod tests {
 				&mut publisher,
 				None::<&mut Forward<Conn>>,
 				&[],
-				"127.0.0.1:1935".parse().unwrap()
+				"127.0.0.1:1935".parse().unwrap(),
+				std::future::pending(),
 			)
 			.await
 			.is_err()
@@ -2322,6 +2346,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			std::future::pending(),
 		)
 		.await;
 		drop(publisher);
@@ -2357,6 +2382,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			std::future::pending(),
 		)
 		.await
 		.unwrap();
