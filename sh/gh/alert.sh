@@ -2,12 +2,14 @@
 #
 # Alerting for cron, release, and deployment failures.
 # Usage:
-#   alert.sh discord          Post the current workflow_run failure to Discord.
+#   alert.sh discord          Send the workflow failure to T3 or Discord.
 #   alert.sh issue            File a failed publishing run as a GitHub issue.
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
-#   DISCORD_WEBHOOK   Required. The #alerts channel webhook URL.
+#   ALERT_TOKEN       Optional bearer token for T3.
+#   RUN_REPO          Repository name (owner/repo).
+#   DISCORD_WEBHOOK   Required for fallback. The #alerts channel webhook URL.
 #   RUN_NAME          Workflow name (github.event.workflow_run.name).
 #   RUN_URL           Run html_url.
 #   RUN_CONCLUSION    failure / timed_out / cancelled.
@@ -35,7 +37,7 @@ ISSUE_LABEL=release-failure
 discord() {
     local t3_url="${ALERT_T3_URL:-https://kixel.quest/alerts}"
     if [[ -n "${ALERT_TOKEN:-}" ]]; then
-        local t3_payload
+        local t3_payload status
         t3_payload=$(jq --binary -cn \
             --arg repo "${RUN_REPO:-moq-dev/moq}" \
             --arg workflow "${RUN_NAME:-workflow}" \
@@ -58,12 +60,12 @@ discord() {
                 title: $title,
                 body: $body
             }')
-        if printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' "$t3_url" "$ALERT_TOKEN" |
-            curl -sS --fail-with-body -X POST \
-                --connect-timeout 5 --max-time 30 \
-                -H "Content-Type: application/json" \
-                -d "$t3_payload" \
-                -K -; then
+        # Read the header literally from stdin to keep the token out of argv.
+        if status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --connect-timeout 5 --max-time 30 \
+            -H "Content-Type: application/json" -H @- \
+            -d "$t3_payload" "$t3_url" <<<"Authorization: Bearer $ALERT_TOKEN") &&
+            [[ "$status" == 2?? ]]; then
             return 0
         fi
         echo "warning: t3-alerts delivery failed; falling back to Discord" >&2

@@ -1,11 +1,11 @@
 name: Alert
 
 # Posts cron, release, deployment, and post-land main check failures (Action
-# smoke, NVIDIA) to the Discord #alerts channel, and files each failed
+# smoke, NVIDIA) to T3 with Discord fallback, and files each failed
 # publishing run as a GitHub issue. Ordinary PR and queue CI stays on GitHub.
 #
 # Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
-# Integrations > Webhooks). Nothing else reads it.
+# Integrations > Webhooks). Set ALERT_TOKEN there to enable T3 delivery.
 
 on:
   # Reads only the run's metadata; it never checks out or runs the run's code.
@@ -105,7 +105,7 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      - name: Post to Discord
+      - name: Send workflow alert
         env:
           ALERT_TOKEN: ${{ secrets.ALERT_TOKEN }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
