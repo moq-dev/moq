@@ -61,7 +61,10 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		short_side: 120,
 		size: moq_video::Size::new(160, 120),
 		bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
+		codec: moq_video::encode::Codec::H264,
 		framerate: None,
+		cadence: crate::catalog::Cadence::All,
+		fallback: false,
 	};
 	let active = crate::active::Producer::default();
 	let rung = Rung {
@@ -80,6 +83,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		scale: hang::container::TIMESCALE,
 		media: Video {
 			rendition: active.rendition(&info),
+			anchor: Default::default(),
 			info,
 			config,
 			transcode: crate::Config {
@@ -1348,7 +1352,10 @@ async fn write_banks_the_frames_that_reached_the_group() {
 		short_side: 120,
 		size: moq_video::Size::new(160, 120),
 		bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
+		codec: moq_video::encode::Codec::H264,
 		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
+		cadence: crate::catalog::Cadence::All,
+		fallback: false,
 	};
 
 	let active = crate::active::Producer::default();

@@ -160,6 +160,8 @@ pub(crate) struct Video {
 	pub active: crate::active::Producer,
 	/// The handle this rung's output is counted on, the one a caller bills.
 	pub rendition: crate::active::Rendition,
+	/// Where a capped rung's frame grid is pinned, shared with every other session and fetch.
+	pub anchor: Anchor,
 }
 
 impl Rung {
@@ -199,13 +201,7 @@ impl Rung {
 		Result<moq_video::encode::Sink, Error>,
 		Option<tokio::sync::OwnedSemaphorePermit>,
 	) {
-		let framerate = self
-			.media
-			.info
-			.framerate
-			.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
-		let mut config = self.media.transcode.encoder(self.media.info.size, framerate);
-		config.bitrate = Some(self.media.info.bitrate);
+		let mut config = self.media.transcode.encoder(&self.media.info);
 		config.color = Some(color);
 		// Every source group boundary is a cut; the join is only a backstop
 		// against pathologically long source groups.
@@ -1021,7 +1017,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 
 impl Media for Video {
 	type Source = VideoConfig;
-	type Session = (Encoder, crate::active::Guard);
+	type Session = (Encoder, crate::active::Guard, Decimate);
 	const PRIORITY: i8 = hang::catalog::PRIORITY.video;
 
 	fn sessions(&self) -> Option<&crate::Sessions> {
@@ -1029,11 +1025,15 @@ impl Media for Video {
 	}
 
 	fn start(&self, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self::Session, Error> {
-		Ok((Encoder::new(permit), self.active.attach(&self.rendition)))
+		Ok((
+			Encoder::new(permit),
+			self.active.attach(&self.rendition),
+			Decimate::new(self.info.cadence, self.anchor.clone()),
+		))
 	}
 
 	async fn item(live: &mut Live<'_, Self>, item: Item<Arc<moq_video::Frame>>) -> Result<(), Error> {
-		let (encoder, active) = &mut live.session;
+		let (encoder, active, decimate) = &mut live.session;
 		match item {
 			Item::Group(start) => {
 				// Don't let a buffered picture from an abandoned group precede the new IDR.
@@ -1043,6 +1043,7 @@ impl Media for Video {
 					output.abort();
 				}
 				encoder.cut().await?;
+				decimate.restart();
 				// A fetch already serving this group wins. A fetch racing the first picture
 				// competes atomically with claim_drain below.
 				if !live.claims.has_group(start) {
@@ -1050,7 +1051,9 @@ impl Media for Video {
 				}
 			}
 			Item::Frame { frame, ready } if live.current.is_some() => {
-				encoder.encode_live(live.rung, frame, ready).await?;
+				if decimate.keep(frame.timestamp)? {
+					encoder.encode_live(live.rung, frame, ready).await?;
+				}
 				claim_drain(&mut live.current, live.producer, live.claims, active, encoder)?;
 			}
 			Item::End(end) if live.current.is_some() => {
@@ -1265,6 +1268,8 @@ struct Pipeline {
 	decoder: moq_video::decode::Sink,
 	encoder: Encoder,
 	rung: Rung,
+	/// Counts the one group this pipeline transcodes, as the live path counts each of its groups.
+	decimate: Decimate,
 }
 
 impl Pipeline {
@@ -1279,6 +1284,7 @@ impl Pipeline {
 			decoder,
 			encoder: Encoder::new(session),
 			rung: rung.clone(),
+			decimate: Decimate::new(rung.media.info.cadence, rung.media.anchor.clone()),
 		})
 	}
 
@@ -1307,9 +1313,102 @@ impl Pipeline {
 	/// Fetches produce billable frames, but have no live deadline.
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
-			self.encoder.encode(&self.rung, raw, None).await?;
+			if self.decimate.keep(raw.timestamp)? {
+				self.encoder.encode(&self.rung, raw, None).await?;
+			}
 		}
 		Ok(())
+	}
+}
+
+/// The source picture a capped rung places every group on its frame grid from, and its frame on
+/// that grid, pinned once by the first picture the rung decodes, live or fetched.
+///
+/// Each rung incarnation has its own, shared by its every live session, fetch, and later request,
+/// so they all keep the same pictures. A new source stream or rate mints a new incarnation. A timestamp truncated to the millisecond sits up to a
+/// millisecond off its frame, which could place a group whose frames fall halfway between grid
+/// lines either way. Measured from one pinned picture instead, every group lands on the frame it
+/// is, so the rate holds across groups.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Anchor(Arc<std::sync::OnceLock<Pin>>);
+
+#[derive(Clone, Copy, Debug)]
+struct Pin {
+	/// The pinned picture's timestamp, in nanoseconds.
+	at: i128,
+	/// Its frame on a grid anchored at zero, to the nearest.
+	frame: i128,
+}
+
+/// Which of a group's decoded pictures a rung encodes, by [`Cadence`]: each group's first,
+/// which opens the output group on an IDR, then every `divisor`-th picture counted from a grid
+/// line of the source frame grid.
+///
+/// The group's first picture is placed on the grid by its distance from the [`Anchor`]'s, so the
+/// rate holds across groups of any length that span the divisor. Off a grid line, it stands in
+/// for the next line's picture. A source whose timestamps jitter, or whose timeline jumps, by
+/// half a frame or more from the pinned picture's can still misplace a group, until its stream
+/// or rate changes.
+#[derive(Clone, Debug)]
+pub(crate) struct Decimate {
+	cadence: crate::catalog::Cadence,
+	anchor: Anchor,
+	placement: Placement,
+}
+
+/// Where a [`Decimate`] is in its group.
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+	/// Before the group's first picture.
+	Start,
+	/// Placed: how many pictures on the next kept one is.
+	Counting { until: u64 },
+}
+
+impl Decimate {
+	pub(crate) fn new(cadence: crate::catalog::Cadence, anchor: Anchor) -> Self {
+		Self {
+			cadence,
+			anchor,
+			placement: Placement::Start,
+		}
+	}
+
+	/// Count the next picture as its group's first.
+	pub(crate) fn restart(&mut self) {
+		self.placement = Placement::Start;
+	}
+
+	/// Whether to encode the group's next picture, presented at `timestamp`.
+	pub(crate) fn keep(&mut self, timestamp: moq_net::Timestamp) -> Result<bool, Error> {
+		let crate::catalog::Cadence::Divided { source, divisor } = self.cadence else {
+			return Ok(true);
+		};
+		let divisor = u64::from(divisor.get());
+		match &mut self.placement {
+			Placement::Counting { until } => {
+				*until -= 1;
+				if *until > 0 {
+					return Ok(false);
+				}
+				*until = divisor;
+				Ok(true)
+			}
+			Placement::Start => {
+				// Frames in nanoseconds are `numerator / (denominator * 1e9)` per nanosecond.
+				let per = i128::from(source.denominator()) * 1_000_000_000;
+				let nearest = |nanos: i128| (2 * nanos * i128::from(source.numerator()) + per).div_euclid(2 * per);
+				let at = i128::try_from(timestamp.as_nanos()?).map_err(|_| moq_net::TimeOverflow)?;
+				let pin = *self.anchor.0.get_or_init(|| Pin { at, frame: nearest(at) });
+				let frame = pin.frame + nearest(at - pin.at);
+				// Off a grid line, the first picture stands in for the next line's.
+				let past = frame.rem_euclid(i128::from(divisor)) as u64;
+				let next = if past == 0 { divisor } else { 2 * divisor - past };
+				self.placement = Placement::Counting { until: next };
+				// The group's first picture is kept wherever it falls.
+				Ok(true)
+			}
+		}
 	}
 }
 

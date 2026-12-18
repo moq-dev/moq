@@ -14,21 +14,9 @@
 //! replacement is published under a fresh name, because a name always means the
 //! same content (see [`catalog::Names`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use hang::catalog::{Reference, Video, VideoConfig};
-
-/// Picture identity for ladder follow: enabling, disabling, or re-ranking a rendition is not a
-/// source change.
-fn same_picture(a: &VideoConfig, b: &VideoConfig) -> bool {
-	let mut a = a.clone();
-	let mut b = b.clone();
-	a.enabled = true;
-	b.enabled = true;
-	a.preference = 0;
-	b.preference = 0;
-	a == b
-}
 
 use crate::catalog::{self, Names, Published};
 use crate::feed::{self, Feed};
@@ -50,11 +38,19 @@ pub(crate) enum VideoState {
 }
 
 impl VideoState {
-	pub(crate) async fn follow(&mut self, video: &Video) -> Result<Option<Move>, Error> {
+	pub(crate) async fn follow(&mut self, source: &moq_mux::catalog::hang::Catalog) -> Result<Option<Move>, Error> {
+		let context = catalog::Context::new(source);
 		match self {
-			Self::Serving(ladder) => Ok(ladder.follow(video).await),
-			Self::Waiting(decoders) => match catalog::choose_source(video, decoders).await {
-				Ok((name, rendition)) => Ok(Some(Move { name, rendition })),
+			Self::Serving(ladder) => {
+				ladder.observe(context);
+				Ok(ladder.follow(&source.video).await)
+			}
+			Self::Waiting(decoders) => match catalog::choose_source(&source.video, decoders).await {
+				Ok((name, rendition)) => Ok(Some(Move {
+					name,
+					rendition,
+					context,
+				})),
 				Err(Error::NoSource) => Ok(None),
 				Err(err) => Err(err),
 			},
@@ -80,6 +76,7 @@ impl VideoState {
 					next.name,
 					next.rendition,
 					scale,
+					next.context,
 				)
 				.await?;
 				*self = Self::Serving(Box::new(ladder));
@@ -140,6 +137,9 @@ pub(crate) struct Pipeline {
 	rungs: Vec<Published>,
 	/// The track names handed out so far, so a re-resolved rung never reuses one.
 	names: Names,
+	/// The source catalog around the rendition: the IDs the derivative passes it through under,
+	/// which no rung takes (none when it passes nothing through), and its group cadence.
+	context: catalog::Context,
 	/// The catalog entries probed so far, most recent last, so a rung shape seen
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
@@ -149,9 +149,6 @@ pub(crate) struct Pipeline {
 	/// always the newest task for it and a signal sent to one that already ended
 	/// goes nowhere.
 	serving: HashMap<String, tokio::sync::watch::Sender<bool>>,
-	/// Whether the ladder left out a rung whose probe failed, so a later snapshot of the
-	/// same picture tries it again: an encoder out of sessions refuses a size it takes later.
-	incomplete: bool,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
 }
@@ -167,6 +164,10 @@ impl Drop for Pipeline {
 impl Pipeline {
 	/// Resolve the ladder against the chosen source rendition, probing a catalog
 	/// entry per rung.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "crate-private; bundling the source's name, rendition, and context would rewrite every test call site"
+	)]
 	pub(crate) async fn new(
 		source: moq_net::broadcast::Consumer,
 		config: Config,
@@ -175,6 +176,7 @@ impl Pipeline {
 		name: String,
 		rendition: VideoConfig,
 		scale: moq_net::Timescale,
+		context: catalog::Context,
 	) -> Result<Self, Error> {
 		// One shared live decode for every rung of this source: N active rungs
 		// share one subscription and one decoder instead of N.
@@ -192,17 +194,18 @@ impl Pipeline {
 			feed,
 			rungs: Vec::new(),
 			names: Names::default(),
+			context: catalog::Context::default(),
 			probed: VecDeque::new(),
 			serving: HashMap::new(),
-			incomplete: false,
 			ending: rung::Retire::channel(),
 		};
+
+		ladder.observe(context);
 
 		// `resolve` takes the source it resolves against, since `follow` calls it
 		// with one the ladder has not adopted yet. Here it is the ladder's own.
 		let (name, rendition) = (ladder.name.clone(), ladder.rendition.clone());
-		let (rungs, complete) = ladder.resolve(&name, &rendition, &[]).await?;
-		ladder.incomplete = !complete;
+		let rungs = ladder.resolve(&name, &rendition, &[]).await?;
 		tracing::info!(source = %ladder.name, rungs = rungs.len(), "transcoding");
 		// Publish the ladder before any rung can be asked for, so a cursor holds
 		// every handle and can bill a pipeline too short to show up as an edge.
@@ -224,43 +227,53 @@ impl Pipeline {
 	/// out. Pass an empty slice when every rung is retiring regardless of shape,
 	/// since a name one of them was serving can never come back.
 	///
-	/// A rung whose probe fails is left out: the encoder refusing one geometry, such
-	/// as a sliver below a hardware encoder's minimum, says nothing about the rest.
-	/// Only a ladder whose every fresh probe failed is an error, since that is an
-	/// encoder that opens at no size, unless a pull reader needs the decode and the
-	/// ladder has no rung to keep: the ladder is then empty and incomplete, for a later
-	/// snapshot to probe again, and the feed still binds.
+	/// A rung whose probe fails is left out, and probed again on the next snapshot: the
+	/// encoder refusing one geometry, such as a sliver below a hardware encoder's minimum,
+	/// says nothing about the rest, and one out of sessions takes it later. Only a ladder
+	/// whose every fresh probe failed is an error, since that is an encoder that opens at no
+	/// size, unless a pull reader needs the decode and the ladder has no rung to keep: the
+	/// ladder is then empty, and the feed still binds.
 	///
 	/// Nothing is committed here: an error leaves the ladder exactly as it was. The
 	/// probes that succeeded are remembered regardless, since they describe the
-	/// encoder rather than the ladder. Returns the rungs, and whether none was left out.
+	/// encoder rather than the ladder.
 	async fn resolve(
 		&mut self,
 		source_name: &str,
 		source: &VideoConfig,
 		carry: &[Published],
-	) -> Result<(Vec<Published>, bool), Error> {
+	) -> Result<Vec<Published>, Error> {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
-		let resolved = catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?;
+		let resolved: Vec<_> =
+			catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?
+				.into_iter()
+				.filter(|rung| catalog::paces(rung, self.context.interval))
+				.collect();
 
 		let mut published = Vec::new();
 		let mut refused = None;
 		for mut rung in resolved {
 			let reused = carry.iter().find(|other| other.rung.same_shape(&rung)).cloned();
-			let entry = match reused {
+			// A carried rung keeps its frame grid, under a new name too: it is the same rung.
+			let (entry, anchor) = match reused {
 				Some(reused) => {
-					rung.name = reused.rung.name;
+					// A source rendition that took the name since keeps it, and the rung moves on
+					// to a fresh one with the entry it already probed.
+					rung.name = match self.context.reserved.contains(&reused.rung.name) {
+						false => reused.rung.name,
+						true => self.names.mint(&rung, &self.context.reserved),
+					};
 					let mut entry = reused.entry;
 					// Belongs to the source rather than the ladder, so it tracks the
 					// source even on a rung that skipped the probe.
 					entry.optimize_for_latency = source.optimize_for_latency;
-					entry
+					(entry, reused.anchor)
 				}
 				None => match self.probe(&rung, source).await {
 					// Named only once it serves, so a skipped rung burns no revision.
 					Ok(entry) => {
-						rung.name = self.names.mint(rung.short_side);
-						entry
+						rung.name = self.names.mint(&rung, &self.context.reserved);
+						(entry, rung::Anchor::default())
 					}
 					Err(err) => {
 						tracing::warn!(%err, size = ?rung.size, short_side = rung.short_side, "skipping a rung the encoder refused");
@@ -269,14 +282,16 @@ impl Pipeline {
 					}
 				},
 			};
-			published.push(Published { rung, entry });
+			published.push(Published { rung, entry, anchor });
 		}
-		let complete = match refused {
-			Some(err) if published.is_empty() && !refusable => return Err(err),
-			refused => refused.is_none(),
-		};
+		if let Some(err) = refused
+			&& published.is_empty()
+			&& !refusable
+		{
+			return Err(err);
+		}
 		catalog::inherit(&mut published, source);
-		Ok((published, complete))
+		Ok(published)
 	}
 
 	/// The catalog entry for a fresh rung, probing an encoder only for a shape
@@ -293,6 +308,7 @@ impl Pipeline {
 				self.probed.push_back(Published {
 					rung: rung.clone(),
 					entry: entry.clone(),
+					anchor: Default::default(),
 				});
 				entry
 			}
@@ -326,10 +342,74 @@ impl Pipeline {
 				active: self.active.clone(),
 				rendition: self.active.rendition(&published.rung),
 				info: published.rung.clone(),
+				anchor: published.anchor.clone(),
 			},
 			retire,
 			ending: self.ending.1.clone(),
 		})
+	}
+
+	/// Resolve against the source catalog's `context` from the next snapshot on. Its reserved IDs
+	/// count only when the derivative passes the source through.
+	pub(crate) fn observe(&mut self, mut context: catalog::Context) {
+		if self.config.source.is_none() {
+			context.reserved = BTreeSet::new();
+		}
+		if let Some(interval) = context.interval {
+			self.active.declare(interval);
+		}
+		self.context = context;
+	}
+
+	/// Stop every rung that no longer encodes the rate it advertises from the source in `video`:
+	/// one whose groups the context rules out, or a capped one whose cadence the source's current
+	/// rate changed. Done before any source choice or probe that could fail and keep the ladder as
+	/// it was. A source on another track or gone is left to the move that follows.
+	///
+	/// The rungs stay in the ladder, and so retire with it if it is dropped, until the snapshot
+	/// commits: returns their names, for [`Self::apply`] to retire along with whatever else the
+	/// snapshot changes, or [`Self::retire`] when there is nothing else.
+	fn withdraw(&mut self, video: &Video) -> Vec<String> {
+		let source = self.serving_source(video);
+		let broken: Vec<_> = self
+			.rungs
+			.iter()
+			.filter(|published| match source {
+				Some(source) => !catalog::holds(&self.config.ladder, &published.rung, source, &self.context),
+				None => !catalog::paces(&published.rung, self.context.interval),
+			})
+			.map(|published| published.rung.name.clone())
+			.collect();
+		for name in &broken {
+			self.stop(name);
+		}
+		broken
+	}
+
+	/// The local rendition in `video` on the track this ladder decodes: the one under its ID while
+	/// that still names the track, else any other, since a source may rename a rendition in place.
+	fn serving_source<'a>(&self, video: &'a Video) -> Option<&'a VideoConfig> {
+		let track = self.rendition.track(&self.name);
+		let on_track = |(id, config): &(&String, &VideoConfig)| config.broadcast.is_none() && config.track(id) == track;
+		video
+			.renditions
+			.get_key_value(&self.name)
+			.filter(on_track)
+			.or_else(|| video.renditions.iter().find(on_track))
+			.map(|(_, config)| config)
+	}
+
+	/// Retire the `withdrawn` rungs from the ladder, alone.
+	fn retire(&mut self, withdrawn: &[String]) {
+		self.rungs.retain(|published| !withdrawn.contains(&published.rung.name));
+		self.active.publish([], withdrawn.iter().map(String::as_str));
+	}
+
+	/// Tell the task serving `name`, if any, that its rung retired.
+	fn stop(&mut self, name: &str) {
+		if let Some(retired) = self.serving.remove(name) {
+			let _ = retired.send(true);
+		}
 	}
 
 	/// Tell every rung served off this ladder that the source catalog has finished,
@@ -346,6 +426,9 @@ impl Pipeline {
 
 	/// Resolve the ladder again against a new source catalog snapshot.
 	///
+	/// Every usable snapshot of the same stream resolves again: a rung that comes out as it was
+	/// carries on without a probe, and one withdrawn or refused before returns under a fresh name.
+	///
 	/// A move onto another track, or another stream on it, waits on that track's timescale, which
 	/// may take a round trip or never come. So it is returned rather than awaited, for the caller
 	/// to resolve with [`timescale`] while it keeps serving and to finish with [`Self::adopt`].
@@ -361,49 +444,58 @@ impl Pipeline {
 	}
 
 	async fn reresolve(&mut self, video: &Video) -> Option<Move> {
+		let withdrawn = self.withdraw(video);
 		let (name, rendition) = match catalog::follow_source(video, &self.name, &mut self.decoders).await {
 			Ok(chosen) => chosen,
 			// Nothing transcodable in this snapshot: keep serving the ladder we
 			// have rather than tearing it down over an edit the source may undo.
 			Err(err) => {
 				tracing::debug!(%err, "no transcodable rendition in the catalog update");
+				self.retire(&withdrawn);
 				return None;
 			}
 		};
-		if name == self.name && same_picture(&rendition, &self.rendition) {
-			// The picture the ladder already serves, so only a rung left out before is new.
-			if self.incomplete {
-				self.apply(name, rendition, false, self.scale).await;
-				return None;
-			}
-			catalog::inherit(&mut self.rungs, &rendition);
-			self.rendition = rendition;
-			return None;
-		}
-
 		// A different track, or a different codec on the same one: every rung is
 		// decoding the wrong thing, so all of them retire whatever they resolve to
 		// and none of their names carries forward.
 		let rebuilt = rendition.track(&name) != self.rendition.track(&self.name)
 			|| !catalog::same_stream(&self.rendition, &rendition);
 		if rebuilt {
+			self.retire(&withdrawn);
 			// It may key its groups in another timescale.
-			return Some(Move { name, rendition });
+			return Some(Move {
+				name,
+				rendition,
+				context: self.context.clone(),
+			});
 		}
-		self.apply(name, rendition, false, self.scale).await;
+		self.apply(name, rendition, false, self.scale, &withdrawn).await;
 		None
 	}
 
 	/// Finish a move [`Self::follow`] returned, in the timescale its track turned out to have.
 	pub(crate) async fn adopt(&mut self, next: Move, scale: moq_net::Timescale) {
-		self.apply(next.name, next.rendition, true, scale).await;
+		self.apply(next.name, next.rendition, true, scale, &[]).await;
 	}
 
 	/// Move the ladder onto a source rendition, rebuilding the shared decode when `rebuilt`.
-	async fn apply(&mut self, name: String, rendition: VideoConfig, rebuilt: bool, scale: moq_net::Timescale) {
+	/// The `withdrawn` rungs retire in the same change, whether or not the rest resolves.
+	async fn apply(
+		&mut self,
+		name: String,
+		rendition: VideoConfig,
+		rebuilt: bool,
+		scale: moq_net::Timescale,
+		withdrawn: &[String],
+	) {
 		let carry = match rebuilt {
 			true => Vec::new(),
-			false => self.rungs.clone(),
+			false => self
+				.rungs
+				.iter()
+				.filter(|published| !withdrawn.contains(&published.rung.name))
+				.cloned()
+				.collect(),
 		};
 
 		// Resolve against the new source before committing to it, so a failure
@@ -411,10 +503,11 @@ impl Pipeline {
 		// Probing opens a real encoder, and a picture this machine cannot encode at
 		// is a reason to keep serving the ladder that works, not to end the
 		// broadcast.
-		let (rungs, complete) = match self.resolve(&name, &rendition, &carry).await {
+		let rungs = match self.resolve(&name, &rendition, &carry).await {
 			Ok(resolved) => resolved,
 			Err(err) => {
 				tracing::warn!(%err, source = %name, "could not resolve a ladder for the new source");
+				self.retire(withdrawn);
 				return;
 			}
 		};
@@ -435,7 +528,6 @@ impl Pipeline {
 		self.name = name;
 		self.rendition = rendition;
 		self.scale = scale;
-		self.incomplete = !complete;
 
 		// Retire whatever the new ladder does not carry forward: a height it has no
 		// room for, and a height it kept at a picture it is no longer serving,
@@ -452,7 +544,10 @@ impl Pipeline {
 			retired.push(published.rung.name.as_str());
 		}
 
-		tracing::info!(source = %self.name, rungs = rungs.len(), "source changed; ladder resolved again");
+		match retired.is_empty() && rungs.len() == self.rungs.len() {
+			true => tracing::debug!(source = %self.name, rungs = rungs.len(), "ladder unchanged"),
+			false => tracing::info!(source = %self.name, rungs = rungs.len(), "source changed; ladder resolved again"),
+		}
 		self.active
 			.publish(rungs.iter().map(|published| &published.rung), retired);
 		self.rungs = rungs;
@@ -486,6 +581,8 @@ fn video_feed(
 pub(crate) struct Move {
 	name: String,
 	rendition: VideoConfig,
+	/// The source catalog around the rendition in the snapshot that asked for the move.
+	context: catalog::Context,
 }
 
 impl Move {
@@ -563,6 +660,7 @@ mod tests {
 			"video".into(),
 			video(640, 360),
 			hang::container::TIMESCALE,
+			Default::default(),
 		)
 		.await
 		.unwrap();
@@ -628,6 +726,7 @@ mod tests {
 				"video".into(),
 				video(640, 360),
 				hang::container::TIMESCALE,
+				Default::default(),
 			)
 			.await
 			.unwrap();
@@ -680,6 +779,7 @@ mod tests {
 				"video".into(),
 				video(32768, 2048),
 				hang::container::TIMESCALE,
+				Default::default(),
 			)
 		};
 
@@ -708,11 +808,11 @@ mod tests {
 			"video".into(),
 			video(32768, 2048),
 			hang::container::TIMESCALE,
+			Default::default(),
 		)
 		.await
 		.expect("a pull reader keeps a ladder the encoder refuses");
 		assert!(pulled.rungs().is_empty());
-		assert!(pulled.incomplete, "a refused ladder is probed again");
 
 		// Still refused on the source's next track, which the reader follows all the same.
 		let mut snapshot = Video::default();
@@ -723,6 +823,61 @@ mod tests {
 			pulled.name, "next",
 			"a refused ladder stranded the reader on the old track"
 		);
+	}
+
+	/// A source that shrinks under a rung retires it at once, even when every rung that would replace
+	/// it is refused: a failed resolve keeps the ladder, but never a rung that would upscale.
+	#[tokio::test]
+	async fn a_shrinking_source_retires_a_larger_rung_when_its_replacements_are_refused() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let mut h265 = Rung::new(360, moq_net::bandwidth::Rate::from_bps(300_000));
+		// openh264 encodes H.264 alone, so the software encoder refuses this rung.
+		h265.codec = Some(moq_video::encode::Codec::H265);
+		let config = Config {
+			ladder: Ladder::new([Rung::new(720, moq_net::bandwidth::Rate::from_bps(500_000)), h265]).unwrap(),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
+			source: None,
+			..Default::default()
+		};
+		let active = active::Producer::default();
+		let decoders = catalog::Decoders::new(config.decoder());
+		let mut pipeline = Pipeline::new(
+			source.consume(),
+			config,
+			Outputs {
+				active: active.clone(),
+				..Default::default()
+			},
+			decoders,
+			"video".into(),
+			video(1280, 720),
+			hang::container::TIMESCALE,
+			Default::default(),
+		)
+		.await
+		.unwrap();
+		let names = |pipeline: &Pipeline| -> Vec<String> {
+			pipeline
+				.rungs()
+				.iter()
+				.map(|published| published.rung.name.clone())
+				.collect()
+		};
+		assert_eq!(names(&pipeline), ["video/720p"]);
+		let handle = active.consume().try_next().unwrap().rendition;
+
+		let mut snapshot = Video::default();
+		snapshot.insert("video", video(854, 480)).unwrap();
+		assert!(pipeline.follow(&snapshot).await.is_none(), "a resize keeps the stream");
+		assert!(names(&pipeline).is_empty(), "the 720p rung upscales a 480p source");
+		assert!(!handle.published());
 	}
 
 	/// Each rung keys its groups in its source track's timescale, so a ladder following the source
@@ -757,6 +912,7 @@ mod tests {
 			"video".into(),
 			video(640, 360),
 			hang::container::TIMESCALE,
+			Default::default(),
 		)
 		.await
 		.unwrap();
