@@ -33,8 +33,11 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/** Record `[start, end)` as never to be delivered: the source does not have them. */
-	drop(start: bigint, end: bigint): void;
+	/**
+	 * Record `[start, end)` as never to be delivered: the source does not have them. `answer` is the
+	 * whole fill it answers, whose other verdicts trimming spares until its readers take them.
+	 */
+	drop(start: bigint, end: bigint, answer: Run): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -385,6 +388,15 @@ export class FillState {
 		}
 	}
 
+	// Keep the earlier answers to the same fill when its remaining keys are skipped.
+	answerSpan(start: bigint, end: bigint): Run {
+		for (const { pending } of this.#overlapping(start, end)) {
+			start = min(start, pending.start);
+			end = max(end, pending.end);
+		}
+		return { start, end };
+	}
+
 	/** Group `key` landed in the cache, through a fill or live: it is answered. */
 	arrived(key: bigint): void {
 		const [live] = this.#overlapping(key, key + 1n);
@@ -522,7 +534,7 @@ export class FillState {
 			if (owed.length > 0) pending.flown ??= { kind: "dropped" };
 		} else {
 			if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-			for (const run of owed) this.#track.drop(run.start, run.end);
+			for (const run of owed) this.#track.drop(run.start, run.end, pending);
 		}
 		this.#finish(pending);
 	}
@@ -601,7 +613,7 @@ export class FillState {
 				}
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end);
+					state.#track.drop(run.start, run.end, pending);
 				}
 				state.#resolve(pending, start, end);
 			},

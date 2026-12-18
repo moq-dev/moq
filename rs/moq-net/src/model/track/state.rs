@@ -8,6 +8,17 @@ pub(super) enum Placement {
 	Backfill,
 }
 
+/// Who gave a local track's verdict, which decides its freshness and what trimming spares.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+	Publisher,
+	/// A history handler's answer to the fill spanning these keys, whose other answers
+	/// trimming spares until its readers take them.
+	Answer(&'a ops::Range<u64>),
+	/// The span of a finished group evicted after arriving at this time.
+	Eviction(crate::clock::Instant),
+}
+
 impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
 	pub(in super::super) fn cached_handle(&self, key: u64) -> Option<group::Handle> {
@@ -472,7 +483,11 @@ impl TrackState {
 			&& let Some(from) = key.checked_add(1)
 			&& end > from
 		{
-			self.skip_groups(from..end);
+			// A retired span belongs to the history handler until it answers.
+			let gaps: Vec<_> = self.data.production.retired_skips.gaps(&(from..end)).collect();
+			for gap in gaps {
+				self.skip_from(gap, Source::Eviction(slot.arrived));
+			}
 		}
 		let landed = self
 			.data
@@ -677,6 +692,10 @@ impl TrackState {
 	/// most authoritative verdict, so a drop never replaces one; see [`Self::skip_groups`].
 	/// Returns the runs recorded.
 	pub(super) fn drop_groups(&mut self, groups: ops::Range<u64>, hole: Hole) -> RangeSet<u64> {
+		self.drop_from(groups, hole, Source::Publisher)
+	}
+
+	pub(super) fn drop_from(&mut self, groups: ops::Range<u64>, hole: Hole, source: Source<'_>) -> RangeSet<u64> {
 		let mut runs = RangeSet::new();
 		// Nothing at or past the end exists to give up, and a reader would ask for it again.
 		let groups = match hole {
@@ -696,7 +715,7 @@ impl TrackState {
 		}
 		self.cache.wakes().arrived(groups);
 		for run in runs.iter() {
-			self.change_drops(run.clone(), Some(hole.clone()));
+			self.change_from(run.clone(), Some(hole.clone()), source);
 		}
 		runs
 	}
@@ -714,6 +733,12 @@ impl TrackState {
 			.filter(|(_, hole)| matches!(hole, Hole::Skip))
 			.map(|(run, _)| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect()
+	}
+
+	/// The same admission rule for an ordinary write and a history fill.
+	pub(super) fn refuse_skipped(&self, key: u64) -> bool {
+		let c = &self.data;
+		self.skipped(key) || c.production.retired_skips.contains(&key)
 	}
 
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
@@ -792,6 +817,10 @@ impl TrackState {
 	/// overwritten, since it was produced after all. Returns the cached keys left alone. See
 	/// [`group::Producer::skip`].
 	pub(super) fn skip_groups(&mut self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		self.skip_from(groups, Source::Publisher)
+	}
+
+	pub(super) fn skip_from(&mut self, groups: ops::Range<u64>, source: Source<'_>) -> RangeSet<u64> {
 		let mut cached = RangeSet::new();
 		if groups.is_empty() {
 			return cached;
@@ -813,6 +842,16 @@ impl TrackState {
 		}
 		for key in superseded {
 			if let Some(slot) = self.uncache(key) {
+				// Retracting a live group is a new skip even below the append boundary.
+				if !matches!(source, Source::Eviction(_))
+					&& self.own_publisher()
+					&& key < self.data.production.appended.unwrap_or(0)
+					&& let Some(age) = self.info.as_ref().and_then(|info| info.max_age)
+					&& !age.is_zero()
+				{
+					let now = self.cache.pool().now_wall();
+					self.data.drops.fresh.protect(key..key + 1, now, age, None);
+				}
 				slot.abort(Error::Stream(StreamError::Skip));
 			}
 		}
@@ -824,7 +863,7 @@ impl TrackState {
 		}
 		for run in left.iter() {
 			self.cache.wakes().arrived(run.clone());
-			self.change_drops(run.clone(), Some(Hole::Skip));
+			self.change_from(run.clone(), Some(Hole::Skip), source);
 		}
 		cached
 	}
@@ -857,11 +896,21 @@ impl TrackState {
 		if fills.has_handlers() || !state.own_publisher() {
 			return false;
 		}
-		let skips = state.unproduced(fills.taken(ending));
+		let taken = fills.taken(ending);
+		// No handler is left to answer what the read window retired, so the skips it still
+		// retains go back to readers, keeping their original deadlines.
+		let mut retired = state.data.production.retired_skips.clone();
+		for run in taken.iter() {
+			retired.remove(run.clone());
+		}
+		for run in retired.iter() {
+			state.skip_groups(run.clone());
+		}
+		let skips = state.unproduced(taken);
 		for run in skips.iter() {
 			state.settle_run(run.clone());
 		}
-		!skips.is_empty()
+		!skips.is_empty() || !retired.is_empty()
 	}
 
 	/// The keys below the newest group this track's own publisher never produced, skipped, or
@@ -927,8 +976,7 @@ impl TrackState {
 	}
 
 	/// Skip `run`, which this track's own publisher never produced, skipped, or dropped,
-	/// except inside `dropped_span`, where it is a drop: a fill's drop there the cache forgot
-	/// keeps the verdict it had.
+	/// except inside `dropped_span`, where only a retained skip proves the key never existed.
 	pub(super) fn settle_run(&mut self, run: ops::Range<u64>) {
 		let lost = match &self.data.production.dropped_span {
 			Some(span) => span.start.max(run.start)..span.end.min(run.end),
@@ -939,7 +987,15 @@ impl TrackState {
 			return;
 		}
 		self.give_up_run(run.start..lost.start, &Hole::Skip);
-		self.give_up_run(lost.clone(), &Hole::Drop);
+		// A fill's coarse lost span cannot override a known skip.
+		let gaps: Vec<_> = self.data.production.retired_skips.gaps(&lost).collect();
+		let mut from = lost.start;
+		for gap in gaps {
+			self.give_up_run(from..gap.start, &Hole::Skip);
+			from = gap.end;
+			self.give_up_run(gap, &Hole::Drop);
+		}
+		self.give_up_run(from..lost.end, &Hole::Skip);
 		self.give_up_run(lost.end..run.end, &Hole::Skip);
 	}
 
@@ -998,15 +1054,63 @@ impl TrackState {
 	/// Keep the change index aligned with the range map, including the neighbours an
 	/// insertion coalesces and the two pieces a removal can leave.
 	pub(super) fn change_drops(&mut self, groups: ops::Range<u64>, hole: Option<Hole>) {
+		self.change_from(groups, hole, Source::Publisher);
+	}
+
+	fn change_from(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, source: Source<'_>) {
 		// A group skipped never arrives to take the head lent for it. A drop, stale or not, can
 		// still be followed by the group, so its loan stands until the pool reclaims it.
 		if hole == Some(Hole::Skip) {
 			let lent = self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner);
 			lent.retain(|key| !groups.contains(&key));
 			self.cache.skip_largest(&groups);
+			if !self.data.upstream.anchors.received() {
+				let now = self.cache.pool().now_wall();
+				let age = self
+					.info
+					.as_ref()
+					.and_then(|info| info.max_age)
+					.filter(|age| !age.is_zero());
+				let c = &mut self.data;
+				let production = &mut c.production;
+				if let Some(age) = age {
+					let arrived = match source {
+						Source::Eviction(at) => Some(at),
+						_ => None,
+					};
+					let start = groups.start.max(production.appended.unwrap_or(0));
+					// A drop the publisher now calls a skip is a new verdict, even below the
+					// append boundary. A restored skip keeps the deadline it retired with.
+					let superseded: Vec<_> = match arrived {
+						Some(_) => Vec::new(),
+						None if groups.start >= start => Vec::new(),
+						None => c
+							.drops
+							.map
+							.overlapping(&(groups.start..start))
+							.filter(|(_, hole)| **hole != Hole::Skip)
+							.map(|(run, _)| run.start.max(groups.start)..run.end.min(start))
+							.collect(),
+					};
+					for run in superseded {
+						c.drops.fresh.protect(run, now, age, None);
+					}
+					if start < groups.end {
+						for gap in production.retired_skips.gaps(&(start..groups.end)) {
+							c.drops.fresh.protect(gap, now, age, arrived);
+						}
+					}
+				}
+				production.retired_fresh.transfer(&groups, &mut c.drops.fresh, now);
+				production.retired_skips.remove(groups.clone());
+			}
 		}
+		let answer = match source {
+			Source::Answer(span) => Some((span, groups.start)),
+			_ => None,
+		};
 		self.update_drops(groups, hole);
-		self.trim_drops();
+		self.trim_drops(answer);
 	}
 
 	fn update_drops(&mut self, groups: ops::Range<u64>, hole: Option<Hole>) {
@@ -1015,12 +1119,15 @@ impl TrackState {
 		self.retire_cut();
 	}
 
-	/// Keep a window of final runs beyond what cached local groups can pin. A received
-	/// copy pins none. A local append need not walk the pins again until one is released.
-	fn trim_drops(&mut self) {
-		let c = &self.data;
-		let received = c.upstream.anchors.received();
-		let limit = MAX_FINAL_RUNS + if received { 0 } else { c.lookup.len() };
+	/// A bounded window of historical verdicts, independent of payload retention.
+	fn trim_drops(&mut self, answer: Option<(&ops::Range<u64>, u64)>) {
+		let received = self.data.upstream.anchors.received();
+		if !received {
+			let now = self.cache.pool().now_wall();
+			let c = &mut self.data;
+			c.drops.fresh.prune(now);
+			c.production.trim_retired(now);
+		}
 		// A pool without a byte target never sheds even stale hints.
 		while received && self.data.drops.stale_over_cap() {
 			let Some(run) = self.reclaimable_drop(&self.data.drops.old, 0) else {
@@ -1030,29 +1137,38 @@ impl TrackState {
 		}
 		loop {
 			let drops = &self.data.drops;
-			if drops.finals.max(drops.born.len()) <= limit {
+			if drops.finals.max(drops.born.len()) <= MAX_FINAL_RUNS {
 				break;
 			}
-			let Some(mut run) = self.reclaimable_drop(&drops.gone, drops.trim_from) else {
-				self.data.drops.trim_from = self.kept_drops();
+			let victim = if received {
+				self.reclaimable_drop(&drops.gone, 0)
+			} else {
+				// Only an explicit history answer gets priority over the next victim.
+				let kept = self.kept_drops();
+				let drops = &mut self.data.drops;
+				let runs = drops.map.overlapping(drops.fresh.scan_from..kept).map(|(run, _)| run);
+				drops.fresh.victim(runs, kept, answer)
+			};
+			let Some(mut run) = victim else {
 				break;
 			};
+			let drops = &self.data.drops;
 			// Refreshing part of a drop can split its expiry without splitting the verdict.
 			// When only the expiry index overflowed, forget just its lowest entry.
-			if drops.finals <= limit
+			if drops.finals <= MAX_FINAL_RUNS
 				&& let Some((entry, _)) = drops.born.get_key_value(&run.start)
 			{
 				run.end = run.end.min(entry.end);
 			}
-			let end = run.end;
 			self.forget_drops(run);
-			self.data.drops.trim_from = end;
 		}
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
 	pub(super) fn drops_expired(&self, now: u64) -> bool {
-		self.data.drops.expired(now)
+		let c = &self.data;
+		let wall = self.cache.pool().now_wall();
+		c.drops.expired(now) || c.drops.fresh.expired(wall) || c.production.retired_fresh.expired(wall)
 	}
 
 	/// Forget the runs of the drop set given up longer than the pool's expiry window before
@@ -1070,10 +1186,22 @@ impl TrackState {
 			.filter(|(run, expires)| now >= **expires && run.start < kept && !self.pins_drops(run.start))
 			.map(|(run, _)| run.start..run.end.min(kept))
 			.collect();
+		let live_only = self.own_publisher() && !self.fills_fetches();
 		for run in expired {
-			self.forget_drops(run);
+			if !live_only {
+				self.forget_drops(run);
+				continue;
+			}
+			// An expiry tick may span both drops and skips. Without a history
+			// handler only the former can expire. Keep skips in the bounded map,
+			// but stop dating them against the payload cache's idle window.
+			let skips = self.skipped_in(run.clone());
+			for gap in skips.gaps(&run) {
+				self.forget_drops(gap);
+			}
+			self.data.drops.born.remove(run);
 		}
-		self.trim_drops();
+		self.trim_drops(None);
 		self.data.drops.oldest = self
 			.data
 			.drops
@@ -1083,11 +1211,8 @@ impl TrackState {
 			.min();
 	}
 
-	/// Whether the dropped run holding `key` lies directly above a group a local track still
-	/// caches, which keeps it: forgetting it would read like evicted groups between two held
-	/// ones, a gap its publisher never left. Each cached group keeps at most one run, until it
-	/// leaves (see [`Self::remove_slot`]). A received copy keeps none, since upstream answers
-	/// for what it forgets.
+	/// A cached local group protects the following run from idle expiry, up to the
+	/// track-wide history limit. A received copy can always ask upstream again.
 	pub(super) fn pins_drops(&self, key: u64) -> bool {
 		!self.data.upstream.anchors.received()
 			&& self
@@ -1135,7 +1260,7 @@ impl TrackState {
 		paid
 	}
 
-	/// The lowest unpinned verdict in `index` below the edge. Adjacent verdicts can
+	/// The lowest verdict in `index` below the edge. Adjacent verdicts can
 	/// share an index entry, so reclaim just the first run of the map.
 	fn reclaimable_drop(&self, index: &RangeSet<u64>, from: u64) -> Option<ops::Range<u64>> {
 		let kept = self.kept_drops();
@@ -1145,7 +1270,7 @@ impl TrackState {
 		let drops = &self.data.drops;
 		index
 			.overlapping(&(from..kept))
-			.find(|run| !self.pins_drops(run.start))
+			.find(|run| drops.gone.contains(&run.start) || !self.pins_drops(run.start))
 			.and_then(|run| drops.map.get_key_value(&run.start))
 			.map(|(run, _)| run.start..run.end.min(kept))
 	}
@@ -1172,6 +1297,17 @@ impl TrackState {
 			true => self.skipped_in(run.start..run.end.min(self.tail_floor())),
 			false => RangeSet::new(),
 		};
+		if !self.data.upstream.anchors.received() {
+			let now = self.cache.pool().now_wall();
+			let skips = self.skipped_in(run.clone());
+			let c = &mut self.data;
+			for skip in skips.iter() {
+				c.production.produced.remove(skip.clone());
+				c.production.retired_skips.insert(skip.clone());
+				c.drops.fresh.transfer(skip, &mut c.production.retired_fresh, now);
+			}
+			c.production.trim_retired(now);
+		}
 		self.update_drops(run.clone(), None);
 		self.data.drops.forgotten.record(run.clone());
 		self.account_given(run, &skipped);
@@ -2822,11 +2958,8 @@ impl TrackState {
 				.filter(|run| run.start == above)
 				.cloned()
 		{
-			let drops = &mut self.data.drops;
-			drops.trim_from = drops.trim_from.min(above);
 			self.rearm_drops(run);
 		}
-		self.trim_drops();
 		self.cache.spans().remove(key);
 		Some(slot)
 	}
@@ -3047,7 +3180,7 @@ impl TrackState {
 		let kept = self.kept_drops();
 		self.data.max_key = Some(self.data.max_key.map_or(key, |max| max.max(key)));
 		self.rearm_drops(kept..u64::MAX);
-		self.trim_drops();
+		self.trim_drops(None);
 		self.cache.advance_largest(Position::group(key));
 		let wakes = self.subscriptions.lock().wrote(key, answers);
 		self.data
@@ -4714,7 +4847,7 @@ impl TrackState {
 			return Err(Error::Closed);
 		}
 		// Never produced, so no fill holds it either.
-		if self.skipped(key) {
+		if self.refuse_skipped(key) {
 			return Err(Error::Skipped);
 		}
 
