@@ -244,6 +244,9 @@ async fn metadata_pulls_payload_only_across_an_older_hop() {
 	let mut sub = meta(&chain.remote, None).await;
 	// A lite-06 hop drops timestamps: each frame takes its group's key.
 	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 0)]));
+	// Reading the group wakes the publisher to bill its ACK. The relay can forward
+	// every header before that ready task runs, so give it its turn before sampling.
+	kio::clock::sim::yield_now().await;
 	assert_eq!(
 		sent(&chain.upstream),
 		(BIG as u64, 2),
