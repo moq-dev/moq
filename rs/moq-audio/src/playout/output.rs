@@ -144,7 +144,7 @@ mod device {
 		}
 
 		fn room(&self) -> Duration {
-			self.input().latency + SINK_ROOM
+			self.opening_latency + SINK_ROOM
 		}
 
 		fn finish(self) -> impl Future<Output = ()> + Send {

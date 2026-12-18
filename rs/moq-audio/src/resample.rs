@@ -38,6 +38,7 @@ impl BackendError {
 /// ppm, 3.5 cents. Twice the 1000 ppm a capture clock may be off, the bound capture already follows
 /// a device's stream clock within, so a device at that bound still has room to remove an offset.
 pub(crate) const MAX_ADJUST: f64 = 2e-3;
+pub(crate) const SINC_LEN: usize = 128;
 
 /// Converts interleaved `f32` PCM between speaker layouts and sample rates.
 ///
@@ -152,7 +153,9 @@ impl Resampler {
 			return Err(Error::Unsupported("chunk_frames must be > 0".into()));
 		}
 
-		let resampler = Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0);
+		let resampler = Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0)
+			.map(|r| Box::new(r) as _)
+			.map_err(BackendError::from);
 		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
 	}
 
@@ -170,35 +173,36 @@ impl Resampler {
 				.map_err(BackendError::from),
 			// Rubato accepts `1 / max..=max`. Doubled so a ratio at either clamp, such as
 			// `1.0 - MAX_ADJUST`, stays inside after rounding.
-			false => Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0 + 2.0 * MAX_ADJUST),
+			false => Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0 + 2.0 * MAX_ADJUST)
+				.map(|r| Box::new(r) as _)
+				.map_err(BackendError::from),
 		};
 		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
 	}
 
-	fn sinc(
+	pub(crate) fn sinc(
 		input_rate: u32,
 		output_rate: u32,
 		channels: u32,
 		chunk_frames: usize,
 		max_relative: f64,
-	) -> Result<Box<dyn RubatoTrait<f32> + Send>, BackendError> {
+	) -> Result<Async<f32>, rubato::ResamplerConstructionError> {
 		let params = SincInterpolationParameters {
-			sinc_len: 128,
+			sinc_len: SINC_LEN,
 			f_cutoff: Some(0.95),
 			interpolation: SincInterpolationType::Linear,
-			oversampling_factor: 128,
+			oversampling_factor: SINC_LEN,
 			window: WindowFunction::BlackmanHarris2,
 		};
 		let ratio = output_rate as f64 / input_rate as f64;
-		let resampler = Async::<f32>::new_sinc(
+		Async::<f32>::new_sinc(
 			ratio,
 			max_relative,
 			&params,
 			chunk_frames,
 			channels as usize,
 			FixedAsync::Input,
-		)?;
-		Ok(Box::new(resampler))
+		)
 	}
 
 	fn wrap(

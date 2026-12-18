@@ -217,7 +217,8 @@ impl Feed {
 				let output = &mut output[lead..];
 				if !output.is_empty() {
 					let now = stretching.clock(position + (lead / channels) as u64);
-					stretching.ring.read_at_frame(output, now, output.len() / channels);
+					let demand = output.len() / channels;
+					stretching.ring.read_at_frame(output, now, demand, demand);
 				}
 			}
 			Queue::Positioned(queue) => {

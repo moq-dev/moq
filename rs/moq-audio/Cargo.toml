@@ -143,8 +143,8 @@ rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.
 ringbuf = "0.6.0"
-# Decoded and captured audio converts through the sinc resampler, and the PCM
-# rings through the cubic one, which an audio callback can afford. Capture at
+# Decoded and captured audio converts through the sinc resampler, with linear
+# interpolation only for sub-audio upsampling that an audio callback can afford. Capture at
 # the codec's rate follows the host clock through the slip, which 5.1 added.
 # None is the FFT resampler, so skip the default fft_resampler feature and its
 # RustFFT/realfft dependencies.

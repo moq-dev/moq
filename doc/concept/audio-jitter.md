@@ -803,7 +803,7 @@ sample-rate-locked ring buffers and WSOLA and packet loss concealment, where
 this is a few hundred lines of estimator whose shape would then be its. Neither
 `webrtc-rs` nor `str0m` implements playout at all, GStreamer's
 `rtpjitterbuffer` solves clock skew rather than target sizing and is LGPL, and
-no browser-usable port exists.
+`@meowdia/stray` offers a separate browser playout implementation.
 
 ## Conformance corpus
 
@@ -869,9 +869,11 @@ the `bun doc/concept/audio-jitter/corpus.ts` command above. It runs in
 
 Every player plays received PCM onto the shared clock by one rule driven by
 audio's lag behind that clock: native playback in `rs/moq-audio`, and the
-browser in the AudioWorklet's ring in `js/watch`, live or buffered. Neither
-generates replacement audio for a missing packet, so a hole in the media plays
-as a hole. Both share the decision, the splice, and the
+browser in the AudioWorklet's ring in `js/watch`, live or buffered. A decoder
+with native packet loss concealment can fill a hole first. Native `libopus`
+conceals whole packets for up to 100 ms per loss and fades the last one only
+when silence remains. It never conceals across a declared end. Any remaining
+hole plays as silence. Both players share the decision, the splice, and the
 [corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio
