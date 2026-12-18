@@ -1540,6 +1540,24 @@ mod track_sparse_read {
 	}
 }
 
+mod track_sparse_first_park {
+	use swole::bench;
+
+	use super::{GAPS, Sparse, timed_sparse, untimed_sparse};
+
+	#[bench(args = GAPS, setup = untimed_sparse)]
+	fn untimed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+
+	#[bench(args = GAPS, setup = timed_sparse)]
+	fn timed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+}
+
 mod track_sparse_poll {
 	use std::hint::black_box;
 

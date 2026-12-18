@@ -896,7 +896,7 @@ fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
 	let mut misses = Misses::default();
 	misses.wanted.insert(300..301);
 	misses.wanted.insert(1500..1501);
-	let (stale, _, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
+	let (stale, _, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None, None);
 	// 2000 bounds 1500 at 1 s behind the edge, inside the budget.
 	assert!(!stale.contains(&1500), "1500 is fresh: {stale:?}");
 	// Each wanted key judged alone agrees.
@@ -1062,7 +1062,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				coverage: None,
 			};
 			let expected = each(&misses, &state, &drift);
-			let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
+			let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None, None);
 			judged += expected.0.iter().count();
 			assert_eq!(
 				(
