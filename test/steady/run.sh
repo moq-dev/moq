@@ -270,9 +270,7 @@ IMPORT_PID="$HARNESS_PID"
 
 # A live source at FPS frames a second, every one an IDR, so the import cuts a group at each.
 # Tiny frames keep the encoder cheap: the group count is what the run measures. The semantic chain
-# also carries audio, and revise.py turns its PMT and SDT over every REVISION_PERIOD seconds. Its
-# multiplex is CBR, since the export of a VBR one with a group per frame misses a decode deadline
-# about 24 s in (moq-dev/moq#12391).
+# uses a CBR multiplex with audio, and revise.py turns its PMT and SDT over every REVISION_PERIOD seconds.
 VIDEO=(-re -f lavfi -i "testsrc2=size=160x120:rate=$FPS")
 X264=(-c:v libx264 -preset ultrafast -tune zerolatency -bf 0)
 CODECS=("${X264[@]}" -x264-params keyint=1:min-keyint=1:scenecut=0 -crf 30)
