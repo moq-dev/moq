@@ -11,6 +11,11 @@
 //! unfiltered blocks follow it too, so a late answer swaps in audio from the
 //! same instant.
 //!
+//! A plugin is tuned in its own editor window, which [`Chain::editor`] opens
+//! in its host process, so a crashing editor also costs only its filter.
+//! [`Chain::state`] reads what it was tuned to as a [`State`] to keep, and
+//! [`Plugin::initial_state`] loads it again.
+//!
 //! Loading a plugin runs its code with this process's privileges: only load
 //! files the user chose, never a path a peer sent.
 
@@ -19,16 +24,23 @@ use std::ffi::OsString;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+#[cfg(doc)]
+use super::Chain;
 use super::{Filter, Reporter, Stage, Status};
 use crate::Error;
 
+mod editor;
 mod protocol;
+mod save;
+mod state;
+pub use editor::Editor;
 use protocol::{Request, Response, Standard};
+pub use state::State;
 
 #[cfg(feature = "plugin-host")]
 mod host;
@@ -72,16 +84,31 @@ pub struct Plugin {
 	pub id: Option<String>,
 	/// The program that hosts it.
 	pub host: Host,
+	/// Settings to start the plugin with, as [`Chain::state`] read them, or
+	/// `None` for its defaults.
+	///
+	/// Only a new host loads them. A plugin already running at this place in
+	/// the chain keeps its host, and the settings it has been tuned to since,
+	/// when the chain is set again with a different state here, so writing
+	/// back an older read loses no edit. One still loading, or failed, starts
+	/// again with the new state.
+	pub initial_state: Option<State>,
 }
 
 impl Plugin {
-	/// The first plugin in `path`, hosted by the default [`Host`].
+	/// The first plugin in `path`, hosted by the default [`Host`], with its default settings.
 	pub fn new(path: impl Into<PathBuf>) -> Self {
 		Self {
 			path: path.into(),
 			id: None,
 			host: Host::default(),
+			initial_state: None,
 		}
+	}
+
+	/// The same plugin at the same place in a chain, which keeps its host.
+	pub(super) fn same(&self, other: &Self) -> bool {
+		self.path == other.path && self.id == other.id && self.host == other.host
 	}
 
 	fn standard(&self) -> Result<Standard, Error> {
@@ -108,9 +135,11 @@ impl Plugin {
 		let link = Arc::new(Link {
 			reporter: Mutex::new(reporter),
 			child: Mutex::new(None),
-			status: Mutex::new(Status::Loading),
-			latency: AtomicU32::new(0),
+			life: Mutex::new(Life::Loading),
 			retired: AtomicBool::new(false),
+			outbox: Outbox::default(),
+			editor: kio::Producer::default(),
+			saves: kio::Producer::default(),
 		});
 		let phase = match self.start(sample_rate, channels, &link) {
 			Ok(io) => Phase::Loading { io, waited: 0 },
@@ -135,6 +164,15 @@ impl Plugin {
 	/// Spawn the host and the two threads that talk to it.
 	fn start(&self, sample_rate: u32, channels: usize, link: &Arc<Link>) -> Result<Io, Error> {
 		let standard = self.standard()?;
+		if let Some(state) = &self.initial_state
+			&& state.standard() != standard
+		{
+			return Err(Error::Unsupported(format!(
+				"a {:?} plugin's state cannot load into {}",
+				state.standard(),
+				self.path.display()
+			)));
+		}
 		let mut child = Command::new(&self.host.program)
 			.args(&self.host.args)
 			.stdin(Stdio::piped())
@@ -154,20 +192,24 @@ impl Plugin {
 			sample_rate,
 			channels: channels as u32,
 			max_frames: protocol::MAX_FRAMES,
+			state: self.initial_state.clone(),
 		};
-		let (requests, queued) = std::sync::mpsc::sync_channel(QUEUE);
-		let (answered, responses) = std::sync::mpsc::sync_channel(QUEUE);
+		// Unbounded, so the reader never waits on a source that stopped taking
+		// answers, which would hold up every read and editor behind them. The
+		// host answers each block once, so this holds at most the blocks in
+		// flight, which the stage's misses bound.
+		let (answered, responses) = std::sync::mpsc::channel();
 		let writer = link.clone();
 		std::thread::Builder::new()
 			.name("moq-audio-plugin-writer".into())
-			.spawn(move || writer.write(stdin, open, queued))
+			.spawn(move || writer.write(stdin, open))
 			.map_err(|error| Error::Plugin(format!("starting the plugin writer: {error}")))?;
 		let reader = link.clone();
 		std::thread::Builder::new()
 			.name("moq-audio-plugin-reader".into())
 			.spawn(move || reader.read(stdout, answered))
 			.map_err(|error| Error::Plugin(format!("starting the plugin reader: {error}")))?;
-		Ok(Io { requests, responses })
+		Ok(Io { responses })
 	}
 }
 
@@ -216,53 +258,104 @@ fn frames(time: Duration, sample_rate: u32) -> usize {
 	(time.as_secs_f64() * f64::from(sample_rate)).ceil() as usize
 }
 
-/// What the stage and its host threads share.
+/// What the stage, its host threads, and its [`Handle`]s share.
 struct Link {
 	reporter: Mutex<Reporter>,
 	/// The host process, until it has been reaped.
 	child: Mutex<Option<Child>>,
-	/// The plugin's latest status, which the chain reads back on a rebuild.
-	status: Mutex<Status>,
-	/// The plugin's own delay in frames, set before it reports running.
-	latency: AtomicU32,
+	/// The plugin's latest life, which the chain reads back on a rebuild.
+	life: Mutex<Life>,
 	/// The stage is gone, so nothing more is reported.
 	retired: AtomicBool,
+	/// What goes to the host next.
+	outbox: Outbox,
+	/// The plugin's editor window.
+	editor: kio::Producer<editor::Slot>,
+	/// Reads of the plugin's settings, waiting on the host.
+	saves: kio::Producer<save::Saves>,
+}
+
+/// Where a hosted plugin is, as its host last reported.
+enum Life {
+	Loading,
+	Running {
+		/// Frames the plugin delays its output by.
+		latency: u32,
+	},
+	Failed(String),
+}
+
+impl Life {
+	fn status(&self) -> Status {
+		match self {
+			Self::Loading => Status::Loading,
+			Self::Running { .. } => Status::Running,
+			Self::Failed(error) => Status::Failed(error.clone()),
+		}
+	}
 }
 
 impl Link {
-	fn report(&self, status: Status) {
+	fn report(&self, life: Life) {
+		// Wakes go out once every lock here is released, and only after the
+		// status is published, so a caller woken by its editor closing or its
+		// read failing sees the failure.
+		let _hold = kio::hold();
 		// Held throughout, so racing reports publish in the order they set
-		// `status` and a stale `Running` never lands after `Failed`. Lock order:
-		// `reporter`, then `status` or the chain's state, never `status` then
-		// the state, since a chain refresh takes the state and then `status`.
+		// `life` and a stale `Running` never lands after `Failed`. Lock order:
+		// `reporter`, then `life` or the chain's state, never `life` then
+		// the state, since a chain refresh takes the state and then `life`.
 		let reporter = self.reporter.lock().expect("not poisoned");
+		let status = life.status();
 		{
-			let mut current = self.status.lock().expect("not poisoned");
+			let mut current = self.life.lock().expect("not poisoned");
 			// A failure is final for this host, as is the stage going away: the host
 			// exiting after that is expected, not news.
-			if matches!(*current, Status::Failed(_)) || self.retired.load(Ordering::Acquire) {
+			if matches!(*current, Life::Failed(_)) || self.retired.load(Ordering::Acquire) {
 				return;
 			}
-			*current = status.clone();
+			*current = life;
 		}
+		let failed = match &status {
+			Status::Failed(error) => Some(error.clone()),
+			_ => None,
+		};
 		reporter.set(status);
+		if let Some(error) = failed {
+			self.stop(Some(error));
+		}
 	}
 
 	/// Stop the host for good and report why.
 	fn fail(&self, error: Error) {
-		self.report(Status::Failed(error.to_string()));
+		self.report(Life::Failed(error.to_string()));
 		self.kill();
 	}
 
 	fn kill(&self) {
+		// Closes the host's input once the writer is done.
+		self.outbox.close();
 		if let Some(child) = self.child.lock().expect("not poisoned").as_mut() {
 			// Already exited is fine: the reader reaps it.
 			let _ = child.kill();
 		}
 	}
 
-	/// Feed the host its open request and then blocks, until either side goes away.
-	fn write(&self, stdin: ChildStdin, open: Request, queued: Receiver<Request>) {
+	/// The host is gone, or `error` failed it: close its editor and fail the reads waiting on it.
+	fn stop(&self, error: Option<String>) {
+		// A woken caller may drop its read or editor at once, which takes these locks again.
+		let _hold = kio::hold();
+		if let Ok(mut saves) = self.saves.write() {
+			let reason = error.clone().unwrap_or_else(|| "the plugin host stopped".into());
+			saves.stop(Error::Plugin(reason));
+		}
+		if let Ok(mut slot) = self.editor.write() {
+			slot.stop(error);
+		}
+	}
+
+	/// Feed the host its open request and then the outbox, until either side goes away.
+	fn write(&self, stdin: ChildStdin, open: Request) {
 		let mut stdin = BufWriter::new(stdin);
 		let mut send = |request: &Request| request.write(&mut stdin).and_then(|()| stdin.flush());
 		// A write fails only once the host is gone, which the reader reports with
@@ -270,8 +363,8 @@ impl Link {
 		if send(&open).is_err() {
 			return;
 		}
-		// Ends when the stage drops its sender, which closes stdin and lets the host exit.
-		for request in queued {
+		// Ends once the outbox closes, which closes stdin and lets the host exit.
+		while let Some(request) = self.outbox.next() {
 			if send(&request).is_err() {
 				return;
 			}
@@ -279,19 +372,62 @@ impl Link {
 	}
 
 	/// Collect the host's answers until it exits, then reap it.
-	fn read(&self, stdout: ChildStdout, answered: SyncSender<Answer>) {
+	fn read(&self, stdout: ChildStdout, answered: Sender<Answer>) {
 		let mut stdout = BufReader::new(stdout);
+		// The parts of the settings the host is sending, by save id.
+		let mut saving: Option<(u64, Vec<u8>)> = None;
 		let failure = loop {
 			match Response::read(&mut stdout) {
-				Ok(Some(Response::Opened { latency, .. })) => {
-					// Published by the status lock `report` takes.
-					self.latency.store(latency, Ordering::Relaxed);
-					self.report(Status::Running);
-				}
+				Ok(Some(Response::Opened { latency, .. })) => self.report(Life::Running { latency }),
 				Ok(Some(Response::Processed { seq, samples })) => {
-					// A full queue means the stage stopped draining, which only a dropped stage does.
+					// Only a dropped stage stops taking them.
 					if answered.send((seq, samples)).is_err() {
 						break None;
+					}
+				}
+				Ok(Some(Response::State { id, part })) => {
+					let bytes = match &mut saving {
+						Some((current, bytes)) if *current == id => bytes,
+						_ => &mut saving.insert((id, Vec::new())).1,
+					};
+					if bytes.len() + part.len() > state::MAX_STATE {
+						break Some(Error::Plugin(format!(
+							"the plugin host sent settings over {} bytes",
+							state::MAX_STATE
+						)));
+					}
+					bytes.extend_from_slice(&part);
+				}
+				Ok(Some(Response::StateEnd { id, error })) => {
+					let bytes = match saving.take() {
+						Some((current, bytes)) if current == id => bytes,
+						_ => Vec::new(),
+					};
+					let answer = match (error, bytes.is_empty()) {
+						(Some(error), _) => Err(Error::Plugin(error)),
+						(None, true) => Err(Error::Unsupported("the plugin keeps no settings".into())),
+						(None, false) => match State::from_bytes(bytes) {
+							Ok(state) => Ok(state),
+							Err(error) => {
+								break Some(Error::Plugin(format!("the plugin host sent bad settings: {error}")));
+							}
+						},
+					};
+					let _hold = kio::hold();
+					if let Ok(mut saves) = self.saves.write() {
+						saves.answer(id, answer);
+					}
+				}
+				Ok(Some(Response::EditorOpened { id, error })) => {
+					let _hold = kio::hold();
+					if let Ok(mut slot) = self.editor.write() {
+						slot.opened(id, error);
+					}
+				}
+				Ok(Some(Response::EditorClosed { id })) => {
+					let _hold = kio::hold();
+					if let Ok(mut slot) = self.editor.write() {
+						slot.closed(id);
 					}
 				}
 				Ok(Some(Response::Failed { message })) => break Some(Error::Plugin(message)),
@@ -302,12 +438,121 @@ impl Link {
 		if let Some(error) = failure {
 			self.fail(error);
 		}
+		// However it ended, no window or read is left.
+		self.stop(None);
 		let child = self.child.lock().expect("not poisoned").take();
 		if let Some(mut child) = child {
 			let _ = child.kill();
 			// Reaps the process so it does not linger as a zombie.
 			let _ = child.wait();
 		}
+	}
+}
+
+/// Requests waiting for the writer thread, in order.
+#[derive(Default)]
+struct Outbox {
+	queue: Mutex<Queue>,
+	ready: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+	requests: VecDeque<Request>,
+	/// Blocks among them, which [`QUEUE`] bounds.
+	blocks: usize,
+	/// Nothing more goes out, which closes the host's input.
+	closed: bool,
+}
+
+impl Outbox {
+	/// Queue a block, unless [`QUEUE`] already wait or the host is gone.
+	fn block(&self, request: Request) -> bool {
+		let mut queue = self.queue.lock().expect("not poisoned");
+		if queue.closed || queue.blocks >= QUEUE {
+			return false;
+		}
+		queue.blocks += 1;
+		queue.requests.push_back(request);
+		self.ready.notify_one();
+		true
+	}
+
+	/// Queue any other request, unless the host is gone.
+	fn control(&self, request: Request) -> bool {
+		let mut queue = self.queue.lock().expect("not poisoned");
+		if queue.closed {
+			return false;
+		}
+		queue.requests.push_back(request);
+		self.ready.notify_one();
+		true
+	}
+
+	/// Wait for the next request, or `None` once closed.
+	fn next(&self) -> Option<Request> {
+		let mut queue = self.queue.lock().expect("not poisoned");
+		loop {
+			if queue.closed {
+				return None;
+			}
+			if let Some(request) = queue.requests.pop_front() {
+				if matches!(request, Request::Process { .. }) {
+					queue.blocks -= 1;
+				}
+				return Some(request);
+			}
+			queue = self.ready.wait(queue).expect("not poisoned");
+		}
+	}
+
+	fn close(&self) {
+		let mut queue = self.queue.lock().expect("not poisoned");
+		queue.closed = true;
+		queue.requests.clear();
+		self.ready.notify_all();
+	}
+}
+
+/// A running plugin in a chain, for [`Chain::state`] and [`Chain::editor`].
+#[derive(Clone)]
+pub(crate) struct Handle(Arc<Link>);
+
+impl Handle {
+	/// The plugin's settings, once it has every edit made so far.
+	pub(crate) async fn state(&self) -> Result<State, Error> {
+		match &*self.0.life.lock().expect("not poisoned") {
+			Life::Loading => return Err(Error::Plugin("the plugin is still loading".into())),
+			Life::Running { .. } => {}
+			Life::Failed(error) => return Err(Error::Plugin(error.clone())),
+		}
+		save::Save::start(self.0.clone())?.answer().await
+	}
+
+	/// The plugin's editor window, once its host has opened it.
+	pub(crate) async fn editor(&self) -> Result<Editor, Error> {
+		match &*self.0.life.lock().expect("not poisoned") {
+			Life::Loading => return Err(Error::Plugin("the plugin is still loading".into())),
+			Life::Running { .. } => {}
+			Life::Failed(error) => return Err(Error::Plugin(error.clone())),
+		}
+		// Dropped with this future, it has the host close the window it may open.
+		let editor = Editor::request(self.0.clone())?;
+		editor.opened().await?;
+		Ok(editor)
+	}
+}
+
+impl Handle {
+	/// Whether both are the same plugin host.
+	pub(crate) fn is(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+impl std::fmt::Debug for Handle {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Handle").finish_non_exhaustive()
 	}
 }
 
@@ -325,6 +570,8 @@ struct Chunk {
 
 /// A plugin in a running chain.
 pub(super) struct PluginStage {
+	/// The settings this stage last accepted. A running host keeps the state
+	/// it started with over a new initial state here.
 	settings: Plugin,
 	sample_rate: u32,
 	channels: usize,
@@ -338,9 +585,8 @@ pub(super) struct PluginStage {
 	link: Arc<Link>,
 }
 
-/// The pipes to a live host's threads.
+/// The answers from a live host's reader thread.
 struct Io {
-	requests: SyncSender<Request>,
 	responses: Receiver<Answer>,
 }
 
@@ -378,14 +624,19 @@ struct Shift {
 }
 
 impl PluginStage {
-	/// Follow the status the host's threads report.
+	/// Follow the life the host's threads report.
 	fn follow(&mut self, frames: usize) {
-		let status = self.link.status.lock().expect("not poisoned").clone();
-		match status {
+		let life = match &*self.link.life.lock().expect("not poisoned") {
+			Life::Loading => None,
+			Life::Running { latency, .. } => Some(Ok(*latency)),
+			Life::Failed(_) => Some(Err(())),
+		};
+		match life {
 			// The host's reader already reported why.
-			Status::Failed(_) => self.stop(),
-			Status::Running if matches!(self.phase, Phase::Loading { .. }) => self.start_shift(),
-			Status::Loading => {
+			Some(Err(())) => self.stop(),
+			Some(Ok(latency)) if matches!(self.phase, Phase::Loading { .. }) => self.start_shift(latency),
+			Some(Ok(_)) => {}
+			None => {
 				if let Phase::Loading { waited, .. } = &mut self.phase {
 					*waited += frames;
 					if *waited > self::frames(LOAD, self.sample_rate) {
@@ -393,7 +644,6 @@ impl PluginStage {
 					}
 				}
 			}
-			Status::Idle | Status::Running => {}
 		}
 	}
 
@@ -454,8 +704,8 @@ impl PluginStage {
 	/// Follow the plugin's own delay from the next block on: hold back that much
 	/// more, and skip the shifted blocks' first frames, which repeat what already
 	/// went out unshifted (or are the plugin's startup output).
-	fn start_shift(&mut self) {
-		let frames = self.link.latency.load(Ordering::Relaxed) as usize;
+	fn start_shift(&mut self, latency: u32) {
+		let frames = latency as usize;
 		if frames > self::frames(MAX_LATENCY, self.sample_rate) {
 			self.fail(format!(
 				"the plugin delays its output by {frames} frames, more than {} s",
@@ -515,14 +765,14 @@ impl Stage for PluginStage {
 
 		let input = std::mem::take(block);
 		let mut seq = None;
-		if let Phase::Running { io, .. } = &self.phase {
+		if let Phase::Running { .. } = &self.phase {
 			let request = Request::Process {
 				seq: self.seq,
 				samples: input.clone(),
 			};
 			// Refused when the host is behind, or gone (which its reader reports):
 			// either way this block goes out unfiltered and counts as a miss.
-			if io.requests.try_send(request).is_ok() {
+			if self.link.outbox.block(request) {
 				seq = Some(self.seq);
 			} else {
 				self.score(false);
@@ -589,28 +839,47 @@ impl Stage for PluginStage {
 		}
 	}
 
-	fn update(&mut self, filter: &Filter, reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, reporter: &Reporter, kept: bool) -> bool {
 		let Filter::Plugin(plugin) = filter else { return false };
-		if *plugin != self.settings {
+		// A plugin that was running when the chain was set keeps its host and
+		// the settings it has been tuned to, whatever initial state the new
+		// filter carries: an opaque state cannot tell a preset to restore from
+		// an older read written back. One that was still loading, or failed,
+		// has nothing to keep, so it starts again on any change, even if it has
+		// finished loading since.
+		let keep = match &*self.link.life.lock().expect("not poisoned") {
+			Life::Running { .. } if kept => plugin.same(&self.settings),
+			_ => *plugin == self.settings,
+		};
+		if !keep {
 			return false;
 		}
+		// The settings it now stands for, though its host never loads them, so
+		// a plugin that fails later retries when set to anything else.
+		self.settings = plugin.clone();
 		// The same plugin keeps its host; it reports into the new list from now on.
 		*self.link.reporter.lock().expect("not poisoned") = reporter.clone();
 		true
 	}
 
 	fn status(&self) -> Status {
-		self.link.status.lock().expect("not poisoned").clone()
+		self.link.life.lock().expect("not poisoned").status()
+	}
+
+	fn plugin(&self) -> Option<Handle> {
+		Some(Handle(self.link.clone()))
 	}
 }
 
 impl Drop for PluginStage {
 	fn drop(&mut self) {
 		self.link.retired.store(true, Ordering::Release);
-		// Closes the host's stdin, which lets a healthy host exit.
 		self.phase = Phase::Stopped { shift: None };
-		// A hung plugin never reads to the end of its input, so do not wait for it.
+		// Closes the host's stdin, which lets a healthy host exit, but a hung
+		// plugin never reads to the end of its input, so do not wait for it.
 		self.link.kill();
+		// The chain replaced the plugin, which closes its editor as expected.
+		self.link.stop(None);
 	}
 }
 

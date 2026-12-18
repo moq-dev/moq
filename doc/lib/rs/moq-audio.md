@@ -47,7 +47,12 @@ down while another chain's output (the microphone's) is active. Each plugin
 runs in its own `moq-audio-plugin-host` process (the `plugin-host` feature), and
 the capture never waits on it: a block the plugin answers late passes through
 unfiltered, and a plugin that crashes, hangs, or keeps missing is bypassed and
-reported as failed. Noise suppression and the limiter delay the source by 20 ms
+reported as failed. `Chain::editor` opens a plugin's own editor window in that
+host process, so a crashing editor costs only its plugin, and `Chain::state`
+asks that host for the plugin's settings, every edit included, as an opaque
+blob to keep in a scene file; a `filter::Plugin` whose `initial_state` carries
+the blob starts with it. Editors use Cocoa on macOS,
+Win32 on Windows, and X11 on Linux. Noise suppression and the limiter delay the source by 20 ms
 and 5 ms, and a plugin by at least 20 ms plus the delay it reports for its own
 processing; the capture timestamps account for it.
 
@@ -146,7 +151,8 @@ cargo install moq-audio --version "=$MOQ_AUDIO_VERSION" --features plugin-host -
 
 Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()?)`
 with an argument such as `--plugin-host` at the app itself, and have its `main`
-call `filter::plugin::serve()` first thing when it sees that argument.
+call `filter::plugin::serve()` first thing when it sees that argument, on the
+main thread, which a plugin's editor window needs.
 
 `pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 

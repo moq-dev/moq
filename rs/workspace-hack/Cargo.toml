@@ -31,7 +31,7 @@ bytemuck = { version = "1", default-features = false, features = ["derive", "ext
 bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 chrono = { version = "0.4", features = ["serde"] }
-clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "gui", "latency", "params", "posix-fd", "state", "timer"] }
 clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
@@ -127,7 +127,7 @@ bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
-clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "gui", "latency", "params", "posix-fd", "state", "timer"] }
 clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
@@ -309,6 +309,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "shm", "xfixes"] }
+x11rb-protocol = { version = "0.14", default-features = false, features = ["randr", "shm", "std", "xfixes"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
@@ -336,6 +338,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "shm", "xfixes"] }
+x11rb-protocol = { version = "0.14", default-features = false, features = ["randr", "shm", "std", "xfixes"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
@@ -349,7 +353,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "evntrace", "in6addr", "inaddr", "minwinbase", "minwindef", "ntsecapi", "processthreadsapi", "winbase", "windef", "winioctl"] }
-windows-26f2e2773eea2a46 = { package = "windows", version = "0.101", features = ["Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant"] }
+windows-26f2e2773eea2a46 = { package = "windows", version = "0.101", features = ["Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging"] }
 windows-7625e418397b3a5d = { package = "windows", version = "0.62", features = ["Foundation_Metadata", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Security_Authorization_AppCapabilityAccess", "Wdk_System_SystemInformation", "Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security_Authorization", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core-26f2e2773eea2a46 = { package = "windows-core", version = "0.101" }
 windows-core-7625e418397b3a5d = { package = "windows-core", version = "0.62" }
@@ -369,7 +373,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "evntrace", "in6addr", "inaddr", "minwinbase", "minwindef", "ntsecapi", "processthreadsapi", "winbase", "windef", "winioctl"] }
-windows-26f2e2773eea2a46 = { package = "windows", version = "0.101", features = ["Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant"] }
+windows-26f2e2773eea2a46 = { package = "windows", version = "0.101", features = ["Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging"] }
 windows-7625e418397b3a5d = { package = "windows", version = "0.62", features = ["Foundation_Metadata", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Security_Authorization_AppCapabilityAccess", "Wdk_System_SystemInformation", "Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security_Authorization", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core-26f2e2773eea2a46 = { package = "windows-core", version = "0.101" }
 windows-core-7625e418397b3a5d = { package = "windows-core", version = "0.62" }
@@ -404,6 +408,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "shm", "xfixes"] }
+x11rb-protocol = { version = "0.14", default-features = false, features = ["randr", "shm", "std", "xfixes"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
@@ -431,6 +437,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "shm", "xfixes"] }
+x11rb-protocol = { version = "0.14", default-features = false, features = ["randr", "shm", "std", "xfixes"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 ### END HAKARI SECTION

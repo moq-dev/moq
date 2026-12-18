@@ -160,7 +160,7 @@ impl Stage for GateStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
 		let Filter::Gate(gate) = filter else { return false };
 		if *gate != self.settings {
 			self.apply(gate);
@@ -286,7 +286,7 @@ impl Stage for CompressorStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
 		let Filter::Compressor(compressor) = filter else {
 			return false;
 		};
@@ -415,7 +415,7 @@ impl Stage for LimiterStage {
 		self.window - 1
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
 		let Filter::Limiter(limiter) = filter else { return false };
 		self.threshold = amplitude(limiter.threshold_db);
 		self.release = coefficient(limiter.release, self.sample_rate);
@@ -532,7 +532,7 @@ impl Stage for DuckStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
 		let Filter::Duck(duck) = filter else { return false };
 		if *duck != self.settings {
 			self.apply(duck);

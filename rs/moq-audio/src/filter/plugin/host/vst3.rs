@@ -4,31 +4,49 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
 
 use ::vst3::Steinberg::Vst::*;
 use ::vst3::Steinberg::*;
-use ::vst3::{Class, ComPtr, ComWrapper, Interface};
+use ::vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 use libloading::Library;
 
-use super::{Instance, Opened, Setup, check_channels, deinterleave, interleave};
+use super::super::state::{Parts, State};
+use super::events::{Events, Window};
+use super::{Audio, Context, Notify, Opened, Plugin, Setup, Task, Work, check_channels, deinterleave, interleave};
 
 const AUDIO_MODULE: &str = "Audio Module Class";
 
-pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opened, String> {
+/// The window type an editor embeds into on this platform.
+#[cfg(target_os = "macos")]
+const PLATFORM: FIDString = kPlatformTypeNSView;
+#[cfg(windows)]
+const PLATFORM: FIDString = kPlatformTypeHWND;
+#[cfg(not(any(target_os = "macos", windows)))]
+const PLATFORM: FIDString = kPlatformTypeX11EmbedWindowID;
+
+pub(super) fn open(
+	path: &Path,
+	id: Option<&str>,
+	setup: &Setup,
+	state: Option<&State>,
+	context: &Context,
+) -> Result<Opened<Vst3>, String> {
 	// Locals drop in reverse order, so an early return unwinds exactly what was set up.
 	let module = Module::load(path)?;
 	let factory = module.factory()?;
 	let (cid, name) = find_class(&factory, path, id)?;
 
 	let host = ComWrapper::new(HostApplication);
-	let context = host
+	let context_object = host
 		.to_com_ptr::<FUnknown>()
 		.ok_or("the host application has no FUnknown")?;
 
 	let component: ComPtr<IComponent> = create(&factory, &cid).map_err(|error| format!("creating {name}: {error}"))?;
-	// SAFETY: `component` is live and not yet initialized, and `context` outlives the component's use of it.
+	// SAFETY: `component` is live and not yet initialized, and `context_object` outlives the component's use of it.
 	check(
-		unsafe { component.initialize(context.as_ptr()) },
+		unsafe { component.initialize(context_object.as_ptr()) },
 		"IComponent::initialize",
 	)?;
 	let initialized = Initialized::new(&component);
@@ -36,7 +54,31 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 		.cast::<IAudioProcessor>()
 		.ok_or_else(|| format!("{name} has no IAudioProcessor"))?;
 
-	let controller = Controller::open(&factory, &component, &context)?;
+	let controller = Controller::open(&factory, &component, &context_object)?;
+	// The edit controller is a separate object, or the component itself.
+	let edit = match &controller {
+		Some(controller) => Some(controller.edit.clone()),
+		None => component.cast::<IEditController>(),
+	};
+	let handler = ComWrapper::new(Handler {
+		work: context.work.clone(),
+		notify: context.notify.clone(),
+	});
+	if let Some(edit) = &edit {
+		let handler = handler
+			.to_com_ptr::<IComponentHandler>()
+			.ok_or("the component handler has no IComponentHandler")?;
+		// SAFETY: `edit` is live and initialized, and holds its own reference to the handler.
+		unsafe { edit.setComponentHandler(handler.as_ptr()) };
+	}
+	match state {
+		Some(state) => load(&component, edit.as_ref(), state).map_err(|error| format!("{name}: {error}"))?,
+		None => {
+			if let Some(controller) = &controller {
+				sync(&component, &controller.edit)?;
+			}
+		}
+	}
 
 	let (inputs, outputs) = Buses::configure(&component, &processor, setup)?;
 
@@ -59,7 +101,7 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 
 	// SAFETY: `component` is live, initialized, and set up.
 	check(unsafe { component.setActive(1) }, "IComponent::setActive")?;
-	let active = Active(component);
+	let active = Active(component.clone());
 
 	// SAFETY: `processor` is live and active. Many plugins leave setProcessing unimplemented.
 	let processing = unsafe { processor.setProcessing(1) };
@@ -68,36 +110,115 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 	}
 	// SAFETY: `processor` is live and active, when VST3 reports latency.
 	let latency = unsafe { processor.getLatencySamples() };
-	let processing = Processing(processor);
 
 	Ok(Opened {
-		instance: Box::new(Plugin {
+		audio: Vst3Audio {
 			channels: setup.channels as usize,
 			inputs,
 			outputs,
-			processing,
+			edits: Vec::new(),
+			processing: Processing(processor),
+		},
+		plugin: Vst3 {
+			name: name.clone(),
+			editor: None,
+			#[cfg(target_os = "linux")]
+			run_loop: RunLoop {
+				registry: context.registry.clone(),
+				handlers: Rc::default(),
+			},
+			edit: edit.clone(),
+			work: context.work.clone(),
+			component,
 			_active: active,
+			_handler: handler,
 			_controller: controller,
 			_component: initialized,
-			_context: context,
+			_context: context_object,
 			_host: host,
 			_factory: factory,
 			_module: module,
-		}),
+		},
 		name,
 		latency,
 	})
 }
 
-/// A loaded, active module. Fields drop in declaration order, which is the
-/// VST3 teardown order: stop processing, deactivate, disconnect, terminate,
-/// release, then exit and unload the module.
-struct Plugin {
-	channels: usize,
-	inputs: Buses,
-	outputs: Buses,
-	processing: Processing,
+/// Load saved settings: the component's, which the controller then mirrors, then the controller's own.
+fn load(component: &ComPtr<IComponent>, edit: Option<&ComPtr<IEditController>>, state: &State) -> Result<(), String> {
+	let Parts::Vst3 {
+		component: saved,
+		controller: own,
+	} = state.parts()
+	else {
+		return Err("a CLAP plugin's settings cannot load into a VST3 plugin".into());
+	};
+	let refused = |call: &str, result: tresult| format!("it refused its saved settings ({call}: {result})");
+	// A component that saved nothing keeps its settings in the controller
+	// alone, and may refuse to load any of its own.
+	if !saved.is_empty() {
+		// SAFETY: `component` is live and initialized, and the stream outlives the call.
+		let result = Stream::reading(saved, |stream| unsafe { component.setState(stream) })?;
+		if result != kResultOk {
+			return Err(refused("IComponent::setState", result));
+		}
+	}
+	let Some(edit) = edit else {
+		// The controller's own settings live nowhere else, so dropping them is no load.
+		return match own.is_empty() {
+			true => Ok(()),
+			false => Err("it has no edit controller for its saved controller settings".into()),
+		};
+	};
+	if !saved.is_empty() {
+		// SAFETY: `edit` is live and initialized, and the stream outlives the call.
+		let result = Stream::reading(saved, |stream| unsafe { edit.setComponentState(stream) })?;
+		if result != kResultOk && result != kNotImplemented {
+			return Err(refused("IEditController::setComponentState", result));
+		}
+	}
+	if !own.is_empty() {
+		// SAFETY: as above.
+		let result = Stream::reading(own, |stream| unsafe { edit.setState(stream) })?;
+		// Unlike the component's settings it mirrors above, these exist only
+		// here, so a controller that cannot take them refuses them.
+		if result != kResultOk {
+			return Err(refused("IEditController::setState", result));
+		}
+	}
+	Ok(())
+}
+
+/// Hand the component's state to a separate controller.
+fn sync(component: &ComPtr<IComponent>, edit: &ComPtr<IEditController>) -> Result<(), String> {
+	// SAFETY: `component` is live, and the stream outlives the call.
+	let Some(state) = Stream::writing(|stream| unsafe { component.getState(stream) }, "IComponent::getState")? else {
+		return Ok(());
+	};
+	// SAFETY: `edit` is live and initialized, and the stream outlives the call.
+	let result = Stream::reading(&state, |stream| unsafe { edit.setComponentState(stream) })?;
+	if result == kNotImplemented {
+		return Ok(());
+	}
+	check(result, "IEditController::setComponentState")
+}
+
+/// A loaded, active module's main-thread side. Fields drop in declaration
+/// order, which is the VST3 teardown order once the audio side has stopped
+/// processing: close the editor, deactivate, disconnect, terminate, release,
+/// then exit and unload the module.
+pub(super) struct Vst3 {
+	/// The editor window's title.
+	name: String,
+	editor: Option<View>,
+	#[cfg(target_os = "linux")]
+	run_loop: RunLoop,
+	edit: Option<ComPtr<IEditController>>,
+	/// Where parameter values go to the processor.
+	work: Sender<Work>,
+	component: ComPtr<IComponent>,
 	_active: Active,
+	_handler: ComWrapper<Handler>,
 	_controller: Option<Controller>,
 	_component: Initialized,
 	_context: ComPtr<FUnknown>,
@@ -106,13 +227,355 @@ struct Plugin {
 	_module: Module,
 }
 
-impl Instance for Plugin {
-	fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), String> {
-		let frames = input.len() / self.channels;
-		deinterleave(input, self.channels, &mut self.inputs.buses[0]);
-		for plane in self.inputs.buses[1..].iter_mut().flatten() {
-			plane.fill(0.0);
+impl Plugin for Vst3 {
+	type Audio = Vst3Audio;
+
+	fn save(&mut self) -> Result<Option<State>, String> {
+		// SAFETY: the component is live, and the stream outlives the call.
+		let component = Stream::writing(
+			|stream| unsafe { self.component.getState(stream) },
+			"IComponent::getState",
+		)?;
+		let controller = match &self.edit {
+			// SAFETY: the controller is live, and the stream outlives the call.
+			Some(edit) => Stream::writing(|stream| unsafe { edit.getState(stream) }, "IEditController::getState")?,
+			None => None,
+		};
+		if component.is_none() && controller.is_none() {
+			return Ok(None);
 		}
+		State::vst3(&component.unwrap_or_default(), &controller.unwrap_or_default()).map(Some)
+	}
+
+	/// A view resizes through its own frame and closes with its own window, so
+	/// nothing it asks reaches a later editor, and the id goes unused.
+	fn open_editor(&mut self, _id: u64, events: &mut Events) -> Result<(), String> {
+		let edit = self.edit.as_ref().ok_or("the plugin has no editor")?;
+		events.start()?;
+		// SAFETY: `edit` is live and initialized; a view comes with one reference for us.
+		let view =
+			unsafe { ComPtr::from_raw(edit.createView(c"editor".as_ptr())) }.ok_or("the plugin has no editor")?;
+		// SAFETY: `view` is live, and `PLATFORM` is a constant string.
+		if unsafe { view.isPlatformTypeSupported(PLATFORM) } != kResultTrue {
+			return Err("the plugin's editor does not embed in this platform's windows".into());
+		}
+		let mut rect = ViewRect {
+			left: 0,
+			top: 0,
+			right: 640,
+			bottom: 480,
+		};
+		// SAFETY: `view` is live, and `rect` outlives the call. A view that
+		// keeps no size of its own leaves the default.
+		unsafe { view.getSize(&mut rect) };
+		let (width, height) = size(&rect);
+		let window = Rc::new(RefCell::new(events.window(&self.name, width, height)?));
+		let frame = ComWrapper::new(Frame {
+			window: window.clone(),
+			#[cfg(target_os = "linux")]
+			run_loop: self.run_loop.clone(),
+		});
+		let frame = frame
+			.to_com_ptr::<IPlugFrame>()
+			.ok_or("the editor frame has no IPlugFrame")?;
+		// SAFETY: `view` is live, and `View` keeps the frame alive until the view lets go of it.
+		unsafe { view.setFrame(frame.as_ptr()) };
+		let parent = window.borrow().parent();
+		// SAFETY: `view` is live, and the window outlives it, since `View` removes the view first.
+		let attached = unsafe { view.attached(parent, PLATFORM) };
+		if attached != kResultOk {
+			// SAFETY: `view` is live.
+			unsafe { view.setFrame(ptr::null_mut()) };
+			return Err(format!("IPlugView::attached failed ({attached})"));
+		}
+		self.editor = Some(View {
+			view,
+			_frame: frame,
+			window,
+		});
+		Ok(())
+	}
+
+	fn close_editor(&mut self) {
+		self.editor = None;
+	}
+
+	fn parameters(&mut self) {
+		let Some(edit) = &self.edit else { return };
+		// SAFETY: `edit` is live and initialized.
+		let count = unsafe { edit.getParameterCount() };
+		for index in 0..count {
+			// SAFETY: a ParameterInfo is plain data, which the call fills in.
+			let mut info: ParameterInfo = unsafe { std::mem::zeroed() };
+			// SAFETY: `edit` is live, and `info` outlives the call.
+			if unsafe { edit.getParameterInfo(index, &mut info) } != kResultOk
+				|| info.flags & ParameterInfo_::ParameterFlags_::kIsReadOnly != 0
+			{
+				continue;
+			}
+			// SAFETY: `edit` is live.
+			let value = unsafe { edit.getParamNormalized(info.id) };
+			// Gone only once the audio thread failed, which it reports.
+			let _ = self.work.send(Work::Edit { id: info.id, value });
+		}
+	}
+
+	fn editor_closed(&self) -> bool {
+		self.editor.as_ref().is_some_and(|view| view.window.borrow().closed())
+	}
+
+	#[cfg(target_os = "linux")]
+	fn fired(&mut self, fired: super::events::Fired) {
+		self.run_loop.fire(fired);
+	}
+
+	fn close(mut self, _stopped: ()) {
+		self.close_editor();
+	}
+}
+
+/// A view's size in pixels, or points on macOS.
+fn size(rect: &ViewRect) -> (u32, u32) {
+	let width = rect.right.saturating_sub(rect.left).max(1);
+	let height = rect.bottom.saturating_sub(rect.top).max(1);
+	(width as u32, height as u32)
+}
+
+/// An open editor: the plugin's view, attached to our window.
+struct View {
+	view: ComPtr<IPlugView>,
+	/// Our own reference to the view's frame, which a plugin may hold without
+	/// one of its own, so it outlives the view letting go of it.
+	_frame: ComPtr<IPlugFrame>,
+	window: Rc<RefCell<Window>>,
+}
+
+impl Drop for View {
+	fn drop(&mut self) {
+		// SAFETY: the view is live and attached; the frame and window go only after this.
+		unsafe {
+			self.view.removed();
+			self.view.setFrame(ptr::null_mut());
+		}
+	}
+}
+
+/// The editor's frame, which resizes our window when the view asks.
+struct Frame {
+	window: Rc<RefCell<Window>>,
+	#[cfg(target_os = "linux")]
+	run_loop: RunLoop,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Class for Frame {
+	type Interfaces = (IPlugFrame,);
+}
+
+/// On Linux the frame is also the run loop a view's own timers and descriptors run on.
+#[cfg(target_os = "linux")]
+impl Class for Frame {
+	type Interfaces = (IPlugFrame, Linux::IRunLoop);
+}
+
+impl IPlugFrameTrait for Frame {
+	unsafe fn resizeView(&self, view: *mut IPlugView, new_size: *mut ViewRect) -> tresult {
+		// SAFETY: the view passes itself and a size it owns for the call.
+		let (Some(view), Some(rect)) = (unsafe { ComRef::from_raw(view) }, unsafe { new_size.as_mut() }) else {
+			return kInvalidArgument;
+		};
+		let (width, height) = size(rect);
+		// A view resizing again from inside its own resize finds the window busy, and keeps its size.
+		let Ok(mut window) = self.window.try_borrow_mut() else {
+			return kResultFalse;
+		};
+		window.resize(width, height);
+		drop(window);
+		// SAFETY: the view is live, and VST3 has the host confirm the size through onSize.
+		unsafe { view.onSize(rect) }
+	}
+}
+
+/// The descriptors and timers a Linux view asked the host's loop to run.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct RunLoop {
+	registry: super::events::Registry,
+	handlers: Rc<RefCell<Handlers>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Handlers {
+	fds: Vec<(std::os::fd::RawFd, ComPtr<Linux::IEventHandler>)>,
+	timers: Vec<(u32, ComPtr<Linux::ITimerHandler>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl RunLoop {
+	/// Run the handler the descriptor or timer belongs to.
+	fn fire(&self, fired: super::events::Fired) {
+		use super::events::Fired;
+		use ::vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
+		// Cloned out first: a handler may register or unregister as it runs.
+		match fired {
+			Fired::Fd(fd, _) => {
+				let handler = self
+					.handlers
+					.borrow()
+					.fds
+					.iter()
+					.find(|(watched, _)| *watched == fd)
+					.map(|(_, handler)| handler.clone());
+				if let Some(handler) = handler {
+					// SAFETY: a live handler, on the main thread it registered from.
+					unsafe { handler.onFDIsSet(fd) };
+				}
+			}
+			Fired::Timer(id) => {
+				let handler = self
+					.handlers
+					.borrow()
+					.timers
+					.iter()
+					.find(|(timer, _)| *timer == id)
+					.map(|(_, handler)| handler.clone());
+				if let Some(handler) = handler {
+					// SAFETY: as above.
+					unsafe { handler.onTimer() };
+				}
+			}
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Linux::IRunLoopTrait for Frame {
+	unsafe fn registerEventHandler(&self, handler: *mut Linux::IEventHandler, fd: Linux::FileDescriptor) -> tresult {
+		// SAFETY: the view passes a live handler, which we keep our own reference to.
+		let Some(handler) = (unsafe { ComRef::from_raw(handler) }) else {
+			return kInvalidArgument;
+		};
+		let interest = super::events::Interest {
+			read: true,
+			..Default::default()
+		};
+		if !self.run_loop.registry.watch(fd, interest) {
+			return kResultFalse;
+		}
+		self.run_loop.handlers.borrow_mut().fds.push((fd, handler.to_com_ptr()));
+		kResultOk
+	}
+
+	unsafe fn unregisterEventHandler(&self, handler: *mut Linux::IEventHandler) -> tresult {
+		let mut handlers = self.run_loop.handlers.borrow_mut();
+		let (gone, kept) = std::mem::take(&mut handlers.fds)
+			.into_iter()
+			.partition(|(_, registered)| registered.as_ptr() == handler);
+		handlers.fds = kept;
+		let gone: Vec<_> = gone;
+		for (fd, _) in &gone {
+			self.run_loop.registry.unwatch(*fd);
+		}
+		if gone.is_empty() { kInvalidArgument } else { kResultOk }
+	}
+
+	unsafe fn registerTimer(&self, handler: *mut Linux::ITimerHandler, milliseconds: Linux::TimerInterval) -> tresult {
+		// SAFETY: the view passes a live handler, which we keep our own reference to.
+		let Some(handler) = (unsafe { ComRef::from_raw(handler) }) else {
+			return kInvalidArgument;
+		};
+		let id = self
+			.run_loop
+			.registry
+			.timer(std::time::Duration::from_millis(milliseconds));
+		self.run_loop
+			.handlers
+			.borrow_mut()
+			.timers
+			.push((id, handler.to_com_ptr()));
+		kResultOk
+	}
+
+	unsafe fn unregisterTimer(&self, handler: *mut Linux::ITimerHandler) -> tresult {
+		let mut handlers = self.run_loop.handlers.borrow_mut();
+		let (gone, kept) = std::mem::take(&mut handlers.timers)
+			.into_iter()
+			.partition(|(_, registered)| registered.as_ptr() == handler);
+		handlers.timers = kept;
+		let gone: Vec<_> = gone;
+		for (id, _) in &gone {
+			self.run_loop.registry.cancel(*id);
+		}
+		if gone.is_empty() { kInvalidArgument } else { kResultOk }
+	}
+}
+
+/// Takes the edit controller's edits to the processor.
+struct Handler {
+	work: Sender<Work>,
+	notify: Notify,
+}
+
+impl Class for Handler {
+	type Interfaces = (IComponentHandler,);
+}
+
+impl IComponentHandlerTrait for Handler {
+	unsafe fn beginEdit(&self, _id: ParamID) -> tresult {
+		kResultOk
+	}
+
+	unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
+		// Gone only once the audio thread failed, which it reports.
+		let _ = self.work.send(Work::Edit { id, value });
+		kResultOk
+	}
+
+	unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+		kResultOk
+	}
+
+	/// The host never restarts a plugin: it keeps its configuration until the
+	/// chain sets it again. A controller that changed many values at once (a
+	/// preset, say) asks for them to be read back, which the processor needs too.
+	unsafe fn restartComponent(&self, flags: int32) -> tresult {
+		if flags & RestartFlags_::kParamValuesChanged as int32 != 0 {
+			self.notify.send(Task::Parameters);
+		}
+		kResultOk
+	}
+}
+
+/// A loaded, active module's audio side.
+pub(super) struct Vst3Audio {
+	channels: usize,
+	inputs: Buses,
+	outputs: Buses,
+	/// Edits for the next block, the latest value of each parameter.
+	edits: Vec<(ParamID, ParamValue)>,
+	processing: Processing,
+}
+
+// SAFETY: after `open`, only the audio thread touches the processor and its
+// buffers. VST3 runs `process` on a thread of the host's choosing, apart from
+// the thread that set the plugin up and runs its editor.
+unsafe impl Send for Vst3Audio {}
+
+impl Vst3Audio {
+	/// Run one block of `frames` through the processor, with any pending edits.
+	fn run(&mut self, frames: usize) -> Result<(), String> {
+		let changes = match self.edits.is_empty() {
+			true => None,
+			false => {
+				let changes = ComWrapper::new(Changes::new(self.edits.drain(..)));
+				Some(
+					changes
+						.to_com_ptr::<IParameterChanges>()
+						.ok_or("the parameter changes have no IParameterChanges")?,
+				)
+			}
+		};
 		let mut data = ProcessData {
 			processMode: ProcessModes_::kRealtime as _,
 			symbolicSampleSize: SymbolicSampleSizes_::kSample32 as _,
@@ -121,21 +584,126 @@ impl Instance for Plugin {
 			numOutputs: self.outputs.buses.len() as i32,
 			inputs: self.inputs.prepare(),
 			outputs: self.outputs.prepare(),
-			inputParameterChanges: ptr::null_mut(),
+			inputParameterChanges: changes.as_ref().map_or(ptr::null_mut(), ComPtr::as_ptr),
 			outputParameterChanges: ptr::null_mut(),
 			inputEvents: ptr::null_mut(),
 			outputEvents: ptr::null_mut(),
 			processContext: ptr::null_mut(),
 		};
-		// SAFETY: the processor is active and processing, and every bus buffer
+		// SAFETY: the processor is active and processing, every bus buffer
 		// points at planes of at least `frames` samples (main inputs hold exactly
-		// `frames`, everything else `max_frames`), which nothing touches until the call returns.
+		// `frames`, everything else `max_frames`), and the changes outlive the
+		// call, none of which anything touches until it returns.
 		check(
 			unsafe { self.processing.0.process(&mut data) },
 			"IAudioProcessor::process",
-		)?;
+		)
+	}
+}
+
+impl Audio for Vst3Audio {
+	type Stopped = ();
+
+	fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), String> {
+		let frames = input.len() / self.channels;
+		deinterleave(input, self.channels, &mut self.inputs.buses[0]);
+		for plane in self.inputs.buses[1..].iter_mut().flatten() {
+			plane.fill(0.0);
+		}
+		self.run(frames)?;
 		interleave(&self.outputs.buses[0], self.channels, output);
 		Ok(())
+	}
+
+	fn edit(&mut self, id: u32, value: f64) {
+		match self.edits.iter_mut().find(|(edited, _)| *edited == id) {
+			Some(edit) => edit.1 = value,
+			None => self.edits.push((id, value)),
+		}
+	}
+
+	/// Hand pending edits over in a block of no samples, which VST3 defines as
+	/// a parameter flush.
+	fn flush(&mut self) -> Result<(), String> {
+		if self.edits.is_empty() {
+			return Ok(());
+		}
+		self.run(0)
+	}
+
+	/// Stops processing here, on the thread that processed.
+	fn stop(self) {}
+}
+
+/// One block's parameter changes: each edited parameter's latest value, from its start.
+struct Changes {
+	queues: Vec<ComPtr<IParamValueQueue>>,
+}
+
+impl Changes {
+	fn new(edits: impl Iterator<Item = (ParamID, ParamValue)>) -> Self {
+		let queues = edits
+			.filter_map(|(id, value)| ComWrapper::new(Point { id, value }).to_com_ptr::<IParamValueQueue>())
+			.collect();
+		Self { queues }
+	}
+}
+
+impl Class for Changes {
+	type Interfaces = (IParameterChanges,);
+}
+
+impl IParameterChangesTrait for Changes {
+	unsafe fn getParameterCount(&self) -> int32 {
+		self.queues.len() as int32
+	}
+
+	unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
+		// Borrowed, as VST3 hands queues out: the changes keep them alive for the block.
+		usize::try_from(index)
+			.ok()
+			.and_then(|index| self.queues.get(index))
+			.map_or(ptr::null_mut(), ComPtr::as_ptr)
+	}
+
+	unsafe fn addParameterData(&self, _id: *const ParamID, _index: *mut int32) -> *mut IParamValueQueue {
+		ptr::null_mut()
+	}
+}
+
+/// One parameter's new value, from the start of the block.
+struct Point {
+	id: ParamID,
+	value: ParamValue,
+}
+
+impl Class for Point {
+	type Interfaces = (IParamValueQueue,);
+}
+
+impl IParamValueQueueTrait for Point {
+	unsafe fn getParameterId(&self) -> ParamID {
+		self.id
+	}
+
+	unsafe fn getPointCount(&self) -> int32 {
+		1
+	}
+
+	unsafe fn getPoint(&self, index: int32, offset: *mut int32, value: *mut ParamValue) -> tresult {
+		if index != 0 || offset.is_null() || value.is_null() {
+			return kInvalidArgument;
+		}
+		// SAFETY: the processor passes two writable values.
+		unsafe {
+			*offset = 0;
+			*value = self.value;
+		}
+		kResultOk
+	}
+
+	unsafe fn addPoint(&self, _offset: int32, _value: ParamValue, _index: *mut int32) -> tresult {
+		kResultFalse
 	}
 }
 
@@ -419,8 +987,9 @@ impl Drop for Link {
 	}
 }
 
-/// A separate edit controller, initialized, connected, and synced to the component's state.
+/// A separate edit controller, initialized and connected to the component.
 struct Controller {
+	edit: ComPtr<IEditController>,
 	// Disconnected before the controller terminates.
 	_links: Option<(Link, Link)>,
 	_controller: Initialized,
@@ -458,32 +1027,11 @@ impl Controller {
 			(Some(from), Some(to)) => Some((Link::connect(&from, &to)?, Link::connect(&to, &from)?)),
 			_ => None,
 		};
-		Self::sync(component, &controller)?;
 		Ok(Some(Controller {
+			edit: controller,
 			_links: links,
 			_controller: initialized,
 		}))
-	}
-
-	/// Hand the component's state to the controller.
-	fn sync(component: &ComPtr<IComponent>, controller: &ComPtr<IEditController>) -> Result<(), String> {
-		let stream = ComWrapper::new(Stream::default());
-		let pointer = stream
-			.to_com_ptr::<IBStream>()
-			.ok_or("the state stream has no IBStream")?;
-		// SAFETY: `component` is live, and `pointer` holds a reference to the stream for the call.
-		let result = unsafe { component.getState(pointer.as_ptr()) };
-		if result == kNotImplemented {
-			return Ok(());
-		}
-		check(result, "IComponent::getState")?;
-		stream.position.set(0);
-		// SAFETY: `controller` is live and initialized, and `pointer` holds a reference to the stream for the call.
-		let result = unsafe { controller.setComponentState(pointer.as_ptr()) };
-		if result == kNotImplemented {
-			return Ok(());
-		}
-		check(result, "IEditController::setComponentState")
 	}
 }
 
@@ -517,11 +1065,40 @@ impl IHostApplicationTrait for HostApplication {
 	}
 }
 
-/// An in-memory stream carrying the component's state to its controller.
+/// An in-memory stream carrying a component's or controller's state.
 #[derive(Default)]
 struct Stream {
 	data: RefCell<Vec<u8>>,
 	position: Cell<usize>,
+}
+
+impl Stream {
+	/// Hand `bytes` to `call` as a stream to read, and return what it answers.
+	fn reading(bytes: &[u8], call: impl FnOnce(*mut IBStream) -> tresult) -> Result<tresult, String> {
+		let stream = ComWrapper::new(Stream {
+			data: RefCell::new(bytes.to_vec()),
+			position: Cell::new(0),
+		});
+		let pointer = stream
+			.to_com_ptr::<IBStream>()
+			.ok_or("the state stream has no IBStream")?;
+		Ok(call(pointer.as_ptr()))
+	}
+
+	/// What `call` writes into a stream, or `None` when it saves nothing.
+	fn writing(call: impl FnOnce(*mut IBStream) -> tresult, name: &str) -> Result<Option<Vec<u8>>, String> {
+		let stream = ComWrapper::new(Stream::default());
+		let pointer = stream
+			.to_com_ptr::<IBStream>()
+			.ok_or("the state stream has no IBStream")?;
+		let result = call(pointer.as_ptr());
+		if result == kNotImplemented {
+			return Ok(None);
+		}
+		check(result, name)?;
+		drop(pointer);
+		Ok(Some(stream.data.take()))
+	}
 }
 
 impl Class for Stream {
@@ -819,81 +1396,4 @@ mod macos {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const PROCESSOR: &str = "6D6F714148616C6650726F6300000001";
-
-	fn setup(channels: u32) -> Setup {
-		Setup {
-			sample_rate: 48_000,
-			channels,
-			max_frames: 256,
-		}
-	}
-
-	fn halves(channels: u32) {
-		let Opened { mut instance, name, .. } = open(&super::super::test_plugins(), None, &setup(channels)).unwrap();
-		assert_eq!(name, "Half");
-		// A full block, then a shorter one, through the same buffers.
-		for frames in [256, 100] {
-			let input: Vec<f32> = (0..frames * channels as usize)
-				.map(|index| index as f32 / 1000.0)
-				.collect();
-			let mut output = vec![0.0; input.len()];
-			instance.process(&input, &mut output).unwrap();
-			let expected: Vec<f32> = input.iter().map(|sample| sample * 0.5).collect();
-			assert_eq!(output, expected);
-		}
-	}
-
-	#[test]
-	fn halves_stereo() {
-		halves(2);
-	}
-
-	#[test]
-	fn halves_mono() {
-		halves(1);
-	}
-
-	#[test]
-	fn opens_by_id_in_any_case() {
-		for id in [PROCESSOR.to_string(), PROCESSOR.to_lowercase()] {
-			let opened = open(&super::super::test_plugins(), Some(&id), &setup(2)).unwrap();
-			assert_eq!(opened.name, "Half");
-		}
-	}
-
-	#[test]
-	fn unknown_id_lists_classes() {
-		let Err(error) = open(
-			&super::super::test_plugins(),
-			Some("00000000000000000000000000000000"),
-			&setup(2),
-		) else {
-			panic!("an unknown id opened");
-		};
-		assert!(error.contains(&format!("Half ({PROCESSOR})")), "{error}");
-	}
-
-	#[test]
-	fn stream_round_trips() {
-		let stream = ComWrapper::new(Stream::default());
-		let pointer = stream.to_com_ptr::<IBStream>().unwrap();
-		let mut bytes = *b"state";
-		let (mut written, mut read, mut position) = (0, 0, 0);
-		let mut back = [0u8; 8];
-		// SAFETY: every pointer is to a live local that outlives its call.
-		unsafe {
-			assert_eq!(pointer.write(bytes.as_mut_ptr().cast(), 5, &mut written), kResultOk);
-			assert_eq!(
-				pointer.seek(0, IBStream_::IStreamSeekMode_::kIBSeekSet as i32, &mut position),
-				kResultOk
-			);
-			assert_eq!(pointer.read(back.as_mut_ptr().cast(), 8, &mut read), kResultOk);
-		}
-		assert_eq!((written, position, read), (5, 0, 5));
-		assert_eq!(&back[..5], b"state");
-	}
-}
+mod test;

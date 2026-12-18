@@ -186,7 +186,7 @@ impl Stage for SuppressStage {
 		self.algorithmic + self.held
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
 		matches!(filter, Filter::Suppress(_))
 	}
 }

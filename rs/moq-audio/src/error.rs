@@ -65,8 +65,10 @@ pub enum Error {
 	},
 
 	/// A filter chain's plugin failed to load, crashed, or kept missing its
-	/// deadline. The chain bypasses that filter and keeps the audio flowing;
-	/// `filter::Status::Failed` carries this to the chain's observers.
+	/// deadline, which the chain bypasses while the audio keeps flowing and
+	/// `filter::Status::Failed` carries to its observers. Also a request to a
+	/// plugin that is not running or cannot answer it, such as reading its
+	/// settings or opening its editor, which leaves the plugin as it was.
 	#[error("audio plugin: {0}")]
 	Plugin(String),
 
