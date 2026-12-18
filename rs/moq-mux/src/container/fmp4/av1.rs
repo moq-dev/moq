@@ -19,6 +19,10 @@ const MAX_LEAD: usize = 64 * 1024;
 /// prefix included, so a sample that fits only as it came publishes as it came.
 const MAX_RESTORED: usize = 32 * 1024 * 1024 - 1024;
 
+/// The largest sequence header held to restore. A conformant one, with all 32 operating points and
+/// their decoder models, stays well under this; a larger one is not repeated into later samples.
+const MAX_HEADER: usize = 1024;
+
 /// An AV1 track's held sequence header.
 pub(super) struct Av1 {
 	/// The `av1C`'s whole sequence header, the fallback when the one in band is unknown.
@@ -97,10 +101,12 @@ impl Av1 {
 	}
 }
 
-/// Whether `obu` is one sequence header that states its size and holds every byte it declares, so
-/// it can go ahead of a sample's other OBUs.
+/// Whether `obu` is one sequence header, no longer than [`MAX_HEADER`], that states its size and
+/// holds every byte it declares, so it can go ahead of a sample's other OBUs.
 fn whole(obu: &[u8]) -> bool {
-	obu.first().is_some_and(|header| header & 0x02 != 0) && lead(obu, obu.len()) == Lead::Carries(0..obu.len())
+	obu.len() <= MAX_HEADER
+		&& obu.first().is_some_and(|header| header & 0x02 != 0)
+		&& lead(obu, obu.len()) == Lead::Carries(0..obu.len())
 }
 
 #[cfg(test)]

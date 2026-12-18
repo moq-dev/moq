@@ -2129,6 +2129,11 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
 	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
+		// As in `finish`, a sync sample held for its AV1 lead opens first, so the group before it
+		// closes whole even when the publisher drops the import after a read error.
+		if let Err(err) = self.open_held() {
+			tracing::debug!(%err, "could not open the AV1 sample held when the import dropped");
+		}
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort(&mut self.tracks);
 		}
