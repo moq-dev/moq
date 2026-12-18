@@ -323,8 +323,7 @@ interface SubscribeEntry {
 }
 
 type GroupRead =
-	| { key: bigint; stop: (cause: Error) => void }
-	| { key: bigint; producer: netGroup.Producer; lost: Error };
+	{ key: bigint; stop: (cause: Error) => void } | { key: bigint; producer: netGroup.Producer; lost: Error };
 
 // The group a lite-07 one-shot fetch delivers into.
 interface FetchTarget {

@@ -61,11 +61,7 @@ import { decodeTracksEventMaybe, encodeTracksEvent, Tracks } from "./tracks.ts";
 import { Version, versionName } from "./version.ts";
 
 type Comparison =
-	| "exact"
-	| "routing"
-	| "rust_only"
-	| { decode_only: string }
-	| { projected: { field: string; hex: string | null } };
+	"exact" | "routing" | "rust_only" | { decode_only: string } | { projected: { field: string; hex: string | null } };
 interface Wire {
 	target: "wire";
 	version: string;
