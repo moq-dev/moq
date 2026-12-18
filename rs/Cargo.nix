@@ -20598,6 +20598,10 @@ rec {
             packageId = "num_enum";
           }
           {
+            name = "parking_lot";
+            packageId = "parking_lot 0.13.0";
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
