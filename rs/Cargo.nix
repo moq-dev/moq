@@ -18666,6 +18666,11 @@ rec {
         ];
         devDependencies = [
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+          {
             name = "tempfile";
             packageId = "tempfile";
           }
