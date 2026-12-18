@@ -1061,10 +1061,10 @@ impl Track {
 
 	/// Whether a frame the inferred clock gave `dts` goes out, as [`Returned`] decides after a
 	/// return mid-group.
-	fn returns(&mut self, pending: &Pending, dts: u64) -> bool {
+	fn returns(&mut self, pending: &Pending, dts: i128) -> bool {
 		match self.returned {
 			Returned::Settled => true,
-			Returned::Following if dts <= to_ticks(pending.frame.timestamp) => true,
+			Returned::Following if dts <= i128::from(to_ticks(pending.frame.timestamp)) => true,
 			Returned::Following => {
 				self.base.1 += 1;
 				self.base.2 += 1;
