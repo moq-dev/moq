@@ -174,6 +174,66 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 	);
 }
 
+/// A fired stop ends a live publish cleanly without the linger: its catalog finishes where it
+/// got to, and the ingest returns at once while the caller is still connected.
+#[tokio::test]
+async fn a_stop_finishes_the_ingest_without_lingering() {
+	kio::clock::host_time(); // real SRT sockets
+	const LATENCY: Duration = Duration::from_millis(300);
+	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+		.await
+		.unwrap();
+	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+	let Some(Request::Publish(publish)) = server.accept().await else {
+		panic!("m=publish must create a publish request");
+	};
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let consumer = origin.consume();
+	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+	import.ingest.linger = Duration::from_secs(3600);
+	let stop = import.ingest.stop.clone();
+	let mut ingest = std::pin::pin!(publish.accept(import));
+
+	let listed = async {
+		let mut sender = caller.await.unwrap();
+		for payload in CLIP.chunks(SRT_PAYLOAD) {
+			sender
+				.send(kio::clock::now(), Bytes::copy_from_slice(payload))
+				.await
+				.unwrap();
+		}
+		let broadcast = consumer
+			.follow("live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalog = broadcast
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(catalog.recv_group().await.unwrap().is_some(), "a catalog");
+		(sender, catalog)
+	};
+	let (sender, mut catalog) = tokio::select! {
+		result = &mut ingest => panic!("the ingest ended: {result:?}"),
+		listed = kio::clock::timeout(Duration::from_secs(10), listed) => listed.expect("no catalog"),
+	};
+
+	stop.stop();
+	kio::clock::timeout(Duration::from_secs(10), ingest)
+		.await
+		.expect("the stop waited through the linger")
+		.unwrap();
+	while catalog.recv_group().await.expect("finished cleanly").is_some() {}
+	drop(sender);
+}
+
 /// A report counting `packets` packets of `payload` SRT payload bytes each, the way
 /// kodecs-srt does: IPv4, UDP, and SRT headers included.
 fn report(packets: u64, payload: u64) -> SocketStatistics {

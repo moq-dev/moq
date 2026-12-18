@@ -1,6 +1,5 @@
 use anyhow::Context;
 use moq_mux::container::{flv, fmp4, mp4, ts};
-use tokio_util::sync::CancellationToken;
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -704,7 +703,7 @@ impl Publish {
 	}
 
 	/// Drive the source until stdin EOF (or the capture devices stop).
-	pub async fn run(self, stop: CancellationToken) -> anyhow::Result<()> {
+	pub async fn run(self, stop: moq_mux::Stop) -> anyhow::Result<()> {
 		match self.source {
 			Source::Stream { decoder, catalog } => {
 				let pending = match (&self.route, self.announce) {
@@ -747,7 +746,7 @@ async fn capture(
 	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
-	stop: CancellationToken,
+	stop: moq_mux::Stop,
 ) -> anyhow::Result<()> {
 	drop(gate);
 	let has_video = video.is_some();
@@ -771,7 +770,7 @@ async fn capture(
 						let mut run = crate::boxed(|| driver.run());
 						tokio::select! {
 							result = &mut run => result,
-							() = stop.cancelled() => {
+							() = stop.stopped() => {
 								publication.finish();
 								run.await
 							}
@@ -847,7 +846,7 @@ async fn publish_audio(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
 	(config, encode, on_demand): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
-	stop: CancellationToken,
+	stop: moq_mux::Stop,
 ) -> anyhow::Result<anyhow::Result<()>> {
 	let mut reopen = Reopen::default();
 	let mut published = false;
@@ -855,7 +854,7 @@ async fn publish_audio(
 		let mut live = None;
 		let attempt = async {
 			let open = crate::boxed(|| moq_audio::capture::Producer::open(config.clone()));
-			let Some(capture) = stop.run_until_cancelled(open).await else {
+			let Some(capture) = crate::moq::until_stopped(&stop, open).await else {
 				return Ok(());
 			};
 			let capture = capture?;
@@ -868,7 +867,7 @@ async fn publish_audio(
 			published = true;
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
-				() = stop.cancelled() => {
+				() = stop.stopped() => {
 					publication.finish();
 					publish.await
 				}
@@ -890,7 +889,10 @@ async fn publish_audio(
 		match reopen.failed(live, kio::clock::Instant::now()) {
 			Some(wait) => {
 				tracing::warn!(error = %format_args!("{err:#}"), ?wait, "audio capture failed; reopening");
-				if stop.run_until_cancelled(kio::clock::sleep(wait)).await.is_none() {
+				if crate::moq::until_stopped(&stop, kio::clock::sleep(wait))
+					.await
+					.is_none()
+				{
 					break Ok(());
 				}
 			}
@@ -949,7 +951,8 @@ impl Reopen {
 /// What a stdin import does around its media: announce, report, and retain the end.
 #[derive(Default)]
 struct Publication {
-	stop: CancellationToken,
+	/// Ends the import as if the input ended, skipping the linger.
+	stop: moq_mux::Stop,
 	/// The route, held while the broadcast is up so its path stays announced.
 	control: Option<moq_net::origin::Route>,
 	/// The broadcast to keep up after EOF, or `None` when the decoder owns its broadcasts.
@@ -1069,7 +1072,7 @@ async fn decode(
 	let result = loop {
 		let read = tokio::select! {
 			biased;
-			() = stop.cancelled() => {
+			() = stop.stopped() => {
 				// Before the first byte there is no media to flush. An empty EOF would
 				// instead ask the decoder to validate a stream that never started.
 				if !reader.started {
@@ -1174,7 +1177,7 @@ impl Identity {
 		result: anyhow::Result<()>,
 		log: &mut ts::stats::Log,
 		linger: std::time::Duration,
-		stop: CancellationToken,
+		stop: moq_mux::Stop,
 	) -> anyhow::Result<()> {
 		let Self {
 			decoder,
@@ -1207,7 +1210,7 @@ impl Identity {
 		// The drain can release the first catalog. Without one the input declared no track, and
 		// announcing would only advertise an empty broadcast.
 		if let Some(announce) = &mut pending
-			&& !stop.is_cancelled()
+			&& !stop.is_stopped()
 		{
 			let declared = announce.announce().and_then(|declared| {
 				anyhow::ensure!(declared, "input ended before it declared a track");
@@ -1232,7 +1235,7 @@ impl Identity {
 		tracing::info!(?linger, "input ended; serving the finished broadcast");
 		// The decoder and catalog hold the finished tracks, so they go only once it closes.
 		let tail = moq_mux::Linger::new(broadcasts, (decoder, catalog, report, control), linger);
-		stop.run_until_cancelled(tail.wait()).await;
+		crate::moq::until_stopped(&stop, tail.wait()).await;
 		anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 		Ok(())
 	}
@@ -2528,7 +2531,7 @@ pub(crate) mod tests {
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected stdin");
 		};
-		let stop = CancellationToken::new();
+		let stop = moq_mux::Stop::default();
 		let publication = Publication {
 			stop: stop.clone(),
 			broadcast: publish.broadcast,
@@ -2547,7 +2550,7 @@ pub(crate) mod tests {
 		};
 		let mut video = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 		assert!(video.recv_group().await.unwrap().is_some());
-		stop.cancel();
+		stop.stop();
 		assert!(matches!(futures::poll!(&mut import), std::task::Poll::Ready(Ok(()))));
 		while video.recv_group().await.unwrap().is_some() {}
 		while catalogs.next().await.unwrap().is_some() {}

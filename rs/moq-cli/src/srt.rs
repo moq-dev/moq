@@ -138,42 +138,35 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
-	let ImportTarget {
-		origin,
-		name,
-		ingest,
-		stop: target_stop,
-	} = target;
-	let stop = target_stop;
+	let ImportTarget { origin, name, ingest } = target;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
 	let mut sessions = tokio::task::JoinSet::new();
-	while let Some(publish) = tokio::select! {
-		() = stop.cancelled() => None,
-		publish = server.accept_publish(&name) => publish,
-	} {
+	while let Some(Some(publish)) = crate::moq::until_stopped(&ingest.stop, server.accept_publish(&name)).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while sessions.try_join_next().is_some() {}
 		let origin = origin.clone();
 		let name = name.clone();
 		let ingest = ingest.clone();
 		let passphrase = args.endpoint.passphrase.clone();
-		let stop = stop.clone();
 		sessions.spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
 			import.program = program;
 			import.passphrase = passphrase;
 			import.passthrough = args.passthrough;
-			if let Err(err) = publish.accept_until(import, stop.cancelled_owned()).await {
+			if let Err(err) = publish.accept(import).await {
 				let err = suggest_program(err);
 				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
 			}
 		});
 	}
-	while sessions.join_next().await.is_some() {}
+	sessions.join_all().await;
 
 	Ok(())
 }

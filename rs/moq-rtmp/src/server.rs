@@ -620,16 +620,6 @@ impl<S: Stream> Publish<S> {
 			.await
 	}
 
-	/// Accept a publish and finish it cleanly when `stop` resolves.
-	pub async fn accept_until<F: std::future::Future<Output = ()> + Send>(
-		self,
-		import: Import<'_>,
-		stop: F,
-	) -> Result<()> {
-		self.ingest_until(import, None::<std::future::Ready<Result<Forward<Conn>>>>, stop)
-			.await
-	}
-
 	/// Accept the publish like [`accept`](Self::accept), and relay every message the
 	/// client publishes to the remote [`Forward`] as it arrives: audio, video, and AMF0 data
 	/// (`onMetaData`, cue points, captions), each with its payload and timestamp as sent,
@@ -686,18 +676,9 @@ impl<S: Stream> Publish<S> {
 	}
 
 	async fn ingest<R: Stream>(
-		self,
-		import: Import<'_>,
-		dial: Option<impl Future<Output = Result<Forward<R>>>>,
-	) -> Result<()> {
-		self.ingest_until(import, dial, std::future::pending()).await
-	}
-
-	async fn ingest_until<R: Stream, F: std::future::Future<Output = ()> + Send>(
 		mut self,
 		import: Import<'_>,
 		dial: Option<impl Future<Output = Result<Forward<R>>>>,
-		stop: F,
 	) -> Result<()> {
 		let Import {
 			publisher: origin,
@@ -763,7 +744,7 @@ impl<S: Stream> Publish<S> {
 			forward.as_mut(),
 			&early,
 			self.peer,
-			stop,
+			&ingest.stop,
 		)
 		.await;
 
@@ -790,7 +771,24 @@ impl<S: Stream> Publish<S> {
 						unpublish(forward, peer).await;
 					}
 				};
-				tokio::join!(linger.wait(), remote);
+				let linger = async {
+					tokio::select! {
+						() = linger.wait() => {}
+						() = ingest.stop.stopped() => {}
+					}
+				};
+				tokio::join!(linger, remote);
+			}
+			// Stopped locally: end the content where it got to, without the linger, and
+			// unpublish at the remote as if the encoder had.
+			Ok(End::Stopped) => {
+				drop(self.stream);
+				tracing::info!(%peer, %path, "rtmp publish stopped");
+				let closed = publisher.close();
+				if let Some(forward) = forward {
+					unpublish(forward, peer).await;
+				}
+				closed?;
 			}
 			// The connection dropped without unpublishing: flush, then close at once. Dropping
 			// the forward drops the remote's connection the same way.
@@ -1747,13 +1745,15 @@ enum End {
 	Unpublished,
 	/// The connection closed without unpublishing first.
 	Disconnected,
+	/// The ingest's [`Stop`](moq_mux::Stop) fired.
+	Stopped,
 }
 
 /// Pump RTMP media into the publisher, and every message to the forward if any, until
-/// the client disconnects or finishes.
+/// the client disconnects or finishes, or `stop` fires.
 #[expect(
 	clippy::too_many_arguments,
-	reason = "the pump keeps each transport and protocol state explicit"
+	reason = "each borrow is a separate part of the connection"
 )]
 async fn pump<S: Stream, R: Stream>(
 	stream: &mut S,
@@ -1763,9 +1763,8 @@ async fn pump<S: Stream, R: Stream>(
 	mut forward: Option<&mut Forward<R>>,
 	early: &[u8],
 	peer: SocketAddr,
-	stop: impl std::future::Future<Output = ()> + Send,
+	stop: &moq_mux::Stop,
 ) -> anyhow::Result<End> {
-	let mut stop = std::pin::pin!(stop);
 	// What the client sent before its publish was accepted, handled as if read just now.
 	if !early.is_empty() {
 		let results = session
@@ -1854,7 +1853,7 @@ async fn pump<S: Stream, R: Stream>(
 		// Only the reads race, since they are cancel-safe; a write cut short would corrupt
 		// its peer's chunk stream.
 		let n = tokio::select! {
-			() = &mut stop => return Ok(End::Unpublished),
+			() = stop.stopped() => return Ok(End::Stopped),
 			res = stream.read(&mut buffer) => Some(res?),
 			res = remote_read(forward.as_deref_mut()) => {
 				res?;
@@ -2219,7 +2218,7 @@ mod tests {
 				None::<&mut Forward<Conn>>,
 				&[],
 				"127.0.0.1:1935".parse().unwrap(),
-				std::future::pending(),
+				&moq_mux::Stop::default(),
 			)
 			.await
 			.is_err()
@@ -2350,7 +2349,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
-			std::future::pending(),
+			&moq_mux::Stop::default(),
 		)
 		.await;
 		drop(publisher);
@@ -2386,7 +2385,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
-			std::future::pending(),
+			&moq_mux::Stop::default(),
 		)
 		.await
 		.unwrap();
@@ -2712,6 +2711,67 @@ mod tests {
 			assert_eq!(start.elapsed(), linger);
 			assert!(broadcast.is_closed());
 		}
+	}
+
+	/// A fired stop ends a live publish cleanly without the linger: the media and catalog
+	/// finish where they got to, and the broadcast closes at once.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_the_publish_without_lingering() {
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = Duration::from_secs(3600);
+		let stop = ingest.stop.clone();
+		let accept = tokio::spawn(async move {
+			let peer = "127.0.0.1:1935".parse().unwrap();
+			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
+				panic!("expected a publish request");
+			};
+			let broadcast = moq_net::Path::from_static("live/cam0");
+			publish
+				.accept(Import {
+					publisher: &origin,
+					broadcast,
+					ingest,
+				})
+				.await
+		});
+		let publishing = tokio::spawn(publish_one_keyframe(client, Leave::Stay));
+
+		let broadcast = consumer
+			.follow("live/cam0", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let name = loop {
+			let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+			if let Some(name) = catalog.video.renditions.keys().next() {
+				break name.clone();
+			}
+		};
+		let mut media = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(media.recv_group().await.unwrap().is_some(), "the keyframe is published");
+
+		let start = kio::clock::now();
+		stop.stop();
+		accept.await.unwrap().unwrap();
+		assert_eq!(start.elapsed(), Duration::ZERO, "the stop waited through the linger");
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+		publishing.await.unwrap();
 	}
 
 	/// A hangup ends the catalog too, so a reader sees the publisher go rather than a

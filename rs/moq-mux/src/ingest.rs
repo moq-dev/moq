@@ -1,6 +1,6 @@
 //! How a gateway publishes the broadcasts it ingests.
 
-use std::time::Duration;
+use std::{task::Poll, time::Duration};
 
 /// How a gateway publishes what it ingests: the media tracks' max age, the allocator they
 /// claim on, and how long a cleanly ended broadcast stays up.
@@ -29,6 +29,10 @@ pub struct Ingest {
 	/// arrives after the end still gets the tail. Defaults to [`Linger::DEFAULT`](crate::Linger::DEFAULT);
 	/// zero closes it at once.
 	pub linger: Duration,
+
+	/// Ends every ingest sharing it as a clean publisher end once fired. Defaults to one that
+	/// only fires if a clone of it does.
+	pub stop: Stop,
 }
 
 impl Ingest {
@@ -51,6 +55,49 @@ impl Default for Ingest {
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			linger: crate::Linger::DEFAULT,
+			stop: Stop::default(),
 		}
 	}
 }
+
+/// A signal that ends an ingest as if its source ended cleanly, such as on a process shutdown.
+///
+/// Once fired, each ingest holding a clone stops reading its source, finishes its tracks and
+/// catalog where they got to, and closes the broadcast without the [linger](Ingest::linger).
+/// Clones share one signal, and it stays fired.
+#[derive(Clone, Debug)]
+pub struct Stop(kio::Producer<bool>);
+
+impl Default for Stop {
+	fn default() -> Self {
+		Self(kio::Producer::new(false))
+	}
+}
+
+impl Stop {
+	/// Fire the signal for every clone.
+	pub fn stop(&self) {
+		if let Ok(mut stopped) = self.0.write() {
+			*stopped = true;
+		}
+	}
+
+	/// Whether the signal fired.
+	pub fn is_stopped(&self) -> bool {
+		*self.0.read()
+	}
+
+	/// Resolves once the signal fires.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_stopped(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.0
+			.poll_ref(
+				waiter,
+				|stopped| if **stopped { Poll::Ready(()) } else { Poll::Pending },
+			)
+			.map(drop)
+	}
+}
+
+#[cfg(test)]
+mod test;

@@ -183,12 +183,7 @@ impl Tls {
 /// Pull a remote HLS/LL-HLS playlist (URL or file path) into the Origin under `target.name`,
 /// announced under `identity`. Once the playlist ends, serve the finished broadcast for the linger.
 pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::Identity) -> anyhow::Result<()> {
-	let ImportTarget {
-		origin,
-		name,
-		ingest,
-		stop,
-	} = target;
+	let ImportTarget { origin, name, ingest } = target;
 	// Held through the linger, so the finished broadcast stays announced while it serves the tail.
 	let route = origin
 		.route(
@@ -209,25 +204,25 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 
 	tracing::info!(%name, "importing HLS");
 
-	let ran = match importer.init().await {
-		Ok(()) => {
-			notify_ready();
-			run_announced(&mut importer, &mut listed, &route).await
-		}
-		Err(err) => Err(err.into()),
-	};
-	// A failure returns, dropping the import's tracks unfinished.
-	ran?;
+	let ran = crate::moq::until_stopped(&ingest.stop, async {
+		importer.init().await?;
+		notify_ready();
+		run_announced(&mut importer, &mut listed, &route).await
+	})
+	.await;
+	// A failure returns, dropping the import's tracks unfinished. A stop ends the content where
+	// the import got to, finishing its tracks like the playlist's end.
+	ran.transpose()?;
 
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
-	// arrives after the end still gets the tail. An interrupt drops it at once.
+	// arrives after the end still gets the tail. A stop skips it.
 	let finished = importer.finish()?;
 	// The other tracks finished, so they still linger; the failed ones fail the import after.
 	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
-	stop.run_until_cancelled(moq_mux::Linger::new([route.broadcast().clone()], finished, linger).wait())
-		.await;
+	let tail = moq_mux::Linger::new([route.broadcast().clone()], finished, linger);
+	crate::moq::until_stopped(&ingest.stop, tail.wait()).await;
 	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
@@ -373,13 +368,13 @@ fn serve(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 	use super::*;
 
 	/// Write bbb's init and fragments to `media.mp4` in `dir`, and a `media.m3u8` listing the first
 	/// `segments` of them, ended with `EXT-X-ENDLIST` or not. The media file is the same whatever
 	/// `segments`, so rewriting the playlist models a live window that ends.
-	fn write_playlist(dir: &std::path::Path, segments: usize, end_list: bool) {
+	pub(crate) fn write_playlist(dir: &std::path::Path, segments: usize, end_list: bool) {
 		let data = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
 		let mut moofs = Vec::new();
 		let mut position = 0usize;
@@ -577,6 +572,48 @@ mod test {
 		exporting.abort();
 	}
 
+	/// A stop mid-pull finishes the live import's tracks and catalog and returns without
+	/// waiting through the linger.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_a_live_import_without_lingering() {
+		let dir = tempfile::tempdir().unwrap();
+		write_playlist(dir.path(), 2, false);
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = std::time::Duration::MAX;
+		let stop = ingest.stop.clone();
+		let target = ImportTarget {
+			origin,
+			name: "hls".to_string(),
+			ingest,
+		};
+		let args = ImportArgs {
+			playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
+			cmaf: false,
+		};
+		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
+
+		announced.next().await.expect("announced");
+		let broadcast = consumer.request("hls", None).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+		let name = catalog.video.renditions.keys().next().expect("a video rendition");
+		let mut media = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast.track("catalog.json").unwrap().subscribe(None).await.unwrap();
+
+		stop.stop();
+		kio::clock::timeout(std::time::Duration::from_secs(60), importing)
+			.await
+			.expect("the stop waited through the linger")
+			.unwrap()
+			.unwrap();
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
 	/// The next group a subscriber reads after the import stopped: the error it ended with.
 	async fn ended_with(track: &mut moq_net::track::Subscriber) -> moq_net::Error {
 		loop {
@@ -623,7 +660,6 @@ mod test {
 			origin,
 			name: "hls".to_string(),
 			ingest: moq_mux::Ingest::default(),
-			stop: CancellationToken::new(),
 		};
 		let args = ImportArgs {
 			playlist: playlist.to_str().unwrap().to_string(),

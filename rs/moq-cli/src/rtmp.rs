@@ -66,34 +66,26 @@ impl ExportArgs {
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
-	let ImportTarget {
-		origin,
-		name,
-		ingest,
-		stop: target_stop,
-	} = target;
-	let stop = target_stop;
+	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr).await?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
-	let mut sessions = tokio::task::JoinSet::new();
 
-	loop {
-		let request = tokio::select! {
-			() = stop.cancelled() => break,
-			request = server.accept() => request,
-		};
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(request) = crate::moq::until_stopped(&ingest.stop, server.accept()).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while sessions.try_join_next().is_some() {}
 		match request {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
-				let stop = stop.clone();
 				sessions.spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
-					if let Err(err) = publish.accept_until(import, stop.cancelled_owned()).await {
+					if let Err(err) = publish.accept(import).await {
 						tracing::warn!(%name, %err, "RTMP ingest ended with error");
 					}
 				});
@@ -106,7 +98,7 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 			_ => {}
 		}
 	}
-	while sessions.join_next().await.is_some() {}
+	sessions.join_all().await;
 	Ok(())
 }
 

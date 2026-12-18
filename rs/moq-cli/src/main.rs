@@ -301,22 +301,26 @@ struct Shutdown {
 	observer: moq_relay::shutdown::Observer,
 }
 
-/// Stages that must finish their tracks or files before the connection detaches.
+/// Stages that must finish their tracks or files before the connection detaches: imports and
+/// recordings.
 #[derive(Default)]
-struct Recordings {
+struct Finishing {
 	/// Cancelled to tell every recording to finish its file.
 	finish: CancellationToken,
+	/// Fired to tell every import to finish its tracks, skipping the linger.
+	stop: moq_mux::Stop,
 	/// Cancelled before the MoQ side detaches, after any drain, telling every follower to stop
 	/// waiting for its broadcast: the origin closing next fails each wait at once.
 	detach: CancellationToken,
 	tasks: JoinSet<anyhow::Result<()>>,
 }
 
-impl Recordings {
-	/// Finish every recording and wait for them, or `None` when a signal cuts that short and
-	/// leaves the unfinished files fragmented.
+impl Finishing {
+	/// Finish every import and recording and wait for them, or `None` when a signal cuts that
+	/// short and leaves the unfinished tracks and files as they are.
 	async fn finish(&mut self, signals: &mut Signals) -> Option<anyhow::Result<()>> {
 		self.finish.cancel();
+		self.stop.stop();
 		if !self.tasks.is_empty() {
 			tracing::info!("finishing imports and recordings (signal again to exit immediately)");
 		}
@@ -631,7 +635,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let (cluster, driver) = moq.cluster()?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(boxed(|| driver.run()));
-	let mut recordings = Recordings::default();
+	let mut finishing = Finishing::default();
 
 	// Before anything listens: a client can count its session established as soon
 	// as the listener is up, and a signal then must drain it, not kill the process.
@@ -665,21 +669,21 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			&bandwidth,
 			connection.as_ref(),
 			&mut tasks,
-			&mut recordings,
+			&mut finishing,
 		)?;
 
 		if locals.is_empty() {
-			boxed(|| drive(&mut tasks, &mut recordings, signals, shutdown)).await
+			boxed(|| drive(&mut tasks, &mut finishing, signals, shutdown)).await
 		} else {
-			let pipelines = locals.into_iter().map(|publish| publish.run(recordings.finish.clone()));
-			supervise(&local, pipelines, &mut recordings.tasks);
-			boxed(|| local.run_until(drive(&mut tasks, &mut recordings, signals, shutdown))).await
+			let pipelines = locals.into_iter().map(|publish| publish.run(finishing.stop.clone()));
+			supervise(&local, pipelines, &mut finishing.tasks);
+			boxed(|| local.run_until(drive(&mut tasks, &mut finishing, signals, shutdown))).await
 		}
 	})
 	.await;
 
 	// Even on a setup error.
-	recordings.detach.cancel();
+	finishing.detach.cancel();
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
 }
@@ -694,7 +698,7 @@ fn spawn_stages(
 	bandwidth: &moq_net::bandwidth::Allocator,
 	connection: Option<&moq_tokio::Connecting>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<Vec<Publish>> {
 	let mut locals = Vec::new();
 	// stdin and stdout are one resource each, so two stages can't share them.
@@ -730,15 +734,9 @@ fn spawn_stages(
 						ingest.report = Some(reports);
 					}
 				}
-				if let Some(mut publish) = spawn_import(
-					origin,
-					import,
-					name,
-					identity.clone(),
-					ingest,
-					tasks,
-					recordings.finish.clone(),
-				)? {
+				if let Some(mut publish) =
+					spawn_import(origin, import, name, identity.clone(), ingest, tasks, finishing)?
+				{
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
@@ -756,7 +754,7 @@ fn spawn_stages(
 				}
 				let monitor = connection.map(moq_tokio::Connecting::monitor);
 				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
-				spawn_export(origin, export, name, ssrc, monitor, tasks, recordings)?;
+				spawn_export(origin, export, name, ssrc, monitor, tasks, finishing)?;
 			}
 			other => unreachable!("`{}` is not a stage", other.name()),
 		}
@@ -852,7 +850,7 @@ fn spawn_import(
 	identity: moq_net::Identity,
 	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	stop: CancellationToken,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
@@ -866,15 +864,17 @@ fn spawn_import(
 	if let Some(linger) = import.linger {
 		ingest.linger = linger.into();
 	}
+	ingest.stop = finishing.stop.clone();
 	// The MoQ side every gateway publishes into, minted per source since each takes it
 	// by value onto its own task.
-
 	let target = |name: String| crate::moq::ImportTarget {
 		origin: origin.clone(),
 		name,
 		ingest: ingest.clone(),
-		stop: stop.clone(),
 	};
+	// Gateways that honour the stop finish their tracks on the first signal, so the driver waits
+	// for them before the MoQ side detaches. The rest stay in `tasks` and end with the session.
+	let gateways = &mut finishing.tasks;
 
 	let mut local = None;
 
@@ -898,30 +898,31 @@ fn spawn_import(
 		match import.source {
 			ImportSource::Hls(hls) => {
 				warn_if_missing_format(&name);
-				tasks.spawn(hls::import(target(name), hls, identity));
+				gateways.spawn(hls::import(target(name), hls, identity));
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
 					let name = require_broadcast(name, "import rtmp --listen")?;
-					tasks.spawn(rtmp::listen_import(target(name), addr));
+					gateways.spawn(rtmp::listen_import(target(name), addr));
 				} else if let Some(url) = rtmp.connect {
-					tasks.spawn(rtmp::connect_import(target(name), url));
+					gateways.spawn(rtmp::connect_import(target(name), url));
 				}
 			}
 			ImportSource::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt));
+					gateways.spawn(srt::listen_import(target(name), addr, srt));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
-					tasks.spawn(srt::connect_import(target(name), url, srt));
+					gateways.spawn(srt::connect_import(target(name), url, srt));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
-				tasks.spawn(rtsp::connect_import(target(name), rtsp.connect));
+				gateways.spawn(rtsp::connect_import(target(name), rtsp.connect));
 			}
 			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "import webrtc --listen")?;
+					// WebRTC sessions don't take the stop yet, so they end with the session.
 					tasks.spawn(webrtc::listen_import(
 						target(name),
 						webrtc::Listen {
@@ -936,7 +937,8 @@ fn spawn_import(
 				}
 			}
 			ImportSource::Archive(args) => {
-				// A replay advertises no max age: the archive's retention bounds what it serves.
+				// A replay advertises no max age: the archive's retention bounds what it serves. A
+				// stopped replay is a lost route, not the recording's end, so it ends with the session.
 				anyhow::ensure!(
 					import.max_age.is_none(),
 					"`--max-age` does not apply to `import archive`"
@@ -994,7 +996,7 @@ fn spawn_export(
 	ssrc: u32,
 	connection: Option<moq_tokio::connection::Monitor>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<()> {
 	if let ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) = &export.sink
 		&& webrtc.connect.is_some()
@@ -1003,9 +1005,9 @@ fn spawn_export(
 	}
 
 	if let Some(container) = export.sink.container() {
-		let stop = recordings.detach.clone();
+		let stop = finishing.detach.clone();
 		let (tasks, finish) = match container.output {
-			Some(_) => (&mut recordings.tasks, recordings.finish.clone()),
+			Some(_) => (&mut finishing.tasks, finishing.finish.clone()),
 			None => (tasks, CancellationToken::new()),
 		};
 		let args = SubscribeArgs {
@@ -1033,7 +1035,7 @@ fn spawn_export(
 		});
 		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
-		let stop = recordings.detach.clone();
+		let stop = finishing.detach.clone();
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
@@ -1148,16 +1150,16 @@ async fn run_container(
 
 /// Run until an endpoint ends, keeping all tasks alive while a signalled listener drains.
 ///
-/// Either way the recordings finish their files before this returns. The tasks are left for
+/// Either way the imports finish their tracks and the recordings their files before this returns. The tasks are left for
 /// the caller to shut down once the MoQ side is detached.
 async fn drive(
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 	mut signals: Signals,
 	shutdown: Option<Shutdown>,
 ) -> anyhow::Result<()> {
 	let result = loop {
-		if tasks.is_empty() && recordings.tasks.is_empty() {
+		if tasks.is_empty() && finishing.tasks.is_empty() {
 			break Ok(());
 		}
 		tokio::select! {
@@ -1166,7 +1168,7 @@ async fn drive(
 				moq::stop();
 				// Before the drain, so a second signal cutting the drain short can't cost a
 				// recording its index.
-				let Some(finished) = recordings.finish(&mut signals).await else {
+				let Some(finished) = finishing.finish(&mut signals).await else {
 					return Ok(());
 				};
 				if let Some(shutdown) = shutdown {
@@ -1179,13 +1181,13 @@ async fn drive(
 				Err(err) if err.is_cancelled() => continue,
 				Err(err) => break Err(err.into()),
 			},
-			Some(result) = recordings.tasks.join_next() => {
+			Some(result) = finishing.tasks.join_next() => {
 				break result.map_err(anyhow::Error::from).and_then(|ended| ended);
 			}
 		}
 	};
-	// The process is ending, so the other recordings finish their files too.
-	match recordings.finish(&mut signals).await {
+	// The process is ending, so the other imports and recordings finish too.
+	match finishing.finish(&mut signals).await {
 		Some(finished) => result.and(finished),
 		None => result,
 	}
@@ -1267,7 +1269,7 @@ mod tests {
 			observer: observer.clone(),
 		};
 		let driving =
-			tokio::spawn(async move { drive(&mut tasks, &mut Recordings::default(), signals, Some(shutdown)).await });
+			tokio::spawn(async move { drive(&mut tasks, &mut Finishing::default(), signals, Some(shutdown)).await });
 		observer.started().await;
 		assert!(!driving.is_finished(), "drain ended under an established session");
 		drop(session);
@@ -1275,11 +1277,11 @@ mod tests {
 	}
 
 	/// A recording that sets `finished` once told to finish.
-	fn recording(recordings: &mut Recordings) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+	fn recording(finishing: &mut Finishing) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
 		let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let finish = recordings.finish.clone();
+		let finish = finishing.finish.clone();
 		let done = finished.clone();
-		recordings.tasks.spawn(async move {
+		finishing.tasks.spawn(async move {
 			finish.cancelled().await;
 			done.store(true, std::sync::atomic::Ordering::SeqCst);
 			Ok(())
@@ -1293,14 +1295,14 @@ mod tests {
 	async fn a_signal_finishes_recordings() {
 		let _signals = SIGNALS.lock().await;
 		let signals = Signals::new().unwrap();
-		let mut recordings = Recordings::default();
-		let first = recording(&mut recordings);
-		let second = recording(&mut recordings);
+		let mut finishing = Finishing::default();
+		let first = recording(&mut finishing);
+		let second = recording(&mut finishing);
 		let mut tasks = JoinSet::new();
 		tasks.spawn(std::future::pending());
 		// SAFETY: raise has no memory-safety preconditions.
 		assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-		drive(&mut tasks, &mut recordings, signals, None).await.unwrap();
+		drive(&mut tasks, &mut finishing, signals, None).await.unwrap();
 		assert!(first.load(std::sync::atomic::Ordering::SeqCst));
 		assert!(second.load(std::sync::atomic::Ordering::SeqCst));
 	}
@@ -1309,14 +1311,99 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_ending_stage_finishes_recordings() {
 		let _signals = SIGNALS.lock().await;
-		let mut recordings = Recordings::default();
-		let finished = recording(&mut recordings);
+		let mut finishing = Finishing::default();
+		let finished = recording(&mut finishing);
 		let mut tasks = JoinSet::new();
 		tasks.spawn(async { Ok(()) });
-		drive(&mut tasks, &mut recordings, Signals::new().unwrap(), None)
+		drive(&mut tasks, &mut finishing, Signals::new().unwrap(), None)
 			.await
 			.unwrap();
 		assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+	}
+
+	/// The first signal waits for a gateway import, here a live HLS pull, to finish its tracks
+	/// before the driver returns, and skips the linger.
+	#[cfg(unix)]
+	#[tokio::test(start_paused = true)]
+	async fn a_signal_finishes_gateway_imports() {
+		let _signals = SIGNALS.lock().await;
+		let dir = tempfile::tempdir().unwrap();
+		crate::hls::test::write_playlist(dir.path(), 2, false);
+		let playlist = dir.path().join("media.m3u8");
+		let cli =
+			Invocation::try_parse_from(["moq", "import", "--linger", "1h", "hls", playlist.to_str().unwrap()]).unwrap();
+		let Ok([Command::Import(import)]) = <[Command; 1]>::try_from(cli.stages) else {
+			panic!("expected one import");
+		};
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let mut tasks = JoinSet::new();
+		tasks.spawn(std::future::pending());
+		let mut finishing = Finishing::default();
+		let ingest = moq_mux::Ingest::default();
+		let identity = moq_net::Identity::random();
+		let local = spawn_import(
+			&origin,
+			import,
+			"hls".into(),
+			identity,
+			ingest,
+			&mut tasks,
+			&mut finishing,
+		)
+		.unwrap();
+		assert!(local.is_none());
+
+		announced.next().await.expect("announced");
+		let broadcast = consumer.request("hls", None).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+		let name = catalog.video.renditions.keys().next().expect("a video rendition");
+		let mut media = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast.track("catalog.json").unwrap().subscribe(None).await.unwrap();
+
+		let signals = Signals::new().unwrap();
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+		kio::clock::timeout(
+			std::time::Duration::from_secs(60),
+			drive(&mut tasks, &mut finishing, signals, None),
+		)
+		.await
+		.expect("the import waited through the linger")
+		.unwrap();
+		// What `stop` does next: anything still running ends unfinished.
+		tasks.shutdown().await;
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
+	/// A second signal abandons an import still finishing its tracks.
+	#[cfg(unix)]
+	#[tokio::test(start_paused = true)]
+	async fn a_second_signal_abandons_finishing_imports() {
+		let _signals = SIGNALS.lock().await;
+		let signals = Signals::new().unwrap();
+		let mut finishing = Finishing::default();
+		let stop = finishing.stop.clone();
+		let (begun, started) = tokio::sync::oneshot::channel();
+		finishing.tasks.spawn(async move {
+			stop.stopped().await;
+			let _ = begun.send(());
+			std::future::pending().await
+		});
+		let mut tasks = JoinSet::new();
+		tasks.spawn(std::future::pending());
+		let driving = tokio::spawn(async move { drive(&mut tasks, &mut finishing, signals, None).await });
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+		started.await.unwrap();
+		assert!(!driving.is_finished());
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+		driving.await.unwrap().unwrap();
 	}
 
 	/// A second signal exits at once, leaving a recording that is still finishing as it is.
@@ -1325,11 +1412,11 @@ mod tests {
 	async fn a_second_signal_leaves_recordings_unfinished() {
 		let _signals = SIGNALS.lock().await;
 		let mut signals = Signals::new().unwrap();
-		let mut recordings = Recordings::default();
-		recordings.tasks.spawn(std::future::pending());
+		let mut finishing = Finishing::default();
+		finishing.tasks.spawn(std::future::pending());
 		// SAFETY: raise has no memory-safety preconditions.
 		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-		assert!(recordings.finish(&mut signals).await.is_none());
+		assert!(finishing.finish(&mut signals).await.is_none());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1593,7 +1680,7 @@ mod tests {
 		let err = local
 			.run_until(drive(
 				&mut tasks,
-				&mut Recordings::default(),
+				&mut Finishing::default(),
 				Signals::new().unwrap(),
 				None,
 			))
@@ -1615,7 +1702,7 @@ mod tests {
 		local
 			.run_until(drive(
 				&mut tasks,
-				&mut Recordings::default(),
+				&mut Finishing::default(),
 				Signals::new().unwrap(),
 				None,
 			))
@@ -1911,7 +1998,7 @@ mod tests {
 			0,
 			None,
 			&mut tasks,
-			&mut Recordings::default(),
+			&mut Finishing::default(),
 		)
 		.expect("the root is a broadcast");
 		tasks.abort_all();
