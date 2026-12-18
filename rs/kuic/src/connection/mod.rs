@@ -2932,11 +2932,11 @@ impl<R: Route> Conn<R> {
 			{
 				since = since.max(fired);
 			}
-			// While another path could take over, a probe timeout that decides whether the path went
-			// silent counts from the oldest packet the peer has not answered, which later sends would
-			// otherwise push back
+			// While another open path could take over, a probe timeout that decides whether the path
+			// went silent counts from the oldest packet the peer has not answered, which later sends
+			// would otherwise push back. An abandoned path still draining takes over nothing.
 			if space == SpaceId::Data
-				&& self.paths.len() > 1
+				&& R::many_ref(self).is_some_and(|conn| conn.paths.len() > 1 + usize::from(conn.route.abandoned))
 				&& let Some(oldest) = p.route.unacked_since()
 			{
 				since = since.min(oldest);
