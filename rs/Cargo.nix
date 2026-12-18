@@ -21473,6 +21473,10 @@ rec {
             packageId = "kodecs-srt";
           }
           {
+            name = "kongest";
+            packageId = "kongest";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21480,6 +21484,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            features = [ "async" ];
           }
           {
             name = "moq-tokio";
