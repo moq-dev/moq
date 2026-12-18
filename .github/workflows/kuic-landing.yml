@@ -30,6 +30,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/just
       - name: Count against the squash commit's parent
         run: |
           status=0
@@ -59,6 +60,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: always() && needs.count.result == 'success'
+        continue-on-error: true
         with:
           name: kuic-count
           path: ${{ runner.temp }}
