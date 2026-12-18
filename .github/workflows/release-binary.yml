@@ -129,9 +129,10 @@ jobs:
           ARCH: ${{ steps.arch.outputs.deb }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
           NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
+          TARGET: ${{ matrix.target }}
         run: |
-          tar -xOzf "dist/${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}.tar.gz" \
-            "${{ inputs.crate }}-v${{ steps.parse.outputs.version }}-${{ matrix.target }}/THIRD-PARTY-NOTICES" > "$NOTICES_PATH"
+          tar -xOzf "dist/${CRATE}-v${VERSION}-${TARGET}.tar.gz" \
+            "${CRATE}-v${VERSION}-${TARGET}/THIRD-PARTY-NOTICES" > "$NOTICES_PATH"
           just rs package-nfpm "packaging/$CRATE/nfpm.yaml" deb dist/
           if [[ -f "packaging/$CRATE/transition.yaml" ]]; then
             just rs package-nfpm "packaging/$CRATE/transition.yaml" deb dist/
