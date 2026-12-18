@@ -966,12 +966,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
+                # standalone_locks, cargo_nix, rs_cross, and deny run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
                     if call.startswith("rs ")
-                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                    and not call.startswith(("rs standalone-locks", "rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
@@ -1037,6 +1037,13 @@ esac
             bumped["nodes"][node]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
+
+    def test_standalone_locks_follow_manifests_outside_rs(self):
+        self.change("new/workspace/Cargo.toml")
+        self.assertIn("rs standalone-locks --check", self.run_ci())
+        self.stub_ci()
+        subprocess.run(["bash", "sh/dispatch.sh", "fix", "origin/main"], cwd=self.repo, env=self.env, check=True)
+        self.assertIn("rs standalone-locks", (self.root / "calls").read_text().splitlines())
 
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (

@@ -166,6 +166,8 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 # change there lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
+# Standalone manifests can live outside the Rust workspace selection.
+module standalone_locks '(^|/)Cargo\.(toml|lock)$' tools='cargo cc' compiles='check fix' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
@@ -581,6 +583,7 @@ step() {
             # the last 25 lines.
             run bash sh/local.sh nix flake check --print-build-logs
             ;;
+        check:standalone_locks) run just rs standalone-locks --check ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome)
             files biome
@@ -622,6 +625,7 @@ step() {
         test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
+        fix:standalone_locks) run just rs standalone-locks ;;
         fix:cargo_nix) run just rs cargo-nix ;;
         fix:js) run just js fix-changed "$js_list" ;;
         fix:biome)

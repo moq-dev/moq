@@ -57,6 +57,11 @@ fix *args:
     cargo hakari generate
     bash sh/rs/sort.sh
 
+# Refresh tracked standalone Cargo.lock files, or verify them with --check.
+[positional-arguments]
+standalone-locks *args:
+    sh/xtask jobs standalone-locks "$@"
+
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
 cargo-nix *args:

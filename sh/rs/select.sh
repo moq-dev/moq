@@ -32,7 +32,7 @@ select_packages() {
     # The root manifest and lockfile seed the crates their change reaches
     # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
     # diffed from (sh/dispatch.sh sets it). Without one, every crate.
-    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # The workspace's own lints (bans, hakari) run only
     # beside a crate, so a root manifest or lockfile change that selects none
     # still selects every crate.
     local lock_seeds='' lockfile=''
