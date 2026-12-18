@@ -222,6 +222,17 @@ impl Recover {
 		route.generation == self.generation && !matches!(route.phase, Phase::Failed(_))
 	}
 
+	/// Whether a reader's group read stalls on the serving copy of a track that ended cleanly,
+	/// which no standby moves it off: once the stall outlasts the reader's budget, the read
+	/// continues on another copy that gives it progress, rather than going stale.
+	pub(in super::super) fn stalls_ended(&self) -> bool {
+		let route = self.route.consumer().read();
+		self.reader.is_some()
+			&& matches!(route.phase.end(), Some(Ok(())))
+			&& route.generation == self.generation
+			&& !copy_failed(&self.copy)
+	}
+
 	/// Poll for the serving route's copy of the group, positioned at frame `index`, once the
 	/// copy being read looks past itself for `cause`.
 	///
@@ -283,7 +294,8 @@ impl Recover {
 			}
 			// A failed or Position-cut group continues from any copy still holding frames past
 			// `index`, newest first: its name fixes its content. A stall only moves to the
-			// serving copy, so two stalled copies never trade the group back and forth.
+			// serving copy, so two stalled copies never trade the group back and forth. A read
+			// whose budget lapsed on an ended track looks past that in `group::Consumer::poll_resumed`.
 			if (failed.is_some() || matches!(cause, Cause::Cut))
 				&& let Some(replacement) = self.held(index, |_| true)
 			{

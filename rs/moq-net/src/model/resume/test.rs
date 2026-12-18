@@ -6845,7 +6845,8 @@ fn a_parked_group_wakes_when_the_route_changes() {
 	let mut reading = recv(&mut sub);
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	assert!(reading.poll_read_frame(&waiter).is_pending());
+	let first = reading.poll_read_frame(&waiter);
+	assert!(first.is_pending(), "{first:?}");
 	let b = copy();
 	routes.serve(b.consume());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
@@ -7568,7 +7569,8 @@ fn a_fetched_group_wakes_when_the_route_changes() {
 		.unwrap();
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	assert!(reading.poll_read_frame(&waiter).is_pending());
+	let first = reading.poll_read_frame(&waiter);
+	assert!(first.is_pending(), "{first:?}");
 	routes.serve(copy().consume());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
 }
@@ -9880,6 +9882,172 @@ fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 			size
 		);
 	}
+}
+
+/// The reader's budget in [`ended_stall`].
+const STALL_BUDGET: Duration = Duration::from_secs(2);
+
+/// A read of group 0 stalled on the copy `b` it was fetched from, at frame 2, after the track
+/// ended cleanly: no standby is left to move it off the stall. `a`, the copy the track moved
+/// off, still has group 0 open, holding its first frame.
+struct EndedStall {
+	_sub: track::Subscriber,
+	reading: group::Consumer,
+	a: group::Producer,
+	_keep: (
+		group::Producer,
+		group::Producer,
+		track::Finished,
+		track::Producer,
+		Producer,
+		track::RouteProducer,
+	),
+}
+
+fn ended_stall() -> EndedStall {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, STALL_BUDGET);
+
+	let mut old = a.create_empty(group::Info { start: 0 }).unwrap();
+	old.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	// Group 1's header raises the switch's boundary past group 0, which `a` may still finish.
+	let header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	// The track moves to `b`, whose subscription starts past group 0, so the stalled read
+	// fetches the rest from it.
+	let b = copy();
+	let requests = b.requests();
+	routes.serve(b.consume());
+	assert!(reading.poll_read_frame(&kio::Waiter::noop()).is_pending());
+	let Poll::Ready(request) = requests.poll_requested_fill_group(&kio::Waiter::noop()) else {
+		panic!("the stalled read asked for the rest");
+	};
+	let request = request.unwrap();
+	assert_eq!(request.frame_start(), 1);
+	let mut rest = request.accept(None).unwrap().expect("a fresh group");
+	rest.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+
+	// `b` stalls on the group and the track ends past it.
+	write(&b, 1);
+	let finished = b.finish().unwrap();
+	routes.end(Ok(()));
+	assert_eq!(recv(&mut sub).start, 1);
+	EndedStall {
+		_sub: sub,
+		reading,
+		a: old,
+		_keep: (rest, header, finished, a, routes, logical),
+	}
+}
+
+/// A read stalled on an ended track's serving copy, with no standby left to move it, waits out
+/// the reader's budget and then reads on from a copy the track moved off that holds the next
+/// frame, even one still open, rather than going stale (moq-dev/moq#10339).
+#[kio::test]
+async fn an_ended_tracks_stalled_read_moves_once_its_budget_lapses() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	assert!(
+		reading.poll_read_frame(&kio::Waiter::noop()).is_pending(),
+		"within the budget"
+	);
+
+	kio::clock::sleep(STALL_BUDGET).await;
+	let Poll::Ready(frame) = reading.poll_read_frame(&kio::Waiter::noop()) else {
+		panic!("ready at the budget");
+	};
+	assert_eq!(frame.unwrap().map(|frame| frame.payload.to_vec()), Some(b"c".to_vec()));
+	// Whole, as a copy received with its GROUP_END is.
+	a.finish_at(1).unwrap();
+	assert_eq!(read(&mut reading), None);
+}
+
+/// A read waiting out the end of a group it read every frame of ends, once its budget lapses,
+/// with a copy the track moved off that ended the group whole there.
+#[kio::test]
+async fn an_ended_tracks_stalled_end_finishes_on_a_whole_copy() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.finish_at(1).unwrap();
+	assert!(
+		reading.poll_finished(&kio::Waiter::noop()).is_pending(),
+		"within the budget"
+	);
+
+	kio::clock::sleep(STALL_BUDGET).await;
+	let end = reading.poll_finished(&kio::Waiter::noop());
+	assert!(matches!(end, Poll::Ready(Ok(2))), "{end:?}");
+}
+
+/// With no copy holding more, a stalled read of an ended track still goes stale at its budget.
+#[kio::test]
+async fn an_ended_tracks_stalled_read_without_a_copy_holding_more_goes_stale() {
+	let EndedStall {
+		mut reading,
+		a: _a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	kio::clock::sleep(STALL_BUDGET).await;
+	let res = reading.poll_read_frame(&kio::Waiter::noop());
+	assert!(
+		matches!(res, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+		"{res:?}"
+	);
+}
+
+/// An end check stalled on an ended track goes stale at its budget even with a copy holding
+/// more frames, as that copy is still open: moving there would leave the check where it was.
+#[kio::test]
+async fn an_ended_tracks_stalled_end_ignores_an_open_copy() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	kio::clock::sleep(STALL_BUDGET).await;
+	let end = reading.poll_finished(&kio::Waiter::noop());
+	assert!(
+		matches!(end, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+		"{end:?}"
+	);
+}
+
+/// A publisher's own expiry check, which cannot take another copy, keeps the budget's verdict
+/// on a group stalled on an ended track, so the stream it holds is released.
+#[kio::test]
+async fn an_ended_tracks_stalled_group_still_expires_for_its_publisher() {
+	let EndedStall {
+		mut reading,
+		mut a,
+		_sub,
+		_keep,
+	} = ended_stall();
+	a.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	a.write_frame(Frame::new(ts(0), b"c".as_ref())).unwrap();
+	assert!(!reading.poll_expired(&kio::Waiter::noop()), "within the budget");
+	kio::clock::sleep(STALL_BUDGET).await;
+	assert!(reading.poll_expired(&kio::Waiter::noop()));
 }
 
 /// A front's held group whose only range is a live join never placed, once the logical
