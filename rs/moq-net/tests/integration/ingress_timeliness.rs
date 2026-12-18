@@ -168,7 +168,7 @@ async fn a_viewer_leaving_and_returning_counts_no_stall() {
 			let remote = chain.remote().await;
 
 			let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-			let (at, ()) = tokio::join!(
+			let (at, ()) = futures::join!(
 				chain.publish(Duration::ZERO, Duration::from_secs(2)),
 				read_until(&mut video, 1)
 			);
@@ -176,7 +176,7 @@ async fn a_viewer_leaving_and_returning_counts_no_stall() {
 			let at = chain.publish(at, gap).await;
 
 			let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-			tokio::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut video, 1));
+			futures::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut video, 1));
 
 			let traffic = ingress(&registry);
 			assert!(
@@ -207,7 +207,7 @@ async fn a_paused_track_beside_a_subscribed_catalog_counts_no_stall() {
 			.unwrap()
 			.unwrap();
 		let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-		let (at, ()) = tokio::join!(
+		let (at, ()) = futures::join!(
 			chain.publish(Duration::ZERO, Duration::from_secs(2)),
 			read_until(&mut video, 1)
 		);
@@ -215,7 +215,7 @@ async fn a_paused_track_beside_a_subscribed_catalog_counts_no_stall() {
 		let at = chain.publish(at, Duration::from_secs(30)).await;
 
 		let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-		tokio::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut video, 1));
+		futures::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut video, 1));
 
 		assert_eq!(ingress(&registry).stalls, 0, "{version}: the publisher never stopped");
 		drop(catalog);
@@ -235,7 +235,7 @@ async fn a_history_fill_stays_out_of_drift() {
 		// History the relay never saw, then a live viewer from 10 s on.
 		let at = chain.publish(Duration::ZERO, Duration::from_secs(10)).await;
 		let mut live = remote.track("video").unwrap().subscribe(None).await.unwrap();
-		let (at, ()) = tokio::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut live, 1));
+		let (at, ()) = futures::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut live, 1));
 
 		// Every frame of a paced feed lands in the lowest bucket, each read against its own
 		// timestamp rather than its group's start.
@@ -254,7 +254,7 @@ async fn a_history_fill_stays_out_of_drift() {
 			.with_ranges([Range::ALL])
 			.with_max(Duration::from_secs(60));
 		let mut history = back.subscribe(subscription).await.unwrap();
-		tokio::join!(chain.publish(at, Duration::from_secs(2)), async {
+		futures::join!(chain.publish(at, Duration::from_secs(2)), async {
 			let _ = kio::clock::timeout(Duration::from_secs(2), read_until(&mut history, u64::MAX)).await;
 		});
 		let traffic = ingress(&registry);
