@@ -412,6 +412,42 @@ async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_l
 	drop(video);
 }
 
+#[tokio::test]
+async fn stalled_fetch_releases_the_session_and_retries_the_group() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (mut rung, source, _retire) = idle_rung();
+	rung.media.transcode.sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
+	let mut activity = rung.media.active.consume();
+	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+	let video = source.create_track("video", info.clone()).unwrap();
+	let mut group = media_group(&video, Open::Append, frames(0, 1));
+	let track = source.create_track("out", info).unwrap();
+	let fills = track.requests();
+	let limit = Semaphore::new(1);
+
+	let (mut serving, reader) = open_fetch(&rung, &track, &fills, &limit).await;
+	assert!(activity.try_next().unwrap().encoding);
+	assert_eq!(limit.available_permits(), 0);
+	assert_eq!(rung.media.transcode.sessions.available(), 0);
+	drop(reader);
+	assert!(futures::poll!(&mut serving).is_pending());
+	clock.advance(GROUP_STALL * 2).unwrap();
+	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert!(!activity.try_next().unwrap().encoding);
+
+	// Retry the same key. A cached partial group would never request another fill.
+	let (mut serving, mut reader) = open_fetch(&rung, &track, &fills, &limit).await;
+	assert!(activity.try_next().unwrap().encoding);
+	clock.advance(GROUP_STALL * 2).unwrap();
+	assert!(futures::poll!(&mut serving).is_pending(), "a reader holds the group");
+	extend(&mut group, frames(1, 1));
+	group.finish().unwrap();
+	serving.await.unwrap();
+	assert!(reader.read_frame().await.unwrap().is_some());
+	assert!(reader.read_frame().await.unwrap().is_none());
+	assert_eq!(reader.finished().await.unwrap(), 2);
+}
+
 /// A reader's time start inside a source group gets that whole group, from its start, rather
 /// than a drop because no group starts at the time itself, which would start it past the group.
 #[tokio::test]

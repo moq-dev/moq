@@ -109,3 +109,28 @@ pub(crate) fn video_feed(
 	let options = crate::feed::VideoOptions { decoder, latest };
 	crate::feed::Feed::new(source.consume(), "video".into(), config, options)
 }
+
+/// Drive a by-key fill through its first encoded frame, leaving the caller in control of time.
+pub(crate) async fn open_fetch<'a, M: crate::rung::Media>(
+	rung: &'a crate::rung::Rung<M>,
+	track: &moq_net::track::Producer,
+	fills: &moq_net::track::Requests,
+	limit: &'a tokio::sync::Semaphore,
+) -> (
+	impl Future<Output = Result<(), crate::Error>> + Unpin + 'a,
+	moq_net::group::Consumer,
+) {
+	let mut request = track.consume().fetch_group(0, None);
+	assert!(kio::Task::poll(&mut *request, &kio::Waiter::noop()).is_pending());
+	let fill = fills.requested_fill().await.unwrap().unwrap();
+	let mut serving = Box::pin(async move { crate::rung::fetch(rung, &fill, 0, limit).await });
+	let reader = tokio::select! {
+		result = &mut serving => panic!("fetch ended early: {result:?}"),
+		reader = async {
+			let mut reader = request.await.unwrap();
+			assert!(reader.read_frame().await.unwrap().is_some());
+			reader
+		} => reader,
+	};
+	(serving, reader)
+}

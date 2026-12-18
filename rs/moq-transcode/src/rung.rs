@@ -48,7 +48,7 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 
 /// Give an unwatched group a full encoder keyframe interval without a decoded
 /// frame before giving up its tail. A long group making progress can finish.
-const GROUP_STALL: Duration = Duration::from_secs(8);
+pub(crate) const GROUP_STALL: Duration = Duration::from_secs(8);
 
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
@@ -1092,7 +1092,7 @@ impl Media for Video {
 			_ = fill.unwanted(sequence) => return abandon(sequence),
 			session = rung.media.transcode.sessions.serve() => session,
 		};
-		let pipeline = rung.pipeline(session).await?;
+		let mut pipeline = rung.pipeline(session).await?;
 		let container = rung.container()?;
 		let key = source.start;
 		// Accepting is what publishes the group. One last look, so a caller who
@@ -1109,69 +1109,72 @@ impl Media for Video {
 		// live path is idle. Reference counted, so overlapping the live session
 		// bills the rendition once rather than twice.
 		let active = rung.media.active.attach(&rung.media.rendition);
-		transcode_group(pipeline, &container, &mut source, Writing(Some(output), key), &active).await?;
-		Ok(())
-	}
-}
+		let demand = output.demand();
+		let mut output = Writing(Some(output), key);
+		let mut first = true;
+		loop {
+			let wire = match fetch_frame(&mut source, &demand).await? {
+				Fetched::Frame(wire) => wire,
+				Fetched::End => break,
+				Fetched::Stalled => {
+					output.abort();
+					return Ok(());
+				}
+			};
+			for frame in container.decode(wire)? {
+				let timestamp = frame.timestamp;
 
-/// Transcode one fetched source group to completion into one output group,
-/// draining the decoder and encoder at the end. (The live path rides the shared
-/// feed instead; see [`live`].)
-async fn transcode_group(
-	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Wire,
-	source: &mut moq_net::group::Consumer,
-	mut output: Writing,
-	active: &crate::active::Guard,
-) -> Result<(), Error> {
-	match transcode_group_inner(pipeline, container, source, &mut output, active).await {
-		Ok(()) => {
-			match source.end() {
-				Some(end) => output.finish_at(end)?,
-				None => output.finish()?,
+				// A group opens on a keyframe by construction, so the first frame is
+				// an IDR. The low-level `Container::decode` the transcoder uses does not
+				// reconstruct the keyframe bit for legacy sources (that lives in the
+				// higher-level container consumer), so `first` is the reliable signal;
+				// OR in the container's own flag so CMAF mid-group keyframes still
+				// force an output IDR. This flag drives both the decoder (keyframe
+				// gating + parameter-set injection) and the encoder (forced IDR).
+				let keyframe = frame.keyframe || first;
+				first = false;
+
+				pipeline.process(frame.payload, timestamp, keyframe).await?;
+				drain(&mut output, &active, &mut pipeline.encoder)?;
 			}
-			Ok(())
 		}
-		Err(err) => {
-			output.abort();
-			Err(err)
-		}
+
+		// One-shot group: drain both codec stages. Each packet keeps the timestamp of
+		// the frame it was encoded from, so the tail stays in step.
+		pipeline.flush().await?;
+		drain(&mut output, &active, &mut pipeline.encoder)?;
+		Ok(output.close(source.end())?)
 	}
 }
 
-async fn transcode_group_inner(
-	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Wire,
+pub(crate) enum Fetched {
+	Frame(Frame),
+	End,
+	Stalled,
+}
+
+/// After acceptance the fill stops tracking readers. Give each source read a
+/// fresh stall window, restarting it whenever the output loses its last reader.
+pub(crate) async fn fetch_frame(
 	source: &mut moq_net::group::Consumer,
-	output: &mut moq_net::group::Producer,
-	active: &crate::active::Guard,
-) -> Result<(), Error> {
-	let mut first = true;
-
-	while let Some(wire) = source.read_frame().await? {
-		for frame in container.decode(wire)? {
-			let timestamp = frame.timestamp;
-
-			// A group opens on a keyframe by construction, so the first frame is
-			// an IDR. The low-level `Container::decode` the transcoder uses does not
-			// reconstruct the keyframe bit for legacy sources (that lives in the
-			// higher-level container consumer), so `first` is the reliable signal;
-			// OR in the container's own flag so CMAF mid-group keyframes still
-			// force an output IDR. This flag drives both the decoder (keyframe
-			// gating + parameter-set injection) and the encoder (forced IDR).
-			let keyframe = frame.keyframe || first;
-			first = false;
-
-			pipeline.process(frame.payload, timestamp, keyframe).await?;
-			drain(output, active, &mut pipeline.encoder)?;
+	demand: &moq_net::group::Demand,
+) -> moq_net::Result<Fetched> {
+	let stalled = async {
+		let mut demand = demand.clone();
+		loop {
+			while demand.wanted_changed().await? {}
+			tokio::select! {
+				biased;
+				changed = demand.wanted_changed() => { changed?; }
+				() = kio::clock::sleep(GROUP_STALL) => return Ok(Fetched::Stalled),
+			}
 		}
+	};
+	tokio::select! {
+		biased;
+		frame = source.read_frame() => Ok(frame?.map_or(Fetched::End, Fetched::Frame)),
+		result = stalled => result,
 	}
-
-	// One-shot group: drain both codec stages. Each packet keeps the timestamp of
-	// the frame it was encoded from, so the tail stays in step.
-	pipeline.flush().await?;
-	drain(output, active, &mut pipeline.encoder)?;
-	Ok(())
 }
 
 /// Write everything the encoder has ready to the output group.

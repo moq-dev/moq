@@ -14,7 +14,7 @@ use tokio::sync::broadcast::Sender;
 use super::Target;
 use crate::Error;
 use crate::feed::{Item, Source};
-use crate::rung::{Live, Media, Rung, Writing};
+use crate::rung::{Fetched, Live, Media, Rung, Writing, fetch_frame};
 
 // Keep consecutive packets within playback’s 1001 µs continuity tolerance.
 const MAX_SHIFT_STEP_US: i128 = 500;
@@ -617,34 +617,34 @@ impl Media for Target {
 			history.last_fill = history.last_fill.max(Some(source.start));
 			Writing(Some(group), source.start)
 		};
-		let result = async {
-			let mut out = Output {
-				group: &mut group,
-				claims: None,
-				scale: rung.scale,
-			};
-			let mut emit = |frame| stream.push(target, frame, &mut out);
-			while let Some(wire) = source.read_frame().await? {
-				for frame in container.decode(wire)? {
-					decoder.push(frame, &mut emit)?;
+		let demand = group.demand();
+		let mut out = Output {
+			group: &mut group,
+			claims: None,
+			scale: rung.scale,
+		};
+		let mut emit = |frame| stream.push(target, frame, &mut out);
+		loop {
+			let wire = match fetch_frame(&mut source, &demand).await? {
+				Fetched::Frame(wire) => wire,
+				Fetched::End => break,
+				Fetched::Stalled => {
+					group.abort();
+					return Ok(());
 				}
-			}
-			let stop = source
-				.end()
-				.map(|end| Timestamp::new(end, rung.scale)?.convert(Timescale::MICRO))
-				.transpose()?;
-			decoder.end = stop;
-			decoder.finish(&mut emit)?;
-			stream.finish(&mut out, stop)
-		}
-		.await;
-		match result {
-			Ok(()) => Ok(group.close(source.end())?),
-			Err(err) => {
-				group.abort();
-				Err(err)
+			};
+			for frame in container.decode(wire)? {
+				decoder.push(frame, &mut emit)?;
 			}
 		}
+		let stop = source
+			.end()
+			.map(|end| Timestamp::new(end, rung.scale)?.convert(Timescale::MICRO))
+			.transpose()?;
+		decoder.end = stop;
+		decoder.finish(&mut emit)?;
+		stream.finish(&mut out, stop)?;
+		Ok(group.close(source.end())?)
 	}
 }
 
