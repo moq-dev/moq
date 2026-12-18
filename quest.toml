@@ -167,6 +167,7 @@ paths = [
 ]
 run = """
 python3 sh/js/workspace.py check --units moq-doc
+python3 doc/lib/snippets/check.py ts
 python3 sh/js/workspace.py test --units moq-doc
 """
 
