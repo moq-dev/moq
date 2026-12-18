@@ -32,7 +32,8 @@ pub struct Registry {
 /// guard removes only its own.
 #[derive(Default)]
 struct Sessions {
-	entries: HashMap<u64, Entry>,
+	/// Boxed: the table keeps spare buckets, which then cost a pointer, not an entry.
+	entries: HashMap<u64, Box<Entry>>,
 	changes: Option<moq_net::stats::Changes>,
 }
 
@@ -128,19 +129,18 @@ impl Registry {
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
 		let handle = Handle::default();
-		let mut sessions = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		// Allocated before the node-wide lock is taken.
+		let entry = Box::new(Entry {
+			request,
+			started: kio::clock::wall(),
+			phase: Phase::Admitted,
+			handle: handle.clone(),
+		});
 		// Process-wide so an activity id from another relay can never select this session.
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		let key = NEXT.fetch_add(1, Ordering::Relaxed);
-		sessions.entries.insert(
-			key,
-			Entry {
-				request,
-				started: kio::clock::wall(),
-				phase: Phase::Admitted,
-				handle: handle.clone(),
-			},
-		);
+		let mut sessions = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		sessions.entries.insert(key, entry);
 		drop(sessions);
 		Registration {
 			registry: self.clone(),

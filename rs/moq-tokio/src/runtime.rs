@@ -67,7 +67,9 @@ impl Spawner {
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		let task = boxed(async move { drop(future.await) });
+		// Mapped, not awaited in an async block, which would hold the future twice: once as
+		// its capture and once as the awaited value.
+		let task = boxed(futures::FutureExt::map(future, drop));
 		match self {
 			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]

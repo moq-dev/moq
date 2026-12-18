@@ -448,9 +448,9 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		},
 		setup: version
 			.has_setup_stream()
-			.then(|| SendSetup::new(session.clone(), our_setup, version, stats.clone())),
+			.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
 		goaway: Some(SendGoaway::new(session.clone(), goaway, version, stats.clone())),
-		session_stream: setup_stream.map(|stream| stream.with_stats(&stats)),
+		session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
 		ended: None,
 		publisher,
 		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
@@ -477,13 +477,14 @@ pub(crate) struct Driver {
 	/// Presenting our tokens, one AUTH stream each.
 	auth: Present,
 	/// Advertising our capabilities, or `None` once sent (or on a version with no
-	/// Setup Stream).
-	setup: Option<SendSetup>,
+	/// Setup Stream). Boxed, so the session keeps no room for it once sent.
+	setup: Option<Box<SendSetup>>,
 	/// Sending our single GOAWAY if the drain trigger fires, or `None` once done.
 	goaway: Option<SendGoaway>,
 	/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
-	/// the publisher and subscriber keep running while it sits idle.
-	session_stream: Option<Stream<Transport, Version>>,
+	/// the publisher and subscriber keep running while it sits idle. Boxed, so a
+	/// current version keeps no room for it.
+	session_stream: Option<Box<Stream<Transport, Version>>>,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
@@ -862,7 +863,7 @@ struct SendSetup {
 	stats: crate::stats::Session,
 	version: Version,
 	session: Transport,
-	setup: Box<Setup>,
+	setup: Setup,
 	open: crate::transport::open::Open,
 	state: SendSetupState,
 }
@@ -874,7 +875,7 @@ impl SendSetup {
 			stats,
 			version,
 			session,
-			setup: Box::new(setup),
+			setup,
 			open: Default::default(),
 			state: SendSetupState::Start,
 		}
@@ -895,7 +896,7 @@ impl SendSetup {
 		let mut writer: Writer<crate::transport::boxed::SendStream, Version> =
 			Writer::new(stream, self.version).with_stats(&self.stats);
 		writer.buffer(&super::DataType::Setup)?;
-		writer.buffer(&*self.setup)?;
+		writer.buffer(&self.setup)?;
 		// Flushing the buffered SETUP, then FIN and wait for the acknowledgement (a
 		// reset racing the FIN would discard the unacked message).
 		wait!(Flush => writer.poll_flush(waiter))?;
