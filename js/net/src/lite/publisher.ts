@@ -2873,6 +2873,14 @@ export class Publisher {
 							for (const run of hooks.servingRuns(track, min(from, earliest ?? from), boundary())) {
 								if (!(await drop(run.start, run.end, unserved))) return false;
 							}
+							// A Position start can land inside a proven whole group's span. The
+							// cache hole walk skips that span, so name its inner starts explicitly
+							// when the bounded reader did not receive the group.
+							for (const group of bounds.starts.keys()) {
+								const inner = group + 1n;
+								const to = min(reach(inner), boundary());
+								if (inner < to && !(await drop(inner, to, skipHole()))) return false;
+							}
 						}
 						if (!endSent) {
 							if (!(await sendEnd())) return false;

@@ -6417,6 +6417,16 @@ impl TrackRun {
 			.ranges()
 			.and_then(|ranges| ranges.earliest)
 			.map_or(start, |first| start.min(first));
+		// A Position start can land inside a proven whole group's span. The cache's
+		// hole walk deliberately skips that span, but this bounded reader still needs
+		// an explicit verdict for the inner starts when the group is outside its feed.
+		for &(group, _) in self.positions.values() {
+			let inner = group.saturating_add(1);
+			let end = self.track.span_end(group).min(end);
+			if inner < end {
+				dropped |= self.drop_range(inner..end, &Hole::Skip, writer)?;
+			}
+		}
 		for run in self.track.runs_in_range(start, end) {
 			dropped |= self.drop_range(run, &hole, writer)?;
 		}
