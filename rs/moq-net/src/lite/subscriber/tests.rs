@@ -3801,6 +3801,83 @@ async fn recovers_again(size: usize, room: impl Fn(&crate::cache::Pool), lands: 
 	again
 }
 
+/// A lite-06 recovery evicted as it lands fails this reader, but a later reader can
+/// recover the same group once the pool has room again.
+#[kio::test]
+async fn lite06_refuses_an_unholdable_recovery_until_demand_ends() {
+	let responses = encode_responses(
+		Version::Lite06,
+		[
+			lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			}),
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6 }),
+		],
+	);
+	let Recovering {
+		serve,
+		copy,
+		mut fills,
+		held: (mut reader, session, requests),
+	} = recovering(
+		crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![responses.clone(), responses]),
+		Missing {
+			read: 2..3,
+			..Missing::evicted()
+		},
+	);
+	let waiter = kio::Waiter::noop();
+	let land = || {
+		let reading = {
+			let subscribes = serve.subscriber.subscribes.lock();
+			let (_, entry) = subscribes.iter().next().unwrap();
+			Reading::open(&entry.tail, Some(2), serve.subscriber.runtime.now())
+		};
+		let mut group = copy.create_empty(group::Info { start: 2 }).unwrap();
+		group
+			.write_frame(Frame::new(
+				crate::Timestamp::from_millis(2000).unwrap(),
+				b"x".as_slice(),
+			))
+			.unwrap();
+		group.finish().unwrap();
+		drop(reading);
+	};
+	let pool = &copy.broadcast().pool;
+	pool.resize(0);
+	land();
+	copy.evict(2);
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	assert_eq!(session.log.bi_opens(), 1);
+	assert!(copy.consume().peek_group(2).is_none(), "recovery evicted");
+	assert!(!fills.recovering(), "recovery completed");
+	assert!(matches!(
+		reader.poll_next_group(&waiter),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::Evicted)))
+	));
+	drop(reader);
+
+	pool.resize(None);
+	let mut later = copy
+		.subscribe(track::Subscription::default().with_range(2..3))
+		.ordered();
+	assert!(later.poll_next_group(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the later read requests group 2");
+	};
+	fills.push(fill);
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	assert_eq!(session.log.bi_opens(), 2);
+	land();
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	let Poll::Ready(Ok(Some(group))) = later.poll_next_group(&waiter) else {
+		panic!("the later read recovered group 2");
+	};
+	assert_eq!(group.start, 2);
+}
+
 /// A group recovered once already is refused rather than recovered again while no hold
 /// fits, as in a pool its live edges fill: the pool would evict the copy landing unheld,
 /// and each recovery after it would go the same way.

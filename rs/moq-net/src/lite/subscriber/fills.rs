@@ -314,6 +314,20 @@ impl RangeFills {
 		Some((groups.clone(), Refusal::Passing(StreamError::NotFound)))
 	}
 
+	/// Refuse only this demand. The track may forget a debt eviction before the
+	/// fill answers it, so also use the evidence kept by the fill itself.
+	fn refuse_unholdable(&mut self, serving: &track::Producer, groups: Range<u64>, unfit: &RangeSet<u64>) {
+		let mut unholdable = serving.unholdable(groups.clone());
+		unholdable.extend(
+			unfit
+				.overlapping(&groups)
+				.map(|run| run.start.max(groups.start)..run.end.min(groups.end)),
+		);
+		for run in unholdable {
+			self.refused.insert(run, Refusal::Passing(StreamError::Evicted));
+		}
+	}
+
 	/// Settle each held fill against what the subscription refused, open a [`Recovery`] for
 	/// each run it will not deliver, and recompute what to ask. `accounted` is the tail of
 	/// the subscription the fills ride, if one is open, and `read` whether anyone still reads
@@ -349,6 +363,14 @@ impl RangeFills {
 				self.refused.insert(gap, Refusal::Skipped);
 			}
 		}
+		let mut asked = RangeSet::new();
+		let mut unfit = RangeSet::new();
+		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
+			if let Some(run) = fill.next_run() {
+				asked.insert(run);
+			}
+			unfit.extend(fill.unfit());
+		}
 		// The groups the subscription already spent (accounted for, or forgot whether it did),
 		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
@@ -359,33 +381,13 @@ impl RangeFills {
 		// nothing more.
 		if let Some(accounted) = accounted {
 			let tail = accounted.read();
-			let mut asked = RangeSet::new();
-			// A recovery a fill held that a debt evicted before the fill answered it, too big
-			// to hold again: as `unholdable` says of the groups whose eviction the track still
-			// records, kept with the fill so neither a grace nor a debt forgets it.
-			let mut unfit = RangeSet::new();
-			for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
-				if let Some(run) = fill.next_run() {
-					asked.insert(run);
-				}
-				unfit.extend(fill.unfit());
-			}
 			for run in asked.iter() {
 				for gone in tail.spent(run.clone()) {
 					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
 						for owed in self.unrefused(gap) {
 							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
 								let once = once.start.max(owed.start)..once.end.min(owed.end);
-								let mut unholdable = serving.unholdable(once.clone());
-								unholdable.extend(
-									unfit
-										.overlapping(&once)
-										.map(|run| run.start.max(once.start)..run.end.min(once.end)),
-								);
-								for unholdable in unholdable.iter() {
-									self.refused
-										.insert(unholdable.clone(), Refusal::Passing(StreamError::NotFound));
-								}
+								self.refuse_unholdable(serving, once, &unfit);
 							}
 							for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
 								self.recover.insert(fresh);
@@ -413,7 +415,7 @@ impl RangeFills {
 		let mut violation = None;
 		self.recoveries.retain_mut(|recovery| match recovery.poll(waiter) {
 			Poll::Ready(Ok(refused)) => {
-				done.push(refused);
+				done.push((recovery.groups.clone(), refused));
 				false
 			}
 			Poll::Ready(Err(err)) => {
@@ -425,7 +427,7 @@ impl RangeFills {
 		if let Some(err) = violation {
 			return Err(err);
 		}
-		for refused in done {
+		for (_, refused) in &done {
 			for (groups, refusal) in refused.iter() {
 				self.refused.insert(groups.clone(), refusal.clone());
 			}
@@ -440,9 +442,19 @@ impl RangeFills {
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		self.cover();
-		// A run's own subscription answers only below its start, so what lies past it is asked
-		// again rather than counted recovered.
 		if self.per_run {
+			// A legacy recovery caps at the first group it gets. Only its final
+			// range has been tried, and explicit upstream verdicts still stand.
+			for (groups, _) in done {
+				for gap in self.recovering.gaps(&groups).collect::<Vec<_>>() {
+					for owed in self.unrefused(gap) {
+						for run in asked.overlapping(&owed) {
+							let still = run.start.max(owed.start)..run.end.min(owed.end);
+							self.refuse_unholdable(serving, still, &unfit);
+						}
+					}
+				}
+			}
 			self.recovered = self.recovering.clone();
 		}
 
