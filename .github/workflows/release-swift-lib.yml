@@ -75,7 +75,7 @@ jobs:
       # Dry-runs show whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
-        if: !inputs.ffi-published
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -131,7 +131,7 @@ jobs:
 
       - name: Check FFI mirror tag
         id: ffi
-        if: needs.build.outputs.publish == 'true' || (!inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
+        if: needs.build.outputs.publish == 'true' || (github.event_name != 'push' && needs.build.outputs.ffi_unreleased != 'true')
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         # Treat a missing mirror repo / unreachable remote as "not published"
@@ -158,7 +158,7 @@ jobs:
         run: echo "::notice::moq-ffi has unreleased changes; skipping the published-package cross-resolve and deferring wrapper publication to the FFI release chain."
 
       - name: Unpublished FFI notice
-        if: (needs.build.outputs.publish == 'true' || (!inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
+        if: (needs.build.outputs.publish == 'true' || github.event_name != 'push') && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         run: echo "::notice::moq-swift-ffi ${FFI_VERSION} not published yet; skipping cross-package resolve."
@@ -213,7 +213,7 @@ jobs:
     name: Publish dry-run
     needs: [build]
     runs-on: ubuntu-latest
-    if: !inputs.ffi-published
+    if: github.event_name != 'push'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6

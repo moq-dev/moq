@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Trigger the apt-repo and rpm-repo workflows for a given release tag, the
-# moq.sh deploy for a moq-cli tag, and the winget submission for a moq-cli or
-# moq-relay tag.
+# moq.sh deploy for a moq-cli tag, the Homebrew formula on the tag, and the
+# winget submission for a moq-cli or moq-relay tag.
 # Called from each per-binary release workflow after `gh release create`,
 # because release:published events created via GITHUB_TOKEN don't cascade
 # to other workflows automatically.
@@ -33,10 +33,10 @@ if [[ "$TAG" == moq-cli-v* ]]; then
     gh workflow run moq-sh.yml --ref release
 fi
 
-# winget submits the tag it runs on, as its own run, so a failed submission
-# leaves this release's run, and release-brew chained on it, green. Last, so
-# a failed dispatch on the tag, which runs the tag's own copy of the workflow,
-# cannot skip the deploys above under `set -e`.
+# Homebrew and winget publish the tag they run on, each as its own run, so a
+# failed publish leaves this release's run green. Last, so a failed dispatch on
+# the tag, which runs the tag's own copy of the workflow, cannot skip the
+# deploys above under `set -e`.
 echo "Dispatching release-brew.yml on $TAG..."
 gh workflow run release-brew.yml --ref "$TAG"
 

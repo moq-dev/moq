@@ -10,11 +10,17 @@ type Job = {
 	needs?: string[];
 	permissions?: Record<string, string>;
 	with?: Record<string, string | boolean>;
+	outputs?: Record<string, string>;
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
 };
 type Workflow = {
 	concurrency?: { group: string; queue?: string; "cancel-in-progress"?: boolean | string };
-	on: { push?: { tags?: string[] }; workflow_call?: unknown; workflow_run?: { workflows: string[] } };
+	on: {
+		push?: { tags?: string[] };
+		workflow_call?: unknown;
+		workflow_dispatch?: unknown;
+		workflow_run?: { workflows: string[] };
+	};
 	permissions: Record<string, string>;
 	jobs: Record<string, Job>;
 };
@@ -50,6 +56,11 @@ test("FFI coordinator chains wrappers after language publishers", async () => {
 		expect(shared.jobs[job].needs).toEqual([publisher]);
 		expect(shared.jobs[job].uses).toBe(`./.github/workflows/${workflow}.yml`);
 		expect(shared.jobs[job].with?.["ffi-published"]).toBe(true);
+		// A Nightly call is never a tag push, so it never publishes a wrapper.
+		expect(shared.jobs[job].if).toBe(
+			`\${{ github.event_name == 'push' && needs.${publisher}.result == 'success' }}`,
+		);
+		expect(shared.jobs[job].permissions).toEqual({ contents: "read" });
 	}
 });
 
@@ -58,14 +69,15 @@ test("manual Go publish is absent and Nightly Swift dry-run remains enabled", as
 	expect(go.on.workflow_dispatch).toBeUndefined();
 	expect(go.jobs.publish.if).toBe("needs.build.outputs.publish == 'true'");
 	const swift = await read("release-swift-lib");
-	expect(swift.jobs["publish-dry-run"].if).toBe("github.event_name != 'push' && !inputs.ffi-published");
+	expect(swift.jobs["publish-dry-run"].if).toBe("github.event_name != 'push'");
 	expect(JSON.stringify(swift.jobs.build)).toContain("inputs.ffi-published");
 });
 
 test("bot Environment admits binary release tags", async () => {
 	const infra = await Bun.file("infra/README.md").text();
-	for (const tag of ["moq-cli-v*", "moq-relay-v*", "moq-gst-v*", "moq-go-v*", "moq-swift-v*"])
-		expect(infra).toContain(tag);
+	const bot = infra.split("\n").find((line) => line.startsWith("| `bot` |"));
+	// Go and Swift wrappers publish under the `moq-ffi-v*` tag that called them.
+	for (const tag of ["moq-ffi-v*", "moq-cli-v*", "moq-relay-v*", "moq-gst-v*"]) expect(bot).toContain(`\`${tag}\``);
 });
 
 test("Go mirror writes serialize without dropping pending tags", async () => {
@@ -98,20 +110,24 @@ test("shared default builds cover each consumer exactly once", async () => {
 	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
-test("wrapper releases run from protected FFI tags", async () => {
-	for (const [file, language, first] of [
-		["go", "go", "build"],
-		["swift-lib", "swift", "build"],
-	]) {
-		const wrapper = await read(`release-${file}`);
+test("wrapper releases publish only from the FFI coordinator or a release push", async () => {
+	for (const file of ["release-go", "release-swift-lib"]) {
+		const wrapper = await read(file);
 		expect(wrapper.on.push?.tags).toBeUndefined();
 		expect(wrapper.on.workflow_run).toBeUndefined();
+		expect(wrapper.on.workflow_call).toEqual({ inputs: { "ffi-published": { type: "boolean", default: false } } });
 		expect(wrapper.permissions).toEqual({ contents: "read" });
-		const gate = wrapper.jobs["ffi-release"];
-		expect(gate.if).toContain("github.repository_owner == 'moq-dev'");
-		expect(gate.steps?.[0]?.with?.ref).toBe("${{ github.sha }}");
-		expect(gate.steps?.at(-1)?.run).toBe(`just gh ffi completed ${language}`);
-		expect(wrapper.jobs[first].needs).toEqual(["ffi-release"]);
+		expect(wrapper.jobs.build.if).toBe("github.repository_owner == 'moq-dev'");
+		expect(wrapper.jobs.build.needs).toBeUndefined();
+		expect(wrapper.jobs.build.outputs?.publish).toStartWith(
+			"${{ (inputs.ffi-published || (github.event_name == 'push' && github.ref == 'refs/heads/release'))",
+		);
+		// A bare `!` starts a YAML tag, silently emptying the condition.
+		for (const job of Object.values(wrapper.jobs)) {
+			for (const holder of [job, ...(job.steps ?? [])]) {
+				if ("if" in holder) expect(holder.if).toBeTruthy();
+			}
+		}
 	}
 });
 
@@ -127,7 +143,7 @@ test("Homebrew publisher dispatches on the release tag", async () => {
 	const brew = await read("release-brew");
 	expect(brew.on.workflow_dispatch).toBeDefined();
 	expect(brew.on.push).toBeUndefined();
-	expect(brew.jobs.publish.if).toBe("github.ref_type == 'tag'");
+	expect(brew.jobs.publish.if).toStartWith("github.ref_type == 'tag' && ");
 	const script = await Bun.file("sh/gh/trigger-repo-publish.sh").text();
 	expect(script).toContain('gh workflow run release-brew.yml --ref "$TAG"');
 });

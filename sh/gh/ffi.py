@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select shared native libraries and check an independent FFI publisher."""
+"""Select and stage shared native libraries for the FFI publishers."""
 
 import json
 import os
@@ -7,11 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-LANGUAGES = {
-    "go": ("Release Go FFI", "Publish to Go module mirror"),
-    "kotlin": ("Release Kotlin FFI", "Publish to maven.moq.dev"),
-    "swift": ("Release Swift FFI", "Publish to Swift Package mirror"),
-}
+PREFIXES = ("default", "go", "kotlin", "swift")
 
 
 def output(key, value):
@@ -21,7 +17,7 @@ def output(key, value):
 
 def selection():
     prefix = os.environ["LIB_PREFIX"]
-    if prefix not in ("default", *LANGUAGES):
+    if prefix not in PREFIXES:
         raise ValueError(f"unsupported native artifact prefix: {prefix}")
     targets = json.loads(os.environ["BUILD_TARGETS"])
     if not isinstance(targets, list) or not targets:

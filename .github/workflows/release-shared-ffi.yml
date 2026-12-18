@@ -55,7 +55,6 @@ jobs:
     uses: ./.github/workflows/release-go.yml
     permissions:
       contents: read
-      actions: read
     with:
       ffi-published: true
     secrets: inherit
@@ -98,7 +97,6 @@ jobs:
     uses: ./.github/workflows/release-swift-lib.yml
     permissions:
       contents: read
-      actions: read
     with:
       ffi-published: true
     secrets: inherit

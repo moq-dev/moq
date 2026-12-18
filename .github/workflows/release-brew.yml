@@ -5,9 +5,9 @@ name: release-brew
 # then pushes the rendered formula to moq-dev/homebrew-tap (which Homebrew
 # exposes as the `moq-dev/tap` tap).
 #
-# Triggered after a per-crate release workflow finishes successfully, so
-# the GitHub Release assets are guaranteed to exist by the time we
-# download them.
+# Dispatched on the release tag by sh/gh/trigger-repo-publish.sh after the
+# per-crate release workflow creates the GitHub Release, so its assets exist by
+# the time we download them.
 #
 # Authenticates as the moq-bot GitHub App. The APP_CLIENT_ID and APP_PRIVATE_KEY
 # repo secrets are already wired (see release-swift-lib.yml). The minted
@@ -16,7 +16,6 @@ name: release-brew
 
 on:
   workflow_dispatch:
-
 
 # One run pushes to the tap at a time. `queue: max` holds every other, in
 # order, where the default queue cancels all but one pending run, so a release

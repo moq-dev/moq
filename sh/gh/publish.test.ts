@@ -77,10 +77,10 @@ test("release dispatches name a release ref", async () => {
 		.map((line) => line.trim())
 		.filter((line) => line.startsWith("gh workflow run"));
 	expect(dispatches).toEqual([
-		'gh workflow run release-brew.yml --ref "$TAG"',
 		'gh workflow run apt-repo.yml --ref release -f "tag=$TAG"',
 		'gh workflow run rpm-repo.yml --ref release -f "tag=$TAG"',
 		"gh workflow run moq-sh.yml --ref release",
+		'gh workflow run release-brew.yml --ref "$TAG"',
 		'gh workflow run release-winget.yml --ref "$TAG"',
 	]);
 });

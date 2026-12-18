@@ -96,7 +96,7 @@ jobs:
       # may call API added to rs/moq-ffi since that version was tagged.
       - name: Check for unreleased ffi changes (push only)
         id: ffi-diff
-        if: !inputs.ffi-published
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -108,7 +108,7 @@ jobs:
       # the version is guaranteed present and this gate doesn't run for them.
       - name: Gate on published ffi (push only)
         id: gate
-        if: !inputs.ffi-published
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
           FFI_UNRELEASED: ${{ steps.ffi-diff.outputs.unreleased }}

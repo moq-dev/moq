@@ -66,8 +66,6 @@ jobs:
     # A cancelled Release FFI tag or queued publisher means a dropped release.
     # Superseded dry runs report under Nightly, where cancellation is normal.
     #
-    # Note the chained cases (a release tag -> release-brew -> here) sit at the
-    # third and final level workflow_run supports; a fourth would never fire.
     # Cron suites alert only for schedules; publishing workflows also alert
     # when dispatched manually or chained after another release.
     if: >-
