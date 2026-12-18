@@ -7600,6 +7600,10 @@ impl FetchGroupWrite {
 						self.state = FetchGroupState::Yield;
 						continue;
 					};
+					// Yield charged the first object before reading the batch.
+					if *next > 0 {
+						ready!(self.budget.poll_yield(waiter));
+					}
 					*next += 1;
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
