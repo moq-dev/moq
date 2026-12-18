@@ -30,6 +30,6 @@ Public API: additive AEC configuration and stats on `@moq/publish` and `@moq/wat
 
 - [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the same Sonora AEC3 engine
 - [Retire the JS protocol port on rust2-wasm](/quest/0.23/rust2-wasm/README.md) - Phase 1 `rust2-wasm` cutover and zero-`wasm-bindgen` policy
-- [Voice AI benchmark prerequisites and agent turn primitives](/quest/0.22.x/voice-ai-bench/README.md) - non-AEC Voice AI work that proceeds immediately in `0.22.x`
+- [Voice AI benchmark prerequisites and native lookahead](/quest/0.22.x/voice-ai-bench/README.md) - non-AEC Voice AI work that proceeds immediately in `0.22.x`
 - [moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8) - `m2` RIR-AEC benchmark grader
 - [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9) - `m2` browser MoQ Voice AI adapter
