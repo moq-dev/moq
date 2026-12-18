@@ -138,27 +138,42 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
-	let ImportTarget { origin, name, ingest } = target;
+	let ImportTarget {
+		origin,
+		name,
+		ingest,
+		stop,
+	} = target;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
-	while let Some(publish) = server.accept_publish(&name).await {
+	loop {
+		let Some(publish) = (tokio::select! {
+			_ = stop.cancelled() => return Ok(()),
+			publish = server.accept_publish(&name) => publish,
+		}) else {
+			break;
+		};
 		let origin = origin.clone();
 		let name = name.clone();
 		let ingest = ingest.clone();
 		let passphrase = args.endpoint.passphrase.clone();
+		let stop = stop.clone();
 		tokio::spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
 			import.program = program;
 			import.passphrase = passphrase;
 			import.passthrough = args.passthrough;
-			if let Err(err) = publish.accept(import).await {
-				let err = suggest_program(err);
-				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
+			tokio::select! {
+				_ = stop.cancelled() => {}
+				result = publish.accept(import) => if let Err(err) = result {
+					let err = suggest_program(err);
+					tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
+				}
 			}
 		});
 	}
@@ -211,7 +226,10 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	import.program = args.program();
 	import.passthrough = args.passthrough;
 	import.passphrase = args.endpoint.passphrase;
-	client.pull(import).await.map_err(suggest_program)
+	tokio::select! {
+		_ = target.stop.cancelled() => Ok(()),
+		result = client.pull(import) => result.map_err(suggest_program),
+	}
 }
 
 /// Push a broadcast from the Origin to a remote SRT server (export).

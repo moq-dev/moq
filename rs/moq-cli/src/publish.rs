@@ -855,7 +855,9 @@ async fn publish_audio(
 		let mut live = None;
 		let attempt = async {
 			let open = crate::boxed(|| moq_audio::capture::Producer::open(config.clone()));
-			let Some(capture) = stop.run_until_cancelled(open).await else { return Ok(()) };
+			let Some(capture) = stop.run_until_cancelled(open).await else {
+				return Ok(());
+			};
 			let capture = capture?;
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
@@ -888,7 +890,9 @@ async fn publish_audio(
 		match reopen.failed(live, kio::clock::Instant::now()) {
 			Some(wait) => {
 				tracing::warn!(error = %format_args!("{err:#}"), ?wait, "audio capture failed; reopening");
-				if stop.run_until_cancelled(kio::clock::sleep(wait)).await.is_none() { break Ok(()); }
+				if stop.run_until_cancelled(kio::clock::sleep(wait)).await.is_none() {
+					break Ok(());
+				}
 			}
 			None => break Err(err.context(format!("audio capture kept failing for {:?}", Reopen::BUDGET))),
 		}

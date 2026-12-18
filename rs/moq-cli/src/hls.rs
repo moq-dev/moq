@@ -183,7 +183,12 @@ impl Tls {
 /// Pull a remote HLS/LL-HLS playlist (URL or file path) into the Origin under `target.name`,
 /// announced under `identity`. Once the playlist ends, serve the finished broadcast for the linger.
 pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::Identity) -> anyhow::Result<()> {
-	let ImportTarget { origin, name, ingest } = target;
+	let ImportTarget {
+		origin,
+		name,
+		ingest,
+		stop,
+	} = target;
 	// Held through the linger, so the finished broadcast stays announced while it serves the tail.
 	let route = origin
 		.route(
@@ -221,8 +226,7 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
-	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
-		.wait()
+	stop.run_until_cancelled(moq_mux::Linger::new([route.broadcast().clone()], finished, linger).wait())
 		.await;
 	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
@@ -619,6 +623,7 @@ mod test {
 			origin,
 			name: "hls".to_string(),
 			ingest: moq_mux::Ingest::default(),
+			stop: CancellationToken::new(),
 		};
 		let args = ImportArgs {
 			playlist: playlist.to_str().unwrap().to_string(),

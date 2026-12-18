@@ -718,7 +718,15 @@ fn spawn_stages(
 						ingest.report = Some(reports);
 					}
 				}
-				if let Some(mut publish) = spawn_import(origin, import, name, identity.clone(), ingest, tasks)? {
+				if let Some(mut publish) = spawn_import(
+					origin,
+					import,
+					name,
+					identity.clone(),
+					ingest,
+					tasks,
+					recordings.finish.clone(),
+				)? {
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
@@ -832,6 +840,7 @@ fn spawn_import(
 	identity: moq_net::Identity,
 	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
+	stop: CancellationToken,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
@@ -847,10 +856,12 @@ fn spawn_import(
 	}
 	// The MoQ side every gateway publishes into, minted per source since each takes it
 	// by value onto its own task.
+
 	let target = |name: String| crate::moq::ImportTarget {
 		origin: origin.clone(),
 		name,
 		ingest: ingest.clone(),
+		stop: stop.clone(),
 	};
 
 	let mut local = None;

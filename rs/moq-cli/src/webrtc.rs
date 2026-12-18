@@ -61,7 +61,10 @@ pub struct Listen {
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
 	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
-	serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen).await
+	tokio::select! {
+		_ = target.stop.cancelled() => Ok(()),
+		result = serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen) => result,
+	}
 }
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).
@@ -115,6 +118,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 
 	tokio::select! {
 		end = client.pull(url, route.broadcast(), &catalog) => Ok(end?),
+		_ = target.stop.cancelled() => Ok(()),
 		err = announce => err,
 	}
 }
@@ -188,6 +192,7 @@ mod tests {
 			origin,
 			name: "pulled".to_string(),
 			ingest: moq_mux::Ingest::default(),
+			stop: CancellationToken::new(),
 		};
 		let pull = tokio::spawn(connect_import(target, url, moq_net::Identity::random()));
 

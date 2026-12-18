@@ -18,6 +18,9 @@ pub struct ImportTarget {
 
 	/// How the gateway publishes the broadcast.
 	pub ingest: moq_mux::Ingest,
+
+	/// Cancels the import during cooperative process shutdown.
+	pub stop: tokio_util::sync::CancellationToken,
 }
 
 /// Set once the process takes a shutdown signal: it is draining from then on, not starting.

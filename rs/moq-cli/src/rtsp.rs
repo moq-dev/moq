@@ -29,6 +29,7 @@ pub struct ImportArgs {
 /// keyframe: a new session's RTP time restarts, so it never splices onto the old one.
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
 	let client = moq_rtsp::Client::new(url.clone(), Default::default())?;
+	let stop = target.stop.clone();
 	let url = RedactedUrl::new(&url);
 	tracing::info!(%url, name = %target.name, "RTSP client pulling");
 	notify_ready();
@@ -36,7 +37,10 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 	let mut backoff = BACKOFF_INITIAL;
 	loop {
 		let mut published = false;
-		let result = run(&target, &client, &mut published).await;
+		let result = tokio::select! {
+			_ = stop.cancelled() => return Ok(()),
+			result = run(&target, &client, &mut published) => result,
+		};
 		// A run that published resets the backoff; one that did not keeps a broken camera from
 		// being redialed in a tight loop.
 		if published {

@@ -66,23 +66,36 @@ impl ExportArgs {
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
-	let ImportTarget { origin, name, ingest } = target;
+	let ImportTarget {
+		origin,
+		name,
+		ingest,
+		stop,
+	} = target;
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr).await?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
 
 	loop {
-		match server.accept().await {
+		let request = tokio::select! {
+			_ = stop.cancelled() => return Ok(()),
+			request = server.accept() => request,
+		};
+		match request {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
+				let stop = stop.clone();
 				tokio::spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
-					if let Err(err) = publish.accept(import).await {
-						tracing::warn!(%name, %err, "RTMP ingest ended with error");
+					tokio::select! {
+						_ = stop.cancelled() => {}
+						result = publish.accept(import) => if let Err(err) = result {
+							tracing::warn!(%name, %err, "RTMP ingest ended with error");
+						}
 					}
 				});
 			}
@@ -144,7 +157,10 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 	let client = Client::connect(connect).await?;
 	let mut pull = Pull::new(&key, &target.origin, name);
 	pull.ingest = target.ingest;
-	Ok(client.pull(pull).await?)
+	tokio::select! {
+		_ = target.stop.cancelled() => Ok(()),
+		result = client.pull(pull) => Ok(result?),
+	}
 }
 
 /// Push a broadcast from the Origin to a remote RTMP server (export), once it is served,
