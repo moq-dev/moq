@@ -115,6 +115,7 @@ test("the queue build keeps the runner's dependency caches and drops everything 
 	expect(clean).toBe(checkout + 1);
 	const kept = [...(steps[clean].run ?? "").matchAll(/-e (\S+)/g)].map((match) => match[1]);
 	expect(kept).toEqual(expect.arrayContaining(["node_modules", "/target", "/js/libav/dist"]));
+	expect(steps[clean].run).toMatch(/^rm -rf target\/doc demo\/carla\/bridge\/target\/doc$/m);
 	// A package build recreates only its own dist, so another tree's would go stale.
 	expect(kept.some((pattern) => pattern.includes("*/dist") || pattern === "dist")).toBe(false);
 });
