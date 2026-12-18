@@ -466,7 +466,7 @@ impl Holdings for TrackState {
 		// No group starts before time 0, so a join reaching back that far starts where a time
 		// start from 0 does, whatever a copy holds.
 		if target == 0 || !wire || self.containing_received(target, budget) != Containing::Unknown {
-			return Join::Time(target);
+			return Join::Time(self.past_stale_departures(target, budget));
 		}
 		// Groups never overlap in time, so one held starting by the target with a frame at or
 		// past it contains it: every later group starts after that frame.
