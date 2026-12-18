@@ -277,7 +277,6 @@ struct Published {
 	finish: kio::Producer<()>,
 	state: State,
 	revision: u64,
-	finished: bool,
 	// Observers must not keep a retired track's share of the uplink reserved.
 	reservation: Weak<moq_net::bandwidth::Reservation>,
 }
@@ -290,7 +289,6 @@ fn starting() -> kio::Producer<Published> {
 			status: Status::Starting,
 		},
 		revision: 0,
-		finished: false,
 		reservation: Weak::new(),
 	})
 }
@@ -375,12 +373,6 @@ impl std::fmt::Debug for Publication {
 }
 
 impl Publication {
-	/// Finish the captured track and catalog cleanly.
-	pub fn finish(&self) {
-		if let Ok(mut published) = self.state.write() {
-			published.finished = true;
-		}
-	}
 	/// The allocator's current grant for the original capture, excluding scaled renditions.
 	///
 	/// Returns `None` before the probe finishes, without a bandwidth estimate, or after
@@ -680,9 +672,6 @@ async fn until_capturing(mut watched: Vec<Watched>, on_demand: bool, run: bool) 
 		for Watched { demand, moving } in &mut watched {
 			// Drained to pending, which arms `waiter` for this track's next change.
 			loop {
-				if state.read().finished {
-					return Ok(());
-				}
 				match demand.poll_wanted_changed(waiter) {
 					Poll::Ready(Ok(_)) => continue,
 					// The write still running may have moved it to a new track. Counted as wanted
@@ -988,9 +977,6 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 			let mut idle: Vec<Option<&mut Producer>> = producers.iter_mut().map(Some).collect();
 			let mut steps: Vec<Option<std::pin::Pin<Box<_>>>> = idle.iter().map(|_| None).collect();
 			loop {
-				if state.read().finished {
-					stopping = Some(Stopping::Ended);
-				}
 				// Hand the newest frame to every rendition that is free and hasn't taken it.
 				if let Some((seq, frame)) = &latest
 					&& !matches!(stopping, Some(Stopping::Released))

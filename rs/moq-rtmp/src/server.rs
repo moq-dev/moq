@@ -1751,6 +1751,10 @@ enum End {
 
 /// Pump RTMP media into the publisher, and every message to the forward if any, until
 /// the client disconnects or finishes.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "the pump keeps each transport and protocol state explicit"
+)]
 async fn pump<S: Stream, R: Stream>(
 	stream: &mut S,
 	session: &mut ServerSession,
