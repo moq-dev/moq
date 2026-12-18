@@ -781,6 +781,46 @@ fn a_front_reader_reports_its_ranges_as_a_plain_reader_does() {
 	}
 }
 
+#[test]
+fn a_finished_routed_track_reads_on_when_a_drained_time_range_widens() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let source = copy();
+	for ms in [0, 4000] {
+		source
+			.append_group(Frame::new(ts(ms), vec![1]))
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+	let finished = source.finish().unwrap();
+	routes.serve(finished.consume());
+	let window = |end| {
+		Subscription::default().with_ranges([track::Range {
+			start: track::Start::Time(2000),
+			end: Some(end),
+			order: track::Order::Ascending,
+			..Default::default()
+		}])
+	};
+	let mut ordered = logical
+		.consume()
+		.subscribe(window(3000))
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+		.ordered();
+	let next = |ordered: &mut track::Ordered| match ordered.poll_next_group(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(group)) => group.map(|group| group.start),
+		_ => panic!("expected an immediate read"),
+	};
+	assert_eq!(next(&mut ordered), Some(0));
+	assert_eq!(next(&mut ordered), None);
+	ordered.update(window(4060)).unwrap();
+	assert_eq!(next(&mut ordered), Some(4000));
+	assert_eq!(next(&mut ordered), None);
+}
+
 /// An ordered read that ran out under a lowered cap passes only what lies below it, on a
 /// front's reader as on a plain one: raising the cap reads the rest of a finished track.
 #[test]

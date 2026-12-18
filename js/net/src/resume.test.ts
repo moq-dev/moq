@@ -2828,6 +2828,144 @@ test("a resumed fork shares an on-demand track request", async () => {
 	expect(await extra).toBeUndefined();
 });
 
+test("a finished routed track reads on when a drained time range widens", async () => {
+	manual();
+	const origin = new Producer();
+	defer(() => origin.close());
+	const route = origin.route(path, { identity: { id: IDENTITY, epoch: 0n } });
+	const source = defined(
+		route.broadcast.createTrack("catalog", { timescale: Timescale.MILLI, maxAge: DEFAULT_EXPIRY }),
+	);
+	for (const at of [0, 4000]) {
+		source.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(at) }).finish();
+	}
+	source.finish();
+
+	const follow = origin.follow(path);
+	defer(() => follow.close());
+	const window = (end: bigint) => ({ ranges: [{ start: 2000n, end, order: "ascending" as const, priority: 0 }] });
+	const sub = defined(follow.active.peek()).track("catalog").subscribe(window(3000n));
+	defer(() => sub.close());
+	const ordered = sub.ordered();
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update(window(4060n));
+	expect((await ordered.nextGroup())?.start).toBe(4000n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+});
+
+test("narrowing a route cap does not reopen a drained copy", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.receiveTrack(ta.producer);
+	hooks.receiveTrack(tb.producer);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 1n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	// Give the old copy a wider cap before the replacement proves its first group.
+	ta.write(4n);
+	ta.producer.finish();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	tb.write(0n);
+	tb.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	expect(sub.closed.peek()).toBeUndefined();
+	front.conclude();
+	expect(await sub.finished()).toMatchObject({ group: 5n, frame: 0 });
+});
+
+// A bounded window that drained short of a finished track's end has not ended the read: it stays
+// open through a failover, and a widened window reads the rest from the new route.
+test("a window drained short of a finished track's end survives a failover", async () => {
+	manual();
+	const fx = await setup();
+	defer(fx.close);
+	const finished = (source: BroadcastProducer) => {
+		const track = defined(source.createTrack("catalog", { timescale: Timescale.MILLI, maxAge: DEFAULT_EXPIRY }));
+		for (const at of [0, 4000]) {
+			track.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(at) }).finish();
+		}
+		track.finish();
+	};
+	finished(fx.a);
+	finished(fx.b);
+	const window = (end: bigint) => ({ ranges: [{ start: 2000n, end, order: "ascending" as const, priority: 0 }] });
+	const sub = fx.active.track("catalog").subscribe(window(3000n));
+	defer(() => sub.close());
+	const ordered = sub.ordered();
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	await fx.swap();
+	fx.disposeA();
+	await settle();
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update(window(4060n));
+	expect((await ordered.nextGroup())?.start).toBe(4000n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+});
+
+// A window through a finished track's end but above its first group still owes what a lowered
+// start asks for, so draining it leaves the read open.
+test("a window drained from above a finished track's start reads a lowered start", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 1n, end: 2n, order: "ascending" }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	for (const key of [0n, 1n, 2n]) ta.write(key);
+	ta.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([1n, 2n]);
+	await clock.advance(Duration.ZERO);
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update({ ranges: [{ start: 0n, end: 2n, order: "ascending" }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	expect(await sub.finished()).toMatchObject({ group: 3n, frame: 0 });
+});
+
+// The control for the two above: a window over the whole finished track ends the read once drained.
+test("a window over a whole finished track ends once drained", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 2n, order: "ascending" }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	for (const key of [0n, 1n, 2n]) ta.write(key);
+	ta.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n, 1n, 2n]);
+	expect(await sub.finished()).toMatchObject({ group: 3n, frame: 0 });
+});
+
 test("a lagging same-identity replica resumes from one publisher's bytes exactly once", async () => {
 	const { clock, installed } = manual();
 	const publisher = new Producer();

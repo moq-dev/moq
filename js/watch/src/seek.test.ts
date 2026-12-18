@@ -974,9 +974,7 @@ test("a timed MSF catalog follows the timeline too", async () => {
 			expect(pictures.map(({ timestamp }) => timestamp)).toEqual(frames(2 * GOP, 6 * GOP));
 			for (const { timestamp, publisher } of pictures) expect(publisher).toBe(timestamp < 4 * GOP ? 0 : 1);
 		},
-		// A finished raw-written track read through a local route stops resuming once its window drains
-		// short of the final group: https://github.com/moq-dev/moq/issues/12397.
-		{ msf: true, growing: true },
+		{ msf: true },
 	);
 });
 

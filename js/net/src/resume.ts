@@ -1280,13 +1280,15 @@ class Reader implements ResumeSource {
 		return false;
 	}
 
-	#update(copy: Copy): void {
+	#update(copy: Copy, reopen = false): void {
 		// A closed copy still resolves replaced ranges against the groups it holds, for the window.
 		const wire = this.#wire(copy);
 		const closed = copy.sub.closed.peek();
 		if (!(closed instanceof Error)) {
-			// A clean finish can still have retained groups beyond a drained range.
-			if (closed === null && typeof copy.done === "number") copy.done = undefined;
+			// A widened range can take in buffered groups without a new arrival or a closed copy.
+			// Route caps only narrow a copy. Reopening one there can leave a drained subscription
+			// waiting on `closed` forever. Reader updates mirror Rust's `Copy::reopen` explicitly.
+			if (reopen && typeof copy.done === "number") copy.done = undefined;
 			// Restated, as the reader's ranges were, unless they only retuned a live join's max: a join
 			// whose max alone changed is then placed afresh rather than retuned where the copy placed
 			// the old one. Mirrors the Rust `Copy::ask_whole`.
@@ -1334,7 +1336,7 @@ class Reader implements ResumeSource {
 			this.#mirrored = subscription;
 			// New preferences may ask what a backfill failed to get.
 			this.#refused = undefined;
-			for (const copy of [...this.#copies, ...this.#rerouted]) this.#update(copy);
+			for (const copy of [...this.#copies, ...this.#rerouted]) this.#update(copy, true);
 			// A copy just resolved replaced ranges against its cache, before its failover cap raised
 			// them, so the reader takes that resolution now, the newest copy's first.
 			const ranges = this.#ranges();
@@ -2339,6 +2341,19 @@ class Reader implements ResumeSource {
 		const last = this.#copies.at(-1);
 		const serving = last?.generation === this.#generation ? last : undefined;
 		const ended = serving ? done(serving) : undefined;
+		const end = this.#learnEnd();
+		const window = this.#window();
+		const windowEnd = window.end();
+		if (
+			serving &&
+			ended === null &&
+			serving.sub.closed.peek() === undefined &&
+			windowEnd !== undefined &&
+			(end === undefined || windowEnd < finalKey(end) || (window.floor() ?? 0n) > 0n)
+		) {
+			// A group still to land on a replaced copy is waited for, as `#conclude` does.
+			return this.#letGo(this.#delivered) ? { kind: "idle" } : { kind: "done" };
+		}
 		// The serving copy drained a complete track: that is its end, whichever route would
 		// serve it next. Once the track ended, a copy let go held nothing more.
 		if (serving ? ended === null : this.#ended) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
@@ -2346,7 +2361,6 @@ class Reader implements ResumeSource {
 			// A copy it replaced finished the track and the reader owes nothing below that end:
 			// the track ended cleanly whoever serves it now. Mirrors the Rust front. The failing
 			// copy's own end, or one whose copy failed short of it, never settled.
-			const end = this.#learnEnd();
 			const owed = max(this.#shell.cursor.peek().start, (this.#newest ?? -1n) + 1n);
 			const settled =
 				this.#settled ||
