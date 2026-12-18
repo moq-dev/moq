@@ -134,6 +134,7 @@ fn stand_by(mut front: Front) -> Front {
 		&[
 			Action::Watch {
 				track: name("video"),
+				route: 2,
 				source: None,
 				patience: 0,
 			},
@@ -147,6 +148,7 @@ fn stand_by(mut front: Front) -> Front {
 		}),
 		&[Action::Watch {
 			track: name("video"),
+			route: 2,
 			source: Some(200),
 			patience: 0,
 		}],
@@ -168,6 +170,7 @@ fn moved() -> Front {
 			},
 			Action::Watch {
 				track: name("video"),
+				route: 1,
 				source: None,
 				patience: 0,
 			},
@@ -214,6 +217,7 @@ fn a_moved_track_watches_the_route_it_left_last() {
 		}),
 		&[Action::Watch {
 			track: name("video"),
+			route: 1,
 			source: Some(101),
 			patience: 0,
 		}],
@@ -232,6 +236,7 @@ fn a_moved_track_watches_the_route_it_left_last() {
 		&[
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: None,
 				patience: 0,
 			},
@@ -275,6 +280,7 @@ fn a_refused_move_returns_to_the_copy_it_left() {
 		&[
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: None,
 				patience: 0,
 			},
@@ -319,6 +325,7 @@ fn a_quiet_standby_moves_to_the_next_alternate() {
 			Action::Unwatch { track: name("video") },
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: None,
 				patience: 1,
 			},
@@ -336,6 +343,7 @@ fn a_quiet_standby_moves_to_the_next_alternate() {
 		}),
 		&[Action::Watch {
 			track: name("video"),
+			route: 3,
 			source: Some(300),
 			patience: 1,
 		}],
@@ -353,6 +361,7 @@ fn a_quiet_standby_moves_to_the_next_alternate() {
 			Action::Unwatch { track: name("video") },
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: Some(300),
 				patience: 2,
 			},
@@ -388,6 +397,7 @@ fn a_parked_detour_keeps_its_alternate() {
 			},
 			Action::Watch {
 				track: name("video"),
+				route: 1,
 				source: None,
 				patience: 0,
 			},
@@ -409,6 +419,7 @@ fn a_refused_second_move_returns_to_the_alternate_it_left() {
 		&[
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: None,
 				patience: 0,
 			},
@@ -500,6 +511,7 @@ fn an_unanswered_query_moves_to_the_standby() {
 			},
 			Action::Watch {
 				track: name("video"),
+				route: 1,
 				source: None,
 				patience: 0,
 			},
@@ -544,6 +556,7 @@ fn an_unanswered_alternate_gives_way_to_the_next() {
 			Action::Unwatch { track: name("video") },
 			Action::Watch {
 				track: name("video"),
+				route: 3,
 				source: None,
 				patience: 1,
 			},

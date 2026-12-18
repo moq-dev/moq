@@ -16,6 +16,7 @@
 //! candidates by address family, and outbound destinations are mapped back.
 
 mod agent;
+mod answer;
 mod wire;
 
 /// str0m 0.26 debug-logs raw events with their entire plaintext payload before

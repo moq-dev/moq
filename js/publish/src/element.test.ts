@@ -1,5 +1,6 @@
 import { afterAll, expect, mock, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 
 mock.module("./audio/capture-worklet.ts?worklet", () => ({ default: async () => "blob:capture" }));
 
@@ -7,38 +8,17 @@ mock.module("./video/capture-worker.ts?worklet", () => ({ default: async () => "
 
 // Just enough of the DOM to import the element, construct it and drive its callbacks. Native attribute
 // reactions and their errors are covered by publish-ui.browser.ts.
-const originalElement = globalThis.HTMLElement;
-const originalRegistry = globalThis.customElements;
-const originalObserver = globalThis.MutationObserver;
-const originalVideo = globalThis.HTMLVideoElement;
-const registry = new Map<string, CustomElementConstructor>();
-globalThis.HTMLElement = class {
-	getRootNode() {
-		return {};
-	}
-	getAttribute() {
-		return null;
-	}
-	setAttribute() {}
-	removeAttribute() {}
-	querySelector() {
-		return null;
-	}
-} as unknown as typeof HTMLElement;
-globalThis.customElements = {
-	define: (name: string, ctor: CustomElementConstructor) => registry.set(name, ctor),
-} as unknown as CustomElementRegistry;
-globalThis.MutationObserver = class {
-	observe() {}
-	disconnect() {}
-} as unknown as typeof MutationObserver;
-globalThis.HTMLVideoElement = class {} as unknown as typeof HTMLVideoElement;
-afterAll(() => {
-	globalThis.HTMLElement = originalElement;
-	globalThis.customElements = originalRegistry;
-	globalThis.MutationObserver = originalObserver;
-	globalThis.HTMLVideoElement = originalVideo;
+const registry = new Registry();
+const globals = stubGlobals({
+	HTMLElement: FakeElement,
+	customElements: registry,
+	MutationObserver: class {
+		observe() {}
+		disconnect() {}
+	},
+	HTMLVideoElement: class {},
 });
+afterAll(() => globals[Symbol.dispose]());
 
 const { default: MoqPublish } = await import("./element.ts");
 
@@ -167,7 +147,7 @@ test("the replaced invisible attribute suspends the element", async () => {
 		await settle();
 		expect(el.connection.enabled.peek()).toBe(true);
 		expect(() => {
-			(el as unknown as { invisible: boolean }).invisible = true;
+			Reflect.set(el, "invisible", true);
 		}).toThrow("visible");
 		expect(el.visible).toBe("never");
 	} finally {
@@ -181,11 +161,12 @@ test.each([
 	["open", "OverconstrainedError"],
 ])("camera startup failure releases the microphone (%s, %s) and returns to source selection", async (timing, name) => {
 	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
-	const camera = Promise.withResolvers<MediaStream>();
-	const mic = Promise.withResolvers<MediaStream>();
 	const stop = mock(() => {});
 	const track = Object.assign(new EventTarget(), { stop, getSettings: () => ({}), readyState: "live" });
-	const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+	// Only what the device owners read; installed below as an untyped `navigator.mediaDevices`.
+	const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+	const camera = Promise.withResolvers<typeof stream>();
+	const mic = Promise.withResolvers<typeof stream>();
 	const devices = Object.assign(new EventTarget(), {
 		enumerateDevices: async () => [],
 		getUserMedia: ({ video }: MediaStreamConstraints) => (video ? camera.promise : mic.promise),

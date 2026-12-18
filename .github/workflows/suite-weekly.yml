@@ -356,9 +356,9 @@ jobs:
           - name: resume
             paths: rs/moq-net/verify/resume
           - name: warm
-            paths: rs/moq-net/verify/warm
+            paths: rs/kixel-net/verify/warm
           - name: rest
-            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm"
+            paths: ":!rs/moq-net/verify/resume :!rs/kixel-net/verify/warm"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

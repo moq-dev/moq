@@ -177,7 +177,11 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		ingest,
 		rate,
 	} = request;
-	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::Every)?;
+	let sdp::Offer {
+		sdp: offer,
+		refused,
+		password,
+	} = sdp::parse_offer(offer, sdp::Lines::Every)?;
 
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
 	// any mux work. It announces only once negotiation succeeds (below).
@@ -214,6 +218,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let socket =
 		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
 	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
+	session.set_peer_password(password);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();

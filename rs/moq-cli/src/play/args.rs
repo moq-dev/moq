@@ -247,14 +247,15 @@ mod tests {
 		}
 	}
 
-	/// The default measures the delay, skips audio past 200 ms onto the clock,
-	/// and waits on a stalled audio group for the estimator's ceiling.
+	/// The default measures the delay, skips audio past the library's default
+	/// stretch onto the clock, and waits on a stalled audio group for the
+	/// estimator's ceiling.
 	#[test]
 	fn the_delay_defaults_to_the_estimate() {
 		let args = parse(&[]);
 		assert_eq!(args.delay, Delay::Auto);
 		assert_eq!(args.fixed_delay(), None);
-		assert_eq!(args.stretch(), Duration::from_millis(200));
+		assert_eq!(args.stretch(), moq_audio::playout::DEFAULT_STRETCH);
 		assert_eq!(args.max_delay(), Duration::from_secs(2));
 		assert_eq!(parse(&["--delay", "auto"]).delay, Delay::Auto);
 		assert_eq!(Delay::Auto.to_string(), "auto");

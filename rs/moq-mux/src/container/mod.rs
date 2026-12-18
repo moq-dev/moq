@@ -17,6 +17,8 @@ mod consumer;
 mod declared;
 pub use declared::ReorderError;
 mod decode;
+#[cfg(test)]
+mod end_test;
 mod group;
 mod input;
 mod join;

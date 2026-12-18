@@ -56,12 +56,7 @@ export function sharedStreamCode(code: number): boolean {
  * @internal
  */
 export type RequestKind =
-	| "subscribe"
-	| "fetch"
-	| "publish"
-	| "publish_namespace"
-	| "subscribe_namespace"
-	| "track_status";
+	"subscribe" | "fetch" | "publish" | "publish_namespace" | "subscribe_namespace" | "track_status";
 
 /**
  * What a rejection reports, before the draft picks the number for it.

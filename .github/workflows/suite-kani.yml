@@ -8,9 +8,14 @@ permissions:
 
 jobs:
   kani:
-    name: Kani proofs
+    name: Kani proofs (${{ matrix.crate }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each crate registered in rs/justfile's `kani` recipe, proved in its own job.
+        crate: [kongest, kuic, moq-auth, moq-net, kixel-net]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,4 +28,6 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Prove
-        run: nix develop .#rs --command just rs kani
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: nix develop .#rs --command just rs kani "$CRATE"

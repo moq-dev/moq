@@ -453,12 +453,6 @@ impl Path {
 		}
 	}
 
-	/// `join` where the result is known to fit, like a prefix and the suffix split from
-	/// one path. Panics otherwise, since that breaks an internal invariant.
-	pub fn rejoin(&self, other: &Path) -> Path {
-		self.join(other).expect("a rejoined path fits")
-	}
-
 	// `a/b` for two non-empty valid paths, built in place.
 	fn concat(a: &str, b: &str) -> Result<Path, Error> {
 		let len = a.len() + 1 + b.len();
@@ -623,24 +617,6 @@ impl Path {
 
 		Relative::new(&rel.join("/")).ok()
 	}
-}
-
-/// Formats `root/path` for logs without allocating the joined path.
-pub struct Rooted<'a>(pub &'a Path, pub &'a Path);
-
-impl Display for Rooted<'_> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match (self.0.is_empty(), self.1.is_empty()) {
-			(_, true) => write!(f, "{}", self.0),
-			(true, false) => write!(f, "{}", self.1),
-			(false, false) => write!(f, "{}/{}", self.0, self.1),
-		}
-	}
-}
-
-/// Convert an entry point's path argument, failing with the caller's error type.
-pub fn convert<E>(path: impl TryInto<Path, Error: Into<E>>) -> Result<Path, E> {
-	path.try_into().map_err(Into::into)
 }
 
 // Comparisons, ordering, and hashing all go through `as_str()` so paths with the same

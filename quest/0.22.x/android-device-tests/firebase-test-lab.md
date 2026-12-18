@@ -24,10 +24,6 @@ Public API: none. Wire: none.
 
 - Maintainer (action): Receive GCP startup credits, provision/select the GCP project with Firebase Test Lab enabled, and configure Workload Identity Federation (or service-account credentials) in a `main`-only GitHub Environment for `moq-dev/moq`. Check: credentials exist in the `main`-only GitHub Environment and `gcloud firebase test android models list` succeeds against the project.
 
-## Required
-
-- [Android instrumentation test harness](/quest/0.22.x/android-device-tests/instrumentation-harness.md) - builds the app and `androidTest` APKs that Firebase Test Lab executes
-
 ## Related
 
 - [Nightly batches scoped to what changed](/quest/0.22.0/ci/nightly-batch.md) - reunifies signal-only suites and scopes inputs

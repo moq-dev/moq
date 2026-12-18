@@ -43,7 +43,10 @@
 import { parts as split } from "./prefix.ts";
 
 /** A broadcast path: non-empty segments separated by `/`, or the empty root. */
-export type Valid = string & { __brand: "Name" };
+export type Valid = string & {
+	/** Brands the string, so unvalidated text is not accepted as a path. */
+	__brand: "Name";
+};
 
 /**
  * A relative reference from one broadcast to another, as a hang catalog carries it.
@@ -52,7 +55,10 @@ export type Valid = string & { __brand: "Name" };
  * {@link Valid} path. It never crosses the wire on its own. Build one with
  * {@link normalizeRelative} or {@link relative}.
  */
-export type Relative = string & { __brand: "Relative" };
+export type Relative = string & {
+	/** Brands the string, so unvalidated text is not accepted as a relative path. */
+	__brand: "Relative";
+};
 
 /**
  * Maximum number of segments in a path.

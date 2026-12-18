@@ -4,31 +4,56 @@ import type * as Video from "../video/index.ts";
 
 /** Audio and video captured by a publish source. */
 export type Media = {
+	/** The captured video, if the source has any. */
 	video?: Video.Source;
+	/** The captured audio, if the source has any. */
 	audio?: Audio.Source;
 };
 
 /** Why a source stopped producing media. */
 export type End =
-	// A screen share ended on its own: the user stopped sharing, or the surface went away. A camera
-	// or microphone that goes away and can't be reopened reports the reopen's `error` instead.
-	| { reason: "stopped" }
-	// The user dismissed the picker or refused permission.
-	| { reason: "dismissed" }
-	// The browser could not capture or decode.
-	| { reason: "error"; error: Error };
+	| {
+			/**
+			 * A screen share ended on its own: the user stopped sharing, or the surface went away. A
+			 * camera or microphone that goes away and can't be reopened reports the reopen's `error`
+			 * instead.
+			 */
+			reason: "stopped";
+	  }
+	| {
+			/** The user dismissed the picker or refused permission. */
+			reason: "dismissed";
+	  }
+	| {
+			/** The browser could not capture or decode. */
+			reason: "error";
+			/** What the browser reported. */
+			error: Error;
+	  };
 
 /**
  * The phase of a publish source. A screen share holds `ended` until the next enable, so it says why
  * sharing stopped even after the app switches it off in response; the others return to `off`.
  */
 export type State =
-	// Disabled, or nothing selected.
-	| { kind: "off" }
-	// Waiting on the user or the browser: a permission prompt, a picker, a retry, or a file probe.
-	| { kind: "prompting" }
-	| { kind: "live"; media: Media }
-	| ({ kind: "ended" } & End);
+	| {
+			/** Disabled, or nothing selected. */
+			kind: "off";
+	  }
+	| {
+			/** Waiting on the user or the browser: a permission prompt, a picker, a retry, or a file probe. */
+			kind: "prompting";
+	  }
+	| {
+			/** Capturing. */
+			kind: "live";
+			/** The media being captured. */
+			media: Media;
+	  }
+	| ({
+			/** Stopped, with why in the rest of the state. */
+			kind: "ended";
+	  } & End);
 
 /** The state of a source that is off. */
 export const OFF: State = { kind: "off" };

@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Stage the Go modules from THIS checkout: build moq-ffi for the host, run
 # uniffi-bindgen-go, and assemble the ffi + wrapper modules with the wrapper
-# wired to the local ffi by a `replace`.
+# wired to the local ffi and its lib modules by `replace`s.
 #
 # Progress goes to stderr. stdout is exactly two lines, the staged ffi module
 # directory then the staged wrapper module directory, so a caller can `replace`
-# its own module against them and build Go code against these bindings.
+# its own module against them (and the ffi's lib/<goos>_<goarch> modules) and
+# build Go code against these bindings.
 #
 # Usage:
 #   sh/go/stage.sh [--output DIR]
@@ -164,9 +165,14 @@ bash "$SCRIPT_DIR/package-wrapper.sh" \
     --skip-tidy \
     --no-archive >&2
 WRAPPER_PKG="$STAGE_WRAPPER/moq-go-${WRAPPER_LINE}-wrapper"
-(
-    cd "$WRAPPER_PKG"
-    go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG"
-)
+# The ffi requires every platform's lib module, so each gets a replace in both
+# staged modules (sh/go/audit.sh loads the ffi module on its own). Only the
+# host's holds an archive, and build tags keep the others out of the build.
+LIB_REPLACES=()
+for lib in "$FFI_PKG"/lib/*/; do
+    LIB_REPLACES+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+done
+(cd "$FFI_PKG" && go mod edit "${LIB_REPLACES[@]}")
+(cd "$WRAPPER_PKG" && go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG" "${LIB_REPLACES[@]}")
 
 printf '%s\n%s\n' "$FFI_PKG" "$WRAPPER_PKG"

@@ -139,6 +139,9 @@ pub(super) enum Event {
 	Lagged { track: track::Key },
 	/// Neither the copy `track` reads nor its standby showed progress for the standby's patience.
 	Quiet { track: track::Key },
+	/// `track`'s standby examined the route it watches for a judge's sweep ([`super::rival`]):
+	/// on to the next, with its patience as it stands.
+	Sweep { track: track::Key },
 }
 
 /// What the driver does in the world.
@@ -202,6 +205,7 @@ pub(super) enum Action {
 	/// never answers gives way to the next.
 	Watch {
 		track: track::Key,
+		route: u64,
 		source: Option<u64>,
 		patience: u32,
 	},
@@ -280,7 +284,10 @@ struct Track {
 	detour: Option<u64>,
 	/// The routes the track moved off: none serves it again while the route it moved to does.
 	demoted: BTreeSet<u64>,
-	/// How many times its standby moved on because neither route showed progress.
+	/// How many times its standby moved on, which picks the route it watches.
+	turn: u32,
+	/// How many times its standby moved on because neither route showed progress, which doubles
+	/// its patience.
 	explore: u32,
 	/// The alternate route its standby watches, and that route's source once attached, as last
 	/// told to the driver.
@@ -480,7 +487,8 @@ impl Front {
 			| Event::Unwanted { track, .. }
 			| Event::Forgotten { track }
 			| Event::Lagged { track }
-			| Event::Quiet { track } => Some(track.clone()),
+			| Event::Quiet { track }
+			| Event::Sweep { track } => Some(track.clone()),
 			_ => None,
 		};
 		let before = touched.as_ref().and_then(|name| self.parked_at(name));
@@ -515,6 +523,7 @@ impl Front {
 						asked: self.moves,
 						detour: None,
 						demoted: BTreeSet::new(),
+						turn: 0,
 						explore: 0,
 						watching: None,
 						needs: Vec::new(),
@@ -566,7 +575,18 @@ impl Front {
 				if let Some(track) = self.tracks.get_mut(&name)
 					&& track.watching.take().is_some()
 				{
+					track.turn = track.turn.saturating_add(1);
 					track.explore = track.explore.saturating_add(1);
+					actions.push(Action::Unwatch { track: name });
+				}
+			}
+			// A sweep moves the standby on without doubling its patience: the route it left
+			// proved nothing about how long the next takes.
+			Event::Sweep { track: name } => {
+				if let Some(track) = self.tracks.get_mut(&name)
+					&& track.watching.take().is_some()
+				{
+					track.turn = track.turn.saturating_add(1);
 					actions.push(Action::Unwatch { track: name });
 				}
 			}
@@ -1270,19 +1290,32 @@ impl Front {
 	/// track has a payload subscription, so a relay whose only reader of the track is a
 	/// downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
+		let candidates = self.standby_routes(name, track);
+		let index = usize::try_from(track.turn).unwrap_or(usize::MAX) % candidates.len().max(1);
+		candidates.get(index).copied()
+	}
+
+	/// The routes `track`'s standby takes turns on, in turn; see [`Self::standby_route`].
+	fn standby_routes(&self, name: &track::Key, track: &Track) -> Vec<u64> {
 		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
-			return None;
+			return Vec::new();
 		}
-		let serving = self.serving_route()?;
+		let Some(serving) = self.serving_route() else {
+			return Vec::new();
+		};
 		let reading = track.detour.unwrap_or(serving);
 		let (fresh, demoted): (Vec<u64>, Vec<u64>) = std::iter::once(serving)
 			.chain((self.alternates.iter().map(|candidate| candidate.route)).filter(|route| *route != serving))
 			.filter(|route| *route != reading && !track.shunned.contains(route))
 			.filter(|route| self.held_alternates.get(route) != Some(&Alternate::Spent))
 			.partition(|route| !track.demoted.contains(route));
-		let candidates: Vec<u64> = fresh.into_iter().chain(demoted).collect();
-		let index = usize::try_from(track.explore).unwrap_or(usize::MAX) % candidates.len().max(1);
-		candidates.get(index).copied()
+		fresh.into_iter().chain(demoted).collect()
+	}
+
+	/// The routes `name`'s standby takes turns on: what a judge's sweep waits for it to examine
+	/// ([`super::rival::Examined`]).
+	pub(super) fn standby_candidates(&self, name: &track::Key) -> Vec<u64> {
+		(self.tracks.get(name)).map_or_else(Vec::new, |track| self.standby_routes(name, track))
 	}
 
 	/// What `track`'s standby watches: its route, and that route's source once attached, while
@@ -1396,6 +1429,7 @@ impl Front {
 		track.demoted.remove(&route);
 		track.demoted.insert(from);
 		track.detour = Some(route);
+		track.turn = 0;
 		track.explore = 0;
 		track.state = TrackState::Querying { source };
 		actions.push(Action::Query { track: name, source });
@@ -1594,8 +1628,9 @@ impl Front {
 			if track.watching != want {
 				track.watching = want;
 				actions.push(match want {
-					Some((_, source)) => Action::Watch {
+					Some((route, source)) => Action::Watch {
 						track: name,
+						route,
 						source,
 						patience: track.explore,
 					},

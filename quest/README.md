@@ -51,7 +51,7 @@ order, digits before letters), so finished version directories retire with
   sets `version.json` `phase = "breaking"`, and removes the phase item
   under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
   ports, the recurring on-demand `release/cut.md`, `audit-perf.md`,
-  `vendor-sync/`, and signal-only flakes until `0.23` publishes).
+  and signal-only flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut

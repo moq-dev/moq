@@ -20,7 +20,15 @@ export type RenditionInfo = {
 		readonly kind: K;
 		/** The catalog entry its producer wrote, or `undefined` while it is left out of the catalog. */
 		readonly config: Getter<
-			{ video: Catalog.VideoConfig; audio: Catalog.AudioConfig; text: Catalog.TextConfig }[K] | undefined
+			| {
+					/** A video rendition's catalog entry. */
+					video: Catalog.VideoConfig;
+					/** An audio rendition's catalog entry. */
+					audio: Catalog.AudioConfig;
+					/** A text rendition's catalog entry. */
+					text: Catalog.TextConfig;
+			  }[K]
+			| undefined
 		>;
 		/** What its producer has sent, as the stats track reports it, or `undefined` while unreported. */
 		readonly stats: Getter<Stats.RenditionInput | undefined>;

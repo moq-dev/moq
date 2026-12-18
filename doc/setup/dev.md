@@ -14,8 +14,9 @@ Use `nix develop .#rs` for `just rs` commands, `.#js` for TypeScript and
 browser-only checks, and `.#ffi` for bindings. The `.#drafts` and `.#infra`
 shells cover Internet-Drafts and infrastructure work. On x86_64 Linux,
 `nix develop .#android -c just rs android` lints and builds the Android
-backends with a pinned NDK; that shell accepts the Android SDK license, so it
-stays opt-in. Use the default shell
+backends with a pinned NDK, and `nix develop .#android-test` adds the Android
+SDK, Gradle 9, and an x86_64 emulator for `just kt android-test` and `just rs
+android-test`; both accept the Android SDK license, so they stay opt-in. Use the default shell
 for `just check`, `just fix`, packaging, and the cross-language media harness;
 `just check` and `just fix` refuse to run in a narrow shell.
 

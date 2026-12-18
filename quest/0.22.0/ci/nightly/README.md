@@ -845,7 +845,7 @@ Owned elsewhere:
   design until [sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) land; `quic_sim::one_relay` was
   added to [moq-dev/moq#12052](https://github.com/moq-dev/moq/issues/12052).
 - `Tests (rs quic-sim)`: `competing_cubic`, [moq-dev/moq#12060](https://github.com/moq-dev/moq/issues/12060) and
-  [its quest](/quest/0/kuic-probe-competing-cubic.md).
+  its quest.
 - `x11 / SHM and GetImage`: the unfulfilled `large_enum_variant` expectation on `PipelinedState`, changed to `allow`
   by [moq-dev/moq#12254](https://github.com/moq-dev/moq/pull/12254).
 - `Media (Firefox player and publisher)`: the channel-count switch's 20.3 ms gap, added to

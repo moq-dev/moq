@@ -33,12 +33,15 @@ existing trusted publisher stays for its pointer release. Corrected
 publisher; seven crates remain. Corrected 2026-12-02
 ([moq-dev/moq#10406](https://github.com/moq-dev/moq/pull/10406)): `moq-vaapi`
 moved to moq-dev/kodecs as `kodecs-vaapi`, which owns its trusted publisher;
-six crates remain.
+six crates remain. Corrected 2026-12-16
+([moq-dev/moq#11177](https://github.com/moq-dev/moq/issues/11177)): `kixel-net`,
+extracted from `moq-net` and published by token first, joins the list; seven
+crates remain.
 
 ## Waiting
 
 - Maintainer: after the cut publishes
-  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, and moq-webrtc by
+  kixel-net, kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, and moq-webrtc by
   token, add their trusted publishers the same way. Settings pages need a
   crates.io login, so check with a `release-rs.yml` run that publishes through
   OIDC.

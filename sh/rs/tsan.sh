@@ -30,7 +30,7 @@ common=(--locked --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}
 
 if [[ $suite == core || $suite == all ]]; then
     # Keep each library in one process to catch races between tests sharing globals.
-    "$cargo_cmd" test "${common[@]}" -p kio -p moq-net --lib --all-features
+    "$cargo_cmd" test "${common[@]}" -p kio -p kixel-net -p moq-net --lib --all-features
 fi
 
 # Isolate application tests in their own processes. In particular, moq-ffi tests

@@ -726,6 +726,7 @@ pub struct MoqFill {
 	/// advances its cursor; the other calls only read it.
 	fill: Polled<moq_net::track::FillGroups>,
 	start: moq_net::track::Position,
+	floor: u64,
 	end: u64,
 }
 
@@ -733,6 +734,7 @@ impl MoqFill {
 	fn new(fill: moq_net::track::FillGroups) -> Self {
 		Self {
 			start: fill.start(),
+			floor: fill.floor(),
 			end: fill.end(),
 			fill: Polled::new(fill),
 		}
@@ -744,6 +746,20 @@ impl MoqFill {
 	/// The first group to fill, and the frame within it to start from.
 	pub fn start(&self) -> MoqPosition {
 		self.start.into()
+	}
+
+	/// The oldest group the first group may start at: [`start`](Self::start)'s, unless that is a
+	/// reader's time start no cached group places. Then the first group is the one containing
+	/// that time, the newest starting at or before it, from the floor up. A handler knowing its
+	/// groups only by key serves the start's key as any other; one that can tell which group
+	/// holds the time, as from an index, may [`accept`](Self::accept) that group instead, or
+	/// [`drop_groups`](Self::drop_groups) the start's key when none from the floor does. A drop
+	/// starts the reader at the group just below the floor, at its end once that group ended
+	/// whole at or before the time, or past the time when the floor is 0. Readers still want
+	/// the start's key, not the group answering it, so watch [`is_wanted`](Self::is_wanted) and
+	/// [`unwanted`](Self::unwanted) on the start's key while serving that group.
+	pub fn floor(&self) -> u64 {
+		self.floor
 	}
 
 	/// The exclusive end group.
@@ -785,7 +801,9 @@ impl MoqFill {
 	}
 
 	/// Insert group `start` and return a producer for filling it. The first group starts
-	/// at [`start`](Self::start)'s frame, so its frames keep their indices. On a timed track,
+	/// at [`start`](Self::start)'s frame, so its frames keep their indices. A key from the
+	/// [`floor`](Self::floor) up to the start's answers the start with that group, from its
+	/// first frame. On a timed track,
 	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();

@@ -176,24 +176,28 @@ export default class MoqPublish extends HTMLElement {
 	 * attribute/property accessors read and write these directly (e.g. effect.get(el.controls.source)).
 	 */
 	readonly controls = {
+		/** The input to publish: a device or screen, a file, or undefined for none. */
 		source: new Signal<SourceType | File | undefined>(undefined),
-		// When to advertise the broadcast: always, or only once a source is live.
+		/** When to advertise the broadcast: always, or only once a source is live. */
 		announce: new Signal<AnnounceMode>("source"),
-		// Whether to publish a stats track named in the catalog.
+		/** Whether to publish a stats track named in the catalog. */
 		stats: new Signal(false),
-		// Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none.
+		/** Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none. */
 		echoPath: new Signal<Moq.Path.Relative | undefined>(undefined),
-		// Whether a muted or hidden track keeps its capture open.
+		/** Whether a muted or hidden track keeps its capture open. */
 		idle: new Signal<IdleMode>("hold"),
+		/** Video controls. */
 		video: {
-			// Whether to publish video. See {@link Visible}.
+			/** Whether to publish video. See {@link Visible}. */
 			visible: new Signal<Visible>("always"),
-			// What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video.
+			/** What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video. */
 			preview: new Signal<Preview.Mode>("source"),
-			// Which graphics API draws a <canvas> preview.
+			/** Which graphics API draws a <canvas> preview. */
 			backend: new Signal<Preview.Backend>("auto"),
 		},
+		/** Audio controls. */
 		audio: {
+			/** Whether to send no audio, keeping the rendition and its subscribers. */
 			muted: new Signal(false),
 		},
 	};
@@ -219,8 +223,11 @@ export default class MoqPublish extends HTMLElement {
 	// The selected input sources: the Camera/Screen, Microphone/Screen, and File holders driving capture.
 	// Read by the UI (device pickers) and written by #runSource.
 	readonly #sources = {
+		/** The camera or screen supplying video. */
 		video: new Signal<Source.Camera | Source.Screen | undefined>(undefined),
+		/** The microphone or screen supplying audio. */
 		audio: new Signal<Source.Microphone | Source.Screen | undefined>(undefined),
+		/** The file supplying media. */
 		file: new Signal<Source.File | undefined>(undefined),
 	};
 	/** The selected input sources driving capture, read-only. */

@@ -43,7 +43,7 @@ pub struct Capture {
 	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
 	/// meanwhile.
 	///
-	/// Off by default: the track encodes for the whole publish. On, capture stays open (unlike
+	/// On by default; `false` encodes continuously for the whole publish. On, capture stays open (unlike
 	/// `moq_video`'s `on_demand`, which closes the camera between viewers), and a
 	/// subscriber encodes the retained past before continuing live, so it reaches the same history
 	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
@@ -57,7 +57,7 @@ impl Capture {
 		Self {
 			capture,
 			encode: Options::default(),
-			on_demand: false,
+			on_demand: true,
 		}
 	}
 }
@@ -888,8 +888,7 @@ mod tests {
 				// On demand, audio retains its PCM until wanted.
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
-				assert!(!options.on_demand, "continuous by default");
-				options.on_demand = true;
+				assert!(options.on_demand, "on demand by default");
 				let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
@@ -1904,6 +1903,7 @@ mod tests {
 				let clock = catalog.clock();
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
+				options.on_demand = false;
 				let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());

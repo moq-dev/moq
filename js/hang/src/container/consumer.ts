@@ -174,7 +174,14 @@ export interface ConsumerProps {
 /** One item of a {@link Consumer.next} read, in delivery order. Mirrors Rust's `container::Read`. */
 export type Read =
 	/** A media frame from `group`. Only group equality means anything: numbers may skip. */
-	| { kind: "frame"; group: bigint; frame: ReceivedFrame }
+	| {
+			/** A media frame. */
+			kind: "frame";
+			/** The frame's group; only equality means anything, as numbers may skip. */
+			group: bigint;
+			/** The frame. */
+			frame: ReceivedFrame;
+	  }
 	/**
 	 * Media after an item already read will never reach this reader: a group was skipped, evicted,
 	 * truncated, or never arrived. A decoder resumes without the references or state that media
@@ -184,13 +191,27 @@ export type Read =
 	 * per-frame duration that is the last frame's timestamp, one frame early. `duration` runs to
 	 * where the next item resumes, so it also covers any declared pause in between.
 	 */
-	| { kind: "gap"; timestamp: Duration; duration: Duration }
+	| {
+			/** Media was lost before the next item. */
+			kind: "gap";
+			/** The furthest point already read, where the gap starts. */
+			timestamp: Duration;
+			/** How long the gap runs, to where the next item resumes. */
+			duration: Duration;
+	  }
 	/**
 	 * The publisher declared that its media stops at `end`: it paused, switched source, or finished.
 	 * Frames that follow from the same `group` are the stopped encoder's final packets (an audio
 	 * codec's drain), whose output at or past `end` is padding. The next group starts fresh.
 	 */
-	| { kind: "end"; group: bigint; end: Duration };
+	| {
+			/** The publisher declared its media stops. */
+			kind: "end";
+			/** The group whose media stops. */
+			group: bigint;
+			/** Where the media stops; output at or past it is padding. */
+			end: Duration;
+	  };
 
 // The default max buffer: one group at the transport's size cap. Mirrors Rust's.
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;

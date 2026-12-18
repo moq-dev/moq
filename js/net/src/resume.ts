@@ -91,6 +91,7 @@ import { grace } from "./ledger.ts";
 import { type Kind, keyOf, type Lister, type Tracks, type TracksUpdate } from "./listing.ts";
 import type * as Meta from "./meta.ts";
 import { Queue } from "./queue.ts";
+import { Examined, type Judge, setup } from "./rival.ts";
 import { Skips } from "./skips.ts";
 import { budget, live, Standby } from "./standby.ts";
 import type { Timescale } from "./time.ts";
@@ -744,6 +745,8 @@ class Reader implements ResumeSource {
 	#record: (info: track.Info, source: Source) => void;
 	/** The first frame of each group the reader reads whole from, applied to every copy; see `hooks.wholeGroups`. */
 	#whole?: (key: bigint) => number | undefined;
+	/** Whether the reader is a wire fetch, and whether a change since it registered joined it to the demand; see `hooks.fetches`. */
+	#fetches?: { fetches: boolean; joined: boolean };
 	/** The connection whose subscription this is, which every copy counts in. */
 	readonly #audience?: Audience;
 
@@ -943,6 +946,7 @@ class Reader implements ResumeSource {
 				lease: 0,
 			};
 			source.retain();
+			this.#markFetch(copy);
 			this.#bound(copy);
 			this.#rerouted.push(copy);
 		}
@@ -1004,6 +1008,7 @@ class Reader implements ResumeSource {
 		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
+		this.#markFetch(copy);
 		this.#bound(copy);
 		copy.unplace = hooks.placements(copy.sub).subscribe(() => this.placements.update((n) => n + 1));
 		this.#copies.splice(index, 0, copy);
@@ -2953,6 +2958,23 @@ class Reader implements ResumeSource {
 		return dispose;
 	}
 
+	// Mark the reader a wire fetch or not, as `hooks.fetches` does, on every copy, rerouted ones too: each judges
+	// whether it reads only history its source reached, as the serving copy does in Rust.
+	fetches(fetches: boolean): void {
+		const joined = this.#fetches !== undefined;
+		this.#fetches = { fetches, joined };
+		for (const copy of [...this.#copies, ...this.#rerouted]) hooks.fetches(copy.sub, fetches);
+	}
+
+	// Mark `copy`, newly read, as the reader is: a copy arriving after a change joined the reader
+	// to the demand joins too.
+	#markFetch(copy: Copy): void {
+		const marked = this.#fetches;
+		if (!marked) return;
+		hooks.fetches(copy.sub, marked.fetches);
+		if (marked.joined) hooks.fetches(copy.sub, marked.fetches);
+	}
+
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void {
 		this.#whole = frameOf;
 		for (const copy of this.#copies) this.#readWhole(copy);
@@ -4017,8 +4039,18 @@ interface Watch {
 	demoted: Set<object>;
 	/** The routes that refused the track or failed it: never watched again while they stand. */
 	shunned: Set<object>;
-	/** How many times its standby moved on because neither route showed progress. */
+	/** How many times its standby moved on, which picks the route it watches. */
+	turn: number;
+	/** How many times its standby moved on because neither route showed progress, which doubles its patience. */
 	explore: number;
+	/** The route its standby watches, and when it was sent there: a sweep allows its setup there `setup(budget)`. */
+	sent?: { route: object; at: Instant };
+	/** What its standby examined of the identity's other routes for the judge's sweep. */
+	examined?: Examined<object>;
+	/** Wakes the sweep to look again at what the judge asks. */
+	sweepWake?: () => void;
+	/** The standby judging now, once its route answered: a frame it reported and the copy owes is progress. */
+	standby?: Standby;
 	/** Wakes the watch to look again at what it should watch. */
 	wake?: () => void;
 }
@@ -4070,16 +4102,25 @@ export class Front {
 	#spent = new Set<object>();
 	/** Each read payload track's standby. */
 	#watches = new Map<Route, Watch>();
+	/** The judge of its identity at its path, when standbys are on; see `rival.ts`. */
+	#rivals?: Judge;
+	/** Each read payload track's probe for the judge, until disposed. */
+	#probes = new Map<Route, () => void>();
+	/** The sweep the judge asks of each probe's standby, by generation. */
+	readonly #sweeps = new Map<Route, number>();
 
 	/**
 	 * `superseded` says whether another identity than the one the front serves wins its path,
 	 * judged over every route the origin holds: a claim's refusal is then final. With `alternates`,
 	 * standbys are on: each read payload track watches another route of the identity and moves to
-	 * it alone once its own copy lags; see `standby.ts`.
+	 * it alone once its own copy lags; see `standby.ts`. With `judge`, each read payload track is
+	 * also a probe of the judge every front serving the identity at the path shares, which demotes
+	 * the identity once it falls silent while another advances; see `rival.ts`.
 	 */
-	constructor(superseded: () => boolean = () => false, alternates?: Alternates) {
+	constructor(superseded: () => boolean = () => false, alternates?: Alternates, judge?: Judge) {
 		this.#superseded = superseded;
 		this.#alternates = alternates;
+		this.#rivals = judge;
 		// A route gone from the identity's is let go: the tracks a standby moved there return to the
 		// serving source.
 		const unsubscribe = alternates?.routes.subscribe((routes) => {
@@ -4346,6 +4387,8 @@ export class Front {
 		for (const route of this.#everyRoute()) route.conclude();
 		// A concluded route serves nothing new: its readers follow the copy they read to its end.
 		for (const [route, watch] of [...this.#watches]) this.#endDetour(route, watch, false);
+		for (const dispose of this.#probes.values()) dispose();
+		this.#probes.clear();
 		this.#wakeWatches();
 		this.#source?.release();
 		this.#source = undefined;
@@ -4427,15 +4470,20 @@ export class Front {
 		return source?.wire.cached?.(name);
 	}
 
-	/** Wake every standby to look again at what it should watch. */
+	/** Wake every standby, and the judge, to look again at what they should watch. */
 	#wakeWatches(): void {
 		for (const watch of this.#watches.values()) watch.wake?.();
+		this.#rivals?.wake();
 	}
 
-	/** Keep a standby for `route`, a read payload track, while standbys are on and it is read. */
+	/**
+	 * Keep a standby for `route`, a read payload track, while standbys are on and it is read, and
+	 * weigh it with the judge.
+	 */
 	#watch(route: Route): void {
+		this.#probe(route);
 		if (!this.#alternates || this.#concluded || this.#watches.has(route)) return;
-		const watch: Watch = { demoted: new Set(), shunned: new Set(), explore: 0 };
+		const watch: Watch = { demoted: new Set(), shunned: new Set(), turn: 0, explore: 0 };
 		this.#watches.set(route, watch);
 		void this.#runWatch(route, watch).finally(() => {
 			if (this.#watches.get(route) !== watch) return;
@@ -4472,26 +4520,24 @@ export class Front {
 				await this.#changes(route, watch);
 				continue;
 			}
+			if (watch.sent?.route !== target) watch.sent = { route: target, at: now() };
 			const held = this.#hold(target);
 			try {
 				const stale = () =>
 					!this.#watching(route) || route.source !== reading || this.#standbyRoute(watch) !== target;
-				const widest = () => {
-					let widest = 0;
-					for (const reader of route.readers) widest = Math.max(widest, reader.widest());
-					return budget(widest);
-				};
+				const widest = () => this.#budget(route);
 				const copy = () => (route.source === reading ? reading.wire.cached?.(route.name) : undefined);
 				// Until the route answers, the standby has no feed: it reports quiet after its
 				// patience, so a route that never answers gives way to the next.
 				let standby = new Standby(undefined, widest(), watch.explore);
-				const source = held.source ?? (await this.#asking(held, standby, copy, widest, route, watch, stale));
+				const source =
+					held.source ?? (await this.#asking(held, standby, copy, widest, route, watch, target, stale));
 				standby.close();
 				if (stale()) continue;
 				if (!source) {
 					// Refused, so the next alternate takes the standby, or quiet: the next one, with
 					// doubled patience.
-					if (!this.#spent.has(target)) watch.explore++;
+					if (!this.#spent.has(target)) this.#moveOn(watch, true);
 					continue;
 				}
 				let feed: Meta.Subscriber | undefined;
@@ -4501,14 +4547,68 @@ export class Front {
 					// A closing source has no feed: the standby reports quiet.
 				}
 				standby = new Standby(feed, widest(), watch.explore);
-				const verdict = await this.#judge(standby, copy, widest, route, watch, stale);
+				watch.standby = standby;
+				const verdict = await this.#judge(standby, copy, widest, route, watch, target, stale).finally(() => {
+					if (watch.standby === standby) watch.standby = undefined;
+				});
 				if (verdict === "lagged") await this.#detour(route, watch, target, source, stale);
-				else if (verdict === "quiet") watch.explore++;
+				else if (verdict === "quiet") this.#moveOn(watch, true);
 				standby.close();
 			} finally {
 				this.#release(target);
 			}
 		}
+	}
+
+	/** The staleness budget of `route`'s readers: the widest max age they ask, or the default. */
+	#budget(route: Route): Duration {
+		let widest = 0;
+		for (const reader of route.readers) widest = Math.max(widest, reader.widest());
+		return budget(widest);
+	}
+
+	/**
+	 * Weigh `route`, a read payload track, with the judge until it goes idle or the front concludes:
+	 * the judge looks again as its readers edit their budget.
+	 */
+	#probe(route: Route): void {
+		const judge = this.#rivals;
+		if (!judge || this.#concluded || this.#probes.has(route)) {
+			judge?.wake();
+			return;
+		}
+		const dispose = judge.probe({
+			name: route.name,
+			active: () => this.#watching(route),
+			copy: () => route.source?.wire.cached?.(route.name),
+			owes: () => this.#watches.get(route)?.standby?.owes() ?? false,
+			budget: () => this.#budget(route),
+			sweep: (generation) => {
+				if (generation === 0) this.#sweeps.delete(route);
+				else this.#sweeps.set(route, generation);
+				this.#watches.get(route)?.sweepWake?.();
+			},
+			swept: () => {
+				const asked = this.#sweeps.get(route) ?? 0;
+				const watch = this.#watches.get(route);
+				// A track whose standby has no route to take turns on has nothing to examine.
+				if (!watch || this.#standbyRoutes(watch).length === 0) return asked;
+				return watch.examined?.generation === asked && watch.examined.done ? asked : 0;
+			},
+		});
+		const unsubscribe = route.preferences.subscribe(() => judge.wake());
+		this.#probes.set(route, () => {
+			unsubscribe();
+			dispose();
+			this.#sweeps.delete(route);
+		});
+	}
+
+	/** Move `watch`'s standby on to its next route, doubling its patience when `quiet`. */
+	#moveOn(watch: Watch, quiet: boolean): void {
+		watch.turn++;
+		if (quiet) watch.explore++;
+		watch.sent = undefined;
 	}
 
 	/** Wait for `held` to answer, or `standby`, which has no feed, to report quiet. */
@@ -4519,33 +4619,50 @@ export class Front {
 		widest: () => Duration,
 		route: Route,
 		watch: Watch,
+		target: object,
 		stale: () => boolean,
 	): Promise<Source | undefined> {
-		const quiet = this.#judge(standby, copy, widest, route, watch, stale);
+		const quiet = this.#judge(standby, copy, widest, route, watch, target, stale);
 		const answered = await race([held.answer, quiet.then(() => undefined)]);
 		standby.close();
 		await quiet;
 		return answered ?? held.source;
 	}
 
-	/** Run `standby` to a verdict, closing it once `stale` says it watches what it should not. */
+	/**
+	 * Run `standby`, on `target`, to a verdict, closing it once `stale` says it watches what it should
+	 * not, or once the judge's sweep examined `target` and moves it on.
+	 */
 	async #judge(
 		standby: Standby,
 		copy: () => track.Producer | undefined,
 		widest: () => Duration,
 		route: Route,
 		watch: Watch,
+		target: object,
 		stale: () => boolean,
 	): Promise<"lagged" | "quiet" | undefined> {
-		const verdict = standby.verdict(copy, widest);
+		// While a sweep waits for the route to answer, the standby stays there that long.
+		const settle = () => {
+			const sweeping = watch.examined !== undefined && !watch.examined.done;
+			if (!sweeping || standby.since !== undefined || watch.sent?.route !== target) return undefined;
+			return watch.sent.at.saturatingAdd(setup(widest()));
+		};
+		const verdict = standby.verdict(copy, widest, settle);
+		void this.#sweep(route, watch, target, standby, verdict);
 		const disposes: Dispose[] = [];
 		const check = () => {
 			if (stale()) standby.close();
 		};
 		watch.wake = check;
 		disposes.push(route.changed.subscribe(check));
-		// The readers' budget, judged as it stands, moves with their edits.
-		disposes.push(route.preferences.subscribe(() => standby.wake()));
+		// The readers' budget, judged as it stands, moves with their edits, as does the sweep's deadline.
+		disposes.push(
+			route.preferences.subscribe(() => {
+				standby.wake();
+				watch.sweepWake?.();
+			}),
+		);
 		if (this.#alternates) disposes.push(this.#alternates.routes.subscribe(check));
 		try {
 			return await verdict;
@@ -4578,9 +4695,78 @@ export class Front {
 	 * `standby_route`.
 	 */
 	#standbyRoute(watch: Watch): object | undefined {
+		const ranked = this.#standbyRoutes(watch);
+		return ranked.length === 0 ? undefined : ranked[watch.turn % ranked.length];
+	}
+
+	/**
+	 * Sweep `target`, the route `standby` watches, for the judge while the standby runs to `verdict`:
+	 * count it once watched a full budget from its feed's acceptance without a frame the copy owes,
+	 * and move the standby on once another route is left. Mirrors the Rust driver's `Sweeping`.
+	 */
+	async #sweep(
+		route: Route,
+		watch: Watch,
+		target: object,
+		standby: Standby,
+		verdict: Promise<unknown>,
+	): Promise<void> {
+		const settled = verdict.then(
+			() => true,
+			() => true,
+		);
+		// A feed not yet accepted wakes the sweep once it is, to start the route's budget.
+		const accepted = standby.accepted.then(() => false);
+		let over = false;
+		for (;;) {
+			const asked = this.#sweeps.get(route) ?? 0;
+			let next: Instant | "done" | "move" | "wait" | undefined;
+			if (asked === 0) {
+				watch.examined = undefined;
+			} else {
+				if (watch.examined?.generation !== asked) watch.examined = new Examined(asked);
+				const sent = watch.sent?.route === target ? watch.sent.at : now();
+				const watching = { route: target, sent, accepted: standby.since };
+				next = watch.examined.step(
+					this.#standbyRoutes(watch),
+					watching,
+					standby.owes(),
+					this.#budget(route),
+					now(),
+				);
+				if (next === "done") this.#rivals?.wake();
+			}
+			// Once the standby reached its verdict, this last look credited what it watched to the end.
+			if (over) return;
+			if (next === "move") {
+				this.#moveOn(watch, false);
+				standby.close();
+				return;
+			}
+			const { promise, resolve } = Promise.withResolvers<boolean>();
+			const wake = () => resolve(false);
+			watch.sweepWake = wake;
+			const timer = new AbortController();
+			const until =
+				next instanceof Instant
+					? [
+							sleepUntil(next, { signal: timer.signal }).then(
+								() => false,
+								() => false,
+							),
+						]
+					: [];
+			over = await race([promise, settled, ...until, ...(standby.since === undefined ? [accepted] : [])]);
+			timer.abort();
+			if (watch.sweepWake === wake) watch.sweepWake = undefined;
+		}
+	}
+
+	/** The routes a track's standby takes turns on, in turn; see {@link #standbyRoute}. */
+	#standbyRoutes(watch: Watch): object[] {
 		const serving = this.#servingRoute;
 		// The local broadcast is the publisher itself: no route of it is ahead of it.
-		if (!this.#alternates || !serving || !this.#source || this.#source.local || this.#concluded) return undefined;
+		if (!this.#alternates || !serving || !this.#source || this.#source.local || this.#concluded) return [];
 		const standing = this.#alternates.routes.peek();
 		// A route no longer standing is neither spent, demoted, nor shunned should it return.
 		for (const set of [this.#spent, watch.demoted, watch.shunned]) {
@@ -4590,11 +4776,10 @@ export class Front {
 		const candidates = [serving, ...standing.filter((route) => route !== serving)].filter(
 			(route) => route !== reading && !watch.shunned.has(route) && !this.#spent.has(route),
 		);
-		const ranked = [
+		return [
 			...candidates.filter((route) => !watch.demoted.has(route)),
 			...candidates.filter((route) => watch.demoted.has(route)),
 		];
-		return ranked.length === 0 ? undefined : ranked[watch.explore % ranked.length];
 	}
 
 	/** Hold a use of the alternate `route`, asking it for the broadcast on the first. */
@@ -4680,6 +4865,7 @@ export class Front {
 		if (from) watch.demoted.add(from);
 		this.#hold(target);
 		watch.detour = { route: target, source };
+		watch.turn = 0;
 		watch.explore = 0;
 		route.serve(source);
 		if (previous) this.#release(previous.route);
@@ -4717,6 +4903,8 @@ export class Front {
 		created.idle = () => {
 			if (routes.get(name) === created) routes.delete(name);
 			this.#watches.get(created)?.wake?.();
+			this.#probes.get(created)?.();
+			this.#probes.delete(created);
 		};
 		created.copied = () => this.#copied.update((n) => n + 1);
 		created.again = () => this.#unstrand(created);

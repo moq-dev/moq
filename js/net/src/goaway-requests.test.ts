@@ -393,9 +393,9 @@ for (const kind of ["lite", "ietf"] as const) {
 function probing(transport: MockTransport): (stale: boolean) => void {
 	let changed = Promise.withResolvers<void>();
 	const probe = { probes: true, stale: false, staleChanged: () => changed.promise };
-	Object.assign(transport, probe);
+	const probed = Object.assign(transport, probe);
 	return (stale) => {
-		(transport as unknown as typeof probe).stale = stale;
+		probed.stale = stale;
 		const flipped = changed;
 		changed = Promise.withResolvers();
 		flipped.resolve();

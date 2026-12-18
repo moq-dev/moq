@@ -1,6 +1,7 @@
 import { describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { Session } from "./session.ts";
 import {
 	openWebSocketStream,
 	type WebSocketConstructor,
@@ -139,6 +140,24 @@ describe("WebSocketStream ponyfill", () => {
 		ws.bufferedAmount = 0; // drained
 		await clock.drive(pending);
 		expect(settled).toBe(true);
+	});
+
+	test("a chunk over shared memory is sent as an ArrayBuffer-backed copy", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.open();
+		const writer = (await wss.opened).writable.getWriter();
+
+		const shared = new Uint8Array(new SharedArrayBuffer(4), 1, 2);
+		shared.set([7, 8]);
+		await writer.write(shared);
+		const sent = ws.sent[0] as Uint8Array;
+		expect(sent.buffer).toBeInstanceOf(ArrayBuffer);
+		expect(Array.from(sent)).toEqual([7, 8]);
+
+		const owned = new Uint8Array([9]);
+		await writer.write(owned);
+		expect(ws.sent[1]).toBe(owned);
 	});
 
 	test("only a backlog past the mark is backpressure, not a write in flight", async () => {
@@ -300,6 +319,47 @@ describe("WebSocketStream ponyfill", () => {
 	test("openWebSocketStream uses the ponyfill when there's no native global", () => {
 		const wss = openWebSocketStream("wss://x", { webSocket: ctor });
 		expect(wss).toBeInstanceOf(WebSocketStream);
+	});
+});
+
+describe("native WebSocketStream", () => {
+	test("close info passes through and settles with defaults for omitted fields", async () => {
+		const closed = Promise.withResolvers<{ closeCode?: number; reason?: string }>();
+		const sent: unknown[] = [];
+		class Native {
+			url: string;
+			opened = new Promise(() => {});
+			closed = closed.promise;
+			constructor(url: string) {
+				this.url = url;
+			}
+			close(info?: unknown) {
+				sent.push(info);
+			}
+		}
+		const global = globalThis as { WebSocketStream?: unknown };
+		const previous = global.WebSocketStream;
+		global.WebSocketStream = Native;
+		onTestFinished(() => {
+			global.WebSocketStream = previous;
+		});
+
+		const wss = openWebSocketStream("wss://x");
+		wss.close({ closeCode: 4001, reason: "bye" });
+		expect(sent).toEqual([{ closeCode: 4001, reason: "bye" }]);
+		closed.resolve({});
+		expect(await wss.closed).toEqual({ closeCode: 1006, reason: "" });
+	});
+});
+
+describe("socket types", () => {
+	test("a platform WebSocket is accepted without a cast, and WebSocketLike still forwards any bytes", () => {
+		// Compile-time checks: Deno and the DOM type their sockets as `WebSocket`, and
+		// code holding a `WebSocketLike` may send a plain `Uint8Array`.
+		const accept = (ws: WebSocket) => Session.accept(ws, { protocol: "qmux-02.moq-lite-04" });
+		const forward = (ws: WebSocketLike, bytes: Uint8Array) => ws.send(bytes);
+		expect(accept).toBeFunction();
+		expect(forward).toBeFunction();
 	});
 });
 

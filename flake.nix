@@ -560,6 +560,78 @@
               ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
               vars;
           };
+
+        # Two opt-in Android shells (legacyPackages.android and android-test),
+        # x86_64 Linux only: Google ships the NDK's host toolchain for no other
+        # Linux host. They share one SDK composition from their own nixpkgs
+        # instance, which accepts the Android SDK license and the SDK's unfree
+        # terms, so no other output evaluates with them.
+        androidShells = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            androidPkgs = import nixpkgs {
+              inherit system;
+              config = {
+                android_sdk.accept_license = true;
+                # Only the SDK evaluates here, and its packages and their
+                # source archives are all unfree.
+                allowUnfree = true;
+              };
+            };
+            # The NDK android.yml's ubuntu-24.04 runner exported as
+            # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+            ndkVersion = "27.3.13750724";
+            # A read-only SDK, so Gradle can't fetch what AGP asks for: the
+            # platform kt/'s compileSdk names, AGP's default build tools, and
+            # android.yml's API 34 x86_64 emulator image. `.#android` takes only
+            # its NDK, a derivation of its own.
+            sdk = androidPkgs.androidenv.composeAndroidPackages {
+              includeNDK = true;
+              inherit ndkVersion;
+              platformVersions = [
+                "34"
+                "35"
+              ];
+              buildToolsVersions = [ "36.0.0" ];
+              includeEmulator = true;
+              includeSystemImages = true;
+              systemImageTypes = [ "default" ];
+              abiVersions = [ "x86_64" ];
+            };
+            home = "${sdk.androidsdk}/libexec/android-sdk";
+            rust = [
+              (rust-stable.override {
+                extensions = [ "clippy" ];
+                # x86_64 for emulators.
+                targets = [
+                  "aarch64-linux-android"
+                  "x86_64-linux-android"
+                ];
+              })
+              pkgs.cargo-ndk
+            ];
+          in
+          {
+            android = mkDevShell {
+              rust = true;
+              packages = rust;
+              env.ANDROID_NDK_HOME = "${sdk.ndk-bundle}/libexec/android-sdk/ndk/${ndkVersion}";
+            };
+            android-test = mkDevShell {
+              rust = true;
+              packages = rust ++ [
+                sdk.androidsdk
+                pkgs.jdk17
+                # AGP 9 needs Gradle 9; the default shell's Gradle 8 can't
+                # configure the Android target (quest/m4/kt-gradle-9.md).
+                pkgs.gradle_9
+              ];
+              env = {
+                ANDROID_HOME = home;
+                ANDROID_NDK_HOME = "${home}/ndk/${ndkVersion}";
+              };
+            };
+          }
+        );
       in
       {
         packages = (rec {
@@ -625,52 +697,17 @@
           swole = swole.packages.${system}.default;
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
-          # Android backends locally, as android.yml does on its runner's NDK. Its
-          # own nixpkgs instance accepts the Android SDK license and the NDK's
-          # unfree terms, so no other output evaluates with them. Here rather than
-          # in devShells so cache-warm never publishes the NDK to nix.moq.dev and
-          # `nix flake check` never evaluates it. x86_64 Linux only: Google ships
-          # the NDK's host toolchain for no other Linux host.
-          android = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-            let
-              androidPkgs = import nixpkgs {
-                inherit system;
-                config = {
-                  android_sdk.accept_license = true;
-                  # androidenv evaluates platform-tools alongside the NDK.
-                  allowUnfreePredicate =
-                    pkg:
-                    builtins.elem (pkgs.lib.getName pkg) [
-                      "android-sdk-ndk"
-                      "android-sdk-platform-tools"
-                      "ndk"
-                      "platform-tools"
-                    ];
-                };
-              };
-              # The NDK android.yml's ubuntu-24.04 runner exported as
-              # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
-              ndkVersion = "27.3.13750724";
-              ndk =
-                (androidPkgs.androidenv.composeAndroidPackages {
-                  includeNDK = true;
-                  inherit ndkVersion;
-                  platformVersions = [ ];
-                  buildToolsVersions = [ ];
-                }).ndk-bundle;
-            in
-            mkDevShell {
-              rust = true;
-              packages = [
-                (rust-stable.override {
-                  extensions = [ "clippy" ];
-                  targets = [ "aarch64-linux-android" ];
-                })
-                pkgs.cargo-ndk
-              ];
-              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
-            }
-          );
+          # Android backends locally, as android.yml does on its runner's NDK,
+          # fetching only the NDK. Here rather than in devShells so cache-warm
+          # never publishes the SDK to nix.moq.dev and `nix flake check` never
+          # evaluates it, as for android-test.
+          android = androidShells.android or { };
+
+          # `nix develop .#android-test -c just kt android-test` (or `just rs
+          # android-test`) builds and runs the device tests on a device or on
+          # the x86_64 emulator this shell carries: the full SDK, with about
+          # 1.5 GB of system images, a JDK, and Gradle 9.
+          android-test = androidShells.android-test or { };
 
           # Only the Swift interop client needs the compiler on Linux.
           # Avoid downloading it for every default or FFI shell.
@@ -742,6 +779,32 @@
               "x86_64-pc-windows-msvc"
             ];
           };
+        };
+
+        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
+        # stale rs/Cargo.nix with this, run from the merged tree's root. It
+        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
+        # read, crate2nix included, so it runs no nested `nix build`.
+        apps.cargo-nix-land = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "cargo-nix-land";
+              runtimeInputs = with pkgs; [
+                bash
+                rust-stable
+                cargo-hakari
+                nixfmt
+                git
+                coreutils
+                diffutils
+                gnugrep
+                gnused
+              ];
+              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
+              text = "exec bash sh/rs/cargo-nix.sh --land";
+            }
+          );
         };
 
         devShells = {

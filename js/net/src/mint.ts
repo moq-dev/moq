@@ -40,6 +40,7 @@ export class Minted {
 		return this.#text;
 	}
 
+	/** The identity's text, as {@link text} returns it. */
 	toString(): string {
 		return this.#text;
 	}

@@ -811,9 +811,11 @@ prepare_go() {
     if ! (
         cd "$src"
         export CGO_ENABLED=1 GOFLAGS=-mod=mod
-        go mod edit \
-            -replace="moq.dev/moq=$wrapper_pkg" \
-            -replace="moq.dev/moq-ffi=$ffi_pkg"
+        local replaces=(-replace="moq.dev/moq=$wrapper_pkg" -replace="moq.dev/moq-ffi=$ffi_pkg") lib
+        for lib in "$ffi_pkg"/lib/*/; do
+            replaces+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+        done
+        go mod edit "${replaces[@]}"
         # Scratch copy is outside the git tree; stamping VCS info fails in a worktree.
         go build -buildvcs=false -o "$GO_INTEROP" .
     ) >"$HARNESS_RUN/go-build.log" 2>&1; then

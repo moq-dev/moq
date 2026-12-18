@@ -12,7 +12,9 @@ import { Path } from "@moq/net";
 
 /** The two broadcasts each participant may publish. */
 export const KIND = {
+	/** The camera broadcast, which also carries the microphone and metadata. */
 	camera: "camera",
+	/** The screen-share broadcast. */
 	screen: "screen",
 } as const;
 

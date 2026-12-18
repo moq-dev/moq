@@ -323,8 +323,7 @@ interface SubscribeEntry {
 }
 
 type GroupRead =
-	| { key: bigint; stop: (cause: Error) => void }
-	| { key: bigint; producer: netGroup.Producer; lost: Error };
+	{ key: bigint; stop: (cause: Error) => void } | { key: bigint; producer: netGroup.Producer; lost: Error };
 
 // The group a lite-07 one-shot fetch delivers into.
 interface FetchTarget {
@@ -3378,7 +3377,6 @@ export class Subscriber {
 			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
 			// marks where those joins end, it counts as due.
 			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
-			const current = hooks.requested(track).peek();
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
 			const joins = hasRanges(this.version) ? hooks.requested(track).joins() : [];
@@ -3387,6 +3385,12 @@ export class Subscriber {
 			// fills'.
 			const fills = entry.fills?.ask;
 			const fillGroups = fills?.groups ?? [];
+			// Demand leaving while fills are out, as when only fetches apart from it still read the copy,
+			// keeps what it last asked until they are answered, rather than retire the live feed's ranges
+			// under a subscription that still runs. Mirrors the Rust `begin_subscription`.
+			const current =
+				hooks.requested(track).peek() ??
+				(hasRanges(this.version) && fillGroups.length > 0 ? lastSent : undefined);
 			const demandPolicy = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges);
 			const priority = Math.max(demandPolicy.priority, fills?.priority ?? -128);
 			if (

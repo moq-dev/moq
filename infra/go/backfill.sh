@@ -31,20 +31,26 @@ have=$(rclone lsf -R --files-only --include "/$MODULE/@v/*.info" "$BUCKET" | sed
 export GOMODCACHE="$WORK/mod" GOFLAGS=-modcacherw GOWORK=off
 export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB='' GONOPROXY='' GOPRIVATE='' GOINSECURE=''
 
-out="$WORK/out/$MODULE/@v"
-mkdir -p "$out"
+mkdir -p "$WORK/out"
 copied=0
 for v in $versions; do
     if grep -qxF "$v" <<<"$have"; then
         continue
     fi
-    go mod download "$MODULE@$v"
-    for ext in info mod zip; do
-        cp "$GOMODCACHE/cache/download/$MODULE/@v/$v.$ext" "$out/"
+    gomod=$(go mod download -json "$MODULE@$v" | jq -r .GoMod)
+    # A version since the per-platform split also needs the lib modules it requires.
+    libs=$(go mod edit -json "$gomod" | jq -r --arg prefix "$MODULE/lib/" \
+        '.Require[]? | select(.Path | startswith($prefix)) | .Path')
+    for m in "$MODULE" $libs; do
+        [[ "$m" == "$MODULE" ]] || go mod download "$m@$v"
+        mkdir -p "$WORK/out/$m/@v"
+        for ext in info mod zip; do
+            cp "$GOMODCACHE/cache/download/$m/@v/$v.$ext" "$WORK/out/$m/@v/"
+        done
+        # Only the cache/download files are uploaded; drop the extracted tree to bound disk use.
+        chmod -R u+w "$GOMODCACHE/$m@$v"
+        rm -rf "${GOMODCACHE:?}/$m@$v"
     done
-    # Only the cache/download files are uploaded; drop the extracted tree to bound disk use.
-    chmod -R u+w "$GOMODCACHE/$MODULE@$v"
-    rm -rf "$GOMODCACHE/$MODULE@$v"
     copied=$((copied + 1))
 done
 

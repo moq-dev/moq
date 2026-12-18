@@ -3805,6 +3805,61 @@ async fn dynamic_track_serves_fetch_miss_and_priority() {
 	assert_eq!(micros(frame.timestamp), 5);
 }
 
+/// A handler answers a reader's time start that no cached group places with the group below
+/// the time, from anywhere down to the fill's floor, as an index would.
+#[tokio::test]
+async fn a_fill_answers_a_time_start_from_its_floor() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast
+		.publish_track("events".into(), Some(unlimited_info()))
+		.unwrap();
+	let dynamic = track.requests().unwrap();
+	dynamic
+		.create_group(frame(us(10_000), b"live"))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let reader = track
+		.consume(Some(MoqSubscription {
+			delay: MoqDelay {
+				min: Some(Duration::ZERO),
+				max: Some(Duration::from_secs(10)),
+			},
+			ranges: Some(vec![MoqRange {
+				start: Some(MoqTimestamp::unscaled(7_000)),
+				order: Some(MoqOrder::Ascending),
+				..Default::default()
+			}]),
+		}))
+		.unwrap();
+	let first = tokio::spawn(async move { reader.next_group().await.map(|group| group.map(|group| group.start())) });
+
+	let fill = kio::clock::timeout(TIMEOUT, dynamic.requested_fill())
+		.await
+		.expect("timed out waiting for the time start's fill")
+		.unwrap()
+		.expect("the requests ended");
+	assert_eq!(
+		(fill.start(), fill.floor(), fill.end()),
+		(MoqPosition { group: 7_000, frame: 0 }, 0, 7_001)
+	);
+	let group = fill.accept(4_000).unwrap();
+	assert!(
+		fill.is_wanted(7_000) && !fill.is_wanted(4_000),
+		"readers still want the start's key while its answer fills"
+	);
+	group.write_frame(frame(us(4_000), b"history")).unwrap();
+	group.finish().unwrap();
+	assert_eq!(fill.wanted(), None, "the group below answers the start");
+
+	let first = kio::clock::timeout(TIMEOUT, first)
+		.await
+		.expect("timed out waiting for the reader")
+		.unwrap()
+		.unwrap();
+	assert_eq!(first, Some(4_000));
+}
+
 #[tokio::test]
 async fn fill_goes_unwanted_when_the_fetcher_leaves() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();

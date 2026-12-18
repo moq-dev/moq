@@ -40,7 +40,7 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
-		const mute = page.getByRole("button", { name: /mute microphone/i });
+		const mute = page.getByRole("button", { name: /mute audio/i });
 		await mute.waitFor();
 
 		// Nothing captures until the viewer picks a source.
@@ -63,10 +63,10 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 		expect(await page.locator("moq-publish").getAttribute("source")).toBe("camera");
 
 		await page.getByRole("button", { name: "Hide video", exact: true }).click();
-		await page.getByRole("button", { name: "Mute microphone", exact: true }).click();
+		await page.getByRole("button", { name: "Mute audio", exact: true }).click();
 		expect(await state(page)).toEqual({ source: "camera", muted: true, visible: "never" });
 		expect(await page.locator("moq-publish").getAttribute("muted")).toBe("");
-		await page.getByRole("button", { name: "Unmute microphone", exact: true }).click();
+		await page.getByRole("button", { name: "Unmute audio", exact: true }).click();
 		await page.waitForFunction(() => {
 			const publish = document.querySelector("moq-publish");
 			return publish !== null && !publish.hasAttribute("muted");
@@ -318,7 +318,7 @@ test.each(["video", "canvas"] as const)(
 			expect((await player.boundingBox())?.height).toBeCloseTo(visible?.height ?? 0, 0);
 			await player.hover();
 			await page.getByRole("button", { name: "Hide video", exact: true }).click();
-			await page.getByRole("button", { name: "Mute microphone", exact: true }).click();
+			await page.getByRole("button", { name: "Mute audio", exact: true }).click();
 			expect(await state(page)).toEqual({ source: "camera", muted: true, visible: "never" });
 		} finally {
 			await browser.close();
@@ -691,7 +691,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
-		await page.getByRole("button", { name: /mute microphone/i }).waitFor();
+		await page.getByRole("button", { name: /mute audio/i }).waitFor();
 		// Hold the browser capture promise after the element has stopped the previous track.
 		const gate = await page.evaluateHandle(() => {
 			const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -815,7 +815,7 @@ test("a camera holds both devices until its source clears or the element detache
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
-		await page.getByRole("button", { name: /mute microphone/i }).waitFor();
+		await page.getByRole("button", { name: /mute audio/i }).waitFor();
 		const publication = await page.evaluateHandle(() => {
 			const publish = document.querySelector<MoqPublish>("moq-publish");
 			if (!publish) throw new Error("missing publish element");
@@ -877,7 +877,7 @@ test('idle="release" closes each device while it is muted or hidden', async () =
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
-		await page.getByRole("button", { name: /mute microphone/i }).waitFor();
+		await page.getByRole("button", { name: /mute audio/i }).waitFor();
 		const publication = await page.evaluateHandle(() => {
 			const publish = document.querySelector<MoqPublish>("moq-publish");
 			if (!publish) throw new Error("missing publish element");

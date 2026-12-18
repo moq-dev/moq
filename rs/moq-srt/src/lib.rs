@@ -36,6 +36,12 @@
 //! the session runs, [`Publish::handshake`] or [`Play::handshake`] first, then `serve` the
 //! handle it returns.
 //!
+//! An embedder caps a publisher's bitrate with the [`Import::rate`] it was accepted with, a
+//! [`moq_net::bandwidth::Limit`] whose cap may change while the session runs. SRT has no
+//! receiver backpressure, so an ingest past the cap plus its burst closes with
+//! [`Error::RateLimited`], a reason for the embedder to log, since an established SRT session
+//! carries none on the wire. Refuse a caller outright with [`Reject::Forbidden`] instead.
+//!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
 //! out to a remote SRT ingest) or [`Client::pull`] a
@@ -53,6 +59,7 @@
 mod dial;
 mod error;
 mod passphrase;
+mod rate;
 mod server;
 mod srt;
 mod ts;

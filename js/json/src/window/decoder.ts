@@ -21,7 +21,24 @@ function index(value: unknown, label: string): number {
  * A record is `push`ed when it first reaches this consumer. Contiguous spans are `pop`ped when they
  * leave the window or `skip`ped when they were dropped before this consumer saw them.
  */
-export type Event<T> = { push: { index: number; value: T } } | { pop: Span } | { skip: Span };
+export type Event<T> =
+	| {
+			/** A record reached this consumer. */
+			push: {
+				/** The record's position in the window's sequence. */
+				index: number;
+				/** The decoded record. */
+				value: T;
+			};
+	  }
+	| {
+			/** Records that left the window. */
+			pop: Span;
+	  }
+	| {
+			/** Records dropped before this consumer saw them. */
+			skip: Span;
+	  };
 
 type Queued<T> = Event<T> | { offset: number; records: T[]; next: number };
 

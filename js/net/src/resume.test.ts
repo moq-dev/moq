@@ -8018,6 +8018,44 @@ test.each([true, false])("an ended track's group moves off a dying route (rerout
 	group.close();
 });
 
+// A rerouted copy is judged as the reader is: a wire fetch reading history its new route already
+// reached adds no demand there, while any other reader asks its range.
+test.each([true, false])("a rerouted copy is judged as a fetch (fetches: %p)", async (fetches) => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	const failure = new StreamError(StreamCode.SessionClosed);
+	front.serve(counted(a, () => Promise.reject(failure)).route);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 2n }] });
+	hooks.fetches(sub, fetches);
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	const open = ta.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 0n) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	ta.producer.finish();
+	expect(await sub.recvGroup()).toBeUndefined();
+
+	// The route dies under the open group, and the new one already holds the whole range.
+	hooks.abortGroup(open, failure);
+	const read = group.readFrame();
+	tb.write(0n, 2);
+	tb.write(1n);
+	tb.write(2n);
+	front.serve(b.consume());
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	expect(tb.producer.subscription.peek() === undefined).toBe(fetches);
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
+});
+
 // A copy rerouted after the clean end that caches the rest of a failed group continues it, even once
 // the front concluded and the dying route can't fetch.
 test("an ended track's group continues from a rerouted copy's cache once the front concluded", async () => {

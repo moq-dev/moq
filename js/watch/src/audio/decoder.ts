@@ -49,7 +49,7 @@ type Queued = {
 
 /** Signals the decoder reads. */
 export type DecoderInput = {
-	// Whether to download the audio track. Defaults to true.
+	/** Whether to download the audio track. Defaults to true. */
 	enabled: Getter<boolean>;
 	/**
 	 * Delivery priority of the audio track against the connection's other subscriptions, in
@@ -70,26 +70,33 @@ export type DecoderProps = Inputs<DecoderInput> & {
 export type DecoderOutput = {
 	/** Fatal decode failure, cleared when another source is selected. */
 	error: Getter<Error | undefined>;
+	/** The AudioContext playback renders through, once created. */
 	context: Getter<AudioContext | undefined>;
 
-	// The root of the audio graph, which can be used for custom visualizations.
-	// Downcast to AudioNode so it matches Publish.Audio
+	/**
+	 * The root of the audio graph, for custom visualizations. Typed as `AudioNode` to match the
+	 * publisher's audio root.
+	 */
 	root: Getter<AudioNode | undefined>;
 
+	/** The rate playback renders at in Hz, the device's, once the AudioContext exists. */
 	sampleRate: Getter<number | undefined>;
+	/** Cumulative decode counters, or undefined before any. */
 	stats: Getter<Stats | undefined>;
 
-	// The playback timestamp sounding at the speaker, as of the worklet's last report.
+	/** The playback timestamp sounding at the speaker, as of the worklet's last report. */
 	timestamp: Getter<Duration | undefined>;
 
-	// Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
-	// a push-to-talk mute, is not a stall.
+	/**
+	 * Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
+	 * a push-to-talk mute, is not a stall.
+	 */
 	stalled: Getter<boolean>;
 
-	// Whether the publisher finished the selected rendition and the clock reached the end of its audio.
+	/** Whether the publisher finished the selected rendition and the clock reached the end of its audio. */
 	ended: Getter<boolean>;
 
-	// Combined buffered ranges (network jitter + decode buffer)
+	/** Combined buffered ranges (network jitter + decode buffer) */
 	buffered: Getter<Container.BufferedRanges>;
 
 	/**
@@ -124,7 +131,12 @@ export interface Stats {
 	/** Total time spent in finished stalls. */
 	stalled: Duration;
 	/** The newest received media timestamp and the wall time it arrived. */
-	arrival?: { timestamp: Duration; wall: Wall };
+	arrival?: {
+		/** The newest received media timestamp. */
+		timestamp: Duration;
+		/** The wall time it arrived. */
+		wall: Wall;
+	};
 }
 
 // The running totals before anything is counted.

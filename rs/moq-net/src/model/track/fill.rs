@@ -1231,6 +1231,11 @@ impl FillGroups {
 	/// (at its End once the time is past that group's span), or past the time when the floor is
 	/// 0. A [refusal](Self::refuse_groups) fails the reader
 	/// with its error until its ranges change.
+	///
+	/// A time end asks no such lookup: group keys are their start times, so it bounds the keys
+	/// read, and the history answers the groups below it as ordinary misses. A bounded read
+	/// costs per group delivered what an open one from the same start does (moq-archive's
+	/// `archive_consumer` bench, `span` bounded against open).
 	pub fn floor(&self) -> u64 {
 		self.inner.floor.unwrap_or(self.inner.start.group)
 	}

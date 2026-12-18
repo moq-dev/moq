@@ -9,6 +9,7 @@ import { ownClaim } from "../src/lite/announce.ts";
 import { Subscriber } from "../src/lite/subscriber.ts";
 import { Version } from "../src/lite/version.ts";
 import * as Path from "../src/path.ts";
+import { fakeTransport } from "../src/transport.test-util.ts";
 
 console.debug = () => {};
 console.log("mode,identities,readers,settle_ms");
@@ -17,11 +18,11 @@ for (const claims of [true, false])
 	for (const identities of [1, 64, 256, 1024])
 		for (const readers of [1, 8, 32]) {
 			// The session writes its ANNOUNCE_REQUEST and reads nothing back: the bench answers it below.
-			const quic = {
+			const quic = fakeTransport({
 				close: () => {},
 				createUnidirectionalStream: async () => new WritableStream<Uint8Array>(),
 				createBidirectionalStream: () => new Promise<never>(() => {}),
-			} as unknown as WebTransport;
+			});
 			const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 			// Request the shared filing so one claim at pool feeds all the measured child readers.
 			const parent = claims ? undefined : subscriber.wireRoutes(path);

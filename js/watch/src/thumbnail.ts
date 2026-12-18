@@ -28,6 +28,7 @@ function source(broadcast: Moq.Broadcast.Consumer, track: string): From {
 
 /** Signals the source reads. */
 export type SourceInput = {
+	/** The broadcast to read stills from. */
 	broadcast: Getter<Broadcast | undefined>;
 
 	/**

@@ -62,8 +62,16 @@ render() {
         /^version = / { version = $3; gsub(/"/, "", version); if (index(authored, " " name "@")) print name "@" version }
     ' "$workspace/Cargo.lock")
     # Clarifications name this repository's texts under /MOQ_ROOT/, as cargo-about reads a
-    # relative path from the crate's own directory.
-    sed "s|/MOQ_ROOT/|$(native "$ROOT")/|" "$ROOT/about.toml" >"$dir/about.toml"
+    # relative path from the crate's own directory. A literal replacement, so a checkout
+    # path holding `&`, `|`, or `\` stays intact.
+    MOQ_ROOT="$(native "$ROOT")/" awk '{
+        line = $0; out = ""
+        while ((i = index(line, "/MOQ_ROOT/")) > 0) {
+            out = out substr(line, 1, i - 1) ENVIRON["MOQ_ROOT"]
+            line = substr(line, i + length("/MOQ_ROOT/"))
+        }
+        print out line
+    }' "$ROOT/about.toml" >"$dir/about.toml"
     # --fail: a crate whose license cargo-about cannot determine fails, not just warns.
     if ! cargo-about generate --locked --fail --config "$dir/about.toml" \
         --manifest-path "$workspace/rs/$crate/Cargo.toml" "$@" \

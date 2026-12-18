@@ -116,9 +116,27 @@ export class Subscriber {
 /** What {@link Ordered.nextItem} returns next, as `Track.Item` does. Mirrors the Rust `meta::Item`. */
 export type Item =
 	/** A group, with a higher key than any group or gap returned before. */
-	| { kind: "group"; group: Group }
+	| {
+			/** A group to read. */
+			kind: "group";
+			/** The group, with a higher key than any group or gap returned before. */
+			group: Group;
+	  }
 	/** Groups `[start, end)` this reader gave up on; see `Track.Item`. */
-	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+	| {
+			/** Groups this reader gave up on. */
+			kind: "gap";
+			/** The first skipped group key. */
+			start: bigint;
+			/** The group key after the last skipped one. */
+			end: bigint;
+			/** What a read of the skipped groups would have ended with. */
+			error: Error;
+			/** When the latest skipped group landed here; undefined when none did or the cache evicted it. */
+			landed?: Instant;
+			/** Always absent, so `item?.group` reads a group or nothing. */
+			group?: never;
+	  };
 
 /**
  * A metadata subscription read in key order: a `Track.Ordered` whose groups hold headers alone.

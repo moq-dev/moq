@@ -130,6 +130,12 @@ go-package-ffi *args:
 go-package-wrapper *args:
     {{ quote(justfile_directory() / "sh/go/package-wrapper.sh") }} "$@"
 
+# Build and run a consumer of a packaged moq.dev/moq-ffi from a local module proxy, checking it downloads only this host's lib module and vendors.
+[no-cd]
+[positional-arguments]
+go-link-test *args:
+    {{ quote(justfile_directory() / "sh/go/link-test.sh") }} "$@"
+
 # Publish the staged moq.dev/moq-ffi module to the go.moq.dev module proxy.
 [no-cd]
 [positional-arguments]
@@ -156,6 +162,13 @@ kt-default:
 [working-directory("kt")]
 kt-check:
     bash ../sh/kt/check.sh
+
+# Build kt/android-test's APKs and run them on the adb device (`--build-only` skips the run;
+# `--run-only` runs the pair an earlier `--build-only` left).
+[positional-arguments]
+[working-directory("kt")]
+kt-android-test *args:
+    bash ../sh/kt/android-test.sh "$@"
 
 # Format the handwritten Kotlin with ktfmt (kotlinlang style).
 [working-directory("kt")]

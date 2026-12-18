@@ -9,43 +9,57 @@ on 2026-11-27, found by type size and confirmed with the idle heap profile.
 ## Plan
 
 The 2026-11-27 idle profile ([epic](/quest/0.22.x/idle-conn-memory/README.md))
-put these allocations, per connection, in the session and WebTransport layers.
-A first pass (sizes read with `RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zprint-type-sizes`,
-which prints every future's layout on stable) shrank these, so a future's
-size is its allocation, in jemalloc size classes:
+put about 41 KiB per connection in the session and WebTransport layers. Two
+passes so far. Sizes come from `RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zprint-type-sizes`
+(any optimized profile; LTO changes no layout), so a boxed future's size is its
+allocation in jemalloc size classes. Per-site figures come from a hand-run idle
+profile on Linux: `moq-relay` (`--profile profiling`, frame pointers,
+`--features jemalloc`, `lg_prof_sample:12`) holding 2,000 `moq-bench`
+connections that publish and subscribe to nothing over WebTransport, with heap
+dumps before the load and 40 s after it starts, diffed by stack and resolved
+with `addr2line -i`, so inlined frames keep their source line. `jeprof`'s own
+symbolization loses those lines.
 
-| Site | KiB then | Now |
+Measured 2026-12-16 on Linux aarch64, five alternating runs: relay RSS
+without profiling fell from 111.9 to 98.7 KiB per connection, and the sampled
+heap from 106.1 to 93.7 KiB. Session and WebTransport sites (everything in
+`moq-net`, `moq-relay`, `moq-tokio` and `kio` outside the QUIC driver and auth)
+fell from 56.5 to 44.8 KiB. About 7 KiB of that is the lite-07 route layer,
+which the 2026-11-27 build already held but did not negotiate by default; it
+replaces the `AnnouncePrefix` discovery that baseline counted, so the goal is
+measured on the current default's whole footprint, not net of it. Profiling
+forced lite-06 and lite-07 sessions on one revision, same workload and
+attribution, separates the two.
+
+The largest remaining sites, by profile, in KiB per connection (21 of the 44.8):
+
+| Site | KiB | Lead |
 |---|---|---|
-| `Connection::start`'s boxed `supervise` future | 7.0 | 4.0 |
-| the task around `Request::ok`'s driver | 3.0 | 0.75 |
-| `lite::session::Driver` | 7.0 | 3.5 |
-| the relay connection task (`Lifecycle` held `Cluster` inline) | 1.7 | 0.9 |
-| `web::Session::run_recv` task | 2.0 | 1.0 |
+| `moq_relay::connection::supervise` joined with the driver, boxed | 3.1 | 2,640 bytes, just over the 2.5 KiB class: the select's `Lease::outcome` future is 576 bytes of kio waits (`Lease::gateway_ended`, `Refresh::ended`), and `lease.reported()` holds a 224-byte `kio::Pending` from the start |
+| `lite::subscriber::route_stream::Running` (lite-07) | 2.9 | 3,056 bytes: `Routed` 1.4 KiB and `Answer` 1.2 KiB |
+| `Box<lite::session::Driver>` | 2.9 | 2,728 bytes, over the 2.5 KiB class: six `kio::Tasks` at 152 bytes inline each, `SendGoaway` 552 |
+| `lite::subscriber::SubscriberDriver` uni slab | 2.5 | two 1,088-byte `UniServe` slots kept after their streams; `UniState::Group` sizes every slot |
+| `lite::publisher` control slab | 2.0 | one 1,736-byte `Control` occupant |
+| `moq_tokio::quic::web::session::Web` | 1.7 | 1,688 bytes: `SessionAccept` 0.6 KiB, `Settings` 0.5 KiB |
+| `transport::boxed` stream boxes | 2.5 | one per open stream |
+| `lite::publisher::Shared` and `lite::subscriber::Shared` | 2.2 | 1,088 and 776 bytes |
+| bandwidth `Registry` channels, one per allocator and viewers | 1.2 | |
 
-Sampled live heap on loopback macOS (2,000 idle connections) fell from about
-105 KiB to about 99 KiB per connection, and RSS from 116-118 to 106-109 KiB.
+A first cut for the route layer: `lite::subscriber::SubscriberDriver` holds
+both the legacy `announces` set with its `prefixes` and, on lite-07, the
+`routes` set, though a session only ever uses one. One enum over the two leaves
+lite-07 without an unused task set and its polling; keep the route stream's
+teardown order, and measure idle savings and active-stream churn before
+changing `kio::Tasks` storage generally.
 
-What remains, with the profile's figures:
-
-| Site | KiB |
-|---|---|
-| `moq_net::lite::session::start`: `publisher::Shared` and others | 4.0 |
-| `moq_tokio::quic::web::session::Session::new`: `Web` (2.1 KiB inline: `SessionAccept` 1.0, `Settings` 0.5, request 0.2) | 5.4 |
-| `moq_net::bandwidth::Registry` and `Viewers`, one of each per session | 1.8 |
-| `moq_net::session::Session::new` channels | 1.2 |
-| `moq_relay::session::Registry` table | 1.0 |
-| `transport::boxed::bi` stream boxes | 1.0 |
-| `lite::subscriber` `AnnouncePrefix` occupant `Vec` growth (a `kio::Tasks` reserves four slots for a machine under 1 KiB; a first-slot reservation costs a second allocation for sets that reach two, so measure churn first) | 1.5 |
-| `supervise` is 3.9 KiB, just over the 3.5 KiB class: `Lease` is 2 KiB inline, the select's futures 1 KiB | 0.5 |
-
-Method notes for the rest: an `async fn` stores each argument twice (as a
-capture and a local), so a long-lived future is built from combinators or an
-`async move` block over captures instead; a handle cloned per machine holds
-one `Arc` of its fields; and the `-Zprint-type-sizes` build above, plus an
-idle run of `moq-bench`, is the loop. `jeprof` on macOS cannot unwind or
-symbolize the relay (no `dyld_info`, no frame pointers in jemalloc's
-backtrace), so per-site attribution needs a Linux host.
+Method notes: an `async fn` stores each argument twice (as a capture and a
+local), and an `async` block that awaits a captured future stores it twice too,
+so a long-lived future is built from combinators or an `async move` block over
+captures; a rarely-taken branch's future is boxed so it does not size the
+common one; and a field the idle state never uses is boxed or created lazily.
+Shrinking `kio::Tasks` slabs on empty would reallocate per group for sets that
+cycle between zero and one task, so measure churn before trying it.
 
 Once the epic's `idle` workload lands, run `just bench-profile heap` on a Linux
 host and record the per-site table here, so the remaining rows are attributed
-by profile instead of by type size.
+by the harness instead of by hand.

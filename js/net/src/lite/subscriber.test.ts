@@ -34,6 +34,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { fakeTransport } from "../transport.test-util.ts";
 import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
@@ -177,12 +178,12 @@ test("time probes leave room for a join", () => {
 
 test("closing the subscriber suppresses probe stream warnings", async () => {
 	let readable!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readable = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_03, toHop(1n), new Signal<ProbeStats>({}));
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 
@@ -216,7 +217,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | u
 	// protocol violation: a stream reset alone would let the peer repeat it on the next one.
 	let onSessionClose!: (info?: WebTransportCloseInfo) => void;
 	const sessionClosed = new Promise<WebTransportCloseInfo | undefined>((resolve) => (onSessionClose = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			// A pull with no read-ahead means the request writes have finished.
 			readable: new ReadableStream<Uint8Array>(
@@ -239,7 +240,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | u
 			}
 			onSessionClose(info);
 		},
-	} as unknown as WebTransport;
+	});
 
 	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
@@ -341,7 +342,7 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 	const opening = Promise.withResolvers<void>();
 	let written = 0;
 	let closed = false;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => {
 			await opening.promise;
 			return {
@@ -354,7 +355,7 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 				}),
 			};
 		},
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
 
 	const announced = subscriber.wireRoutes(Path.from("room"));
@@ -1067,12 +1068,12 @@ async function probeBytes(probes: Probe[], version: Version): Promise<Uint8Array
  */
 async function runProbeScript(version: Version, probes: Probe[], initial: ProbeStats = {}): Promise<ProbeStats> {
 	let readableController!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readableController = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 
 	const signal = new Signal<ProbeStats>(initial);
 	const subscriber = new Subscriber(quic, version, toHop(1n), signal);
@@ -1446,7 +1447,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 		return streams[index];
 	}
 	const closes: (WebTransportCloseInfo | undefined)[] = [];
-	const quic = {
+	const quic = fakeTransport({
 		close: (info?: WebTransportCloseInfo) => void closes.push(info),
 		createBidirectionalStream: () => {
 			let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -1508,7 +1509,9 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 					onAbort(reason);
 				},
 			});
-			const opened = new Promise((resolve) => (release = () => resolve({ readable, writable })));
+			const opened = new Promise<WebTransportBidirectionalStream>(
+				(resolve) => (release = () => resolve({ readable, writable })),
+			);
 			if (!park.includes(streams.length)) release();
 			const stop = (reason: unknown) =>
 				new Promise<void>((refused) => {
@@ -1518,7 +1521,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 			count.set(streams.length);
 			return opened;
 		},
-	} as unknown as WebTransport;
+	});
 	return { quic, streams, opened, closes };
 }
 
@@ -5206,7 +5209,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 	const released = new Promise<void>((resolve) => (release = resolve));
 	let reset!: (reason: unknown) => void;
 	const aborted = new Promise<unknown>((resolve) => (reset = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (inbound = controller) }),
 			writable: new WritableStream<Uint8Array>({
@@ -5232,7 +5235,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 				close: () => written.close(),
 			}),
 		}),
-	} as unknown as WebTransport;
+	});
 	const peerSetup = new Signal<Setup | undefined>(new Setup({ probe: level }));
 	const subscriber = new Subscriber(quic, version, toHop(1n), new Signal<ProbeStats>({}), peerSetup);
 	return {

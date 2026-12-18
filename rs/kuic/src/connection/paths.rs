@@ -332,16 +332,17 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
 	/// An ack-eliciting 1-RTT packet left on the path at `now`
 	fn on_sent(&mut self, now: Instant);
-	/// The peer acknowledged a 1-RTT packet on the path it had not before
-	fn on_acked(&mut self);
+	/// The peer acknowledged a 1-RTT packet on the path it had not before, returning whether that
+	/// ended its silence
+	fn on_acked(&mut self) -> bool;
+	/// The path moved to another 4-tuple, so its probe timeouts count from what goes there
+	fn on_moved(&mut self);
 	/// 1-RTT packet `pn` carries a PATH_RESPONSE on the path
 	fn on_response_sent(&mut self, pn: u64);
 	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on
-	/// the path left, if the route counts a probe timeout that decides whether it went silent from it
+	/// the path left, if the route counts a probe timeout that decides whether it went silent from
+	/// it: only while the path answers
 	fn unacked_since(&self) -> Option<Instant>;
-	/// Whether its first probe timeout since the peer last acknowledged a packet on it was not
-	/// silence, so it answers until a second
-	fn excused(&self) -> bool;
 	/// The earliest of the route's own timers for the path
 	fn next_timeout(&self) -> Option<Instant>;
 	/// When the route's own pacing deadline for the path releases its sends, if it keeps one
@@ -379,7 +380,12 @@ impl PathState for () {
 	fn on_sent(&mut self, _: Instant) {}
 
 	#[inline(always)]
-	fn on_acked(&mut self) {}
+	fn on_acked(&mut self) -> bool {
+		false
+	}
+
+	#[inline(always)]
+	fn on_moved(&mut self) {}
 
 	#[inline(always)]
 	fn on_response_sent(&mut self, _: u64) {}
@@ -387,11 +393,6 @@ impl PathState for () {
 	#[inline(always)]
 	fn unacked_since(&self) -> Option<Instant> {
 		None
-	}
-
-	#[inline(always)]
-	fn excused(&self) -> bool {
-		false
 	}
 
 	#[inline(always)]
@@ -442,15 +443,6 @@ impl<R: Route> Path<R> {
 	#[inline(always)]
 	pub(super) fn is_open(&self) -> bool {
 		self.route.is_open()
-	}
-
-	/// Whether it answers: no probe timeout of its was silence since the peer last acknowledged a
-	/// packet on it, which a path with nothing in flight never has. The route excuses a first one
-	/// the peer was heard through, or that only an MTU probe was out for, so data it carries fails
-	/// over one probe timeout after it goes silent both ways, and two after only the way out does.
-	#[inline]
-	pub(super) fn is_answering(&self) -> bool {
-		self.pto_count == 0 || (self.pto_count == 1 && self.route.excused())
 	}
 
 	/// Whether it has any of its own frames to send while it carries no data: its

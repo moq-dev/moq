@@ -151,7 +151,6 @@ pub struct Event<A, K = Id> {
 
 /// A refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
 	/// Link cost was zero.
 	#[error("zero-cost link")]

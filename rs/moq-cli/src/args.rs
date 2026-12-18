@@ -2301,6 +2301,21 @@ mod tests {
 		}
 	}
 
+	/// `export hls` reads the catalog `--catalog-format` names.
+	#[test]
+	fn export_hls_takes_a_catalog_format() {
+		use moq_mux::catalog::CatalogFormat;
+		for (flag, format) in [("hang", CatalogFormat::Hang), ("msf", CatalogFormat::Msf)] {
+			let cli = export(&["--catalog-format", flag, "hls", "--hls-listen", "127.0.0.1:8080"]).unwrap();
+			cli.validate().unwrap();
+			let Command::Export(export) = &cli.stages[0] else {
+				panic!("an export stage");
+			};
+			assert!(matches!(export.sink, ExportSink::Hls(_)));
+			assert_eq!(export.catalog_format.map(CatalogFormat::from), Some(format), "{flag}");
+		}
+	}
+
 	/// `--echo` reports what a stdout container export reads from a hang catalog, under one
 	/// path segment, and the report sinks read no media to report on.
 	#[test]

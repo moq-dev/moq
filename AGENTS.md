@@ -47,5 +47,5 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
 Contributors: Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH` before entering the dev shell.
-Before any work, run `quest context` and follow it, unless this session already holds its rules.
 Change skills upstream in kixel-ai/quest and bump the flake input.
+Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

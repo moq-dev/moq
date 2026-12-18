@@ -216,5 +216,8 @@ export class Producer<T> {
 /** Types for {@link Producer}. */
 export namespace Producer {
 	/** Window producer options, including the destination track. */
-	export type Config = CodecConfig & { track: Moq.Track.Producer };
+	export type Config = CodecConfig & {
+		/** The track to write to. */
+		track: Moq.Track.Producer;
+	};
 }

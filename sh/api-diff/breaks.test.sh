@@ -300,6 +300,98 @@ old='export function decode(bytes: Uint8Array): Frame;'
 new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
 check additions js "an optional parameter appended to a function"
 
+old='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+new='export class Session {
+	constructor(source: URL | WebSocket | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check additions js "a member added to a constructor and a static method parameter union"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions, signal?: AbortSignal): Session;
+	close(): void;
+}'
+check additions js "a parameter union widened beside an appended optional parameter"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check break js "a member removed from a parameter union"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(stream: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	close(): void;
+}'
+check break js "a parameter union widened under a new name"
+
+new='export class Session {
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session | undefined;
+	close(): void;
+}'
+check break js "a member added to a return type union"
+
+old='export function decode(bytes: Uint8Array): Frame;'
+new='export function decode(bytes: ArrayBuffer | Uint8Array): Frame;'
+check additions js "a member added to a function parameter union"
+
+old='export class Track {
+	subscribe(handler: (frame: Frame) => void): void;
+}'
+new='export class Track {
+	subscribe(handler: (frame: Frame | Group) => void): void;
+}'
+check break js "a member added to a callback parameter union"
+
+old='export class Effect {
+	run(fn: (effect: Effect) => void): void;
+}'
+new='export class Effect {
+	run(fn: (effect: Effect) => void | Promise<void>): void;
+}'
+check break js "a member added to a callback return union"
+
+old='export class Effect {
+	run(fn: ((effect: Effect) => void) | Promise<void>): void;
+}'
+new='export class Effect {
+	run(fn: ((effect: Effect) => void) | Promise<void> | Signal<void>): void;
+}'
+check additions js "a member added beside a parenthesized callback"
+
+old='export interface Sink {
+	write(chunk: Uint8Array): void;
+}'
+new='export interface Sink {
+	write(chunk: string | Uint8Array): void;
+}'
+check break js "a member added to an interface method parameter union"
+
+old='export type Sink = {
+	write(chunk: Uint8Array): void;
+};'
+new='export type Sink = {
+	write(chunk: string | Uint8Array): void;
+};'
+check break js "a member added to an object type method parameter union"
+
+old='export abstract class Sink {
+	abstract write(chunk: Uint8Array): void;
+}'
+new='export abstract class Sink {
+	abstract write(chunk: string | Uint8Array): void;
+}'
+check break js "a member added to an abstract method parameter union"
+
 old='struct moq_origin_config {
 	bool hidden;
 };'

@@ -828,6 +828,7 @@ export class Requests {
 		this.#state.removeHandler();
 	}
 
+	/** Close the handler, as {@link close} does, at the end of a `using` block. */
 	[Symbol.dispose](): void {
 		this.close();
 	}

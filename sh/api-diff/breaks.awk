@@ -18,7 +18,9 @@
 # `virtual`, a bare `virtual` line plus one ending `= 0;`. Every other added line
 # breaks, such as a required property of an interface or a C struct field, function
 # pointers included. For JS, a removed line whose replacement only appends optional
-# parameters to the same function, method, or constructor reads as unchanged; like a
+# parameters to the same function, method, or constructor reads as unchanged, as does
+# one that adds union members to a parameter's type, unless it is an interface's, an
+# object type's, or an abstract one, whose implementers would receive them; like a
 # new class member, this accepts that `Parameters` widens and that a subclass override
 # with its own extra parameter may clash.
 /^(@@|\\)/ { next }
@@ -134,15 +136,15 @@ function function_name(line) {
     return line
 }
 
-# Blank each removed line that an added line in the same changed run only extends with optional
-# parameters, and mark that added line unchanged. `enter` skips the blank line.
+# Blank each removed line that an added line in the same changed run only extends, and mark that
+# added line unchanged. `enter` skips the blank line.
 function pair_extensions(   i, j, k, end, paired) {
     for (i = 1; i <= n; i = end > i ? end : i + 1) {
         for (j = i; j <= n && substr(lines[j], 1, 1) == "-"; j++);
         for (end = j; end <= n && substr(lines[end], 1, 1) == "+"; end++);
         for (k = i; k < j; k++)
             for (paired = j; paired < end; paired++)
-                if (substr(lines[paired], 1, 1) == "+" && extends(substr(lines[k], 2), substr(lines[paired], 2))) {
+                if (substr(lines[paired], 1, 1) == "+" && extends(substr(lines[k], 2), substr(lines[paired], 2), widenable(k))) {
                     lines[k] = ""
                     lines[paired] = " " substr(lines[paired], 2)
                     break
@@ -150,16 +152,49 @@ function pair_extensions(   i, j, k, end, paired) {
     }
 }
 
-# Whether the signature `new` is `old` with only optional parameters appended.
-function extends(old, new,   head, params, tail, extra) {
+# Whether the removed line `k` may widen its parameters' unions: a function, or a concrete
+# member of a class, whose callers pass the arguments rather than receive them.
+function widenable(k,   j, width, owner) {
+    if (lines[k] ~ /(^|[[:space:]])abstract[[:space:]]/) return 0
+    match(substr(lines[k], 2), /^[[:space:]]*/)
+    width = RLENGTH
+    for (j = k - 1; j >= 1; j--) {
+        if (substr(lines[j], 1, 1) == "+" || substr(lines[j], 2) ~ /^[[:space:]]*$/) continue
+        match(substr(lines[j], 2), /^[[:space:]]*/)
+        if (RLENGTH < width) { owner = substr(lines[j], 2); break }
+    }
+    return owner == "" || owner ~ /(^|[[:space:]])(namespace|class)([[:space:]]|$)/
+}
+
+# Whether every call the signature `old` accepts fits `new`: the same head and tail, each
+# parameter unchanged or, when `widen`, a union with more members, then only optional ones.
+function extends(old, new, widen,   head, params, tail, olds, news, count, i) {
     if (!signature(old)) return 0
     head = sig_head; params = sig_params; tail = sig_tail
     if (!signature(new) || sig_head != head || sig_tail != tail) return 0
     if (head !~ /^[[:space:]]*(((export|declare|static|public|protected|private|abstract|async|function)[[:space:]]+)*[A-Za-z_$][A-Za-z0-9_$]*(<.*>)?\??)$/) return 0
-    if (params ~ /^[[:space:]]*$/) extra = sig_params
-    else if (index(sig_params, params ",") == 1) extra = substr(sig_params, length(params) + 2)
-    else return 0
-    return optional_params(extra)
+    count = split_top(params, olds, ",")
+    if (split_top(sig_params, news, ",") < count) return 0
+    for (i = 1; i <= count; i++)
+        if (olds[i] != news[i] && !(widen && widens(olds[i], news[i]))) return 0
+    for (; i in news; i++)
+        if (news[i] !~ /^[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 0
+    return 1
+}
+
+# Whether the parameter `new` is `old` with members added to its type's top-level union. An
+# unparenthesized function type fails, since its arrow's return type would read as that union.
+function widens(old, new,   name, olds, news, have, count, i) {
+    if (!match(old, /^[A-Za-z_$][A-Za-z0-9_$]*\??:/)) return 0
+    name = substr(old, 1, RLENGTH)
+    old = substr(old, RLENGTH + 1)
+    if (substr(new, 1, RLENGTH) != name) return 0
+    new = substr(new, RLENGTH + 1)
+    if (split_top(old, olds, "=") > 1 || split_top(new, news, "=") > 1) return 0
+    count = split_top(old, olds, "|")
+    for (i = split_top(new, news, "|"); i; i--) have[news[i]] = 1
+    for (i = 1; i <= count; i++) if (!(olds[i] in have)) return 0
+    return 1
 }
 
 # Split `line` into `sig_head`, the parameter list `sig_params` inside its first balanced
@@ -178,18 +213,19 @@ function signature(line,   i, c, d) {
     return 1
 }
 
-# Whether every top-level comma-separated parameter in `list` is optional (`name?: T`).
-function optional_params(list,   i, c, d, start) {
-    if (list ~ /^[[:space:]]*$/) return 0
-    list = list ","
+# Split `list` at each `sep` outside brackets into trimmed, nonempty `out[1..]`, returning the count.
+function split_top(list, out, sep,   i, c, d, start, piece, count) {
+    list = list sep
     for (i = start = 1; i <= length(list); i++) {
         c = substr(list, i, 1)
         if (c ~ /[[({<]/) d++
         else if (c ~ /[])}]/ || (c == ">" && substr(list, i - 1, 1) != "=")) d--
-        else if (c == "," && !d) {
-            if (substr(list, start, i - start) !~ /^[[:space:]]*[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 0
+        else if (c == sep && !d) {
+            piece = substr(list, start, i - start)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", piece)
+            if (piece != "") out[++count] = piece
             start = i + 1
         }
     }
-    return 1
+    return count
 }

@@ -1,4 +1,5 @@
 mod clean_end;
+mod ffmpeg;
 mod wire;
 use std::time::Duration;
 
@@ -523,26 +524,29 @@ async fn a_whip_push_stays_on_its_identity_until_the_route_dies() {
 	http.abort();
 }
 
-/// Serve WHIP at `/whip/ingested` under `rate`, sending each session's task out.
-async fn serve_capped_whip(
-	rate: moq_net::bandwidth::Limit,
+/// Serve WHIP at `/whip/ingested`, under `rate` if any, sending each session's task out,
+/// and the origin it ingests into.
+async fn serve_whip(
+	rate: Option<moq_net::bandwidth::Limit>,
 ) -> (
 	std::net::SocketAddr,
 	tokio::task::JoinHandle<()>,
 	tokio::sync::mpsc::Receiver<tokio::task::JoinHandle<crate::Result<()>>>,
+	moq_net::origin::Producer,
 ) {
 	let server = Server::bind("127.0.0.1:0".parse().unwrap(), server::Config::default())
 		.await
 		.unwrap();
 	let origin = moq_tokio::origin::spawn();
+	let ingest = origin.clone();
 	let (sessions_tx, sessions) = tokio::sync::mpsc::channel(1);
 	let app = Router::new().route(
 		"/whip/ingested",
 		axum::routing::post(move |offer: String| {
-			let (server, origin, rate, sessions) = (server.clone(), origin.clone(), rate.clone(), sessions_tx.clone());
+			let (server, origin, rate, sessions) = (server.clone(), ingest.clone(), rate.clone(), sessions_tx.clone());
 			async move {
 				let mut request = server::whip::Request::new(&origin, moq_net::Path::from_static("ingested"), &offer);
-				request.rate = Some(rate);
+				request.rate = rate;
 				let response = server::whip::accept(&server, request).await.unwrap();
 				let answer = response.answer.clone();
 				let location = format!("/whip/ingested/{}", response.resource_id);
@@ -552,7 +556,7 @@ async fn serve_capped_whip(
 		}),
 	);
 	let (address, http) = serve(app).await;
-	(address, http, sessions)
+	(address, http, sessions, origin)
 }
 
 /// Push the `source` broadcast in `origin` to the WHIP server at `address`.
@@ -602,7 +606,7 @@ async fn a_capped_whip_publisher_is_steered_by_remb() {
 	);
 
 	let rate = moq_net::bandwidth::Limit::new(moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_mbps(2)));
-	let (address, http, mut sessions) = serve_capped_whip(rate.clone()).await;
+	let (address, http, mut sessions, _) = serve_whip(Some(rate.clone())).await;
 	let pushed = push_whip(&origin, address).await;
 	let session = kio::clock::timeout(TIMEOUT, sessions.recv()).await.unwrap().unwrap();
 
@@ -629,7 +633,7 @@ async fn a_whip_publisher_past_its_cap_plus_burst_is_closed() {
 	// 8 kbps with a tenth of a second of burst allows 100 bytes up front.
 	let cap =
 		moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_kbps(8)).with_burst(Duration::from_millis(100));
-	let (address, http, mut sessions) = serve_capped_whip(moq_net::bandwidth::Limit::new(cap)).await;
+	let (address, http, mut sessions, _) = serve_whip(Some(moq_net::bandwidth::Limit::new(cap))).await;
 	const LOUD: &[u8] = &[0xfc; 1000];
 	let mut live = Live::new(&mut *opus);
 	live.push(LOUD);

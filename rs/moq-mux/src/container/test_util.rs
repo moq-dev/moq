@@ -161,8 +161,9 @@ pub(crate) struct Moving {
 	pub(crate) b: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// `other`'s track `a`.
 	pub(crate) other: crate::container::Producer<crate::catalog::hang::Wire>,
-	origin: moq_net::origin::Producer,
-	_broadcasts: [moq_net::origin::Route; 2],
+	pub(crate) origin: moq_net::origin::Producer,
+	/// `live`'s and `other`'s routes, which keep them announced.
+	pub(crate) routes: [moq_net::origin::Route; 2],
 }
 
 impl Moving {
@@ -188,7 +189,7 @@ impl Moving {
 			other: track(&mut other.broadcast().clone(), "a"),
 			catalog,
 			origin,
-			_broadcasts: [live, other],
+			routes: [live, other],
 		};
 		moving.point("a", None, SPS);
 		moving

@@ -11,7 +11,11 @@ description: Idiomatic Go over cgo via moq.dev/moq
 returns, and Go 1.23 range-over-func iterators for live streams. The native
 core arrives as a prebuilt static library through the `moq.dev/moq-ffi` module, so
 `go get` is all it takes (`CGO_ENABLED=1`, the default on Unix). Targets:
-linux/amd64, linux/arm64, darwin/arm64 (macOS 12.3+), windows/amd64.
+linux/amd64, linux/arm64, darwin/arm64 (macOS 12.3+), and windows/amd64
+(experimental: cgo's default MinGW toolchain doesn't yet link the MSVC-built
+library, [#12345](https://github.com/moq-dev/moq/issues/12345)). Each target's
+library is its own module, so a build downloads only its own, and
+`go mod vendor` works.
 
 `moq.dev/moq/media` owns catalogs, encoded imports, and container consumers.
 Construct `NewAudioTrackProducer` / `NewVideoTrackProducer` from a broadcast, an init record,

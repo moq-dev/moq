@@ -515,6 +515,33 @@ test("a rendition keeps its track across rendition changes", async () => {
 	broadcast.close();
 });
 
+// A publisher that stops ends its content: closing the broadcast finishes the catalog and every
+// rendition track before taking the broadcast offline, so a reader such as a recorder drains to
+// their end rather than reading an abort.
+test("closing the broadcast finishes its catalog and renditions", async () => {
+	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("test.hang") });
+	const video = broadcast.video("video");
+	video.config.set(videoConfig);
+	await settle();
+
+	const net = broadcast.out.active.peek();
+	if (!net) throw new Error("expected a network producer once connected");
+	const catalog = net.track(Broadcast.CATALOG_TRACK).subscribe();
+	const media = net.track("video").subscribe();
+	await settle();
+	const track = video.track.peek();
+	if (!track) throw new Error("expected the demanded track");
+	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
+	await settle();
+
+	broadcast.close();
+	expect((await catalog.finished()).group).toBeGreaterThan(0n);
+	expect(await media.finished()).toEqual({ group: 1n, frame: 0 });
+
+	catalog.close();
+	media.close();
+});
+
 test("a rendition name may change kind on a new network broadcast", async () => {
 	const name = new Signal(Path.from("one.hang"));
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name });

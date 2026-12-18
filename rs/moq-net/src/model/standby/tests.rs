@@ -61,7 +61,7 @@ impl Fixture {
 		self.timers
 			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
 		self.standby
-			.poll(Some(&self.copy.track.consume()), BUDGET, &kio::Waiter::noop())
+			.poll(Some(&self.copy.track.consume()), BUDGET, None, &kio::Waiter::noop())
 	}
 }
 
@@ -150,21 +150,26 @@ fn an_ended_copy_still_owes_its_unfinished_group() {
 	let _finished = copy.finish().unwrap();
 	assert_eq!(consumer.owed_from(0, 0), Some(1), "the group's second frame is owed");
 	assert_eq!(
-		fixture.standby.poll(Some(&consumer), BUDGET, &kio::Waiter::noop()),
+		fixture
+			.standby
+			.poll(Some(&consumer), BUDGET, None, &kio::Waiter::noop()),
 		Poll::Pending
 	);
 	fixture.timers.advance(Instant::ZERO.saturating_add(BUDGET));
 	assert_eq!(
-		fixture.standby.poll(Some(&consumer), BUDGET, &kio::Waiter::noop()),
+		fixture
+			.standby
+			.poll(Some(&consumer), BUDGET, None, &kio::Waiter::noop()),
 		Poll::Ready(Verdict::Lagged)
 	);
 }
 
-/// Silence on both routes is never a lag: it reports quiet after the patience, then after
-/// twice that.
+/// Silence on both routes is never a lag: it reports quiet after the patience from its feed's
+/// acceptance, then after twice that.
 #[test]
 fn a_quiet_track_reports_quiet_with_doubling_patience() {
 	let mut fixture = Fixture::new(1);
+	assert_eq!(fixture.at(0), Poll::Pending, "accepted");
 	assert_eq!(fixture.at(3_999), Poll::Pending);
 	assert_eq!(fixture.at(4_000), Poll::Ready(Verdict::Quiet));
 	assert_eq!(fixture.at(11_999), Poll::Pending);
@@ -176,6 +181,22 @@ fn a_quiet_track_reports_quiet_with_doubling_patience() {
 	assert_eq!(fixture.at(13_000), Poll::Pending);
 	assert_eq!(fixture.at(28_999), Poll::Pending);
 	assert_eq!(fixture.at(29_000), Poll::Ready(Verdict::Quiet));
+}
+
+/// A standby a sweep waits on, whose route has not answered, reports quiet no sooner than the
+/// setup the sweep allows, past its own patience.
+#[test]
+fn a_standby_a_sweep_waits_on_reports_quiet_no_sooner_than_its_setup() {
+	let timers = Deadlines::new(Instant::ZERO);
+	let mut standby = Standby::new(Ok(None), BUDGET, 0, &timers);
+	let settle = Some(Instant::ZERO.saturating_add(Duration::from_secs(3)));
+	let mut at = |millis: u64| {
+		timers.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
+		standby.poll(None, BUDGET, settle, &kio::Waiter::noop())
+	};
+	assert_eq!(at(2_000), Poll::Pending, "its patience ran out");
+	assert_eq!(at(2_999), Poll::Pending);
+	assert_eq!(at(3_000), Poll::Ready(Verdict::Quiet));
 }
 
 /// A burst of more groups than the standby holds open still reports each group's frames:
@@ -245,7 +266,7 @@ fn a_narrowed_budget_judges_what_is_owed() {
 			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
 		fixture
 			.standby
-			.poll(Some(&fixture.copy.track.consume()), narrow, &kio::Waiter::noop())
+			.poll(Some(&fixture.copy.track.consume()), narrow, None, &kio::Waiter::noop())
 	};
 	assert_eq!(at(999), Poll::Pending);
 	assert_eq!(at(1_000), Poll::Ready(Verdict::Lagged));
@@ -262,14 +283,14 @@ fn a_standby_without_a_feed_reports_quiet() {
 		copy.write(tick / 10 * 1_000);
 		timers.advance(Instant::ZERO.saturating_add(Duration::from_millis(tick * 100)));
 		assert_eq!(
-			standby.poll(Some(&copy.track.consume()), BUDGET, &kio::Waiter::noop()),
+			standby.poll(Some(&copy.track.consume()), BUDGET, None, &kio::Waiter::noop()),
 			Poll::Pending,
 			"tick {tick}"
 		);
 	}
 	timers.advance(Instant::ZERO.saturating_add(BUDGET));
 	assert_eq!(
-		standby.poll(Some(&copy.track.consume()), BUDGET, &kio::Waiter::noop()),
+		standby.poll(Some(&copy.track.consume()), BUDGET, None, &kio::Waiter::noop()),
 		Poll::Ready(Verdict::Quiet)
 	);
 }
@@ -283,7 +304,7 @@ fn a_track_without_a_copy_owes_every_report() {
 		fixture
 			.timers
 			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
-		fixture.standby.poll(None, BUDGET, &kio::Waiter::noop())
+		fixture.standby.poll(None, BUDGET, None, &kio::Waiter::noop())
 	};
 	assert_eq!(at(0), Poll::Pending);
 	assert_eq!(at(1_999), Poll::Pending);

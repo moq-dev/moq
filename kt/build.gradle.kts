@@ -18,7 +18,11 @@
 plugins {
     kotlin("multiplatform") version "2.5.0" apply false
     kotlin("plugin.serialization") version "2.5.0" apply false
+    // The test-only `:android-test` app's Kotlin, which AGP's built-in Kotlin
+    // would otherwise compile (gradle.properties turns that off).
+    kotlin("android") version "2.5.0" apply false
     id("com.android.library") apply false
+    id("com.android.application") apply false
     id("com.vanniktech.maven.publish") version "0.37.0" apply false
     // Generates the KDoc HTML that `:moq` ships as its javadoc jar. Declared once
     // here (see the header note) so the module can request it by id.

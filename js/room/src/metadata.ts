@@ -23,26 +23,39 @@ export const PRIORITY = 90;
 
 /** The hang catalog tracks this package serves and reads. */
 export const TRACK = {
+	/** The track carrying {@link User}. */
 	user: "hang/user.json",
+	/** The track carrying {@link Preview}. */
 	preview: "hang/preview.json",
 } as const;
 
 /** Display name, id, and avatar published on `hang/user.json`. */
 export type User = {
+	/** The app's own user ID, passed through uninterpreted. */
 	id?: string;
+	/** The display name. */
 	name?: string;
+	/** An avatar, such as an image URL, passed through uninterpreted. */
 	avatar?: string;
+	/** A display colour, such as a CSS colour, passed through uninterpreted. */
 	color?: string;
 };
 
 /** Presence published on `hang/preview.json`. */
 export type Preview = {
+	/** Whether the participant is publishing a microphone. */
 	audio?: boolean;
+	/** Whether the participant is publishing a camera. */
 	video?: boolean;
+	/** Whether the participant is sharing a screen. */
 	screen?: boolean;
+	/** The display name, copied from {@link User} so a roster can show it without reading user.json. */
 	name?: string;
+	/** The avatar, copied from {@link User} so a roster can show it without reading user.json. */
 	avatar?: string;
+	/** Whether a chat message from the participant is live. */
 	chat?: boolean;
+	/** Whether the participant is composing a chat message. */
 	typing?: boolean;
 };
 
@@ -81,36 +94,51 @@ export type TrackRef = {
 
 /** The `hang` catalog section. An app's own keys pass through. */
 export type HangCatalog = {
+	/** Where {@link User} is published. */
 	user?: TrackRef;
+	/** Where {@link Preview} is published. */
 	preview?: TrackRef;
 };
 
 /** A hang catalog with the optional `hang` section. */
 export type ExtendedCatalog = CatalogRoot & {
+	/** The section naming the metadata tracks, absent when the broadcast publishes none. */
 	hang?: HangCatalog;
 };
 
 /** Signals a publisher reads when serving user metadata. */
 export type UserInput = {
+	/** The app's own user ID, passed through uninterpreted. */
 	id: Getter<string | undefined>;
+	/** The display name. */
 	name: Getter<string | undefined>;
+	/** An avatar, such as an image URL, passed through uninterpreted. */
 	avatar: Getter<string | undefined>;
+	/** A display colour, such as a CSS colour, passed through uninterpreted. */
 	color: Getter<string | undefined>;
 };
 
 /** Writable user fields a publisher owns. */
 export type UserFields = {
+	/** The app's own user ID, passed through uninterpreted. */
 	id: Signal<string | undefined>;
+	/** The display name. */
 	name: Signal<string | undefined>;
+	/** An avatar, such as an image URL, passed through uninterpreted. */
 	avatar: Signal<string | undefined>;
+	/** A display colour, such as a CSS colour, passed through uninterpreted. */
 	color: Signal<string | undefined>;
 };
 
 /** Seed values for {@link UserFields}. */
 export type UserProps = {
+	/** The app's own user ID, passed through uninterpreted. */
 	id?: string | Signal<string | undefined>;
+	/** The display name. */
 	name?: string | Signal<string | undefined>;
+	/** An avatar, such as an image URL, passed through uninterpreted. */
 	avatar?: string | Signal<string | undefined>;
+	/** A display colour, such as a CSS colour, passed through uninterpreted. */
 	color?: string | Signal<string | undefined>;
 };
 
@@ -142,7 +170,15 @@ const servedBroadcasts = new WeakSet<Publish.Broadcast>();
  */
 export function serve(
 	broadcast: Publish.Broadcast,
-	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
+	{
+		user,
+		preview,
+	}: {
+		/** The fields to publish on user.json. */
+		user: UserInput;
+		/** The presence to publish on preview.json. */
+		preview: Getter<Preview>;
+	},
 ): Served {
 	if (servedBroadcasts.has(broadcast)) {
 		throw new Error("Metadata was already served on this broadcast. Use a new broadcast to serve again.");
@@ -217,8 +253,11 @@ function serveSnapshot<T>(
 
 /** The signals {@link consume} reads, and how to stop reading them. */
 export type Consumed = {
+	/** The latest user.json fields, each undefined until read. */
 	user: Readonlys<UserInput>;
+	/** The latest preview.json presence, empty until read. */
 	preview: Getter<Preview>;
+	/** Stop reading both tracks. */
 	close: () => void;
 };
 

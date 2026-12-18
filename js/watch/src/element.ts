@@ -231,37 +231,44 @@ export default class MoqWatch extends HTMLElement {
 	 * the attribute/property accessors read and write these directly.
 	 */
 	readonly controls = {
+		/** Whether playback is paused, which also stops the download. */
 		paused: new Signal(false),
-		// How far playback trails the live edge.
+		/** How far playback trails the live edge. */
 		delay: new Signal<Delay>("auto"),
-		// Future-dated media held beyond the live edge before playback skips ahead.
+		/** Future-dated media held beyond the live edge before playback skips ahead. */
 		lookahead: new Signal<Duration>(Duration.ZERO),
-		// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
+		/** How far audio may trail the clock before it skips onto it; zero turns the time stretch off. */
 		stretch: new Signal<Duration>(STRETCH),
+		/** Video controls. */
 		video: {
-			// The desired video rendition (resolution/bitrate cap).
+			/** The desired video rendition: a rendition ID, or size and bitrate budgets to select by. */
 			target: new Signal<Video.Target | undefined>(undefined),
-			// When video is downloaded relative to the canvas position. See {@link Video.Visible}.
+			/** When video is downloaded relative to the canvas position. See {@link Video.Visible}. */
 			visible: new Signal<Video.Visible>("20%"),
-			// Which graphics API paints the canvas. See {@link Video.Backend}.
+			/** Which graphics API paints the canvas. See {@link Video.Backend}. */
 			backend: new Signal<Video.Backend>("auto"),
-			// Delivery priority of the video track against the connection's other subscriptions.
+			/** Delivery priority of the video track against the connection's other subscriptions. */
 			priority: new Signal<number>(Catalog.PRIORITY.video),
 		},
+		/** Audio controls. */
 		audio: {
-			// The desired audio rendition, or automatic selection when unset.
+			/** The desired audio rendition, or automatic selection when unset. */
 			target: new Signal<Audio.Target | undefined>(undefined),
+			/** The playback volume, from 0 to 1. */
 			volume: new Signal(0.5),
+			/** Whether to silence the audio, which also stops its download. */
 			muted: new Signal(false),
-			// Delivery priority of the audio track against the connection's other subscriptions.
+			/** Delivery priority of the audio track against the connection's other subscriptions. */
 			priority: new Signal<number>(Catalog.PRIORITY.audio),
 		},
+		/** The viewer's bandwidth controls. */
 		viewer: {
-			// The viewer ceiling in bits per second instead of the catalog's, or 0 to claim none.
+			/** The viewer ceiling in bits per second instead of the catalog's, or 0 to claim none. */
 			max: new Signal<number | undefined>(undefined),
 		},
+		/** Caption controls. */
 		text: {
-			// The selected caption track name, or undefined for off (the default; captions are opt-in).
+			/** The selected caption rendition ID, or undefined for off (the default; captions are opt-in). */
 			target: new Signal<string | undefined>(undefined),
 		},
 	};
@@ -796,8 +803,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * The selected caption track name, or `undefined` for off (the default). Captions are opt-in:
-	 * assign a track name from `text.out.available` to turn them on. See the `text` source for the
+	 * The selected caption rendition ID, or `undefined` for off (the default). Captions are opt-in:
+	 * assign a rendition ID from the keys of `text.out.available` to turn them on. See the `text` source for the
 	 * list of renditions the broadcast publishes.
 	 */
 	get captions(): string | undefined {

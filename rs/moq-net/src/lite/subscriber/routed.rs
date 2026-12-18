@@ -160,7 +160,6 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
-		_ => claim.retire(false),
 	}
 }
 
@@ -1188,7 +1187,6 @@ impl Routed {
 					release(served.route.dynamic, gone);
 				}
 			}
-			_ => {}
 		}
 		self.trim();
 	}

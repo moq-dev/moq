@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { stubGlobals } from "@moq/common/test";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { hiddenIndicator } from "./hidden-indicator.ts";
@@ -18,9 +19,8 @@ test('explains each pause to viewers without visible="always" instructions', asy
 		broadcast: { out: { status: new Signal("live") } },
 	} as unknown as MoqWatch;
 
-	const original = globalThis.document;
+	using _document = stubGlobals({ document: page });
 	const effect = new Effect();
-	globalThis.document = page as unknown as Document;
 	try {
 		hiddenIndicator(effect, watch);
 		await yieldNow();
@@ -34,6 +34,5 @@ test('explains each pause to viewers without visible="always" instructions', asy
 		expect(text.textContent).toBe("Video paused while the tab is hidden.");
 	} finally {
 		effect.close();
-		globalThis.document = original;
 	}
 });
