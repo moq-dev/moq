@@ -472,7 +472,8 @@ struct Track {
 	/// When the source was subscribed. Nothing it delivers reached the export before then,
 	/// however long the cache held it.
 	subscribed: kio::clock::Instant,
-	/// The latest frame arrival or observed loss, which settles frames held for their DTS.
+	/// The latest frame arrival or observed loss, or the time the decode clock's timer found the
+	/// frame held longest overdue, which settles frames held for their DTS.
 	latest: kio::clock::Instant,
 	/// The marker count the decode clock runs under.
 	restart: u64,
@@ -755,6 +756,8 @@ impl Track {
 		// A placed frame is judged at release, against the keyframe's departure ([`Export::leads_video`]).
 		let aligned = !is_video && !self.kind.placed();
 		let mut lost = None;
+		// The source has nothing more to read right now, rather than more held back for room.
+		let mut silent = false;
 		loop {
 			if !input.waiting_for_header && input.jitter.full(&self.key, waiter) {
 				let _ = self.source.poll_received(waiter);
@@ -836,8 +839,17 @@ impl Track {
 					if std::mem::take(&mut self.settle) && !input.waiting_for_header {
 						self.release(name, input.jitter, true)?;
 					}
+					silent = true;
 					break;
 				}
+			}
+		}
+		// A silent source reads no later arrival to settle what its clock holds, so its timer does.
+		if silent && !input.waiting_for_header {
+			let bound = self.timing.bound();
+			while let Poll::Ready(now) = self.clock.poll_overdue(bound, input.jitter.delay(), waiter) {
+				self.latest = self.latest.max(now);
+				self.release(name, input.jitter, false)?;
 			}
 		}
 		// Nothing more can come in below the frames still held for their DTS. A lost source may

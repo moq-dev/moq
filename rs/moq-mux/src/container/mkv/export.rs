@@ -94,7 +94,8 @@ struct MkvTrack {
 	pending: Option<crate::jitter::Arrival<Frame>>,
 	// When the source was subscribed: nothing it delivers reached the export before then.
 	subscribed: kio::clock::Instant,
-	// The latest arrival read from the source, which settles the frames held for their DTS.
+	// The latest arrival read from the source, or the time the decode clock's timer found the
+	// frame held longest overdue, which settles the frames held for their DTS.
 	latest: kio::clock::Instant,
 	read: Read,
 	/// The catalog rendition the track reads: the one the header declared it for, or a spare
@@ -550,6 +551,8 @@ impl<S: Stream> Export<S> {
 	fn fill(&mut self, waiter: &kio::Waiter) -> Result<()> {
 		let mut lost = Vec::new();
 		for (name, track) in &mut self.tracks {
+			// The source has nothing more to read right now, rather than more held back for room.
+			let mut silent = false;
 			loop {
 				if self.header_emitted && self.jitter.full(name, waiter) {
 					let _ = track.source.poll_received(waiter);
@@ -586,7 +589,10 @@ impl<S: Stream> Export<S> {
 							track.read = Read::Finished;
 							break;
 						}
-						Poll::Pending => break,
+						Poll::Pending => {
+							silent = true;
+							break;
+						}
 					};
 					track.latest = track.latest.max(arrived);
 					let geometry_ready = track.kind == TrackKind::Audio
@@ -645,6 +651,13 @@ impl<S: Stream> Export<S> {
 			}
 			if track.finished() {
 				track.release(name, &mut self.jitter, true)?;
+			}
+			// A silent source reads no later arrival to settle what its clock holds, so its timer does.
+			if let Some(bound) = track.reorder.filter(|_| silent) {
+				while let Poll::Ready(now) = track.clock.poll_overdue(bound, self.jitter.delay(), waiter) {
+					track.latest = track.latest.max(now);
+					track.release(name, &mut self.jitter, false)?;
+				}
 			}
 		}
 		let mut continued = false;

@@ -1789,3 +1789,41 @@ async fn untimed_video_read_at_the_acquisition_deadline_keeps_every_frame() {
 	}
 	assert_eq!(blocks, ticks as usize + pictures.len());
 }
+
+/// One untimed 720p High keyframe behind a 100 ms delay, then silence from a source that stays
+/// open, as a static screen share's encoder sends nothing: the decode clock holding it for the
+/// level's five pictures finds it overdue on its own timer, so it goes out rather than waiting
+/// for pictures that never come.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_held_for_reordering_goes_out_through_silence() {
+	use std::time::Duration;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	// The header, declared once the keyframe carries the codec config.
+	export.next().await.unwrap().unwrap();
+	let silence = Duration::from_secs(10);
+	let cluster = kio::clock::timeout(silence, export.next())
+		.await
+		.expect("the keyframe went out through the silence")
+		.unwrap()
+		.expect("the export continues");
+	let blocks = WebmIterator::new(&mut Cursor::new(cluster), &[])
+		.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+		.count();
+	assert_eq!(blocks, 1);
+}

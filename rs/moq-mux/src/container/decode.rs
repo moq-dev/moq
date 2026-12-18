@@ -1,9 +1,11 @@
 //! The bench `decode_clock` compiles this file on its own, so it names nothing else in the crate.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
-use kio::clock::Instant;
+use kio::clock::{Instant, Sleep};
 
 /// The largest supported reorder span in 90 kHz ticks.
 pub(crate) const MAX_REORDER: u64 = 2 * 90_000;
@@ -76,12 +78,14 @@ pub(crate) enum Settle {
 /// timestamps reach and it holds.
 ///
 /// A source whose PTS stops advancing would hold every frame after it here, so a frame that
-/// has waited longer than its lookahead plus the export's delay is overdue, and settled at
-/// once ([`Self::settle`]): a live source's PTS keeps pace with its arrival, so the frames
-/// held stay within what the source sends in that time, like the jitter buffer's. A burst read
-/// at once never makes a frame overdue, so the frame held longest is also settled once the clock
-/// holds the export's byte budget and more frames than any codec reorders: no frame still to
-/// come can then belong before it, however large one frame is.
+/// has waited longer than its bound allows is overdue, and settled at once ([`Self::overdue`]):
+/// a live source's PTS keeps pace with its arrival, so the frames held stay within what the
+/// source sends in that time, like the jitter buffer's. A live source that goes silent reads
+/// nothing more to judge that by, so a timer does for a clock counting pictures
+/// ([`Self::poll_overdue`]). A burst read at once never makes a frame overdue, so the frame
+/// held longest is also settled once the clock holds the export's byte budget and more frames
+/// than any codec reorders: no frame still to come can then belong before it, however large one
+/// frame is.
 ///
 /// That settling, and a delay that only grows, depend on everything read before, so two
 /// exporters that joined or lost frames at different points can clock the same frame apart.
@@ -109,6 +113,8 @@ pub(crate) struct DecodeClock<T> {
 	step: Option<u64>,
 	/// The last DTS handed out, in signed ticks.
 	last: Option<i128>,
+	/// Fires once the frame held longest is overdue ([`Self::poll_overdue`]).
+	timer: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T> Default for DecodeClock<T> {
@@ -123,6 +129,7 @@ impl<T> Default for DecodeClock<T> {
 			delay: 0,
 			step: None,
 			last: None,
+			timer: None,
 		}
 	}
 }
@@ -202,23 +209,61 @@ impl<T> DecodeClock<T> {
 	}
 
 	/// What [`Self::pop`] settles short of a flush: [`Settle::Front`] once the frame held
-	/// longest is overdue, having waited, by the `latest` arrival read, longer than `bound`'s
-	/// lookahead plus the export's `delay`, else [`Settle::Due`]. Once the clock holds
-	/// `max_bytes` in more frames than any codec reorders, [`Settle::All`]: the frame held longest
-	/// goes out, and the delay counts every frame held, as the B-frames already read may be what
-	/// sets it.
+	/// longest is overdue by the `latest` arrival read ([`Self::overdue`]), else [`Settle::Due`].
+	/// Once the clock holds `max_bytes` in more frames than any codec reorders, [`Settle::All`]:
+	/// the frame held longest goes out, and the delay counts every frame held, as the B-frames
+	/// already read may be what sets it.
 	pub(crate) fn settle(&self, bound: Bound, latest: Instant, delay: Duration, max_bytes: usize) -> Settle {
-		let Some((_, _, arrived, _)) = self.held.front() else {
-			return Settle::Due;
-		};
 		if self.bytes >= max_bytes && self.held.len() > MAX_REORDER_FRAMES {
 			return Settle::All;
 		}
-		let lookahead = Duration::from_nanos(self.lookahead(bound) * 1_000_000_000 / 90_000);
-		match latest.saturating_duration_since(*arrived) > lookahead + delay {
+		match self.overdue(bound, delay).is_some_and(|overdue| latest >= overdue) {
 			true => Settle::Front,
 			false => Settle::Due,
 		}
+	}
+
+	/// Ready with the time once the frame held longest under a count of pictures is overdue
+	/// ([`Self::overdue`]), waking `waiter` then otherwise: a live source gone silent reads no
+	/// later arrival to judge it by, so the caller settles it at this time instead. Pending while
+	/// nothing is held. A clock bounded in ticks falls overdue only past the deadline its frame
+	/// was read for, so it keeps the frame until a later read or the stream's end settles it
+	/// rather than expiring it just to be dropped as late.
+	pub(crate) fn poll_overdue(&mut self, bound: Bound, delay: Duration, waiter: &kio::Waiter) -> Poll<Instant> {
+		let overdue = self
+			.overdue(bound, delay)
+			.filter(|_| matches!(bound, Bound::Pictures(_)));
+		let Some(at) = overdue else {
+			self.timer = None;
+			return Poll::Pending;
+		};
+		let timer = self.timer.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(at)));
+		if timer.deadline() != at {
+			timer.as_mut().reset(at);
+		}
+		ready!(waiter.poll_future(timer.as_mut()));
+		Poll::Ready(kio::clock::now())
+	}
+
+	/// The first instant the frame held longest is overdue, having waited longer than `bound`
+	/// allows. One bounded in ticks waits its lookahead plus the export's `delay`. One counting
+	/// pictures waits as long as they take at the least step held, so one settled then counts as
+	/// read when the pictures that settle it would have been, and the jitter clock, which sets
+	/// the video's lead by that hold, sees no lag. Before two slots held at once show that step,
+	/// a frame read alone waits the delay for the next, keeping a first frame inside the
+	/// acquisition that awaits it; at zero delay, where nothing is late, it waits as long as any
+	/// reordering spans, or each picture of a live source would go out alone before the next and
+	/// decode where no B-frame fits.
+	fn overdue(&self, bound: Bound, delay: Duration) -> Option<Instant> {
+		let (_, _, arrived, _) = self.held.front()?;
+		let lookahead = Duration::from_nanos(self.lookahead(bound) * 1_000_000_000 / 90_000);
+		let wait = match bound {
+			Bound::Ticks { .. } => lookahead + delay,
+			Bound::Pictures(_) if self.step.is_some() => lookahead,
+			Bound::Pictures(_) if delay.is_zero() => MAX_REORDER_SPAN,
+			Bound::Pictures(_) => delay,
+		};
+		Some(arrived.saturating_add(wait + Duration::from_nanos(1)))
 	}
 
 	/// Whether `bound` counts pictures and the clock still holds the first frame of its timeline,

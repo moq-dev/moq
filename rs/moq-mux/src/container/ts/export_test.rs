@@ -7273,6 +7273,145 @@ async fn untimed_keyframe_held_for_reordering(delay: Duration, untimed: Untimed)
 	}
 }
 
+/// One untimed 720p High keyframe behind a 100 ms delay, then silence from a source that stays
+/// open, as a static screen share's encoder sends nothing: the decode clock holding it for the
+/// level's five pictures finds it overdue on its own timer, so it goes out rather than waiting
+/// for pictures that never come.
+#[tokio::test(start_paused = true)]
+async fn untimed_keyframe_held_for_reordering_goes_out_through_silence() {
+	let (mut export, mut video, _keep) = untimed_live(Duration::from_millis(100)).await;
+	video.write(untimed_frame(60_000_000, 0)).unwrap();
+	let mut bytes = Vec::new();
+	let pictures = until_pictures(&mut export, &mut bytes, 1, Duration::from_secs(10))
+		.await
+		.expect("the keyframe went out through the silence");
+	assert_eq!(pictures.len(), 1);
+}
+
+/// The untimed High video paced at 25 fps, its export woken through each gap between pictures,
+/// then silent: the keyframe, read alone before a second picture shows the picture period, waits
+/// as long as any reordering spans for the pictures after it rather than falling overdue at once,
+/// which would leave the B-frames after it decoding after they present. Once the video goes
+/// silent, the pictures its clock still holds go out on the clock's timer, none of them late.
+#[tokio::test(start_paused = true)]
+async fn paced_untimed_video_keeps_every_picture_through_silence() {
+	for delay in [Duration::ZERO, Duration::from_millis(100)] {
+		let (mut export, mut video, _keep) = untimed_live(delay).await;
+		let start = kio::clock::now();
+		let mut bytes = Vec::new();
+		const PICTURES: u64 = 2 * GOP;
+		for tick in 0..PICTURES {
+			video.write(untimed_frame(60_000_000, tick)).unwrap();
+			let next = start.saturating_add(Duration::from_micros((tick + 1) * VIDEO_US));
+			let _ =
+				kio::clock::timeout_at(next, until_pictures(&mut export, &mut bytes, usize::MAX, Duration::MAX)).await;
+		}
+		// Held at most as long as any reordering spans, past which the clock finds it overdue.
+		let silence = crate::container::decode::MAX_REORDER_SPAN + 2 * delay;
+		let _ = until_pictures(&mut export, &mut bytes, usize::MAX, silence).await;
+		assert_eq!(
+			export.buffered(),
+			0,
+			"{delay:?}: pictures still held through the silence"
+		);
+		let _finished = video.finish().unwrap();
+		for frame in drain_frames(&mut export).await {
+			bytes.extend_from_slice(&frame.payload);
+		}
+		let pictures = video_pes_timing(&bytes);
+		assert_eq!(
+			pictures.len() as u64,
+			PICTURES,
+			"{delay:?}: {} dropped",
+			export.dropped()
+		);
+		assert!(
+			pictures.iter().all(|&(pts, dts)| !after(dts, pts)),
+			"{delay:?}: {pictures:?}"
+		);
+	}
+}
+
+/// The untimed High video beside audio, its first keyframe alone or two GOPs of it at 25 fps,
+/// then silent while the audio runs on for longer than any reordering spans: the pictures its
+/// clock still holds go out on the clock's timer, as read when the pictures that would have
+/// settled them would have been, so the jitter clock judges none of them late and sees no lag,
+/// and the audio around them keeps every frame.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_going_silent_beside_audio_drops_nothing() {
+	for pictures in [1, 2 * GOP] {
+		for delay in [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(500)] {
+			let mut rig = untimed_high().await;
+			let mut export = rig.export(delay).await;
+			let mut out = Vec::new();
+			for tick in 0..pictures {
+				rig.at(tick * VIDEO_US).await;
+				untimed_picture(&mut rig, tick);
+				out.extend(poll_frames(&mut export));
+				rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+			}
+			// Three seconds of audio, past the longest any decode clock holds a picture.
+			let (silent, until) = (pictures * VIDEO_US, pictures * VIDEO_US + 3_000_000);
+			for at in (silent..=until).step_by(AUDIO_US as usize) {
+				rig.at(at).await;
+				rig.audio_until(at, &mut export, &mut out);
+			}
+			let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+			let video = video_pes_timing(&bytes);
+			let case = format!("{pictures} pictures, {delay:?}");
+			assert_eq!(video.len() as u64, pictures, "{case}: {} dropped", export.dropped());
+			assert_eq!(export.dropped(), 0, "{case}");
+			assert!(video.iter().all(|&(pts, dts)| !after(dts, pts)), "{case}: {video:?}");
+		}
+	}
+}
+
+/// A live broadcast of the untimed 720p High video alone, exported behind `delay`: the export,
+/// the video's producer, and what keeps the broadcast open.
+async fn untimed_live(delay: Duration) -> (Export<crate::catalog::Consumer>, Producer<HangWire>, impl Sized) {
+	let origin = crate::source::produce_origin();
+	let route = moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let (live, mut catalog) = publish_live::<()>(&origin, route);
+	let video = h264_rendition(&mut live.broadcast().clone(), &mut catalog, "high.avc1");
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		let config = snapshot.video.renditions.get_mut("high.avc1").unwrap();
+		config.codec = H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+	}
+	let export = open_export(crate::source::resolved(&origin, "live").await, delay)
+		.await
+		.unwrap();
+	(export, video, (origin, live, catalog))
+}
+
+/// Read the export into `bytes` until they carry `count` video PES, for at most `limit`: their
+/// PTS and DTS, or `None` if the limit passed first.
+async fn until_pictures(
+	export: &mut Export<crate::catalog::Consumer>,
+	bytes: &mut Vec<u8>,
+	count: usize,
+	limit: Duration,
+) -> Option<Vec<(u64, u64)>> {
+	let read = async {
+		loop {
+			let pictures = video_pes_timing(bytes);
+			if pictures.len() >= count {
+				return pictures;
+			}
+			let frame = export.next().await.unwrap().expect("the export continues");
+			bytes.extend_from_slice(&frame.payload);
+		}
+	};
+	kio::clock::timeout(limit, read).await.ok()
+}
+
 /// Two exporters that see the same frames arrive with different skew, every frame inside
 /// its deadline in both, render the same bytes: one polls after every frame (video ahead
 /// of its audio), the other only once each tick's frames have all landed.
