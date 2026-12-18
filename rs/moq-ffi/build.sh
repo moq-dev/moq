@@ -16,7 +16,7 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 
 # Resolve cargo target directory (respects CARGO_TARGET_DIR, .cargo/config, etc.)
 TARGET_BASE_DIR=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
-    jq -er .target_directory)
+    jq --binary -er '.target_directory | gsub("\\\\"; "/")')
 
 # Defaults
 TARGET=""
@@ -106,7 +106,7 @@ can_run_on_host() {
 check_android_library() {
     local clang bin
     # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
-    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq --binary -er '.CLANG_PATH | gsub("\\\\"; "/")')
     bin=$(dirname "$clang")
     if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
         echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
@@ -167,7 +167,7 @@ build_target() {
         *-windows-*) library=moq_ffi.dll ;;
         *) library=libmoq_ffi.so ;;
     esac
-    BUILT_LIBRARY=$(jq -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
+    BUILT_LIBRARY=$(jq --binary -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
         --arg host "$HOST_TARGET" --arg profile release --arg library "$library" \
         -f "$WORKSPACE_DIR/sh/rs/ffi-artifact.jq" <<<"$messages")
 }

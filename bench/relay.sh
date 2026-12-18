@@ -226,7 +226,7 @@ summarize_load() {
     local workload=$3
 
     # Split confirmed loss at the throughput boundary, keeping lifetime loss for comparison.
-    jq -s --arg workload "$workload" --arg transport "$TRANSPORT" '
+    jq --binary -s --arg workload "$workload" --arg transport "$TRANSPORT" '
 		def loss($lost; $expected):
 			{groups_lost: $lost, groups_expected: $expected,
 			 loss_pct: (if $expected == 0 then 0 else $lost * 100 / $expected end)};
@@ -283,7 +283,7 @@ record_dial() {
     local summary=$1 flags
     # One argument, since jq would parse the dashed flags as its own options.
     flags=$(printf '%s\n' "${@:2}")
-    jq --arg host "$RELAY_HOST" --arg flags "$flags" \
+    jq --binary --arg host "$RELAY_HOST" --arg flags "$flags" \
         '.dial = {host: $host, flags: ($flags | split("\n") | map(select(. != "")))}' \
         "$summary" >"$summary.tmp"
     mv "$summary.tmp" "$summary"

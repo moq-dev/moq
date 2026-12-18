@@ -38,10 +38,10 @@ ok() {
     fi
 }
 
-record=$(jq -n --arg name "$HOST" --arg content "$ORIGIN" \
+record=$(jq --binary -n --arg name "$HOST" --arg content "$ORIGIN" \
     '{type: "CNAME", name: $name, content: $content, proxied: true, ttl: 1, comment: "infra/maven/cloudflare.sh"}')
 ok GET "/dns_records?name=$HOST"
-id=$(jq -r '.result[0].id // empty' "$work/body")
+id=$(jq --binary -r '.result[0].id // empty' "$work/body")
 if [[ -n "$id" ]]; then
     ok PUT "/dns_records/$id" --data "$record"
 else
@@ -53,19 +53,19 @@ echo "$HOST: CNAME $ORIGIN, proxied"
 # phase's other rules alone.
 rule() {
     local phase=$1 rule=$2 ref code ruleset existing
-    ref=$(jq -r .ref <<<"$rule")
+    ref=$(jq --binary -r .ref <<<"$rule")
     code=$(api GET "/rulesets/phases/$phase/entrypoint")
     case "$code" in
         200)
-            ruleset=$(jq -r .result.id "$work/body")
-            existing=$(jq -r --arg ref "$ref" '.result.rules[]? | select(.ref == $ref) | .id' "$work/body")
+            ruleset=$(jq --binary -r .result.id "$work/body")
+            existing=$(jq --binary -r --arg ref "$ref" '.result.rules[]? | select(.ref == $ref) | .id' "$work/body")
             if [[ -n "$existing" ]]; then
                 ok PATCH "/rulesets/$ruleset/rules/$existing" --data "$rule"
             else
                 ok POST "/rulesets/$ruleset/rules" --data "$rule"
             fi
             ;;
-        404) ok PUT "/rulesets/phases/$phase/entrypoint" --data "$(jq -n --argjson rule "$rule" '{rules: [$rule]}')" ;;
+        404) ok PUT "/rulesets/phases/$phase/entrypoint" --data "$(jq --binary -n --argjson rule "$rule" '{rules: [$rule]}')" ;;
         *)
             echo "error: reading the $phase entrypoint answered $code:" >&2
             cat "$work/body" >&2
@@ -76,14 +76,14 @@ rule() {
 }
 
 match="(http.host eq \"$HOST\")"
-rule http_request_transform "$(jq -n --arg match "$match" --arg prefix "/file/$BUCKET" '{
+rule http_request_transform "$(jq --binary -n --arg match "$match" --arg prefix "/file/$BUCKET" '{
     ref: "maven_moq_dev_path",
     description: "maven.moq.dev: serve the maven-moq-dev B2 bucket",
     expression: $match,
     action: "rewrite",
     action_parameters: {uri: {path: {expression: "concat(\"\($prefix)\", http.request.uri.path)"}}}
 }')"
-rule http_config_settings "$(jq -n --arg match "$match" '{
+rule http_config_settings "$(jq --binary -n --arg match "$match" '{
     ref: "maven_moq_dev_tls",
     description: "maven.moq.dev: validate the B2 origin certificate",
     expression: $match,

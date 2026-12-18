@@ -75,7 +75,7 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
     LIB_FILE="moq.lib"
     cp "$TARGET_DIR/$LIB_FILE" "$PACKAGE_DIR/lib/"
     # build.rs writes the header into its OUT_DIR, which only cargo's JSON names.
-    GEN_DIR=$(jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' "$BUILD_LOG" | tail -1)
+    GEN_DIR=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir | gsub("\\\\"; "/")' "$BUILD_LOG" | tail -1)
     cp "$GEN_DIR/include/moq.h" "$PACKAGE_DIR/include/"
 
     # Generate CMake config files from templates (no pkg-config on Windows).

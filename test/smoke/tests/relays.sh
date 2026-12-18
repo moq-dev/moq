@@ -39,6 +39,10 @@ cat >"$work/registry.json" <<'JSON'
 JSON
 
 bash "$work/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
+if [[ $(<"$work/log") == *$'\r'* ]]; then
+    echo 'unexpected CR in relay report' >&2
+    exit 1
+fi
 jq -e '[.endpoints[].url] == [
     "https://moq.example", "wss://moq.example",
     "https://stitcher.example/moq-test", "wss://stitcher.example/moq-test",

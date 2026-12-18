@@ -310,7 +310,7 @@ print_current_relay() {
         case send-Mbps recv-Mbps send-fps recv-fps loss-% p99-ms CPU-cores CPU-us/frame cores/Gbps RSS-MiB
     for case in "${RELAY_CASES[@]}"; do
         # Host CPU and RSS exist only where the sampler ran (Linux).
-        jq -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
+        jq --binary -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
 			$case,
 			(.send_mbps | tostring),
 			(.recv_mbps | tostring),
@@ -336,7 +336,7 @@ aggregate_runtime() {
     local output=$RUN/relay/$runtime/$workload.json
     local -a samples=("$RUN"/relay/"$runtime"/round-*/"$workload"/summary.json)
 
-    jq -s --arg runtime "$runtime" --arg workload "$workload" '
+    jq --binary -s --arg runtime "$runtime" --arg workload "$workload" '
 		def median:
 			sort as $values
 			| ($values | length) as $count
@@ -377,7 +377,7 @@ print_runtime_comparison() {
         workload runtime recv-Mbps p99-ms loss-% CPU user-CPU sys-CPU vol-ctx/s invol/s RSS-MiB threads
     for workload in video fanout video-heavy fanout-heavy; do
         for runtime in tokio-shared tokio-workers io-uring-workers; do
-            jq -r '[
+            jq --binary -r '[
 				.workload,
 				.runtime,
 				.recv_mbps,
@@ -402,7 +402,7 @@ print_runtime_comparison() {
     printf '\nMedian deltas (negative CPU means the second mode used less)\n'
     printf '%-13s %-29s %12s %12s %12s\n' workload comparison CPU p99-ms sys-CPU
     for workload in video fanout video-heavy fanout-heavy; do
-        jq -r -s '
+        jq --binary -r -s '
 			def change($before; $after):
 				if $before == 0 then "n/a" else
 					((($after / $before - 1) * 10000 | round) / 100 | tostring) + "%"
@@ -457,7 +457,7 @@ run_audio_comparison() {
 print_audio_sample() {
     local label=$1
     local workload=$2
-    jq -r --arg shape "$label" '[
+    jq --binary -r --arg shape "$label" '[
         $shape, .recv_fps, .latency_p99_ms, (.cpu_cores // "n/a"),
         (if .rss_bytes then .rss_bytes / 1048576 else "n/a" end)
     ] | @tsv' "$RUN/relay/$label/$workload/summary.json"
@@ -592,7 +592,7 @@ run_shard_sweep() {
     for workload in video fanout; do
         for connections in $SHARD_CONNECTIONS; do
             for shards in $SHARD_COUNTS; do
-                jq -r --arg connections "$connections" --arg shards "$shards" '[
+                jq --binary -r --arg connections "$connections" --arg shards "$shards" '[
                     .workload, $connections, $shards, .recv_mbps, .recv_fps, .latency_p99_ms, .loss_pct,
                     .cpu_cores, (.cpu_cores / ($connections | tonumber)), (.rss_bytes / 1048576),
                     (.udp_drops // "n/a"), (.generator.udp_drops // "n/a")
@@ -880,11 +880,11 @@ run_profile() {
         profiled=$RUN/relay/$label/$mode-$workers/$PROFILE_WORKLOAD
         case $mode in
             instructions)
-                jq -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
+                jq --binary -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
                     "$profiled/instructions/instructions.json"
                 ;;
             lock)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, (.[2].idle | length),
                     ([.[2].workers[].switches] | min),
                     ([.[2].workers[].mutex_wait_ns] | add / 1000000),
@@ -896,7 +896,7 @@ run_profile() {
                     done
                 ;;
             cpu)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, .[2].samples, .[2].sampled_cores
                 ] | @tsv' "$control" "$profiled/summary.json" "$profiled/cpu/cpu.json" |
                     while IFS=$'\t' read -r control_fps profiled_fps control_cpu profiled_cpu samples sampled; do
@@ -905,7 +905,7 @@ run_profile() {
                     done
                 ;;
             heap)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores,
                     (.[0].rss_bytes / 1048576), (.[1].rss_bytes / 1048576),
                     (.[2].retained_bytes | .before, .["steady-end"], .teardown | . / 1048576),

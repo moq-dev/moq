@@ -253,10 +253,14 @@ carla_bridge_scope() {
             cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
             cargo metadata --no-deps --format-version 1
         } | jq --binary -rs '
-            (.[1].workspace_root + "/") as $root
-            | (.[1].packages | map({key: (.manifest_path | rtrimstr("/Cargo.toml")), value: [.dependencies[] | select(.kind != "dev") | .path // empty]}) | from_entries) as $deps
+            def path: gsub("\\\\"; "/");
+            (.[1].workspace_root | path + "/") as $root
+            | (.[1].packages | map({
+                key: (.manifest_path | path | rtrimstr("/Cargo.toml")),
+                value: [.dependencies[] | select(.kind != "dev") | .path // empty | path]
+            }) | from_entries) as $deps
             | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
-            [.[0].packages[].dependencies[] | .path // empty] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
+            [.[0].packages[].dependencies[] | .path // empty | path] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
             tr '\n' '|'
     )
     [[ -n "$crates" ]] || {

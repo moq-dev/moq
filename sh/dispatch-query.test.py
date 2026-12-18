@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import parallel_tests
 from test_env import dispatch_env
@@ -325,20 +325,21 @@ class QueryTests(unittest.TestCase):
         path.chmod(0o755)
         # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
         # dev-dependency of rs/dep, and rs/other is unrelated.
-        root = self.repo
-        bridge = {"packages": [{"dependencies": [{"kind": None, "path": f"{root}/rs/dep"}]}]}
+        # Exercise native Cargo paths even when the gate runs on Linux.
+        root = PureWindowsPath("C:/repo")
+        bridge = {"packages": [{"dependencies": [{"kind": None, "path": str(root / "rs/dep")}]}]}
         workspace = {
             "workspace_root": str(root),
             "packages": [
                 {
-                    "manifest_path": f"{root}/rs/dep/Cargo.toml",
+                    "manifest_path": str(root / "rs/dep/Cargo.toml"),
                     "dependencies": [
-                        {"kind": None, "path": f"{root}/rs/deep"},
-                        {"kind": "dev", "path": f"{root}/rs/dev"},
+                        {"kind": None, "path": str(root / "rs/deep")},
+                        {"kind": "dev", "path": str(root / "rs/dev")},
                     ],
                 },
-                {"manifest_path": f"{root}/rs/deep/Cargo.toml", "dependencies": []},
-                {"manifest_path": f"{root}/rs/other/Cargo.toml", "dependencies": []},
+                {"manifest_path": str(root / "rs/deep/Cargo.toml"), "dependencies": []},
+                {"manifest_path": str(root / "rs/other/Cargo.toml"), "dependencies": []},
             ],
         }
         cargo = self.bin / "cargo"
@@ -376,6 +377,7 @@ class QueryTests(unittest.TestCase):
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
+            ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
             ("clippy.toml", True),
