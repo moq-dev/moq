@@ -39,14 +39,25 @@ jobs:
           -e /demo/carla/bridge/target -e /target
       - name: Count against the squash commit's parent
         run: |
-          status=0
-          nix develop --command just bench-kuic count --base "$(git rev-parse HEAD^)" --landing-report "$RUNNER_TEMP/kuic.json" || status=$?
-          # The counter exits 1 on a measured miss. The reporter applies PR allowances.
-          [[ $status -le 1 ]]
+          mkdir -p "$RUNNER_TEMP/kuic"
+          overall=0
+          mapfile -t landings < <(git rev-list --first-parent --reverse "${{ github.event.before }}..${{ github.sha }}" -- \
+            rs/kuic rs/kio rs/kongest rs/moq-crypto rs/workspace-hack Cargo.lock Cargo.toml \
+            rust-toolchain.toml .cargo/config.toml flake.lock flake.nix sh/rs/instructions.sh bench/kuic.py)
+          for landing in "${landings[@]}"; do
+            git checkout --detach "$landing"
+            status=0
+            nix develop --command just bench-kuic count --base "$(git rev-parse HEAD^)" \
+              --landing-report "$RUNNER_TEMP/kuic/$landing.json" || status=$?
+            # The counter exits 1 on a measured miss. The reporter applies PR allowances.
+            (( status <= 1 )) || overall=1
+          done
+          exit "$overall"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
         with:
           name: kuic-count
-          path: ${{ runner.temp }}/kuic.json
+          path: ${{ runner.temp }}/kuic
           if-no-files-found: ignore
           overwrite: true
 
@@ -63,11 +74,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/just
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: always() && needs.count.result == 'success'
+        if: always() && needs.count.result != 'skipped'
         continue-on-error: true
         with:
           name: kuic-count
@@ -82,4 +93,12 @@ jobs:
       - name: Report risen rows and judge controls
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: just kuic-landing "$RUNNER_TEMP/kuic.json"
+        run: |
+          overall=0
+          for report in "$RUNNER_TEMP"/kuic/*.json; do
+            landing="${report##*/}"
+            landing="${landing%.json}"
+            git checkout --detach "$landing"
+            just kuic-landing "$report" || overall=1
+          done
+          exit "$overall"
