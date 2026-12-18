@@ -111,7 +111,8 @@ fn padded(rate: u64) -> u64 {
 /// further ahead, the audio spreads over slots and needs no floor.
 ///
 /// A slot holds as many frames as its span at the sample rate allows (three at 96 kHz), each
-/// counted as its own PES with its own ADTS header, as a zero delay sends them. A frame is as large
+/// counted as its own PES with its own ADTS header and its first packet flagging random access,
+/// as a group's first frame does, as a zero delay sends them. A frame is as large
 /// as the catalog's `bitrate` makes the average one, when declared, or the largest the export has
 /// read, so the floor rises as frames arrive.
 struct AudioFloor {
@@ -165,7 +166,7 @@ impl AudioFloor {
 			.iter()
 			.map(|rendition| {
 				let frame = rendition.declared.max(largest(&rendition.name)).min(rendition.size);
-				let pes = frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
+				let pes = frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN + FLAGS_FIELD_LEN) as u64;
 				match frame {
 					0 => 0,
 					_ => pes
@@ -5365,6 +5366,9 @@ const PES_PREFIX_LEN: usize = 6;
 const PES_OPTIONAL_LEN: usize = 3 + 5;
 /// Extra bytes when the optional region also carries a DTS (5 DTS bytes).
 const PES_DTS_LEN: usize = 5;
+/// An adaptation field carrying flags alone, as a PES's first packet does when it starts a group
+/// or a break: its length byte and flags byte.
+const FLAGS_FIELD_LEN: usize = 2;
 
 /// What the mux reads of a frame holding one whole PES packet ([`Kind::PesPacket`]).
 struct PesPacket {
@@ -5589,7 +5593,7 @@ fn flags(discontinuity: bool) -> AdaptationField {
 /// External byte size of an adaptation field (manual mirror of the crate's
 /// private `external_size`); only PCR is ever set.
 fn adaptation_size(af: &AdaptationField) -> usize {
-	2 + if af.pcr.is_some() { 6 } else { 0 }
+	FLAGS_FIELD_LEN + if af.pcr.is_some() { 6 } else { 0 }
 }
 
 /// Where an audio frame of `samples` at `rate` presented at `timestamp` sits on the media
