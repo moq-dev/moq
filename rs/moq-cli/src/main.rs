@@ -301,8 +301,7 @@ struct Shutdown {
 	observer: moq_relay::shutdown::Observer,
 }
 
-/// The recordings, which finish their files on shutdown instead of being dropped with the
-/// other stages.
+/// Stages that must finish their tracks or files before the connection detaches.
 #[derive(Default)]
 struct Recordings {
 	/// Cancelled to tell every recording to finish its file.
@@ -319,14 +318,14 @@ impl Recordings {
 	async fn finish(&mut self, signals: &mut Signals) -> Option<anyhow::Result<()>> {
 		self.finish.cancel();
 		if !self.tasks.is_empty() {
-			tracing::info!("finishing recordings (signal again to exit immediately)");
+			tracing::info!("finishing imports and recordings (signal again to exit immediately)");
 		}
 		let mut result = Ok(());
 		loop {
 			tokio::select! {
 				biased;
 				() = signals.recv() => {
-					tracing::warn!("second shutdown signal; leaving recordings unfinished");
+					tracing::warn!("second shutdown signal; leaving imports and recordings unfinished");
 					self.tasks.abort_all();
 					return None;
 				}
@@ -660,7 +659,8 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		if locals.is_empty() {
 			boxed(|| drive(&mut tasks, &mut recordings, signals, shutdown)).await
 		} else {
-			supervise(&local, locals.into_iter().map(Publish::run), &mut tasks);
+			let pipelines = locals.into_iter().map(|publish| publish.run(recordings.finish.clone()));
+			supervise(&local, pipelines, &mut recordings.tasks);
 			boxed(|| local.run_until(drive(&mut tasks, &mut recordings, signals, shutdown))).await
 		}
 	})
