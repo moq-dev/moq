@@ -4,8 +4,8 @@
 
 Two `moq-hls` exports of the same broadcast never serve different bytes under one segment URL,
 growing or listed, so a CDN in front of several edges never mixes them: an edge that missed a
-group, or that bound a different sibling media publisher, serves that segment under another URL
-or not at all. The URL stays known when the segment opens, as LL-HLS parts and preload hints
+group, or that bound a different sibling media publisher, never serves that segment under that
+URL. The URL stays known when the segment opens, as LL-HLS parts and preload hints
 need, and every edge that received the same media derives the same URL.
 
 ## Plan
@@ -33,6 +33,21 @@ Left over from the v0.27 re-review fixes
   the 2.0, 3.5, 3.9, 4.1 s fixture, losing 3.9 moves 3.5 into the next segment while the
   segment before keeps its first group, so a first-group hash alone is not enough. A completed
   range response cannot be retracted by aborting a later stream.
+- **Decided 2026-12-17 (maintainer, /quest-run):** ✅ refuse rather than truncate. A segment URL
+  keeps the grid's name (tag, pinned named sibling identity, and the slot number the timestamps
+  already give), and an edge releases a segment's, part's, or byte range's bytes, places a group,
+  or finalizes a predecessor only once held state proves no group between them was lost, so an
+  open segment still streams and its LL-HLS parts still serve as groups arrive. For a group it
+  lacks it first asks upstream, as a cache must; only a `GROUP_END` span or `SUBSCRIBE_SKIP`
+  proves a range empty (a later `SUBSCRIBE_START` drops groups, which is not proof), and sparse
+  archive replay must still list its segments. When continuity still cannot be proven it answers
+  an uncacheable (`Cache-Control: no-store`) 404 before response headers, aborts an active GET
+  before any unproven byte, and lists the slot as `EXT-X-GAP` so players skip it. It never serves
+  a truncated segment. 100 ms audio groups stay packed into segments of at least `MIN_SEGMENT`,
+  each such group mapping to an LL-HLS part (within `MAX_PART`; other renditions keep
+  `part_step`, and the change bumps `RULES`) (rejected: one group per segment, which gives
+  audio-only broadcasts 100 ms segments; membership names for listed segments only, which protects
+  only listed URLs and fills a CDN twice; accepting divergence and pinning viewers to one edge).
 - **Validation.** Differential test across a complete and a lossy edge: sparse timestamps,
   archive replay, late skips, sibling replacement, minted identities; compare streaming GETs,
   completed ranges, and final segment bytes, including resize cuts. Sparse archive replay must
@@ -40,10 +55,3 @@ Left over from the v0.27 re-review fixes
   `a_lost_group_never_changes_a_segment_url` cases (commit `8498ed0805`) are a starting point.
 
 Public API: none expected. Wire: none expected.
-
-## Waiting
-
-- Maintainer: how should an HLS segment URL stay identical across edges while being known at open?
-  - Identity at open, release on proven continuity (Recommended) - name by tag, pinned named sibling identity, and first group; release bytes past each group, and finalize a predecessor, only once held state proves no group between was lost: refuse with 404 before response headers, abort an active GET before any unproven byte, and answer a range only from proven parts, so LL-HLS keeps one URL and one CDN fill
-  - Membership names for listed segments, parts under the open tag URL - #12265's earlier design; protects listed URLs only, and a CDN fills each segment twice
-  - Accept divergence - document that a CDN must pin each viewer to one edge
