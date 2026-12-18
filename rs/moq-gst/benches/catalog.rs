@@ -41,10 +41,37 @@ impl Drop for Sink {
 	}
 }
 
+unsafe extern "C" {
+	/// Skips reading the registry cache; GStreamer exports it for its own plugin scanner.
+	static mut _gst_disable_registry_cache: gst::glib::ffi::gboolean;
+}
+
+/// Initializes GStreamer without loading or scanning the plugin registry, as `gst-plugin-scanner`
+/// does: the bench needs only the statically registered `moqsink`, and a scan would dlopen every
+/// plugin on the host (which `swole sim` refuses) and make the setup depend on the host's plugins.
+fn init() {
+	let mut args = [
+		c"catalog".as_ptr().cast_mut(),
+		c"--gst-disable-registry-update".as_ptr().cast_mut(),
+	];
+	let mut argc = args.len() as std::ffi::c_int;
+	let mut argv = args.as_mut_ptr();
+	let mut error = std::ptr::null_mut();
+	// SAFETY: runs once, before any other GStreamer call, so nothing reads the flag concurrently;
+	// `argv` holds `argc` NUL-terminated strings that outlive the call, which may only reorder them.
+	let ok = unsafe {
+		(&raw mut _gst_disable_registry_cache).write(gst::glib::ffi::GTRUE);
+		gst::ffi::gst_init_check(&mut argc, &mut argv, &mut error)
+	};
+	assert!(ok == gst::glib::ffi::GTRUE && error.is_null(), "gst_init_check failed");
+	// Marks gstreamer-rs initialized; GStreamer itself already is.
+	gst::init().unwrap();
+}
+
 fn sink(case: Case) -> Sink {
 	static INIT: Once = Once::new();
 	INIT.call_once(|| {
-		gst::init().unwrap();
+		init();
 		gstmoq::plugin_register_static().unwrap();
 	});
 	let caps = gst::Caps::builder("audio/x-opus")
