@@ -1590,6 +1590,24 @@ mod tests {
 		}
 	}
 
+	/// With no backend named, a Jetson's encoder is the one chosen for every codec it encodes:
+	/// the NVIDIA backends ahead of it fail there and fall through to it.
+	#[test]
+	fn auto_chooses_the_jetson_encoder() {
+		if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+			return;
+		}
+		for codec in [Codec::H264, Codec::H265] {
+			let config = Config {
+				codec,
+				backend: crate::encode::Backend::Auto,
+				..config(320, 240, 30)
+			};
+			let encoder = super::super::open(&config).unwrap_or_else(|e| panic!("open {codec:?}: {e}"));
+			assert_eq!(encoder.name(), NAME, "{codec:?}");
+		}
+	}
+
 	fn jetson_round_trip(codec: Codec) {
 		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
 		use crate::{I420, Surface};
