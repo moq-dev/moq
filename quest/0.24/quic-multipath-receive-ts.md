@@ -15,7 +15,7 @@ Guidance:
 - Feed decoded per-path receive timestamps to that path's congestion controller via `kongest::Acked::received`.
 - Lift the client-side fail-loud validation error that `Endpoint::connect` applies to a `kuic::client::Config` and that rejects `max_paths > 0` with `receive_timestamps.is_some()`, remove the `Conn<Many>` promotion drop of `receive_timestamps::Log` in `kuic`, and remove the client `max_paths > 0` skip in `moq-tokio` and `moq-uring` so `kongest::Factory::receive_timestamps` applies uniformly on multipath connections too.
 - Verify on the seeded multipath sim (asymmetric cellular + Wi-Fi uplink with downlink ACK jitter on one path, plus one-way timestamp requests where only the publisher requests timestamps) and extend frame and connection fuzz targets.
-- Measure under `just bench-kuic count` per `rs/kuic/AGENTS.md` explaining every `Conn<One>` row that rose.
+- Measure under `just bench-kuic count` per `rs/kuic/AGENTS.md` explaining every row that rose.
 
 Public API: additive (lifts the client `max_paths` + `receive_timestamps` config validation refusal). Wire: QUIC transport extension (`PATH_ACK_RECEIVE_TIMESTAMPS`), where multipath is bilaterally negotiated and each direction emits timestamped `PATH_ACK` frames independently whenever the peer advertises `max_receive_timestamps_per_ack`.
 

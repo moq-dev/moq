@@ -129,9 +129,10 @@ export interface ConnectionProps {
  * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
  *
  * The loop reconnects for as long as a handle holds it, so an outage of any length recovers
- * on its own. An auth rejection stops retrying those credentials and retires the shared
- * connection so the next handle dials fresh; a new URL on this handle starts another
- * key. {@link closed} settles only when this handle is released.
+ * on its own. An auth rejection before a URL's first session is admitted stops retrying those
+ * credentials and retires the shared connection so the next handle dials fresh; a new URL on
+ * this handle starts another key. A close after admission, `Expired` included, redials with
+ * backoff, so renewed `tokens` recover. {@link closed} settles only when this handle is released.
  *
  * A relay's GOAWAY migrates rather than drops: the replacement dials at once while the old
  * session finishes its groups, and the handle and its origin carry across. A redirect the
@@ -178,7 +179,7 @@ export class Connection {
 	/**
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
-	 * Set on an auth rejection, when a private retry window expires, or when {@link versions} names
+	 * Set on an auth rejection before the URL's first session is admitted, when a private retry window expires, or when {@link versions} names
 	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, or a
 	 * new URL or version list starts another key, not on a page hide/show.
 	 */

@@ -181,7 +181,9 @@ impl Vaapi {
 
 		let exported = match self.decoder.decode_exported(access_unit, key) {
 			Ok(exported) => share(exported),
-			Err(DecodeExportedError::Decode(err)) => return Some(Err(Error::codec(err.context("VAAPI decode")))),
+			Err(DecodeExportedError::Decode(err)) => {
+				return Some(Err(Error::codec(anyhow::Error::from(err).context("VAAPI decode"))));
+			}
 			// The access unit went in, so a refusal leaves its pictures queued for
 			// the next `decode` to download rather than decoding it again.
 			Err(DecodeExportedError::Export(err)) => return Some(self.refused(err)),
@@ -268,7 +270,7 @@ impl Backend for Vaapi {
 		let decoded = self
 			.decoder
 			.decode(&access_unit, key)
-			.map_err(|e| Error::codec(anyhow::anyhow!("VAAPI decode: {e:?}")))?;
+			.map_err(|e| Error::codec(anyhow::Error::from(e).context("VAAPI decode")))?;
 
 		self.convert(decoded)
 	}

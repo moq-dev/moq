@@ -585,22 +585,17 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
    limit of four, both on the many-path route with one path open, and a
    `*_negotiated4_backup` row at a limit of four with a second path open as an
-   idle backup. Each is held
-   to no merge-base bound: it is paired with the one-path row of its workload
-   at the head, the row named without the suffix, and may cost at most 8% more
-   than that row (the maintainer's budget, per packet at either limit, with the
-   backup open, and per handshake at a limit of one path), or 29.4% for the handshake at a limit of
-   four, which issues a connection ID and its stateless reset token for each
-   path ID either end may open (set on
-   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717) at
-   35%, tightened on [moq-dev/moq#12229](https://github.com/moq-dev/moq/pull/12229) once the
-   reset-token key kept its HMAC midstates). A
-   negotiated row without that one-path row is refused.
+   idle backup. They are counted against the merge-base like every other row,
+   with no budget against the one-path route, as is any row that negotiates
+   an opt-in extension: a rise is marked for the PR to explain, so an
+   extension's cost never blocks a one-path win. A second table
+   shows each beside the one-path row of its workload at the head, the row
+   named without the suffix, for information only.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
    one end costing a connection that stays on the one-path route nothing;
    `1` negotiates it on every row, which `bench/kuic.py` refuses, since no
-   one-path row is then left to compare with.
+   one-path row is then left to count.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each

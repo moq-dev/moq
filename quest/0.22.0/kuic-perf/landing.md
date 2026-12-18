@@ -43,11 +43,12 @@ Guidance, for the implementer to confirm against the tree:
   instruction half and its bounds (`bench/README.md`, kuic), head against the landing's parent
   (`HEAD^` of the squash commit), so the rule, the author's run, and this
   count agree by construction. Control rows unmoved unless the landing
-  touched their code, and negotiated rows within their budgets. A row with
-  every opt-in extension unnegotiated has no bound against its base since
-  the maintainer removed kuic's 1% per-row budget
-  ([moq-dev/moq#11565](https://github.com/moq-dev/moq/pull/11565#issuecomment-7676555344));
-  what the landing count flags for those rows is under `## Waiting`.
+  touched their code. Every other row, multipath's `*_negotiated*` rows
+  included, has no bound against its base since the maintainer removed
+  kuic's 1% per-row budget
+  ([moq-dev/moq#11565](https://github.com/moq-dev/moq/pull/11565#issuecomment-7676555344))
+  and its fixed multipath budgets (2026-12-17); what the landing count flags
+  for those rows is under `## Waiting`.
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
   [ci/README.md](/quest/0.22.0/ci/README.md)'s 2026-12-06 rule banning per-repo
@@ -103,7 +104,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: each increase is measured and explained on its PR). What should this post-merge landing count flag for rows with every opt-in extension unnegotiated, which no longer have a bound?
-  - Post the landing's risen rows on its PR, and file a `0` quest only for a control row that moved or a negotiated row over its budget (Recommended) - matches the per-PR rule, which explains rises rather than bounding them
+- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: each increase is measured and explained on its PR). What should this post-merge landing count flag for rows other than the controls, which no longer have a bound?
+  - Post the landing's risen rows on its PR, and file a `0` quest only for a control row that moved (Recommended) - matches the per-PR rule, which explains rises rather than bounding them
   - File a `0` quest for a row that rose beyond the figure its PR's `## Validation` recorded - catches a landing that differs from what was reviewed, but needs the count to parse PR bodies
   - Keep a landing-only per-row bound that files a `0` quest - restores, post-merge only, the fixed threshold the maintainer removed as arbitrary

@@ -48,6 +48,12 @@ impl ServerSession {
 		))
 	}
 
+	/// Whether the peer ended the session, as when the input carrying its publish or play also
+	/// withdraws it.
+	pub fn is_completed(&self) -> bool {
+		matches!(self.inner, Some(ServerSessionAny::Completed(_)))
+	}
+
 	fn take(&mut self) -> ServerResult<ServerSessionAny> {
 		self.inner.take().ok_or(Error::Ended)
 	}

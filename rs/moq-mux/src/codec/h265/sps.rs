@@ -36,7 +36,7 @@ pub struct VideoSignal {
 impl Sps {
 	/// Parse a complete SPS NAL unit, including its header, refusing any invalid or truncated field.
 	pub fn parse(nal: &[u8]) -> Result<Self> {
-		let sps = kodecs_h265::Sps::parse(nal).map_err(|_| Error::SpsParse)?;
+		let sps = kodecs_h265::Sps::parse(nal, usize::MAX).map_err(|_| Error::SpsParse)?;
 		Self::from_parsed(nal, sps)
 	}
 
@@ -77,9 +77,9 @@ impl Sps {
 	/// Parse an SPS NAL unit, falling back to the fields before its VUI when the VUI's values are
 	/// refused. A truncated SPS is refused either way.
 	pub(crate) fn parse_or_head(nal: &[u8]) -> Result<Self> {
-		let sps = kodecs_h265::Sps::parse(nal)
+		let sps = kodecs_h265::Sps::parse(nal, usize::MAX)
 			.inspect_err(|err| tracing::warn!(?err, "H.265 SPS refused; using the fields before its VUI"))
-			.or_else(|_| kodecs_h265::Sps::parse_without_vui(nal))
+			.or_else(|_| kodecs_h265::Sps::parse_without_vui(nal, usize::MAX))
 			.map_err(|_| Error::SpsParse)?;
 		Self::from_parsed(nal, sps)
 	}

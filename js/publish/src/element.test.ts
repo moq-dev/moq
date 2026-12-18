@@ -1,6 +1,13 @@
 import { afterAll, expect, mock, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
+import * as Moq from "@moq/net";
+import { Signal } from "@moq/signals";
+import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
+import { accept } from "../../net/src/connection/index.ts";
+import { SessionCode } from "../../net/src/error.ts";
+import { ALPN_06 } from "../../net/src/lite/version.ts";
+import { createMockTransportPair, type MockTransport, manual, waitFor } from "../../net/src/mock.ts";
 
 mock.module("./audio/capture-worklet.ts?worklet", () => ({ default: async () => "blob:capture" }));
 
@@ -134,6 +141,147 @@ test("close releases the connection for good", async () => {
 	expect(el.connection.closed.peek()).toBeNull();
 });
 
+test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
+	const el = new MoqPublish();
+	const own = el.connection;
+	using first = new FakeConnection();
+	using second = new FakeConnection();
+	const probe = spyOn(first.probe, "subscribe");
+	const probeChanged = spyOn(first.probe, "changed");
+	const discard = spyOn(el.audio, "discard");
+	try {
+		// Bun has no VideoEncoder, and a lent origin would start one.
+		el.visible = "never";
+		// Lent before the first mount.
+		el.connection = first;
+		el.url = "https://own.test/";
+		el.connectedCallback();
+		await settle();
+		expect(el.connection).toBe(first);
+		expect(own.enabled.peek()).toBe(false);
+		expect(own.status.peek()).toBe("disconnected");
+		expect(el.broadcast.in.origin.peek()).toBe(first.origin.peek());
+		// The element runs on the lent connection, so the broadcast is on.
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		// The URL configures the element's own connection, not the lent one.
+		expect(own.url.peek()?.href).toBe("https://own.test/");
+		expect(first.url.peek()).toBeUndefined();
+		// Nobody reads stats, so nothing asks the lent connection for PROBE updates.
+		expect(probe).not.toHaveBeenCalled();
+		expect(probeChanged).not.toHaveBeenCalled();
+		// Each swap drops audio captured for the previous connection's audience.
+		expect(discard).toHaveBeenCalledTimes(1);
+
+		// Swapped while mounted.
+		el.connection = second;
+		await settle();
+		expect(el.broadcast.in.origin.peek()).toBe(second.origin.peek());
+		expect(own.enabled.peek()).toBe(false);
+		expect(discard).toHaveBeenCalledTimes(2);
+
+		// Released: the element's own connection resumes.
+		el.url = undefined;
+		el.connection = undefined;
+		await settle();
+		expect(el.connection).toBe(own);
+		expect(own.enabled.peek()).toBe(true);
+		expect(el.broadcast.in.origin.peek()).toBe(own.origin.peek());
+
+		// Lending again after mount, then tearing down, leaves the lent connection open.
+		el.connection = first;
+		await settle();
+		expect(own.enabled.peek()).toBe(false);
+		el.disconnectedCallback();
+		el.close();
+		expect(own.closed.peek()).toBeNull();
+		expect(first.closed.peek()).toBeUndefined();
+		expect(second.closed.peek()).toBeUndefined();
+		expect(first.enabled.peek()).toBe(true);
+	} finally {
+		el.close();
+		probe.mockRestore();
+		probeChanged.mockRestore();
+		discard.mockRestore();
+	}
+});
+
+// Assigning the element's own connection back must not suspend it as if it were lent.
+test("assigning the element's own connection keeps it running", async () => {
+	const el = new MoqPublish();
+	try {
+		el.connectedCallback();
+		const own = el.connection;
+		el.connection = own;
+		await settle();
+		expect(el.connection.enabled.peek()).toBe(true);
+	} finally {
+		el.close();
+	}
+});
+
+// A page's disable of the element's own connection is its choice for that connection, so it holds
+// across a loan, and does not stop the element publishing over the lent one.
+test("a page's disable of the own connection survives a loan", async () => {
+	const el = new MoqPublish();
+	using connection = new FakeConnection();
+	try {
+		el.visible = "never";
+		el.connectedCallback();
+		await settle();
+		const own = el.connection;
+		own.enabled.set(false);
+		el.connection = connection;
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		el.connection = undefined;
+		await settle();
+		expect(own.enabled.peek()).toBe(false);
+		expect(el.broadcast.in.enabled.peek()).toBe(false);
+	} finally {
+		el.close();
+	}
+});
+
+// A lent connection's own `enabled` suspends the element, so disabling a shared connection releases
+// every borrower's capture; the element never writes it.
+test("disabling a lent connection suspends the element", async () => {
+	const el = new MoqPublish();
+	using connection = new FakeConnection();
+	try {
+		el.visible = "never";
+		connection.enabled.set(false);
+		el.connection = connection;
+		el.connectedCallback();
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(false);
+		connection.enabled.set(true);
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		connection.enabled.set(false);
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(false);
+		// Ending the loan stops following it.
+		el.connection = undefined;
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		connection.enabled.set(true);
+		connection.enabled.set(false);
+		await settle();
+		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.connection.enabled.peek()).toBe(true);
+
+		// A closed element never observes a lent connection again.
+		el.close();
+		const subscribe = spyOn(connection.enabled, "subscribe");
+		el.connection = connection;
+		expect(subscribe).not.toHaveBeenCalled();
+		expect(el.connection).not.toBe(connection);
+		subscribe.mockRestore();
+	} finally {
+		el.close();
+	}
+});
+
 // Ignoring the replaced attribute would publish the camera an `invisible` page meant to hide.
 test("the replaced invisible attribute suspends the element", async () => {
 	const el = new MoqPublish();
@@ -203,5 +351,92 @@ test.each([
 		el.close();
 		if (original) Object.defineProperty(navigator, "mediaDevices", original);
 		else Reflect.deleteProperty(navigator, "mediaDevices");
+	}
+});
+
+// A relay over mock transports that admits every session, recording the credential each dial presents
+// and the broadcasts the latest session announces.
+function relay() {
+	const dialed = new Signal<readonly (string | null)[]>([]);
+	const announced = new Signal<readonly string[]>([]);
+	const served: MockTransport[] = [];
+	const stub = function StubWebTransport(target: string | URL) {
+		dialed.update((jwts) => [...jwts, new URL(target).searchParams.get("jwt")]);
+		const pair = createMockTransportPair(ALPN_06);
+		served.push(pair.server);
+		const consume = new Moq.Origin.Producer();
+		const session = served.length;
+		void (async () => {
+			for await (const { kind, prefix } of consume.announced()) {
+				if (served.length !== session) break;
+				announced.update((paths) =>
+					kind === "present"
+						? [...paths, String(prefix)].sort()
+						: paths.filter((path) => path !== String(prefix)),
+				);
+			}
+		})();
+		announced.set([]);
+		void accept({ transport: pair.server, url: new URL(target), consume });
+		return pair.client;
+	};
+	const installed = stubGlobals({ WebTransport: stub });
+	return { dialed, announced, served, [Symbol.dispose]: () => installed[Symbol.dispose]() };
+}
+
+// The case #11957 asks for: one page-owned connection with renewing tokens behind several elements.
+test("a shared connection renews its credential across an expiry and outlives one element", async () => {
+	using clock = manual();
+	using server = relay();
+	const tokens = new Signal<readonly string[]>(["first"]);
+	const shared = new Moq.Connection({
+		url: new URL("https://relay.test/"),
+		versions: ["moq-lite-06"],
+		websocket: { enabled: false },
+		tokens,
+		backoff: { initial: Duration.millis(1), multiplier: 2, max: Duration.millis(1), timeout: null },
+	});
+	const a = new MoqPublish();
+	const b = new MoqPublish();
+	try {
+		a.name = Moq.Path.from("a.hang");
+		b.name = Moq.Path.from("b.hang");
+		for (const el of [a, b]) {
+			el.visible = "never";
+			// Announce without a source, so the relay sees each broadcast across the redial.
+			el.announce = "always";
+			el.connection = shared;
+			el.connectedCallback();
+		}
+		await clock.drive(waitFor(shared.status, (status) => status === "connected"));
+		expect(a.broadcast.in.origin.peek()).toBe(shared.origin.peek());
+		expect(b.broadcast.in.origin.peek()).toBe(shared.origin.peek());
+		await clock.drive(waitFor(server.announced, (paths) => paths.length === 2));
+		expect(server.announced.peek()).toEqual(["a.hang", "b.hang"]);
+
+		// The relay expires the admitted session; the page has already renewed its token.
+		tokens.set(["second"]);
+		server.served[0]?.close({ closeCode: SessionCode.Expired, reason: "expired" });
+		await clock.drive(waitFor(server.dialed, (jwts) => jwts.includes("second")));
+		await clock.drive(waitFor(shared.status, (status) => status === "connected"));
+		expect(shared.error.peek()).toBeUndefined();
+		expect(server.dialed.peek()).toEqual(["first", "second"]);
+		// The redialed session announces both broadcasts again.
+		await clock.drive(waitFor(server.announced, (paths) => paths.length === 2));
+		expect(server.announced.peek()).toEqual(["a.hang", "b.hang"]);
+
+		// One element leaving releases nothing the other still runs on.
+		a.close();
+		await clock.drive(yieldNow());
+		expect(shared.closed.peek()).toBeUndefined();
+		expect(shared.status.peek()).toBe("connected");
+		expect(b.broadcast.in.origin.peek()).toBe(shared.origin.peek());
+		expect(b.broadcast.in.enabled.peek()).toBe(true);
+		await clock.drive(waitFor(server.announced, (paths) => paths.length === 1));
+		expect(server.announced.peek()).toEqual(["b.hang"]);
+	} finally {
+		a.close();
+		b.close();
+		shared.close();
 	}
 });

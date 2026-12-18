@@ -340,6 +340,8 @@ export class Encoder {
 	// its last config until a new one resolves. Whether that config reads as enabled follows the
 	// current knobs alone, never how the gap began.
 	#held = false;
+	// Bumped by {@link discard} to rebuild the backlog and the codec pipeline.
+	readonly #audience = new Signal(0);
 
 	constructor(name: string, props?: EncoderProps) {
 		this.name = name;
@@ -515,6 +517,14 @@ export class Encoder {
 		effect.set(this.#out.error, effect.get(this.#current(effect).error));
 	}
 
+	/**
+	 * @internal Drop the retained audio and rebuild the codec pipeline, so nothing captured for one
+	 * audience reaches another, as when `<moq-publish>` swaps its connection.
+	 */
+	discard(): void {
+		this.#audience.update((generation) => generation + 1);
+	}
+
 	// Clear a latched failure, so the broadcast serves the rendition again under a fresh track name.
 	#rearm(): void {
 		const failure = (this.#slot.peek() ?? this.#local).error;
@@ -541,35 +551,40 @@ export class Encoder {
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
 
-		// A rename keeps the same raw input. Only losing the publication discards its backlog.
+		// Rebuilt by {@link discard}, so nothing captured for the previous audience drains into the next.
 		effect.run((effect) => {
-			effect.get(this.#slot);
-			const capture = effect.get(this.in.capture);
-			if (!capture || !effect.get(capture.out.frames)) return;
-			const format = effect.get(capture.out.format);
-			if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
-			const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
-			this.#pending = { format, frames: new Backlog(retention, format.sampleRate) };
-			effect.cleanup(() => {
-				this.#pending = undefined;
+			effect.get(this.#audience);
+
+			// A rename keeps the same raw input. Only losing the publication discards its backlog.
+			effect.run((effect) => {
+				effect.get(this.#slot);
+				const capture = effect.get(this.in.capture);
+				if (!capture || !effect.get(capture.out.frames)) return;
+				const format = effect.get(capture.out.format);
+				if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
+				const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+				this.#pending = { format, frames: new Backlog(retention, format.sampleRate) };
+				effect.cleanup(() => {
+					this.#pending = undefined;
+				});
 			});
-		});
 
-		// The pipeline outlives any one subscription: it is built as soon as capture runs and
-		// #encode reads the live producer per frame rather than subscribing to it. Rebuilding on a
-		// swap would close the AudioEncoder, which discards every chunk the codec still holds, and
-		// would restart the framer mid-frame, so the output fell permanently behind its input.
-		// It outlives a disable too, so the audio retained before it stays reachable.
-		effect.run((effect) => {
-			const resolved = effect.get(this.#config);
-			if (!resolved || effect.get(this.#out.error)) {
-				this.#slot.peek()?.discard();
-				return;
-			}
+			// The pipeline outlives any one subscription: it is built as soon as capture runs and
+			// #encode reads the live producer per frame rather than subscribing to it. Rebuilding on a
+			// swap would close the AudioEncoder, which discards every chunk the codec still holds, and
+			// would restart the framer mid-frame, so the output fell permanently behind its input.
+			// It outlives a disable too, so the audio retained before it stays reachable.
+			effect.run((effect) => {
+				const resolved = effect.get(this.#config);
+				if (!resolved || effect.get(this.#out.error)) {
+					this.#slot.peek()?.discard();
+					return;
+				}
 
-			// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
-			const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
-			this.#encode(maxAge, effect);
+				// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
+				const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+				this.#encode(maxAge, effect);
+			});
 		});
 
 		// Use the outgoing subscription's demand to prime a replacement. Committing

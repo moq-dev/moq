@@ -342,8 +342,9 @@ case "$action" in
         if [[ "$fail" -eq 0 && "$action" != lint ]] && wants '(moq-video|moq-audio)'; then
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
-        # moq-net without `async`, which every other build unifies back in.
-        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs no-async || fail=1; fi
+        # moq-net without `async`, which every other build unifies back in
+        # (rs/justfile keeps its `cargo doc` half behind CI_STRICT).
+        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
         if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR

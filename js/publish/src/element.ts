@@ -5,8 +5,9 @@
  *
  * @module
  */
+import { Enabled, follow } from "@moq/browser";
 import * as Moq from "@moq/net";
-import { Effect, type Getter, readonlys, Signal } from "@moq/signals";
+import { Derived, Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
 import * as Audio from "./audio/index.ts";
 import { Broadcast } from "./broadcast.ts";
@@ -140,31 +141,6 @@ function parseBackend(value: string | null): Preview.Backend {
 	throw invalidAttribute("backend", value, '"auto", "webgpu", or "2d"');
 }
 
-/**
- * The element's `connection.enabled`, which the page may also write. The page's writes set what it
- * wants and the element sets whether it can run (connected to a document, every attribute valid); it
- * reads as on only while both hold. Kept apart, a page's disable survives the element suspending and
- * resuming, whenever the page writes it: an explicit page choice wins.
- */
-class Enabled extends Signal<boolean> {
-	#wanted = true;
-	#running = false;
-
-	constructor() {
-		super(false);
-	}
-
-	override set(value: boolean, force?: true): void {
-		this.#wanted = value;
-		super.set(value && this.#running, force);
-	}
-
-	run(running: boolean): void {
-		this.#running = running;
-		super.set(this.#wanted && running);
-	}
-}
-
 /** The `<moq-publish>` element: captures a source and publishes it as a broadcast. */
 export default class MoqPublish extends HTMLElement {
 	/** The attributes the browser reports changes to. */
@@ -202,12 +178,12 @@ export default class MoqPublish extends HTMLElement {
 		},
 	};
 
-	/**
-	 * The relay connection, shared with every other element on the page pointing at the
-	 * same URL. The broadcast publishes into its `origin`, so a `<moq-watch>` on the same
-	 * page and URL resolves it locally with no round trip.
-	 */
-	readonly connection: Moq.Connection;
+	// The element's own connection, shared with every other element on the page pointing at the same URL.
+	readonly #internal: Moq.Connection;
+	// A page-owned connection lent via `connection`, which suspends the internal one.
+	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
+	/** @internal The connection in use, for the UI to follow a swap. */
+	readonly activeConnection: Getter<Moq.Connection>;
 	#capture: Video.Capture;
 	/** The broadcast being published. */
 	readonly broadcast: Broadcast;
@@ -269,7 +245,9 @@ export default class MoqPublish extends HTMLElement {
 	// The attributes holding a refused value, which suspend the element until corrected.
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and capture: `#update` gates it on the element's state, and the page may turn it off.
-	#enabled = new Enabled();
+	#gate = new Enabled();
+	// Whether to connect and capture, whichever connection is active.
+	#enabled = this.#gate.live;
 
 	// Whether to advertise the broadcast, driven by the `announce` mode.
 	#announcing = new Signal(false);
@@ -288,10 +266,16 @@ export default class MoqPublish extends HTMLElement {
 	constructor() {
 		super();
 
-		this.connection = new Moq.Connection({
-			enabled: this.#enabled,
+		this.#internal = new Moq.Connection({
+			enabled: this.#gate,
 		});
-		this.signals.cleanup(() => this.connection.close());
+		// Only the internal connection: a lent one belongs to the page.
+		this.signals.cleanup(() => this.#internal.close());
+		this.signals.cleanup(() => this.#gate.close());
+
+		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
+		this.activeConnection = active;
+		const allocator = follow(new Derived([active], (connection) => connection.allocator));
 
 		this.signals.run((effect) => {
 			const enabled = effect.get(this.#enabled);
@@ -320,7 +304,7 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => audioCapture.close());
 
 		this.broadcast = new Broadcast({
-			origin: this.connection.origin,
+			origin: follow(new Derived([active], (connection) => connection.origin)),
 			enabled: this.#enabled,
 			announce: this.#announcing,
 			name: this.#name,
@@ -328,8 +312,8 @@ export default class MoqPublish extends HTMLElement {
 			flip: this.#flip,
 			rotation: this.#capture.out.rotation,
 			stats: this.controls.stats,
-			probe: this.connection.probe,
-			sample: this.connection.sample,
+			probe: follow(new Derived([active], (connection) => connection.probe)),
+			sample: follow(new Derived([active], (connection) => connection.sample)),
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -338,7 +322,7 @@ export default class MoqPublish extends HTMLElement {
 			broadcast: this.broadcast,
 			capture: this.#capture,
 			enabled: this.#videoEnabled,
-			bandwidth: this.connection.allocator,
+			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.video.close());
 
@@ -347,9 +331,19 @@ export default class MoqPublish extends HTMLElement {
 			enabled: this.#enabled,
 			muted: this.controls.audio.muted,
 			capture: audioCapture,
-			bandwidth: this.connection.allocator,
+			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.audio.close());
+
+		// A swapped connection reaches a different audience, so drop audio captured for the previous
+		// one. Not on an origin change alone: a re-enabled connection may get a new origin, same audience.
+		let connected = active.peek();
+		this.signals.run((effect) => {
+			const connection = effect.get(active);
+			if (connection === connected) return;
+			connected = connection;
+			this.audio.discard();
+		});
 
 		Announce.run(this.signals, this.#announcing, {
 			mode: this.controls.announce,
@@ -372,8 +366,8 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.run(this.#runSource.bind(this));
 
 		this.signals.cleanup(() => this.#mirrors.clear());
-		this.#mirror("url", this.connection.url, (value) => value?.toString());
-		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("url", this.#internal.url, (value) => value?.toString());
+		this.#mirror("versions", this.#internal.versions, (value) => value?.join(","));
 		this.#mirror("name", this.#name, (value) => value.toString());
 		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
 		this.#mirror("visible", this.controls.video.visible, (value) => value);
@@ -584,7 +578,7 @@ export default class MoqPublish extends HTMLElement {
 	}
 
 	#update() {
-		this.#enabled.run(this.#root.peek() !== undefined && this.#invalid.peek().size === 0);
+		this.#gate.run(this.#root.peek() !== undefined && this.#invalid.peek().size === 0);
 	}
 
 	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
@@ -690,23 +684,43 @@ export default class MoqPublish extends HTMLElement {
 		throw new Error(`Invalid source: ${exhaustive}`);
 	}
 
-	/** The relay URL, mirrored by the `url` attribute. */
+	/**
+	 * The relay connection: the element's own, shared with every other element on the page pointing
+	 * at the same URL, or a page-owned one assigned here. The broadcast publishes into its `origin`,
+	 * so a `<moq-watch>` on the same connection resolves it locally with no round trip.
+	 *
+	 * Assigning a connection suspends the element's own and publishes over the assigned one, which
+	 * the element never dials, configures, or closes; assigning undefined resumes the element's own.
+	 */
+	get connection(): Moq.Connection {
+		return this.#borrowed.peek() ?? this.#internal;
+	}
+
+	set connection(value: Moq.Connection | undefined) {
+		// A closed element runs nothing, so it never observes a lent connection again.
+		if (this.#closed) return;
+		const borrowed = value === this.#internal ? undefined : value;
+		this.#borrowed.set(borrowed);
+		this.#gate.borrow(borrowed?.enabled);
+	}
+
+	/** The relay URL of the element's own connection, mirrored by the `url` attribute. */
 	get url(): URL | undefined {
-		return this.connection.url.peek();
+		return this.#internal.url.peek();
 	}
 
 	set url(value: string | URL | undefined) {
-		this.connection.url.set(parseUrl(value instanceof URL ? value.toString() : (value ?? null)));
+		this.#internal.url.set(parseUrl(value instanceof URL ? value.toString() : (value ?? null)));
 		this.#accept("url");
 	}
 
-	/** The protocol versions to offer, most preferred first; undefined offers the defaults. */
+	/** The protocol versions the element's own connection offers, most preferred first; undefined offers the defaults. */
 	get versions(): readonly string[] | undefined {
-		return this.connection.versions.peek();
+		return this.#internal.versions.peek();
 	}
 
 	set versions(value: readonly string[] | undefined) {
-		this.connection.versions.set(value === undefined ? undefined : Moq.Connection.checkVersions(value));
+		this.#internal.versions.set(value === undefined ? undefined : Moq.Connection.checkVersions(value));
 		this.#accept("versions");
 	}
 

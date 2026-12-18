@@ -49,6 +49,14 @@ suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
 Removing the element only suspends it, so a reattached element resumes; call
 `el.close()` to release its connection and media for good.
+To share a connection the page owns, such as one whose `tokens` renew across
+redials, assign it: `el.connection = new Moq.Connection({ url, tokens })`. The
+element then plays over it and suspends its own, never dialing, configuring, or
+closing the assigned one; `url` and `versions` keep configuring only the
+element's own. The assigned connection's `enabled` governs the element:
+disabling a shared connection suspends every element using it, and assigning an
+enabled one resumes the element. Assigning `undefined` resumes the element's own
+connection under its own `enabled`.
 The overlay adds play/pause, volume, fullscreen, a quality selector, a
 buffering indicator, and a stats panel.
 

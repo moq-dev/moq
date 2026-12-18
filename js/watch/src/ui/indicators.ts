@@ -62,13 +62,16 @@ export type Indicators = Getter<ReturnType<typeof indicators> | undefined>;
 
 type Viewer = Pick<Player, "video" | "audio" | "broadcast"> & {
 	connection: Pick<Connection, "status" | "url" | "error">;
+	/** The connection in use when it can be swapped, as `<moq-watch>`'s can; otherwise `connection`. */
+	activeConnection?: Getter<Pick<Connection, "status" | "url" | "error">>;
 	controls: Pick<Player["in"], "paused" | "delay">;
 };
 
 /** Follow the same player and connection signals in the custom element and headless playback. */
 export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
-		const { video, audio, broadcast, connection, controls } = player;
+		const { video, audio, broadcast, controls } = player;
+		const connection = player.activeConnection ? effect.get(player.activeConnection) : player.connection;
 		const { kind, source } = primary(effect, player);
 		// Startup can finish while disabled renditions are still being checked.
 		const codec = effect.get(source.out.error)

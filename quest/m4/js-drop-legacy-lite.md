@@ -28,4 +28,4 @@ Public API / Wire: breaking wire-compat removal of `moq-lite-01` through `moq-li
 
 ## Related
 
-- [@moq/net runs the Rust model in the browser](/quest/parked/rs2ts-js.md) - longer-term replacement of hand-written `@moq/net`
+- [Retire the JS protocol port on rust2-wasm](/quest/0.23/rust2-wasm/README.md) - longer-term replacement of hand-written `@moq/net`

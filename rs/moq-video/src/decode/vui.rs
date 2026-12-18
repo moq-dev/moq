@@ -114,7 +114,7 @@ fn h265(nal: &[u8]) -> Option<Option<Color>> {
 	if (nal.first()? >> 1) & 0x3f != 33 {
 		return None;
 	}
-	let Ok(sps) = kodecs_h265::Sps::parse(nal) else {
+	let Ok(sps) = kodecs_h265::Sps::parse(nal, usize::MAX) else {
 		return Some(None);
 	};
 	let visible = sps.visible_rectangle();

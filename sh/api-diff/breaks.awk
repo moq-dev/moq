@@ -22,7 +22,9 @@
 # one that adds union members to a parameter's type, unless it is an interface's, an
 # object type's, or an abstract one, whose implementers would receive them; like a
 # new class member, this accepts that `Parameters` widens and that a subclass override
-# with its own extra parameter may clash.
+# with its own extra parameter may clash. Likewise a `readonly` property replaced by a
+# getter of the same type reads as unchanged, so a new setter beside it only adds,
+# accepting that a subclass redeclaring the property as a field no longer compiles.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
@@ -144,12 +146,21 @@ function pair_extensions(   i, j, k, end, paired) {
         for (end = j; end <= n && substr(lines[end], 1, 1) == "+"; end++);
         for (k = i; k < j; k++)
             for (paired = j; paired < end; paired++)
-                if (substr(lines[paired], 1, 1) == "+" && extends(substr(lines[k], 2), substr(lines[paired], 2), widenable(k))) {
+                if (substr(lines[paired], 1, 1) == "+" && (extends(substr(lines[k], 2), substr(lines[paired], 2), widenable(k)) || accessor(substr(lines[k], 2), substr(lines[paired], 2)))) {
                     lines[k] = ""
                     lines[paired] = " " substr(lines[paired], 2)
                     break
                 }
     }
+}
+
+# Whether `new` is the `readonly` property `old` as a getter of the same type.
+function accessor(old, new,   expected) {
+    if (old !~ /^[[:space:]]*readonly[[:space:]]+[A-Za-z_$][A-Za-z0-9_$]*:[[:space:]]/) return 0
+    expected = old
+    sub(/readonly[[:space:]]+/, "get ", expected)
+    sub(/:/, "():", expected)
+    return new == expected
 }
 
 # Whether the removed line `k` may widen its parameters' unions: a function, or a concrete
