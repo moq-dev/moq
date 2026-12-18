@@ -156,6 +156,9 @@ struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
 
 	/// The CEA-608 captions in an H.264 or H.265 track's SEI.
 	captions: Option<Box<Captioned>>,
+
+	/// An unwrapped AV1 track's sequence header, restored to each sync sample without one.
+	av1: Option<super::av1::Av1>,
 }
 
 /// Where a track's samples are published.
@@ -548,7 +551,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// bounded: a `moov` or `moof` body larger than 2 MiB, or a text sample larger than the
 	/// transport's 32 MiB frame bound, is
 	/// refused before it is held. A fragment's final text sample with no duration is held until
-	/// its track's next fragment ends it, so it is refused above 128 KiB. A `moof` declaring more than 131,072 samples, or more than its
+	/// its track's next fragment ends it, so it is refused above 128 KiB. An unwrapped AV1 sync
+	/// sample holds back at most its first 64 KiB to find where its sequence header goes; one whose
+	/// leading OBUs run longer publishes as it came. A `moof` declaring more than 131,072 samples, or more than its
 	/// size accepts, is refused before they are planned, and a `moov` declaring more than 256
 	/// tracks before any is created.
 	///
@@ -761,6 +766,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				Kind::Video => Captioned::new(trak, &self.catalog),
 				_ => None,
 			};
+			// A passthrough fragment keeps its init segment's av1C, which the decoder reads.
+			let av1 = match (&output, super::config::sample_entry(trak)?) {
+				(Output::Video(_), mp4_atom::Codec::Av01(av01)) => Some(super::av1::Av1::new(&av01.av1c.config_obus)),
+				_ => None,
+			};
 
 			self.tracks.insert(
 				track_id,
@@ -777,6 +787,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					span: None,
 					output,
 					captions,
+					av1,
 				},
 			);
 		}
@@ -1146,6 +1157,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				run,
 				placement,
 				fragment,
+				lead: BytesMut::new(),
 				writer: None,
 			});
 		}
@@ -1206,17 +1218,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							}
 						}
 						output => {
+							let mut bytes = &data[..count];
 							if pending.writer.is_none() {
-								if *sample_index == 0 {
-									pending.placement.new_segment = track.segment != Some(self.segment);
-								}
-								let (sample, opened) = open_sample(output, pending, *sample_index, track.timescale)?;
-								pending.writer = Some(sample);
-								if opened {
-									track.segment = Some(self.segment);
+								let sample = &pending.run.samples[*sample_index];
+								let staged = match &mut track.av1 {
+									Some(av1) if sample.sync => {
+										av1.stage(&mut pending.lead, &mut bytes, sample.range.len())
+									}
+									_ => Some(super::av1::Staged {
+										lead: Bytes::new(),
+										header: None,
+									}),
+								};
+								// An AV1 sync sample opens once its leading OBUs have arrived.
+								if let Some(staged) = staged {
+									open_staged(
+										output,
+										&mut track.segment,
+										track.timescale,
+										pending,
+										*sample_index,
+										self.segment,
+										&staged,
+									)?;
 								}
 							}
-							pending.writer.as_mut().expect("opened writer").write(&data[..count])?;
+							if let Some(writer) = &mut pending.writer {
+								writer.write(bytes)?;
+							}
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
@@ -1305,6 +1334,8 @@ struct PendingTrack {
 	run: Run,
 	placement: Placement,
 	fragment: Option<PendingFragment>,
+	/// The leading bytes of an AV1 sync sample, held until they show where its header goes.
+	lead: BytesMut,
 	writer: Option<Streamed>,
 }
 
@@ -1775,12 +1806,43 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 }
 
+/// Open `pending`'s sample `index`, writing the bytes staging held back and any header it restores,
+/// and record that the track has published into `segment`.
+fn open_staged<E: crate::catalog::hang::CatalogExt>(
+	output: &mut Output<E>,
+	published: &mut Option<u64>,
+	timescale: moq_net::Timescale,
+	pending: &mut PendingTrack,
+	index: usize,
+	segment: u64,
+	staged: &super::av1::Staged,
+) -> Result<()> {
+	if index == 0 {
+		pending.placement.new_segment = *published != Some(segment);
+	}
+	let (mut writer, opened) = open_sample(output, pending, index, timescale, staged.added())?;
+	match &staged.header {
+		Some((at, header)) => {
+			writer.write(&staged.lead[..*at])?;
+			writer.write(header)?;
+			writer.write(&staged.lead[*at..])?;
+		}
+		None => writer.write(&staged.lead)?,
+	}
+	pending.writer = Some(writer);
+	if opened {
+		*published = Some(segment);
+	}
+	Ok(())
+}
+
 /// Open one sample's frame without retaining its payload in the importer.
 fn open_sample<E: crate::catalog::hang::CatalogExt>(
 	output: &mut Output<E>,
 	pending: &PendingTrack,
 	index: usize,
 	timescale: moq_net::Timescale,
+	added: usize,
 ) -> Result<(Streamed, bool)> {
 	let kind = if matches!(output, Output::Video(_)) {
 		Kind::Video
@@ -1814,7 +1876,8 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 			payload: bytes::Bytes::new(),
 			keyframe,
 		};
-		let streamed = producer.open(frame, sample.range.len())?;
+		// A restored sequence header lengthens the sample.
+		let streamed = producer.open(frame, sample.range.len() + added)?;
 		Ok((streamed, keyframe))
 	}, _ => unreachable!("passthrough tracks write whole fragments"))
 }
@@ -1843,6 +1906,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					.flat_map(|traf| &traf.trun)
 					.any(|run| !run.samples.is_empty())
 			}) {
+			// A sync sample still held to read its AV1 lead opens with the bytes that arrived, as
+			// it would have without the hold, so the group before it closes whole. The input's
+			// truncation is the error to report either way.
+			if let Err(err) = self.open_held() {
+				tracing::warn!(%err, "could not open the AV1 sample held when input ended");
+			}
 			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
 		self.buffer = BytesMut::new();
@@ -1874,6 +1943,39 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(Finished { _import: self, failed })
 	}
 
+	/// Open the sample whose leading bytes staging holds, if input stopped inside one.
+	fn open_held(&mut self) -> Result<()> {
+		let Some(Body::Media(mdat)) = &mut self.body else {
+			return Ok(());
+		};
+		let Some(Chunk {
+			output: ChunkOutput::Media { track: index, sample },
+			..
+		}) = mdat.chunks.front()
+		else {
+			return Ok(());
+		};
+		let (index, sample) = (*index, *sample);
+		let pending = &mut mdat.tracks[index];
+		if pending.writer.is_some() || pending.lead.is_empty() {
+			return Ok(());
+		}
+		let track = self.tracks.get_mut(&pending.id).expect("planned media track");
+		let staged = super::av1::Staged {
+			lead: pending.lead.split().freeze(),
+			header: None,
+		};
+		open_staged(
+			&mut track.output,
+			&mut track.segment,
+			track.timescale,
+			pending,
+			sample,
+			self.segment,
+			&staged,
+		)
+	}
+
 	/// Close the current group on every track, keying the groups after it at their own times: for
 	/// a source that lost what came between and can't name where it resumes until it reads it,
 	/// such as an HLS reader that fell behind its playlist. Video resumes at its next sync sample,
@@ -1903,6 +2005,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// The next group opens on a sync sample, so video drops the samples before one.
 			if track.kind == Kind::Video {
 				track.orphaned = true;
+			}
+			// What the gap carried is unknown, a new sequence header included, so restoration falls
+			// back to the av1C's until a sample carries one.
+			if let Some(av1) = &mut track.av1 {
+				av1.reset();
 			}
 			media!(&mut track.output, producer => producer.cut(None)?, passthrough => passthrough.rejoin()?);
 		}
@@ -2022,6 +2129,11 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
 	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
+		// As in `finish`, a sync sample held for its AV1 lead opens first, so the group before it
+		// closes whole even when the publisher drops the import after a read error.
+		if let Err(err) = self.open_held() {
+			tracing::debug!(%err, "could not open the AV1 sample held when the import dropped");
+		}
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort(&mut self.tracks);
 		}

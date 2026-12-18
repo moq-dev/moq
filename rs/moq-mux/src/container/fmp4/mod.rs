@@ -6,6 +6,7 @@
 //! container; [`Import`] parses external fMP4 streams and [`Export`]
 //! produces them.
 
+mod av1;
 pub(crate) mod config;
 pub(crate) mod edit;
 mod export;
