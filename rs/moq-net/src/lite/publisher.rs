@@ -4379,6 +4379,9 @@ struct GroupOutcomes {
 	/// Lite-07: the starts strictly inside a whole group's span whose GROUP_END a reset may
 	/// have cut after its header arrived, which the control stream names again.
 	cut: Mutex<Vec<Range<u64>>>,
+	/// Lite-07: the groups whose stream, still accounting for the group, failed before any
+	/// GROUP_END told the starts inside its span, by key, each with where it ends once known.
+	unended: Mutex<Vec<(u64, group::EndWatch)>>,
 	/// Lite-07: the frame each group a range ends partway through stops before, by group
 	/// ([`Frames::stops`]), which a group already streaming follows as an update moves it.
 	stops: kio::Producer<Vec<(u64, u64)>>,
@@ -4719,6 +4722,9 @@ struct TrackRun {
 	/// Before lite-07: the keys [`Self::name_owed`] has walked, untold or not, contiguous.
 	scanned: Range<u64>,
 	end_sent: bool,
+	/// Lite-07: the groups whose stream failed before its GROUP_END, still open when it did, by
+	/// key, until they end; see [`Self::skip_unended`].
+	unended: Vec<(u64, group::EndWatch)>,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
 	bounded: bool,
@@ -4991,6 +4997,7 @@ impl TrackRun {
 			first_start: None,
 			scanned: 0..0,
 			end_sent: false,
+			unended: Vec::new(),
 			opening: None,
 			cursor: Cursor::default(),
 			gave_way: false,
@@ -5770,6 +5777,9 @@ impl TrackRun {
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
+		if self.skip_unended(writer, waiter)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		// One per step, each once the last one flushed: a start lowered over a long history owes a
 		// drop per run, which the subscriber's credit paces rather than a backlog buffered at once.
 		if let Some(range) = self.history.pop_front() {
@@ -5841,6 +5851,9 @@ impl TrackRun {
 			self.recover(Vec::new());
 		}
 		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
+		if self.skip_spanned(writer)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		if self.report_started(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
@@ -6262,6 +6275,64 @@ impl TrackRun {
 		Ok(taken)
 	}
 
+	/// Lite-07: skip the starts inside the span of each group whose stream failed before its
+	/// GROUP_END but still accounts for it, once the group finishes whole: no other group starts
+	/// inside its span, and the cache's hole walk passes over it, so nothing else would name them.
+	/// Only the starts nothing named yet. Returns whether any was buffered.
+	fn skip_unended(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		waiter: &kio::Waiter,
+	) -> Result<bool, Error> {
+		self.unended.append(&mut self.ctx.outcomes.unended.lock().unwrap());
+		let mut skipped = false;
+		let mut i = 0;
+		while let Some((key, watch)) = self.unended.get(i) {
+			let Poll::Ready(end) = watch.poll_end(waiter) else {
+				i += 1;
+				continue;
+			};
+			let key = *key;
+			self.unended.swap_remove(i);
+			if let Some(end) = end
+				&& key + 1 < end
+			{
+				skipped |= self.drop_range(key + 1..end, &Hole::Skip, writer)?;
+			}
+		}
+		Ok(skipped)
+	}
+
+	/// Lite-07: skip the starts a range placed at a position names strictly inside the span of a
+	/// group held whole that no range covers. No GROUP_END on this subscription tells them, and
+	/// the cache's hole walk passes over the span, so nothing else would: the range's
+	/// SUBSCRIBE_START, and a one-shot SUBSCRIBE's close, would wait for the track to end.
+	/// Returns whether any was buffered.
+	fn skip_spanned(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+	) -> Result<bool, Error> {
+		if !self.answer.emits_range() || self.requested.placed.is_empty() {
+			return Ok(false);
+		}
+		let placed: Vec<(u64, Option<u64>)> = (self.requested.placed.iter())
+			.map(|(id, &at)| (at, self.requested.ranges.get(id).and_then(|range| range.end)))
+			.collect();
+		let mut skipped = false;
+		for (at, last) in placed {
+			let Some(span) = self.track.whole_around(at) else {
+				continue;
+			};
+			// A range covering the group tells these starts with its GROUP_END.
+			if !self.track.runs_in_range(span.start, span.start + 1).is_empty() {
+				continue;
+			}
+			let end = last.map_or(span.end, |last| span.end.min(last.saturating_add(1)));
+			skipped |= self.drop_range(at..end, &Hole::Skip, writer)?;
+		}
+		Ok(skipped)
+	}
+
 	/// Record `groups` as served, for [`Self::drop_unserved`]: a group's own start, or the
 	/// span a whole group's GROUP_END accounted for.
 	fn mark_served(&mut self, groups: Range<u64>) {
@@ -6417,17 +6488,6 @@ impl TrackRun {
 			.ranges()
 			.and_then(|ranges| ranges.earliest)
 			.map_or(start, |first| start.min(first));
-		// A Position start can land inside a proven whole group's span. The cache's
-		// hole walk deliberately skips that span, but this bounded reader still needs
-		// an explicit verdict for the inner starts when the group is outside its feed.
-		let positions: Vec<u64> = self.positions.values().map(|&(group, _)| group).collect();
-		for group in positions {
-			let inner = group.saturating_add(1);
-			let end = self.track.span_end(inner).min(end);
-			if inner < end {
-				dropped |= self.drop_range(inner..end, &Hole::Skip, writer)?;
-			}
-		}
 		for run in self.track.runs_in_range(start, end) {
 			dropped |= self.drop_range(run, &hole, writer)?;
 		}
@@ -8077,6 +8137,13 @@ impl GroupServe {
 						}
 						Err(err) => {
 							self.settle_reset(&mut writer, ended);
+							// Failed before any GROUP_END told the starts inside the group's span,
+							// which are named once it ends, watched without holding the group. A FIN
+							// without one ends the stream short of the group on purpose.
+							if ended.is_none() && matches!(self.state, GroupState::Accounted) {
+								let watch = self.group.end_watch();
+								self.ctx.outcomes.unended.lock().unwrap().push((self.key, watch));
+							}
 							writer.abort(&err);
 							return Poll::Ready(Err(err));
 						}

@@ -1810,6 +1810,16 @@ impl Subscriber {
 		}
 	}
 
+	/// The span of the group the track holds whole that holds `key` strictly past its start, which
+	/// no other group starts inside: `None` when no such group is held.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn whole_around(&self, key: u64) -> Option<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().whole_around(key),
+			Inner::Resume(resume, _) => resume.whole_around(key),
+		}
+	}
+
 	/// The freshness bound the track holds this reader to, whatever budget it asks: `None`
 	/// when unlimited. A run stale under it stays stale under any wider budget.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

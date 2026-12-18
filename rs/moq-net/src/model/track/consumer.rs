@@ -978,6 +978,14 @@ impl Consumer {
 			.unwrap_or(end)
 	}
 
+	/// The span of the whole group holding `key` past its start; see [`Subscriber::whole_around`].
+	pub(in super::super) fn whole_around(&self, key: u64) -> Option<ops::Range<u64>> {
+		if let Some(serving) = self.serving() {
+			return serving.whole_around(key);
+		}
+		self.with_state(|state| state.and_then(|state| state.read().whole_around(key)))
+	}
+
 	/// When the latest group cached at `keys` landed; see [`Subscriber::landed`].
 	pub(in super::super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		if let Some(serving) = self.serving() {

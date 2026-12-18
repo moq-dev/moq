@@ -329,6 +329,13 @@ interface RunGroup {
 	cut?: (start: bigint, end: bigint) => void;
 
 	/**
+	 * Lite-07: called when a reset before any GROUP_END accounts for the group, once the group
+	 * finishes whole, with the starts inside its span: no stream told them, so the ones nothing
+	 * named yet are skipped.
+	 */
+	unended?: (start: bigint, end: bigint) => void;
+
+	/**
 	 * Lite-07: called as the stream resets, before waiting on whether the reset accounts for the
 	 * group, so a failure names the budget it had then rather than one an update widened meanwhile.
 	 */
@@ -2519,6 +2526,9 @@ export class Publisher {
 		// Lite-07: the starts inside whole groups' spans whose GROUP_END a reset may have cut, to name
 		// again as a skip. Mirrors the Rust `GroupOutcomes::cut`.
 		const pendingCuts: Run[] = [];
+		// Lite-07: the starts inside whole groups' spans whose stream reset before any GROUP_END told
+		// them, to skip unless named already. Mirrors the Rust `GroupOutcomes::unended`.
+		const pendingUnended: Run[] = [];
 
 		// Cancels groups still queued for a stream slot. Only the subscriber leaving counts:
 		// a track that ran out of groups still has to flush the ones already queued, and the
@@ -2544,6 +2554,13 @@ export class Publisher {
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
 					if (!(await sendHole(start, end, skipHole()))) return false;
+				}
+				// The cache's hole walk passes over a whole group's span, so nothing else would name these.
+				for (const { start, end } of pendingUnended.splice(0)) {
+					for (const gap of record?.untold(start, end) ?? []) {
+						record?.tell(gap.start, gap.end);
+						if (!(await sendHole(gap.start, gap.end, skipHole()))) return false;
+					}
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole } of pendingDrops.splice(0)) {
@@ -2793,6 +2810,7 @@ export class Publisher {
 							groups.size === 0 &&
 							pendingDrops.length === 0 &&
 							pendingCuts.length === 0 &&
+							pendingUnended.length === 0 &&
 							record
 						) {
 							const end = hooks.servingEnd(track);
@@ -2824,6 +2842,7 @@ export class Publisher {
 							groups.size === 0 &&
 							pendingDrops.length === 0 &&
 							pendingCuts.length === 0 &&
+							pendingUnended.length === 0 &&
 							record
 						) {
 							const end = hooks.servingEnd(track);
@@ -2873,14 +2892,6 @@ export class Publisher {
 							for (const run of hooks.servingRuns(track, min(from, earliest ?? from), boundary())) {
 								if (!(await drop(run.start, run.end, unserved))) return false;
 							}
-							// A Position start can land inside a proven whole group's span. The
-							// cache hole walk skips that span, so name its inner starts explicitly
-							// when the bounded reader did not receive the group.
-							for (const group of bounds.starts.keys()) {
-								const inner = group + 1n;
-								const to = min(reach(inner), boundary());
-								if (inner < to && !(await drop(inner, to, skipHole()))) return false;
-							}
 						}
 						if (!endSent) {
 							if (!(await sendEnd())) return false;
@@ -2889,7 +2900,7 @@ export class Publisher {
 						const drain = keepsSubscribeOpen(this.version) ? await drainedOrControl() : await drained();
 						if (drain === undefined) continue;
 						if (!drain) return false;
-						if (pendingDrops.length > 0 || pendingCuts.length > 0) continue;
+						if (pendingDrops.length > 0 || pendingCuts.length > 0 || pendingUnended.length > 0) continue;
 						// Lite-07 keeps the stream open past SUBSCRIBE_END until the subscriber FINs
 						// (unless the subscriber already FIN'd a bounded SUBSCRIBE).
 						if (keepsSubscribeOpen(this.version) && !peerFin) {
@@ -2975,6 +2986,10 @@ export class Publisher {
 						if (answer.kind === "unresolved" || answer.kind === "withheld")
 							holdMaxAge(requested.narrowest());
 						pendingCuts.push({ start, end });
+						drops.update((revision) => revision + 1);
+					},
+					unended: (start, end) => {
+						pendingUnended.push({ start, end });
 						drops.update((revision) => revision + 1);
 					},
 					resetting: () => {
@@ -3485,6 +3500,8 @@ export class Publisher {
 		let held = false;
 		// Lite-07: the end of the span a buffered GROUP_END accounted for.
 		let spanEnd: bigint | undefined;
+		// The stream FINs now: one without GROUP_END ends short of the group on purpose.
+		let closing = false;
 		// Everything past this point runs inside the cleanup scope, so a failure never leaves
 		// a finished group's stream being ranked.
 		try {
@@ -3616,6 +3633,7 @@ export class Publisher {
 				spanEnd = end;
 				await write(() => stream.write(groupEnd(stream.version, end, prevTs)));
 			}
+			closing = true;
 			stream.close();
 			group.close();
 			// Free stale bytes from the send window unless only the FIN remains. A reset
@@ -3630,14 +3648,26 @@ export class Publisher {
 			const e = servedError(error(err));
 			options.resetting?.();
 			stream.reset(e);
-			hooks.releaseGroupReader(group, e);
-			if (hasReliableReset(this.version) && (await accounts(stream, held))) {
-				// The reset may cut the GROUP_END, so the starts it accounted for are named again.
-				const end = spanEnd ?? group.end;
-				if (end !== undefined && end > group.start + 1n) options.cut?.(group.start + 1n, end);
-				return undefined;
+			// Failed before any GROUP_END told the starts inside the group's span, which are named once
+			// it ends. The reader watches for that end without reading or keeping the group wanted, since
+			// releasing it forgets the end. A FIN without one ends the stream short of the group on purpose.
+			const unended = hasGroupEnd(this.version) && spanEnd === undefined && !closing;
+			if (unended) hooks.groupReads(group, false);
+			else hooks.releaseGroupReader(group, e);
+			if (!hasReliableReset(this.version) || !(await accounts(stream, held))) {
+				if (unended) hooks.releaseGroupReader(group, e);
+				return e;
 			}
-			return e;
+			if (unended) {
+				await race([hooks.groupFinished(group), options.unsubscribed]);
+				const end = group.end;
+				hooks.releaseGroupReader(group, e);
+				if (end !== undefined && end > group.start + 1n) options.unended?.(group.start + 1n, end);
+			} else if (spanEnd !== undefined && spanEnd > group.start + 1n) {
+				// The reset may cut the GROUP_END, so the starts it accounted for are named again.
+				options.cut?.(group.start + 1n, spanEnd);
+			}
+			return undefined;
 		} finally {
 			priority.remove(stream);
 		}

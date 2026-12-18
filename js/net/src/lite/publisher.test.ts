@@ -2352,6 +2352,32 @@ test.each([
 	}
 });
 
+// Lite-07: a stream reset after its header but before its GROUP_END still accounts for its group, but
+// tells none of the starts inside its span: once the group finishes whole, they are skipped while the
+// track is live, and once only. Mirrors the Rust `lite07_a_reset_before_the_group_end_skips_its_span`.
+test("lite-07 a reset before the GROUP_END skips the span once the group ends", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
+	try {
+		// Left open, so the span is unknown when the stop ends its stream.
+		const group = hooks.createEmpty(sub.track, 0n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+		expect(await sub.stopAfterHeader(StreamCode.Cancel)).toBe(0n);
+		await flush();
+		expect(sub.reliable.resets).toHaveLength(1);
+		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
+		group.finishAt(3n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			skip: { start: 1n, end: 3n },
+		});
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToEnd(sub.client.reader)).toEqual([]);
+	} finally {
+		await sub.close();
+	}
+});
+
 // A lite-07 stream whose group expires mid-frame resets with OLD at once rather than wait for the
 // frame, as the Rust `GroupServe` does.
 test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
@@ -6497,6 +6523,16 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		const missResponses = await oneShot(1n, { absolute: 500n, frame: 0 }, { absolute: 501n, frame: 0 });
 		// No group starts there: a key inside a whole group's span is skipped.
 		expect(missResponses.some((r) => "skip" in r)).toBe(true);
+		// So is one there partway through, or at the span's first inner start: the skip names the
+		// starts asked, whatever frame the Position names. Mirrors the Rust
+		// `lite07_a_bounded_position_inside_a_span_settles_live`.
+		for (const [id, at, frame] of [
+			[8n, 500n, 2],
+			[9n, 1n, 0],
+		] as const) {
+			const inside = await oneShot(id, { absolute: at, frame }, { absolute: 501n, frame: 0 });
+			expect(inside.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", at, 501n]]);
+		}
 
 		// 3) Frame slice [Position(0, 1), Position(0, 3)) delivers f1, f2 and closes with bare FIN (NO GROUP_END).
 		const sliceGroup = readGroup();
