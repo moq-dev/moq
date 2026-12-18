@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build and package a workspace binary for release.
-# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH] [--bare]
+# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH]
 #   [--target TARGET] [--version VERSION] [--output DIR]
 #
 # --bin overrides the binary/command name when it differs from the crate (e.g.
@@ -12,8 +12,7 @@ set -euo pipefail
 # --binary supplies an existing build. Produces
 # <output>/<crate>-v<version>-<target>.tar.gz, named after the release tag so
 # a URL rewritten from one tag to the next still resolves; the layout matches
-# the Homebrew tap templates in .github/homebrew/Formula/. With --bare, also
-# produces an extensionless executable beside the archive.
+# the Homebrew tap templates in .github/homebrew/Formula/.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RS_DIR="$(cd "$SCRIPT_DIR/../../rs" && pwd)"
@@ -22,7 +21,6 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 CRATE=""
 BIN=""
 BINARY=""
-BARE=false
 TARGET=""
 VERSION=""
 OUTPUT_DIR="dist"
@@ -44,12 +42,8 @@ while [[ $# -gt 0 ]]; do
             esac
             shift 2
             ;;
-        --bare)
-            BARE=true
-            shift
-            ;;
         -h | --help)
-            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--bare] [--target TARGET] [--version VERSION] [--output DIR]"
+            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--target TARGET] [--version VERSION] [--output DIR]"
             exit 0
             ;;
         *)
@@ -160,20 +154,9 @@ if [[ "$CRATE" == moq-cli ]]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
-if [[ "$BARE" == true ]]; then
-    BARE_FILE="$OUTPUT_DIR/$NAME"
-    if [[ -d "$BARE_FILE" ]]; then
-        echo "Error: bare output path is a directory: $BARE_FILE" >&2
-        exit 1
-    fi
-    cp "$PACKAGE_DIR/bin/$BIN" "$BARE_FILE"
-fi
 
 ARCHIVE="$OUTPUT_DIR/$NAME.tar.gz"
 tar -C "$BUILD_TMP" -czvf "$ARCHIVE" "$NAME"
 
 echo ""
-if [[ "$BARE" == true ]]; then
-    echo "Created: $BARE_FILE"
-fi
 echo "Created: $ARCHIVE"

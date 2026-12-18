@@ -23,7 +23,7 @@ ARTIFACTS = [
     "swift-ffi-package",
 ]
 # What a consumer downloads: archives, packages and the Go module's staticlibs.
-# Bare binaries, .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
+# .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
 SHIPPING = (".tar.gz", ".zip", ".whl", ".aar", ".jar", ".a", ".lib")
 # moq-ffi's shared library for every target, deflated as the jar, AAR and wheel store it, so
 # one target's growth shows apart from the package that bundles several.
