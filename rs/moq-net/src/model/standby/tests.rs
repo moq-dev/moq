@@ -77,6 +77,37 @@ fn an_owed_frame_lags_after_the_budget() {
 	assert_eq!(fixture.at(10_000), Poll::Pending, "a lag is reported once");
 }
 
+/// The last metadata report can arrive after the faster route dropped the group.
+#[test]
+fn a_gap_between_stale_and_new_reports_keeps_the_stall() {
+	let mut fixture = Fixture::new(4);
+	fixture.alternate.write(0);
+	assert_eq!(fixture.at(0), Poll::Pending);
+	fixture.copy.track.give_up(0..1, Hole::stale(Duration::ZERO));
+	fixture.alternate.write(0);
+	assert_eq!(fixture.at(1_000), Poll::Pending);
+	fixture.alternate.finish(0);
+	fixture.alternate.write(1);
+	assert_eq!(fixture.at(1_040), Poll::Pending);
+	assert_eq!(fixture.at(1_999), Poll::Pending);
+	assert_eq!(fixture.at(2_000), Poll::Ready(Verdict::Lagged));
+}
+
+/// Silence after a stale drop cannot cause a move or age an unrelated later report.
+#[test]
+fn a_full_budget_without_debt_ends_the_stall() {
+	let mut fixture = Fixture::new(4);
+	fixture.alternate.write(0);
+	assert_eq!(fixture.at(0), Poll::Pending);
+	fixture.copy.track.give_up(0..1, Hole::stale(Duration::ZERO));
+	assert_eq!(fixture.at(1_000), Poll::Pending);
+	assert_eq!(fixture.at(2_000), Poll::Pending);
+	fixture.alternate.write(1);
+	assert_eq!(fixture.at(3_000), Poll::Pending);
+	assert_eq!(fixture.at(4_999), Poll::Pending);
+	assert_eq!(fixture.at(5_000), Poll::Ready(Verdict::Lagged));
+}
+
 /// A copy that delivers what the alternate reports, before or after it, never lags.
 #[test]
 fn a_copy_keeping_up_never_lags() {
