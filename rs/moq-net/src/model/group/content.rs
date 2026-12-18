@@ -1,5 +1,6 @@
 //! Weak indexed identity; delivery records and streaming readers own the bytes.
 use super::*;
+use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
 use std::hash::Hash;
 use std::sync::atomic::AtomicU64;
@@ -87,7 +88,7 @@ impl Content {
 		transferred: Option<cache::Extra>,
 	) -> Result<frame::Shared> {
 		let Spec { key, size, inflated } = spec;
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = self.state.lock();
 		if let Some(row) = state.get(&key) {
 			if let Some(shared) = row.content.upgrade() {
 				let matches = shared.size() as u64 == size && row.inflated == inflated;
@@ -152,7 +153,7 @@ impl Content {
 		self.frame_charge
 			.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
 			.expect("canonical frame charge underflow");
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = self.state.lock();
 		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
 		}
@@ -160,7 +161,7 @@ impl Content {
 
 	pub(super) fn attach(&self, charge: &cache::Charge) -> Option<Arc<Plain>> {
 		self.siblings.update(charge);
-		let mut plain = self.plain.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut plain = self.plain.lock();
 		self.views.fetch_add(1, Ordering::Relaxed);
 		if plain.as_ref().is_some_and(|plain| plain.lock().released.is_some()) {
 			*plain = Some(Arc::new(Plain::new(charge.extra())));
@@ -169,7 +170,7 @@ impl Content {
 	}
 
 	pub(super) fn detach(&self, err: Error) {
-		let plain = self.plain.lock().unwrap_or_else(PoisonError::into_inner);
+		let plain = self.plain.lock();
 		if self.views.fetch_sub(1, Ordering::AcqRel) == 1
 			&& let Some(plain) = plain.as_ref()
 		{
@@ -181,7 +182,6 @@ impl Content {
 	fn frames(&self) -> Vec<frame::Shared> {
 		self.state
 			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
 			.values()
 			.filter_map(|row| row.content.upgrade())
 			.collect()
@@ -200,25 +200,20 @@ impl Content {
 
 	pub(super) fn size(&self) -> u64 {
 		self.bill.size()
-			+ self
-				.plain
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.as_ref()
-				.map_or(0, |plain| plain.bill.size())
+			+ self.plain.lock().as_ref().map_or(0, |plain| plain.bill.size())
 			+ self.frame_charge.load(Ordering::Relaxed)
 	}
 }
 
 impl Drop for Content {
 	fn drop(&mut self) {
-		if let Some(plain) = self.plain.get_mut().unwrap_or_else(PoisonError::into_inner)
+		if let Some(plain) = self.plain.get_mut()
 			&& plain.lock().released.is_none()
 		{
 			plain.release(Error::Dropped);
 		}
-		if let Some((index, key)) = self.index.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
-			let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some((index, key)) = self.index.get_mut().take() {
+			let mut state = index.state.lock();
 			if state.get(&key).is_some_and(|owner| std::ptr::eq(owner.as_ptr(), self)) {
 				remove(&mut state, &key, index.bill.get().expect("registered index is billed"));
 			}
@@ -239,22 +234,22 @@ struct Index {
 
 impl Contents {
 	pub(in crate::model) fn get(&self, key: u64) -> Option<Arc<Content>> {
-		let index = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade()?;
-		let state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let index = self.0.lock().upgrade()?;
+		let state = index.state.lock();
 		state.get(&key).and_then(Weak::upgrade)
 	}
 
 	pub(in crate::model) fn remove(&self, key: u64) {
-		let Some(index) = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else {
+		let Some(index) = self.0.lock().upgrade() else {
 			return;
 		};
-		let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = index.state.lock();
 		remove(&mut state, &key, index.bill.get().expect("registered index is billed"));
 	}
 
 	pub(in crate::model) fn insert(&self, key: u64, content: &Arc<Content>, charge: &cache::Charge) {
 		let index = {
-			let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+			let mut current = self.0.lock();
 			match current.upgrade() {
 				Some(index) => index,
 				None => {
@@ -264,7 +259,7 @@ impl Contents {
 				}
 			}
 		};
-		let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = index.state.lock();
 		let bill = index.bill.get_or_init(|| {
 			let bill = charge.extra();
 			bill.add((2 * size_of::<usize>() + size_of::<Index>()) as u64);
@@ -272,7 +267,7 @@ impl Contents {
 		});
 		insert(&mut state, key, Arc::downgrade(content), bill);
 		drop(state);
-		*content.index.lock().unwrap_or_else(PoisonError::into_inner) = Some((index, key));
+		*content.index.lock() = Some((index, key));
 	}
 }
 
