@@ -264,6 +264,8 @@ enum Next {
 /// A packet the decoder was handed and has not readied output for.
 #[derive(Clone)]
 struct Held {
+	/// The last concealed packet before residual silence.
+	fade: bool,
 	timestamp: moq_net::Timestamp,
 	/// The group it arrived in, or `None` for a concealed loss.
 	group: Option<u64>,
@@ -606,6 +608,7 @@ impl Consumer {
 					// carries no media.
 					let track_start = first && self.track.is_skipped(0..group);
 					let held = Held {
+						fade: false,
 						timestamp: frame.timestamp,
 						group: Some(group),
 						track_start,
@@ -912,6 +915,7 @@ impl Consumer {
 		let mut concealed = 0;
 		while concealed < packets {
 			let held = Held {
+				fade: concealed + 1 == packets && discontinuous(advance(start, packets * samples, rate)?, resume)?,
 				timestamp: advance(start, concealed * samples, rate)?,
 				group: None,
 				track_start: false,
@@ -953,6 +957,17 @@ impl Consumer {
 		self.delay_trimmed += trimmed;
 		let activity = decoded.activity;
 		let mut decoded = decoded.samples;
+		if packet.fade {
+			// Before resampling, while the end of the concealed packet is still known.
+			let channels = self.decoder.layout().channels() as usize;
+			let fade = (rate as usize / 500).min(decoded.len() / channels);
+			for (i, frame) in decoded.rchunks_exact_mut(channels).take(fade).enumerate() {
+				let gain = i as f32 / fade as f32;
+				for sample in frame {
+					*sample *= gain * gain * (3.0 - 2.0 * gain);
+				}
+			}
+		}
 		// The packet's duration as the codec states it, never read off the
 		// timestamps: those carry every tune-in and hole along with the spacing.
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
@@ -2877,10 +2892,10 @@ mod tests {
 		assert_eq!(stamps, [0, 20_000]);
 	}
 
-	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.
+	/// What [`opus_loss`] reads: frames as (start, samples, RMS, last sample) and gaps as (start, duration), in µs.
 	#[derive(Debug, PartialEq)]
 	enum Event {
-		Frame(u128, usize, f32),
+		Frame(u128, usize, f32, f32),
 		Gap(u128, u128),
 		End(u128),
 	}
@@ -2950,7 +2965,7 @@ mod tests {
 						.map(|b| f32::from_le_bytes(*b))
 						.collect();
 					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
-					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
+					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms, *pcm.last().unwrap())
 				}
 				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
 				Read::End { end } => Event::End(end.as_micros().unwrap()),
@@ -2974,7 +2989,7 @@ mod tests {
 		let frames: Vec<(u128, usize)> = events
 			.iter()
 			.filter_map(|event| match event {
-				Event::Frame(at, len, _) => Some((*at, *len)),
+				Event::Frame(at, len, _, _) => Some((*at, *len)),
 				_ => None,
 			})
 			.collect();
@@ -2988,7 +3003,7 @@ mod tests {
 		let mut total = 0;
 		let mut quietest = f32::MAX;
 		for event in events {
-			if let Event::Frame(at, len, rms) = event {
+			if let Event::Frame(at, len, rms, _) = event {
 				total += len;
 				if range.contains(at) {
 					quietest = quietest.min(*rms);
@@ -3025,6 +3040,21 @@ mod tests {
 		assert!(contiguous(&events), "{events:?}");
 		let (total, _) = heard(&events, 0..0);
 		assert_eq!(total, 20 * 120 - 312);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn only_fade_concealment_into_a_remaining_gap() {
+		for (ms, lost, fades) in [(20, 5..10, false), (20, 5..11, true), (60, 5..7, true)] {
+			let config = EncodeConfig {
+				frame_duration: Duration::from_millis(ms),
+				..EncodeConfig::new(48_000, Layout::Mono)
+			};
+			let events = opus_loss(config, lost, Loss::Stamps).await;
+			let Event::Frame(_, _, _, last) = events[5 + (100 / ms) as usize - 1] else {
+				panic!("{events:?}");
+			};
+			assert_eq!(last == 0.0, fades, "{events:?}");
+		}
 	}
 
 	/// A loss past [`CONCEAL_MAX`] conceals its first 100 ms and reads the rest as a gap.
@@ -3083,7 +3113,7 @@ mod tests {
 			let loudest = events
 				.iter()
 				.filter_map(|event| match event {
-					Event::Frame(at, _, rms) if (100_000..140_000).contains(at) => Some(*rms),
+					Event::Frame(at, _, rms, _) if (100_000..140_000).contains(at) => Some(*rms),
 					_ => None,
 				})
 				.fold(0f32, f32::max);

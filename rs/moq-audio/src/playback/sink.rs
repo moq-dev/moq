@@ -909,15 +909,12 @@ mod tests {
 			format: Format::S16,
 			..Default::default()
 		};
-		let (mut sink, _cons) = sink(input, 48_000);
-
-		assert_eq!(
-			sink.write(&s16(10, 2)).unwrap(),
-			Write {
-				accepted_sample_frames: 10,
-				dropped_sample_frames: 0,
-			}
-		);
+		let (mut sink, mut cons) = sink(input, 48_000);
+		let pcm = 16384_i16.to_le_bytes().repeat(2 * 960);
+		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		let mut out = vec![0.0; (2400 + 960) * 2];
+		cons.read(&mut out);
+		assert!(out[2400 * 2..].iter().all(|sample| *sample == 0.5));
 	}
 
 	#[test]
