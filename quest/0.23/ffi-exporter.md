@@ -26,7 +26,7 @@ crates.io would commit permanent names to code already slated for
 retirement, and switching moq to it would be churn on the way to the
 exporter. Until the switch, moq keeps building from its pinned
 `kixelated/uniffi-*` forks, checked each release cycle by
-[the vendor sync](/quest/0.22.x/vendor-sync/README.md).
+[the vendor sync](/quest/0.24/vendor-sync/README.md).
 Not chosen: publish the fork and switch to it first; decide later.
 
 The bullets below carried over from the fork plan; each still applies to the
