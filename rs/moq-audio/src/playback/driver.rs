@@ -1079,7 +1079,14 @@ impl Driver {
 // A single bad host timestamp must neither hold a drain open nor become the
 // five-second peak. Count only delay present in two successive callbacks.
 fn confirmed_delay(previous: &mut Option<Duration>, delay: Option<Duration>) -> Option<Duration> {
-	std::mem::replace(previous, delay).zip(delay).map(|(a, b)| a.min(b))
+	match delay {
+		Some(delay) => {
+			let accepted = previous.map_or(delay, |previous| previous.min(delay));
+			*previous = Some(delay);
+			Some(accepted)
+		}
+		None => *previous,
+	}
 }
 
 #[cfg(test)]

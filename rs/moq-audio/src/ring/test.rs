@@ -5,7 +5,7 @@ const STEREO: usize = 2;
 /// A read whose device callback is `out` alone.
 fn pull(cons: &mut Consumer, out: &mut [f32], now: Instant) -> Read {
 	let frames = out.len() / STEREO;
-	cons.read_at(out, now, frames)
+	cons.read_at(out, now, frames, frames)
 }
 
 fn queue(input_rate: u32, output_rate: u32, capacity: Duration) -> (Producer, Consumer) {
@@ -749,16 +749,16 @@ fn a_refill_waits_for_the_whole_callback() {
 	let callback = 4096;
 	assert_eq!(prod.push(&pcm), Push::Ok);
 	let now = host();
-	while !matches!(cons.read_at(&mut out, now, callback), Read::Underflow { .. }) {}
+	while !matches!(cons.read_at(&mut out, now, callback, callback), Read::Underflow { .. }) {}
 	// 60 ms covers one window and a slice, but not the 85 ms callback.
 	for _ in 0..3 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
-	assert_eq!(cons.read_at(&mut out, now, callback), Read::Underflow { frames: 0 });
+	assert_eq!(cons.read_at(&mut out, now, callback, callback), Read::Underflow { frames: 0 });
 	for _ in 0..2 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
-	assert_eq!(cons.read_at(&mut out, now, callback), Read::Ok);
+	assert_eq!(cons.read_at(&mut out, now, callback, callback), Read::Ok);
 }
 
 /// Nothing trailing the clock was heard before the first audio plays on
@@ -1240,7 +1240,7 @@ fn a_delay_below_the_cushion_settles_rather_than_cycling() {
 				prod.due_frame(end + 2_400, 9_600);
 				sent = end;
 			}
-			let read = cons.read_at_frame(&mut out, now + 1_008, read);
+			let read = cons.read_at_frame(&mut out, now + 1_008, read, read);
 			if now >= rate as usize {
 				assert_eq!(read, Read::Ok, "{packet}: frame {now}");
 			}
