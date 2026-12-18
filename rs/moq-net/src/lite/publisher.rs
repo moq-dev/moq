@@ -5765,10 +5765,8 @@ impl TrackRun {
 		let cut = std::mem::take(&mut *self.ctx.outcomes.cut.lock().unwrap());
 		if !cut.is_empty() && self.answer.emits_range() {
 			for inner in cut {
-				for gap in self.track.record_mut().untold(inner).iter() {
-					self.track.record_mut().tell(gap.clone(), Report::Final);
-					self.buffer_hole(gap.clone(), Hole::Skip, writer)?;
-				}
+				self.track.record_mut().tell(inner.clone(), Report::Final);
+				self.buffer_hole(inner, Hole::Skip, writer)?;
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}

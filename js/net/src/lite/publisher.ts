@@ -2542,10 +2542,8 @@ export class Publisher {
 		try {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
-					for (const gap of record?.untold(start, end) ?? []) {
-						record?.tell(gap.start, gap.end);
-						if (!(await sendHole(gap.start, gap.end, skipHole()))) return false;
-					}
+					record?.tell(start, end);
+					if (!(await sendHole(start, end, skipHole()))) return false;
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole } of pendingDrops.splice(0)) {
