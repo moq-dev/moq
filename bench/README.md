@@ -193,6 +193,40 @@ Weekly pairs the 100-client fleet in `rust-relay` and times the larger two alone
 in `rust-relay-burst`, since they would not fit the hour twice. A seed replays
 every simulated measure exactly; `KIO_SIM_SEED` picks another.
 
+Relays serve on simulated QUIC hosts the same way, each call one seeded run whose access
+links queue until they drop rather than losing packets at random:
+
+```bash
+nix develop --command just bench -- -p moq-relay --features test-support --bench relay_sim
+```
+
+`slow_viewer_isolation` sweeps viewers (8, 32, 64) by the share on a bufferbloated link
+below the stream's rate (0, 25, 50%), and fails unless every fast viewer reads every group
+whole; it records fast viewers' delivery latency and slow viewers' skipped and evicted groups.
+`cluster_failover` runs an edge -> core -> edge cluster whose edges also dial a costlier
+backup core over 1 MB/s links behind 250 ms queues, sweeps active subscriptions (10, 100, 500)
+by how the primary leaves (its link to the viewer's edge cut, or a `GOAWAY` drain, whose
+routes must move before its deadline), and fails unless every broadcast's route moves to the
+backup and every subscription reads every group from the first one it receives after the cut; it records
+the longest gap, the groups lost, and as `retransmit_bytes` the STREAM payload bytes every
+endpoint sent again from the cut until the tracks end, whether declared lost or resent by a
+probe timeout into the dead path (kuic's private `_retransmits` counter, so framing and
+other frames are excluded). A probe that finds new data pending carries that instead, so a
+busy connection resends little.
+`mixed_priority` sends high-priority control groups (20, 100 Hz) and telemetry datagrams
+beside bulk video over a link at 90% or 150% of the video's rate that goes dark for a second,
+and fails unless every control group arrives; it records control latency, stalls, video
+skips, and datagrams lost after the telemetry subscription was answered. `join_ramp` joins a viewer per broadcast to every one of its
+tracks at once, sweeping broadcasts (10, 50, 100) and subscriptions per connection (4, 20, 40)
+around 50 x 20. A subscription owes every group from the live floor its join resolved to, and
+the run fails if one published more than a second after the subscription was requested is
+lost; losses within that second are its `skipped_groups`. Each case runs one
+seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
+returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
+weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
+outgrows the hour. It stays out of the Valgrind instruction count for the same reason; count it
+locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
+
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. The shared integration test also completes every fragmented header and checks its payload
 and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It
@@ -425,7 +459,7 @@ counts samples per thread; its `sampled_cores` should track the host sampler's
 relay CPU, which shows the capture saw the whole process. A capture without
 resolved MoQ frames is refused.
 
-Both perf modes sample in kernel context, and per-thread ring buffers exceed
+The lock and CPU modes sample in kernel context, and per-thread ring buffers exceed
 the unprivileged locked-memory limit, so the recipe refuses before building
 until `perf_event_paranoid` is -1. A recording that still drops events is
 refused rather than reported.
@@ -434,8 +468,7 @@ refused rather than reported.
 sudo sysctl -w kernel.perf_event_paranoid=-1
 ```
 
-The maintainer's 24-core `desktop` workstation is the profiling host: it
-keeps `kernel.perf_event_paranoid=-1`. Profile there only while it is quiet,
+Profile on the maintainer's 24-core `desktop` workstation only while it is quiet,
 with no other agents running and load near zero, since other work on the
 host shows up as lock waits and CPU the relay did not cause.
 
@@ -458,7 +491,10 @@ BENCH_RELAY_CPUS=4-7 BENCH_GENERATOR_CPUS=0-3 BENCH_GENERATOR=21d6da9fc1 \
 Choose disjoint allowed CPU sets, with at least one relay CPU per worker.
 Hybrid CPUs require performance cores, and count their `cpu_core` events.
 The relay and generator keep these affinities for every revision. Instructions
-mode runs alone.
+mode runs alone. It accepts `perf_event_paranoid=1` or lower and probes the
+requested counters and recording buffers before building. Each CPU gets up
+to 64 data pages plus a metadata page within the host's perf and locked
+memory budgets.
 
 Each base builds into its own target under `target/bench/revisions/<sha>`,
 from a detached worktree at `.tmp/bench-revisions/<sha>` that later runs keep
@@ -504,7 +540,15 @@ kernel instructions, stay out of the counts. `instructions.folded` weights each
 stack by that period; scale stacks to a frame by their share of samples.
 `perf.data`, raw `stat.json`, `perf.log`, thread names, CPU sets, and delivery
 reports remain with the evidence. Both counters and samples cover only the
-relay.
+relay. The default report skips inline expansion to keep worker sweeps fast.
+To expand inline frames later, run this from the repository root with
+`cell` set to the workload directory containing `load.jsonl`. Keep the
+profiled binary available for symbol lookup. This rewrites the folded stacks
+and report and preserves the raw recording.
+
+```bash
+nix develop --command python3 bench/instructions.py report "$cell/instructions" "$cell/load.jsonl" --inline
+```
 
 Compare equivalent delivery and loss. Instructions reduce frequency noise, but
 not batching: a relay contending with other host work handles more frames per
@@ -551,22 +595,17 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
    limit of four, both on the many-path route with one path open, and a
    `*_negotiated4_backup` row at a limit of four with a second path open as an
-   idle backup. Each is held
-   to no merge-base bound: it is paired with the one-path row of its workload
-   at the head, the row named without the suffix, and may cost at most 8% more
-   than that row (the maintainer's budget, per packet at either limit, with the
-   backup open, and per handshake at a limit of one path), or 29.4% for the handshake at a limit of
-   four, which issues a connection ID and its stateless reset token for each
-   path ID either end may open (set on
-   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717) at
-   35%, tightened on [moq-dev/moq#12229](https://github.com/moq-dev/moq/pull/12229) once the
-   reset-token key kept its HMAC midstates). A
-   negotiated row without that one-path row is refused.
+   idle backup. They are counted against the merge-base like every other row,
+   with no budget against the one-path route, as is any row that negotiates
+   an opt-in extension: a rise is marked for the PR to explain, so an
+   extension's cost never blocks a one-path win. A second table
+   shows each beside the one-path row of its workload at the head, the row
+   named without the suffix, for information only.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
    one end costing a connection that stays on the one-path route nothing;
    `1` negotiates it on every row, which `bench/kuic.py` refuses, since no
-   one-path row is then left to compare with.
+   one-path row is then left to count.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each

@@ -22,7 +22,7 @@ jobs:
   # cross-night history on the benchmark site stays informational.
   nightly:
     name: Nightly (${{ matrix.name }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -91,6 +91,15 @@ jobs:
             shell: .#rs
             artifact: bench-rust-relay-burst
             artifact-path: target/bench/nightly/rust-relay-burst
+            benchmark: true
+          # Unpaired, since a paired run of its seconds-long calls outgrows the hour, and on
+          # x86-64, where swole counts allocations, so `retained_bytes` is reported.
+          - name: Simulated relay benchmarks
+            recipe: gh nightly rust-relay-sim
+            shell: .#rs
+            runner: ubuntu-24.04
+            artifact: bench-rust-relay-sim
+            artifact-path: target/bench/nightly/rust-relay-sim
             benchmark: true
           - name: Rust gateway benchmarks
             recipe: gh nightly rust-gateways

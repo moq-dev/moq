@@ -402,7 +402,7 @@ impl Path<Many> {
 	/// Queue again what it holds in flight that no earlier call queued, to go on whichever path
 	/// carries data next
 	fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
-		let numbers = &mut self.spaces[SpaceId::Data];
+		let numbers = &mut self.spaces.data;
 		let from = mem::replace(&mut self.route.resent_below, numbers.next_packet_number);
 		numbers.resend_in_flight(from, pending, streams);
 	}
@@ -778,7 +778,7 @@ impl Conn<Many> {
 			return;
 		};
 		debug!(%path, "resending what a silent path holds in flight");
-		p.resend_in_flight(&mut self.spaces[SpaceId::Data].pending, &mut self.streams);
+		p.resend_in_flight(&mut self.spaces.data.pending, &mut self.streams);
 		self.resend_path_frames(path);
 		self.streams.waits.wake_transmit();
 	}
@@ -973,7 +973,7 @@ impl Conn<Many> {
 		};
 		let number = number.expand(1);
 		let opened = match packet.header.key_phase() == self.key_phase {
-			true => self.spaces[SpaceId::Data].crypto.as_ref().is_some_and(|crypto| {
+			true => self.spaces.data.crypto.as_ref().is_some_and(|crypto| {
 				crypto
 					.packet
 					.remote
@@ -1138,7 +1138,7 @@ impl Conn<Many> {
 				_ => Closing::Waiting,
 			},
 		};
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		p.resend_in_flight(pending, &mut self.streams);
 		pending.forget_path(path);
 		self.resend_path_frames(path);
@@ -1266,7 +1266,7 @@ impl Conn<Many> {
 	fn retire_path_id(&mut self, path: PathId) {
 		self.cids.remove(path);
 		self.route.remote_status.retain(|&(id, ..)| id != path);
-		self.spaces[SpaceId::Data].pending.forget_path(path);
+		self.spaces.data.pending.forget_path(path);
 		self.route.pending.update(|pending| pending.forget_path(path));
 		self.endpoint_events.push_back(EndpointEventInner::RetirePath(path));
 		if let Some(mp) = &mut self.route.multipath {
@@ -1605,7 +1605,7 @@ impl Conn<Many> {
 	/// queue again: building a packet for them alone would leave it nothing to carry
 	#[inline]
 	pub(super) fn drop_stale_frames(&mut self) {
-		let pending = &self.spaces[SpaceId::Data].pending;
+		let pending = &self.spaces.data.pending;
 		if !(pending.new_cids.is_empty() && pending.new_tokens.is_empty() && pending.retire_cids.is_empty()) {
 			self.drop_stale_frames_now();
 		}
@@ -1615,7 +1615,7 @@ impl Conn<Many> {
 	#[inline(never)]
 	fn drop_stale_frames_now(&mut self) {
 		let (paths, cids) = (&self.paths, &self.cids);
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		pending
 			.new_cids
 			.retain(|cid| cids.get(cid.path).is_some() && paths.get(cid.path).is_none_or(Path::is_open));
@@ -1638,7 +1638,7 @@ impl Conn<Many> {
 		let numbers = &self.paths[path].spaces[SpaceId::Data];
 		if numbers.ping_pending
 			|| numbers.immediate_ack_pending
-			|| !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
+			|| !self.spaces.data.pending.is_empty(&self.streams)
 			|| self.can_send_1rtt::<true>(&self.paths[path], room)
 			|| self.route_frames_due().other
 		{
@@ -1955,8 +1955,8 @@ impl Conn<One> {
 	/// This connection on the many-path route, which it takes as the handshake completes having
 	/// negotiated multipath
 	///
-	/// Path 0 keeps everything it had, its handshake spaces boxed apart as the many-path route
-	/// keeps them while their keys are, and the extension starts at once
+	/// Path 0 keeps everything it had, its handshake spaces still boxed until both are discarded,
+	/// and the extension starts at once
 	/// ([`Conn::start_multipath`]).
 	pub(super) fn into_many(self, now: Instant) -> Conn<Many> {
 		let Conn {
@@ -2034,8 +2034,7 @@ impl Conn<One> {
 		let path = Path {
 			data,
 			prev,
-			// A server discarded its handshake keys before it got here
-			spaces: Spaces::from_one(numbers, spaces[SpaceId::Handshake].crypto.is_some()),
+			spaces: numbers,
 			packet_number_filter,
 			timers: path_timers,
 			responses,
@@ -2127,8 +2126,6 @@ impl Conn<One> {
 
 #[cfg(any(test, feature = "_fuzz"))]
 use super::route::Paths;
-#[cfg(test)]
-use super::spaces::NumberSpaces;
 
 /// What the multipath tests and the fuzz target read and forge
 #[cfg(any(test, feature = "_fuzz"))]
@@ -2238,12 +2235,12 @@ impl<R: Route> Conn<R> {
 
 	/// How many retirements of the peer's connection IDs are queued
 	pub(crate) fn queued_retirements(&self) -> usize {
-		self.spaces[SpaceId::Data].pending.retire_cids.len()
+		self.spaces.data.pending.retire_cids.len()
 	}
 
 	/// How many NEW_CONNECTION_ID frames are queued
 	pub(crate) fn queued_new_cids(&self) -> usize {
-		self.spaces[SpaceId::Data].pending.new_cids.len()
+		self.spaces.data.pending.new_cids.len()
 	}
 
 	/// Path `id`'s packet threshold
@@ -2251,9 +2248,9 @@ impl<R: Route> Conn<R> {
 		Some(self.paths.get(R::path(id)?)?.data.reordering)
 	}
 
-	/// Whether path 0 still holds the handshake's packet number spaces
+	/// Whether the connection or its path 0 still holds a handshake space
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {
-		self.paths.get(R::ZERO).is_some_and(|p| p.spaces.has(SpaceId::Initial))
+		self.spaces.holds_handshake() || self.paths.get(R::ZERO).is_some_and(|p| p.spaces.has(SpaceId::Initial))
 	}
 
 	/// The current key phase
@@ -2279,7 +2276,7 @@ impl<R: Route> Conn<R> {
 			id: crate::ConnectionId::new(&[0xab; 8]),
 			reset_token: crate::ResetToken::from([0; crate::RESET_TOKEN_SIZE]),
 		};
-		self.spaces[SpaceId::Data].pending.new_cids.push(issued);
+		self.spaces.data.pending.new_cids.push(issued);
 	}
 
 	/// The newest sequence this end issued for path `id`, 0 before it issued any
@@ -2300,7 +2297,7 @@ impl<R: Route> Conn<R> {
 
 	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
 	pub(crate) fn requeue_lost_new_token(&mut self, remote: SocketAddr) {
-		self.spaces[SpaceId::Data].pending.new_tokens.push(remote);
+		self.spaces.data.pending.new_tokens.push(remote);
 	}
 
 	/// Start a key update without waiting out the previous one's old keys, as a peer may

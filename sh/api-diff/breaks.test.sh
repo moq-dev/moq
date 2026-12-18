@@ -296,6 +296,55 @@ new='export class Producer {
 }'
 check break js "a narrowed parameter type"
 
+old='export class Element {
+	close(): void;
+	readonly connection: Connection;
+}'
+new='export class Element {
+	close(): void;
+	get connection(): Connection;
+	set connection(value: Connection | undefined);
+}'
+check additions js "a readonly property made a getter with a setter"
+
+new='export class Element {
+	close(): void;
+	get connection(): Connection | undefined;
+	set connection(value: Connection | undefined);
+}'
+check break js "a readonly property made a getter of a wider type"
+
+new='export class Element {
+	close(): void;
+	set connection(value: Connection | undefined);
+}'
+check break js "a readonly property made write-only"
+
+old='export interface Element {
+	connection: Connection;
+}'
+new='export interface Element {
+	get connection(): Connection;
+}'
+check break js "a mutable property made a getter"
+
+old='export class Element {
+	close(): void;
+	readonly connection: Connection;
+}'
+new='export class Element {
+	close(): void;
+}'
+check break js "a readonly property removed"
+
+old='export class Element {
+	static readonly connection: Connection;
+}'
+new='export class Element {
+	static get connection(): Connection;
+}'
+check break js "a static readonly property made a getter"
+
 old='export function decode(bytes: Uint8Array): Frame;'
 new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
 check additions js "an optional parameter appended to a function"

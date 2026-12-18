@@ -257,7 +257,7 @@ def site_key(root, plan, built):
 def dist_lock():
     """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
 
-    `quest test` runs each package as its own concurrent workspace.py, and each one rebuilds
+    `quest test` runs each package as its own concurrent workspace.py, and each one needs
     dist/ for itself and the dependencies its checks load, so one run's build must not delete
     a dist/ another run is building or reading.
     """
@@ -329,6 +329,14 @@ def run(action, plan):
         if failed:
             raise RuntimeError(f"js: {verb} failed in {' '.join(sorted(failed))}")
 
+    # Only the local dispatcher creates this marker in its private TMPDIR.
+    dispatch = None
+    scratch = os.environ.get("TMPDIR")
+    if action == "check" and scratch and os.environ.get("GITHUB_ACTIONS") != "true":
+        marker = Path(scratch) / "moq-js-built"
+        if marker.is_file():
+            dispatch = marker
+
     def build(names, *checks, extra=()):
         # One renderer shares TypeScript's parsed library. A report reads its package's dist/ and the
         # declarations its published workspace dependencies emitted in this run, building the unselected
@@ -338,8 +346,19 @@ def run(action, plan):
         reads = ("dependencies", "peerDependencies", "optionalDependencies")
         extra = sorted((set(extra) | closure(manifests, published, reads)) - set(names) - INSTALL_BUILT)
         with dist_lock():
+            # Include unselected dependencies here, but keep them out of the site cache key.
+            record = dispatch.with_name("moq-js-success") if dispatch else None
+            finished = set(record.read_text().splitlines()) if record and record.is_file() else set()
+
+            def success(name):
+                finished.add(name)
+                if record:
+                    with record.open("a") as output:
+                        print(name, file=output)
+
+            remaining = [name for name in [*names, *extra] if name not in finished]
             if not published:
-                scripts("build", [*names, *extra])
+                scripts("build", remaining, success)
                 parallel(*checks)
                 return
             building = {
@@ -349,7 +368,6 @@ def run(action, plan):
             }
             waits = {name: closure(manifests, [name], reads) & building for name in published}
             declared = {name for name in building if "release" in manifests[name].get("scripts", {})}
-            finished = set()
             pending = sorted(published)
             args = ["bun", "js/common/api.ts", "check", "-"]
             with subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer:
@@ -377,8 +395,7 @@ def run(action, plan):
                             send(name)
 
                 def report(name):
-                    if name in building:
-                        finished.add(name)
+                    success(name)
                     flush()
 
                 # Only the dependencies the report reads, so its cache key never depends on build order.
@@ -386,7 +403,7 @@ def run(action, plan):
                     return sorted(plan["directories"][dep] for dep in waits[name] & declared)
 
                 flush()
-                scripts("build", [*names, *extra], report)
+                scripts("build", remaining, report)
                 disconnected = renderer.stdin.closed
                 renderer.stdin.close()
                 parallel(*checks)
@@ -461,16 +478,12 @@ def run(action, plan):
     ]
 
     def site():
-        # The dispatcher gives js-check and then js-doc a private TMPDIR. Its initially
-        # empty list records only completed builds, never units skipped by the task cache.
-        if scratch := os.environ.get("TMPDIR"):
-            record = Path(scratch) / "moq-js-built"
-            if record.is_file():
-                if SITE in packages:
-                    built.extend(record.read_text().splitlines())
-                else:
-                    with record.open("a") as output:
-                        output.writelines(f"{name}\n" for name in built)
+        if dispatch:
+            if SITE in packages:
+                built.extend(dispatch.read_text().splitlines())
+            else:
+                with dispatch.open("a") as output:
+                    output.writelines(f"{name}\n" for name in built)
         if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
             return
         if os.environ.get("GITHUB_ACTIONS") == "true":

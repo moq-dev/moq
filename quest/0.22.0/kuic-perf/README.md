@@ -119,8 +119,8 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    The script itself counts every package unless `--benchmarks` names
    each row. A row the PR adds is counted on both sides by applying the
    PR's bench-only commits to the merge-base, where the merge-base can run
-   the workload; a workload only the head can run is compared at the
-   head, on its own budget. One side of the 111 rows on `main` (115 with the four that
+   the workload; a workload only the head can run shows as head only and
+   is not judged. One side of the 111 rows on `main` (115 with the four that
    #9897's bench-only commits add) builds in a minute
    and counts in half a minute on the measurement host.
 2. **Code size.** Build the benches natively, each side from its own

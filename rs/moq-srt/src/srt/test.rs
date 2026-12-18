@@ -194,7 +194,8 @@ async fn a_connection_reports_once_more_as_it_ends() {
 }
 
 /// An answer that outlived its handshake, because the caller's address started another, applies
-/// to neither: the stale acceptance resolves without a connection, and the newer handshake still
+/// only to its own: kodecs-srt keeps each caller's session apart, as libsrt does, so the stale
+/// acceptance opens the gone caller's connection, which idles out, and the newer handshake still
 /// opens once answered.
 #[tokio::test]
 async fn a_stale_answer_applies_to_no_later_handshake() {
@@ -227,10 +228,11 @@ async fn a_stale_answer_applies_to_no_later_handshake() {
 		.unwrap();
 	assert_eq!(stale.remote(), fresh.remote());
 
-	let stale = clock::timeout(CONNECT_TIMEOUT, stale.accept(None))
+	let _stale = clock::timeout(CONNECT_TIMEOUT, stale.accept(None))
 		.await
-		.expect("the stale answer hung");
-	assert!(stale.is_err(), "a stale answer opened a connection");
+		.expect("the stale answer hung")
+		.unwrap()
+		.expect("the stale handshake was refused");
 	let _connection = clock::timeout(CONNECT_TIMEOUT, fresh.accept(None))
 		.await
 		.expect("the fresh answer hung")

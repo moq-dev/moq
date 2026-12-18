@@ -58,13 +58,52 @@ async fn one_fetch_refuses_the_entire_expired_live_span() {
 	let fill = fills.requested_fill().await.unwrap().unwrap();
 	assert_eq!((fill.start().group, fill.end()), (1, 5_000_000));
 
-	let broadcast = output.consume();
-	let input = Arc::new(Input::new(&broadcast, "pcm", &AudioConfig::new(AudioCodec::Pcm, 48_000, 1)).unwrap());
 	let mut history = History::default();
 	assert!(history.begin(1, false));
 	history.extend_end(4_000_000);
 	let (_trigger, retire) = Retire::channel();
-	let rung = rung::Rung {
+	let rung = audio_rung(output.consume(), history, retire);
+	assert_eq!(fill.wanted(), Some(1));
+	rung::fetch(&rung, &fill, 1, &tokio::sync::Semaphore::new(1))
+		.await
+		.unwrap();
+	assert_eq!(fill.wanted(), Some(4_000_000));
+}
+
+#[tokio::test]
+async fn stalled_fetch_releases_audio_permit() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let output = broadcast::Info::new().produce();
+	let info = hang::container::track_info(hang::catalog::PRIORITY.audio);
+	let pcm = output.create_track("pcm", info.clone()).unwrap();
+	let track = output.create_track("opus", info).unwrap();
+	let fills = track.requests();
+	let timestamp = moq_net::Timestamp::from_micros(0).unwrap();
+	let frame = hang::container::Frame {
+		timestamp,
+		payload: bytes::Bytes::from(vec![0; 1920 * 4]),
+	};
+	let mut wire = bytes::BytesMut::new();
+	frame.encode(&mut wire).unwrap();
+	let _open = pcm
+		.append_group(moq_net::frame::Frame::new(timestamp, wire.freeze()))
+		.unwrap();
+	let (_trigger, retire) = Retire::channel();
+	let rung = audio_rung(output.consume(), History::default(), retire);
+	let limit = tokio::sync::Semaphore::new(1);
+	let (mut serving, reader) = crate::testing::open_fetch(&rung, &track, &fills, &limit).await;
+	clock.advance(rung::GROUP_STALL * 2).unwrap();
+	assert!(futures::poll!(&mut serving).is_pending());
+	drop(reader);
+	assert!(futures::poll!(&mut serving).is_pending());
+	clock.advance(rung::GROUP_STALL).unwrap();
+	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert_eq!(limit.available_permits(), 1);
+}
+
+fn audio_rung(broadcast: broadcast::Consumer, history: History, retire: Retire) -> rung::Rung<Target> {
+	let input = Arc::new(Input::new(&broadcast, "pcm", &AudioConfig::new(AudioCodec::Pcm, 48_000, 1)).unwrap());
+	rung::Rung {
 		linger: Duration::ZERO,
 		source: input.track.clone(),
 		feed: input.feed.clone(),
@@ -77,10 +116,5 @@ async fn one_fetch_refuses_the_entire_expired_live_span() {
 		scale: hang::container::TIMESCALE,
 		ending: retire.clone(),
 		retire,
-	};
-	assert_eq!(fill.wanted(), Some(1));
-	rung::fetch(&rung, &fill, 1, &tokio::sync::Semaphore::new(1))
-		.await
-		.unwrap();
-	assert_eq!(fill.wanted(), Some(4_000_000));
+	}
 }

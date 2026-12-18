@@ -40,6 +40,7 @@ libc = { workspace = true }
 procfs = "0.18"
 
 [dev-dependencies]
+kio = { path = "../kio", features = ["sim"] }
 tempfile = { workspace = true }
 # Runs the tests that need a variable set or unset in a child process given it.
 test-env = { path = "../test-env" }

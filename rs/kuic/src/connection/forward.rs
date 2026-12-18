@@ -875,10 +875,10 @@ impl Connection {
 		})
 	}
 
-	/// Whether path 0 still keeps the handshake's packet number spaces, which the many-path route
-	/// drops once both are discarded
+	/// Whether the connection or its path 0 still keeps a handshake space, which each drops once
+	/// both are discarded
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {
-		route!(&self.inner, c => c.paths[c.paths.lowest()].spaces.has(SpaceId::Initial))
+		route!(&self.inner, c => c.holds_handshake_spaces())
 	}
 
 	/// Whether this end keeps the arrival times it reports in receive timestamps

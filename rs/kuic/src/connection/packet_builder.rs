@@ -83,6 +83,8 @@ impl<P: Copy> PacketBuilder<P> {
 			}
 		}
 
+		// Only a space with keys sends, which no discard has freed
+		let packets = conn.spaces.get_mut(space_id)?;
 		let p = &mut conn.paths[path];
 		let numbers = &mut p.spaces[space_id];
 		let next = numbers.next_packet_number;
@@ -91,7 +93,7 @@ impl<P: Copy> PacketBuilder<P> {
 			_ => numbers.get_tx_number(),
 		};
 		// A skipped packet number counts toward the key phase as one sent does
-		conn.spaces[space_id].sent_with_keys += numbers.next_packet_number - next;
+		packets.sent_with_keys += numbers.next_packet_number - next;
 
 		let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
@@ -130,7 +132,7 @@ impl<P: Copy> PacketBuilder<P> {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
+		let crypto = packets.crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined

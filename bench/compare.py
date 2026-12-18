@@ -105,7 +105,7 @@ def rounds(directory):
 def cases(directory):
     """The `transport/workload` cases that every round of both revisions measured."""
     found = {
-        frozenset(str(path.parent.relative_to(run)) for path in run.glob("*/*/summary.json"))
+        frozenset(path.parent.relative_to(run).as_posix() for path in run.glob("*/*/summary.json"))
         for label in ("base", "current")
         for run in (directory / "relay" / label).glob("round-*")
     }

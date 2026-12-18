@@ -1261,7 +1261,6 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let now = kodecs_srt::Instant::ZERO;
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
@@ -1271,9 +1270,17 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 		(8, &[0; 4], CoreRejectReason::Group),
 	];
 	for (extension, body, expected) in cases {
+		// Each caller from its own port: the listener remembers only two callers per address.
+		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
 		let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-		let connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
+		let connect = Connect::new(
+			addr,
+			socket.local_addr().unwrap().ip(),
+			settings,
+			Some(stream_id),
+			&mut rand::rng(),
+		);
 		let (connect, (induction, _)) = connect.start();
 		let mut datagram = Vec::new();
 		induction.serialize(&mut datagram);

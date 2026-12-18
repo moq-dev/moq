@@ -4,7 +4,7 @@
 
 `moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kla` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/parked/rs2ts-js.md)); no new TLA+ models; coordinate with [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating its refactor.
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rust2-wasm](/quest/0.23/rust2-wasm/README.md)); no new TLA+ models; coordinate with [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating its refactor.
 
 ## Plan
 
@@ -36,7 +36,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Recover a stalled read on an ended track](/quest/0.22.0/ended-track-stall.md) - verify the open failover finding before retiring the models and skills
 - [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
 
 ## Closes

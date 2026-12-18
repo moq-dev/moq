@@ -656,6 +656,18 @@ impl FillState {
 		owed
 	}
 
+	/// Prefer keeping all the fragments of one answer until the reader can take them.
+	pub(super) fn answer_span(&self, groups: &ops::Range<u64>) -> ops::Range<u64> {
+		let mut span = groups.clone();
+		for (_, id) in self.covers.overlapping(groups) {
+			if let Some(pending) = self.pending.get(id) {
+				span.start = span.start.min(pending.start.group);
+				span.end = span.end.max(pending.end);
+			}
+		}
+		span
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -860,6 +872,7 @@ impl FillState {
 					&& !pending.result.read().resolved.contains(&key)
 			})
 			.max_by_key(|(_, pending)| pending.start.frame);
+		let joined = boarding.is_some();
 		let id = match boarding {
 			Some((id, pending)) => {
 				pending.want(groups.clone());
@@ -894,6 +907,14 @@ impl FillState {
 			}
 		};
 		let pending = &self.pending[&id];
+		tracing::debug!(
+			target: "moq_net::cache::flight",
+			group = key,
+			frame,
+			start = pending.start.frame,
+			joined,
+			"flight asked",
+		);
 		let join = Join {
 			fills: shared.clone(),
 			id,
@@ -1901,7 +1922,7 @@ impl Inner {
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			for groups in groups.iter() {
-				state.drop_unfed(groups.clone(), hole.clone());
+				state.drop_unfed(groups.clone(), hole.clone(), &(self.start.group..self.end));
 			}
 		}
 		self.answer(groups, err, Some(hole));
@@ -2045,7 +2066,7 @@ impl Drop for Inner {
 			{
 				// Unanswered is a miss downstream, as an explicit `drop_groups` would say.
 				for groups in left.iter() {
-					state.drop_unfed(groups.clone(), super::Hole::Drop);
+					state.drop_unfed(groups.clone(), super::Hole::Drop, &(self.start.group..self.end));
 				}
 			}
 			if let Ok(mut outcome) = self.result.write() {
@@ -2084,8 +2105,9 @@ impl Drop for Inner {
 
 impl TrackState {
 	/// Record `groups` as dropped, as a fill's source answered, except what the cache holds
-	/// or the live feed may still deliver: a fill refused is no verdict on the feed.
-	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole) {
+	/// or the live feed may still deliver: a fill refused is no verdict on the feed. `answer`
+	/// is the fill's span, whose other verdicts trimming spares until its readers take them.
+	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole, answer: &ops::Range<u64>) {
 		// Until the serving session resolves where the feed starts, it may deliver anything.
 		if matches!(self.data.upstream.start, super::FeedStart::Pending(_)) {
 			return;
@@ -2106,7 +2128,7 @@ impl TrackState {
 			if hole.stale_budget().is_none() {
 				self.record_lost(groups.clone());
 			}
-			self.drop_groups(groups.clone(), hole.clone());
+			self.drop_from(groups.clone(), hole.clone(), super::state::Source::Answer(answer));
 		}
 		// The runs are billed, so a source refusing fills in fragments pays for them.
 		if !dropped.is_empty() {

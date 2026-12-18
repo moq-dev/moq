@@ -357,6 +357,44 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(reports["js/core"], [])
         self.assertEqual(reports["js/view"], ["js/core"])
 
+    def test_dispatch_reuses_dependency_builds_but_runs_each_units_checks(self):
+        for directory in ("js/core", "js/view"):
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.write()
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            record = self.root / "moq-js-built"
+            record.touch()
+            self.calls(None, units=["@example/view"])
+            self.assertEqual(record.read_text().splitlines(), ["@example/view"])
+            core = self.calls(None, units=["@example/core"])
+            self.assertNotIn(["bun", "run", "build", "js/core"], core)
+            self.assertIn(["bun", "run", "check", "js/core"], core)
+            view = self.calls(None, units=["@example/view"])
+            self.assertIn(["report", {"dir": "js/view", "built": ["js/core"]}], view)
+            self.assertFalse(any(c[:3] == ["bun", "run", "build"] for c in view))
+
+    def test_dispatch_retries_only_failed_builds(self):
+        self.packages["js/view"]["scripts"]["release"] = "fixture"
+        self.write()
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            (self.root / "moq-js-built").touch()
+            with self.assertRaisesRegex(RuntimeError, "build failed in @example/view"):
+                self.calls(None, units=["@example/view"], failing={("build", "js/view")})
+            core = self.calls(None, units=["@example/core"])
+            self.assertNotIn(["bun", "run", "build", "js/core"], core)
+            retry = self.calls(None, units=["@example/view"])
+            self.assertIn(["bun", "run", "build", "js/view"], retry)
+
+    def test_clean_checks_ignore_prior_dispatch_builds(self):
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            marker = self.root / "moq-js-built"
+            marker.touch()
+            self.calls(None, units=["@example/core"])
+            build = ["bun", "run", "build", "js/core"]
+            self.assertIn(build, self.calls(None, units=["@example/core"], github_actions=True))
+            marker.unlink()
+            self.assertIn(build, self.calls(None, units=["@example/core"]))
+
     def test_a_report_names_only_published_builds(self):
         # The report waits for its private dependency's build, but only published ones emit the
         # declarations its cache can key on.

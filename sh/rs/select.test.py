@@ -247,10 +247,10 @@ class SelectTest(unittest.TestCase):
                 self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
         self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
-    def test_gate_proves_send_depth_for_net(self):
-        # moq-net and its dependencies can deepen the session driver's Send proof.
+    def test_gate_proves_send_depth_for_spawned_tasks(self):
+        # Changes to spawned tasks or their dependencies can deepen their Send proofs.
         # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertNotIn("rs send-depth", self.selected(path, strict=False))
                 calls = self.selected(path, strict=True)
@@ -259,7 +259,7 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
         self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-archive/src/lib.rs", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
         # The relay spawns cluster dials and accepted sessions, its deepest futures.
@@ -314,8 +314,10 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
 
     def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so the
-        # strict gate compiles moq-net without them, for moq-net and its dependencies.
+        # Every other build unifies `async` and `test-support` back in, so
+        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
+        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
+        # dependencies.
         recipes = ("rs no-async", "rs net-fuzz")
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
@@ -326,8 +328,9 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path, action=action):
                 non_strict = self.selected(path, action=action, strict=False)
                 calls = self.selected(path, action=action, strict=True)
+                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
+                self.assertNotIn("rs net-fuzz", non_strict)
                 for recipe in recipes:
-                    self.assertNotIn(recipe, non_strict)
                     self.assertEqual(calls.count(recipe), 1, calls)
         # A crate with no moq-net dependents needs no extra compile, and the
         # test and fix lanes build the default features only.

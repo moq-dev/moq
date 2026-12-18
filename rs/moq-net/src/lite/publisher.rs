@@ -6912,13 +6912,14 @@ impl TrackRun {
 		};
 		let key = waiting.key;
 		tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "giving way to a higher-ranked group");
-		waiting.give_way();
 		self.gave_way = true;
 		if self.answer.emits_range() {
 			debug_assert!(!self.track.record().folded(key), "a held group stays above the fold");
 			self.track.record_mut().untell(key..key + 1);
 		}
 		self.track.give_back(key);
+		// Keep the reader counted until the cursor has taken back its pacing obligation.
+		waiting.give_way();
 	}
 
 	/// Open a group machine streaming `group` from `frame_start`, which waits for stream

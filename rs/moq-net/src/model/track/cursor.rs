@@ -1391,6 +1391,8 @@ pub(super) struct Filter {
 	/// budget. Scanned in the cache in the subscription's order, so each cached group in
 	/// them is visited once.
 	pub(super) owed: RangeInclusiveSet<u64>,
+	/// Unread returns still pacing their copies, independent of other readers' deliveries.
+	returned: BTreeMap<u64, kio::Consumer<()>>,
 	/// What a ranked read ruled out per policy, forgotten as it is owed anew.
 	pub(super) proven: Proven,
 	/// The keys the arrival walk just took in, until [`Cursor::owe_arrivals`] owes them.
@@ -1434,6 +1436,7 @@ impl Cursor {
 				admitted_at: None,
 				seek: None,
 				owed: RangeInclusiveSet::new(),
+				returned: BTreeMap::new(),
 				proven: Proven::default(),
 				arrived: Vec::new(),
 				lookups: Vec::new(),
@@ -1580,6 +1583,11 @@ impl Cursor {
 			true => self.floor().max(self.next_key),
 			false => self.floor(),
 		};
+		self.filter.returned.retain(|&key, _| {
+			key >= floor
+				&& super::super::subscription::before_end(key, self.end_key)
+				&& self.filter.window.contains(key)
+		});
 		self.counted
 			.set(Admitted::pacing(&self.filter.window, floor, self.end_key));
 	}
@@ -2749,7 +2757,19 @@ impl Cursor {
 		if key < self.floor() || !self.admits(key) {
 			return;
 		}
-		let arrived = (self.state.read().data.lookup.get(&key)).is_none_or(Slot::is_walked);
+		let state = self.state.read();
+		let slot = state.data.lookup.get(&key);
+		let arrived = slot.is_none_or(Slot::is_walked);
+		let returned = slot.map(|slot| slot.serving().give_back());
+		let cached = state.data.lookup.len();
+		drop(state);
+		// Eviction can remove a group before the walk gets back to it.
+		if self.filter.returned.len() > cached.saturating_mul(2) {
+			self.filter.returned.retain(|_, count| !count.is_closed());
+		}
+		if let Some(count) = returned {
+			self.filter.returned.insert(key, count);
+		}
 		match &mut self.misses {
 			Some(misses) if !arrived => misses.refill(key),
 			misses => {
@@ -3641,6 +3661,7 @@ impl Cursor {
 		// on the readers still holding it. See [`group::Handle::peek`].
 		group.hold();
 		let key = group.start;
+		self.filter.returned.remove(&key);
 		match taken {
 			Taken::Owed => self.filter.owed.remove(key..=key),
 			Taken::Filled => {

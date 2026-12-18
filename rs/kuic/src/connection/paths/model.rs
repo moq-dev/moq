@@ -34,12 +34,7 @@ impl Machine for History {
 
 		let addr = SocketAddr::from(([127, 0, 0, 1], 443));
 		let data = PathData::new(addr, true, Some(1400), 0, now, 0, &transport::Config::default());
-		let mut path = Path::<One>::new(
-			data,
-			NumberSpaces::with_handshake(now),
-			PacketNumberFilter::new(&mut rng),
-			(),
-		);
+		let mut path = Path::<One>::new(data, Spaces::with_handshake(now), PacketNumberFilter::new(&mut rng), ());
 		let mut last = None;
 		for &e in &self.0 {
 			let space = &mut path.spaces[SpaceId::Data];

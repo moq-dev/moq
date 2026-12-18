@@ -429,6 +429,15 @@ class NightlyTest(unittest.TestCase):
                 ["moq-stats/bench,kuic/_fuzz,kuic/fuzz", "moq-stats/bench,kuic/_fuzz"],
             )
 
+    def test_simulated_relay_group_runs_relay_sim(self):
+        result, calls = self.run_group("rust-relay-sim", BENCH_JOB="Simulated relay benchmarks")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([base for base, _ in self.swole], [""])
+        self.assertEqual(
+            self.swole_cargo(calls),
+            [["--locked", "-p", "moq-relay", "--features", "test-support", "--bench", "relay_sim"]],
+        )
+
     def test_paired_base_applies_only_to_rust_bench_groups(self):
         for group in ("js", "rust-test", "rust-test-apps", "bindings"):
             result, calls = self.run_group(group, BENCH_BASE="HEAD")

@@ -93,7 +93,9 @@ mod slots;
 mod spaces;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use spaces::Retransmits;
-use spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+	NumberSpace, PacketNumberFilter, PacketSpace, PacketSpaces, SendableFrames, SentPacket, Spaces, ThinRetransmits,
+};
 
 mod stats;
 use stats::Counters;
@@ -225,7 +227,7 @@ pub(crate) struct Conn<R: Route> {
 	spin_enabled: bool,
 	/// What each encryption level keeps, whatever path its packets take: initial, handshake, 1-RTT.
 	/// Each path numbers its packets in its own spaces.
-	spaces: [PacketSpace; 3],
+	spaces: PacketSpaces,
 	/// Highest usable packet number space
 	highest_space: SpaceId,
 	/// 1-RTT keys used prior to a key update
@@ -347,7 +349,7 @@ impl<R: Route> Conn<R> {
 			rem_handshake_cid: rem_cid,
 			paths: R::Paths::new(Path::new(
 				path,
-				R::Spaces::with_handshake(now),
+				Spaces::with_handshake(now),
 				packet_number_filter,
 				R::PathState::new(now),
 			)),
@@ -373,7 +375,7 @@ impl<R: Route> Conn<R> {
 			endpoint_events: VecDeque::new(),
 			draining_reported: false,
 			spin_enabled,
-			spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
+			spaces: PacketSpaces::new(initial_space),
 			highest_space: SpaceId::Initial,
 			prev_crypto: None,
 			next_crypto: None,
@@ -491,7 +493,7 @@ impl<R: Route> Conn<R> {
 	pub fn streams(&mut self) -> Streams<'_> {
 		Streams {
 			state: &mut self.streams,
-			pending: &mut self.spaces[SpaceId::Data].pending,
+			pending: &mut self.spaces.data.pending,
 			closed: self.state.is_closed(),
 		}
 	}
@@ -533,7 +535,7 @@ impl<R: Route> Conn<R> {
 			return Poll::Pending;
 		}
 		self.reset_quiesced(sending.iter().map(|&id| (id, code)).collect());
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		if !self.streams.quiesce(pending, code, &keep) && sending.is_empty() {
 			return Poll::Ready(Ok(()));
 		}
@@ -559,8 +561,7 @@ impl<R: Route> Conn<R> {
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
-		self.streams
-			.quiesce(&mut self.spaces[SpaceId::Data].pending, code, &keep);
+		self.streams.quiesce(&mut self.spaces.data.pending, code, &keep);
 	}
 
 	/// Reset each of `streams` still open with its code, keeping what was written, which a peer
@@ -575,8 +576,7 @@ impl<R: Route> Conn<R> {
 			let written = send.offset();
 			send.reset_at(written, code).expect("a stream still sending resets");
 		}
-		self.streams
-			.release_quiesced_resets(&mut self.spaces[SpaceId::Data].pending);
+		self.streams.release_quiesced_resets(&mut self.spaces.data.pending);
 	}
 
 	#[must_use]
@@ -585,7 +585,7 @@ impl<R: Route> Conn<R> {
 		recv::Stream {
 			id,
 			state: &mut self.streams,
-			pending: &mut self.spaces[SpaceId::Data].pending,
+			pending: &mut self.spaces.data.pending,
 		}
 	}
 
@@ -595,7 +595,7 @@ impl<R: Route> Conn<R> {
 		send::Stream {
 			id,
 			state: &mut self.streams,
-			pending: &mut self.spaces[SpaceId::Data].pending,
+			pending: &mut self.spaces.data.pending,
 			closed: self.state.is_closed(),
 		}
 	}
@@ -793,8 +793,11 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 			if space != SpaceId::Data {
-				let pending = &mut self.spaces[space].pending;
-				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, DATA, &mut self.streams);
+				// The path holds the handshake's spaces only while the connection does
+				if let Some(packets) = self.spaces.get_mut(space) {
+					let pending = &mut packets.pending;
+					self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, DATA, &mut self.streams);
+				}
 				continue;
 			}
 
@@ -802,7 +805,7 @@ impl<R: Route> Conn<R> {
 			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(&self.paths[path], room);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
-			let pending = &mut self.spaces[space].pending;
+			let pending = &mut self.spaces.data.pending;
 			self.paths[path].spaces[space].maybe_queue_probe(
 				pending,
 				request_immediate_ack,
@@ -1724,9 +1727,11 @@ impl<R: Route> Conn<R> {
 		// (`Self::sends_on`)
 		let path = &self.paths[path];
 		let numbers = &path.spaces[space_id];
-		let mut can_send = match DATA {
-			true => self.spaces[space_id].can_send(numbers, &self.streams),
-			false => SendableFrames {
+		let mut can_send = match (DATA, self.spaces.get_mut(space_id)) {
+			// A space with keys is held
+			(true, Some(packets)) => packets.can_send(numbers, &self.streams),
+			(true, None) => SendableFrames::empty(),
+			(false, _) => SendableFrames {
 				acks: numbers.pending_acks.can_send(),
 				other: numbers.ping_pending || numbers.immediate_ack_pending,
 			},
@@ -1907,7 +1912,7 @@ impl<R: Route> Conn<R> {
 				};
 				cids.local.new_cids(asked, &ids, now);
 				ids.into_iter().rev().for_each(|frame| {
-					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
+					self.spaces.data.pending.new_cids.push(frame);
 				});
 				// Update Timer::PushNewCid
 				if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
@@ -1935,7 +1940,7 @@ impl<R: Route> Conn<R> {
 				.is_some_and(|deadline| deadline <= now)
 			&& self.streams.grant_receive_rate(now)
 		{
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.spaces.data.pending.max_data = true;
 		}
 		self.bandwidth_probe.handle_timeout(now);
 		// The idle timeout ends every path's timers, so it goes ahead of them
@@ -2111,7 +2116,7 @@ impl<R: Route> Conn<R> {
 			incoming: &mut self.datagrams,
 			path: &self.paths[path].data,
 			rem_cids: self.cids[path].remote.as_ref(),
-			data: &self.spaces[SpaceId::Data],
+			data: &self.spaces.data,
 			peer_params: &self.peer_params,
 		}
 	}
@@ -2288,7 +2293,7 @@ impl<R: Route> Conn<R> {
 		self.streams.set_max_concurrent(dir, count);
 		// If the limit was reduced, then a flow control update previously deemed insignificant may
 		// now be significant.
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		self.streams.queue_max_stream_id(pending);
 	}
 
@@ -2305,7 +2310,7 @@ impl<R: Route> Conn<R> {
 	/// See [`Limits::receive_window`]
 	pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) {
 		if self.streams.set_receive_window(receive_window) {
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.spaces.data.pending.max_data = true;
 		}
 	}
 
@@ -2345,7 +2350,7 @@ impl<R: Route> Conn<R> {
 		if let Some(rate) = limits.receive_rate
 			&& self.streams.set_receive_rate(rate)
 		{
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.spaces.data.pending.max_data = true;
 		}
 		if let Some(window) = limits.receive_window {
 			self.set_receive_window(VarInt::from_u64(window.get()).expect("validated"));
@@ -2658,10 +2663,7 @@ impl<R: Route> Conn<R> {
 			let id = frame.id;
 			// A reset held for a peer without RESET_STREAM_AT goes out once it holds the data
 			if let Some(reliable_size) = self.streams.received_ack_of(frame) {
-				self.spaces[SpaceId::Data]
-					.pending
-					.reset_stream
-					.push((id, reliable_size));
+				self.spaces.data.pending.reset_stream.push((id, reliable_size));
 			}
 		}
 		acked
@@ -2749,7 +2751,7 @@ impl<R: Route> Conn<R> {
 		// The shared request goes on the data path. A standby path's smaller window
 		// must not keep triggering copies of the data path's unchanged request.
 		if path == R::data_path(self) && self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
-			let pending = &mut self.spaces[SpaceId::Data].pending.ack_frequency;
+			let pending = &mut self.spaces.data.pending.ack_frequency;
 			*pending = self.ack_frequency.should_send_ack_frequency(
 				*pending,
 				&self.paths[path].data,
@@ -2806,10 +2808,9 @@ impl<R: Route> Conn<R> {
 
 	/// Move a handshake space's unacknowledged CRYPTO back to pending, reporting whether there was any
 	fn requeue_crypto(&mut self, space_id: SpaceId) -> bool {
-		let space = &mut self.spaces[space_id];
-		if space.crypto.is_none() {
+		let Some(space) = self.spaces.get_mut(space_id).filter(|space| space.crypto.is_some()) else {
 			return false;
-		}
+		};
 		let mut recovered = VecDeque::new();
 		// Only path 0 runs the handshake
 		for packet in self.paths[R::ZERO].spaces[space_id].sent_packets.values_mut(0) {
@@ -2828,6 +2829,11 @@ impl<R: Route> Conn<R> {
 		let congestion_period = self
 			.pto(path, SpaceId::Data)
 			.saturating_mul(self.config.persistent_congestion_threshold);
+		// Only spaces the path holds have packets to lose, and the path holds the handshake's only
+		// while the connection does
+		let Some(packets) = self.spaces.get_mut(pn_space) else {
+			return;
+		};
 		let p = &mut self.paths[path];
 		let black_hole = detect_lost_packets(LossContext {
 			now,
@@ -2840,7 +2846,7 @@ impl<R: Route> Conn<R> {
 			data: &mut p.data,
 			prev: p.prev.as_deref_mut().map(|(_, prev)| prev),
 			stats: &mut p.stats,
-			pending: &mut self.spaces[pn_space].pending,
+			pending: &mut packets.pending,
 			streams: &mut self.streams,
 			ack_frequency: &mut self.ack_frequency,
 			qlog: &self.qlog,
@@ -2862,10 +2868,21 @@ impl<R: Route> Conn<R> {
 
 	fn loss_time_and_space(&self, path: R::Path) -> Option<(Instant, SpaceId)> {
 		let spaces = &self.paths[path].spaces;
-		SpaceId::iter()
-			.filter(|&id| spaces.has(id))
-			.filter_map(|id| Some((spaces[id].loss_time?, id)))
-			.min_by_key(|&(time, _)| time)
+		// The earliest, and the lowest space of those tied
+		let mut earliest: Option<(Instant, SpaceId)> = None;
+		let mut consider = |time: Option<Instant>, space| {
+			if let Some(time) = time
+				&& earliest.is_none_or(|(at, _)| time < at)
+			{
+				earliest = Some((time, space));
+			}
+		};
+		if let Some((initial, handshake)) = spaces.handshake() {
+			consider(initial.loss_time, SpaceId::Initial);
+			consider(handshake.loss_time, SpaceId::Handshake);
+		}
+		consider(spaces.data.loss_time, SpaceId::Data);
+		earliest
 	}
 
 	fn pto_time_and_space(&self, now: Instant, path: R::Path) -> Option<(Instant, SpaceId)> {
@@ -2895,8 +2912,8 @@ impl<R: Route> Conn<R> {
 		}
 
 		let mut result = None;
-		for space in SpaceId::iter().filter(|&space| spaces.has(space)) {
-			if !spaces[space].has_in_flight() {
+		for (space, numbers) in spaces.held() {
+			if !numbers.has_in_flight() {
 				continue;
 			}
 			if space == SpaceId::Data {
@@ -2907,7 +2924,7 @@ impl<R: Route> Conn<R> {
 					return result;
 				}
 			}
-			let Some(mut since) = spaces[space].time_of_last_ack_eliciting_packet else {
+			let Some(mut since) = numbers.time_of_last_ack_eliciting_packet else {
 				continue;
 			};
 			if p.pto_count > 0
@@ -2946,7 +2963,7 @@ impl<R: Route> Conn<R> {
 			.get(SpaceId::Handshake)
 			.is_some_and(|space| space.largest_acked_packet.is_some())
 			|| numbers[SpaceId::Data].largest_acked_packet.is_some()
-			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
+			|| (self.spaces.data.crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
 	/// Moves a loss probe the Initial space owes to the Handshake space, when the
@@ -2959,19 +2976,17 @@ impl<R: Route> Conn<R> {
 		let Some((initial, handshake)) = self.paths[R::ZERO].spaces.handshake_mut() else {
 			return;
 		};
-		if initial.loss_probes == 0 || self.spaces[SpaceId::Handshake].crypto.is_none() || handshake.loss_probes > 0 {
+		// The path holds the handshake's spaces only while the connection does
+		let Some(packets) = self.spaces.get_mut(SpaceId::Handshake) else {
+			return;
+		};
+		if initial.loss_probes == 0 || packets.crypto.is_none() || handshake.loss_probes > 0 {
 			return;
 		}
 		initial.loss_probes -= 1;
 		handshake.loss_probes = 1;
 		// Probes were queued before this one moved, so it may have nothing to carry yet
-		handshake.maybe_queue_probe(
-			&mut self.spaces[SpaceId::Handshake].pending,
-			false,
-			false,
-			true,
-			&mut self.streams,
-		);
+		handshake.maybe_queue_probe(&mut packets.pending, false, false, true, &mut self.streams);
 	}
 
 	/// The least room a Handshake probe needs at this connection's actual sizes, excluding its
@@ -3242,7 +3257,7 @@ impl<R: Route> Conn<R> {
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
 	fn send_keep_alive_probe(&mut self, now: Instant, path: R::Path, buf: &mut Vec<u8>) -> Option<Transmit> {
-		if !self.paths[path].keep_alive_probe || self.spaces[SpaceId::Data].crypto.is_none() {
+		if !self.paths[path].keep_alive_probe || self.spaces.data.crypto.is_none() {
 			return None;
 		}
 		// A path not yet validated gets its probe once it can afford one.
@@ -3421,7 +3436,10 @@ impl<R: Route> Conn<R> {
 		}
 
 		let space_id = space;
-		let space = &mut self.spaces[space];
+		// A freed space reads as empty, so only empty CRYPTO data passed the check above
+		let Some(space) = self.spaces.get_mut(space) else {
+			return Ok(());
+		};
 		let max = end.saturating_sub(space.crypto_stream.bytes_read());
 		if max > self.config.crypto_buffer_size as u64 {
 			return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
@@ -3473,12 +3491,15 @@ impl<R: Route> Conn<R> {
 			{
 				state.client_hello = Some(outgoing.clone());
 			}
-			self.spaces[space].crypto_offset += outgoing.len() as u64;
 			trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-			self.spaces[space]
-				.pending
-				.crypto
-				.push_back(frame::Crypto { offset, data: outgoing });
+			// TLS writes only at a level whose keys it just gave, which no discard has freed
+			if let Some(packets) = self.spaces.get_mut(space) {
+				packets.crypto_offset += outgoing.len() as u64;
+				packets
+					.pending
+					.crypto
+					.push_back(frame::Crypto { offset, data: outgoing });
+			}
 		}
 	}
 
@@ -3494,7 +3515,10 @@ impl<R: Route> Conn<R> {
 			self.next_crypto = Some(self.crypto.next_1rtt_keys().expect("handshake should be complete"));
 		}
 
-		self.spaces[space].crypto = Some(crypto);
+		// Keys arrive for a level before it can be discarded
+		if let Some(packets) = self.spaces.get_mut(space) {
+			packets.crypto = Some(crypto);
+		}
 		debug_assert!(space as usize > self.highest_space as usize);
 		self.highest_space = space;
 	}
@@ -3508,7 +3532,9 @@ impl<R: Route> Conn<R> {
 				*token = Bytes::new();
 			}
 		}
-		self.spaces[space_id].discard();
+		if let Some(packets) = self.spaces.get_mut(space_id) {
+			packets.discard();
+		}
 		// Only path 0 ran the handshake
 		let path = R::ZERO;
 		let p = &mut self.paths[path];
@@ -3519,6 +3545,7 @@ impl<R: Route> Conn<R> {
 		// Once the handshake is confirmed, which discards its keys after the Initial ones, the path
 		// keeps only its 1-RTT space. A Retry discards the Initial keys alone, and starts again.
 		if space_id == SpaceId::Handshake && self.spaces[SpaceId::Initial].crypto.is_none() {
+			self.spaces.end_handshake();
 			p.spaces.end_handshake();
 		}
 		// Discarding keys is progress, so the backoff from probing the old space
@@ -4021,21 +4048,28 @@ impl<R: Route> Conn<R> {
 				};
 
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
-				self.spaces[SpaceId::Initial] = PacketSpace {
-					crypto: Some(self.crypto.initial_keys(rem_cid, self.side.side())),
-					crypto_offset: client_hello.len() as u64,
-					..PacketSpace::new()
-				};
+				// A Retry comes before any Handshake keys, so the handshake's spaces are still held
+				let initial_keys = self.crypto.initial_keys(rem_cid, self.side.side());
+				if let Some(initial) = self.spaces.get_mut(SpaceId::Initial) {
+					*initial = PacketSpace {
+						crypto: Some(initial_keys),
+						crypto_offset: client_hello.len() as u64,
+						pending: spaces::Retransmits {
+							crypto: VecDeque::from([frame::Crypto {
+								offset: 0,
+								data: client_hello,
+							}]),
+							..spaces::Retransmits::default()
+						},
+						..PacketSpace::new()
+					};
+				}
 				// Packet numbers keep counting up past the Retry
 				let numbers = &mut self.paths[R::ZERO].spaces[SpaceId::Initial];
 				*numbers = NumberSpace {
 					next_packet_number: numbers.next_packet_number,
 					..NumberSpace::new(now)
 				};
-				self.spaces[SpaceId::Initial].pending.crypto.push_back(frame::Crypto {
-					offset: 0,
-					data: client_hello,
-				});
 
 				let token_len = packet.payload.len() - 16;
 				let ConnectionSide::Client { token, .. } = &mut self.side else {
@@ -4094,7 +4128,7 @@ impl<R: Route> Conn<R> {
 					self.issue_first_cids(now);
 				} else {
 					// Server-only
-					self.spaces[SpaceId::Data].pending.handshake_done = true;
+					self.spaces.data.pending.handshake_done = true;
 					self.discard_space(now, SpaceId::Handshake);
 					self.crypto.confirmed();
 					self.streams.waits.confirmed();
@@ -4257,7 +4291,7 @@ impl<R: Route> Conn<R> {
 		// Earned before anything this packet carries is charged against the cap, and granted now:
 		// the refill retires the credit deadline, so a later timeout would not grant it.
 		if self.streams.grant_receive_rate(now) {
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.spaces.data.pending.max_data = true;
 		}
 		let mut is_probing_packet = true;
 		let mut close = None;
@@ -4311,7 +4345,7 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::Stream(frame) => {
 					if self.streams.received(frame, payload_len)? {
-						self.spaces[SpaceId::Data].pending.max_data = true;
+						self.spaces.data.pending.max_data = true;
 					}
 				}
 				Frame::Ack(ack) => {
@@ -4361,7 +4395,7 @@ impl<R: Route> Conn<R> {
 						return Err(err);
 					}
 					if self.streams.received_reset(frame)? {
-						self.spaces[SpaceId::Data].pending.max_data = true;
+						self.spaces.data.pending.max_data = true;
 					}
 				}
 				Frame::DataBlocked { offset } => {
@@ -4387,10 +4421,7 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::StopSending(frame::StopSending { id, error_code }) => {
 					if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-						self.spaces[SpaceId::Data]
-							.pending
-							.reset_stream
-							.push((id, reliable_size));
+						self.spaces.data.pending.reset_stream.push((id, reliable_size));
 					}
 				}
 				// RFC 10069's PATH_ forms name the path, which ours never do for path 0 but a peer's
@@ -4588,7 +4619,7 @@ impl<R: Route> Conn<R> {
 		// on stopped streams. Incoming finishes/resets on open streams are not handled here as they
 		// are only freed, and hence only issue credit, once the application has been notified
 		// during a read on the stream.
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		self.streams.queue_max_stream_id(pending);
 
 		if let Some(reason) = close {
@@ -4747,9 +4778,7 @@ impl<R: Route> Conn<R> {
 		match inserted {
 			Inserted::Queued => {}
 			Inserted::Advanced { retired, reset_token } => {
-				self.spaces[SpaceId::Data]
-					.pending
-					.retire_cids(R::id(path), retired, paths)?;
+				self.spaces.data.pending.retire_cids(R::id(path), retired, paths)?;
 				self.set_reset_token(path, reset_token);
 			}
 			Inserted::Stale => {
@@ -4757,7 +4786,7 @@ impl<R: Route> Conn<R> {
 				// RETIRE_CONNECTION_ID might not have been previously sent if e.g. a
 				// range of connection IDs larger than the active connection ID limit
 				// was retired all at once via retire_prior_to.
-				return self.spaces[SpaceId::Data].pending.retire_cids(
+				return self.spaces.data.pending.retire_cids(
 					R::id(path),
 					frame.sequence..frame.sequence.saturating_add(1),
 					paths,
@@ -4774,9 +4803,7 @@ impl<R: Route> Conn<R> {
 			&& queue.active_seq() == 0
 			&& let Some((reset_token, retired)) = queue.next_in_order()
 		{
-			self.spaces[SpaceId::Data]
-				.pending
-				.retire_cids(R::id(path), retired, paths)?;
+			self.spaces.data.pending.retire_cids(R::id(path), retired, paths)?;
 			self.set_reset_token(path, reset_token);
 		}
 		Ok(())
@@ -4796,7 +4823,7 @@ impl<R: Route> Conn<R> {
 	/// handled
 	#[inline]
 	fn forget_retired_new_cids(&mut self) {
-		if !self.spaces[SpaceId::Data].pending.new_cids.is_empty() {
+		if !self.spaces.data.pending.new_cids.is_empty() {
 			self.forget_retired_new_cids_now();
 		}
 	}
@@ -4805,7 +4832,7 @@ impl<R: Route> Conn<R> {
 	#[inline(never)]
 	fn forget_retired_new_cids_now(&mut self) {
 		let cids = &self.cids;
-		self.spaces[SpaceId::Data].pending.new_cids.retain(|issued| {
+		self.spaces.data.pending.new_cids.retain(|issued| {
 			R::path(issued.path)
 				.and_then(|path| cids.get(path))
 				.is_some_and(|cids| cids.local.is_active(issued.sequence))
@@ -4944,7 +4971,7 @@ impl<R: Route> Conn<R> {
 				}
 			}
 			self.ack_frequency.on_lost(R::id(path), packet);
-			self.spaces[SpaceId::Data].pending |= info.retransmits;
+			self.spaces.data.pending |= info.retransmits;
 			if let Some(frames) = self.paths[path].route.take_sent(packet)
 				&& let Some(conn) = R::many(self)
 			{
@@ -4997,7 +5024,7 @@ impl<R: Route> Conn<R> {
 		// Rebinding is this end's doing, so it closes nothing: it switches only while the queue has
 		// room for every retirement a switch makes, at most a queue's worth, and otherwise keeps
 		// the peer's connection ID it sends to
-		if self.spaces[SpaceId::Data].pending.retire_room(self.retiring_paths()) >= CidQueue::LEN as u64 {
+		if self.spaces.data.pending.retire_room(self.retiring_paths()) >= CidQueue::LEN as u64 {
 			let switched = self.update_rem_cid(path);
 			debug_assert!(switched.is_ok(), "the queue had room");
 		}
@@ -5017,9 +5044,7 @@ impl<R: Route> Conn<R> {
 
 		// Retire the current remote CID and any CIDs we had to skip.
 		let paths = self.retiring_paths();
-		self.spaces[SpaceId::Data]
-			.pending
-			.retire_cids(R::id(path), retired, paths)?;
+		self.spaces.data.pending.retire_cids(R::id(path), retired, paths)?;
 		self.set_reset_token(path, reset_token);
 		Ok(())
 	}
@@ -5103,7 +5128,10 @@ impl<R: Route> Conn<R> {
 		// The ACK_FREQUENCY this packet carries, which every path's controller hears once the path
 		// is no longer borrowed
 		let mut ack_frequency_update = None;
-		let space = &mut self.spaces[space_id];
+		// A packet is built only in a space with keys, which no discard has freed
+		let Some(space) = self.spaces.get_mut(space_id) else {
+			return sent;
+		};
 		let p = &mut self.paths[path];
 		let numbers = &mut p.spaces[space_id];
 
@@ -5293,7 +5321,9 @@ impl<R: Route> Conn<R> {
 			self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 			return sent;
 		}
-		let space = &mut self.spaces[space_id];
+		let Some(space) = self.spaces.get_mut(space_id) else {
+			return sent;
+		};
 
 		// CRYPTO
 		while buf.len() + frame::Crypto::SIZE_BOUND < max_size {
@@ -5864,14 +5894,16 @@ impl<R: Route> Conn<R> {
 		let new = self.crypto.next_1rtt_keys().expect("only called for `Data` packets");
 		self.key_phase_size = new.local.confidentiality_limit().saturating_sub(KEY_UPDATE_MARGIN);
 		let old = mem::replace(
-			&mut self.spaces[SpaceId::Data]
+			&mut self
+				.spaces
+				.data
 				.crypto
 				.as_mut()
 				.unwrap() // safe because update_keys() can only be triggered by short packets
 				.packet,
 			mem::replace(self.next_crypto.as_mut().unwrap(), new),
 		);
-		self.spaces[SpaceId::Data].sent_with_keys = 0;
+		self.spaces.data.sent_with_keys = 0;
 		self.prev_crypto = Some(PrevCrypto {
 			crypto: old,
 			end_packet,
@@ -6180,7 +6212,7 @@ impl<R: Route> Conn<R> {
 		let numbers = &p.spaces[SpaceId::Data];
 		let pn = p.packet_number_filter.peek(numbers);
 		let pn_len = PacketNumber::new(pn, numbers.largest_acked_packet.unwrap_or(0)).len();
-		self.spaces[SpaceId::Data].overhead_1rtt(cid_len, pn_len)
+		self.spaces.data.overhead_1rtt(cid_len, pn_len)
 	}
 
 	/// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
@@ -6192,7 +6224,7 @@ impl<R: Route> Conn<R> {
 		let ConnectionSide::Server { server_config } = &self.side else {
 			return;
 		};
-		let new_tokens = &mut self.spaces[SpaceId::Data].pending.new_tokens;
+		let new_tokens = &mut self.spaces.data.pending.new_tokens;
 		for _ in 0..server_config.validation_token.sent {
 			new_tokens.push(self.paths[path].data.remote);
 		}

@@ -40,8 +40,8 @@ const PACKET_QUEUE: usize = 1024;
 /// dropped and its caller retries.
 const REQUEST_QUEUE: usize = 64;
 
-/// How often the listener expires sessions and the caller repeats its handshake, as libsrt.
-const TICK: Duration = Duration::from_millis(100);
+/// How often the caller repeats its handshake, as libsrt.
+const HANDSHAKE_RETRY: Duration = Duration::from_millis(100);
 
 /// The largest UDP payload, so no datagram is ever truncated into a different packet.
 const MAX_DATAGRAM: usize = 65_535;
@@ -271,20 +271,6 @@ async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> Receiv
 	Ok((packet, from))
 }
 
-/// The reason a handshake refusal carries: SRT puts it in the handshake type field, a big-endian
-/// `i32` 36 bytes in (16 of header, then version, encryption and extension, sequence number,
-/// MSS, and flow window), which kodecs-srt doesn't expose on its packets.
-fn refusal(packet: &Packet) -> Option<RejectReason> {
-	let mut bytes = Vec::new();
-	packet.serialize(&mut bytes);
-	// A handshake is control type 0.
-	if bytes.get(..2)? != [0x80, 0] {
-		return None;
-	}
-	let shake = i32::from_be_bytes(bytes.get(36..40)?.try_into().ok()?);
-	RejectReason::try_from(shake).ok()
-}
-
 /// The task behind a [`Connection`].
 struct Task {
 	connection: DuplexConnection,
@@ -494,7 +480,7 @@ impl Listener {
 		let (responses_tx, responses) = mpsc::unbounded_channel();
 		let clock = Clock::start();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(clock.now(), local_addr, settings),
+			listener: MultiplexListener::new(clock.now(), local_addr, settings, &mut rand::rng()),
 			clock,
 			socket,
 			requests: requests_tx,
@@ -535,7 +521,6 @@ impl ListenerTask {
 	async fn run(mut self) {
 		let mut buffer = Vec::new();
 		let mut out = Vec::new();
-		let mut tick = Instant::now();
 		let mut input = Input::Timer;
 		// The local address the datagram in `input` arrived on, which every packet sent in
 		// answer to it leaves from.
@@ -567,17 +552,11 @@ impl ListenerTask {
 						}
 					}
 				}
-				Action::RejectConnection(session, packet) => {
-					let reason = packet.as_ref().and_then(|(packet, _)| refusal(packet));
-					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session)
-						&& let Some(reason) = reason
-					{
+				Action::RejectConnection(session, reason, packet) => {
+					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(Err(reason));
 					}
-					match packet {
-						Some(packet) => self.socket.send(&mut out, &packet, local).await.map_err(drop),
-						None => Ok(()),
-					}
+					self.socket.send(&mut out, &packet, local).await.map_err(drop)
 				}
 				Action::OpenConnection(session, opened) => {
 					let (packet, connection) = *opened;
@@ -628,6 +607,7 @@ impl ListenerTask {
 					if self.idle() {
 						break;
 					}
+					let deadline = self.listener.next_timer(self.clock.now());
 					input = tokio::select! {
 						biased;
 						// kodecs-srt applies no answer that outlived its handshake.
@@ -637,8 +617,7 @@ impl ListenerTask {
 							Input::AccessResponse(Some((response.session, response.answer)))
 						}
 						// Ahead of the socket, so sustained traffic can't starve it.
-						_ = clock::sleep_until(tick) => {
-							tick = Instant::now().saturating_add(TICK);
+						_ = clock::sleep_until(self.clock.to_kio(deadline)) => {
 							self.open.retain(|_, packets| !packets.is_closed());
 							local = None;
 							Input::Timer
@@ -717,7 +696,7 @@ async fn handshake(
 	let local = socket.local_addr()?;
 	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 	let clock = Clock::start();
-	let connect = Connect::new(remote, local.ip(), settings, stream_id);
+	let connect = Connect::new(remote, local.ip(), settings, stream_id, &mut rand::rng());
 
 	let ipv6 = local.is_ipv6();
 	let sender = Socket::Udp(socket.clone(), ipv6);
@@ -726,11 +705,11 @@ async fn handshake(
 		let mut out = Vec::new();
 		let (mut induction, packet) = connect.start();
 		let _ = sender.send(&mut out, &packet, None).await;
-		let mut tick = Instant::now().saturating_add(TICK);
+		let mut tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 		let mut conclusion = loop {
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(TICK);
+					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 					let _ = sender.send(&mut out, &induction.retransmit(), None).await;
 				}
 				packet = receive(socket, ipv6, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
@@ -747,12 +726,12 @@ async fn handshake(
 				},
 			}
 		};
-		tick = Instant::now().saturating_add(TICK);
+		tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 		loop {
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(TICK);
-					let _ = sender.send(&mut out, &conclusion.retransmit(), None).await;
+					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
+					let _ = sender.send(&mut out, &conclusion.retransmit(clock.now()), None).await;
 				}
 				packet = receive(socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
 					ConclusionStep::Connected(connection) => return Ok(connection),

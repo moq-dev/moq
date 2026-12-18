@@ -122,10 +122,6 @@ New on 2026-11-15, from the prior art this is closest to:
   move. A warm offer and its data path belong to the post-lite-07
   [cache-aware routing proposal](/quest/0.23/cache-routing/select.md).
 
-## Required
-
-- [Recover a stalled read on an ended track](/quest/0.22.0/ended-track-stall.md) - finish local copy recovery before validating failover
-
 ## Related
 
 - [Standby bindings](/quest/0.23/route-health-standby-bindings.md) - exposing the opt-in to other languages requires a breaking release

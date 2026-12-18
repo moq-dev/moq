@@ -88,7 +88,7 @@ function restate(version: Version, id = 0n) {
 // A lite-07 live join reaching back past every group, so it takes every group still within `max`
 // milliseconds of the live edge.
 function within(max: number): WireRange {
-	return { start: { live: { min: NO_MAX_DELAY, max } } };
+	return { start: { live: { min: Number.MAX_SAFE_INTEGER, max } } };
 }
 
 test.each([Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06])(
@@ -1815,7 +1815,7 @@ test("lite draft-07: a placed join re-ranks in-flight history without an edit", 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -1845,7 +1845,7 @@ test("lite draft-07: a routed placed join re-ranks in-flight history without an 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -2950,7 +2950,8 @@ test("lite draft-07: a finished track answers a live range and its withheld drop
 // judged it. Mirrors the Rust `lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age`.
 const heldOldCases = [
 	[100, 1000, { old: { start: 1n, end: 2n, maxAge: 100 } }],
-	[NO_MAX_DELAY, 100, { drop: { start: 1n, end: 2n } }],
+	[Number.MAX_SAFE_INTEGER, null, { old: { start: 1n, end: 2n, maxAge: Number.MAX_SAFE_INTEGER } }],
+	[null, 100, { drop: { start: 1n, end: 2n } }],
 ] as const;
 for (const resolved of [true, false]) {
 	test.each(heldOldCases)(`lite-07: held OLD %s (resolved ${resolved})`, async (max, nextMax, verdict) => {

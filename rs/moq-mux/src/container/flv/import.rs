@@ -1080,14 +1080,11 @@ fn take_fourcc(cursor: &mut &[u8]) -> Option<[u8; 4]> {
 
 /// How long the audio `data` plays, when its codec's header or packet clock says without decoding.
 fn stated_duration(config: &AudioConfig, data: &[u8]) -> Option<Timestamp> {
-	let header = match &config.codec {
-		AudioCodec::Mp3 => return crate::codec::mp3::duration(data),
-		AudioCodec::Ac3 => crate::codec::ac3::parse_header(data).ok()?,
-		AudioCodec::Ec3 => crate::codec::eac3::carried_header(data).ok()?,
-		AudioCodec::AAC(_) => return crate::codec::aac::frame_duration(config.description.as_deref()?),
-		_ => return crate::container::legacy::Audio::new(config)?.duration(data),
-	};
-	Timestamp::from_scale(header.samples, header.sample_rate.into()).ok()
+	match &config.codec {
+		AudioCodec::Mp3 => crate::codec::mp3::duration(data),
+		AudioCodec::AAC(_) => crate::codec::aac::frame_duration(config.description.as_deref()?),
+		_ => crate::container::legacy::Audio::new(config)?.duration(data),
+	}
 }
 
 /// Where audio from `timestamp` lasting `duration` ends, in microseconds, counting only whole

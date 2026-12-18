@@ -256,7 +256,7 @@ impl<R: Route> Conn<R> {
 		let target = self.bandwidth_probe.target;
 		if target == 0
 			|| !self.state.is_established()
-			|| self.spaces[SpaceId::Data].crypto.is_none()
+			|| self.spaces.data.crypto.is_none()
 			|| self.paths[path].data.challenge.is_some()
 		{
 			return Ready::Idle;

@@ -34,7 +34,9 @@
 //! a newer route serves, it continues from the serving route's copy of the same group at the
 //! same frame, found in that copy's cache or fetched from it, skipping the bytes of a frame
 //! already read. Once its copy fails, any other copy still holding the group continues it
-//! first, since a group's name fixes its content.
+//! first, since a group's name fixes its content. Once the track ended cleanly, no standby moves
+//! it off a stalled copy, so once the stall outlasts the reader's budget, another copy that
+//! gives the read progress continues it rather than the group going stale.
 //!
 //! A group is handed out once however many copies deliver it: the reader skips any
 //! key its [`track::Subscriber`] already handed out, the same record that keeps a

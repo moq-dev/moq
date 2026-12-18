@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `json::Subscribing` builds a `json::Consumer` without the `async` feature: `Subscribing::from_track` and `Subscribing::from_entry` are the poll counterparts of `Consumer::from_track` and `Entry::subscribe`, resolving through `poll_ok` or as a `kio::Task`. An unsupported mode or escaping `broadcast` reference is refused at construction.
 - `container::isobmff::{Error, Result}` name the error fragmented MP4, CMAF, and regular MP4 share. `container::fmp4::{Error, Result}` re-export them, so existing code is unchanged.
 
+### Changed
+
+- A legacy, LOC, or raw AC-3 or E-AC-3 track's frames state their duration from each syncframe header, as FLV import already did, so a decoder that releases two periods together no longer stretches the second one's timing.
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.25...moq-mux-v0.22.0) - 2026-12-06
 
 ### Added

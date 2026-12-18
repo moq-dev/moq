@@ -89,8 +89,10 @@ read or accept (an unknown field, a `revalidate` without `expires`, an invalid
 good, as `Unauthorized`, since asking again gets the same answer. WebSocket admission
 happens after SETUP, just like QUIC, so auth never fails the upgrade: rejected
 credentials (401 or 403) close the session as `Unauthorized`, or as `Expired`
-or `MalformedAuthToken` for those reasons, which stops the client's reconnect
-loop, and an unreachable auth server closes it with application code 502.
+or `MalformedAuthToken` for those reasons, and an unreachable auth server closes
+it with application code 502. A close before the client's first session on a URL
+was admitted stops its reconnect loop, whatever the code: new `tokens` alone do
+not restart it, a new URL or a disable and re-enable does.
 
 **Refusal detail.** A `forbidden` refusal may add a `detail`, 1 to 32 of `a-z`,
 `0-9`, `_`, and `-`, such as `{"reason":"forbidden","detail":"plan-limit"}`, naming
@@ -117,8 +119,12 @@ credential's grant, which closes the session unless an
 `label` keeps the session and moves its later stats. Any other failure retries with backoff and the session lives
 until `expires`, so an outage always has the bound the server chose. A grant
 with `revalidate` must set `expires` for that reason. A session that
-reaches `expires` closes as `Expired` rather than `Unauthorized`, which also
-stops the reconnect loop: refresh the token, then reconnect with the new URL.
+reaches `expires` closes as `Expired` rather than `Unauthorized`. Once a URL has
+admitted a session, the client keeps redialing it with backoff after any close,
+`Expired` included, presenting whatever credentials it holds then: a
+`Moq.Connection` given renewing `tokens` recovers on the next dial, while one
+whose only credential is an expired `?jwt=` in its URL keeps being refused with
+`Expired` until it is given a new URL.
 
 **End.** Every close reports `end` with the reason, the duration, and the
 bytes sent and received, plus the refusal's `detail` when a revalidation ended it as `forbidden`. An event with `auth` names one attached credential;

@@ -19,11 +19,16 @@ pub struct Args {
 	#[usage(long)]
 	pub output: Option<String>,
 
-	/// A ladder rung as `size:bitrate` (short-side pixels : bits per second), repeatable,
-	/// e.g. `--rung 720:2500000 --rung 360:600000`. Short sides and bitrates must
-	/// increase together; input order does not matter. Rungs above the source
-	/// are dropped. A same-size rung needs a lower known bitrate or deinterlacing.
-	/// Defaults to a 240p..1080p ladder capped by the default video cap formula.
+	/// A ladder rung as `size:bitrate[:codec[:fps]]` (short-side pixels : bits per
+	/// second : `h264` or `h265` : maximum frames per second), repeatable, e.g.
+	/// `--rung 1080:8000000:h264 --rung 720:2500000::30`. Within each codec, short
+	/// sides and bitrates must increase together; input order does not matter.
+	/// Rungs above the source are dropped. A same-size rung needs a lower known
+	/// bitrate or deinterlacing, unless naming a codec on any rung made its codec,
+	/// other than the source's, a fallback ranked below the source. The fps cap is
+	/// whole frames per second. A faster source is divided down to the fps
+	/// cap (60 to 30, 50 to 25). The codec defaults to H.264 and the fps to the
+	/// source's. Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
 
@@ -87,7 +92,8 @@ pub struct Args {
 	pub v4l2_decoder: Option<std::path::PathBuf>,
 }
 
-/// A `size:bitrate` rung, e.g. `720:2500000`.
+/// A `size:bitrate[:codec[:fps]]` rung, e.g. `720:2500000`, `1080:8000000:h264`, or
+/// `720:2500000::30`.
 ///
 /// A newtype because Usage builds a value through `FromStr`, and `Rung` is not ours.
 #[derive(Clone)]
@@ -97,17 +103,33 @@ impl std::str::FromStr for RungArg {
 	type Err = String;
 
 	fn from_str(arg: &str) -> Result<Self, Self::Err> {
-		let (size, bitrate) = arg
-			.split_once(':')
-			.ok_or_else(|| format!("expected size:bitrate, got `{arg}`"))?;
+		let mut fields = arg.split(':');
+		let (Some(size), Some(bitrate), codec, fps, None) = (
+			fields.next(),
+			fields.next(),
+			fields.next(),
+			fields.next(),
+			fields.next(),
+		) else {
+			return Err(format!("expected size:bitrate[:codec[:fps]], got `{arg}`"));
+		};
 		let size: u32 = size.parse().map_err(|e| format!("invalid short side `{size}`: {e}"))?;
 		let bitrate: u64 = bitrate
 			.parse()
 			.map_err(|e| format!("invalid bitrate `{bitrate}`: {e}"))?;
-		Ok(Self(moq_transcode::Rung::new(
-			size,
-			moq_net::bandwidth::Rate::from_bps(bitrate),
-		)))
+		let mut rung = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));
+		rung.codec = match codec {
+			None | Some("") => None,
+			Some(codec) => Some(codec.parse::<moq_video::encode::Codec>().map_err(|e| e.to_string())?),
+		};
+		rung.max_framerate = match fps {
+			None | Some("") => None,
+			Some(fps) => {
+				let fps: u32 = fps.parse().map_err(|e| format!("invalid fps `{fps}`: {e}"))?;
+				Some(moq_video::FrameRate::new(fps, 1).map_err(|e| format!("invalid fps `{fps}`: {e}"))?)
+			}
+		};
+		Ok(Self(rung))
 	}
 }
 
@@ -326,6 +348,45 @@ impl Following {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn rungs_with_and_without_a_codec_and_fps_cap() {
+		let parse = |arg: &str| arg.parse::<RungArg>().map(|rung| rung.0);
+		let fps = |fps| Some(moq_video::FrameRate::new(fps, 1).unwrap());
+		for (arg, size, bitrate, codec, max) in [
+			("720:2500000", 720, 2_500_000, None, None),
+			(
+				"1080:8000000:h264",
+				1080,
+				8_000_000,
+				Some(moq_video::encode::Codec::H264),
+				None,
+			),
+			("720:2500000::30", 720, 2_500_000, None, fps(30)),
+			("720:2500000::", 720, 2_500_000, None, None),
+			(
+				"720:2000000:h265:25",
+				720,
+				2_000_000,
+				Some(moq_video::encode::Codec::H265),
+				fps(25),
+			),
+		] {
+			let mut expected = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));
+			expected.codec = codec;
+			expected.max_framerate = max;
+			assert_eq!(parse(arg).unwrap(), expected, "{arg}");
+		}
+		for arg in [
+			"720",
+			"720:2500000:vp9",
+			"720:2500000::0",
+			"720:2500000::x",
+			"720:2500000:h264:30:1",
+		] {
+			assert!(parse(arg).is_err(), "{arg}");
+		}
+	}
 
 	#[test]
 	fn audio_layouts_with_and_without_a_bitrate() {

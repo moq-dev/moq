@@ -60,6 +60,14 @@ and `send_fps`/`recv_fps`) plus delivery accounting for the subscribe side:
   many samples that interval contains. Do not read the interval percentiles
   against the cumulative `latency_samples`.
 
+With `RUST_LOG=info,moq_bench::arrivals=debug`, each subscription also logs a `first
+frame` line with `ms`, how long after subscribing its first frame arrived (the time a
+joining viewer sees nothing), and the `group` it came from; a `frame gap` line with `ms`
+for every later gap over 100 ms between two of its frames, a stall the keyframe latency
+samples miss when it falls inside a group; and a `lost before first frame` line for each
+gap or failed group before its first frame, which the loss count below cannot see. The
+gap threshold ignores the frame rate, so a low-rate preset logs a gap for every frame.
+
 Subscribers read each track in key order, the way a player does, and count loss
 from the group numbers the keyframe headers carry: every number skipped between two
 groups the read reached is lost, so loss reflects dropped groups rather than QUIC

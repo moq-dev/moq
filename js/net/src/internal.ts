@@ -37,12 +37,11 @@ import type {
 	WireRecord,
 } from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
-import * as Varint from "./varint.ts";
 import type { Budget, Holdings, Resolved, Window } from "./window.ts";
 import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
-/** A null {@link Live.max} in milliseconds, which the model holds as the largest value every peer can read. */
-export const NO_MAX_DELAY = Varint.MAX_U53;
+/** A null {@link Live.max}, one millisecond beyond every safe finite budget. */
+export const NO_MAX_DELAY = 2 ** 53;
 
 /** A datagram track's properties as the stream track info a wire answers with: no groups, so no age, refresh, or compression. */
 export function datagramTrackInfo(info: datagram.Info): Info {
@@ -1133,6 +1132,8 @@ interface Hooks {
 	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
+	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
+	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
 	 * Make a new track a metadata copy, before it holds any group: each group it creates holds
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.

@@ -16,6 +16,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
+import { announceWriter } from "./announce_writer.test-util.ts";
 import { Connection, probeLevel } from "./connection.ts";
 import { Datagrams } from "./datagram.ts";
 import { Goaway } from "./goaway.ts";
@@ -1111,42 +1112,6 @@ for (const [name, violate] of [
 	});
 }
 
-// Reach the Announce Stream `quic` opens: `reset` resets it with `code`, 0 as a browser reports a closing
-// session's, and `stop` fails its writes from then on with the error a peer's STOP_SENDING raises.
-function announceWriter(quic: MockTransport): { reset(code?: number): void; stop(): void } {
-	let announce: WritableStreamDefaultWriter<Uint8Array> | undefined;
-	let stopped = false;
-	const create = quic.createUnidirectionalStream.bind(quic);
-	quic.createUnidirectionalStream = async (options) => {
-		const stream = await create(options);
-		const getWriter = stream.getWriter.bind(stream);
-		stream.getWriter = () => {
-			const writer = getWriter();
-			const write = writer.write.bind(writer);
-			let first = true;
-			writer.write = (chunk) => {
-				if (first && chunk?.[0] === DataType.Announce) announce = writer;
-				first = false;
-				if (stopped && writer === announce) {
-					return Promise.reject(
-						Object.assign(new Error("stopped"), { source: "stream", streamErrorCode: 0 }),
-					);
-				}
-				return write(chunk);
-			};
-			return writer;
-		};
-		return stream;
-	};
-	return {
-		reset: (code = 0) =>
-			void defined(announce).abort(Object.assign(new Error("gone"), { source: "stream", streamErrorCode: code })),
-		stop: () => {
-			stopped = true;
-		},
-	};
-}
-
 // A server closing a session resets its Announce Stream and stops the client's before its close
 // arrives, with a code Chrome reports as an application's 0: the client takes the server for
 // leaving, its routes end, and the session's close says why.
@@ -1176,6 +1141,8 @@ for (const name of ["resets", "stops"] as const) {
 		try {
 			expect(await atServer.next()).toMatchObject({ prefix: Path.from("up/cam"), kind: "start" });
 			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
+			const ended = atClient.next();
+			while (!atClient.synced.peek()) await atClient.synced.changed();
 
 			if (name === "resets") {
 				serverAnnounce.reset();
@@ -1184,7 +1151,10 @@ for (const name of ["resets", "stops"] as const) {
 				// The client learns of the stop on its next send.
 				late.push(up.route(Path.from("up/late")));
 			}
-			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "offline" });
+			expect(await ended).toMatchObject({ prefix: Path.from("down/room"), kind: "offline" });
+			// With no reconnect loop to discover it next, a leaving peer's routes are simply gone,
+			// and the listing stays synced (`Reload` holds its own across the departure).
+			expect(atClient.synced.peek()).toBe(true);
 			// What the peer still sends on its own stream about the routes that ended, such as a
 			// claim it now withdraws, is ignored.
 			if (name === "stops") room.broadcast.close();

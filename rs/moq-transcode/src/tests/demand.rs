@@ -2,7 +2,7 @@ use super::*;
 
 /// A published software rung, with its catalog cursor for observing retirement.
 async fn serve(
-	source: &Source,
+	source: moq_net::broadcast::Consumer,
 ) -> (
 	moq_net::track::Consumer,
 	moq_mux::catalog::Consumer<()>,
@@ -23,7 +23,7 @@ async fn serve(
 	};
 	let output = moq_net::broadcast::Info::new().produce();
 	let consumer = output.consume();
-	let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
+	let transcoder = Transcoder::new(source, output, config).unwrap();
 	let task = tokio::spawn(transcoder.run());
 	let mut catalogs = moq_mux::catalog::Consumer::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 	await_catalog(&mut catalogs, |snapshot| {
@@ -39,7 +39,7 @@ async fn retirement_rides_out_an_open_live_group() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let mut source = source_catalog(320, 240);
 	let group = media_group(&source._track, Open::Append, frames(0, 1));
-	let (rung, mut catalogs, task) = serve(&source).await;
+	let (rung, mut catalogs, task) = serve(source.broadcast.consume()).await;
 	let mut viewer = rung.subscribe(None).await.unwrap();
 	let mut fetched = viewer.newest_group().await.unwrap().unwrap();
 	assert_eq!(fetched.start, 0);
@@ -61,7 +61,7 @@ async fn an_idle_rung_leaves_its_source_unused() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let source = source_catalog(320, 240);
 	let demand = source._track.demand();
-	let (rung, _catalogs, task) = serve(&source).await;
+	let (rung, _catalogs, task) = serve(source.broadcast.consume()).await;
 	assert!(!demand.wanted(), "the published ladder holds its source");
 	let viewer = rung.subscribe(None).await.unwrap();
 	rung::until_wanted(&demand, true).await.unwrap();
@@ -77,7 +77,7 @@ async fn retirement_waits_for_an_unclaimed_fetch() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let mut source = source_catalog(320, 240);
 	let source_fetches = source._track.requests();
-	let (rung, mut catalogs, task) = serve(&source).await;
+	let (rung, mut catalogs, task) = serve(source.broadcast.consume()).await;
 	let _viewer = rung.subscribe(None).await.unwrap();
 	assert!(source._track.subscription_changed().await.unwrap().is_some());
 
@@ -109,7 +109,7 @@ async fn a_media_finish_before_the_catalog_drains_a_fetch() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let mut source = source_catalog(320, 240);
 	let source_fetches = source._track.requests();
-	let (rung, _catalogs, task) = serve(&source).await;
+	let (rung, _catalogs, task) = serve(source.broadcast.consume()).await;
 	let mut viewer = rung.subscribe(None).await.unwrap();
 	assert!(source._track.subscription_changed().await.unwrap().is_some());
 
@@ -139,4 +139,71 @@ async fn a_media_finish_before_the_catalog_drains_a_fetch() {
 	while fetched.read_frame().await.unwrap().is_some() {}
 	assert!(fetched.finished().await.unwrap() > 0);
 	task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_catalog_does_not_finish_the_derivative() {
+	let source = source_catalog(320, 240);
+	let (_, mut catalogs, task) = serve(source.broadcast.consume()).await;
+	drop(source.catalog);
+	task.await.unwrap().unwrap();
+	assert!(catalogs.next().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_close_preserves_a_queued_catalog_end() {
+	let mut source = source_catalog(320, 240);
+	let (_, mut catalogs, task) = serve(source.broadcast.consume()).await;
+	source.catalog.modify(None).unwrap().video.flip = Some(true);
+	source.catalog.finish().unwrap();
+	source.broadcast.close();
+	assert_eq!(catalogs.next().await.unwrap().unwrap().value.video.flip, Some(true));
+	assert!(catalogs.next().await.unwrap().is_none());
+	task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retracted_route_preserves_the_in_flight_catalog_outcome() {
+	for finish in [false, true] {
+		let relay = moq_tokio::origin::spawn();
+		let route = relay.route("live", Default::default()).unwrap();
+		let mut source = source_catalog_on(route.broadcast().clone(), 320, 240);
+		let front = relay.consume().request("live", None).await.unwrap();
+		let (rung, mut catalogs, task) = serve(front.clone()).await;
+		source.broadcast.close();
+		front.closed().await;
+		// Prove the existing subscription still carries data after the route is gone.
+		source.catalog.modify(None).unwrap().video.flip = Some(true);
+		assert_eq!(catalogs.next().await.unwrap().unwrap().value.video.flip, Some(true));
+		assert!(matches!(
+			rung.info().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
+		if finish {
+			source.catalog.finish().unwrap();
+			assert!(catalogs.next().await.unwrap().is_none());
+		} else {
+			drop(source.catalog);
+			assert!(catalogs.next().await.is_err());
+		}
+		task.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retracted_route_cannot_hold_the_derivative_open() {
+	let relay = moq_tokio::origin::spawn();
+	let route = relay.route("live", Default::default()).unwrap();
+	let source = source_catalog_on(route.broadcast().clone(), 320, 240);
+	let front = relay.consume().request("live", None).await.unwrap();
+	let (_, mut catalogs, task) = serve(front.clone()).await;
+	source.broadcast.close();
+	front.closed().await;
+	kio::clock::timeout(std::time::Duration::from_secs(5), task)
+		.await
+		.expect("a withdrawn route cannot hold the derivative open")
+		.unwrap()
+		.unwrap();
+	assert!(catalogs.next().await.is_err());
+	drop(source);
 }

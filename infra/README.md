@@ -428,8 +428,8 @@ All of this runs once and is done, except where marked.
    To rotate it, create a new key, replace both secrets, rerun a publish, then
    delete the old key.
 
-3. **Serve it.** With a `CLOUDFLARE_API_TOKEN` that may edit moq.dev's DNS,
-   Transform Rules, and Config Rules:
+3. **Serve it.** Supply a dedicated scoped `CLOUDFLARE_API_TOKEN` holding only
+   DNS Write, Zone Transform Rules Write, and Config Settings Write on `moq.dev`:
 
    ```bash
    just infra maven serve
@@ -438,8 +438,11 @@ All of this runs once and is done, except where marked.
 
    It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
    `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
-   Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
-   permissions on moq.dev. (Done 2026-11-29.)
+   Cloudflare validates against B2's certificate for the CNAME target. To rotate
+   the token, create a new scoped token with those three grants, run
+   `just infra maven serve` with it, verify the proxied CNAME, rewrite, strict
+   TLS rule, and served `maven-metadata.xml`, and only then revoke the previous
+   token. (Done 2026-11-29; verified with dedicated scoped grants 2026-12-17.)
 
 ## The Pages report bucket
 

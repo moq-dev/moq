@@ -152,7 +152,9 @@ pub(crate) async fn dial(
 	addr: std::net::SocketAddr,
 	transport: driver::transport::Config,
 ) -> (driver::endpoint::Endpoint, driver::connection::Connection) {
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -462,7 +464,9 @@ async fn reversed(version: &str) -> Reversed {
 	})()
 	.expect("certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");
@@ -476,7 +480,9 @@ async fn reversed(version: &str) -> Reversed {
 	.expect("server endpoint");
 	let addr = server.local_addr();
 
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -908,7 +914,9 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let pem = dir.path().join("cert.pem");
 	std::fs::write(&pem, cert.pem()).expect("write certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");

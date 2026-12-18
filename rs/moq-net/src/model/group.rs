@@ -417,6 +417,10 @@ pub(super) struct GroupState {
 	// so a read guard sets it without waking every consumer.
 	held: AtomicBool,
 
+	// One count per cursor that gave this copy back unread. Independent of the group
+	// channel so waiting for another hand-out never pins the copy in the cache.
+	returned: OnceLock<kio::Producer<()>>,
+
 	// The last frame index whose moq-timestamp Object ID was derived from frame 0, and that ID,
 	// so each join's Largest Object resumes the derivation instead of redoing it (see
 	// [`Consumer::last_object_edge`]). A frame's ID never changes once derived: frames are
@@ -1626,7 +1630,11 @@ impl GroupState {
 		let mut tail = self.tail().saturating_add(extra);
 		let mut slots = self.slots();
 		self.overflowed |= tail.saturating_add(slots) > MAX_CACHE_BYTES;
-		let floor = self.overflowed && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
+		let floor = self.overflowed
+			&& self.reflies()
+			&& self.held.load(Ordering::Relaxed)
+			&& !wanted
+			&& !self.returned.get().is_some_and(kio::Producer::wanted);
 		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
 			false => MAX_CACHE_BYTES,
@@ -2639,6 +2647,7 @@ impl Producer {
 			adopted: None,
 			pace: pace.clone(),
 			held: AtomicBool::new(false),
+			returned: OnceLock::new(),
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
@@ -4273,6 +4282,7 @@ impl Handle {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_unwanted(&self, err: Error) -> bool {
 		match self.state.write_unwanted() {
+			kio::Unwanted::Idle(guard) if guard.returned.get().is_some_and(kio::Producer::wanted) => false,
 			kio::Unwanted::Idle(guard) => {
 				self.commit_abort(guard, err);
 				true
@@ -4739,6 +4749,7 @@ impl Handle {
 			stats: stats::Meter::default(),
 			expiry: None,
 			expired: false,
+			lapse: Lapse::Off,
 			adopted: false,
 			carry: None,
 			idle: None,
@@ -4831,19 +4842,46 @@ impl Handle {
 		}
 	}
 
-	/// Poll for the group becoming unwanted (every consumer dropped).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// Wait until neither an active reader nor an unread return needs this group.
 	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.state.poll_wanted_changed(waiter, true).map(drop)
+		loop {
+			if ready!(self.state.poll_wanted_changed(waiter, true)).is_err() {
+				return Poll::Ready(());
+			}
+			// A cursor takes the reader before dropping its return. Check both under
+			// the lock that admits the first reader, just as in `owed`.
+			let state = self.state.read();
+			if let Some(returned) = state.returned.get()
+				&& returned.poll_wanted_changed(waiter, true).is_pending()
+			{
+				drop(state);
+				return self.state.poll_closed(waiter);
+			}
+			if !self.state.wanted() {
+				return Poll::Ready(());
+			}
+		}
 	}
 
-	/// Whether a reader is owed the rest of the group: one holds it, or none has yet and some
-	/// cursor of its track admits it.
+	/// Keep this copy owed until the cursor takes it again or passes it.
+	#[cfg(feature = "async")]
+	pub(super) fn give_back(&self) -> kio::Consumer<()> {
+		self.state
+			.read()
+			.returned
+			.get_or_init(|| kio::Producer::new(()))
+			.consume()
+	}
+
+	/// Whether a reader holds the group, gave it back unread, or may still take it first.
 	fn owed(&self) -> bool {
-		// Held before counted: a reader is marked only once it counts, so seeing the mark first
-		// means its count shows too, unless it already left.
-		let held = self.held();
-		self.state.wanted() || (!held && self.cache.admits().admits(self.info.start))
+		let state = self.state.read();
+		if state.returned.get().is_some_and(kio::Producer::wanted) || self.state.wanted() {
+			return true;
+		}
+		let held = state.held.load(Ordering::Relaxed);
+		drop(state);
+		!held && self.cache.admits().admits(self.info.start)
 	}
 
 	/// Ready once the group's outcome is final, finished included, or no reader is owed the
@@ -4857,9 +4895,8 @@ impl Handle {
 		self.poll_unowed(waiter)
 	}
 
-	/// Poll until no reader is owed the rest of the group: none holds it, and either one did
-	/// and left, or none has yet and no cursor of its track admits it, the track gone or
-	/// closed included. Ready once the group closes too.
+	/// Wait for all readers and unread returns to leave. Before the first hand-out,
+	/// wait for every cursor to pass the group too. Closing the group ends either wait.
 	///
 	/// A group not yet handed out is owed to the cursors that admit it, since a session ingests
 	/// only groups some reader asked for, and the first to pick it up reads from the start:
@@ -4867,15 +4904,8 @@ impl Handle {
 	/// One every cursor passes over, outside its ranges or past its cap, is owed to nobody.
 	fn poll_unowed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
-			// Read before the count, as in `owed`.
 			let held = self.held();
-			if self.state.wanted() {
-				match self.state.poll_wanted_changed(waiter, true) {
-					Poll::Pending => return Poll::Pending,
-					Poll::Ready(Ok(_)) => continue,
-					Poll::Ready(Err(_)) => return Poll::Ready(()),
-				}
-			}
+			ready!(self.poll_unwanted(waiter));
 			if held {
 				return Poll::Ready(());
 			}
@@ -4895,11 +4925,9 @@ impl Handle {
 				// A reader that arrived and left before that registered shows only here.
 				// One that arrived since is still counted, and its arrival wakes `waiter`.
 				Poll::Pending => {
-					return if self.held() && !self.state.wanted() {
-						Poll::Ready(())
-					} else {
-						Poll::Pending
-					};
+					if !self.held() {
+						return Poll::Pending;
+					}
 				}
 			}
 		}
@@ -5003,6 +5031,9 @@ pub struct Consumer {
 	// hands it out, while its reader is waiting for the first or next frame.
 	expiry: Option<Arc<dyn Expiry>>,
 	expired: bool,
+	// Whether the budget giving up on the read under way waits for it to try another copy
+	// first; see [`Lapse`].
+	lapse: Lapse,
 	// A replacement copy was adopted and has not yet returned a frame that matches. Its
 	// ordinals match this group's only while its Object IDs do.
 	adopted: bool,
@@ -5013,6 +5044,27 @@ pub struct Consumer {
 	idle: Option<Box<Idle<()>>>,
 	// The last frame read parked with no gate set up yet.
 	parked: bool,
+}
+
+/// Whether the budget giving up on a read waits for the read to try another copy first: only a
+/// read in [`Consumer::poll_resumed`] can take one in the same poll, so every other wait, such as
+/// a publisher's or the wire's, keeps the budget's verdict.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Lapse {
+	#[default]
+	Off,
+	Armed,
+	/// The budget gave up on a read stalled on an ended track's serving copy.
+	Lapsed,
+}
+
+/// What a read in [`Consumer::poll_resumed`] needs from a copy to get on.
+#[derive(Clone, Copy)]
+enum Progress {
+	/// The next frame, or the group's end there.
+	Frame,
+	/// The group's end.
+	End,
 }
 
 /// Drop an end check's held copy once the reader moved to another copy itself.
@@ -5220,6 +5272,7 @@ impl Clone for Consumer {
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
+			lapse: Lapse::Off,
 			adopted: self.adopted,
 			carry: self.carry.as_deref().cloned().map(SendBox::new),
 			// A clone reads in parallel, so it parks for itself.
@@ -5382,7 +5435,7 @@ impl Consumer {
 		if self.index() != 0 {
 			return Poll::Ready(Err(Error::Lagged));
 		}
-		let head = ready!(self.poll_resumed(waiter, |group, waiter| {
+		let head = ready!(self.poll_resumed(waiter, Progress::Frame, |group, waiter| {
 			group.poll_flown(waiter, |group, _| {
 				let state = group.cursor.state.read();
 				Poll::Ready(state.check_read(0, group.cursor.raw).map(Some))
@@ -5494,6 +5547,15 @@ impl Consumer {
 	/// bills them as the transport delivers them. See [`stats::Meter::delegate`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> stats::Meter {
+		// Which cache account each session is served from, which `test/mixed-cache` reads to
+		// tell a track's role and a joiner's first group.
+		tracing::debug!(
+			target: "moq_net::cache::serve",
+			track = self.cursor.cache.id(),
+			group = self.start,
+			frame = self.cursor.index,
+			"group served",
+		);
 		self.stats.delegate()
 	}
 
@@ -5586,13 +5648,34 @@ impl Consumer {
 	fn poll_resumed<T>(
 		&mut self,
 		waiter: &kio::Waiter,
+		progress: Progress,
 		mut read: impl FnMut(&mut Self, &kio::Waiter) -> Poll<Result<Option<T>>>,
 	) -> Poll<Result<Option<T>>> {
+		// Once no copy gave a lapsed read progress, the budget's verdict stands.
+		let mut arm = true;
 		loop {
 			if let Some(err) = self.carry.as_ref().and_then(|carry| carry.failed.clone()) {
 				return Poll::Ready(Err(err));
 			}
+			self.lapse = if arm { Lapse::Armed } else { Lapse::Off };
 			let res = read(self, waiter);
+			// A stall on an ended track's serving copy outlasted the budget: another copy that
+			// gives the read progress continues it, else the budget's verdict stands. Ordinals
+			// name the same frames across copies only on a dense group.
+			if std::mem::replace(&mut self.lapse, Lapse::Off) == Lapse::Lapsed {
+				let dense = !self.cursor.state.read().sparse();
+				match self.lapsed(progress).filter(|_| dense) {
+					Some(replacement) => {
+						let index = self.cursor.index;
+						if let Some(recover) = self.recover_mut() {
+							recover.recovering(index, &Cause::Stalled);
+						}
+						self.adopt(replacement);
+					}
+					None => arm = false,
+				}
+				continue;
+			}
 			// The reader's own budget gave up on it: that is no route's doing.
 			if self.expired {
 				return res;
@@ -5712,23 +5795,7 @@ impl Consumer {
 				}
 				Poll::Pending => return Poll::Pending,
 			};
-			let recover = (self.carry.as_mut().and_then(|carry| carry.recover.as_mut()))
-				.expect("a replacement comes from recovery");
-			// Same frames by index, so only the channel changes; read progress and the
-			// cap stay this cursor's.
-			let (index, end, raw) = (self.cursor.index, self.cursor.end, self.cursor.raw);
-			// Another read, such as `poll_finished`, may move the cursor while a frame read
-			// is parked on the old copy.
-			Idle::disarm(&mut self.idle);
-			recover.adopt(&replacement);
-			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
-			self.cursor = replacement.group.cursor;
-			self.cursor.index = index;
-			self.cursor.at(index);
-			self.cursor.end = end;
-			self.cursor.raw = raw;
-			self.adopted = true;
-			drop_finishing(&mut self.carry);
+			self.adopt(replacement);
 		}
 	}
 
@@ -5817,6 +5884,12 @@ impl Consumer {
 			&& (held || self.expiry_pending())
 			&& let Some(budget) = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter))
 		{
+			// A read stalled on an ended track's serving copy tries another copy first, in
+			// the same poll (see `poll_resumed`); it goes stale only if none gives it progress.
+			if self.lapse == Lapse::Armed && self.recover().is_some_and(|recover| recover.stalls_ended()) {
+				self.lapse = Lapse::Lapsed;
+				return false;
+			}
 			self.expired = true;
 			let _ = self.delivery.stale_under.set(budget);
 			// Another read, such as `poll_expired`, may judge a frame read parked before it.
@@ -5826,6 +5899,45 @@ impl Consumer {
 			}
 		}
 		self.expired
+	}
+
+	/// The copy that continues a read whose budget lapsed while it stalled on an ended track's
+	/// serving copy: one that gives `progress` at the cursor and can serve this read.
+	fn lapsed(&self, progress: Progress) -> Option<super::resume::Replacement> {
+		let index = self.cursor.index;
+		self.recover()?.held(index as u64, |group| {
+			let progressed = {
+				let state = group.cursor.state.read();
+				match (progress, &state.outcome) {
+					// A frame to read, or the group's declared end right there.
+					(Progress::Frame, Outcome::Finished(frames, Some(_)) | Outcome::Released(frames, Some(_), _)) => {
+						*frames == index || state.committed() > index
+					}
+					(Progress::Frame, _) => state.committed() > index,
+					// An end check resolves only on a copy that ended the group whole: an open
+					// one may stall too, leaving the check where it was.
+					(Progress::End, Outcome::Finished(frames, Some(_))) => *frames >= index,
+					(Progress::End, Outcome::Released(frames, Some(_), _)) => *frames == index,
+					(Progress::End, _) => false,
+				}
+			};
+			progressed && group.continues(self, index)
+		})
+	}
+
+	/// Continue the read on `replacement`, a copy of the same group: only the channel changes,
+	/// read progress and the cap stay this cursor's.
+	fn adopt(&mut self, replacement: super::resume::Replacement) {
+		let recover =
+			(self.carry.as_mut().and_then(|carry| carry.recover.as_mut())).expect("a replacement comes from recovery");
+		recover.adopt(&replacement);
+		self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
+		// A flight boarded for the copy left behind no longer feeds this read, which would
+		// otherwise wait on it before the copy adopted; only the frames still to drop carry over.
+		let skip = self.ride_mut().map_or(0, |ride| ride.skip);
+		self.set_ride((skip > 0).then(|| Ride::aboard(false, skip)));
+		self.adopt_copy(replacement.group);
+		self.adopted = true;
 	}
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
@@ -6005,7 +6117,7 @@ impl Consumer {
 				res => self.ended_on(res),
 			},
 			false => match (
-				self.poll_resumed(waiter, Self::poll_next_frame_once::<HEADER>),
+				self.poll_resumed(waiter, Progress::Frame, Self::poll_next_frame_once::<HEADER>),
 				self.recover(),
 			) {
 				// A frame read from a copy that may fail too carries on the same way.
@@ -6116,7 +6228,9 @@ impl Consumer {
 		let mut gate = self.idle.is_some().then(|| Idle::start(&mut self.idle, waiter));
 		let mut read = |read: &kio::Waiter| match !self.resumes() {
 			true => self.poll_read_frame_once(read, take),
-			false => self.poll_resumed(read, |this, waiter| this.poll_read_frame_once(waiter, take)),
+			false => self.poll_resumed(read, Progress::Frame, |this, waiter| {
+				this.poll_read_frame_once(waiter, take)
+			}),
 		};
 		let res = match &mut gate {
 			Some(gate) => gate.with_waiter(read),
@@ -6217,7 +6331,35 @@ impl Consumer {
 		};
 		// A rider still skipping to its frame keeps what it has left to skip.
 		let skip = self.ride_mut().map_or(0, |ride| ride.skip);
-		match track::board(&track, self) {
+		let board = track::board(&track, self);
+		if tracing::enabled!(target: "moq_net::cache::board", tracing::Level::DEBUG) {
+			let frame = self.cursor.index;
+			let state = self.cursor.state.read();
+			// A joiner that read a kept warm head boards where it ends, since no reader starts
+			// mid-group: this is that warm-head start.
+			let warm = state.warm().len();
+			let evicted = state.outcome.evicted();
+			drop(state);
+			// Whether the copy that shed the frame was a flight, rather than a cached copy.
+			let aboard = self.ride_mut().is_some_and(|ride| ride.aboard);
+			tracing::debug!(
+				target: "moq_net::cache::board",
+				track = self.cursor.cache.id(),
+				group = self.start,
+				frame,
+				warm = warm > 0 && warm == frame,
+				aboard,
+				evicted,
+				outcome = match &board {
+					None => "none",
+					Some(track::Board::Ride(_, true)) => "flight",
+					Some(track::Board::Ride(_, false)) => "copy",
+					Some(track::Board::Wait(_)) => "wait",
+				},
+				"shed frame boarded",
+			);
+		}
+		match board {
 			None => return false,
 			Some(track::Board::Ride(copy, flight)) => {
 				self.adopt_copy(copy);
@@ -6621,7 +6763,7 @@ impl Consumer {
 			// A reader at the end of a copy that closed the group short reads on from the route
 			// that replaced it, as a frame read does, so its end is that copy's.
 			false => self
-				.poll_resumed(waiter, |this, waiter| {
+				.poll_resumed(waiter, Progress::End, |this, waiter| {
 					this.poll_finished_once(waiter)
 						.map(|res| res.map(|index| (!this.closed_short()).then_some(index)))
 				})

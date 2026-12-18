@@ -36,6 +36,7 @@ class FakeSession {
 			consume: () => new BroadcastProducer().consume(),
 			exclusive: false,
 			leave: () => {},
+			onPeerLeaving: () => () => {},
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {
