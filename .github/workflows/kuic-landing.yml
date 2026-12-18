@@ -1,0 +1,73 @@
+name: kuic landing count
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - rs/kuic/**
+      - rs/kio/**
+      - rs/kongest/**
+      - rs/moq-crypto/**
+      - rs/workspace-hack/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - flake.lock
+      - flake.nix
+      - sh/rs/instructions.sh
+      - bench/kuic.py
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  count:
+    if: github.repository == 'moq-dev/moq' && github.ref_protected && !github.event.deleted
+    runs-on: [self-hosted, public]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Count against the squash commit's parent
+        run: |
+          status=0
+          nix develop --command just bench-kuic count --base "$(git rev-parse HEAD^)" --landing-report kuic.json || status=$?
+          # The counter exits 1 on a measured miss. The reporter applies PR allowances.
+          [[ $status -le 1 || $status -eq 2 ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kuic-count
+          path: kuic.json
+          if-no-files-found: ignore
+          overwrite: true
+
+  report:
+    needs: count
+    if: always() && needs.count.result != 'skipped'
+    runs-on: ubuntu-latest
+    environment: bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: always() && needs.count.result == 'success'
+        with:
+          name: kuic-count
+          path: ${{ runner.temp }}
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-issues: write
+      - name: Report risen rows and judge controls
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: python3 bench/kuic_landing.py "$RUNNER_TEMP/kuic.json"

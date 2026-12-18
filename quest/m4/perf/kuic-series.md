@@ -47,7 +47,7 @@ What exists, to build on and not beside:
   night's commit and keeps what it prints. It adds no second way to
   measure.
 - **Instructions, per landing and per batch.**
-  [kuic's landing count](/quest/0.22.0/kuic-perf/landing.md) counts each
+  [kuic's landing count](/bench/README.md#kuic) counts each
   landing that can move kuic against its parent, and
   [the batch count](/quest/0.22.0/landing-counts/batch-count.md) counts every
   other crate's range, and kuic for landings the landing count missed, and

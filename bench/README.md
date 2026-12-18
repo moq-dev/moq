@@ -559,6 +559,25 @@ from other host work.
 
 ### kuic
 
+[kuic landing count](/.github/workflows/kuic-landing.yml) runs after each
+affected squash lands on `main`. It compares the landing with its first parent,
+posts increases and moved controls on the PR, and includes Callgrind function
+deltas for control misses. A maintainer with push access can accept an increase
+in a PR comment or review with a line like
+`kuic-accept: sent_packets.rs::typical_connection +42`. Copy the exact row
+from the report. The largest such allowance covers that row alone, in absolute
+instructions. A decrease on an untouched control still fails.
+
+Batch counts use the landing PR's moq-bot comment
+`<!-- kuic-landing SHA RESULT -->` with the full squash SHA. Skip `passed`
+and `accepted`. Skip `regression` only once the linked run ID appears in the
+landing filer's `quest/0/` history on main, even if the quest was later deleted.
+A missing result or `failed` count still needs measuring. For local inspection,
+add `--landing-report /tmp/kuic.json` to the count command and run
+`python3 bench/kuic_landing.py --dry-run /tmp/kuic.json` at the same commit.
+The dry run ignores GitHub allowances.
+
+
 `rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,

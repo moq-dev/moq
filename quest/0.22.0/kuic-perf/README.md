@@ -43,7 +43,7 @@ each against its parent, so a regression names its PR without a bisect;
 nothing gates the merge queue, so the 2026-10-20 "benchmarks never gate the
 queue" decision stands (rejected: gating the queue on the exact count for
 kuic PRs; the rule and the nightly series alone).
-[The landing quest](/quest/0.22.0/kuic-perf/landing.md) builds it. This is
+[The landing workflow](/bench/README.md#kuic) runs it. This is
 newer than [landing counts](/quest/0.22.0/landing-counts/README.md)' 2026-12-01
 rejection of a kuic-scoped, post-merge count, and wins for kuic; the
 Nightly batch count still covers every other crate, and kuic for any
@@ -190,8 +190,6 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    measurements above had fewer instructions and fewer refills than its
    base on a row and 5% more cycles per instruction, so a row outside the
    noise is explained before anything is tuned.
-
-What remains is [counting each landing against its parent](/quest/0.22.0/kuic-perf/landing.md). The epic has no work of its own.
 
 ## Related
 
