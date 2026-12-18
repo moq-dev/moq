@@ -297,7 +297,11 @@ test("a ranking tells while an identity's first copy is limited to exact paths",
 	const at = Path.from("room");
 	const ranking = new Ranking<number>(at);
 	const id = Identity.random();
-	const only = { admits: (p: Path.Valid) => p === at } as unknown as NonNullable<Filing["only"]>;
+	const only: NonNullable<Filing["only"]> = {
+		admits: (path) => path === at,
+		reaches: (prefix) => Path.hasPrefix(prefix, at),
+		some: (prefix, test) => Path.hasPrefix(prefix, at) && test(at),
+	};
 	const filing = (arrival: number, cost: bigint, limited: boolean): Filing => ({
 		prefix: at,
 		depth: 1,
