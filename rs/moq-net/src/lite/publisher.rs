@@ -8159,7 +8159,7 @@ impl GroupServe {
 		// The header arrives, but the reset may cut the GROUP_END after it, so the starts it
 		// told are named again. A drop of a group whose header never arrived names its span.
 		if matches!(self.state, GroupState::Accounted)
-			&& let Some(end) = ended.or_else(|| self.group.end())
+			&& let Some(end) = ended
 			&& self.key + 1 < end
 		{
 			self.ctx.outcomes.cut.lock().unwrap().push(self.key + 1..end);
