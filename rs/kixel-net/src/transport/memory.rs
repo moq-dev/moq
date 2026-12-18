@@ -25,9 +25,9 @@
 //! Datagrams ignore their send options, and are dropped when oversized or when the
 //! peer's queue is full, as a network would.
 //!
-//! [`Config::latency`] delays each stream message and finish on the ambient clock, so
+//! [`Config::latency`] delays each stream message, finish, and reset on the ambient clock, so
 //! a mesh of pairs orders its traffic as a network of that latency would. Opens,
-//! resets, stops, datagrams, and the session close skip it.
+//! stops, datagrams, and the session close skip it.
 
 use std::{
 	collections::VecDeque,
@@ -66,7 +66,7 @@ pub struct Config {
 	/// stops, or drops it, and its writer finishes, resets, or drops it. `None` grants credit
 	/// without limit.
 	pub max_concurrent_bi_streams: Option<usize>,
-	/// How long each stream message and finish takes to reach its reader, on the ambient
+	/// How long each stream message, finish, and reset takes to reach its reader, on the ambient
 	/// clock. Zero delivers at once.
 	pub latency: Duration,
 }
@@ -197,6 +197,7 @@ impl Conn {
 			stopped: false,
 			credit: recv,
 			landing: None,
+			reset_landing: None,
 		});
 		(writer, reader)
 	}
@@ -531,7 +532,7 @@ enum End {
 	/// The writer finished: the reader gets what is queued, then the end of the stream.
 	Fin,
 	/// The writer reset the stream with this code.
-	Reset(u32),
+	Reset(u32, Option<kio::clock::Instant>),
 	/// The reader stopped the stream with this code.
 	Stop(u32),
 }
@@ -549,8 +550,10 @@ impl Channel {
 	fn in_flight(&self) -> Option<kio::clock::Instant> {
 		let lands = match self.messages.front() {
 			Some(message) => message.lands,
-			None if matches!(self.end, Some(End::Fin)) => self.finished,
-			None => None,
+			None => match self.end {
+				Some(End::Reset(_, lands)) => lands,
+				_ => self.finished,
+			},
 		}?;
 		(lands > kio::clock::now()).then_some(lands)
 	}
@@ -589,8 +592,8 @@ impl Channel {
 		}
 		match self.end {
 			// The bytes a reset still delivers wait for the reader.
-			Some(End::Reset(_)) if offset <= self.taken + self.queued as u64 => Poll::Pending,
-			Some(End::Reset(_)) => Poll::Ready(Err(Error::Closed)),
+			Some(End::Reset(..)) if offset <= self.taken + self.queued as u64 => Poll::Pending,
+			Some(End::Reset(..)) => Poll::Ready(Err(Error::Closed)),
 			Some(End::Stop(code)) => Poll::Ready(Err(Error::Stopped(code))),
 			_ => Poll::Pending,
 		}
@@ -600,7 +603,7 @@ impl Channel {
 	fn sent(&self) -> Poll<Result<(), Error>> {
 		match self.end {
 			Some(End::Fin) if self.messages.is_empty() && self.finished.is_none() => Poll::Ready(Ok(())),
-			Some(End::Reset(_)) => Poll::Ready(Ok(())),
+			Some(End::Reset(..)) => Poll::Ready(Ok(())),
 			Some(End::Stop(code)) => Poll::Ready(Err(Error::Stopped(code))),
 			_ => Poll::Pending,
 		}
@@ -736,7 +739,7 @@ impl poll::SendStream for SendStream {
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
 		if closed(&self.close).is_none() {
-			channel.abort(*offset, End::Reset(code));
+			channel.abort(*offset, End::Reset(code, landing(self.latency)));
 		}
 		drop(channel);
 		self.credit = None;
@@ -773,8 +776,11 @@ pub struct Chunks {
 	stopped: bool,
 	/// The open-stream count this stream holds a credit in, until it is done.
 	credit: Option<Credit>,
-	/// Armed while the next message or the finish is still in flight.
+	/// Armed while the next message, finish, or reset is still in flight.
 	landing: Option<Pin<Box<kio::clock::Sleep>>>,
+	/// A reset can be polled while a reliable prefix is due earlier. Sharing a
+	/// timer would make the two polls keep rescheduling and waking each other.
+	reset_landing: Option<Pin<Box<kio::clock::Sleep>>>,
 }
 
 impl poll::Chunks for Chunks {
@@ -804,8 +810,8 @@ impl poll::Chunks for Chunks {
 
 		if let Some(lands) = channel.in_flight() {
 			drop(channel);
-			// Wait on the channel too: a reset or stop drops what is in flight, and the
-			// reader sees it at once rather than at the discarded message's landing.
+			// Wait on the channel too: a reset may replace the next message
+			// with a later deadline.
 			let changed = |channel: &kio::Ref<'_, Channel>| match channel.in_flight() {
 				Some(_) => Poll::Pending,
 				None => Poll::Ready(()),
@@ -838,7 +844,7 @@ impl poll::Chunks for Chunks {
 			self.credit = None;
 			return Poll::Ready(match end {
 				End::Fin => Ok(None),
-				End::Reset(code) => Err(Error::Reset(code)),
+				End::Reset(code, _) => Err(Error::Reset(code)),
 				End::Stop(_) => Err(Error::Closed),
 			});
 		};
@@ -881,12 +887,19 @@ impl poll::Chunks for Chunks {
 			return Poll::Ready(err);
 		}
 		let channel = ready!(self.channel.poll(waiter, |channel| match channel.end {
-			Some(End::Reset(_)) => Poll::Ready(()),
+			Some(End::Reset(..)) => Poll::Ready(()),
 			_ => Poll::Pending,
 		}));
-		let Some(End::Reset(code)) = channel.end else {
+		let Some(End::Reset(code, lands)) = channel.end else {
 			unreachable!("checked above")
 		};
+		drop(channel);
+		if let Some(lands) = lands.filter(|lands| *lands > kio::clock::now()) {
+			let reset = self
+				.reset_landing
+				.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(lands)));
+			ready!(waiter.poll_future(reset.as_mut()));
+		}
 		Poll::Ready(Error::Reset(code))
 	}
 }

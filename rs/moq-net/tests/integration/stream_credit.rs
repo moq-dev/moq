@@ -625,7 +625,7 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 
 		let mut options = MockConnectOptions::new(version);
 		options.transport.max_concurrent_uni_streams = Some(2 + crate::support::held_uni_streams(version));
-		options.latency = LATENCY;
+		options.transport.latency = LATENCY;
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(viewer.clone());
 		let _pair = connect_mock(options).await;
@@ -640,16 +640,15 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.unwrap();
 		let prefs = track::Subscription::default()
 			.ordered(track::Order::Descending)
-			.with_max(Duration::from_secs(30));
+			.with_max(None);
 		let mut subscriber = remote.track("0").unwrap().subscribe(prefs).await.unwrap();
 
-		// Group 10 holds one stream; group 7 finishes on the other, which waits for the
-		// acknowledgement. Created after 10, its credit returns after a reset of 10 would, so the
-		// newer group below opens strictly before the late one whatever the schedule.
+		// Group 7 finishes while 10 is still serving. Its FIN lands first, so the
+		// preferred group takes that credit and the other waits for the reset of 10.
 		let held = writer
 			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
 			.unwrap();
-		kio::clock::sleep(SETTLE).await;
+		assert_eq!(subscriber.recv_group().await.unwrap().unwrap().start, 10, "{version}");
 		let closing = writer
 			.create_group(Frame::new(track.key_time(7), b"closing".as_slice()))
 			.unwrap();
@@ -668,15 +667,23 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.unwrap();
 		newer.finish().unwrap();
 
+		let mut newer_at = None;
 		loop {
 			let group = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
 				.await
-				.unwrap_or_else(|_| panic!("{version}: the newer group never arrives"))
+				.unwrap_or_else(|_| panic!("{version}: expected groups 11 then 8"))
 				.unwrap()
 				.unwrap();
-			assert_ne!(group.start, 8, "{version}: the newer group waits behind the late one");
-			if group.start == 11 {
-				break;
+			match group.start {
+				11 => newer_at = Some(kio::clock::now()),
+				8 => {
+					assert!(
+						newer_at.is_some_and(|at| at < kio::clock::now()),
+						"{version}: group 11 must arrive strictly before 8"
+					);
+					break;
+				}
+				_ => {}
 			}
 		}
 		drop(held);
