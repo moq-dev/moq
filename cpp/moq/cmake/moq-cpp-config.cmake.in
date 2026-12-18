@@ -18,6 +18,7 @@ if(NOT TARGET moq::cpp)
     # (else the compiler's default, at least C++17) and with its flags.
     add_library(moq-cpp STATIC "@PACKAGE_CMAKE_INSTALL_DATADIR@/moq-cpp/moq.cpp")
     target_compile_features(moq-cpp PUBLIC cxx_std_17)
+    target_compile_options(moq-cpp PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
     target_include_directories(moq-cpp PUBLIC "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
     target_link_libraries(moq-cpp PUBLIC moq::ffi)
     add_library(moq::cpp ALIAS moq-cpp)
