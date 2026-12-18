@@ -3625,7 +3625,8 @@ export class Publisher {
 			hooks.releaseGroupReader(group, e);
 			if (hasReliableReset(this.version) && (await accounts(stream, held))) {
 				// The reset may cut the GROUP_END, so the starts it accounted for are named again.
-				if (spanEnd !== undefined && spanEnd > group.start + 1n) options.cut?.(group.start + 1n, spanEnd);
+				const end = spanEnd ?? group.end;
+				if (end !== undefined && end > group.start + 1n) options.cut?.(group.start + 1n, end);
 				return undefined;
 			}
 			return e;
