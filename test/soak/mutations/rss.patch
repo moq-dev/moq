@@ -1,7 +1,7 @@
 --- a/rs/moq-relay/src/connection.rs
 +++ b/rs/moq-relay/src/connection.rs
-@@ -339,2 +339,10 @@
- 	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
+@@ -378,2 +378,10 @@
+ 	async fn serve(self: &Arc<Self>, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
 +		// SAFETY: anonymous private writable mapping, checked before touching exactly its length.
 +		// Keep the pages resident outside jemalloc so only the RSS check can catch this leak.
 +		unsafe {

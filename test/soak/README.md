@@ -32,12 +32,14 @@ cannot catch it. The other patches leak a descriptor at admission, park a
 Tokio task at teardown or park a local task on every accepted connection.
 Check that each seeded measure says `GROWING` independently.
 
-Grade the first 50 samples after 180 seconds of warm-up (about 255 seconds
-in all). Theil–Sen limits are 12 KiB/s for live heap, 64 KiB/s for RSS and
-zero for descriptor and task counts. Four late sessions every 1.5 seconds
-leave about 21 KiB/s of leaked heap in the mutation. RSS includes allocator
-retention and varies more. The RSS mutation adds about 85 KiB/s. Leaks
-below the limits can pass.
+Grade the first 100 samples after 180 seconds of warm-up (about 430 seconds
+in all). Theil–Sen limits are 12 KiB/s for live heap and 64 KiB/s for RSS.
+Descriptor and task counts churn in a bounded band, so they fail when the
+later half's lowest count exceeds the earlier half's highest. Four late
+sessions every 1.5 seconds leave about 21 KiB/s of leaked heap in the
+mutation. RSS includes allocator retention and varies more. The RSS mutation
+adds about 85 KiB/s. Leaks below the limits, and count leaks smaller than
+the band's width, can pass.
 
 To recalibrate, retain clean and mutated runs with `HARNESS_KEEP=1`. Replay
 `test/lib/growth.py judge` on prefixes of the JSONL files, varying the warm-up

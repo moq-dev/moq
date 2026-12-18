@@ -84,9 +84,35 @@ class Judge(unittest.TestCase):
             sample.update(fds=15, tasks=29, worker_tasks=30 + i)
         status, err, _ = self.judge(samples, "--max", "fds=0", "--max", "tasks=0", "--max", "worker_tasks=0")
         self.assertEqual(status, 1)
-        self.assertIn("uring worker_tasks grew +0.2000/s", err)
+        self.assertIn("uring worker_tasks grew +1 rise", err)
         self.assertNotIn("uring tasks", err)
         self.assertNotIn("fds", err)
+
+    def test_bounded_counter_oscillation_passes(self):
+        samples = records("uring", [MIB] * 12)
+        for value, sample in zip([34, 30, 33, 31, 34, 32, 30, 33, 31, 34, 32, 34], samples):
+            sample.update(fds=15, tasks=29, worker_tasks=value)
+        status, err, report = self.judge(samples, "--max", "worker_tasks=0")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(report["processes"]["uring"]["worker_tasks"]["first"], 34)
+
+    def test_counter_spike_and_decline_pass(self):
+        # Tasks draining after warm-up and one descriptor spike late in the window are no leak.
+        samples = records("tokio", [MIB] * 12)
+        tasks = [40, 38, 36, 34, 33, 32, 32, 33, 32, 32, 32, 32]
+        for task, fds, sample in zip(tasks, [15] * 9 + [25, 15, 15], samples):
+            sample.update(fds=fds, tasks=task)
+        status, err, _ = self.judge(samples, "--max", "tasks=0", "--max", "fds=0")
+        self.assertEqual(status, 0, err)
+
+    def test_counter_leak_fails_even_when_increment_is_infrequent(self):
+        samples = records("uring", [MIB] * 20)
+        for i, sample in enumerate(samples):
+            sample.update(fds=15, tasks=29, worker_tasks=34 + i // 2)
+        status, err, report = self.judge(samples, "--max", "worker_tasks=0")
+        self.assertEqual(status, 1)
+        self.assertIn("uring worker_tasks grew", err)
+        self.assertEqual(report["processes"]["uring"]["worker_tasks"]["rise"], 1)
 
     def test_missing_worker_measure_fails(self):
         with self.assertRaisesRegex(SystemExit, "uring missing worker_tasks"):

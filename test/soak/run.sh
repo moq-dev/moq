@@ -77,4 +77,4 @@ for pid in "$relay" "$churn" "$publisher"; do
     fi
 done
 python3 test/lib/growth.py judge "$HARNESS_RUN/samples.jsonl" --warmup "$warmup" --max rss=65536 --max allocated=12288 \
-    --max fds=0 --max tasks=0 "${limits[@]}" --report "$HARNESS_RUN/report.json"
+    --max fds=0 --max tasks=0 "${limits[@]}" --min-samples 100 --report "$HARNESS_RUN/report.json"

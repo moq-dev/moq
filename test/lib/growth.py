@@ -15,7 +15,9 @@ which have no heap to report, for their resident set and counters alone.
 `judge` fits each process's slope after warm-up with the Theil-Sen estimator, the median of the
 slopes between every pair of samples, which in-flight data swinging between samples (cached
 groups, receive buffers) moves far less than a least-squares fit. It fails naming the process
-and measure whose slope exceeds its limit, in bytes or counts per second.
+and measure whose slope exceeds its limit in bytes per second. Descriptor and task counts churn
+in a bounded band instead, so they fail only when the later half's floor rises above the earlier
+half's ceiling by more than their limit, in counts.
 """
 
 import argparse
@@ -173,10 +175,17 @@ def theil_sen(points):
 COUNTS = {"tasks", "worker_tasks", "fds"}
 
 
-def human(rate, measure):
-    """A signed byte or count rate per second, as a short string."""
-    if measure in COUNTS:
-        return f"{rate:+.4f}/s"
+def rise(points):
+    """How far the later half's floor sits above the earlier half's ceiling.
+
+    Bounded churn, spikes and declines stay at or under zero; a leak keeps lifting the floor."""
+    values = [value for _, value in points]
+    half = len(values) // 2
+    return min(values[half:]) - max(values[:half])
+
+
+def human(rate):
+    """A signed byte rate per second, as a short string."""
     for unit in ("B", "KiB", "MiB"):
         if abs(rate) < 1024 or unit == "MiB":
             return f"{rate:+.1f} {unit}/s"
@@ -222,10 +231,14 @@ def judge(args):
             points = [(r["t"], r[measure]) for r in after]
             slope = theil_sen(points)
             entry[measure] = {"slope": slope, "first": points[0][1], "last": points[-1][1]}
-            rate = human(slope, measure)
-            bound = human(limit, measure)
+            if measure in COUNTS:
+                growth = entry[measure]["rise"] = rise(points)
+                rate, bound = f"{growth:+g} rise", f"{limit:+g}"
+            else:
+                growth = slope
+                rate, bound = human(slope), human(limit)
             verdict = "ok"
-            if slope > limit:
+            if growth > limit:
                 verdict = "GROWING"
                 failures.append(f"{label} {measure} grew {rate}, over its {bound} limit")
             first, last = points[0][1], points[-1][1]
@@ -278,7 +291,7 @@ def main(argv=None):
         action="append",
         default=[],
         required=True,
-        help="measure=units-per-second (rss, allocated, resident, tasks, worker_tasks, fds)",
+        help="measure=limit: bytes/s for rss, allocated or resident; a count rise for tasks, worker_tasks or fds",
     )
     j.add_argument("--flow", action="append", default=[], help="label=rchar|wchar, a counter that must keep moving")
     j.add_argument(
