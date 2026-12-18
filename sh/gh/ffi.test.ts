@@ -36,9 +36,32 @@ test("FFI tags queue through completion while Nightly cancels superseded runs", 
 test("wrapper releases queue release pushes and tags", async () => {
 	expect((await read("release-go")).concurrency).toEqual({ group: "release-go", queue: "max" });
 	expect((await read("release-swift-lib")).concurrency).toEqual({
-		group: "release-swift-lib-${{ github.event_name == 'push' && 'publish' || github.ref }}",
+		group: "release-swift-lib-${{ (github.event_name == 'push' || inputs.ffi-published) && 'publish' || github.ref }}",
 		queue: "max",
 	});
+});
+
+test("FFI coordinator chains wrappers after language publishers", async () => {
+	const shared = await read("release-shared-ffi");
+	for (const [job, publisher, workflow] of [["go-wrapper", "go", "release-go"], ["swift-wrapper", "swift", "release-swift-lib"]] as const) {
+		expect(shared.jobs[job].needs).toEqual([publisher]);
+		expect(shared.jobs[job].uses).toBe(`./.github/workflows/${workflow}.yml`);
+		expect(shared.jobs[job].with?.["ffi-published"]).toBe(true);
+	}
+});
+
+test("manual Go publish is absent and Nightly Swift dry-run remains enabled", async () => {
+	const go = await read("release-go");
+	expect(go.on.workflow_dispatch).toBeUndefined();
+	expect(go.jobs.publish.if).toBe("needs.build.outputs.publish == 'true'");
+	const swift = await read("release-swift-lib");
+	expect(swift.jobs["publish-dry-run"].if).toBe("github.event_name != 'push' && !inputs.ffi-published");
+	expect(JSON.stringify(swift.jobs.build)).toContain("inputs.ffi-published");
+});
+
+test("bot Environment admits binary release tags", async () => {
+	const infra = await Bun.file("infra/README.md").text();
+	for (const tag of ["moq-cli-v*", "moq-relay-v*", "moq-gst-v*", "moq-go-v*", "moq-swift-v*"]) expect(infra).toContain(tag);
 });
 
 test("Go mirror writes serialize without dropping pending tags", async () => {
@@ -77,7 +100,7 @@ test("wrapper releases run from protected FFI tags", async () => {
 		["swift-lib", "swift", "build"],
 	]) {
 		const wrapper = await read(`release-${file}`);
-		expect(wrapper.on.push?.tags).toEqual(["moq-ffi-v*"]);
+		expect(wrapper.on.push?.tags).toBeUndefined();
 		expect(wrapper.on.workflow_run).toBeUndefined();
 		expect(wrapper.permissions).toEqual({ contents: "read" });
 		const gate = wrapper.jobs["ffi-release"];
@@ -89,12 +112,9 @@ test("wrapper releases run from protected FFI tags", async () => {
 });
 
 test("binary publishers run on their protected release tags", async () => {
-	for (const [file, tags] of [
-		["release-go", ["moq-ffi-v*"]],
-		["release-swift-lib", ["moq-ffi-v*"]],
-	] as const) {
+	for (const file of ["release-go", "release-swift-lib"] as const) {
 		const workflow = await read(file);
-		expect(workflow.on.push?.tags).toEqual(tags);
+		expect(workflow.on.push?.tags).toBeUndefined();
 		expect(workflow.on.workflow_run).toBeUndefined();
 	}
 });

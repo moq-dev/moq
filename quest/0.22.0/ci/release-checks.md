@@ -33,6 +33,7 @@ Members, with minutes from Nightly [46499174170](https://github.com/moq-dev/moq/
 - `NVIDIA` (`.github/workflows/queue-nvidia.yml` on `public-nvidia`), added alongside native Linux ARM, macOS, and Windows once concurrent GPU load coexistence on `nixos` is verified per [GPU CI](/quest/m3/gpu-ci.md).
 - api-diff, run with the release kind (below), TS (49), Video (1), and Instructions over its range.
 - Released wire compatibility (`just test wire-compat`), moved out of `interop.yml` into a suite of its own.
+- Release FFI calls the Go and Swift wrapper publishers only after their corresponding FFI language publisher succeeds on the same `moq-ffi-v*` tag. Nightly calls the wrappers without `ffi-published`, preserving mirror-tag and smoke-consumer dry-run checks.
 - The release dry runs: Release FFI (Shared moq-ffi, Go, Kotlin, Swift, C++ native input), Release Py FFI, Release JS, Release Swift Lib, Release Kotlin lib, libmoq, Release C, Release Cpp, moq-relay, moq-cli, moq-gst, Docker, moq.sh, and io_uring (Nightly's `rs uring`, since `uring.yml` is gone; Dart dry runs dropped per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)). Release Kotlin lib's dry run is covered by Release FFI's Kotlin wrapper dry run.
 
 Not members, and why:

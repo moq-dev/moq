@@ -16,10 +16,11 @@ on:
   push:
     branches:
       - release
-    tags:
-      - "moq-ffi-v*"
-  workflow_dispatch:
   workflow_call:
+    inputs:
+      ffi-published:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,27 +28,32 @@ permissions:
 # Separate dry-runs from publishes so a dry-run can't queue ahead of (and
 # delay) a release.
 concurrency:
-  group: release-swift-lib-${{ github.event_name == 'push' && 'publish' || github.ref }}
+  group: release-swift-lib-${{ (github.event_name == 'push' || inputs.ffi-published) && 'publish' || github.ref }}
   queue: max
 
 jobs:
   ffi-release:
     name: Check FFI publisher
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'moq-dev'
+    if: ${{ github.repository_owner == 'moq-dev' && (inputs.ffi-published || github.event_name == 'push' || github.event_name == 'workflow_call') }}
     permissions:
       contents: read
       actions: read
     outputs:
-      ready: ${{ steps.publisher.outputs.ready }}
+      ready: ${{ steps.ready.outputs.ready || steps.publisher.outputs.ready }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/just
+      - name: Accept FFI coordinator result
+        id: ready
+        if: inputs.ffi-published || github.event_name == 'workflow_call'
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Check independent publisher
         id: publisher
+        if: github.event_name == 'push'
         run: just gh ffi completed swift
 
   build:
@@ -61,7 +67,7 @@ jobs:
       ffi_unreleased: ${{ steps.ffi-diff.outputs.unreleased }}
       # Nightly and other dry-runs only build. On `release` we publish when the
       # version is not already tagged on the mirror.
-      publish: ${{ (github.event_name == 'push') && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
+      publish: ${{ (github.event_name == 'push' || inputs.ffi-published) && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
@@ -91,7 +97,7 @@ jobs:
       # Dry-runs show whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push'
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -103,7 +109,7 @@ jobs:
         run: just gh release git-tag-exists moq-dev/moq-swift-ffi "$FFI_VERSION"
 
       - name: Unpublished FFI notice
-        if: steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists != 'true' && (github.event_name == 'push')
+        if: steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists != 'true' && (github.event_name == 'push' || inputs.ffi-published)
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: echo "::warning::moq-swift-ffi ${FFI_VERSION} is not published; deferring to the FFI release chain."
@@ -148,7 +154,7 @@ jobs:
 
       - name: Check FFI mirror tag
         id: ffi
-        if: needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && needs.build.outputs.ffi_unreleased != 'true')
+        if: needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_call' && !inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         # Treat a missing mirror repo / unreachable remote as "not published"
@@ -175,7 +181,7 @@ jobs:
         run: echo "::notice::moq-ffi has unreleased changes; skipping the published-package cross-resolve and deferring wrapper publication to the FFI release chain."
 
       - name: Unpublished FFI notice
-        if: (needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch')) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
+        if: (needs.build.outputs.publish == 'true' || (github.event_name == 'workflow_call' && !inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         run: echo "::notice::moq-swift-ffi ${FFI_VERSION} not published yet; skipping cross-package resolve."
@@ -228,7 +234,7 @@ jobs:
     name: Publish dry-run
     needs: [build]
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'push' && !inputs.ffi-published
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
