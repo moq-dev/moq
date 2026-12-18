@@ -169,10 +169,25 @@ struct Expiry {
 	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
 	idle: kio::Bridge<Option<Box<Idle>>>,
+	stretches: BTreeMap<u64, IndexedStretch>,
+	wall_due: BTreeSet<(crate::clock::Instant, u64)>,
+	media_due: BTreeSet<(u64, u64)>,
+	indexed_edge_key: u64,
 	/// Keys whose structural verdicts need another evaluation.
 	dirty: RangeSet<u64>,
+	floor: u64,
+	timescale: Option<super::super::time::Timescale>,
 	/// Number of cache changes incorporated by the last pass.
 	changes_seen: usize,
+	initialized: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IndexedStretch {
+	end: u64,
+	arrived: bool,
+	wall_deadline: Option<crate::clock::Instant>,
+	media_deadline: Option<u64>,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -1800,8 +1815,15 @@ impl Misses {
 				servable: drift.edge.servable.clone(),
 				wall: None,
 				idle: kio::Bridge::default(),
+				stretches: BTreeMap::new(),
+				wall_due: BTreeSet::new(),
+				media_due: BTreeSet::new(),
+				indexed_edge_key: 0,
 				dirty: RangeSet::new(),
+				floor: 0,
+				timescale: None,
 				changes_seen: 0,
+				initialized: false,
 			})
 		});
 		if expiry.budget != drift.budget
@@ -1811,6 +1833,10 @@ impl Misses {
 			expiry.budget = drift.budget.clone();
 			expiry.presentation = presentation;
 			expiry.servable = drift.edge.servable.clone();
+			expiry.dirty.insert(0..u64::MAX);
+			expiry.stretches.clear();
+			expiry.wall_due.clear();
+			expiry.media_due.clear();
 			expiry.track.reset();
 		}
 		// Group and drop reads share the scan. Either can park on it before the
@@ -1820,6 +1846,7 @@ impl Misses {
 			if !Idle::parked(slot, (), &task)
 				|| expiry.wall.is_some_and(|at| state.read().cache.pool().now_wall() >= at)
 			{
+				expiry.dirty.insert(0..u64::MAX);
 				expiry.track.reset();
 			}
 			// The cursor already waits for the track changes it needs. Inspect its revision
@@ -1831,10 +1858,22 @@ impl Misses {
 					state.cache.watch_changes(parked);
 					let changes = state.cache.changes();
 					if changes.count != expiry.changes_seen {
-						expiry.dirty.insert(0..u64::MAX);
+						let delta = changes.count.wrapping_sub(expiry.changes_seen);
+						if delta > changes.keys.len() {
+							expiry.dirty.insert(0..u64::MAX);
+						} else {
+							for i in expiry.changes_seen..changes.count {
+								expiry.dirty.insert(changes.keys[i % changes.keys.len()]..changes.keys[i % changes.keys.len()].saturating_add(1));
+							}
+						}
 						expiry.changes_seen = changes.count;
 					}
+					if expiry.initialized && expiry.dirty.is_empty() {
+						return true;
+					}
 					let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
+					expiry.initialized = true;
+					expiry.dirty.clear();
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);
 					}
