@@ -1,0 +1,1236 @@
+//! Relays over QUIC on kio's simulator, each call one seeded run with no sockets or host clock:
+//! every relay serves a moq-tokio [`Server`](moq_tokio::Server) on its own simulated host, and
+//! every client and peer dial crosses a seeded path whose access links queue until they drop
+//! (bufferbloat), never losing packets at random.
+//!
+//! - `slow_viewer_isolation`: one publisher's video and audio through one relay to fast viewers
+//!   and bufferbloated slow ones, swept over viewers and the slow share. Fast viewers must read
+//!   every group whole however many slow ones share the relay.
+//! - `cluster_failover`: an edge -> core -> edge cluster with a costlier backup core, swept over
+//!   active subscriptions and how the primary leaves the path: its link to the viewer's edge
+//!   cut, or a graceful `GOAWAY` drain. Every broadcast must move to the backup and every
+//!   subscription must read every group from the first one it receives after the cut.
+//! - `mixed_priority`: bulk video beside high-priority control groups and telemetry datagrams
+//!   over one bufferbloated link that goes dark for a second, swept over link headroom and the
+//!   control rate. Every control group must arrive whole.
+//! - `join_ramp`: viewers of every broadcast joining all at once across one relay, swept over
+//!   broadcasts and subscriptions per connection. A group from a subscription's live floor on
+//!   is lost while the join ramps up at most; once it settles, none is.
+//!
+//! Beside swole's compute and memory measures, each call records the shared
+//! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
+//! `retained_bytes` reads what the relays still hold once the run ends.
+//!
+//! Run with `cargo bench -p moq-relay --features test-support --bench relay_sim`, and replay or
+//! pick a seed with `KIO_SIM_SEED`.
+
+#[path = "../../kuic/benches/simulation/mod.rs"]
+mod simulation;
+
+use std::{
+	cell::{Cell, RefCell},
+	collections::{BTreeMap, BTreeSet},
+	fmt,
+	net::{IpAddr, Ipv4Addr, SocketAddr},
+	time::Duration,
+};
+
+use futures::{StreamExt as _, stream::FuturesUnordered};
+use kio::clock::Instant;
+use moq_net::{
+	Timescale, Timestamp,
+	frame::Frame,
+	origin,
+	track::{self, Range, Start, Subscription},
+};
+use moq_relay::{Connection, auth, cluster, shutdown};
+use moq_tokio::quic::driver::sim::{Bottleneck, Link, Network, Path};
+use simulation::{Outcomes, run, seeds};
+use swole::Counter;
+
+/// Where each relay serves, on its own host.
+const PORT: u16 = 443;
+/// Where each client binds, on its own host.
+const CLIENT_PORT: u16 = 4433;
+/// The one-way latency of every path.
+const LATENCY: Duration = Duration::from_millis(10);
+/// How long a scenario may take, in simulated time, before it counts as stalled.
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a draining relay waits before closing the sessions it still serves.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The `n`th relay's host.
+fn relay_ip(n: u8) -> IpAddr {
+	IpAddr::V4(Ipv4Addr::new(10, 0, 0, n))
+}
+
+/// The `n`th client's host, each its own machine.
+fn client_ip(n: usize) -> IpAddr {
+	let [hi, lo] = u16::try_from(n).expect("client count").to_be_bytes();
+	IpAddr::V4(Ipv4Addr::new(10, 1, hi, lo))
+}
+
+/// A server identity for `localhost`, generated once per case rather than per call, and the
+/// fingerprints that trust it.
+///
+/// Also runs an empty simulation, so the simulator reads its environment settings here
+/// rather than in a measured call.
+fn identity() -> moq_tokio::tls::Serve {
+	kio::clock::sim::run_seeded(0, async {});
+	let _ = rind_rustls::default_provider().install_default();
+	let mut listen = moq_tokio::tls::Listen::default();
+	listen.generate = vec!["localhost".into()];
+	listen.load().expect("generate identity")
+}
+
+/// One case and the identity its relays serve, built before the call.
+struct Fixture<C> {
+	case: C,
+	tls: moq_tokio::tls::Serve,
+}
+
+/// Everything public to anyone.
+fn public() -> auth::Auth {
+	let mut config = auth::Config::default();
+	config.public = vec![moq_auth::Prefix::all()];
+	config
+		.init("bench", &moq_tokio::tls::Connect::default(), false)
+		.expect("auth init")
+}
+
+/// One relay on its own simulated host.
+struct Relay {
+	addr: SocketAddr,
+	cluster: cluster::Cluster,
+	/// Starts the relay's graceful drain.
+	drain: shutdown::Trigger,
+	/// Resolves once a drain ends and the relay stops listening.
+	closed: Cell<Option<futures::channel::oneshot::Receiver<shutdown::Drained>>>,
+}
+
+impl Relay {
+	/// Serve a relay on the host at `ip`, dialing each of `peers` as a cluster peer at its
+	/// cost from its own listening socket. Its cache never expires idle groups, so no sweep
+	/// runs in a call.
+	async fn start(network: &Network, tls: &moq_tokio::tls::Serve, ip: IpAddr, peers: &[(&Relay, u64)]) -> Self {
+		let addr = SocketAddr::new(ip, PORT);
+		let mut config = cluster::Config::default();
+		config.connect = peers
+			.iter()
+			.map(|(peer, cost)| cluster::Peer::new(format!("moqt://{}/", peer.addr)).with_cost(*cost))
+			.collect();
+		let mut cache = moq_relay::cache::Config::default();
+		cache.duration = Some(Duration::MAX.into());
+		cache.headroom = Some(moq_relay::Size::NONE);
+		let options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
+		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
+		drop(kio::clock::sim::spawn(async move {
+			if let Err(err) = driver.run().await {
+				panic!("cluster driver failed: {err:#}");
+			}
+		}));
+
+		// The drain waits on handshakes in flight as well as served sessions, as a relay's does.
+		let (drain, observer) = shutdown::Observer::new(DRAIN_DEADLINE);
+		let mut server = moq_tokio::server::Config::default();
+		server.admission = observer.admission().clone();
+		server.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
+		server.tls = Some(tls.clone());
+		server.sim = Some(network.host(ip));
+		let mut listener = server.init().expect("init server").listen().await.expect("listen");
+		let dialer = listener.dialer().expect("QUIC listener");
+
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.fingerprint = listener.certificates().fingerprints();
+		let started = cluster
+			.clone()
+			.with_connect(connect, Default::default())
+			.with_dialer(dialer)
+			.start()
+			.await
+			.expect("cluster start");
+		drop(kio::clock::sim::spawn(async move {
+			if let Err(err) = started.run().await {
+				panic!("cluster run failed: {err:#}");
+			}
+		}));
+
+		let (served, auth) = (cluster.clone(), public());
+		let (stopped, closed) = futures::channel::oneshot::channel();
+		drop(kio::clock::sim::spawn(async move {
+			let accept = async {
+				while let Ok(request) = listener.accept().await {
+					let connection =
+						Connection::new(request, served.clone(), auth.clone()).with_shutdown(observer.clone());
+					drop(kio::clock::sim::spawn(connection.run()));
+				}
+			};
+			let drained =
+				match futures::future::select(std::pin::pin!(accept), std::pin::pin!(observer.drained())).await {
+					futures::future::Either::Left(((), _)) => return,
+					futures::future::Either::Right((drained, _)) => drained,
+				};
+			listener.close().await;
+			let _ = stopped.send(drained);
+		}));
+
+		Self {
+			addr,
+			cluster,
+			drain,
+			closed: Cell::new(Some(closed)),
+		}
+	}
+
+	/// A client on the host at `ip`, which dials this relay at [`Self::url`].
+	fn client(&self, network: &Network, ip: IpAddr, tls: &moq_tokio::tls::Serve) -> moq_tokio::Client {
+		let mut config = moq_tokio::client::Config::default();
+		config.connect.bind = Some(SocketAddr::new(ip, CLIENT_PORT));
+		config.connect.tls.fingerprint = tls.certificates().fingerprints();
+		config.sim = Some(moq_tokio::client::Sim::Host(network.host(ip)));
+		config.init().expect("init client")
+	}
+
+	fn url(&self) -> url::Url {
+		format!("moqt://{}/", self.addr).parse().unwrap()
+	}
+}
+
+/// Set the path both ways between `a` and `b`: [`LATENCY`] each way, and from `a` to `b`
+/// through `downlink` when set.
+fn link(network: &Network, a: SocketAddr, b: SocketAddr, downlink: Option<Bottleneck>) {
+	let mut link = Link::default();
+	link.bottleneck = downlink;
+	network.path(a, b, |path| *path = Path { latency: LATENCY, link });
+	network.path(b, a, |path| {
+		*path = Path {
+			latency: LATENCY,
+			link: Link::default(),
+		}
+	});
+}
+
+/// A bufferbloated access link: `bytes_per_second` with a queue holding `depth` of it, which
+/// drops only once full.
+fn bufferbloat(bytes_per_second: u64, depth: Duration) -> Bottleneck {
+	let buffer = u32::try_from(bytes_per_second * depth.as_millis() as u64 / 1000).expect("queue size");
+	Bottleneck::new(bytes_per_second, buffer, false)
+}
+
+/// A live join at the latest group, whose groups go stale `max` behind the live edge.
+fn live(max: Option<Duration>) -> Subscription {
+	Subscription::default().with_ranges([Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max,
+	})])
+}
+
+/// A millisecond track that keeps every group.
+fn timed(priority: i8) -> track::Info {
+	track::Info::default()
+		.with_timescale(Timescale::MILLI)
+		.with_max_age(None)
+		.with_priority(priority)
+}
+
+/// The broadcast at `path` once `origin`'s session has learned of it.
+async fn request(origin: &origin::Producer, path: &str) -> moq_net::broadcast::Consumer {
+	let available = origin.consume().follow(path, None).expect("follow").available().await;
+	available.expect("available").expect("the broadcast resolves")
+}
+
+/// The payload of frame `frame` of group `group`, which a reader checks byte for byte.
+fn payload(group: u64, frame: usize, size: usize) -> Vec<u8> {
+	vec![(group as u8) ^ (frame as u8); size]
+}
+
+/// Write group `group` of `frames` frames of `size` bytes, `spacing` apart, the first at
+/// `group_start` milliseconds.
+async fn write_group(
+	track: &track::Producer,
+	group: u64,
+	group_start: u64,
+	frames: usize,
+	spacing: Duration,
+	size: usize,
+) {
+	let at = |frame: usize| Timestamp::from_millis(group_start + frame as u64 * spacing.as_millis() as u64).unwrap();
+	let mut producer = track
+		.append_group(Frame::new(at(0), payload(group, 0, size)))
+		.expect("append group");
+	for frame in 1..frames {
+		kio::clock::sleep(spacing).await;
+		producer
+			.write_frame(Frame::new(at(frame), payload(group, frame, size)))
+			.expect("write frame");
+	}
+	producer.finish().expect("finish group");
+}
+
+/// What a reader saw of one track.
+#[derive(Default)]
+struct Read {
+	/// Each group read whole, by sequence, with when its last frame arrived.
+	whole: BTreeMap<u64, Instant>,
+	/// Groups that ended in an error before their last frame, by sequence.
+	evicted: BTreeSet<u64>,
+	/// The track's [`track::Subscriber::floor`] once it first delivered a group.
+	floor: Option<u64>,
+}
+
+impl Read {
+	/// Groups `0..groups` neither read whole nor evicted.
+	fn skipped(&self, groups: u64) -> u64 {
+		(0..groups)
+			.filter(|sequence| !self.whole.contains_key(sequence) && !self.evicted.contains(sequence))
+			.count() as u64
+	}
+}
+
+/// Read every group of `track` until it ends, checking each frame byte for byte: groups start
+/// every `interval` and hold `frames` frames of `size` bytes.
+async fn read_track(mut track: track::Subscriber, interval: Duration, frames: usize, size: usize) -> Read {
+	let read = RefCell::new(Read::default());
+	let mut groups = FuturesUnordered::new();
+	let mut ended = false;
+	loop {
+		futures::select_biased! {
+			_ = groups.select_next_some() => {}
+			group = track.recv_group().fuse_if(!ended) => match group {
+				Ok(Some(group)) => {
+					let floor = read.borrow().floor.or(track.floor());
+					read.borrow_mut().floor = floor;
+					groups.push(read_group(group, &read, interval, frames, size));
+				}
+				// A track torn down rather than finished ends its reads as well.
+				Ok(None) | Err(_) => ended = true,
+			},
+			complete => break,
+		}
+	}
+	drop(groups);
+	read.into_inner()
+}
+
+async fn read_group(
+	mut group: moq_net::group::Consumer,
+	read: &RefCell<Read>,
+	interval: Duration,
+	frames: usize,
+	size: usize,
+) {
+	let sequence = group.start / interval.as_millis() as u64;
+	for frame in 0..frames {
+		match group.read_frame().await {
+			Ok(Some(received)) => {
+				assert_eq!(received.payload.len(), size, "group {sequence} frame {frame} cut short");
+				assert!(
+					received
+						.payload
+						.iter()
+						.all(|&byte| byte == payload(sequence, frame, 1)[0]),
+					"group {sequence} frame {frame} corrupted"
+				);
+			}
+			Ok(None) => panic!("group {sequence} ended after {frame} of {frames} frames"),
+			Err(_) => {
+				read.borrow_mut().evicted.insert(sequence);
+				return;
+			}
+		}
+	}
+	// A track delivers each group once, across routes too.
+	read.borrow_mut().whole.insert(sequence, kio::clock::now());
+}
+
+/// A future polled only while `enabled`, so a `select!` stops polling a stream it drained.
+trait FuseIf: Future + Sized {
+	fn fuse_if(self, enabled: bool) -> futures::future::Fuse<Self> {
+		if enabled {
+			futures::FutureExt::fuse(self)
+		} else {
+			futures::future::Fuse::terminated()
+		}
+	}
+}
+
+impl<F: Future> FuseIf for F {}
+
+/// The seed every case runs: `KIO_SIM_SEED`, or the first of the shared defaults. Paths here
+/// impair only by queueing, never by drawing loss or jitter, so another seed replays nearly
+/// the same run at twice the cost.
+fn seed() -> u64 {
+	seeds()[0]
+}
+
+/// Bound a scenario by [`TIMEOUT`], naming it when it stalls.
+async fn within<T>(scenario: &str, future: impl Future<Output = T>) -> T {
+	kio::clock::timeout(TIMEOUT, future)
+		.await
+		.unwrap_or_else(|_| panic!("{scenario} stalled"))
+}
+
+mod isolation {
+	//! Fast and bufferbloated slow viewers of one publisher through one relay.
+
+	use super::*;
+
+	/// The video's groups: a 500 ms GOP of 15 frames at 30 fps, about 720 kbps.
+	const GOP: Duration = Duration::from_millis(500);
+	const VIDEO_FRAMES: usize = 15;
+	const VIDEO_SPACING: Duration = Duration::from_millis(33);
+	const VIDEO_FRAME: usize = 3_000;
+	/// The audio's groups: one 160-byte frame every 20 ms, about 64 kbps.
+	const AUDIO_INTERVAL: Duration = Duration::from_millis(20);
+	const AUDIO_FRAME: usize = 160;
+	/// How long the publisher writes.
+	const DURATION: Duration = Duration::from_secs(3);
+	/// The stream's rate in bytes a second.
+	const RATE: u64 = (VIDEO_FRAMES * VIDEO_FRAME) as u64 * 2 + AUDIO_FRAME as u64 * 50;
+
+	/// How stale a superseded group may get before a viewer gives up on it.
+	const MAX_LATENCY: Duration = Duration::from_millis(500);
+
+	#[derive(Clone, Copy)]
+	struct Case {
+		seed: u64,
+		viewers: usize,
+		slow_percent: usize,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			write!(f, "{}viewers-{}slow-seed{}", self.viewers, self.slow_percent, self.seed)
+		}
+	}
+
+	fn cases() -> Vec<Case> {
+		let seed = seed();
+		[8, 32, 64]
+			.into_iter()
+			.flat_map(|viewers| {
+				[0, 25, 50].map(|slow_percent| Case {
+					seed,
+					viewers,
+					slow_percent,
+				})
+			})
+			.collect()
+	}
+
+	fn setup(case: Case) -> Fixture<Case> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// Fast viewers get 4x the stream's rate behind a 50 ms queue; slow ones half of it behind
+	/// a 2 s queue, so their queue fills and drops rather than losing packets at random.
+	///
+	/// Records fast viewers' group delivery as `delivery_*`, slow viewers' groups skipped and
+	/// evicted, and `slow_delivered_groups`.
+	#[swole::bench(args = cases(), setup = setup)]
+	fn slow_viewer_isolation(Fixture { case, tls }: Fixture<Case>) -> cluster::Cluster {
+		static SLOW_DELIVERED: Counter = Counter::new("slow_delivered_groups");
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relay = Relay::start(&network, &tls, relay_ip(1), &[]).await;
+			let outcomes = within("slow_viewer_isolation", scenario(&network, &tls, &relay, case)).await;
+			SLOW_DELIVERED.add(outcomes.1);
+			(outcomes.0, relay.cluster)
+		})
+	}
+
+	async fn scenario(network: &Network, tls: &moq_tokio::tls::Serve, relay: &Relay, case: Case) -> (Outcomes, u64) {
+		let publisher_ip = client_ip(0);
+		link(network, relay.addr, SocketAddr::new(publisher_ip, CLIENT_PORT), None);
+		let slow = case.viewers * case.slow_percent / 100;
+		for viewer in 0..case.viewers {
+			let downlink = match viewer < slow {
+				true => bufferbloat(RATE / 2, Duration::from_secs(2)),
+				false => bufferbloat(RATE * 4, Duration::from_millis(50)),
+			};
+			link(
+				network,
+				relay.addr,
+				SocketAddr::new(client_ip(viewer + 1), CLIENT_PORT),
+				Some(downlink),
+			);
+		}
+
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", Default::default()).expect("route");
+		let video = broadcast.broadcast().create_track("video", timed(0)).expect("track");
+		let audio = broadcast.broadcast().create_track("audio", timed(1)).expect("track");
+		broadcast.announce().expect("announce");
+		let _publisher = relay
+			.client(network, publisher_ip, tls)
+			.with_publisher(&origin)
+			.connect(relay.url());
+
+		// Every viewer subscribes before the first group, so each must read the whole stream.
+		let published = Cell::new(None::<Instant>);
+		let (subscribed, mut ready) = futures::channel::mpsc::unbounded();
+		let viewers = (0..case.viewers).map(|viewer| {
+			let subscribed = &subscribed;
+			let client = relay.client(network, client_ip(viewer + 1), tls);
+			async move {
+				let remote = moq_tokio::origin::spawn();
+				let _session = client.with_subscriber(remote.clone()).connect(relay.url());
+				let broadcast = request(&remote, "live").await;
+				let subscribe = |name| broadcast.track(name).unwrap().subscribe(live(Some(MAX_LATENCY)));
+				let (video, audio) = futures::join!(subscribe("video"), subscribe("audio"));
+				let (video, audio) = (video.expect("subscribe"), audio.expect("subscribe"));
+				subscribed.unbounded_send(()).unwrap();
+				futures::join!(
+					read_track(video, GOP, VIDEO_FRAMES, VIDEO_FRAME),
+					read_track(audio, AUDIO_INTERVAL, 1, AUDIO_FRAME),
+				)
+			}
+		});
+		let publish = async {
+			for _ in 0..case.viewers {
+				ready.next().await.expect("a viewer subscribed");
+			}
+			let start = kio::clock::now();
+			published.set(Some(start));
+			let video = async {
+				for group in 0..(DURATION.as_millis() / GOP.as_millis()) as u64 {
+					let at = group * GOP.as_millis() as u64;
+					write_group(&video, group, at, VIDEO_FRAMES, VIDEO_SPACING, VIDEO_FRAME).await;
+					kio::clock::sleep_until(start.saturating_add(GOP * (group as u32 + 1))).await;
+				}
+			};
+			let audio = async {
+				for group in 0..(DURATION.as_millis() / AUDIO_INTERVAL.as_millis()) as u64 {
+					let at = group * AUDIO_INTERVAL.as_millis() as u64;
+					write_group(&audio, group, at, 1, Duration::ZERO, AUDIO_FRAME).await;
+					kio::clock::sleep_until(start.saturating_add(AUDIO_INTERVAL * (group as u32 + 1))).await;
+				}
+			};
+			futures::join!(video, audio);
+		};
+		let (reads, ()) = futures::join!(futures::future::join_all(viewers), async {
+			publish.await;
+			let _video = video.clone().finish().expect("finish");
+			let _audio = audio.clone().finish().expect("finish");
+		});
+
+		let start = published.get().expect("published");
+		let video_groups = DURATION.as_millis() as u64 / GOP.as_millis() as u64;
+		let audio_groups = DURATION.as_millis() as u64 / AUDIO_INTERVAL.as_millis() as u64;
+		let mut outcomes = Outcomes::default();
+		let mut slow_delivered = 0;
+		for (viewer, (video, audio)) in reads.into_iter().enumerate() {
+			let tracks = [
+				(video, video_groups, GOP, VIDEO_SPACING * (VIDEO_FRAMES as u32 - 1)),
+				(audio, audio_groups, AUDIO_INTERVAL, Duration::ZERO),
+			];
+			for (read, groups, interval, last_frame) in tracks {
+				if viewer < slow {
+					slow_delivered += read.whole.len() as u64;
+					outcomes.evicted += read.evicted.len() as u64;
+					outcomes.skipped += read.skipped(groups);
+					continue;
+				}
+				assert_eq!(
+					read.whole.keys().copied().collect::<Vec<_>>(),
+					(0..groups).collect::<Vec<_>>(),
+					"fast viewer {viewer} missed groups beside {slow} slow ones"
+				);
+				for (sequence, arrived) in read.whole {
+					let published = start.saturating_add(interval * sequence as u32 + last_frame);
+					outcomes.delivery.push(arrived - published);
+				}
+			}
+		}
+		(outcomes, slow_delivered)
+	}
+}
+
+mod failover {
+	//! An edge -> core -> edge cluster with a second core to fail over to.
+
+	use super::*;
+
+	/// Each subscription's groups: one 200-byte frame every 500 ms.
+	const INTERVAL: Duration = Duration::from_millis(500);
+	const FRAME: usize = 200;
+	/// Subscriptions per broadcast.
+	const TRACKS: usize = 10;
+	/// How long after every subscription reads its first group the primary core leaves the path.
+	const CUT: Duration = Duration::from_secs(1);
+	/// Groups published after the primary core is gone that every subscription reads before
+	/// the run ends.
+	const RESUMED: u64 = 4;
+	/// What each edge charges to pull through the backup core, past any route through the
+	/// primary, whose links cost 1.
+	const BACKUP: u64 = 100;
+	/// Each core link's media direction, ingest to core and core to viewer's edge, drains at
+	/// 1 MB/s behind a 250 ms queue, so the backup's catch-up burst can overflow it.
+	const CORE_RATE: u64 = 1_000_000;
+	const CORE_QUEUE: Duration = Duration::from_millis(250);
+
+	#[derive(Clone, Copy)]
+	enum Cut {
+		/// The link between the primary core and the viewer's edge drops every datagram.
+		Abrupt,
+		/// The primary core drains with a `GOAWAY`, then its links drop every datagram.
+		Goaway,
+	}
+
+	#[derive(Clone, Copy)]
+	struct Case {
+		seed: u64,
+		subscriptions: usize,
+		cut: Cut,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			let cut = match self.cut {
+				Cut::Abrupt => "abrupt",
+				Cut::Goaway => "goaway",
+			};
+			write!(f, "{}subs-{cut}-seed{}", self.subscriptions, self.seed)
+		}
+	}
+
+	fn cases() -> Vec<Case> {
+		let seed = seed();
+		[10, 100, 500]
+			.into_iter()
+			.flat_map(|subscriptions| {
+				[Cut::Abrupt, Cut::Goaway].map(|cut| Case {
+					seed,
+					subscriptions,
+					cut,
+				})
+			})
+			.collect()
+	}
+
+	fn setup(case: Case) -> Fixture<Case> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// The publisher's edge and the viewer's edge each dial a primary core and a costlier
+	/// backup. Once every subscription reads its first group through the primary, it leaves
+	/// the path, and every broadcast must move to the backup.
+	///
+	/// Records `failover_gap_ms`, the longest any subscription went without a group past its
+	/// interval, groups lost across the gap as `skipped_groups`, and as `retransmit_bytes` the
+	/// STREAM payload bytes any endpoint sent again from the cut until every track ended,
+	/// whether QUIC declared them lost or a probe timeout resent them into the dead path.
+	#[swole::bench(args = cases(), setup = setup)]
+	fn cluster_failover(Fixture { case, tls }: Fixture<Case>) -> Vec<cluster::Cluster> {
+		static RETRANSMIT: Counter = Counter::new("retransmit_bytes");
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let primary = Relay::start(&network, &tls, relay_ip(2), &[]).await;
+			let backup = Relay::start(&network, &tls, relay_ip(3), &[]).await;
+			let cores = [(&primary, 1), (&backup, BACKUP)];
+			let ingest = Relay::start(&network, &tls, relay_ip(1), &cores).await;
+			let egress = Relay::start(&network, &tls, relay_ip(4), &cores).await;
+			for core in [&primary, &backup] {
+				link(
+					&network,
+					ingest.addr,
+					core.addr,
+					Some(bufferbloat(CORE_RATE, CORE_QUEUE)),
+				);
+				link(
+					&network,
+					core.addr,
+					egress.addr,
+					Some(bufferbloat(CORE_RATE, CORE_QUEUE)),
+				);
+			}
+			let relays = [&ingest, &primary, &egress];
+			let (outcomes, retransmitted) = within("cluster_failover", scenario(&network, &tls, relays, case)).await;
+			RETRANSMIT.add(retransmitted);
+			(
+				outcomes,
+				[&ingest, &primary, &backup, &egress]
+					.map(|relay| relay.cluster.clone())
+					.to_vec(),
+			)
+		})
+	}
+
+	/// Wait until every one of `paths` is available on `origin` at a route cost `ready` accepts.
+	async fn routed(origin: &origin::Producer, paths: &[String], ready: impl Fn(u64) -> bool) {
+		let mut routes = origin.consume().routes();
+		let mut costs = BTreeMap::new();
+		while !paths
+			.iter()
+			.all(|path| costs.get(path).is_some_and(|cost| ready(*cost)))
+		{
+			let event = routes.next().await.expect("origin closed");
+			let path = event.announce.prefix.as_str().to_string();
+			match event.announce.route.available() {
+				true => costs.insert(path, event.announce.route.cost().value()),
+				false => costs.remove(&path),
+			};
+		}
+	}
+
+	async fn scenario(
+		network: &Network,
+		tls: &moq_tokio::tls::Serve,
+		relays: [&Relay; 3],
+		case: Case,
+	) -> (Outcomes, u64) {
+		let [ingest, primary, egress] = relays;
+		let (publisher_ip, viewer_ip) = (client_ip(0), client_ip(1));
+		link(network, ingest.addr, SocketAddr::new(publisher_ip, CLIENT_PORT), None);
+		link(network, egress.addr, SocketAddr::new(viewer_ip, CLIENT_PORT), None);
+
+		let paths: Vec<_> = (0..case.subscriptions.div_ceil(TRACKS))
+			.map(|b| format!("live{b}"))
+			.collect();
+		let origin = moq_tokio::origin::spawn();
+		let mut tracks = Vec::new();
+		let mut routes = Vec::new();
+		for (b, path) in paths.iter().enumerate() {
+			let route = origin.route(path.as_str(), Default::default()).expect("route");
+			for t in 0..TRACKS.min(case.subscriptions - b * TRACKS) {
+				tracks.push(
+					route
+						.broadcast()
+						.create_track(format!("t{t}"), timed(0))
+						.expect("track"),
+				);
+			}
+			route.announce().expect("announce");
+			routes.push(route);
+		}
+		let _publisher = ingest
+			.client(network, publisher_ip, tls)
+			.with_publisher(&origin)
+			.connect(ingest.url());
+		// Every broadcast reaches the viewer's edge through the primary before anyone reads it.
+		routed(&egress.cluster.origin, &paths, |cost| cost < BACKUP).await;
+
+		let remote = moq_tokio::origin::spawn();
+		let _viewer = egress
+			.client(network, viewer_ip, tls)
+			.with_subscriber(remote.clone())
+			.connect(egress.url());
+
+		// Once every subscription reads its first group, the primary leaves the path. The
+		// publisher writes until every subscription has read `RESUMED` groups published after
+		// it is gone, then finishes every track.
+		let next_group = Cell::new(0u64);
+		let gone_group = Cell::new(None::<u64>);
+		let cut_at = Cell::new(None::<Instant>);
+		let retransmitted_before = Cell::new(0);
+		let resumed = Cell::new(0usize);
+		let (first, mut firsts) = futures::channel::mpsc::unbounded();
+		let write = async {
+			let start = kio::clock::now();
+			let mut group = 0u64;
+			while resumed.get() < case.subscriptions {
+				let at = group * INTERVAL.as_millis() as u64;
+				for track in &tracks {
+					write_group(track, group, at, 1, Duration::ZERO, FRAME).await;
+				}
+				group += 1;
+				next_group.set(group);
+				kio::clock::sleep_until(start.saturating_add(INTERVAL * group as u32)).await;
+			}
+			for track in tracks.iter().cloned() {
+				let _finished = track.finish().expect("finish");
+			}
+			group
+		};
+		let cut = async {
+			for _ in 0..case.subscriptions {
+				firsts.next().await.expect("a subscription's first group");
+			}
+			kio::clock::sleep(CUT).await;
+			cut_at.set(Some(kio::clock::now()));
+			retransmitted_before.set(kuic::sim::retransmitted_stream_bytes());
+			let mut gone = vec![egress.addr];
+			if let Cut::Goaway = case.cut {
+				primary.drain.start();
+				// Every broadcast moves to the backup before the drain's deadline closes the
+				// primary's sessions; `closed` fires only once those have left, so it can't bound it.
+				let mut closed = primary.closed.take().expect("serving");
+				let deadline = std::pin::pin!(kio::clock::sleep(DRAIN_DEADLINE));
+				let ended = futures::future::select(&mut closed, deadline);
+				let moved = std::pin::pin!(routed(&egress.cluster.origin, &paths, |cost| cost >= BACKUP));
+				match futures::future::select(moved, ended).await {
+					futures::future::Either::Left(((), ended)) => {
+						drop(ended);
+						let _drained = closed.await.expect("drained");
+					}
+					futures::future::Either::Right(_) => panic!("the drain ended before every broadcast moved"),
+				}
+				// Drained, so nothing may reach it from here on.
+				gone.push(ingest.addr);
+			}
+			for peer in gone {
+				network.path(primary.addr, peer, |path| path.link.loss = 1.0);
+				network.path(peer, primary.addr, |path| path.link.loss = 1.0);
+			}
+			gone_group.set(Some(next_group.get()));
+		};
+		let read = (0..case.subscriptions).map(|index| {
+			let (remote, gone_group, first, resumed) = (&remote, &gone_group, &first, &resumed);
+			async move {
+				let broadcast = request(remote, &format!("live{}", index / TRACKS)).await;
+				let mut track = broadcast
+					.track(&format!("t{}", index % TRACKS))
+					.unwrap()
+					.subscribe(live(None))
+					.await
+					.expect("subscribe");
+				// When each group first arrived whole.
+				let mut arrivals = BTreeMap::new();
+				let mut after_cut = 0;
+				while let Ok(Some(mut group)) = track.recv_group().await {
+					let sequence = group.start / INTERVAL.as_millis() as u64;
+					// A group the cut tore down is counted missing below.
+					let Ok(Some(frame)) = group.read_frame().await else {
+						continue;
+					};
+					assert_eq!(frame.payload, payload(sequence, 0, FRAME), "group {sequence} corrupted");
+					arrivals.insert(sequence, kio::clock::now());
+					if arrivals.len() == 1 {
+						first.unbounded_send(()).expect("cutting");
+					}
+					if gone_group.get().is_some_and(|gone| sequence >= gone) {
+						after_cut += 1;
+						if after_cut == RESUMED {
+							resumed.set(resumed.get() + 1);
+						}
+					}
+				}
+				assert!(after_cut >= RESUMED, "subscription {index} never resumed");
+				arrivals
+			}
+		});
+		let (reads, groups, ()) = futures::join!(futures::future::join_all(read), write, cut);
+		// Every broadcast moved to the backup.
+		routed(&egress.cluster.origin, &paths, |cost| cost >= BACKUP).await;
+		let retransmitted = kuic::sim::retransmitted_stream_bytes() - retransmitted_before.get();
+
+		let cut = cut_at.get().expect("cut");
+		let mut outcomes = Outcomes::default();
+		for (index, arrivals) in reads.into_iter().enumerate() {
+			let mut times: Vec<_> = arrivals.values().copied().collect();
+			times.sort();
+			let gap = times.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default();
+			outcomes.failover_gap = outcomes.failover_gap.max(gap.saturating_sub(INTERVAL));
+			// From the first group delivered after the cut, every later one arrives.
+			let (from, _) = arrivals
+				.iter()
+				.filter(|(_, at)| **at > cut)
+				.min_by_key(|(_, at)| **at)
+				.expect("a group after the cut");
+			let missing: Vec<_> = (*from..groups)
+				.filter(|sequence| !arrivals.contains_key(sequence))
+				.collect();
+			assert!(
+				missing.is_empty(),
+				"subscription {index} broke after resuming: {missing:?}"
+			);
+			let first = *arrivals.keys().next().expect("a group");
+			outcomes.skipped += (groups - first) - arrivals.len() as u64;
+		}
+		drop(routes);
+		(outcomes, retransmitted)
+	}
+}
+
+mod priority {
+	//! Bulk video beside high-priority control and telemetry over one bufferbloated link.
+
+	use super::*;
+
+	/// The video's groups: a 1 s GOP of 30 frames of 8 KB, about 2 Mbps.
+	const GOP: Duration = Duration::from_secs(1);
+	const VIDEO_FRAMES: usize = 30;
+	const VIDEO_SPACING: Duration = Duration::from_millis(33);
+	const VIDEO_FRAME: usize = 8_000;
+	const VIDEO_RATE: u64 = (VIDEO_FRAMES * VIDEO_FRAME) as u64;
+	/// Each control group and telemetry datagram.
+	const CONTROL_FRAME: usize = 64;
+	/// How long the publisher writes.
+	const DURATION: Duration = Duration::from_secs(5);
+	/// When the viewer's link goes dark, and for how long.
+	const OUTAGE: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(1));
+	/// How stale a superseded video group may get before the viewer gives up on it.
+	const MAX_LATENCY: Duration = Duration::from_millis(500);
+	/// A wait between control groups past this counts as a stall, for its time past the
+	/// control interval.
+	const STALL: Duration = Duration::from_millis(100);
+
+	#[derive(Clone, Copy)]
+	enum Headroom {
+		/// The link carries 90% of the video's rate.
+		Tight,
+		/// The link carries 150% of it.
+		Moderate,
+	}
+
+	#[derive(Clone, Copy)]
+	struct Case {
+		seed: u64,
+		headroom: Headroom,
+		control_hz: u64,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			let headroom = match self.headroom {
+				Headroom::Tight => "tight",
+				Headroom::Moderate => "moderate",
+			};
+			write!(f, "{headroom}-{}hz-seed{}", self.control_hz, self.seed)
+		}
+	}
+
+	fn cases() -> Vec<Case> {
+		let seed = seed();
+		[Headroom::Tight, Headroom::Moderate]
+			.into_iter()
+			.flat_map(|headroom| {
+				[20, 100].map(|control_hz| Case {
+					seed,
+					headroom,
+					control_hz,
+				})
+			})
+			.collect()
+	}
+
+	fn setup(case: Case) -> Fixture<Case> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// The viewer's link queues a second of its rate before dropping, and drops everything
+	/// during the outage. Records control group delivery as `delivery_*`, each wait between
+	/// control groups past [`STALL`] as `stall_ms` (its time past the control interval), video
+	/// groups skipped and evicted, and telemetry datagrams sent but never received as
+	/// `datagrams_lost`.
+	#[swole::bench(args = cases(), setup = setup)]
+	fn mixed_priority(Fixture { case, tls }: Fixture<Case>) -> cluster::Cluster {
+		static DATAGRAMS_LOST: Counter = Counter::new("datagrams_lost");
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relay = Relay::start(&network, &tls, relay_ip(1), &[]).await;
+			let (outcomes, lost) = within("mixed_priority", scenario(&network, &tls, &relay, case)).await;
+			DATAGRAMS_LOST.add(lost);
+			(outcomes, relay.cluster)
+		})
+	}
+
+	async fn scenario(network: &Network, tls: &moq_tokio::tls::Serve, relay: &Relay, case: Case) -> (Outcomes, u64) {
+		let (publisher_ip, viewer_ip) = (client_ip(0), client_ip(1));
+		let viewer = SocketAddr::new(viewer_ip, CLIENT_PORT);
+		link(network, relay.addr, SocketAddr::new(publisher_ip, CLIENT_PORT), None);
+		let rate = match case.headroom {
+			Headroom::Tight => VIDEO_RATE * 9 / 10,
+			Headroom::Moderate => VIDEO_RATE * 3 / 2,
+		};
+		link(
+			network,
+			relay.addr,
+			viewer,
+			Some(bufferbloat(rate, Duration::from_secs(1))),
+		);
+
+		let interval = Duration::from_secs(1) / case.control_hz as u32;
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", Default::default()).expect("route");
+		let video = broadcast.broadcast().create_track("video", timed(0)).expect("track");
+		let control = broadcast
+			.broadcast()
+			.create_track("control", timed(100))
+			.expect("track");
+		let mut telemetry = broadcast
+			.broadcast()
+			.create_datagrams(
+				"telemetry",
+				moq_net::datagram::Info::default()
+					.with_timescale(Timescale::MILLI)
+					.with_priority(100),
+			)
+			.expect("datagrams");
+		broadcast.announce().expect("announce");
+		let _publisher = relay
+			.client(network, publisher_ip, tls)
+			.with_publisher(&origin)
+			.connect(relay.url());
+
+		let remote = moq_tokio::origin::spawn();
+		let _viewer = relay
+			.client(network, viewer_ip, tls)
+			.with_subscriber(remote.clone())
+			.connect(relay.url());
+		let watched = request(&remote, "live").await;
+		let subscribe = |name, max| watched.track(name).unwrap().subscribe(live(max));
+		let (video_reader, control_reader) =
+			futures::join!(subscribe("video", Some(MAX_LATENCY)), subscribe("control", None));
+		let (video_reader, control_reader) = (video_reader.expect("subscribe"), control_reader.expect("subscribe"));
+		let mut datagrams = watched.datagrams("telemetry").expect("datagrams");
+		// Answered once the publisher reads the subscription, so every datagram it sends next
+		// is owed to the viewer.
+		datagrams.info().await.expect("datagrams subscribe");
+
+		let start = kio::clock::now();
+		let datagrams_received = Cell::new(0u64);
+		let publish = async {
+			let video = async {
+				for group in 0..DURATION.as_secs() / GOP.as_secs() {
+					let at = group * GOP.as_millis() as u64;
+					write_group(&video, group, at, VIDEO_FRAMES, VIDEO_SPACING, VIDEO_FRAME).await;
+					kio::clock::sleep_until(start.saturating_add(GOP * (group as u32 + 1))).await;
+				}
+				let _video = video.clone().finish().expect("finish");
+			};
+			let control = async {
+				for group in 0..case.control_hz * DURATION.as_secs() {
+					let at = group * interval.as_millis() as u64;
+					write_group(&control, group, at, 1, Duration::ZERO, CONTROL_FRAME).await;
+					telemetry
+						.write(moq_net::datagram::Datagram::new(
+							Timestamp::from_millis(at).unwrap(),
+							payload(group, 0, CONTROL_FRAME),
+						))
+						.expect("write datagram");
+					kio::clock::sleep_until(start.saturating_add(interval * (group as u32 + 1))).await;
+				}
+				let _control = control.clone().finish().expect("finish");
+			};
+			let outage = async {
+				kio::clock::sleep_until(start.saturating_add(OUTAGE.0)).await;
+				let set = |loss| {
+					network.path(relay.addr, viewer, |path| path.link.loss = loss);
+					network.path(viewer, relay.addr, |path| path.link.loss = loss);
+				};
+				set(1.0);
+				kio::clock::sleep(OUTAGE.1).await;
+				set(0.0);
+			};
+			futures::join!(video, control, outage);
+		};
+		let receive = async {
+			while let Ok(Some(_)) = datagrams.recv().await {
+				datagrams_received.set(datagrams_received.get() + 1);
+			}
+		};
+		let reads = async {
+			futures::join!(
+				read_track(video_reader, GOP, VIDEO_FRAMES, VIDEO_FRAME),
+				read_track(control_reader, interval, 1, CONTROL_FRAME),
+			)
+		};
+		// Datagrams never end on their own: stop reading them a round trip after both tracks
+		// end, so the last ones still in flight land.
+		let ((), (video, control)) = futures::join!(publish, async {
+			let mut receive = std::pin::pin!(receive);
+			let reads = match futures::future::select(std::pin::pin!(reads), receive.as_mut()).await {
+				futures::future::Either::Left((reads, _)) => reads,
+				futures::future::Either::Right(_) => panic!("the telemetry ended before the tracks"),
+			};
+			let settle = std::pin::pin!(kio::clock::sleep(LATENCY * 4));
+			if let futures::future::Either::Left(_) = futures::future::select(receive, settle).await {
+				panic!("the telemetry ended before the tracks");
+			}
+			reads
+		});
+
+		let control_groups = case.control_hz * DURATION.as_secs();
+		assert_eq!(
+			control.whole.keys().copied().collect::<Vec<_>>(),
+			(0..control_groups).collect::<Vec<_>>(),
+			"control groups went missing"
+		);
+		let mut outcomes = Outcomes::default();
+		for (sequence, arrived) in &control.whole {
+			outcomes
+				.delivery
+				.push(*arrived - start.saturating_add(interval * *sequence as u32));
+		}
+		// A stall is a wait between arrivals, in whatever order the groups landed.
+		let mut arrivals: Vec<_> = control.whole.values().copied().collect();
+		arrivals.sort();
+		let mut previous = start;
+		for arrived in arrivals {
+			let wait = arrived - previous;
+			if wait > STALL {
+				outcomes.stall += wait - interval;
+			}
+			previous = arrived;
+		}
+		let video_groups = DURATION.as_secs() / GOP.as_secs();
+		outcomes.evicted = video.evicted.len() as u64;
+		outcomes.skipped = video.skipped(video_groups);
+		(outcomes, control_groups.saturating_sub(datagrams_received.get()))
+	}
+}
+
+mod ramp {
+	//! Viewers of every broadcast joining across one relay all at once.
+
+	use super::*;
+
+	/// Each track's groups: one 1000-byte frame every 200 ms.
+	const INTERVAL: Duration = Duration::from_millis(200);
+	const FRAME: usize = 1_000;
+	/// How long the publisher writes before the viewers join, and after.
+	const WARMUP: Duration = Duration::from_millis(500);
+	const RAMP: Duration = Duration::from_secs(1);
+	const STEADY: Duration = Duration::from_secs(1);
+	/// How stale a superseded group may get before a viewer gives up on it.
+	const MAX_LATENCY: Duration = Duration::from_millis(500);
+
+	#[derive(Clone, Copy)]
+	struct Case {
+		seed: u64,
+		broadcasts: usize,
+		subscriptions: usize,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			write!(
+				f,
+				"{}broadcasts-{}subs-seed{}",
+				self.broadcasts, self.subscriptions, self.seed
+			)
+		}
+	}
+
+	/// Each axis swept around 50 broadcasts of 20 subscriptions, which both share.
+	fn cases() -> Vec<Case> {
+		let seed = seed();
+		[(10, 20), (50, 20), (100, 20), (50, 4), (50, 40)]
+			.map(|(broadcasts, subscriptions)| Case {
+				seed,
+				broadcasts,
+				subscriptions,
+			})
+			.to_vec()
+	}
+
+	fn setup(case: Case) -> Fixture<Case> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// One publisher writes `broadcasts` broadcasts of `subscriptions` tracks; a viewer per
+	/// broadcast joins all of its tracks at once over a link with twice their rate behind a
+	/// 250 ms queue. A subscription owes each group from its live floor on; it records those
+	/// lost within [`RAMP`] of its request as `skipped_groups`, and fails on any lost after.
+	#[swole::bench(args = cases(), setup = setup)]
+	fn join_ramp(Fixture { case, tls }: Fixture<Case>) -> cluster::Cluster {
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relay = Relay::start(&network, &tls, relay_ip(1), &[]).await;
+			let outcomes = within("join_ramp", scenario(&network, &tls, &relay, case)).await;
+			(outcomes, relay.cluster)
+		})
+	}
+
+	async fn scenario(network: &Network, tls: &moq_tokio::tls::Serve, relay: &Relay, case: Case) -> Outcomes {
+		let publisher_ip = client_ip(0);
+		link(network, relay.addr, SocketAddr::new(publisher_ip, CLIENT_PORT), None);
+		let rate = (case.subscriptions * FRAME) as u64 * 5;
+		for viewer in 0..case.broadcasts {
+			let addr = SocketAddr::new(client_ip(viewer + 1), CLIENT_PORT);
+			link(
+				network,
+				relay.addr,
+				addr,
+				Some(bufferbloat(rate * 2, Duration::from_millis(250))),
+			);
+		}
+
+		let origin = moq_tokio::origin::spawn();
+		let mut tracks = Vec::new();
+		let mut routes = Vec::new();
+		for b in 0..case.broadcasts {
+			let route = origin
+				.route(format!("live{b}").as_str(), Default::default())
+				.expect("route");
+			for t in 0..case.subscriptions {
+				tracks.push(
+					route
+						.broadcast()
+						.create_track(format!("t{t}"), timed(0))
+						.expect("track"),
+				);
+			}
+			route.announce().expect("announce");
+			routes.push(route);
+		}
+		let _publisher = relay
+			.client(network, publisher_ip, tls)
+			.with_publisher(&origin)
+			.connect(relay.url());
+
+		let start = kio::clock::now();
+		let groups = ((WARMUP + RAMP + STEADY).as_millis() / INTERVAL.as_millis()) as u64;
+		let write = async {
+			for group in 0..groups {
+				let at = group * INTERVAL.as_millis() as u64;
+				for track in &tracks {
+					write_group(track, group, at, 1, Duration::ZERO, FRAME).await;
+				}
+				kio::clock::sleep_until(start.saturating_add(INTERVAL * (group as u32 + 1))).await;
+			}
+			for track in tracks.iter().cloned() {
+				let _finished = track.finish().expect("finish");
+			}
+		};
+		let viewers = (0..case.broadcasts).map(|viewer| {
+			let client = relay.client(network, client_ip(viewer + 1), tls);
+			async move {
+				kio::clock::sleep_until(start.saturating_add(WARMUP)).await;
+				let remote = moq_tokio::origin::spawn();
+				let _session = client.with_subscriber(remote.clone()).connect(relay.url());
+				let broadcast = request(&remote, &format!("live{viewer}")).await;
+				let reads = (0..case.subscriptions).map(|t| {
+					let track = broadcast.track(&format!("t{t}")).unwrap();
+					async move {
+						let requested = kio::clock::now();
+						let subscriber = track.subscribe(live(Some(MAX_LATENCY))).await.expect("subscribe");
+						(requested, read_track(subscriber, INTERVAL, 1, FRAME).await)
+					}
+				});
+				futures::future::join_all(reads).await
+			}
+		});
+		let (reads, ()) = futures::join!(futures::future::join_all(viewers), write);
+
+		let mut outcomes = Outcomes::default();
+		let mut steady = 0;
+		for (requested, read) in reads.into_iter().flatten() {
+			outcomes.evicted += read.evicted.len() as u64;
+			// The live floor the join resolved to, or with no group read, the first group
+			// published once it was requested.
+			let floor = match read.floor {
+				Some(floor) => floor / INTERVAL.as_millis() as u64,
+				None => (0..groups)
+					.find(|group| start.saturating_add(INTERVAL * *group as u32) >= requested)
+					.unwrap_or(groups),
+			};
+			for group in floor..groups {
+				let published = start.saturating_add(INTERVAL * group as u32);
+				match read.whole.get(&group) {
+					Some(arrived) => outcomes.delivery.push(*arrived - published),
+					None if published.saturating_duration_since(requested) < RAMP => outcomes.skipped += 1,
+					None => steady += 1,
+				}
+			}
+		}
+		assert_eq!(steady, 0, "groups lost once the join settled");
+		drop(routes);
+		outcomes
+	}
+}
+
+fn main() {
+	swole::main();
+}
