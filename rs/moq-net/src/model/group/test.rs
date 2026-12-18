@@ -1172,7 +1172,7 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 		entries: vec![
 			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
 			Entry {
-				owner: Mutex::new(None),
+				owner: parking_lot::Mutex::new(None),
 				frame: Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(),
 				fields: fields(1),
 				inflated: 0,

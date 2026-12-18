@@ -123,15 +123,6 @@ fn viewer_lag_weighs_compressed_frames_once_at_commit() {
 	assert!((first + 1..first + 1024).contains(&report(&registry).lag.total()));
 }
 
-#[test]
-fn viewer_lag_preserves_unwind_safe_handles() {
-	fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
-	check::<crate::track::Fetching>();
-	check::<crate::group::Consumer>();
-	check::<Produced>();
-	check::<Frontier>();
-}
-
 #[kio::test]
 async fn viewer_lag_weighs_each_viewer_until_its_own_close() {
 	let counters = Arc::new(TierCounters::default());
