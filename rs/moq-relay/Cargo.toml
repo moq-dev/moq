@@ -105,6 +105,8 @@ h2 = { workspace = true }
 kio = { path = "../kio", features = ["manual", "sim"] }
 kla = { workspace = true }
 kongest = { path = "../kongest" }
+# relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
+kuic = { path = "../kuic", features = ["_retransmits"] }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
@@ -163,6 +165,11 @@ required-features = ["test-support"]
 # A relay crashing under a reconnecting fleet, on kio's simulator.
 [[bench]]
 name = "relay_reconnect_burst"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "relay_sim"
 harness = false
 required-features = ["test-support"]
 

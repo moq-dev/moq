@@ -6,7 +6,7 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the microphone reads. */
 export type MicrophoneInput = {
-	// Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.state` turns `off`.
+	/** Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.state` turns `off`. */
 	enabled: Getter<boolean>;
 };
 
@@ -20,9 +20,9 @@ export interface MicrophoneProps extends Inputs<MicrophoneInput> {
 
 /** Signals the microphone derives. */
 export type MicrophoneOutput = {
-	// The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device.
+	/** The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device. */
 	state: Getter<State>;
-	// The live microphone track, otherwise undefined.
+	/** The live microphone track, otherwise undefined. */
 	source: Getter<Media | undefined>;
 };
 

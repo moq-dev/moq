@@ -31,6 +31,11 @@ _quiesce = []
 # `_` keeps it out of the API diff, and the public path API replaces it. Needs `_fuzz`.
 _multipath = []
 
+# Exposes `sim::retransmitted_stream_bytes`, this thread's count of STREAM payload bytes sent
+# again, with which moq-relay's simulated benches measure retransmission across a fault. Private:
+# the leading `_` keeps it out of the API diff, and any release may change it. Needs `sim`.
+_retransmits = ["sim"]
+
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
 # provider, so its token secrets run on rind, and `sim::Clock`, the wall clock its harness and

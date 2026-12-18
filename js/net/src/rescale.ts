@@ -12,7 +12,13 @@ import { floorAt, type Timescale, Timestamp } from "./time.ts";
  * rescales first so a refused timestamp changes nothing. Mirrors Rust's track and datagram
  * `Info::rescale`.
  */
-export function rescale(info: { timescale?: Timescale | null }, timestamp: Timestamp): Timestamp {
+export function rescale(
+	info: {
+		/** Units per second of the track's timestamps, or absent or `null` for a scale-less track. */
+		timescale?: Timescale | null;
+	},
+	timestamp: Timestamp,
+): Timestamp {
 	const timescale = info.timescale ?? undefined;
 	if ((timescale !== undefined) !== (timestamp.scale !== undefined)) throw new TimestampMismatch();
 	if (timescale === undefined) return timestamp;
@@ -29,7 +35,14 @@ export function rescale(info: { timescale?: Timescale | null }, timestamp: Times
  * that changes state before its frame reaches the group checks this first, as with
  * {@link rescale}. Mirrors Rust's `Info::rescale_in`.
  */
-export function rescaleIn(info: { timescale?: Timescale | null }, timestamp: Timestamp, key: bigint): Timestamp {
+export function rescaleIn(
+	info: {
+		/** Units per second of the track's timestamps, or absent or `null` for a scale-less track. */
+		timescale?: Timescale | null;
+	},
+	timestamp: Timestamp,
+	key: bigint,
+): Timestamp {
 	const rescaled = rescale(info, timestamp);
 	if (rescaled.scale === undefined && BigInt(rescaled.value) !== key) throw new TimestampMismatch();
 	return rescaled;

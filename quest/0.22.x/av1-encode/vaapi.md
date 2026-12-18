@@ -28,10 +28,6 @@ Public API: additive (`Codec::Av1` and `MoqVideoCodec::av1()` + wrappers if not 
 
 - moq-dev/kodecs: [moq-dev/kodecs#358](https://github.com/moq-dev/kodecs/issues/358) lands and publishes a `kodecs-vaapi` release with `VAProfileAV1Profile0` hardware encoding and per-keyframe sequence header OBUs.
 
-## Required
-
-- [Same-resolution codec compatibility rungs and framerate halving in moq-transcode](/quest/0.22.x/transcode-broadcast/video-codec-and-fps.md) - per-rung `codec` selection (in flight in PR #12377)
-
 ## Related
 
 - [NVENC AV1 encoding](/quest/0.22.x/av1-encode/nvenc.md) - sibling backend; shares the `Codec::Av1` surface

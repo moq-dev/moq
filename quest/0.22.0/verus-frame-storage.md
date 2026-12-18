@@ -22,7 +22,3 @@ Implementation guidance:
 - Document trusted boundaries (`Box::new_uninit_slice`, `copy_nonoverlapping`, `Bytes::from_owner`, `Mutex` exclusion) in `rs/moq-net/verify-verus/README.md`, and keep `just rs verify` within Nightly's budget.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Prove committed-entry visibility in kio::log's Verus proof](/quest/0.22.0/verus-kio-log-linearizability.md) - sibling lock-free Verus proof in `kio`

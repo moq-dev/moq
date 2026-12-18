@@ -416,6 +416,15 @@ const cases: Case[] = [
 		early: ["group 10", "group 11", "end"],
 		ordered: ["group 10", "group 11", "end"],
 	},
+	// Only group 1 expired. The skips before and after it survive on every path.
+	{
+		name: "expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 1 }, { append: 3 }],
+		after: ["finish"],
+		early: ["gap 1..2 not found", "group 3"],
+		ordered: ["gap 1..2 not found", "group 3", "end"],
+	},
 	// Groups the publisher's cache evicted, with no fill handler to bring them back, are gaps at once
 	// rather than waited for. The JS cache evicts only by idle time, so a short idle window stands in
 	// for the Rust byte budget that holds only the newest group.
@@ -444,25 +453,15 @@ const cases: Case[] = [
 		early: ["group 0", "group 1000", "group 2000"],
 		ordered: ["group 0", "group 1000", "group 2000", "end"],
 	},
-	// A time start before every group still held. The idle window leaves only group 4000,
-	// where the Rust case keeps two. The relay must name misses from the requested time.
+	// The time falls in a skip. Only the evicted group at 3000 is missing.
 	{
 		name: "time in evicted",
 		expiry: Duration.millis(1_000),
 		time: 2500,
 		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }, { append: 3000 }, { append: 4000 }],
 		after: ["finish"],
-		early: ["gap 2500..3001 not found", "group 4000"],
-		ordered: ["gap 2500..3001 not found", "group 4000", "end"],
-		known: [
-			// Every read reports the gap from the requested time, but the idle sweep also reclaimed
-			// the skips, so it runs up to the one group held.
-			...[0, 1, 2].map((links) => ({
-				links,
-				early: ["gap 2500..4000 not found", "group 4000"],
-				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
-			})),
-		],
+		early: ["gap 3000..3001 not found", "group 4000"],
+		ordered: ["gap 3000..3001 not found", "group 4000", "end"],
 	},
 	// A time start inside a recorded drop names only the portion from the time on.
 	{

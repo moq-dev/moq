@@ -47,9 +47,11 @@ export type Aac = "aac" | AacConfig;
  * bitrate is the only thing to configure.
  */
 export type AacConfig = {
+	/** Selects AAC. */
 	mime: "aac";
 
-	bitrate?: number; // bits/sec, defaults to channelCount * 64kbps
+	/** The target bitrate in bits per second, defaulting to 64 kbps per channel. */
+	bitrate?: number;
 };
 
 /**
@@ -58,15 +60,22 @@ export type AacConfig = {
  * https://developer.mozilla.org/en-US/docs/Web/API/AudioEncoder/configure#opus
  */
 export type OpusConfig = {
+	/** Selects Opus. */
 	mime: "opus";
 
-	bitrate?: number; // bits/sec, defaults to channelCount * 32kbps
-	// Build with Duration.millis(20). Opus takes exactly 2.5, 5, 10, 20,
-	// 40, or 60 ms, and defaults to 20.
+	/** The target bitrate in bits per second, defaulting to 32 kbps per channel. */
+	bitrate?: number;
+	/**
+	 * Build with Duration.millis(20). Opus takes exactly 2.5, 5, 10, 20,
+	 * 40, or 60 ms, and defaults to 20.
+	 */
 	frameDuration?: Duration;
-	complexity?: number; // 0-10, higher is better quality but more CPU
-	packetlossperc?: number; // 0-100, expected loss the encoder optimizes for
-	useinbandfec?: boolean; // in-band forward error correction
+	/** Encoder complexity from 0 to 10: higher is better quality but more CPU. */
+	complexity?: number;
+	/** The expected packet loss the encoder optimizes for, as a percentage from 0 to 100. */
+	packetlossperc?: number;
+	/** Whether to add in-band forward error correction. */
+	useinbandfec?: boolean;
 };
 
 /**
@@ -74,29 +83,36 @@ export type OpusConfig = {
  * it keeps, always present, plus the bitrate it targets, absent while none is resolved.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes">> & {
+	/** The bitrate the encoder targets, in bits per second, absent while none is resolved. */
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
 };
 
 /** Signals the encoder reads. */
 export type EncoderInput = {
-	// Whether to serve this rendition. Defaults to true. When false it stops taking capture, ending the
-	// epoch, but stays in the catalog with `enabled: false` and its last config, and stays registered so a
-	// subscriber still gets an idle track. Audio retained before the disable stays too: a subscriber
-	// still gets it encoded, and it expires on the broadcast's `maxAge`. Opus stays configured. AAC
-	// finishes outstanding chunks and restarts, discarding the last priming interval of audio.
-	// For push-to-talk, use `muted` instead, which costs subscribers no catalog update.
+	/**
+	 * Whether to serve this rendition. Defaults to true. When false it stops taking capture, ending the
+	 * epoch, but stays in the catalog with `enabled: false` and its last config, and stays registered so a
+	 * subscriber still gets an idle track. Audio retained before the disable stays too: a subscriber
+	 * still gets it encoded, and it expires on the broadcast's `maxAge`. Opus stays configured. AAC
+	 * finishes outstanding chunks and restarts, discarding the last priming interval of audio.
+	 * For push-to-talk, use `muted` instead, which costs subscribers no catalog update.
+	 */
 	enabled: Getter<boolean>;
 
-	// The broadcast to register the rendition on. Undefined resolves the config but has nowhere to publish.
+	/** The broadcast to register the rendition on. Undefined resolves the config but has nowhere to publish. */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The capture supplying PCM. Shared: one capture feeds any number of renditions, so build it
-	// yourself and pass the same instance to each.
+	/**
+	 * The capture supplying PCM. Shared: one capture feeds any number of renditions, so build it
+	 * yourself and pass the same instance to each.
+	 */
 	capture: Getter<Capture | undefined>;
 
-	// The connection's bandwidth allocator. While a subscriber is attached, audio reserves
-	// its configured bitrate so video's share is honest, and ignores the grant (Opus is a
-	// fixed rate today).
+	/**
+	 * The connection's bandwidth allocator. While a subscriber is attached, audio reserves
+	 * its configured bitrate so video's share is honest, and ignores the grant (Opus is a
+	 * fixed rate today).
+	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
@@ -155,13 +171,13 @@ function sameTuning(a: Record<string, unknown>, b: Record<string, unknown>): boo
 
 /** Constructor options: the wired inputs plus the live-editable tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// Linear gain applied before encoding. Seed a value or wire a Signal; also live-editable via `encoder.volume`.
+	/** Linear gain applied before encoding. Seed a value or wire a Signal; also live-editable via `encoder.volume`. */
 	volume?: number | Signal<number>;
 
-	// Send no audio while true, keeping the rendition enabled and its subscribers attached. Defaults to false.
+	/** Send no audio while true, keeping the rendition enabled and its subscribers attached. Defaults to false. */
 	muted?: boolean | Signal<boolean>;
 
-	// Encoder settings and metadata. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	/** Encoder settings and metadata. Seed a value or wire a Signal; also live-editable via `encoder.config`. */
 	config?: Config | Signal<Config | undefined>;
 };
 
@@ -169,19 +185,25 @@ export type EncoderProps = Inputs<EncoderInput> & {
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
 	error: Getter<Error | undefined>;
-	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
-	// while there's no capture.
+	/**
+	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
+	 * while there's no capture.
+	 */
 	catalog: Getter<Catalog.AudioConfig | undefined>;
-	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
-	// PCM rather than in the graph, so this is pre-gain. On Windows and desktop Linux, its context
-	// renders to no device where the browser supports `sinkId`, so nothing connected to its destination
-	// is heard there. Undefined for a source that isn't a track.
+	/**
+	 * The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
+	 * PCM rather than in the graph, so this is pre-gain. On Windows and desktop Linux, its context
+	 * renders to no device where the browser supports `sinkId`, so nothing connected to its destination
+	 * is heard there. Undefined for a source that isn't a track.
+	 */
 	root: Getter<AudioNode | undefined>;
-	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
-	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
-	// subscriber while paused does not count.
+	/**
+	 * True while encoding capture: enabled and unmuted with a captured format and a track, which also
+	 * takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
+	 * subscriber while paused does not count.
+	 */
 	active: Getter<boolean>;
-	// Cumulative output totals (frames, bytes) measured while serving, and the target bitrate.
+	/** Cumulative output totals (frames, bytes) measured while serving, and the target bitrate. */
 	stats: Getter<Stats>;
 };
 

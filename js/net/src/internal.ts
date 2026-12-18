@@ -1133,6 +1133,8 @@ interface Hooks {
 	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
+	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
+	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
 	 * Make a new track a metadata copy, before it holds any group: each group it creates holds
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.

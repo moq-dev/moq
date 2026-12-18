@@ -64,7 +64,10 @@ pub fn seeds() -> Vec<u64> {
 
 /// Run one seed on a fresh clock and network. Wrap the UDP network with
 /// driver::sim::Network::from_udp for QUIC, using Host for TLS relay dials.
-pub fn run(seed: u64, scenario: impl AsyncFnOnce(udp::Network) -> Outcomes) {
+///
+/// The scenario returns what the call keeps past the run beside its outcomes, such as a
+/// relay's state for `retained_bytes` to read.
+pub fn run<R>(seed: u64, scenario: impl AsyncFnOnce(udp::Network) -> (Outcomes, R)) -> R {
 	struct Replay(u64);
 	impl Drop for Replay {
 		fn drop(&mut self) {
@@ -80,6 +83,8 @@ pub fn run(seed: u64, scenario: impl AsyncFnOnce(udp::Network) -> Outcomes) {
 	kio::clock::sim::run_seeded(seed, async move {
 		// Keep link draws independent of kio's application RNG.
 		let network = udp::Network::new(seed ^ u64::from_le_bytes(*b"udp-path"));
-		scenario(network.clone()).await.report(network.totals());
-	});
+		let (outcomes, kept) = scenario(network.clone()).await;
+		outcomes.report(network.totals());
+		kept
+	})
 }

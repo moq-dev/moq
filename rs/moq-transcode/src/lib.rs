@@ -224,7 +224,7 @@ impl Transcoder {
 						let next = if audio_only && !previewing() {
 							None
 						} else {
-							match video.follow(&snapshot.value.video).await {
+							match video.follow(&snapshot.value).await {
 								Ok(next) => next,
 								Err(err) if audio || state == State::Serving || audio_only => {
 									tracing::warn!(%err, "could not select a video source, keeping audio live");
@@ -341,12 +341,14 @@ mod tests {
 	mod deinterlace;
 	mod demand;
 	mod export;
+	mod framerate;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
 	mod linger;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	#[path = "hardware.rs"]
 	mod nvidia;
+	mod passthrough;
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	mod vaapi_gpu;
 
@@ -761,6 +763,7 @@ mod tests {
 			name,
 			rendition,
 			hang::container::TIMESCALE,
+			Default::default(),
 		)
 		.await
 		.unwrap();

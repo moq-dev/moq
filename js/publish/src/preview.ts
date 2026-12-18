@@ -17,23 +17,31 @@ export type Mode = "none" | "source" | "encoded";
 
 /** Signals the preview reads. */
 export type RendererInput = {
-	// The canvas to draw into, on the main thread or in a worker. Undefined renders nothing.
+	/** The canvas to draw into, on the main thread or in a worker. Undefined renders nothing. */
 	canvas: Getter<Video.Canvas | undefined>;
-	// The captured frames to draw. We subscribe for our own copies and close them.
+	/** The captured frames to draw. The preview subscribes for its own copies and closes them. */
 	frames: Getter<Video.Fanout<VideoFrame> | undefined>;
-	// The display size, for sizing the canvas before the first frame.
-	display: Getter<{ width: number; height: number } | undefined>;
-	// Whether to mirror the video horizontally.
+	/** The display size, for sizing the canvas before the first frame. */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
+	/** Whether to mirror the video horizontally. */
 	flip: Getter<boolean>;
-	// Clockwise rotation needed to display the video upright.
+	/** Clockwise rotation needed to display the video upright. */
 	rotation: Getter<number>;
-	// The encoder to re-encode through in `encoded` mode. Falls back to the raw frame when unset.
+	/** The encoder to re-encode through in `encoded` mode. Falls back to the raw frame when unset. */
 	encoder: Getter<Encoder.Encoder | undefined>;
-	// What to render. Defaults to `source`.
+	/** What to render. Defaults to `source`. */
 	mode: Getter<Mode>;
-	// Whether to render at all. Defaults to true.
+	/** Whether to render at all. Defaults to true. */
 	enabled: Getter<boolean>;
-	// Which graphics API draws the preview. See {@link Video.Backend}. Defaults to "auto".
+	/** Which graphics API draws the preview. See {@link Video.Backend}. Defaults to "auto". */
 	backend: Getter<Video.Backend>;
 };
 

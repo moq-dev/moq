@@ -14,9 +14,9 @@ import { TransportSchema } from "./stats.ts";
 
 /** The newest received media timestamp paired with its arrival wall time. */
 export const ArrivalSchema = z.object({
-	// Media timestamp, in milliseconds on the wire.
+	/** Media timestamp, in milliseconds on the wire. */
 	timestamp: millisSchema,
-	// Arrival wall time, in milliseconds since the MoQ epoch on the wire.
+	/** Arrival wall time, in milliseconds since the MoQ epoch on the wire. */
 	wall: z.pipe(
 		// Bounded so the Unix time it shifts to stays an exact integer.
 		z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER - MOQ_EPOCH_UNIX_MILLIS)),
@@ -28,23 +28,23 @@ export type Arrival = z.infer<typeof ArrivalSchema>;
 
 /** Cumulative counters and latest playout measurements for one rendition. */
 export const RenditionSchema = z.object({
-	// Cumulative media frames received.
+	/** Cumulative media frames received. */
 	frames: z.optional(u53Schema),
-	// Cumulative media payload bytes received.
+	/** Cumulative media payload bytes received. */
 	bytes: z.optional(u53Schema),
-	// Cumulative media frames decoded.
+	/** Cumulative media frames decoded. */
 	decoded: z.optional(u53Schema),
-	// Cumulative frames received too late for playout.
+	/** Cumulative frames received too late for playout. */
 	late: z.optional(u53Schema),
-	// Cumulative decode errors.
+	/** Cumulative decode errors. */
 	errors: z.optional(u53Schema),
-	// Cumulative playout stalls.
+	/** Cumulative playout stalls. */
 	stalls: z.optional(u53Schema),
-	// Cumulative time stalled, in milliseconds on the wire.
+	/** Cumulative time stalled, in milliseconds on the wire. */
 	stalled: z.optional(millisSchema),
-	// Cumulative audio buffer underruns.
+	/** Cumulative audio buffer underruns. */
 	underruns: z.optional(u53Schema),
-	// The newest received media timestamp and its arrival wall time.
+	/** The newest received media timestamp and its arrival wall time. */
 	arrival: z.optional(
 		z.pipe(
 			z.nullable(ArrivalSchema),
@@ -58,9 +58,9 @@ export type Rendition = z.infer<typeof RenditionSchema>;
 export type RenditionInput = z.input<typeof RenditionSchema>;
 /** One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
 export const SnapshotSchema = z.looseObject({
-	// Connection measurements; unavailable fields remain absent.
+	/** Connection measurements; unavailable fields remain absent. */
 	transport: z.optional(TransportSchema),
-	// Empty entries retain a rendition ID whose counters are all zero.
+	/** Empty entries retain a rendition ID whose counters are all zero. */
 	renditions: z.optional(renditionsSchema(RenditionSchema)),
 });
 /** One viewer report, with application or container sections flattened beside it. */

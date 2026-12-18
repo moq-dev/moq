@@ -243,6 +243,7 @@ export class Duration {
 		return refuse("Duration");
 	}
 
+	/** The text form for string conversion, such as a template literal; refuses arithmetic and comparison coercion. */
 	[Symbol.toPrimitive](hint: string): string {
 		if (hint === "string") return this.toString();
 		return refuse("Duration");
@@ -421,6 +422,7 @@ export class Instant {
 		return refuse("Instant");
 	}
 
+	/** The text form for string conversion, such as a template literal; refuses arithmetic and comparison coercion. */
 	[Symbol.toPrimitive](hint: string): string {
 		if (hint === "string") return this.toString();
 		return refuse("Instant");
@@ -537,6 +539,7 @@ export class Wall {
 		return refuse("Wall");
 	}
 
+	/** The text form for string conversion, such as a template literal; refuses arithmetic and comparison coercion. */
 	[Symbol.toPrimitive](hint: string): string {
 		if (hint === "string") return this.toString();
 		return refuse("Wall");

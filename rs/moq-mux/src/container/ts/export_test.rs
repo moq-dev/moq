@@ -1351,7 +1351,7 @@ async fn export_video(config: VideoConfig, groups: &[&[u64]]) -> (Export<crate::
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
 /// first frames a frame period apart below its earliest presentation, wrapping the 33-bit DTS
 /// below the timeline's zero, and the rest at its presentation slots. The first group, presenting
-/// from zero, steps a tick apart, so the schedule, which starts at zero, keeps its spacing.
+/// from zero, steps that way too, its leading frames decoding before the timeline's zero.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let (mut export, _keep) = export_declared(2, &[&[0, 160, 80, 40, 120], &[400, 560, 480, 440, 520]]).await;
@@ -1365,8 +1365,8 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	assert_eq!(
 		video_pes_timing(&bytes),
 		[
-			(ms(0), wrap - 2),
-			(ms(160), wrap - 1),
+			(ms(0), wrap - ms(160)),
+			(ms(160), wrap - ms(80)),
 			(ms(80), 0),
 			(ms(40), ms(40)),
 			(ms(120), ms(80)),
@@ -1428,6 +1428,132 @@ async fn export_undeclared_bframes_decode_before_they_present() {
 		timings.push(timing);
 	}
 	assert_eq!(timings[0][10..], timings[1][..]);
+}
+
+/// Export, padded, a rendition declaring a reorder depth of two whose two [`PYRAMID`] groups of
+/// `frame` ms frames present from `start`, in ms, with [`Export::clock`] after each frame.
+async fn export_declared_pyramid(start: u64, frame: u64) -> (Vec<Frame>, Vec<Timestamp>) {
+	let duration = frame;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: true,
+	});
+	config.reorder = Some(2);
+	catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.insert("video".into(), config);
+	let mut producer = Producer::new(track, HangWire::legacy(Kind::Video));
+	for group in 0..2 {
+		for (at, &frame) in PYRAMID.iter().enumerate() {
+			producer
+				.write(Frame {
+					timestamp: Timestamp::from_millis(start + (group * GOP + frame) * duration).unwrap(),
+					decode: None,
+					duration: None,
+					keyframe: at == 0,
+					payload: match at {
+						0 => annexb(&[SPS, PPS, &[0x65; 3_000]]),
+						_ => annexb(&[&[0x41; 400]]),
+					},
+				})
+				.unwrap();
+		}
+	}
+	producer.finish_in_place().unwrap();
+	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
+		.await
+		.unwrap()
+		.with_replay()
+		.with_mux_rate(1_000_000)
+		.unwrap();
+	// As `drain_frames` does, reading the clock after each frame.
+	let mut frames = Vec::new();
+	let mut clocks = Vec::new();
+	loop {
+		if let Some(deadline) = export.next_due() {
+			kio::clock::sleep_until(deadline).await;
+		}
+		match kio::clock::timeout(Duration::from_millis(10), export.next()).await {
+			Ok(Ok(Some(next))) => {
+				frames.push(next);
+				clocks.push(export.clock().expect("the clock of a frame out"));
+			}
+			Ok(Ok(None)) => break,
+			Err(_) if export.next_due().is_none() => break,
+			Err(_) => {}
+			Ok(Err(err)) => panic!("exporter error: {err}"),
+		}
+	}
+	assert_eq!(export.dropped(), 0, "starting at {start} ms");
+	(frames, clocks)
+}
+
+/// Each video unit's DTS less its PTS, in ticks, through the 33-bit wrap.
+fn decode_offsets(frames: &[Frame]) -> Vec<i64> {
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	video_pes_timing(&bytes)
+		.into_iter()
+		.map(|(pts, dts)| ((dts.wrapping_sub(pts) << 31) as i64) >> 31)
+		.collect()
+}
+
+/// A declared group presenting from the timeline's zero decodes as it would presenting from
+/// later on: its leading frames step the frame period its first frames show, decoding before the
+/// zero, and padded, each unit finishes arriving before it decodes on the clock the PCRs recover,
+/// which starts below the zero with them.
+#[tokio::test(start_paused = true)]
+async fn declared_leading_frames_decode_before_the_timelines_zero() {
+	let (zero, clocks) = export_declared_pyramid(0, 40).await;
+	let (later, later_clocks) = export_declared_pyramid(10_000, 40).await;
+	// The output before the media's zero stamps there, while the clock it paces on keeps counting
+	// through it, one origin ahead of the media's timeline from the zero on.
+	let nanos = |timestamp: Timestamp| timestamp.as_nanos().unwrap();
+	let ahead = |(frame, clock): (&Frame, &Timestamp)| nanos(*clock) - nanos(frame.timestamp);
+	let origin = ahead((zero.last().unwrap(), clocks.last().unwrap()));
+	assert!(clocks.is_sorted() && later_clocks.is_sorted());
+	assert!(
+		nanos(clocks[0]) + Duration::from_secs(1).as_nanos() < origin,
+		"the output opens a second before zero"
+	);
+	for pair in zero.iter().zip(&clocks) {
+		match nanos(pair.0.timestamp) == 0 {
+			true => assert!(ahead(pair) <= origin),
+			false => assert_eq!(ahead(pair), origin),
+		}
+	}
+	assert!(later.iter().zip(&later_clocks).all(|pair| ahead(pair) == origin));
+	let offsets = decode_offsets(&zero);
+	assert_eq!(offsets.len(), 2 * GOP as usize);
+	assert_eq!(
+		offsets,
+		decode_offsets(&later),
+		"the start at zero decodes like any other"
+	);
+	// The first frames held present at 0, 160 and 80 ms, so the two leading ones step 80 ms.
+	assert_eq!(offsets[..3], [-160 * 90, -240 * 90, -80 * 90], "{offsets:?}");
+	assert!(assert_on_time(&zero) >= offsets.len());
+	assert!(assert_on_time(&later) >= offsets.len());
+}
+
+/// Leading frames decoding the longest reorder span before the timeline's zero still go out as far
+/// ahead as the delay lets them, rather than the schedule's own zero holding them late.
+#[tokio::test(start_paused = true)]
+async fn declared_leading_frames_at_the_longest_reorder_go_out_ahead() {
+	let (frames, _) = export_declared_pyramid(0, 500).await;
+	let offsets = decode_offsets(&frames);
+	assert_eq!(offsets[..3], [-2_000 * 90, -3_000 * 90, -1_000 * 90], "{offsets:?}");
+	assert!(assert_on_time(&frames) >= offsets.len());
 }
 
 /// A declared rendition the catalog renames onto the PID of one it dropped decodes its first group
@@ -1660,9 +1786,9 @@ async fn export_pcr_is_a_uniform_ramp() {
 	}
 }
 
-/// A timeline that starts in its first slot backs the PCR off through the 33-bit
-/// wrap instead of saturating at zero: the grid step stays uniform from the very
-/// first slot (saturation would emit 0 then 0 again).
+/// A timeline that starts before its zero backs the PCR off through the 33-bit wrap instead
+/// of saturating at zero: the grid step stays uniform from the very first slot (saturation
+/// would emit 0 then 0 again).
 #[tokio::test(start_paused = true)]
 async fn export_pcr_wraps_below_zero_at_start() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1687,8 +1813,8 @@ async fn export_pcr_wraps_below_zero_at_start() {
 			.insert(track.name().to_string(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-	// One group, so the exporter joining at the live edge reads it from the frame decoding in
-	// slot 0: audio goes out no earlier than its own slot.
+	// One group, so the exporter joining at the live edge reads it from the frame decoding at
+	// zero, whose last byte has to arrive a drain before then, in the slot before slot 0.
 	for i in 0..4u64 {
 		producer
 			.write(Frame {
@@ -1708,14 +1834,20 @@ async fn export_pcr_wraps_below_zero_at_start() {
 	// Every slot up to the last decode time, the clock laying them out at theirs.
 	let mut frames = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(DRAIN, exporter.next()).await {
-		frames.push(frame);
+		let clock = exporter.clock().unwrap().as_micros().unwrap() as i128;
+		frames.push((frame, clock));
 	}
+	// The clock runs its origin ahead of the stamps, which a frame past the media's zero shows.
+	let (last, clock) = frames.last().unwrap();
+	let stamp = last.timestamp.as_micros().unwrap() as i128;
+	assert!(stamp > 0, "the output reaches past the media's zero");
+	let origin = clock - stamp;
 
 	// A slot's clock packets lead the frame carrying that slot's bytes, and the
-	// frame is stamped at the slot boundary so the caller's pacer delivers the
-	// clock at the time it asserts.
+	// frame's clock is the slot boundary so the caller's pacer delivers the clock at the
+	// time it asserts; its stamp is that time, or the media's zero for a slot before it.
 	let mut pcrs: Vec<u64> = Vec::new();
-	for (i, frame) in frames.iter().enumerate() {
+	for (i, (frame, clock)) in frames.iter().enumerate() {
 		assert_packet_aligned(&frame.payload);
 		let mut head = None;
 		for packet in frame.payload.chunks(188) {
@@ -1739,18 +1871,25 @@ async fn export_pcr_wraps_below_zero_at_start() {
 		// The frame is paced at the slot its last leading clock asserts (plus the
 		// slot of slack), which is the newest slot that has begun by then.
 		let Some(base) = head else { continue };
-		let slot_ticks = frame.timestamp.as_micros().unwrap() / 25_000 * 25_000 * 90 / 1_000;
+		let media = clock - origin;
 		assert_eq!(
-			base,
-			(slot_ticks as u64).wrapping_sub(2250) & WIRE,
-			"pacing off value, at {i}"
+			frame.timestamp.as_micros().unwrap() as i128,
+			media.max(0),
+			"stamp at {i}"
 		);
+		let slot_ticks = media.div_euclid(25_000) * 25_000 * 90 / 1_000;
+		let asserted = (slot_ticks as u64).wrapping_sub(2250) & WIRE;
+		assert_eq!(base, asserted, "pacing off value, at {i}");
 	}
 
 	const WIRE: u64 = (1 << 33) - 1;
 	assert!(pcrs.len() >= 2, "expected at least two grid slots, got {pcrs:?}");
-	// Slot 0 minus one 2250-tick slot, mod 2^33.
-	assert_eq!(pcrs[0], WIRE - 2249, "slot 0 backs off through the wrap: {pcrs:?}");
+	// The slot before slot 0 minus one 2250-tick slot, mod 2^33.
+	assert_eq!(
+		pcrs[0],
+		WIRE - 4499,
+		"the slot before 0 backs off through the wrap: {pcrs:?}"
+	);
 	// Every step is exactly one 25 ms slot (2250 ticks) in the circular clock.
 	for (i, w) in pcrs.windows(2).enumerate() {
 		assert_eq!(w[1].wrapping_sub(w[0]) & WIRE, 2250, "step off the grid at {i}: {w:?}");
@@ -4155,8 +4294,8 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 	// follow it.
 	assert_eq!(
 		count(0x0000),
-		12,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares"
+		14,
+		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
 	);
 	// SDT every second from 0 to 12s, half its 2s limit.
 	assert_eq!(count(0x0011), 13, "SDT re-emitted at half its 2s interval");
@@ -4250,8 +4389,8 @@ async fn inline_si_form_is_re_emitted() {
 	};
 	assert_eq!(
 		count(0x0000),
-		12,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares"
+		14,
+		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
 	);
 	// SDT every second from 0 to 12s, byte-for-byte the inline section.
 	assert_eq!(count(0x0011), 13, "inline SDT re-emitted at half its 2s interval");
@@ -4576,7 +4715,7 @@ async fn reordered_video_keeps_the_table_cadence() {
 	assert_eq!(discontinuities, 0, "a reorder is not a rewind");
 	assert_eq!(
 		count_pid(&out, 0x0000),
-		43,
+		56,
 		"PAT once per slot and period, not per reorder"
 	);
 	assert_eq!(count_pid(&out, 0x0011), 5, "SDT once per 1s slot, not per reorder");
@@ -12508,8 +12647,9 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		}
 		// Settle the final zero-delay slot while the publication stays live.
 		live.track.write(raw_frame(base + 1_040_000, b"tail", false)).unwrap();
-		// Keep the sink stalled until every backlog frame has reached its deadline.
-		tokio::time::advance(delay).await;
+		// Keep the sink stalled until every backlog frame has reached its deadline: the delay past
+		// its media time, which runs the warm frame's 40 ms ahead of its arrival.
+		tokio::time::advance(delay + Duration::from_millis(40)).await;
 		let mut frames = 0;
 		while frames < 50 {
 			let frame = kio::clock::timeout(DRAIN, export.next())

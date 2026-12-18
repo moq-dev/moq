@@ -16359,6 +16359,7 @@ rec {
             "sim"
             "_quiesce"
           ];
+          "_retransmits" = [ "sim" ];
           "lab" = [ "kongest/lab" ];
           "sim" = [ "kio/sim" ];
         };
@@ -16366,6 +16367,7 @@ rec {
           "_fuzz"
           "_multipath"
           "_quiesce"
+          "_retransmits"
           "default"
           "lab"
           "sim"
@@ -18665,6 +18667,11 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
           {
             name = "tempfile";
             packageId = "tempfile";
@@ -20982,6 +20989,11 @@ rec {
           {
             name = "kongest";
             packageId = "kongest";
+          }
+          {
+            name = "kuic";
+            packageId = "kuic";
+            features = [ "_retransmits" ];
           }
           {
             name = "libc";

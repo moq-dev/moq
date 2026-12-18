@@ -19,32 +19,46 @@ const VIDEO_REFRESH = { ratio: 2 };
  * whose output is wired in, e.g. a Video.Capture's `display`) does the writing.
  */
 export type BroadcastInput = {
-	// The origin to publish into. Independent of any connection: whichever sessions serve the
-	// origin announce the broadcast, and it survives their reconnects.
+	/**
+	 * The origin to publish into. Independent of any connection: whichever sessions serve the
+	 * origin announce the broadcast, and it survives their reconnects.
+	 */
 	origin: Getter<Moq.Origin.Table | undefined>;
 
-	// Whether to create the broadcast. Defaults to true.
+	/** Whether to create the broadcast. Defaults to true. */
 	enabled: Getter<boolean>;
 
-	// Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
-	// see or subscribe to it. The flip rather than a gate on creating it: tracks can be
-	// populated while this is false, then announced once ready. The catalog is served from the
-	// first announce, so its first snapshot is the one current at announce time.
-	// Turning it off withdraws the route, and turning it back on continues the same stream.
+	/**
+	 * Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
+	 * see or subscribe to it. The flip rather than a gate on creating it: tracks can be
+	 * populated while this is false, then announced once ready. The catalog is served from the
+	 * first announce, so its first snapshot is the one current at announce time.
+	 * Turning it off withdraws the route, and turning it back on continues the same stream.
+	 */
 	announce: Getter<boolean>;
 
-	// The broadcast name.
+	/** The broadcast name. */
 	name: Getter<Moq.Path.Valid>;
 
-	// The captured picture size, shared by all video renditions. Usually wired from a
-	// Video.Capture's `display` output. The catalog display swaps it for a quarter-turn `rotation`,
-	// since it is the size to render at. Omitted from the catalog when undefined.
-	display: Getter<{ width: number; height: number } | undefined>;
+	/**
+	 * The captured picture size, shared by all video renditions. Usually wired from a
+	 * Video.Capture's `display` output. The catalog display swaps it for a quarter-turn `rotation`,
+	 * since it is the size to render at. Omitted from the catalog when undefined.
+	 */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
 
-	// Whether the video should be flipped horizontally on playback. Catalog video-section metadata.
+	/** Whether the video should be flipped horizontally on playback. Catalog video-section metadata. */
 	flip: Getter<boolean>;
 
-	// Clockwise video rotation in degrees. Catalog video-section metadata.
+	/** Clockwise video rotation in degrees. Catalog video-section metadata. */
 	rotation: Getter<number>;
 
 	/**

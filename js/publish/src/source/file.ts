@@ -10,7 +10,7 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {
-	// Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`.
+	/** Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`. */
 	enabled: Getter<boolean>;
 };
 
@@ -22,9 +22,9 @@ export interface FileProps extends Inputs<FileInput> {
 
 /** Signals the file source derives. */
 export type FileOutput = {
-	// The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded.
+	/** The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded. */
 	state: Getter<State>;
-	// The sources decoded from the file, otherwise undefined.
+	/** The sources decoded from the file, otherwise undefined. */
 	source: Getter<Media | undefined>;
 };
 

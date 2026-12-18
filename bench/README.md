@@ -193,6 +193,40 @@ Weekly pairs the 100-client fleet in `rust-relay` and times the larger two alone
 in `rust-relay-burst`, since they would not fit the hour twice. A seed replays
 every simulated measure exactly; `KIO_SIM_SEED` picks another.
 
+Relays serve on simulated QUIC hosts the same way, each call one seeded run whose access
+links queue until they drop rather than losing packets at random:
+
+```bash
+nix develop --command just bench -- -p moq-relay --features test-support --bench relay_sim
+```
+
+`slow_viewer_isolation` sweeps viewers (8, 32, 64) by the share on a bufferbloated link
+below the stream's rate (0, 25, 50%), and fails unless every fast viewer reads every group
+whole; it records fast viewers' delivery latency and slow viewers' skipped and evicted groups.
+`cluster_failover` runs an edge -> core -> edge cluster whose edges also dial a costlier
+backup core over 1 MB/s links behind 250 ms queues, sweeps active subscriptions (10, 100, 500)
+by how the primary leaves (its link to the viewer's edge cut, or a `GOAWAY` drain, whose
+routes must move before its deadline), and fails unless every broadcast's route moves to the
+backup and every subscription reads every group from the first one it receives after the cut; it records
+the longest gap, the groups lost, and as `retransmit_bytes` the STREAM payload bytes every
+endpoint sent again from the cut until the tracks end, whether declared lost or resent by a
+probe timeout into the dead path (kuic's private `_retransmits` counter, so framing and
+other frames are excluded). A probe that finds new data pending carries that instead, so a
+busy connection resends little.
+`mixed_priority` sends high-priority control groups (20, 100 Hz) and telemetry datagrams
+beside bulk video over a link at 90% or 150% of the video's rate that goes dark for a second,
+and fails unless every control group arrives; it records control latency, stalls, video
+skips, and datagrams lost after the telemetry subscription was answered. `join_ramp` joins a viewer per broadcast to every one of its
+tracks at once, sweeping broadcasts (10, 50, 100) and subscriptions per connection (4, 20, 40)
+around 50 x 20. A subscription owes every group from the live floor its join resolved to, and
+the run fails if one published more than a second after the subscription was requested is
+lost; losses within that second are its `skipped_groups`. Each case runs one
+seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
+returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
+weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
+outgrows the hour. It stays out of the Valgrind instruction count for the same reason; count it
+locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
+
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. The shared integration test also completes every fragmented header and checks its payload
 and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It

@@ -201,6 +201,28 @@ fn expiring(expiry: Duration) -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_expiry(expiry))
 }
 
+/// Only the publisher has seen this history when the readers join after expiry.
+#[kio::test]
+async fn publisher_skip_boundary_reaches_late_readers() {
+	let pool = expiring(Duration::from_secs(1));
+	let chain = Chain::new([LITE07, LITE07], [pool, forever(), forever()]).await;
+	write(&chain.source, 0);
+	write(&chain.source, 3);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	let history = reading(None, [support::keys(0..4)]);
+	let direct = chain.source.subscribe(history.clone());
+	let relayed = chain.subscribe(history).await;
+	for mut reader in [direct.ordered(), relayed.ordered()] {
+		let Some(track::Item::Gap { range, error, .. }) = reader.next_item().await.unwrap() else {
+			panic!("the evicted group is missing");
+		};
+		assert_eq!(range, 0..1);
+		assert!(matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)));
+		assert_eq!(reader.next_group().await.unwrap().unwrap().start, 3);
+		assert_eq!(reader.next_skip().await, Some(1..3));
+	}
+}
+
 /// A group a relay evicted while its publisher still holds it is never reported dropped: a
 /// new reader, a reader that widens its budget, and a reader still owed it each fill it by
 /// range from the publisher.

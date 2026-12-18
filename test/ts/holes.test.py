@@ -45,14 +45,12 @@ PYRAMID = [0] + [i + d for i in range(1, 25, 4) for d in (3, 1, 0, 2)]
 
 
 class PerGroupDecodeTimes(unittest.TestCase):
-    # Presented from frame 10 on: a first group presenting from zero decodes its first frames a
-    # tick apart instead, as the schedule starts at zero.
-    PTS = [(10 + g * 25 + i) * 3600 for g in range(2) for i in PYRAMID]
+    PTS = [(g * 25 + i) * 3600 for g in range(2) for i in PYRAMID]
     # The export decodes each group's first two frames a frame period apart below its earliest
     # presentation, but the first group's two frames apart: the least spacing of its first three
     # frames, with no group before it to show the cadence. So its decode timestamps step with
-    # nothing lost.
-    DTS = [(10 + (i - 2) * 2) * 3600 for i in range(2)] + [(10 + i) * 3600 for i in range(48)]
+    # nothing lost, the first group's leading frames decoding before the timeline's zero.
+    DTS = [(i - 2) * 2 * 3600 for i in range(2)] + [i * 3600 for i in range(48)]
 
     def test_decode_steps_at_groups_are_not_holes(self):
         self.assertTrue(holes.holes(self.DTS, 3600))

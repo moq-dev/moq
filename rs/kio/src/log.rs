@@ -24,8 +24,11 @@
 //! The append, evict, and read paths carry a Verus proof, and `just verify` checks it: a
 //! reader only returns a slot the writer fully wrote and published, in the segment and
 //! at the offset its index names, and a slot's address never changes once written. It
-//! does not prove the converse, that every index below the committed end reads as
-//! present.
+//! also proves the converse: every index from the base to the committed end lies in a
+//! live segment that published it, so [`Read::get`] reports [`Evicted`] only for an index
+//! below the base, and `None` only for one at or past the end, at some step of the log
+//! during the call. Readers relate one access to the next through a ghost history of
+//! the base, the end, and the oldest live segment, each of which only grows.
 //!
 //! The proof is written in Verus's attribute syntax, so this file is plain Rust to
 //! every other build: contracts sit in `#[cfg_attr(verus_keep_ghost, verus_spec(..))]`,
@@ -42,7 +45,7 @@
 //!   sequentially consistent;
 //! - a segment's allocation and layout (`Segment::allocate`, `Segment::slot`);
 //! - epoch reclamation (`pinned`): a segment a pinned read reached stays allocated
-//!   until the pin drops. Retiring and freeing segments, the base, and the hint check in
+//!   until the pin drops. Retiring and freeing segments and the hint check in
 //!   [`Reader::read`] sit outside the proof, so nothing proves an evicted segment
 //!   unreachable to a pinned reader.
 //!
@@ -60,7 +63,7 @@ use std::{
 	ptr::{self, NonNull},
 	sync::{
 		Arc,
-		atomic::{AtomicU64, AtomicUsize, Ordering, fence},
+		atomic::{AtomicUsize, Ordering, fence},
 	},
 };
 
@@ -413,14 +416,17 @@ impl<T> Segment<T> {
 #[cfg(verus_keep_ghost)]
 verus! {
 
-/// What the writer has published, as the proof sees it: the committed end, the first
-/// segment a reader may start from, and each segment it allocated, by an id that is
-/// never reused.
+/// What the writer has published, as the proof sees it: the committed end, the eviction
+/// base, the first segment a reader may start from, each segment it allocated, by an id
+/// that is never reused and counts up in allocation order, and how many steps the
+/// history holds.
 ghost struct View<T> {
 	end: u64,
+	base: u64,
 	head: Option<nat>,
 	segments: Map<nat, SegmentView<T>>,
 	ids: nat,
+	steps: nat,
 }
 
 ghost struct SegmentView<T> {
@@ -430,20 +436,172 @@ ghost struct SegmentView<T> {
 	next: Option<nat>,
 }
 
+/// What readers can learn of the log at one step of its history: the eviction base, the
+/// committed end, and the id of the oldest live segment (every id below it is retired).
+/// Each only grows.
+pub ghost struct Snap {
+	/// Entries below it are evicted.
+	pub base: u64,
+	/// Entries below it are committed.
+	pub end: u64,
+	/// Segments with a smaller id are retired.
+	pub live: nat,
+}
+
+impl Snap {
+	/// No field of `self` exceeds `other`'s: `self` could come before it.
+	pub open spec fn le(self, other: Snap) -> bool {
+		&&& self.base <= other.base
+		&&& self.end <= other.end
+		&&& self.live <= other.live
+	}
+}
+
+/// A lasting witness that the log was at `Snap` after its `nat`th step: each store to
+/// `base`, `end`, or `head` that changes a [`Snap`] adds one.
+pub type Stamp = GhostPersistentPointsTo<nat, Snap>;
+
+impl<T> View<T> {
+	/// The oldest live segment, or the next id when there is none.
+	spec fn live(self) -> nat {
+		match self.head {
+			Some(head) => head,
+			None => self.ids,
+		}
+	}
+
+	spec fn snap(self) -> Snap {
+		Snap { base: self.base, end: self.end, live: self.live() }
+	}
+
+	/// A segment linked to a successor is full, and the successor is the next id and
+	/// starts where it ends.
+	spec fn linked(self, id: nat) -> bool {
+		let segment = self.segments[id];
+		match segment.next {
+			None => true,
+			Some(next) => {
+				&&& next == id + 1
+				&&& self.segments.contains_key(next)
+				&&& self.segments[next].header.start == segment.header.start + segment.header.capacity
+				&&& segment.filled == segment.header.capacity
+			},
+		}
+	}
+
+	/// The live segments, ids `live()..ids`, form one chain from the head, which starts
+	/// at or below the base, to the tail, whose written slots reach the end. So every
+	/// index in `base..end` is written in the live segment whose range holds it.
+	#[verifier::opaque]
+	spec fn chain_ok(self) -> bool {
+		&&& self.live() <= self.ids
+		&&& forall|id: nat| #[trigger] self.segments.contains_key(id) <==> id < self.ids
+		&&& forall|id: nat| #[trigger] self.segments.contains_key(id) ==> self.linked(id)
+		&&& forall|id: nat| self.live() <= id && id + 1 < self.ids ==> (#[trigger] self.segments[id]).next is Some
+		&&& if self.live() < self.ids {
+			let tail = self.segments[(self.ids - 1) as nat];
+			&&& tail.next is None
+			&&& self.segments[self.live()].header.start <= self.base
+			&&& self.end <= self.base || self.end <= tail.header.start + tail.filled
+		} else {
+			self.end <= self.base
+		}
+	}
+}
+
+/// The history holds a step for each of `view`'s, the last one now, none past it. A
+/// retired tail, the last segment evicted with every entry, was retired at an end no
+/// smaller than that of any step it was live at: so a reader that reached it from a
+/// step at which `index` was committed finds `index` evicted.
+#[verifier::opaque]
+spec fn recorded<T>(history: Map<nat, Snap>, view: View<T>) -> bool {
+	&&& view.steps > 0
+	&&& forall|step: nat| #[trigger] history.contains_key(step) <==> step < view.steps
+	&&& history[(view.steps - 1) as nat] == view.snap()
+	&&& forall|step: nat| #[trigger] history.contains_key(step) ==> history[step].le(view.snap())
+	&&& forall|step: nat, id: nat|
+		#![trigger history[step], view.segments[id]]
+		history.contains_key(step) && history[step].live <= id < view.live() && view.segments[id].next is None
+			==> history[step].end <= view.base
+}
+
+/// A store that changes no [`Snap`] keeps the history.
+proof fn kept<T>(history: Map<nat, Snap>, before: View<T>, after: View<T>)
+	requires
+		recorded(history, before),
+		after.steps == before.steps,
+		after.snap() == before.snap(),
+		forall|id: nat| id < before.live() ==> #[trigger] after.segments[id] == before.segments[id],
+	ensures
+		recorded(history, after),
+{
+	reveal(recorded);
+	assert forall|step: nat, id: nat|
+		#![trigger history[step], after.segments[id]]
+		history.contains_key(step) && history[step].live <= id < after.live() && after.segments[id].next is None
+			implies history[step].end <= after.base by {
+		assert(after.segments[id] == before.segments[id]);
+	}
+}
+
+/// A store that grows the [`Snap`] adds a step, provided a tail it retires goes at an
+/// end the base covers.
+proof fn advanced<T>(history: Map<nat, Snap>, before: View<T>, after: View<T>)
+	requires
+		recorded(history, before),
+		after.steps == before.steps + 1,
+		before.snap().le(after.snap()),
+		forall|id: nat| id < before.live() ==> #[trigger] after.segments[id] == before.segments[id],
+		forall|id: nat| before.live() <= id < after.live() && (#[trigger] after.segments[id]).next is None
+			==> after.end <= after.base,
+	ensures
+		recorded(history.insert(before.steps, after.snap()), after),
+{
+	reveal(recorded);
+	let next = history.insert(before.steps, after.snap());
+	assert forall|step: nat| #[trigger] next.contains_key(step) <==> step < after.steps by {
+		if step < before.steps {
+			assert(history.contains_key(step));
+		}
+	}
+	assert forall|step: nat| #[trigger] next.contains_key(step) implies next[step].le(after.snap()) by {
+		if step != before.steps {
+			assert(history.contains_key(step));
+		}
+	}
+	assert forall|step: nat, id: nat|
+		#![trigger next[step], after.segments[id]]
+		next.contains_key(step) && next[step].live <= id < after.live() && after.segments[id].next is None
+			implies next[step].end <= after.base by {
+		if step != before.steps {
+			assert(history.contains_key(step));
+			assert(history[step].le(before.snap()));
+			if id < before.live() {
+				assert(after.segments[id] == before.segments[id]);
+				assert(history[step].end <= before.base);
+			}
+		}
+	}
+}
+
 /// Which atomics and ghost resources a log's ledger tracks.
 ghost struct Key {
 	head: int,
 	end: int,
+	base: int,
 	view: Loc,
 	registry: Loc,
+	history: Loc,
 }
 
 /// Everything readers share, held in one invariant that each atomic access opens: the
 /// permission for every atomic, a frozen copy of each segment's header and each written
-/// slot, and the half of the writer's view that keeps the ledger in step with it.
+/// slot, the history of what readers could observe, and the half of the writer's view
+/// that keeps the ledger in step with it.
 tracked struct Ledger<T> {
 	head: atomic::PtrPerm<Segment<T>>,
 	end: atomic::U64Perm,
+	base: atomic::U64Perm,
 	headers: Map<nat, Frozen<PointsTo<Segment<T>>>>,
 	filled: Map<nat, atomic::UsizePerm>,
 	next: Map<nat, atomic::PtrPerm<Segment<T>>>,
@@ -452,6 +610,11 @@ tracked struct Ledger<T> {
 	/// between two accesses find it in the ledger again.
 	registry: GhostMapAuth<nat, (*mut Segment<T>, Segment<T>)>,
 	marks: Map<nat, Mark<T>>,
+	/// Each step's [`Snap`], for good: what lets a reader relate what it saw at one
+	/// access to what it sees at a later one.
+	history: GhostMapAuth<nat, Snap>,
+	/// The last step, for readers to copy.
+	now: Stamp,
 	view: GhostVar<View<T>>,
 }
 
@@ -462,14 +625,20 @@ impl<T> InvariantPredicate<Key, Ledger<T>> for LedgerPred {
 		let view = ledger.view@;
 		&&& ledger.head.id() == key.head
 		&&& ledger.end.id() == key.end
+		&&& ledger.base.id() == key.base
 		&&& ledger.view.id() == key.view
 		&&& ledger.registry.id() == key.registry
+		&&& ledger.history.id() == key.history
+		&&& ledger.now.id() == key.history
 		&&& ledger.end.value() == view.end
+		&&& ledger.base.value() == view.base
 		&&& match view.head {
 			None => ledger.head.value()@.addr == 0,
 			Some(id) => view.segments.contains_key(id) && ledger.head.value() == view.segments[id].ptr,
 		}
-		&&& forall|id: nat| #[trigger] view.segments.contains_key(id) ==> id < view.ids
+		&&& view.chain_ok()
+		&&& recorded(ledger.history@, view)
+		&&& ledger.now@ == ((view.steps - 1) as nat, view.snap())
 		&&& ledger.registry@.dom() == view.segments.dom()
 		&&& forall|id: nat| #[trigger] view.segments.contains_key(id) ==> segment_inv(ledger, id)
 	}
@@ -480,6 +649,7 @@ impl<T> InvariantPredicate<Key, Ledger<T>> for LedgerPred {
 spec fn segment_inv<T>(ledger: Ledger<T>, id: nat) -> bool {
 	let view = ledger.view@;
 	let segment = view.segments[id];
+	&&& segment.ptr@.addr != 0
 	&&& ledger.registry@[id] == (segment.ptr, segment.header)
 	&&& ledger.marks.contains_key(id)
 	&&& ledger.marks[id].id() == ledger.registry.id()
@@ -503,6 +673,76 @@ spec fn segment_inv<T>(ledger: Ledger<T>, id: nat) -> bool {
 		&&& #[trigger] ledger.slots.contains_key((id, at))
 		&&& ledger.slots[(id, at)]@.ptr() == slot_ptr(segment.ptr, at as int)
 		&&& ledger.slots[(id, at)]@.is_init()
+	}
+}
+
+/// Add a step for the view the ledger now holds, which grew `before`'s [`Snap`].
+proof fn record<T>(tracked ledger: &mut Ledger<T>, before: View<T>)
+	requires
+		recorded(old(ledger).history@, before),
+		old(ledger).view@.steps == before.steps + 1,
+		before.snap().le(old(ledger).view@.snap()),
+		forall|id: nat| id < before.live() ==> #[trigger] old(ledger).view@.segments[id] == before.segments[id],
+		forall|id: nat|
+			before.live() <= id < old(ledger).view@.live() && (#[trigger] old(ledger).view@.segments[id]).next is None
+				==> old(ledger).view@.end <= old(ledger).view@.base,
+	ensures
+		recorded(final(ledger).history@, final(ledger).view@),
+		final(ledger).history.id() == old(ledger).history.id(),
+		final(ledger).now.id() == old(ledger).history.id(),
+		final(ledger).now@ == (before.steps, final(ledger).view@.snap()),
+		final(ledger).view == old(ledger).view,
+		final(ledger).head == old(ledger).head,
+		final(ledger).end == old(ledger).end,
+		final(ledger).base == old(ledger).base,
+		final(ledger).headers == old(ledger).headers,
+		final(ledger).filled == old(ledger).filled,
+		final(ledger).next == old(ledger).next,
+		final(ledger).slots == old(ledger).slots,
+		final(ledger).registry == old(ledger).registry,
+		final(ledger).marks == old(ledger).marks,
+{
+	reveal(recorded);
+	let ghost after = ledger.view@;
+	advanced(ledger.history@, before, after);
+	ledger.now = ledger.history.insert(before.steps, after.snap()).persist();
+}
+
+/// The ledger's last step, which is no earlier than `since`, a step the ledger recorded.
+proof fn stamp<T>(tracked ledger: &Ledger<T>, key: Key, tracked since: &Stamp) -> (tracked now: Stamp)
+	requires
+		LedgerPred::inv(key, *ledger),
+		since.id() == key.history,
+	ensures
+		now.id() == key.history,
+		now@ == ((ledger.view@.steps - 1) as nat, ledger.view@.snap()),
+		since@.0 <= now@.0,
+		ledger.history@.contains_key(since@.0),
+		ledger.history@[since@.0] == since@.1,
+		since@.1.le(ledger.view@.snap()),
+{
+	reveal(recorded);
+	since.agree(&ledger.history);
+	assert(ledger.history@.contains_key(since@.0));
+	ledger.now.duplicate()
+}
+
+/// A store that leaves every segment as it was keeps each one's part of the ledger.
+proof fn unmoved<T>(before: Ledger<T>, after: Ledger<T>)
+	requires
+		forall|id: nat| #[trigger] before.view@.segments.contains_key(id) ==> segment_inv(before, id),
+		after.view@.segments == before.view@.segments,
+		after.registry == before.registry,
+		after.marks == before.marks,
+		after.headers == before.headers,
+		after.filled == before.filled,
+		after.next == before.next,
+		after.slots == before.slots,
+	ensures
+		forall|id: nat| #[trigger] after.view@.segments.contains_key(id) ==> segment_inv(after, id),
+{
+	assert forall|id: nat| #[trigger] after.view@.segments.contains_key(id) implies segment_inv(after, id) by {
+		assert(segment_inv(before, id));
 	}
 }
 
@@ -576,6 +816,7 @@ impl<T> Shared<T> {
 	spec fn wf(&self) -> bool {
 		&&& self.key().head == self.head.id()
 		&&& self.key().end == self.end.id()
+		&&& self.key().base == self.base.id()
 		&&& self.ledger@.namespace() == LEDGER
 	}
 }
@@ -601,6 +842,132 @@ spec fn registered<T>(view: View<T>, ptr: *mut Segment<T>, header: Segment<T>, l
 			..view
 		},
 		None => View { head: Some(id), segments, ids: id + 1, ..view },
+	}
+}
+
+/// A segment the writer adds after the tail, starting at the end, extends the chain.
+proof fn chained<T>(view: View<T>, ptr: *mut Segment<T>, header: Segment<T>, link: Option<nat>)
+	requires
+		view.chain_ok(),
+		header.start == view.end,
+		match link {
+			Some(tail) => {
+				&&& tail + 1 == view.ids
+				&&& view.live() <= tail
+				&&& view.segments[tail].filled == view.segments[tail].header.capacity
+				&&& header.start == view.segments[tail].header.start + view.segments[tail].header.capacity
+			},
+			None => view.live() == view.ids,
+		},
+	ensures
+		registered(view, ptr, header, link).chain_ok(),
+		registered(view, ptr, header, link).snap() == view.snap(),
+		forall|n: nat| #[trigger] view.segments.contains_key(n) <==> n < view.ids,
+		forall|n: nat| n < view.live() ==> #[trigger] registered(view, ptr, header, link).segments[n] == view.segments[n],
+{
+	reveal(View::chain_ok);
+	let id = view.ids;
+	let after = registered(view, ptr, header, link);
+	assert(after.live() == view.live());
+	assert forall|n: nat| #[trigger] after.segments.contains_key(n) <==> n < after.ids by {
+		if n < view.ids {
+			assert(view.segments.contains_key(n));
+		}
+	}
+	assert forall|n: nat| #[trigger] after.segments.contains_key(n) implies after.linked(n) by {
+		if n != id && link != Some(n) {
+			assert(view.segments.contains_key(n));
+			assert(view.linked(n));
+			if let Some(m) = view.segments[n].next {
+				assert(view.segments.contains_key(m));
+				assert(m != id);
+			}
+		}
+	}
+	assert forall|n: nat| after.live() <= n && n + 1 < after.ids implies (#[trigger] after.segments[n]).next is Some by {
+		if n + 1 < view.ids {
+			assert(view.segments[n].next is Some);
+		}
+	}
+}
+
+/// Moving the head to `head`, past segments whose written entries the base covers,
+/// keeps the chain; it retires the tail only once the base covers the end.
+proof fn retired<T>(view: View<T>, after: View<T>)
+	requires
+		view.chain_ok(),
+		after.segments == view.segments,
+		after.ids == view.ids,
+		after.base == view.base,
+		after.end == view.end,
+		match after.head {
+			Some(head) => {
+				&&& view.live() < head < view.ids
+				&&& view.segments[(head - 1) as nat].header.start + view.segments[(head - 1) as nat].filled <= view.base
+			},
+			None => view.end <= view.base,
+		},
+	ensures
+		after.chain_ok(),
+		view.live() <= after.live(),
+		forall|n: nat| view.live() <= n < after.live() && (#[trigger] view.segments[n]).next is None
+			==> view.end <= view.base,
+{
+	reveal(View::chain_ok);
+	if let Some(head) = after.head {
+		let last = (head - 1) as nat;
+		assert(view.segments[last].next is Some);
+		assert(view.segments.contains_key(last));
+		assert(view.linked(last));
+	}
+	assert forall|n: nat| after.live() <= n && n + 1 < after.ids implies (#[trigger] after.segments[n]).next is Some by {
+		assert(view.segments[n].next is Some);
+	}
+	assert forall|n: nat| view.live() <= n < after.live() && (#[trigger] view.segments[n]).next is None implies view.end <= view.base by {
+		if n + 1 < view.ids {
+			assert(view.segments[n].next is Some);
+		}
+	}
+}
+
+/// Storing a larger base, or an end the base covers or the tail's written slots reach,
+/// keeps the chain.
+proof fn stored<T>(view: View<T>, after: View<T>)
+	requires
+		view.chain_ok(),
+		after.segments == view.segments,
+		after.ids == view.ids,
+		after.head == view.head,
+		view.base <= after.base,
+		after.end == view.end || after.end <= after.base || {
+			&&& view.live() < view.ids
+			&&& after.end <= view.segments[(view.ids - 1) as nat].header.start + view.segments[(view.ids - 1) as nat].filled
+		},
+	ensures
+		after.chain_ok(),
+{
+	reveal(View::chain_ok);
+}
+
+/// Publishing more of the tail's slots keeps the chain.
+proof fn wrote<T>(view: View<T>, id: nat, filled: usize)
+	requires
+		view.chain_ok(),
+		view.live() <= id,
+		id + 1 == view.ids,
+		view.segments[id].filled <= filled,
+	ensures
+		(View { segments: view.segments.insert(id, SegmentView { filled, ..view.segments[id] }), ..view }).chain_ok(),
+{
+	reveal(View::chain_ok);
+	let after = View { segments: view.segments.insert(id, SegmentView { filled, ..view.segments[id] }), ..view };
+	assert(view.segments.contains_key(id));
+	assert forall|n: nat| #[trigger] after.segments.contains_key(n) implies after.linked(n) by {
+		assert(view.segments.contains_key(n));
+		assert(view.linked(n));
+	}
+	assert forall|n: nat| after.live() <= n && n + 1 < after.ids implies (#[trigger] after.segments[n]).next is Some by {
+		assert(view.segments[n].next is Some);
 	}
 }
 
@@ -635,9 +1002,16 @@ proof fn register<T>(
 		old(ledger).filled == before.filled,
 		old(ledger).slots == before.slots,
 		old(ledger).end == before.end,
+		old(ledger).base == before.base,
+		old(ledger).history == before.history,
+		old(ledger).now == before.now,
+		header@.value().start == before.view@.end,
 		match link {
 			Some(tail) => {
-				&&& before.view@.segments.contains_key(tail)
+				&&& tail + 1 == before.view@.ids
+				&&& before.view@.live() <= tail
+				&&& before.view@.segments[tail].filled == before.view@.segments[tail].header.capacity
+				&&& header@.value().start == before.view@.segments[tail].header.start + before.view@.segments[tail].header.capacity
 				&&& old(ledger).head == before.head
 				&&& old(ledger).next.dom() == before.next.dom()
 				&&& forall|id: nat| id != tail ==> old(ledger).next[id] == before.next[id]
@@ -645,6 +1019,7 @@ proof fn register<T>(
 				&&& old(ledger).next[tail].value() == ptr
 			},
 			None => {
+				&&& before.view@.live() == before.view@.ids
 				&&& old(ledger).next == before.next
 				&&& old(ledger).head.id() == before.head.id()
 				&&& old(ledger).head.value() == ptr
@@ -654,6 +1029,7 @@ proof fn register<T>(
 		LedgerPred::inv(key, *final(ledger)),
 		final(auth).id() == key.view,
 		final(auth)@ == registered(before.view@, ptr, header@.value(), link),
+		final(auth)@.chain_ok(),
 		added.id == before.view@.ids,
 		added.wf_at(key, ptr),
 		added.header@ == header@,
@@ -661,7 +1037,10 @@ proof fn register<T>(
 	let ghost view = before.view@;
 	let ghost id = view.ids;
 	let ghost new_view = registered(view, ptr, header@.value(), link);
+	chained(view, ptr, header@.value(), link);
 	assert(forall|n: nat| #[trigger] view.segments.contains_key(n) ==> n < id);
+	kept(before.history@, view, new_view);
+	header.borrow().is_nonnull();
 	let tracked mark = ledger.registry.insert(id, (ptr, header@.value())).persist();
 	ledger.marks.tracked_insert(id, mark.duplicate());
 	ledger.headers.tracked_insert(id, header.clone());
@@ -726,7 +1105,7 @@ struct Shared<T> {
 	end: atomic::U64,
 	/// Entries below this are evicted. Only the writer stores it, before retiring the
 	/// segments it passes.
-	base: AtomicU64,
+	base: atomic::U64,
 	/// The oldest live segment, where a reader without a usable segment starts.
 	head: atomic::Ptr<Segment<T>>,
 	#[cfg(verus_keep_ghost_body)]
@@ -784,6 +1163,11 @@ impl<T: Send + Sync + 'static> Writer<T> {
 		self.view().end
 	}
 
+	/// The base, as the writer's view holds it.
+	pub closed spec fn spec_base(&self) -> u64 {
+		self.view().base
+	}
+
 	/// The tail has a slot for the next entry.
 	pub closed spec fn has_room(&self) -> bool {
 		let list = items(&self.segments);
@@ -806,13 +1190,17 @@ impl<T: Send + Sync + 'static> Writer<T> {
 		&&& view.segments[id].header.start + view.segments[id].filled <= view.end
 	}
 
+	/// The list holds the live segments, oldest first, and the view's chain and base
+	/// hold together.
 	closed spec fn listed(&self) -> bool {
 		&&& self.shared.wf()
 		&&& self.pen@.view.id() == self.key().view
 		&&& self.pen@.ids.len() == items(&self.segments).len()
-		&&& forall|i: int, j: int| 0 <= i < j < self.pen@.ids.len() ==> self.pen@.ids[i] < self.pen@.ids[j]
-		&&& forall|i: int| 0 <= i < self.pen@.ids.len() ==> self.pen@.ids[i] < self.view().ids
+		&&& self.view().live() + self.pen@.ids.len() == self.view().ids
+		&&& forall|i: int| 0 <= i < self.pen@.ids.len() ==> #[trigger] self.pen@.ids[i] == self.view().live() + i
 		&&& forall|i: int| 0 <= i < items(&self.segments).len() ==> #[trigger] self.listed_at(i)
+		&&& self.view().chain_ok()
+		&&& self.view().base <= self.view().end
 	}
 
 	/// The tail, the last listed segment, is the one being written: nothing links past
@@ -835,6 +1223,24 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	pub closed spec fn wf(&self) -> bool {
 		self.listed() && self.tail_ok()
 	}
+
+	/// `tail_ok` for a tail as given, apart from the larger contexts that fail to
+	/// unfold it.
+	proof fn tail_from(w: Self, tail: SegmentView<T>)
+		requires
+			items(&w.segments).len() > 0,
+			tail == w.live(items(&w.segments).len() - 1),
+			tail.next is None,
+			tail.header.start + tail.filled == w.view().end,
+			forall|at: nat| tail.filled <= at < tail.header.capacity ==> {
+				&&& #[trigger] w.pen@.unwritten.contains_key(at)
+				&&& w.pen@.unwritten[at].ptr() == slot_ptr(tail.ptr, at as int)
+				&&& w.pen@.unwritten[at].is_uninit()
+			},
+		ensures
+			w.tail_ok(),
+	{
+	}
 }
 
 } // verus!
@@ -845,30 +1251,51 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	#[cfg_attr(verus_keep_ghost, verus_spec(writer =>
 		ensures
 			writer.wf(),
+			writer.spec_base() == start,
+			writer.committed() == start,
 	))]
 	pub fn new(start: u64) -> Self {
 		proof_with!(=> Tracked(end_perm));
 		let end = atomic::U64::new(start);
+		proof_with!(=> Tracked(base_perm));
+		let base = atomic::U64::new(start);
 		proof_with!(=> Tracked(head_perm));
 		let head = atomic::Ptr::new(ptr::null_mut());
 		proof_decl! {
-			let tracked (view_auth, view) = GhostVarAuth::new(View { end: start, head: None, segments: Map::empty(), ids: 0 });
+			let ghost first = View { end: start, base: start, head: None, segments: Map::empty(), ids: 0, steps: 1 };
+			let tracked (view_auth, view) = GhostVarAuth::new(first);
 			let tracked (registry, _) = GhostMapAuth::new(Map::empty());
-			let ghost key = Key { head: head.id(), end: end.id(), view: view.id(), registry: registry.id() };
+			let tracked (mut history, _) = GhostMapAuth::new(Map::empty());
+			let tracked now = history.insert(0, first.snap()).persist();
+			let ghost key = Key {
+				head: head.id(),
+				end: end.id(),
+				base: base.id(),
+				view: view.id(),
+				registry: registry.id(),
+				history: history.id(),
+			};
 			let tracked ledger = Ledger {
 				head: head_perm,
 				end: end_perm,
+				base: base_perm,
 				headers: Map::tracked_empty(),
 				filled: Map::tracked_empty(),
 				next: Map::tracked_empty(),
 				slots: Map::tracked_empty(),
 				registry,
 				marks: Map::tracked_empty(),
+				history,
+				now,
 				view,
 			};
 		}
 		proof! {
 			assert(ledger.registry@.dom() =~= ledger.view@.segments.dom());
+			reveal(View::chain_ok);
+			reveal(recorded);
+			assert(first.chain_ok());
+			assert(recorded(ledger.history@, first));
 		}
 		proof_decl! {
 			let tracked ledger = AtomicInvariant::new(key, ledger, LEDGER);
@@ -877,7 +1304,7 @@ impl<T: Send + Sync + 'static> Writer<T> {
 		proof_with!(ledger: Tracked(ledger));
 		let shared = Shared {
 			end,
-			base: AtomicU64::new(start),
+			base,
 			head,
 			#[cfg(test)]
 			collector: None,
@@ -934,12 +1361,15 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	///
 	/// With "log index overflow" when there is no slot and [`Self::end`] is already
 	/// `u64::MAX`: the index space is spent.
+	// Its own solver: a proof this large fails or passes with unrelated queries beside it.
+	#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		requires
 			old(self).wf(),
 		ensures
 			final(self).wf(),
 			final(self).committed() == old(self).committed(),
+			final(self).spec_base() == old(self).spec_base(),
 			final(self).has_room(),
 	))]
 	pub fn reserve(&mut self) {
@@ -1078,21 +1508,8 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			} by {
 				assert(slots.contains_key(at));
 			}
-			// Spelled out: Verus fails to unfold `tail_ok` here on its own.
-			assert({
-				let list = items(&self.segments);
-				list.len() > 0 ==> {
-					let tail = self.live(list.len() - 1);
-					&&& tail.next is None
-					&&& tail.header.start + tail.filled == self.view().end
-					&&& forall|at: nat| tail.filled <= at < tail.header.capacity ==> {
-						&&& #[trigger] self.pen@.unwritten.contains_key(at)
-						&&& self.pen@.unwritten[at].ptr() == slot_ptr(tail.ptr, at as int)
-						&&& self.pen@.unwritten[at].is_uninit()
-					}
-				}
-			});
-			assert(self.tail_ok());
+			assert(tail.header.start + tail.filled == self.view().end);
+			Self::tail_from(*self, tail);
 		}
 	}
 
@@ -1102,11 +1519,15 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	///
 	/// With "log index overflow" when [`Self::end`] is already `u64::MAX`: the index
 	/// space is spent.
+	// Its own solver: a proof this large fails or passes with unrelated queries beside it.
+	#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		requires
 			old(self).wf(),
 		ensures
 			final(self).wf(),
+			final(self).committed() == old(self).committed() + 1,
+			final(self).spec_base() == old(self).spec_base(),
 	))]
 	pub fn push(&mut self, value: T) {
 		self.reserve();
@@ -1171,6 +1592,9 @@ impl<T: Send + Sync + 'static> Writer<T> {
 					..view
 				};
 				self.pen.borrow_mut().view.update(&mut ledger.view, new_view);
+				assert(id + 1 == view.ids);
+				wrote(view, id, (at + 1) as usize);
+				kept(before.history@, view, new_view);
 				assert forall|i: nat| #[trigger] new_view.segments.contains_key(i) implies segment_inv(ledger, i) by {
 					assert(segment_inv(before, i));
 					// Spelled out: Verus proves each conjunct of `segment_inv` but not the whole.
@@ -1196,11 +1620,13 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&mut ledger.end)))]
 			self.shared.end.store(end + 1, Ordering::Release);
 			proof! {
-				let new_view = View { end: (end + 1) as u64, ..before.view@ };
+				let view = before.view@;
+				let new_view = View { end: (end + 1) as u64, steps: view.steps + 1, ..view };
+				assert(id + 1 == view.ids);
+				stored(view, new_view);
 				self.pen.borrow_mut().view.update(&mut ledger.view, new_view);
-				assert forall|i: nat| #[trigger] new_view.segments.contains_key(i) implies segment_inv(ledger, i) by {
-					assert(segment_inv(before, i));
-				}
+				record(&mut ledger, view);
+				unmoved(before, ledger);
 			}
 		});
 		proof! {
@@ -1209,6 +1635,18 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			assert(self.view().end == end + 1);
 			assert forall|i: int| 0 <= i < items(&self.segments).len() implies #[trigger] self.listed_at(i) by {
 				assert(mid.listed_at(i));
+			}
+			let len = items(&self.segments).len();
+			assert(self.pen@.ids[len - 1] == id);
+			let tail = self.live(len - 1);
+			assert(tail == SegmentView { filled: (at + 1) as usize, ..mid.live(len - 1) });
+			assert(tail.header.start + tail.filled == self.view().end);
+			assert forall|a: nat| tail.filled <= a < tail.header.capacity implies {
+				&&& #[trigger] self.pen@.unwritten.contains_key(a)
+				&&& self.pen@.unwritten[a].ptr() == slot_ptr(tail.ptr, a as int)
+				&&& self.pen@.unwritten[a].is_uninit()
+			} by {
+				assert(mid.pen@.unwritten.contains_key(a));
 			}
 			assert(self.tail_ok());
 		}
@@ -1220,22 +1658,46 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	/// A retired segment is freed once no read that began before this is still running,
 	/// whether or not its readers ever read again. The last segment goes only with every
 	/// entry, and its unused slots with it: the next entry starts a segment of its own.
+	// Its own solver: a proof this large fails or passes with unrelated queries beside it.
+	#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		requires
 			old(self).wf(),
 		ensures
 			final(self).wf(),
+			final(self).spec_base() == if index <= old(self).spec_base() && index < old(self).committed() {
+				old(self).spec_base()
+			} else {
+				index
+			},
+			final(self).committed() == if index > old(self).committed() { index } else { old(self).committed() },
 	))]
 	pub fn evict(&mut self, index: u64) {
 		// Evicting to the end goes on even when nothing is left to evict, so a reserved
 		// segment no entry reached goes with it.
-		if index <= self.base() && index < self.end() {
+		let end = self.end();
+		if index <= self.base() && index < end {
 			return;
 		}
+		let skip = index > end;
 		// Stored before the segments are retired: a reader that still sees the old base
 		// pinned before their retirement, so they outlive its read.
-		self.shared.base.store(index, Ordering::Release);
-		let skip = index > self.end();
+		open_atomic_invariant!(self.shared.ledger.borrow() => ledger => {
+			proof_decl! {
+				let ghost before = ledger;
+			}
+			proof! { self.pen.borrow().view.agree(&ledger.view); }
+			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&mut ledger.base)))]
+			self.shared.base.store(index, Ordering::Release);
+			proof! {
+				let view = before.view@;
+				let new_view = View { base: index, steps: view.steps + 1, ..view };
+				stored(view, new_view);
+				self.pen.borrow_mut().view.update(&mut ledger.view, new_view);
+				record(&mut ledger, view);
+				unmoved(before, ledger);
+			}
+		});
 		if skip {
 			open_atomic_invariant!(self.shared.ledger.borrow() => ledger => {
 				proof_decl! {
@@ -1245,17 +1707,26 @@ impl<T: Send + Sync + 'static> Writer<T> {
 				#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&mut ledger.end)))]
 				self.shared.end.store(index, Ordering::Release);
 				proof! {
-					let new_view = View { end: index, ..before.view@ };
+					let view = before.view@;
+					let new_view = View { end: index, steps: view.steps + 1, ..view };
+					stored(view, new_view);
 					self.pen.borrow_mut().view.update(&mut ledger.view, new_view);
-					assert forall|i: nat| #[trigger] new_view.segments.contains_key(i) implies segment_inv(ledger, i) by {
-						assert(segment_inv(before, i));
-					}
+					record(&mut ledger, view);
+					unmoved(before, ledger);
 				}
 			});
-			proof! {
-				assert forall|i: int| 0 <= i < items(&self.segments).len() implies #[trigger] self.listed_at(i) by {
-					assert(old(self).listed_at(i));
-				}
+		}
+		proof! {
+			assert forall|i: int| 0 <= i < items(&self.segments).len() implies #[trigger] self.listed_at(i) by {
+				assert(old(self).listed_at(i));
+			}
+			assert(self.view().segments == old(self).view().segments);
+			assert(self.pen@.ids == old(self).pen@.ids);
+			assert(self.pen@.unwritten == old(self).pen@.unwritten);
+			let len = items(&self.segments).len();
+			if !skip && len > 0 {
+				assert(self.view().end == old(self).view().end);
+				assert(self.live(len - 1) == old(self).live(len - 1));
 			}
 		}
 
@@ -1269,8 +1740,10 @@ impl<T: Send + Sync + 'static> Writer<T> {
 				self.listed(),
 				skip ==> index == self.committed(),
 				!skip ==> self.tail_ok(),
+				self.spec_base() == index,
 				list@ == items(&self.segments),
 				evicted <= list.len(),
+				forall|i: int| 0 <= i < evicted ==> #[trigger] self.live(i).header.start + self.live(i).filled <= index,
 			ensures
 				skip ==> evicted == list.len(),
 			decreases list.len() - evicted,
@@ -1296,7 +1769,10 @@ impl<T: Send + Sync + 'static> Writer<T> {
 				#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(ledger.filled.tracked_borrow(id))))]
 				let loaded = segment.filled.load(Ordering::Relaxed);
 				filled = loaded;
-				proof! { assert(filled == self.view().segments[id].filled); }
+				proof! {
+					assert(filled == self.view().segments[id].filled);
+					assert(*segment == self.live(evicted as int).header);
+				}
 			});
 			if segment.start + filled as u64 > index {
 				break;
@@ -1331,10 +1807,18 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&mut ledger.head)))]
 			self.shared.head.store(head, Ordering::Release);
 			proof! {
-				let new_view = View { head: next, ..before.view@ };
+				let view = before.view@;
+				let new_view = View { head: next, steps: view.steps + 1, ..view };
+				// The last segment retired: below the base, and the tail when it is the last listed.
+				let last = (view.live() + evicted - 1) as nat;
+				assert(self.pen@.ids[evicted - 1] == last);
+				assert(self.live(evicted - 1) == view.segments[last]);
 				self.pen.borrow_mut().view.update(&mut ledger.view, new_view);
-				assert forall|i: nat| #[trigger] new_view.segments.contains_key(i) implies segment_inv(ledger, i) by {
-					assert(segment_inv(before, i));
+				retired(view, new_view);
+				record(&mut ledger, view);
+				unmoved(before, ledger);
+				if evicted < list.len() {
+					assert(self.listed_at(evicted as int));
 				}
 			}
 		});
@@ -1365,6 +1849,10 @@ impl<T: Send + Sync + 'static> Writer<T> {
 				assert(items(&self.segments)[i] == items(&mid.segments)[i + evicted]);
 				assert(self.pen@.ids[i] == mid.pen@.ids[i + evicted]);
 			}
+			assert forall|i: int| 0 <= i < len implies #[trigger] self.pen@.ids[i] == self.view().live() + i by {
+				assert(self.pen@.ids[i] == mid.pen@.ids[i + evicted]);
+			}
+			assert(self.view().live() + self.pen@.ids.len() == self.view().ids);
 			if len > 0 {
 				assert(self.pen@.ids[len - 1] == mid.pen@.ids[mid.pen@.ids.len() - 1]);
 				assert(items(&self.segments)[len - 1] == items(&mid.segments)[mid.pen@.ids.len() - 1]);
@@ -1373,10 +1861,22 @@ impl<T: Send + Sync + 'static> Writer<T> {
 	}
 
 	/// The first entry not evicted.
-	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(base =>
+		requires
+			self.wf(),
+		ensures
+			base == self.spec_base(),
+	))]
 	pub fn base(&self) -> u64 {
-		// Relaxed: only this writer stores it.
-		self.shared.base.load(Ordering::Relaxed)
+		let base;
+		open_atomic_invariant!(self.shared.ledger.borrow() => ledger => {
+			proof! { self.pen.borrow().view.agree(&ledger.view); }
+			// Relaxed: only this writer stores it.
+			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&ledger.base)))]
+			let loaded = self.shared.base.load(Ordering::Relaxed);
+			base = loaded;
+		});
+		base
 	}
 
 	/// Stop counting the heap of segments leaving the log.
@@ -1474,6 +1974,9 @@ pub struct Reader<T> {
 pub struct Read<'a, T> {
 	reader: &'a mut Reader<T>,
 	_guard: ReadGuard,
+	/// The step of the log's history the last read observed the log at.
+	#[cfg(verus_keep_ghost_body)]
+	seen: Tracked<Stamp>,
 }
 
 /// The pin behind a [`Read`], released only after the read's accesses.
@@ -1521,8 +2024,40 @@ impl<T> Found<T> {
 impl<T> Read<'_, T> {
 	/// The pinned reader is well formed.
 	pub closed spec fn wf(&self) -> bool {
-		self.reader.wf()
+		&&& self.reader.wf()
+		&&& self.seen@.id() == self.history()
 	}
+
+	/// The step of the log's history at which the last [`Self::get`] observed the log,
+	/// and the log then: for `Evicted` or `None`, a step its result held at.
+	pub closed spec fn seen(&self) -> (nat, Snap) {
+		self.seen@@
+	}
+
+	/// The stamp of [`Self::seen`], to pass as a later [`Self::get`]'s `since`.
+	pub proof fn stamp(tracked &self) -> (tracked stamp: &Stamp)
+		requires
+			self.wf(),
+		ensures
+			stamp.id() == self.history(),
+			stamp@ == self.seen(),
+	{
+		self.seen.borrow()
+	}
+
+	/// The log's history, which [`Stamp`]s witness steps of.
+	pub closed spec fn history(&self) -> Loc {
+		self.reader.shared.key().history
+	}
+}
+
+/// What a walk that finds no segment for `index` needs to conclude `index` was evicted:
+/// `index` was committed at step `from`, the walk starts at a segment live then, and
+/// `index` is not below that segment's start unless it is below the base.
+spec fn bound(from: Snap, index: u64, id: nat, start: u64) -> bool {
+	&&& index < from.end
+	&&& from.live <= id
+	&&& (start <= index || index < from.base)
 }
 
 } // verus!
@@ -1540,7 +2075,16 @@ impl<T> Reader<T> {
 	))]
 	pub fn read(&mut self) -> Read<'_, T> {
 		let guard = self.shared.pin();
-		let base = self.shared.base.load(Ordering::Acquire);
+		let base;
+		proof_decl! {
+			let tracked mut seen = None;
+		}
+		open_atomic_invariant!(self.shared.ledger.borrow() => ledger => {
+			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&ledger.base)))]
+			let loaded = self.shared.base.load(Ordering::Acquire);
+			base = loaded;
+			proof! { seen = Some(ledger.now.duplicate()); }
+		});
 		// A segment is retired only once the base passes its last entry, so one whose
 		// start the base hasn't reached was not retired before this pin.
 		if let Some((_, start)) = self.hint {
@@ -1548,6 +2092,7 @@ impl<T> Reader<T> {
 				self.hint = None;
 			}
 		}
+		proof_with!(seen: Tracked(seen.tracked_unwrap()));
 		Read {
 			reader: self,
 			_guard: ReadGuard { _pin: guard },
@@ -1562,16 +2107,52 @@ impl<T> Read<'_, T> {
 	/// Reads at increasing indices stay in the segment last read or follow its link to
 	/// the next. Anything else, such as a reader's first read, starts from the log's
 	/// oldest segment.
+	///
+	/// [`Evicted`] means `index` was below the base, and `None` that it was at or past the
+	/// end, at some step of the log's history during the call: the proof records that
+	/// step as `seen`, no earlier than `since`, any step the caller saw before
+	/// calling, nor than the last call's.
 	#[expect(clippy::collapsible_if, reason = "Verus does not parse let chains")]
 	#[cfg_attr(verus_keep_ghost, verus_spec(entry =>
+		with
+			Tracked(since): Tracked<&Stamp>
 		requires
 			old(self).wf(),
+			since.id() == old(self).history(),
 		ensures
 			final(self).wf(),
+			final(self).history() == old(self).history(),
+			since@.0 <= final(self).seen().0,
+			old(self).seen().0 <= final(self).seen().0,
+			match entry {
+				Err(_) => index < final(self).seen().1.base,
+				Ok(None) => final(self).seen().1.end <= index,
+				Ok(Some(_)) => true,
+			},
 	))]
 	pub fn get(&mut self, index: u64) -> Result<Option<&T>, Evicted> {
 		let shared = &*self.reader.shared;
-		if index < shared.base.load(Ordering::Acquire) {
+		proof_decl! {
+			let ghost key = shared.key();
+			let tracked mut last = since.duplicate();
+		}
+		let base;
+		open_atomic_invariant!(shared.ledger.borrow() => ledger => {
+			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&ledger.base)))]
+			let loaded = shared.base.load(Ordering::Acquire);
+			base = loaded;
+			proof! {
+				last = stamp(&ledger, key, since);
+				let tracked _ = stamp(&ledger, key, self.seen.borrow());
+			}
+		});
+		// Every later step is no earlier than this one, so no earlier than `since` or the
+		// last call's.
+		proof_decl! {
+			let tracked first = last.duplicate();
+		}
+		if index < base {
+			proof! { self.seen = Tracked(last); }
 			return Err(Evicted);
 		}
 		// The common read: the segment last read already holds `index`.
@@ -1590,7 +2171,7 @@ impl<T> Read<'_, T> {
 					let tracked mut slot = None;
 				}
 				open_atomic_invariant!(shared.ledger.borrow() => ledger => {
-					proof! { reached.find(&ledger, shared.key(), segment.as_ptr()); }
+					proof! { reached.find(&ledger, key, segment.as_ptr()); }
 					// Acquire pairs with the writer's Release of `filled`.
 					#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(ledger.filled.tracked_borrow(reached.id))))]
 					let loaded = header.filled.load(Ordering::Acquire);
@@ -1602,6 +2183,7 @@ impl<T> Read<'_, T> {
 							assert(ledger.slots.contains_key((reached.id, at)));
 							slot = Some(ledger.slots.tracked_borrow((reached.id, at)).clone());
 						}
+						last = stamp(&ledger, key, &first);
 					}
 				});
 				if index < start + filled as u64 {
@@ -1614,6 +2196,7 @@ impl<T> Read<'_, T> {
 						proof_with!(Tracked(&reached.header), Tracked(&slot));
 						Segment::get(segment, index)
 					};
+					proof! { self.seen = Tracked(last); }
 					return Ok(Some(entry));
 				}
 			}
@@ -1624,26 +2207,34 @@ impl<T> Read<'_, T> {
 			#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&ledger.end)))]
 			let loaded = shared.end.load(Ordering::Acquire);
 			end = loaded;
+			proof! { last = stamp(&ledger, key, &first); }
 		});
 		if index >= end {
+			proof! { self.seen = Tracked(last); }
 			return Ok(None);
+		}
+		// The step at which `index` was committed.
+		proof_decl! {
+			let tracked seen = last.duplicate();
+			let tracked mut found: Option<Found<T>> = None;
 		}
 
 		// The hint's chain can end short of `index` when the writer emptied the log and
 		// started a fresh segment after this pin's check, so fall back to the head.
 		let mut hinted = None;
-		proof_decl! {
-			let tracked mut found: Option<Found<T>> = None;
-		}
 		if let Some((segment, start)) = self.reader.hint {
 			if start <= index {
 				proof_decl! {
 					let tracked reached = self.reader.reached.borrow().tracked_borrow();
 				}
-				proof_with!(Tracked(shared.ledger.borrow()), Tracked(reached) => Tracked(walked));
+				proof_with!(Tracked(shared.ledger.borrow()), Tracked(reached), Tracked(&seen) => Tracked(walked));
 				let stop = Self::walk(segment, index);
 				hinted = stop;
-				proof! { found = walked; }
+				proof! {
+					let tracked (f, out) = walked;
+					found = f;
+					last = out;
+				}
 			}
 		}
 		let segment = match hinted {
@@ -1653,32 +2244,50 @@ impl<T> Read<'_, T> {
 				// passes.
 				let head;
 				proof_decl! {
-					let tracked mut first = None;
+					let tracked mut oldest = None;
 				}
 				open_atomic_invariant!(shared.ledger.borrow() => ledger => {
 					#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(&ledger.head)))]
 					let loaded = shared.head.load(Ordering::Acquire);
 					head = loaded;
 					proof! {
-						if let Some(id) = ledger.view@.head {
-							first = Some(Reached::of(&ledger, shared.key(), id));
+						last = stamp(&ledger, key, &seen);
+						reveal(View::chain_ok);
+						let view = ledger.view@;
+						if let Some(id) = view.head {
+							assert(segment_inv(ledger, id));
+							oldest = Some(Reached::of(&ledger, key, id));
+							// The head starts at or below the base.
+							assert(view.segments[view.live()].header.start <= view.base);
 						}
+						assert(head@.addr == 0 ==> index < last@.1.base);
+						assert(head@.addr != 0 ==> (oldest matches Some(f) && f.wf_at(key, head)
+							&& bound(last@.1, index, f.id, f.header@.value().start)));
 					}
 				});
 				let Some(head) = NonNull::new(head) else {
 					// Evicted since the base was checked.
+					proof! { self.seen = Tracked(last); }
 					return Err(Evicted);
 				};
 				proof_decl! {
-					let tracked first = first.tracked_unwrap();
+					let tracked oldest = oldest.tracked_unwrap();
+					let tracked from = last.duplicate();
 				}
-				proof_with!(Tracked(shared.ledger.borrow()), Tracked(&first) => Tracked(walked));
+				proof_with!(Tracked(shared.ledger.borrow()), Tracked(&oldest), Tracked(&from) => Tracked(walked));
 				let stop = Self::walk(head, index);
-				proof! { found = walked; }
+				proof! {
+					let tracked (f, out) = walked;
+					found = f;
+					last = out;
+				}
 				match stop {
 					Some(segment) => segment,
-					// Evicted since the base was checked.
-					None => return Err(Evicted),
+					None => {
+						// Evicted since the base was checked.
+						proof! { self.seen = Tracked(last); }
+						return Err(Evicted);
+					}
 				}
 			}
 		};
@@ -1701,37 +2310,57 @@ impl<T> Read<'_, T> {
 			proof_with!(Tracked(&reached.header), Tracked(&slot));
 			Segment::get(segment, index)
 		};
+		proof! { self.seen = Tracked(last); }
 		Ok(Some(entry))
 	}
 
 	/// Follow links from `segment` to the one whose written slots hold `index`, if any.
+	///
+	/// Finding none means `index` was evicted, if `index` was committed at step `from`,
+	/// `segment` was live then, and `index` is not below its start unless below the base:
+	/// a live segment whose range holds a committed index has written it, and a retired
+	/// one that hasn't was the tail, retired with every entry.
 	#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(hit =>
 		with
 			Tracked(ledger): Tracked<&AtomicInvariant<Key, Ledger<T>, LedgerPred>>,
-			Tracked(reached): Tracked<&Reached<T>>
-			-> found: Tracked<Option<Found<T>>>
+			Tracked(reached): Tracked<&Reached<T>>,
+			Tracked(from): Tracked<&Stamp>
+			-> walked: Tracked<(Option<Found<T>>, Stamp)>
 		requires
 			ledger.namespace() == LEDGER,
 			reached.wf(ledger.constant(), segment),
+			from.id() == ledger.constant().history,
 		ensures
-			hit matches Some(stop) ==> found@ matches Some(f) && f.wf(ledger.constant(), stop, index),
+			hit matches Some(stop) ==> walked@.0 matches Some(f) && f.wf(ledger.constant(), stop, index),
+			walked@.1.id() == ledger.constant().history,
+			from@.0 <= walked@.1@.0,
+			hit is None && bound(from@.1, index, reached.id, reached.header@.value().start)
+				==> index < walked@.1@.1.base,
 	))]
 	fn walk(segment: NonNull<Segment<T>>, index: u64) -> Option<NonNull<Segment<T>>> {
 		let mut segment = segment;
 		let mut hit = None;
 		proof_decl! {
+			let ghost claim = bound(from@.1, index, reached.id, reached.header@.value().start);
 			let tracked mut reached = reached.copy();
 			let tracked mut found: Option<Found<T>> = None;
+			let tracked mut last = from.duplicate();
 		}
 		#[cfg_attr(verus_keep_ghost, verus_spec(
 			invariant
 				ledger.namespace() == LEDGER,
 				reached.wf(ledger.constant(), segment),
+				from.id() == ledger.constant().history,
+				last.id() == ledger.constant().history,
+				from@.0 <= last@.0,
+				from@.1.le(last@.1),
+				claim ==> bound(from@.1, index, reached.id, reached.header@.value().start),
 			invariant_except_break
 				hit is None,
 			ensures
 				hit matches Some(stop) ==> found matches Some(f) && f.wf(ledger.constant(), stop, index),
+				hit is None && claim ==> index < last@.1.base,
 		))]
 		loop {
 			// SAFETY: linked from a segment the caller reached under its pin, which holds it.
@@ -1739,37 +2368,56 @@ impl<T> Read<'_, T> {
 				proof_with!(Tracked(&reached.header));
 				Segment::header(segment)
 			};
+			// Only where the walk began: it moves on only past a segment's range, which is
+			// where the next one starts.
 			if index < header.start {
 				break;
 			}
-			let filled;
-			proof_decl! {
-				let tracked mut slot = None;
-			}
-			open_atomic_invariant!(ledger => inner => {
-				proof! { reached.find(&inner, ledger.constant(), segment.as_ptr()); }
-				// Acquire pairs with the writer's Release of `filled`.
-				#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(inner.filled.tracked_borrow(reached.id))))]
-				let loaded = header.filled.load(Ordering::Acquire);
-				filled = loaded;
-				proof! {
-					assert(filled <= header.capacity);
-					if index < header.start + filled {
-						let at = (index - header.start) as nat;
-						assert(inner.slots.contains_key((reached.id, at)));
-						slot = Some(inner.slots.tracked_borrow((reached.id, at)).clone());
+			if index < header.start + header.capacity as u64 {
+				let filled;
+				proof_decl! {
+					let tracked mut slot = None;
+				}
+				open_atomic_invariant!(ledger => inner => {
+					proof! { reached.find(&inner, ledger.constant(), segment.as_ptr()); }
+					// Acquire pairs with the writer's Release of `filled`.
+					#[cfg_attr(verus_keep_ghost, verus_spec(with Tracked(inner.filled.tracked_borrow(reached.id))))]
+					let loaded = header.filled.load(Ordering::Acquire);
+					filled = loaded;
+					proof! {
+						assert(filled <= header.capacity);
+						if index < header.start + filled {
+							let at = (index - header.start) as nat;
+							assert(inner.slots.contains_key((reached.id, at)));
+							slot = Some(inner.slots.tracked_borrow((reached.id, at)).clone());
+						}
+						last = stamp(&inner, ledger.constant(), from);
+						let view = inner.view@;
+						let id = reached.id;
+						if claim && index >= header.start + filled {
+							reveal(View::chain_ok);
+							reveal(recorded);
+							// A linked segment is full, so `index` would be written: this is
+							// the tail, or was retired as it.
+							assert(view.linked(id));
+							assert(view.segments[id].next is None);
+							assert(inner.history@[from@.0] == from@.1);
+							if id >= view.live() && id + 1 < view.ids {
+								assert(view.segments[id].next is Some);
+							}
+						}
 					}
+				});
+				if index < header.start + filled as u64 {
+					proof! {
+						found = Some(Found { reached: reached.copy(), slot: slot.tracked_unwrap() });
+					}
+					hit = Some(segment);
 				}
-			});
-			if index < header.start + filled as u64 {
-				proof! {
-					found = Some(Found { reached: reached.copy(), slot: slot.tracked_unwrap() });
-				}
-				hit = Some(segment);
 				break;
 			}
 			// A segment links its successor before anything is written into it, so a
-			// segment without a link is the tail, or one evicted early with everything.
+			// segment without a link is the tail, or was retired as it.
 			let next;
 			proof_decl! {
 				let tracked mut successor = None;
@@ -1780,8 +2428,20 @@ impl<T> Read<'_, T> {
 				let loaded = header.next.load(Ordering::Acquire);
 				next = loaded;
 				proof! {
-					if let Some(id) = inner.view@.segments[reached.id].next {
-						successor = Some(Reached::of(&inner, ledger.constant(), id));
+					last = stamp(&inner, ledger.constant(), from);
+					let view = inner.view@;
+					let id = reached.id;
+					reveal(View::chain_ok);
+					reveal(recorded);
+					assert(view.linked(id));
+					if let Some(n) = view.segments[id].next {
+						assert(segment_inv(inner, n));
+						successor = Some(Reached::of(&inner, ledger.constant(), n));
+					} else if claim {
+						assert(inner.history@[from@.0] == from@.1);
+						if id >= view.live() && id + 1 < view.ids {
+							assert(view.segments[id].next is Some);
+						}
 					}
 				}
 			});
@@ -1793,7 +2453,7 @@ impl<T> Read<'_, T> {
 				reached = successor.tracked_unwrap();
 			}
 		}
-		proof_with!(|= Tracked(found));
+		proof_with!(|= Tracked((found, last)));
 		hit
 	}
 }

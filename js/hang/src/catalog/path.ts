@@ -27,4 +27,7 @@ export const RelativeBroadcastSchema: z.ZodMiniType<RelativeBroadcast, string> =
  * A normalized relative broadcast reference: the same brand as `Path.Relative`, spelled
  * out here so the catalog schemas' inferred types stay nameable from this package.
  */
-export type RelativeBroadcast = string & { __brand: "Relative" };
+export type RelativeBroadcast = string & {
+	/** Brands the string, so unvalidated text is not accepted as a relative broadcast path. */
+	__brand: "Relative";
+};

@@ -11,7 +11,16 @@ export type Level = "full" | "partial" | "none";
  * - a codec: hardware, software, or no; `hardware` is undefined when it can't be detected.
  * - undefined: no.
  */
-export type Status = boolean | Level | { hardware?: boolean; software: boolean } | undefined;
+export type Status =
+	| boolean
+	| Level
+	| {
+			/** Whether hardware supports it, or undefined when that can't be detected. */
+			hardware?: boolean;
+			/** Whether software supports it. */
+			software: boolean;
+	  }
+	| undefined;
 
 /** What a {@link Support} element renders: an overall summary and a row per feature. */
 export interface Report {

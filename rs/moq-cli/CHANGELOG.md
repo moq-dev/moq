@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `moq transcode --rung size:bitrate[:codec[:fps]]` takes an optional codec (`h264` or `h265`) and frame rate cap per rung, e.g. `--rung 1080:8000000:h264` for an H.264 fallback of an HEVC source and `--rung 720:2500000::30` to halve a 60 fps source.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
 - Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
