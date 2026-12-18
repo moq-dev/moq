@@ -378,7 +378,15 @@ async fn run() -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 
 	let mut cli = boxed(Invocation::parse).await;
-	cli.log.init()?;
+	// Tracing into the alternate screen corrupts both image placement and the cell diff.
+	#[cfg(feature = "play")]
+	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal())
+		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
+	#[cfg(not(feature = "play"))]
+	let drawing = false;
+	if !drawing {
+		cli.log.init()?;
+	}
 	cli.validate()?;
 
 	// The local verbs never touch the network, so answer them before binding any
@@ -579,6 +587,10 @@ struct Attached {
 async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()> {
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
+	anyhow::ensure!(
+		!args.terminal() || std::io::IsTerminal::is_terminal(&std::io::stdout()),
+		"terminal rendering requires a TTY on stdout"
+	);
 
 	let name = moq.broadcast.clone().unwrap_or_default();
 	anyhow::ensure!(

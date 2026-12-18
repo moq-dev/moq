@@ -10,8 +10,8 @@ use kio::clock::Instant;
 use moq_audio::Error;
 use moq_audio::playout::{Sink, Stream};
 
+use super::output::Event;
 use super::output::Output;
-use super::window::Event;
 
 /// One write, as the speaker plays it.
 #[derive(Clone, Copy, Debug)]

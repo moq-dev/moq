@@ -18978,6 +18978,11 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "libc";
+            packageId = "libc";
+            target = { target, features }: (target."unix" or false);
+          }
+          {
             name = "moq-archive";
             packageId = "moq-archive";
           }
@@ -19151,6 +19156,16 @@ rec {
             optional = true;
           }
           {
+            name = "windows";
+            packageId = "windows 0.62.2";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [
+              "Win32_System_Console"
+              "Win32_Foundation"
+            ];
+          }
+          {
             name = "winit";
             packageId = "winit";
             optional = true;
@@ -19160,11 +19175,6 @@ rec {
           {
             name = "ctor";
             packageId = "ctor";
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-            target = { target, features }: (target."unix" or false);
           }
           {
             name = "moq-msf";
@@ -19261,6 +19271,7 @@ rec {
             "dep:pollster"
             "dep:wgpu"
             "dep:winit"
+            "dep:windows"
           ];
           "pulseaudio" = [ "moq-audio/pulseaudio" ];
           "s3" = [
@@ -59905,6 +59916,7 @@ rec {
           "Win32_System"
           "Win32_System_Com"
           "Win32_System_Com_StructuredStorage"
+          "Win32_System_Console"
           "Win32_System_Diagnostics"
           "Win32_System_Diagnostics_Debug"
           "Win32_System_Diagnostics_ToolHelp"
@@ -63862,6 +63874,7 @@ rec {
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
               "Win32_System_Com_StructuredStorage"
+              "Win32_System_Console"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
               "Win32_System_Kernel"
@@ -65420,6 +65433,7 @@ rec {
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
               "Win32_System_Com_StructuredStorage"
+              "Win32_System_Console"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
               "Win32_System_Kernel"

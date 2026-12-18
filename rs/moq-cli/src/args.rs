@@ -709,7 +709,7 @@ pub enum Command {
 	Fetch(crate::fetch::Args),
 	/// Finish a recording that a crash or second signal left unfinished.
 	Repair(crate::repair::Args),
-	/// Play a broadcast in a native window and speaker.
+	/// Play a broadcast in a window, in a terminal, or as audio only.
 	#[cfg(feature = "play")]
 	Play(crate::play::Args),
 	/// Re-encode `--broadcast` into a lower ladder, published next to it and

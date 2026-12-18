@@ -12,11 +12,11 @@ use moq_audio::playout::Tail;
 use moq_mux::catalog::{self, Stream};
 
 use super::args::Args;
+use super::output::Event;
 use super::output::{Output, Sink};
 use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
 use super::video::{Picture, Video};
-use super::window::Event;
 use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
@@ -360,7 +360,15 @@ impl<O: Output> Media<O> {
 							Some(ready) => {
 								tracing::info!(track = ready.name, decoder = ready.consumer.name(), "playing audio rendition");
 								if speaker.is_none() {
-									speaker = Some(device.get_or_try_init(|| self.output.speaker()).await?.clone());
+									// The device belongs to the player. Another broadcast
+									// identity cannot fix a failed local speaker.
+									let opened = device.get_or_try_init(|| self.output.speaker()).await
+										.with_context(|| Unplayable(match self.args.select.video {
+											// Audio-only playback has no video to fall back on.
+											Some(crate::subscribe::Mode::Off) => "cannot open the speaker".into(),
+											_ => "cannot open the speaker (use --audio off for video only)".into(),
+										}))?;
+									speaker = Some(opened.clone());
 								}
 								spawned += 1;
 								let task = spawned;
@@ -1879,6 +1887,7 @@ mod tests {
 				echo: None,
 				catalog_format: None,
 				metrics: None,
+				render: Default::default(),
 				vaapi_device: None,
 				v4l2_decoder: None,
 				delay: Delay::Fixed(delay),
