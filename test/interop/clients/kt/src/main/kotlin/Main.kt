@@ -88,8 +88,8 @@ private suspend fun Moq.publish(path: String, tones: List<Double>, ack: String?)
                     }
                     video.finish()
                 }
-                if (ack == null) return
                 catalog.finish()
+                if (ack == null) return
                 println("finish ready linger_us=10000000")
                 delay(10.seconds)
                 broadcast.end()

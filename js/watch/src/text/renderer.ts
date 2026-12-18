@@ -9,7 +9,7 @@ import type { Sync, Track } from "../sync.ts";
 import * as Cea608 from "./cea608/index.ts";
 import * as Grid from "./grid.ts";
 import { renderable, type Source } from "./source.ts";
-import { TranscriptOverlay } from "./transcript.ts";
+import { DEFAULT_DELAY_MS, TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -318,7 +318,12 @@ export class Renderer {
 		// A seek reads the captions again from its origin.
 		if (dvr) effect.get(this.sync.origin);
 		const props = { broadcast: active, track: Catalog.track(config, track), priority: Catalog.PRIORITY.text };
-		const delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
+		// Recognition can trail live audio. Widen only the subscription's tolerance, keeping the
+		// live join and shared playout clock at the media delay.
+		const delay = new Derived([this.sync.out.maxDelay, this.source.out.config], (min, current) => {
+			if (dvr || current?.format !== "transcript") return { min, max: min };
+			return { min, max: min.max(Duration.millis(current.delay ?? DEFAULT_DELAY_MS)) };
+		});
 		const order = new Derived([this.sync.out.buffered], mediaOrder);
 		const subscribe = async () => {
 			if (dvr) return subscribeDvr(effect, this.sync, props);

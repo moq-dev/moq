@@ -247,10 +247,10 @@ class SelectTest(unittest.TestCase):
                 self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
         self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
-    def test_gate_proves_send_depth_for_net(self):
-        # moq-net and its dependencies can deepen the session driver's Send proof.
+    def test_gate_proves_send_depth_for_spawned_tasks(self):
+        # Changes to spawned tasks or their dependencies can deepen their Send proofs.
         # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertNotIn("rs send-depth", self.selected(path, strict=False))
                 calls = self.selected(path, strict=True)
@@ -259,7 +259,7 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
         self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-archive/src/lib.rs", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
         # The relay spawns cluster dials and accepted sessions, its deepest futures.

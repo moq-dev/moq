@@ -31,12 +31,10 @@ owner, the CLI and each output can be reviewed independently after the
 core, and `quest check` passes. Compare review rounds and findings by
 format with the original PR when the epic finishes.
 
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ stage text export restoration
+by format with regressions tested before each lands (rejected: one 0.23 re-land
+with separate follow-up fixes).
+
 ## Role
 
 - advice
-
-## Waiting
-
-- Maintainer: One 0.23 re-land would restore three container paths and leave six known bugs for the following PR. How should text export return?
-  - Stage by format with regressions (Recommended) - Resolve clock and reader conflicts locally and test each output before it lands.
-  - Keep one re-land and the separate fixes - Reduce PR coordination but review the entire revert together and temporarily restore the known bugs.

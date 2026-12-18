@@ -16,7 +16,7 @@ Approach:
 - Dynamically shrink a flight writer's ahead budget relative to its fastest rider when the cache pool is in debt (or near capacity), mirroring dynamic `ADMIT` from [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988), so flight fills naturally backpressure upstream instead of writing ahead into pool debt that `pay_debt` immediately sheds from the flight's own unread front.
 - Keep "readers pin nothing" intact: when the pool is oversubscribed even with tight read-ahead, flights remain sheddable under debt rather than pinning unbounded memory per slow rider.
 - Mirror any shared pacing contract if `@moq/net` exhibits the same behavior on flights, or confirm JS flights' pool/pacing model and document parity.
-- Add the deterministic unit repro from [#12374](https://github.com/moq-dev/moq/issues/12374) (writing a flight 200 frames ahead of a rider in a 4 MiB pool and asserting the rider finishes without re-boarding a second flight), and re-measure `just test mixed-cache --scenario tight` (once [dynamic-tail](/quest/0.22.x/unbounded-groups/dynamic-tail.md) lands) to record before/after `aboard=true` re-flight counts and edge ingress bandwidth in `## Validation`.
+- Add the deterministic unit repro from [#12374](https://github.com/moq-dev/moq/issues/12374) (writing a flight 200 frames ahead of a rider in a 4 MiB pool and asserting the rider finishes without re-boarding a second flight), and re-measure `just test mixed-cache --scenario tight` (once dynamic-tail lands) to record before/after `aboard=true` re-flight counts and edge ingress bandwidth in `## Validation`.
 
 Public API: none. Wire: none.
 
@@ -27,4 +27,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - parent epic owning flights, fastest-reader pacing, and the "readers pin nothing" invariant
-- [Two-relay mixed-workload measurement of the tiered live-group cache](/quest/0.22.x/unbounded-groups/dynamic-tail.md) - measurement harness (`test/mixed-cache`) that uncovered this ([PR #12299](https://github.com/moq-dev/moq/pull/12299))

@@ -38,7 +38,11 @@ export type RoomProps = Inputs<RoomInput>;
 
 /** Signals the room derives. */
 export type RoomOutput = {
-	/** Remote participants, keyed by identity. */
+	/**
+	 * Remote participants, keyed by identity. One listed before the connection dropped, whose
+	 * broadcast stays live, keeps its remote across the reconnect, on versions that report an
+	 * initial set.
+	 */
 	remotes: Getter<ReadonlyMap<Moq.Path.Valid, Remote>>;
 };
 

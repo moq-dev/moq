@@ -12,6 +12,15 @@ import type { Origin, Sync } from "./sync.ts";
 type Refused = (track: string, error: Error) => void;
 const verdicts = new WeakMap<Moq.Broadcast.Consumer, Refused>();
 
+function reportRefusal(
+	signal: AbortSignal,
+	props: { broadcast: Moq.Broadcast.Consumer; track: string },
+	error: unknown,
+) {
+	if (signal.aborted || !(error instanceof Error) || NetError.retry(error) === NetError.Retry.Same) return;
+	verdicts.get(props.broadcast)?.(props.track, error);
+}
+
 /** @internal */
 export function watchDirect(effect: Effect, consumer: Moq.Broadcast.Consumer, refused: Refused) {
 	verdicts.set(consumer, refused);
@@ -48,11 +57,8 @@ export function subscribeMedia(
 		.subscribe(Container.subscription(props.delay.peek(), { ranges: [initial] }));
 	effect.cleanup(() => subscriber.close());
 	if (verdicts.has(props.broadcast)) {
-		void subscriber.closed.then((error) => {
-			if (error && !effect.abort.aborted && NetError.retry(error) !== NetError.Retry.Same) {
-				verdicts.get(props.broadcast)?.(props.track, error);
-			}
-		});
+		const signal = effect.abort;
+		void subscriber.closed.then((error) => reportRefusal(signal, props, error));
 	}
 
 	effect.run((inner) => {
@@ -111,11 +117,18 @@ export async function subscribeDvr(
 	// A rendition switch continues at the playhead. Before anything anchored it, read from the origin.
 	const playhead = sync.now() ?? sync.origin.peek().start;
 	const track = props.broadcast.track(props.track);
-	const { timescale } = await track.info({ signal: effect.abort });
+	const signal = effect.abort;
+	const { timescale } = await track.info({ signal }).catch((error: unknown) => {
+		reportRefusal(signal, props, error);
+		throw error;
+	});
 	if (!timescale) throw new Error("DVR playback requires timed tracks");
-	effect.abort.throwIfAborted();
+	signal.throwIfAborted();
 	const start = playhead.saturatingSub(props.preroll ?? Duration.ZERO);
 	const { sub, open, next } = historyWindow(effect, sync, track, { timescale, start, priority: props.priority });
+	if (verdicts.has(props.broadcast)) {
+		void sub.closed.then((error) => reportRefusal(signal, props, error));
+	}
 	return { sub, refill: { open, next }, playhead };
 }
 

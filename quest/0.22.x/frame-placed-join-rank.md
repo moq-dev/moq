@@ -12,8 +12,4 @@ Found in [moq-dev/moq#11582](https://github.com/moq-dev/moq/pull/11582), which r
 - Check whether a plain reader parked on such a join also waits for the next group; the fix below should cover it too if so.
 - Wake on the frames that can place a measured join, for subscriptions with a range still unplaced, then re-rank through the existing `Window::revision` recheck. Each such wake settles the window once; `publisher_update::routed_unplaced_arrive` counts what that costs per arrival (about 5.4k instructions on the relay front path).
 
-## Waiting
-
-- Maintainer: Where should a frame that may place a measured live join wake the subscription?
-  - Track-level edge signal (Recommended) - the newest group's frames bump a track signal that only windows with a measured join still unplaced wait on. That fixes readers and publishers alike and costs nothing once every join is placed.
-  - Publisher-only - `TrackRun` stops skipping the track side while a range is unplaced on a measuring copy. This is smaller, but it settles once per frame of every stream in flight until the join places and leaves readers as they are.
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ use a track-level edge signal bumped by the newest group's frames that only windows with a measured join still unplaced wait on, covering readers and publishers alike at zero cost once placed (rejected: publisher-only `TrackRun` wake).

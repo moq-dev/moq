@@ -2657,6 +2657,31 @@ test("a broadcast a derived handle released cannot announce again", async () => 
 	origin.close();
 });
 
+test("a narrowed handle's snapshot holds only the subtrees it lists", async () => {
+	const origin = new Producer();
+	const scoped = origin.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room/a"))]));
+	const inside = origin.routes(Path.from("room/a"));
+	const sibling = origin.routes(Path.from("room/b"));
+	const covering = origin.routes(Path.from("room"));
+	try {
+		await settle();
+		const release = wireOf(scoped).snapshot(Path.empty(), "offline");
+		await settle();
+		expect(inside.synced.peek()).toBe(false);
+		expect(covering.synced.peek()).toBe(false);
+		expect(sibling.synced.peek()).toBe(true);
+		release();
+		await settle();
+		expect(inside.synced.peek()).toBe(true);
+	} finally {
+		inside.close();
+		sibling.close();
+		covering.close();
+		scoped.close();
+		origin.close();
+	}
+});
+
 test("closing a derived handle withdraws the sessions and answers attached through it", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();

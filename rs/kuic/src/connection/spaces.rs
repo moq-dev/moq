@@ -6,7 +6,7 @@ use std::{
 };
 
 use rand::{Rng, RngExt};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use tracing::trace;
 
 use super::assembler::Assembler;
@@ -41,10 +41,10 @@ impl PacketSpace {
 		1 + cid_len + pn_len + tag_len
 	}
 
-	pub(super) fn new() -> Self {
+	pub(super) const fn new() -> Self {
 		Self {
 			crypto: None,
-			pending: Retransmits::default(),
+			pending: Retransmits::new(),
 			crypto_stream: Assembler::new(),
 			crypto_offset: 0,
 			sent_with_keys: 0,
@@ -83,16 +83,59 @@ impl PacketSpace {
 	}
 }
 
-impl Index<SpaceId> for [PacketSpace; 3] {
-	type Output = PacketSpace;
-	fn index(&self, space: SpaceId) -> &PacketSpace {
-		&self.as_ref()[space as usize]
+/// A connection's packet spaces: the 1-RTT one inline, the handshake's boxed and freed once both
+/// are discarded
+///
+/// A freed space reads as an empty one, as a discarded space does, and only [`Self::get_mut`]
+/// changes a handshake space, so no write can reach a freed one.
+pub(super) struct PacketSpaces {
+	/// The 1-RTT space, kept for the connection's life
+	pub(super) data: PacketSpace,
+	/// Initial and Handshake, until both are discarded
+	handshake: Option<Box<[PacketSpace; 2]>>,
+}
+
+impl PacketSpaces {
+	/// A new connection's, which starts with `initial`
+	pub(super) fn new(initial: PacketSpace) -> Self {
+		Self {
+			data: PacketSpace::new(),
+			handshake: Some(Box::new([initial, PacketSpace::new()])),
+		}
+	}
+
+	/// `space` to change, unless it was freed with the handshake
+	#[inline]
+	pub(super) fn get_mut(&mut self, space: SpaceId) -> Option<&mut PacketSpace> {
+		match space {
+			SpaceId::Data => Some(&mut self.data),
+			_ => self.handshake.as_deref_mut().map(|spaces| &mut spaces[space as usize]),
+		}
+	}
+
+	/// Free the handshake's spaces, once both are discarded
+	pub(super) fn end_handshake(&mut self) {
+		self.handshake = None;
+	}
+
+	/// Whether the handshake's spaces are still held
+	#[cfg(test)]
+	pub(super) fn holds_handshake(&self) -> bool {
+		self.handshake.is_some()
 	}
 }
 
-impl IndexMut<SpaceId> for [PacketSpace; 3] {
-	fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
-		&mut self.as_mut()[space as usize]
+impl Index<SpaceId> for PacketSpaces {
+	type Output = PacketSpace;
+	#[inline]
+	fn index(&self, space: SpaceId) -> &PacketSpace {
+		/// What a freed space reads as: no keys, nothing queued or received
+		static FREED: PacketSpace = PacketSpace::new();
+		match (space, &self.handshake) {
+			(SpaceId::Data, _) => &self.data,
+			(_, Some(spaces)) => &spaces[space as usize],
+			(_, None) => &FREED,
+		}
 	}
 }
 
@@ -377,64 +420,11 @@ impl NumberSpace {
 	}
 }
 
-/// A path's packet number spaces, as its route keeps them
-pub(crate) trait NumberSpaces: Index<SpaceId, Output = NumberSpace> + IndexMut<SpaceId> {
-	/// Path 0's at the start, with the handshake's spaces
-	fn with_handshake(now: Instant) -> Self;
-	/// `space`, unless the path no longer has it
-	fn get(&self, space: SpaceId) -> Option<&NumberSpace>;
-
-	/// The Initial and Handshake spaces, while the path has them
-	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)>;
-	/// Drop the handshake's spaces, once both are discarded, where the route frees them
-	fn end_handshake(&mut self);
-	/// Whether the path has `space`
-	fn has(&self, space: SpaceId) -> bool;
-}
-
-/// A one-path connection keeps all three spaces inline, as RFC 9000 does
-impl NumberSpaces for [NumberSpace; 3] {
-	fn with_handshake(now: Instant) -> Self {
-		[NumberSpace::new(now), NumberSpace::new(now), NumberSpace::new(now)]
-	}
-
-	#[inline(always)]
-	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
-		Some(&self[space])
-	}
-
-	#[inline(always)]
-	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
-		let [initial, handshake, _] = self;
-		Some((initial, handshake))
-	}
-
-	#[inline(always)]
-	fn end_handshake(&mut self) {}
-
-	#[inline(always)]
-	fn has(&self, _: SpaceId) -> bool {
-		true
-	}
-}
-
-impl Index<SpaceId> for [NumberSpace; 3] {
-	type Output = NumberSpace;
-	fn index(&self, space: SpaceId) -> &NumberSpace {
-		&self.as_slice()[space as usize]
-	}
-}
-
-impl IndexMut<SpaceId> for [NumberSpace; 3] {
-	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
-		&mut self.as_mut_slice()[space as usize]
-	}
-}
-
-/// A many-path connection's path keeps its own 1-RTT space, and path 0 the handshake's too, boxed
-/// and freed once the handshake is confirmed
+/// A path's packet number spaces: its own 1-RTT space, and on path 0 the handshake's too, boxed
+/// and freed once both are discarded
 pub(crate) struct Spaces {
-	data: NumberSpace,
+	/// The 1-RTT space, kept for the path's life
+	pub(super) data: NumberSpace,
 	/// Initial and Handshake, which only path 0 has, and only until both are discarded
 	handshake: Option<Box<[NumberSpace; 2]>>,
 }
@@ -448,45 +438,61 @@ impl Spaces {
 		}
 	}
 
-	/// Path 0's, taken from a one-path connection's as it moves to the many-path route, with the
-	/// handshake's while their keys are still kept
-	pub(super) fn from_one(spaces: [NumberSpace; 3], handshake: bool) -> Self {
-		let [initial, handshake_space, data] = spaces;
-		Self {
-			data,
-			handshake: handshake.then(|| Box::new([initial, handshake_space])),
-		}
-	}
-}
-
-impl NumberSpaces for Spaces {
-	fn with_handshake(now: Instant) -> Self {
+	/// Path 0's at the start, with the handshake's spaces
+	pub(super) fn with_handshake(now: Instant) -> Self {
 		Self {
 			data: NumberSpace::new(now),
 			handshake: Some(Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
 		}
 	}
 
+	/// `space`, unless the path no longer has it
 	#[inline]
-	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+	pub(super) fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
 		match space {
 			SpaceId::Data => Some(&self.data),
 			_ => self.handshake.as_ref().map(|spaces| &spaces[space as usize]),
 		}
 	}
 
-	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
+	/// The Initial and Handshake spaces, while the path has them
+	#[inline]
+	pub(super) fn handshake(&self) -> Option<(&NumberSpace, &NumberSpace)> {
+		let [initial, handshake] = self.handshake.as_deref()?;
+		Some((initial, handshake))
+	}
+
+	/// [`Self::handshake`] to change
+	pub(super) fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
 		let [initial, handshake] = self.handshake.as_deref_mut()?;
 		Some((initial, handshake))
 	}
 
-	fn end_handshake(&mut self) {
+	/// Free the handshake's spaces, once both are discarded
+	pub(super) fn end_handshake(&mut self) {
 		self.handshake = None;
 	}
 
+	/// Whether the path has `space`
 	#[inline]
-	fn has(&self, space: SpaceId) -> bool {
+	pub(super) fn has(&self, space: SpaceId) -> bool {
 		space == SpaceId::Data || self.handshake.is_some()
+	}
+
+	/// Each space the path has, in `SpaceId` order
+	#[inline]
+	pub(super) fn held(&self) -> impl Iterator<Item = (SpaceId, &NumberSpace)> {
+		let (initial, handshake) = match self.handshake.as_deref() {
+			Some([initial, handshake]) => (Some(initial), Some(handshake)),
+			None => (None, None),
+		};
+		[
+			(SpaceId::Initial, initial),
+			(SpaceId::Handshake, handshake),
+			(SpaceId::Data, Some(&self.data)),
+		]
+		.into_iter()
+		.filter_map(|(id, space)| Some((id, space?)))
 	}
 }
 
@@ -594,6 +600,26 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
+	/// Nothing to send
+	pub(super) const fn new() -> Self {
+		Self {
+			max_data: false,
+			data_blocked: false,
+			max_stream_id: [false; 2],
+			streams_blocked: [false; 2],
+			reset_stream: Vec::new(),
+			stop_sending: Vec::new(),
+			max_stream_data: FxHashSet::with_hasher(FxBuildHasher),
+			stream_data_blocked: FxHashSet::with_hasher(FxBuildHasher),
+			crypto: VecDeque::new(),
+			new_cids: Vec::new(),
+			retire_cids: Vec::new(),
+			ack_frequency: false,
+			handshake_done: false,
+			new_tokens: Vec::new(),
+		}
+	}
+
 	/// Queue the retirement of the peer's `cids` on `path`, for a connection that keeps up to
 	/// `paths` paths, each with the peer's connection IDs
 	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>, paths: u64) -> Result<(), TransportError> {

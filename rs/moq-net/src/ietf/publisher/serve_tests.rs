@@ -4755,35 +4755,27 @@ async fn a_cached_standalone_fetch_yields_while_writing() {
 		group.finish().unwrap();
 		settle().await;
 
-		let done = std::rc::Rc::new(std::cell::Cell::new(false));
-		let saw_payload = std::rc::Rc::new(std::cell::Cell::new(false));
-		let sibling = kio::clock::sim::spawn({
-			let done = done.clone();
-			let saw_payload = saw_payload.clone();
-			let log = h.log.clone();
-			async move {
-				while !done.get() {
-					if log.writes.lock().unwrap().len() > 1024 {
-						saw_payload.set(true);
-					}
-					kio::clock::sim::yield_now().await;
-				}
-			}
-		});
-		let wire = standalone_fetch(
+		// A yield can reschedule the fetch itself. Observe Pending directly while
+		// the always-writable sink has received only part of the payload.
+		let mark = h.log.writes.lock().unwrap().len();
+		let mut fetch = std::pin::pin!(standalone_fetch(
 			&h,
 			Location { group: 0, object: 0 },
 			Location { group: 0, object: 256 },
 			GroupOrder::Ascending,
-		)
+		));
+		let mut yielded = false;
+		let wire = std::future::poll_fn(|cx| {
+			let result = fetch.as_mut().poll(cx);
+			if result.is_pending() {
+				let written = h.log.writes.lock().unwrap().len() - mark;
+				yielded |= (1024..256 * 1024).contains(&written);
+			}
+			result
+		})
 		.await;
-		done.set(true);
-		sibling.await.unwrap();
 		assert!(wire.len() > 256 * 1024);
-		assert!(
-			saw_payload.get(),
-			"{version}: writing the cached group starved its sibling"
-		);
+		assert!(yielded, "{version}: wrote the cached group without yielding");
 	}
 }
 

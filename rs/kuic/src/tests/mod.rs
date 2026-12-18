@@ -7124,6 +7124,47 @@ fn handshake_sequence() {
 	assert_eq!(handshake_progress(pair.client_conn_mut(ch)), (true, true, true));
 }
 
+/// A connection frees the handshake's spaces once the handshake is confirmed, on whichever route
+/// it runs, and a handshake packet arriving after that finds no keys and is dropped
+#[test]
+fn confirmed_handshake_frees_its_spaces() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.sent = Some(Vec::new());
+	let ch = pair.begin_connect(client_config());
+	assert!(pair.client_conn_mut(ch).holds_handshake_spaces());
+
+	// Keep the client's Initial and Handshake flights to deliver again once the server freed its
+	// spaces
+	let flights = |pair: &mut Pair| pair.sent.as_ref().unwrap().len();
+	pair.drive_client();
+	let client_initial = flights(&mut pair);
+	pair.drive_server();
+	let server_flight = flights(&mut pair);
+	pair.drive_client();
+	let client_handshake = flights(&mut pair);
+	let sent = pair.sent.take().unwrap();
+	let to_server = [&sent[..client_initial], &sent[server_flight..client_handshake]].concat();
+	assert!(client_initial > 0 && client_handshake > server_flight);
+
+	pair.drive();
+	let sh = pair.server.assert_accept();
+	pair.drive();
+	assert!(!pair.client_conn_mut(ch).holds_handshake_spaces());
+	assert!(!pair.server_conn_mut(sh).holds_handshake_spaces());
+
+	let now = pair.time;
+	pair.server
+		.inbound
+		.extend(to_server.iter().map(|d| (now, None, d[..].into())));
+	let pings = pair.server_conn_mut(sh).stats().frame_rx.ping;
+	pair.client_conn_mut(ch).ping();
+	pair.drive();
+	assert!(!pair.client_conn_mut(ch).is_closed());
+	assert!(!pair.server_conn_mut(sh).is_closed());
+	assert_eq!(pair.server_conn_mut(sh).stats().frame_rx.ping, pings + 1);
+}
+
 #[test]
 fn handshake_confirmation_no_resumption_shortcut() {
 	let _guard = subscribe();

@@ -1794,6 +1794,11 @@ impl Track {
 		self.state.as_ref()?.upgrade()
 	}
 
+	/// This account's process-unique number, which names its track in diagnostics.
+	pub(super) fn id(&self) -> u64 {
+		self.id.0
+	}
+
 	/// How much recent history the track keeps past pressure as a floor behind its live edge,
 	/// zero for none: the pool's for a track that entered on a local link, none for a copy.
 	pub(super) fn floor(&self) -> Duration {

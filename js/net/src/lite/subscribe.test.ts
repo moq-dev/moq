@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { ProtocolViolation } from "../error.ts";
 import { NO_MAX_DELAY } from "../internal.ts";
+import { GRACE, grace } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
 import type { Range } from "../track.ts";
-import { rangesOf, wireSpan } from "../window.ts";
+import { rangeBudget, rangesOf, wireSpan } from "../window.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
 import {
 	decodeSubscribeResponse,
@@ -884,6 +885,51 @@ test("a live start round-trips only on lite-07", async () => {
 	);
 });
 
+const maxAges: (number | null)[] = await Bun.file(
+	new URL("../../../../rs/moq-net/fixtures/live-max-age.json", import.meta.url),
+).json();
+
+test("lite-07 preserves finite max ages through forwarding and retuning", async () => {
+	const version = Version.DRAFT_07;
+	const placed = new Map([[1, 5n]]);
+	const sent = new LiveRanges(version, []);
+	const received = new LiveRanges(version, []);
+	for (const max of maxAges) {
+		const join = { start: { live: { min: Duration.ZERO, max: max === null ? null : Duration.millis(max) } } };
+		const model = rangesOf([join, join]);
+		const ranges = toWireRanges(model, placed);
+		expect(ranges).toEqual([
+			{ start: { live: { min: 0, max } } },
+			{ start: { joined: { absolute: 5n, frame: 0, max } } },
+		]);
+		const msg = new Subscribe({ id: 1n, broadcast: Path.from("room"), track: "video", priority: 0, ranges });
+		const got = await Subscribe.decode(new Reader(undefined, await encodeMessage(version, msg), version), version);
+		expect(requestedRanges(got)).toEqual(model);
+		expect(requestedPlaced(got)).toEqual(placed);
+
+		const edit = sent.edit(ranges);
+		const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add, retune: edit.retune });
+		const reader = new Reader(undefined, await encodeMessage(version, update), version);
+		received.apply(await SubscribeUpdate.decode(reader, version));
+		expect(received.entries()).toEqual([
+			[0n, ranges[0]],
+			[1n, ranges[1]],
+		]);
+	}
+});
+
+test("only unlimited drops a stale verdict and only zero or unlimited use default grace", () => {
+	for (const max of maxAges) {
+		const budget = rangeBudget({
+			start: { live: { min: Duration.ZERO, max: max === null ? null : Duration.millis(max) } },
+		});
+		expect(grace(Duration.millis(budget))).toEqual(max ? Duration.millis(max) : GRACE);
+		const verdict = givenUp(1n, 2n, { reason: "old", maxAge: budget }, 5, Version.DRAFT_07);
+		if (max === null) expect(verdict).toHaveProperty("drop");
+		else expect(verdict).toEqual({ old: new SubscribeOld({ start: 1n, end: 2n, maxAge: max }) });
+	}
+});
+
 // Subscriber Max Age is bare milliseconds before lite-07, so no limit goes out as the largest
 // value every peer reads and reads back as no limit. Lite-01/02 carry none, and lite-07 none
 // either, since each live start carries its own. Mirrors the Rust
@@ -894,13 +940,24 @@ test("max delay is carried only before lite-07", async () => {
 		(await encodeMessage(version, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] }))).slice(3);
 	expect(await field(Version.DRAFT_07, 250)).toEqual(await field(Version.DRAFT_07, null));
 
-	for (const version of [Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
-		for (const maxDelay of [null, 0, 250, Number.MAX_SAFE_INTEGER - 1]) {
+	for (const version of [
+		Version.DRAFT_01,
+		Version.DRAFT_02,
+		Version.DRAFT_03,
+		Version.DRAFT_04,
+		Version.DRAFT_05,
+		Version.DRAFT_06,
+		Version.DRAFT_07,
+	]) {
+		for (const maxDelay of [...maxAges, 250]) {
+			const legacy = maxDelay === Number.MAX_SAFE_INTEGER ? null : maxDelay;
 			const expected = {
 				[Version.DRAFT_01]: null,
 				[Version.DRAFT_02]: null,
-				[Version.DRAFT_03]: maxDelay,
-				[Version.DRAFT_06]: maxDelay,
+				[Version.DRAFT_03]: legacy,
+				[Version.DRAFT_04]: legacy,
+				[Version.DRAFT_05]: legacy,
+				[Version.DRAFT_06]: legacy,
 				[Version.DRAFT_07]: null,
 			}[version];
 			const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, maxDelay };

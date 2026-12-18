@@ -6,7 +6,7 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PathFrames, SentPacket},
+	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket, Spaces},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
@@ -273,7 +273,7 @@ pub(super) struct Path<R: Route> {
 	/// The 4-tuple before a migration and the CID it used, boxed since most paths never migrate
 	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
 	/// Its packet number spaces; only path 0 uses the Initial and Handshake ones
-	pub(super) spaces: R::Spaces,
+	pub(super) spaces: Spaces,
 	/// Which of its 1-RTT packet numbers to skip
 	pub(super) packet_number_filter: PacketNumberFilter,
 	pub(super) timers: PathTimerTable,
@@ -412,7 +412,7 @@ impl PathState for () {
 impl<R: Route> Path<R> {
 	pub(super) fn new(
 		data: PathData,
-		spaces: R::Spaces,
+		spaces: Spaces,
 		packet_number_filter: PacketNumberFilter,
 		route: R::PathState,
 	) -> Self {
@@ -450,7 +450,7 @@ impl<R: Route> Path<R> {
 	/// on such a path, so an idle one is passed over, as a backup is between its keep-alive probes
 	#[inline]
 	pub(super) fn owes_own_frames(&self) -> bool {
-		let numbers = &self.spaces[SpaceId::Data];
+		let numbers = &self.spaces.data;
 		self.keep_alive_probe
 			|| numbers.loss_probes > 0
 			|| numbers.ping_pending

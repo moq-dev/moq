@@ -4533,21 +4533,27 @@ mod tests {
 		}
 
 		/// [`sized`](Self::sized), declaring a GROUP_END at `end_ms` when given.
-		fn sized_until(&mut self, pts_ms: u64, (width, height): (u16, u16), end_ms: Option<u64>) {
+		fn sized_until(&mut self, pts_ms: u64, size: (u16, u16), end_ms: Option<u64>) {
+			let group = self.sized_open(pts_ms, size);
+			match end_ms {
+				Some(end) => group.finish_at(end).unwrap(),
+				None => group.finish().unwrap(),
+			};
+		}
+
+		/// Start the group at `pts_ms` with a single keyframe declaring a `width`x`height` picture
+		/// in band, leaving it open.
+		fn sized_open(&mut self, pts_ms: u64, (width, height): (u16, u16)) -> moq_net::group::Producer {
 			let mut payload = KEYFRAME.to_vec();
 			payload[6..8].copy_from_slice(&width.to_le_bytes());
 			payload[8..10].copy_from_slice(&height.to_le_bytes());
-			let group = create_with(
+			create_with(
 				&self.track,
 				hang::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(pts_ms * 1_000).unwrap(),
 					payload: payload.into(),
 				},
-			);
-			match end_ms {
-				Some(end) => group.finish_at(end).unwrap(),
-				None => group.finish().unwrap(),
-			};
+			)
 		}
 
 		/// Write the `index`th GOP at `2 * index` seconds: one GOP per grid line.
@@ -5825,46 +5831,120 @@ mod tests {
 
 	// The catalog and the media are separate tracks, so a resize's first group can reach the
 	// retiring identity before the catalog update declaring it. Its keyframe's size says it is the
-	// replacement's, so it is listed under the new init rather than muxed under the old.
+	// replacement's, so it is listed under the new init rather than muxed under the old, whenever
+	// its GROUP_END arrives: never, before the catalog update, or after it. On a line the
+	// predecessor lists the segments before it; mid-segment it lists its part of the segment,
+	// ending where the resize's first group starts.
 	//
 	// Its GROUP_END reaching the next line doesn't list it under the old init first either.
 	#[tokio::test(start_paused = true)]
-	async fn a_resizes_first_group_ahead_of_the_catalog_is_the_replacements() {
-		for end in [None, Some(8_000)] {
-			resize_ahead_of_the_catalog(end).await;
+	async fn a_resize_ahead_of_the_catalog_hands_over_in_every_order() {
+		for mid in [false, true] {
+			for end in [End::Never, End::BeforeCatalog, End::AfterCatalog] {
+				resize_ahead_of_the_catalog(mid, end).await;
+			}
 		}
 	}
 
-	async fn resize_ahead_of_the_catalog(end: Option<u64>) {
+	/// When a resize's first group declares its GROUP_END, relative to the catalog update.
+	#[derive(Clone, Copy, Debug)]
+	enum End {
+		Never,
+		BeforeCatalog,
+		AfterCatalog,
+	}
+
+	async fn resize_ahead_of_the_catalog(mid: bool, end: End) {
+		let case = format!("mid {mid}, GROUP_END {end:?}");
 		let mut test = Groups::with(&["video0"], &[]);
 		let mut media = test.publish("video0");
-		for sequence in 0..3 {
-			media.gop(sequence);
-		}
-		test.listed("video0", 1).await;
+		// On a line, group 3 opens segment 3. Mid-segment, four groups to a two-second slot: 0-3
+		// are segment 0, 4 and 5 open segment 1, and the resize at 3s joins it.
+		let (resize, group_end, segment) = match mid {
+			false => {
+				for sequence in 0..3 {
+					media.gop(sequence);
+				}
+				test.listed("video0", 1).await;
+				(6_000, 8_000, 3)
+			}
+			true => {
+				for sequence in 0..6 {
+					media.at(sequence * 500);
+				}
+				test.listed("video0", 0).await;
+				(3_000, 3_500, 1)
+			}
+		};
 		let old = test.rendition("video0");
-		// Group 3 opens segment 3 at 640x480 before the catalog says so.
-		media.sized_until(6_000, (640, 480), end);
+		let group = media.sized_open(resize, (640, 480));
+		let group = match end {
+			End::Never => {
+				group.finish().unwrap();
+				None
+			}
+			End::BeforeCatalog => {
+				group.finish_at(group_end).unwrap();
+				None
+			}
+			End::AfterCatalog => Some(group),
+		};
 		kio::clock::sleep(Duration::from_millis(100)).await;
-		assert_eq!(numbers(&old.snapshot()), [0, 1, 2]);
+		assert!(
+			numbers(&old.snapshot()).iter().all(|listed| *listed < segment),
+			"{case}: the resize's segment isn't listed ahead of the catalog"
+		);
 		let config = test.catalog.video.renditions.get_mut("video0").unwrap();
 		config.coded_width = Some(640);
 		config.coded_height = Some(480);
 		test.sync();
 		let new = test.rendition("video0");
+		if let Some(group) = group {
+			kio::clock::sleep(Duration::from_millis(100)).await;
+			group.finish_at(group_end).unwrap();
+		}
 		kio::clock::sleep(Duration::from_millis(100)).await;
-		media.sized(8_000, (640, 480));
-		media.sized(10_000, (640, 480));
-		let snapshot = test.listed("video0", 4).await;
-		assert_eq!(numbers(&snapshot), [0, 1, 2, 3, 4]);
-		let tags: Vec<_> = snapshot.segments.iter().map(|s| s.tag.as_str()).collect();
-		assert_eq!(
-			tags,
-			[old.tag(), old.tag(), old.tag(), new.tag(), new.tag()],
-			"GROUP_END {end:?}"
+		let next = match mid {
+			false => vec![8_000, 10_000],
+			true => (7..13).map(|sequence| sequence * 500).collect(),
+		};
+		for pts in next {
+			media.sized(pts, (640, 480));
+		}
+		let tags = |snapshot: &playlist::Snapshot| -> Vec<String> {
+			snapshot.segments.iter().map(|s| s.tag.clone()).collect()
+		};
+		match mid {
+			false => {
+				let snapshot = test.listed("video0", 4).await;
+				assert_eq!(numbers(&snapshot), [0, 1, 2, 3, 4], "{case}");
+				assert_eq!(
+					tags(&snapshot),
+					[old.tag(), old.tag(), old.tag(), new.tag(), new.tag()],
+					"{case}"
+				);
+				let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
+				assert_eq!(breaks, [false, false, false, true, false], "{case}");
+			}
+			true => {
+				let snapshot = test.listed("video0", 2).await;
+				assert_eq!(numbers(&snapshot), [0, 1, 2], "{case}");
+				let cut = segments::cut(old.tag(), Some(2_500), Duration::from_secs(3));
+				assert_eq!(tags(&snapshot), [old.tag(), cut.as_str(), new.tag()], "{case}");
+				let durations: Vec<_> = snapshot.segments.iter().map(|s| s.duration.as_millis()).collect();
+				assert_eq!(
+					durations,
+					[2_000, 1_000, 2_000],
+					"{case}: the predecessor's part ends at the group at 3s"
+				);
+			}
+		}
+		assert!(
+			old.rows()
+				.iter()
+				.all(|row| row.groups.starts().all(|start| start < resize)),
+			"{case}: the predecessor holds no resized group"
 		);
-		let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
-		assert_eq!(breaks, [false, false, false, true, false]);
 	}
 
 	// A final group off the grid that resizes in band still ends its content where its GROUP_END
@@ -5886,41 +5966,6 @@ mod tests {
 			rendition.rows().last().and_then(|row| row.content),
 			Some(Duration::from_millis(7_000)),
 			"its content stops at the declared end"
-		);
-	}
-
-	// Mid-segment, the retiring identity lists its part of the segment, ending where the resize's
-	// first group starts, even though it read that group before the catalog update.
-	#[tokio::test(start_paused = true)]
-	async fn a_resize_ahead_of_the_catalog_mid_segment_ends_the_predecessors_part() {
-		let mut test = Groups::with(&["video0"], &[]);
-		let mut media = test.publish("video0");
-		// Four groups to a two-second slot: 0-3 are segment 0, and 4 and 5 open segment 1.
-		for sequence in 0..6 {
-			media.at(sequence * 500);
-		}
-		test.listed("video0", 0).await;
-		let old = test.rendition("video0");
-		media.sized(3_000, (640, 480));
-		kio::clock::sleep(Duration::from_millis(100)).await;
-		let config = test.catalog.video.renditions.get_mut("video0").unwrap();
-		config.coded_width = Some(640);
-		config.coded_height = Some(480);
-		test.sync();
-		let new = test.rendition("video0");
-		for sequence in 7..13 {
-			media.sized(sequence * 500, (640, 480));
-		}
-		let snapshot = test.listed("video0", 2).await;
-		assert_eq!(numbers(&snapshot), [0, 1, 2]);
-		let tags: Vec<_> = snapshot.segments.iter().map(|s| s.tag.as_str()).collect();
-		let cut = segments::cut(old.tag(), Some(2_500), Duration::from_secs(3));
-		assert_eq!(tags, [old.tag(), &cut, new.tag()]);
-		let durations: Vec<_> = snapshot.segments.iter().map(|s| s.duration.as_millis()).collect();
-		assert_eq!(
-			durations,
-			[2_000, 1_000, 2_000],
-			"the predecessor's part ends at the group at 3s"
 		);
 	}
 

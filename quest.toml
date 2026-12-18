@@ -66,6 +66,7 @@ inputs = [
     "test/lib/",
     "test/max-age/",
     "test/mesh-replay/",
+    "test/mixed-cache/",
     "test/native-play/",
     "test/portrait/",
     "test/quic-interop/",
@@ -121,6 +122,7 @@ inputs = [
     "test/lib/",
     "test/max-age/",
     "test/mesh-replay/",
+    "test/mixed-cache/",
     "test/native-play/",
     "test/portrait/",
     "test/quic-interop/",
@@ -228,7 +230,8 @@ run = "sh/ls-files.sh '*.md' '*.markdown' | xargs -0 -r rumdl check --quiet --"
 # Any file can be a script, which shfmt finds by shebang, so every file is an input.
 [tests.shell]
 tier = "pr"
-run = "sh/shell.sh check"
+# A cached pass must always cover formatting, even when populated by just check.
+run = "CI_STRICT=1 sh/shell.sh check"
 
 [tests.toml]
 tier = "pr"

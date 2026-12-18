@@ -20,10 +20,6 @@ counters.
 - Mirror it in `js/stats/src/frame.ts` and `rs/moq-stats/src/aggregate.rs` (max, like
   the other peaks), keeping older frames readable through a serde default.
 
-## Waiting
-
-- Maintainer: add a `tracks_peak` field to the public stats `Presence` schema (Rust,
-  JS stats frame, moq-stats aggregate) so the new `tracks` cap has headroom telemetry?
-  - Add `tracks_peak` (Recommended) - one additive field, the same shape as the two
-    existing peaks, and the only way to size `tracks` from data
-  - Drop it - operators size `tracks` blind or from listing resets
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ add the additive `tracks_peak`
+field to the public stats `Presence` schema across Rust, JS stats frame, and
+`moq-stats` aggregate (rejected: dropping it).

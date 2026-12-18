@@ -34,6 +34,7 @@ pub(crate) type Key = (Kind, String);
 /// `EXT-X-PROGRAM-DATE-TIME`. Kept by name, so a reconfigured rendition's replacement never
 /// lists a lower sequence than its predecessor.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
 struct Discontinuities {
 	/// Each live rendition's newest sequence.
 	renditions: BTreeMap<Key, u64>,
@@ -58,6 +59,12 @@ impl Discontinuities {
 		for sequence in self.renditions.values_mut() {
 			*sequence += 1;
 		}
+	}
+
+	/// Forget the renditions not in `live`, the keys some rendition still alive carries. A
+	/// replacement shares its predecessor's key, so its count survives.
+	fn retain(&mut self, live: &BTreeSet<Key>) {
+		self.renditions.retain(|key, _| live.contains(key));
 	}
 }
 
@@ -708,8 +715,7 @@ impl Producer {
 				rendition
 			})
 			.collect();
-		// Pruned here, so a catalog that keeps replacing renditions holds only the live ones. A
-		// replacement shares its predecessor's name, so its count survives.
+		// Pruned here, so a catalog that keeps replacing renditions holds only the live ones.
 		feed.targets.retain(|target| target.strong_count() > 0);
 		let live: BTreeSet<Key> = feed
 			.targets
@@ -717,7 +723,7 @@ impl Producer {
 			.filter_map(Weak::upgrade)
 			.map(|rendition| (rendition.kind, rendition.name.clone()))
 			.collect();
-		feed.discontinuities.renditions.retain(|key, _| live.contains(key));
+		feed.discontinuities.retain(&live);
 		let failed = feed.failed.is_some();
 		// Started once the feed's lock is released: a watcher holds its claim while it stamps
 		// the feed, so starting one under the feed's lock would take the two in both orders.
@@ -1001,6 +1007,9 @@ fn next_event(current: &BTreeMap<Key, Arc<Rendition>>, seen: &BTreeMap<Key, Arc<
 	}
 	Poll::Pending
 }
+
+#[cfg(test)]
+mod model;
 
 #[cfg(test)]
 mod tests {

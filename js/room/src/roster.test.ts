@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import * as Net from "@moq/net";
 import { Signal } from "@moq/signals";
+import { wireOf } from "../../net/src/wire.ts";
 import { defined } from "./defined.test-util.ts";
 import { Roster } from "./roster.ts";
 
@@ -44,7 +45,7 @@ test("roster keeps the first live alias per kind without opening players", async
 	}
 });
 
-test("roster discovers the same identity afresh after reconnect", async () => {
+test("roster discovers the same identity afresh on a replaced origin", async () => {
 	const before = new Net.Origin.Producer();
 	const after = new Net.Origin.Producer();
 	const origin = new Signal<Net.Origin.Reader | undefined>(before.consume());
@@ -66,5 +67,37 @@ test("roster discovers the same identity afresh after reconnect", async () => {
 		roster.close();
 		before.close();
 		after.close();
+	}
+});
+
+test("unsynced, a participant live before stays until sync while one discovered since leaves at once", async () => {
+	const relay = new Net.Origin.Producer();
+	const roster = new Roster({ origin: relay.consume(), prefix });
+	const { participants } = roster.out;
+	const eve = Net.Path.from("eve");
+	let release: (() => void) | undefined;
+	try {
+		const route = relay.route(camera);
+		const paths = defined((await participants.changed()).get(bob));
+
+		// The connection drops: as `Reload` does, an offline hold takes the listing's sync back
+		// before the lost session retracts bob.
+		release = wireOf(relay).snapshot(Net.Path.empty(), "offline");
+		route.close();
+		// Eve shows up and leaves again before the new initial set lands.
+		const visit = relay.route(Net.Path.from("room/eve/camera"));
+		expect((await participants.changed()).has(eve)).toBe(true);
+		visit.close();
+		expect((await participants.changed()).has(eve)).toBe(false);
+		expect(participants.peek().get(bob)).toBe(paths);
+		expect(paths.camera.peek()).toBe(camera);
+
+		// The new initial set never confirms bob.
+		release();
+		expect((await participants.changed()).size).toBe(0);
+	} finally {
+		release?.();
+		roster.close();
+		relay.close();
 	}
 });

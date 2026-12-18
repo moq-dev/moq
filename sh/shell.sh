@@ -6,6 +6,19 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+# Nix reports the bare version, upstream releases prefix it with v.
+pinned=3.14.1
+version=$(shfmt --version)
+format=true
+if [[ "${version#v}" != "$pinned" ]]; then
+    if [[ -n "${CI_STRICT:-}" ]]; then
+        echo "shfmt: expected $pinned, found $version" >&2
+        exit 1
+    fi
+    echo "shfmt: expected $pinned, found $version, skipping formatting" >&2
+    format=false
+fi
+
 action=${1:-}
 list=
 case "${2:-}" in
@@ -40,7 +53,9 @@ wait "$!"
 
 case "$action" in
     check)
-        printf '%s\0' "${scripts[@]}" | "${batch[@]}" shfmt --diff --
+        if "$format"; then
+            printf '%s\0' "${scripts[@]}" | "${batch[@]}" shfmt --diff --
+        fi
         # Without `-x`, shellcheck follows a `source` only to a file in the same invocation,
         # so a script sourcing one from another batch would fail with SC1091.
         cpus=$(getconf _NPROCESSORS_ONLN)
@@ -48,7 +63,9 @@ case "$action" in
         printf '%s\0' "${scripts[@]}" | "${batch[@]}" -n 16 -P "$cpus" shellcheck -x --
         ;;
     fix)
-        printf '%s\0' "${scripts[@]}" | "${batch[@]}" shfmt --write --
+        if "$format"; then
+            printf '%s\0' "${scripts[@]}" | "${batch[@]}" shfmt --write --
+        fi
         ;;
     *)
         echo "usage: sh/shell.sh check|fix [--files=LIST]" >&2

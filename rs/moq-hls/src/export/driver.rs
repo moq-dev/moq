@@ -142,6 +142,9 @@ impl kio::Task for Job {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 

@@ -10,7 +10,6 @@ use super::{
 	Conn,
 	multipath::{ManyPath, ManyState},
 	paths::{PathMap, PathState},
-	spaces::{NumberSpace, NumberSpaces, Spaces},
 	timer::Timer,
 };
 use crate::{
@@ -27,8 +26,6 @@ pub(crate) trait Route: Sized + 'static {
 	type Path: Copy + Eq + Ord + Default + fmt::Debug + fmt::Display;
 	/// One value per path the route can hold
 	type Paths<T>: Paths<Self::Path, T>;
-	/// How a path keeps its packet number spaces
-	type Spaces: NumberSpaces;
 	/// What only this route keeps for each path
 	type PathState: PathState;
 	/// What only this route keeps for the whole connection
@@ -117,7 +114,6 @@ pub(crate) struct One;
 impl Route for One {
 	type Path = OnlyPath;
 	type Paths<T> = OnePath<T>;
-	type Spaces = [NumberSpace; 3];
 	type PathState = ();
 	type State = OneState;
 	const ZERO: OnlyPath = OnlyPath;
@@ -204,7 +200,6 @@ pub(crate) struct Many;
 impl Route for Many {
 	type Path = PathId;
 	type Paths<T> = PathMap<T>;
-	type Spaces = Spaces;
 	type PathState = ManyPath;
 	type State = ManyState;
 	const ZERO: PathId = PathId::ZERO;

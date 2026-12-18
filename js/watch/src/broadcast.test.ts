@@ -11,7 +11,8 @@ import { hooks } from "../../net/src/internal.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import { subscribeMedia } from "./media.ts";
+import { subscribeDvr, subscribeMedia } from "./media.ts";
+import { Sync } from "./sync.ts";
 import { Source as VideoSource } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
@@ -1494,3 +1495,60 @@ it("keeps the direct catalog open across delivery failures and rejected renditio
 		root.close();
 	}
 });
+
+for (const refusal of ["info", "subscription", "transient"]) {
+	it(`handles direct DVR ${refusal} failures`, async () => {
+		const root = new Moq.Broadcast.Producer();
+		const timed = { timescale: Moq.Time.Timescale.MILLI };
+		const source = new Broadcast({
+			direct: { status: new Signal("connected" as const), consumeBroadcast: () => root.consume() },
+			name: Path.from("room/main.hang"),
+			catalogFormat: "manual",
+			catalog: { video: { renditions: { active: video("vp8"), other: video("vp8") } } },
+		});
+		const sync = new Sync({ mode: "dvr" });
+		const effect = new Effect();
+		try {
+			await waitFor(source.out.status, (value) => value === "live");
+			const read = (track: string, owner = effect) =>
+				subscribeDvr(owner, sync, { broadcast: defined(source.out.active.peek()), track, priority: 0 });
+			if (refusal === "transient") {
+				const cancelled = new Effect();
+				const pending = read("other", cancelled);
+				cancelled.close();
+				await expect(pending).rejects.toBeInstanceOf(Error);
+				const active = defined(root.createTrack("active", timed));
+				const { sub } = await read("active");
+				hooks.abortTrack(active, new Moq.Errors.Stream(Moq.StreamCode.Internal));
+				await sub.closed;
+				await yieldNow();
+				expect(videoRenditions(source)).toEqual(["active", "other"]);
+				expect(source.out.error.peek()).toBeUndefined();
+				return;
+			}
+
+			const refuse = async (track: string) => {
+				if (refusal === "info") {
+					await expect(read(track)).rejects.toBeInstanceOf(Moq.Errors.Stream);
+				} else {
+					const media = defined(root.createTrack(track, timed));
+					const { sub } = await read(track);
+					hooks.abortTrack(media, new Moq.Errors.Stream(Moq.StreamCode.NotFound));
+					await sub.closed;
+				}
+				await yieldNow();
+			};
+			await refuse("other");
+			expect(videoRenditions(source)).toEqual(["active"]);
+			expect(source.out.status.peek()).toBe("live");
+			await refuse("active");
+			expect(source.out.status.peek()).toBe("error");
+			expect(source.out.error.peek()).toBeInstanceOf(Moq.Errors.Stream);
+		} finally {
+			effect.close();
+			sync.close();
+			source.close();
+			root.close();
+		}
+	});
+}

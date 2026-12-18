@@ -459,7 +459,7 @@ counts samples per thread; its `sampled_cores` should track the host sampler's
 relay CPU, which shows the capture saw the whole process. A capture without
 resolved MoQ frames is refused.
 
-Both perf modes sample in kernel context, and per-thread ring buffers exceed
+The lock and CPU modes sample in kernel context, and per-thread ring buffers exceed
 the unprivileged locked-memory limit, so the recipe refuses before building
 until `perf_event_paranoid` is -1. A recording that still drops events is
 refused rather than reported.
@@ -468,8 +468,7 @@ refused rather than reported.
 sudo sysctl -w kernel.perf_event_paranoid=-1
 ```
 
-The maintainer's 24-core `desktop` workstation is the profiling host: it
-keeps `kernel.perf_event_paranoid=-1`. Profile there only while it is quiet,
+Profile on the maintainer's 24-core `desktop` workstation only while it is quiet,
 with no other agents running and load near zero, since other work on the
 host shows up as lock waits and CPU the relay did not cause.
 
@@ -492,7 +491,10 @@ BENCH_RELAY_CPUS=4-7 BENCH_GENERATOR_CPUS=0-3 BENCH_GENERATOR=21d6da9fc1 \
 Choose disjoint allowed CPU sets, with at least one relay CPU per worker.
 Hybrid CPUs require performance cores, and count their `cpu_core` events.
 The relay and generator keep these affinities for every revision. Instructions
-mode runs alone.
+mode runs alone. It accepts `perf_event_paranoid=1` or lower and probes the
+requested counters and recording buffers before building. Each CPU gets up
+to 64 data pages plus a metadata page within the host's perf and locked
+memory budgets.
 
 Each base builds into its own target under `target/bench/revisions/<sha>`,
 from a detached worktree at `.tmp/bench-revisions/<sha>` that later runs keep
@@ -538,7 +540,15 @@ kernel instructions, stay out of the counts. `instructions.folded` weights each
 stack by that period; scale stacks to a frame by their share of samples.
 `perf.data`, raw `stat.json`, `perf.log`, thread names, CPU sets, and delivery
 reports remain with the evidence. Both counters and samples cover only the
-relay.
+relay. The default report skips inline expansion to keep worker sweeps fast.
+To expand inline frames later, run this from the repository root with
+`cell` set to the workload directory containing `load.jsonl`. Keep the
+profiled binary available for symbol lookup. This rewrites the folded stacks
+and report and preserves the raw recording.
+
+```bash
+nix develop --command python3 bench/instructions.py report "$cell/instructions" "$cell/load.jsonl" --inline
+```
 
 Compare equivalent delivery and loss. Instructions reduce frequency noise, but
 not batching: a relay contending with other host work handles more frames per

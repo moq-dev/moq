@@ -7,7 +7,7 @@ import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { NativeSession } from "./ietf/session.ts";
 import { Subscribe as IetfSubscribe } from "./ietf/subscribe.ts";
 import { ALPN, Version as Ietf } from "./ietf/version.ts";
-import { hooks, NO_MAX_DELAY } from "./internal.ts";
+import { hooks } from "./internal.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { decodeSubscribeResponse, Subscribe as LiteSubscribe } from "./lite/subscribe.ts";
 import { ALPN_05, ALPN_07, Version as Lite } from "./lite/version.ts";
@@ -90,7 +90,7 @@ for (const protocol of protocols) {
 						// Lite-07 carries the budget on a live join reaching back to the oldest group, and
 						// earlier lite one subscription-wide max age.
 						...(protocol.version === Lite.DRAFT_07
-							? { ranges: [{ start: { live: { min: NO_MAX_DELAY, max: budget } } }] }
+							? { ranges: [{ start: { live: { min: Number.MAX_SAFE_INTEGER, max: budget } } }] }
 							: { maxDelay: budget }),
 					}),
 					server,

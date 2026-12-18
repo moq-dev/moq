@@ -220,8 +220,7 @@ fn reset_drops_queued_messages() {
 	));
 }
 
-/// A reset at an offset still delivers the bytes before it, and fails the reader, or a
-/// wait for the reset, only once they were read. A stop drops them.
+/// A reliable reset leaves its prefix readable even after the reset is observed. A stop drops it.
 #[test]
 fn reset_at_delivers_the_prefix() {
 	let (a, b) = pair(buffer(64));
@@ -331,10 +330,37 @@ fn a_finish_is_acknowledged_once_the_reader_takes_it() {
 }
 
 #[test]
-fn a_reset_skips_the_latency() {
+fn a_reliable_reset_does_not_postpone_its_prefix() {
 	kio::clock::sim::run(async {
 		let (a, b) = pair(Config {
 			latency: Duration::from_millis(10),
+			..Default::default()
+		});
+		let (mut send, mut recv) = uni(&a, &b);
+		let start = kio::clock::now();
+		ready(write(&mut send, &Bytes::from_static(b"head-body"))).unwrap();
+		kio::clock::sleep(Duration::from_millis(5)).await;
+		send.reset_at(&4, 7);
+
+		// Polling both deadlines together must park until the first arrival.
+		let count = Arc::new(Count::default());
+		let waiter = kio::Waiter::new(Waker::from(count.clone()));
+		assert!(poll::Chunks::poll_read_chunk(recv.get_mut(), &waiter, usize::MAX).is_pending());
+		assert!(recv.poll_reset(&waiter).is_pending());
+		assert_eq!(count.0.load(Ordering::Relaxed), 0);
+		assert_eq!(landed(&mut recv).await.unwrap(), "head");
+		assert_eq!(start.elapsed(), Duration::from_millis(10));
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(7)));
+		assert_eq!(start.elapsed(), Duration::from_millis(15));
+	});
+}
+
+#[test]
+fn a_reset_delays_delivery_and_credit() {
+	kio::clock::sim::run(async {
+		let (a, b) = pair(Config {
+			latency: Duration::from_millis(10),
+			max_concurrent_uni_streams: Some(1),
 			..Default::default()
 		});
 		let (mut send, mut recv) = uni(&a, &b);
@@ -345,11 +371,18 @@ fn a_reset_skips_the_latency() {
 		let count = Arc::new(Count::default());
 		let waiter = kio::Waiter::new(Waker::from(count.clone()));
 		assert!(poll::Chunks::poll_read_chunk(recv.get_mut(), &waiter, usize::MAX).is_pending());
+		kio::clock::sleep(Duration::from_millis(5)).await;
 		send.reset(2);
 		assert!(count.0.load(Ordering::Relaxed) > 0, "the reset did not wake the reader");
-		let read = poll::Chunks::poll_read_chunk(recv.get_mut(), &waiter, usize::MAX);
-		assert!(matches!(ready(read), Err(Error::Reset(2))));
-		assert_eq!(start.elapsed(), Duration::ZERO);
+		assert!(read(&mut recv, usize::MAX).is_pending());
+		assert!(recv.poll_reset(&noop()).is_pending());
+		assert!(a.poll_open_uni(&noop(), Default::default()).is_pending());
+		let reset = kio::wait(|waiter| recv.poll_reset(waiter)).await;
+		assert!(matches!(reset, Error::Reset(2)));
+		assert_eq!(start.elapsed(), Duration::from_millis(15));
+		assert!(a.poll_open_uni(&noop(), Default::default()).is_pending());
+		assert!(matches!(ready(read(&mut recv, usize::MAX)), Err(Error::Reset(2))));
+		assert!(ready(a.poll_open_uni(&noop(), Default::default())).is_ok());
 	});
 }
 

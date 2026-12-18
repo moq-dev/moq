@@ -503,7 +503,10 @@ impl Server {
 		};
 		// Boxed so the cold path's large state stays off the hot path, whose future every request
 		// builds and moves through each layer of its handler.
-		Box::pin(self.resolve(name, lingering)).await
+		// Prove Send here so HTTP handlers need not traverse the entire resolver.
+		let resolve: Pin<Box<dyn Future<Output = Result<Leased, Unserved>> + Send + '_>> =
+			Box::pin(self.resolve(name, lingering));
+		resolve.await
 	}
 
 	/// Resolve whatever serves `name` now and follow it, falling back to `lingering`, the ended

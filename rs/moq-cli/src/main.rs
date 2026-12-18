@@ -346,7 +346,10 @@ async fn drain(shutdown: Shutdown, signals: &mut Signals) {
 	tracing::info!(window = ?shutdown.observer.drain_timeout, "shutdown requested; draining sessions (signal again to exit immediately)");
 	tokio::select! {
 		() = signals.recv() => tracing::warn!("second shutdown signal; exiting immediately"),
-		_ = shutdown.observer.drained() => {},
+		drained = shutdown.observer.drained() => match drained.forced {
+			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
+			forced => tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting"),
+		},
 	}
 }
 

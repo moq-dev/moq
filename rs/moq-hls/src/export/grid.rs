@@ -122,6 +122,12 @@ impl Groups {
 		}
 	}
 
+	/// Each listed group's start, oldest first.
+	#[cfg(test)]
+	pub fn starts(&self) -> impl Iterator<Item = u64> + '_ {
+		self.starts.iter().copied()
+	}
+
 	/// The start of the group at `index`, oldest first, if listed.
 	pub fn get(&self, index: usize) -> Option<u64> {
 		self.starts.get(index).copied()
@@ -537,6 +543,9 @@ impl Grid {
 		});
 	}
 }
+
+#[cfg(test)]
+mod model;
 
 #[cfg(test)]
 mod test {

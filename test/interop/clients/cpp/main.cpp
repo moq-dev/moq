@@ -260,10 +260,9 @@ int publish(
     tone.join();
     ok(audio->finish(), "audio finish");
     ok(media->finish(), "video finish");
+    ok(catalog->finish(), "catalog finish");
     if (!finish_ack.empty()) {
-        // Finishing the catalog ends the content; the broadcast stays up for the late readers
-        // until the close takes it offline.
-        ok(catalog->finish(), "catalog finish");
+        // Keep the broadcast online for late readers.
         const auto linger = std::chrono::seconds(10);
         std::printf(
             "finish ready linger_us=%llu\n",

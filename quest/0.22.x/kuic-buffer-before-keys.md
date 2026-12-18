@@ -35,21 +35,14 @@ keys are buffered (`early_1rtt`).
 - Measure with `just bench-kuic count` since buffering sits on the per-packet
   receive path.
 
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ buffer pre-key packets and
+still trigger `recover_crypto_early` so a lost Initial recovers within one RTT
+(rejected: buffer without recovering).
+
 ## Hosts
 
 - linux - runs `just bench-kuic count`
 - x86_64 - `just bench-kuic count` compares against x86_64 baselines
-
-## Waiting
-
-- Maintainer: should a buffered packet still trigger `recover_crypto_early`,
-  which resends the ClientHello at most once per RTT so a lost Initial is
-  recovered before the PTO?
-  - Buffer and still recover (Recommended) - a lost Initial still recovers
-    within a round trip, and the resend is already rate-limited, at the cost of
-    one spurious ClientHello when the Initial was only reordered
-  - Buffer without recovering - no spurious resend when the packets were only
-    reordered, but a truly lost Initial waits for the PTO
 
 ## Closes
 

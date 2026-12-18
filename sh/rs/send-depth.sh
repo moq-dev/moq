@@ -44,3 +44,6 @@ cargo check --locked --target-dir "$target_dir" -p moq-net --no-default-features
 cargo check --locked --target-dir "$target_dir" -p moq-tokio --lib
 # The relay spawns cluster dials and accepted sessions, which nest the deepest futures.
 cargo check --locked --target-dir "$target_dir" -p moq-relay --lib
+# HLS spawns include followers with async alone and path followers with the default server.
+cargo check --locked --target-dir "$target_dir" -p moq-hls --lib --no-default-features --features async
+cargo check --locked --target-dir "$target_dir" -p moq-hls --lib

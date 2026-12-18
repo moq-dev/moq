@@ -386,9 +386,14 @@ impl Observer {
 				.map_or(0, |external| external.state.borrow().draining)
 	}
 
-	/// Resolve once the drain is over, logging how it ended: every admitted
-	/// connection has left, refusing any that arrives after that, or the deadline
-	/// passed and every established session it closed has reported its end.
+	/// Resolve once the drain is over and return the final [`Drained`] tally:
+	/// every admitted connection has left, refusing any that arrives after that,
+	/// or the deadline passed and every established session it closed has
+	/// reported its end.
+	///
+	/// Pure observation with no logging side effects; [`Relay::run`](crate::Relay::run)
+	/// logs the drain outcome once. Multiple observers may await this and receive
+	/// identical tallies.
 	///
 	/// Pending handshakes and admissions are cut at the deadline rather than waited
 	/// for, so they never hold this past it. Waits for [`Trigger::start`] first, and
@@ -413,18 +418,18 @@ impl Observer {
 			.expect("sender held");
 
 		let ended = wait_ended.max(state.last_left.unwrap_or(window.started));
-		let drained = Drained {
+		Drained {
 			forced: state.forced,
 			ending: state.ending,
 			elapsed: ended.saturating_duration_since(window.started),
-		};
-		match drained.forced {
-			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
-			forced => {
-				tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
-			}
 		}
-		drained
+	}
+
+	/// Count a session as draining until the returned guard drops, and as forced
+	/// if it is still open at `deadline`.
+	#[cfg(test)]
+	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
+		self.draining(deadline)
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced

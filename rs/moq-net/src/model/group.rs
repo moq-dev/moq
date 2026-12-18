@@ -5520,6 +5520,15 @@ impl Consumer {
 	/// bills them as the transport delivers them. See [`stats::Meter::delegate`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> stats::Meter {
+		// Which cache account each session is served from, which `test/mixed-cache` reads to
+		// tell a track's role and a joiner's first group.
+		tracing::debug!(
+			target: "moq_net::cache::serve",
+			track = self.cursor.cache.id(),
+			group = self.start,
+			frame = self.cursor.index,
+			"group served",
+		);
 		self.stats.delegate()
 	}
 
@@ -6295,7 +6304,35 @@ impl Consumer {
 		};
 		// A rider still skipping to its frame keeps what it has left to skip.
 		let skip = self.ride_mut().map_or(0, |ride| ride.skip);
-		match track::board(&track, self) {
+		let board = track::board(&track, self);
+		if tracing::enabled!(target: "moq_net::cache::board", tracing::Level::DEBUG) {
+			let frame = self.cursor.index;
+			let state = self.cursor.state.read();
+			// A joiner that read a kept warm head boards where it ends, since no reader starts
+			// mid-group: this is that warm-head start.
+			let warm = state.warm().len();
+			let evicted = state.outcome.evicted();
+			drop(state);
+			// Whether the copy that shed the frame was a flight, rather than a cached copy.
+			let aboard = self.ride_mut().is_some_and(|ride| ride.aboard);
+			tracing::debug!(
+				target: "moq_net::cache::board",
+				track = self.cursor.cache.id(),
+				group = self.start,
+				frame,
+				warm = warm > 0 && warm == frame,
+				aboard,
+				evicted,
+				outcome = match &board {
+					None => "none",
+					Some(track::Board::Ride(_, true)) => "flight",
+					Some(track::Board::Ride(_, false)) => "copy",
+					Some(track::Board::Wait(_)) => "wait",
+				},
+				"shed frame boarded",
+			);
+		}
+		match board {
 			None => return false,
 			Some(track::Board::Ride(copy, flight)) => {
 				self.adopt_copy(copy);

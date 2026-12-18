@@ -75,6 +75,7 @@ pub(crate) struct Producer {
 	state: kio::Producer<State>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct State {
 	/// Rows within the window, oldest first. Every row is a complete segment.
 	rows: VecDeque<Row>,
@@ -125,6 +126,7 @@ pub(crate) enum Opened {
 }
 
 /// Whether a window still lists new rows, and if not, why. Each later phase is final.
+#[cfg_attr(test, derive(Clone))]
 enum Phase {
 	/// Rows arrive as the media watcher reads them.
 	Live,
@@ -243,10 +245,81 @@ pub(crate) struct Window {
 	pub closed: bool,
 }
 
+/// Where a [`Consumer`] reads the window: its pure position, apart from fetching media.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Cursor {
+	/// The reset epoch it reads.
+	resets: u64,
+	/// The next append position; errors leave it unchanged.
+	next: u64,
+	/// The append position the window had reached when the cursor opened, until it first peeks or
+	/// yields any row. A row listed before it whose media the source no longer serves is skipped
+	/// rather than refused: a cursor opened mid-broadcast lists rows older than the source keeps,
+	/// and has omitted nothing by starting after them. Rows listed later are never skipped.
+	listed: Option<u64>,
+}
+
+impl Cursor {
+	/// A cursor at the oldest row in `state`'s window.
+	fn open(state: &State) -> Self {
+		Self {
+			resets: state.resets,
+			next: state.produced - state.rows.len() as u64,
+			listed: Some(state.produced),
+		}
+	}
+
+	/// The next row to emit, moving past expired gaps, but refusing a reset or any lost media.
+	fn row(&mut self, state: &State) -> Result<Next> {
+		let first = state.produced - state.rows.len() as u64;
+		if self.resets != state.resets || self.next < state.lost_before {
+			return Err(crate::Error::RecordingLagged);
+		}
+		if self.next < first {
+			let index = state.retained.partition_point(|(at, _)| *at < self.next);
+			if let Some((at, row)) = state.retained.get(index) {
+				self.next = *at;
+				return Ok(Next::Ready(row.clone()));
+			}
+		}
+		let at = self.next.max(first);
+		Ok(match state.rows.get((at - first) as usize) {
+			Some(row) => {
+				self.next = at;
+				Next::Ready(row.clone())
+			}
+			None if state.live() => Next::Pending,
+			None => Next::Done,
+		})
+	}
+
+	/// The row found was peeked or emitted, a gap included: no earlier listed row may be skipped
+	/// anymore, since skipping a later one would omit it.
+	fn read(&mut self) {
+		self.listed = None;
+	}
+
+	/// The row found was emitted, a gap or with its media, committing the cursor.
+	fn emit(&mut self) {
+		self.read();
+		self.next += 1;
+	}
+
+	/// The row found, segment `segment`, has no media the source still serves: move past it only
+	/// if it was already listed when the cursor opened and no row was peeked or emitted since.
+	fn skip(&mut self, segment: u64) -> Result<()> {
+		if self.listed.is_none_or(|listed| self.next >= listed) {
+			return Err(crate::Error::SegmentUnavailable { segment });
+		}
+		self.next += 1;
+		Ok(())
+	}
+}
+
 /// The next segment a [`Consumer`] should emit, resolved from the window.
 enum Next {
-	/// A segment is ready to fetch.
-	Ready(u64, Row),
+	/// A segment is ready to fetch, at the cursor's position.
+	Ready(Row),
 	/// No further segment will ever appear (the media track ended or failed).
 	Done,
 	/// Nothing new yet; wait for the next window change.
@@ -302,26 +375,6 @@ impl State {
 			.as_ref()
 			.is_some_and(|open| &*open.tag == tag && open.segment == segment);
 		open || matches!(self.opened(tag, segment), Some(Opened::Cut(_)))
-	}
-
-	/// Skip expired gaps, but refuse a reset or any lost media.
-	fn next_at(&self, position: (u64, u64)) -> Result<Next> {
-		let first = self.produced - self.rows.len() as u64;
-		if position.0 != self.resets || position.1 < self.lost_before {
-			return Err(crate::Error::RecordingLagged);
-		}
-		if position.1 < first {
-			let index = self.retained.partition_point(|(at, _)| *at < position.1);
-			if let Some((at, row)) = self.retained.get(index) {
-				return Ok(Next::Ready(*at, row.clone()));
-			}
-		}
-		let at = position.1.max(first);
-		Ok(match self.rows.get((at - first) as usize) {
-			Some(row) => Next::Ready(at, row.clone()),
-			None if self.live() => Next::Pending,
-			None => Next::Done,
-		})
 	}
 
 	fn live(&self) -> bool {
@@ -731,12 +784,11 @@ impl Producer {
 	/// served.
 	pub fn subscribe(&self, rendition: Arc<Rendition>) -> Consumer {
 		let consumer = self.state.consume();
-		let state = self.state.read();
+		let cursor = Cursor::open(&self.state.read());
 		Consumer {
 			state: consumer,
 			rendition,
-			position: (state.resets, state.produced - state.rows.len() as u64),
-			listed: Some(state.produced),
+			cursor,
 			// Yield after four misses: each opens a fresh subscription, and a long run of them must
 			// not hold the task.
 			skip_budget: kio::coop::Budget::new(3),
@@ -754,7 +806,7 @@ pub use moq_mux::container::fmp4::Part;
 /// Every reader of a segment shares one cut: whichever polls drives it, and each reads every part
 /// from the first.
 pub struct Parts {
-	cut: Arc<super::rendition::Cut>,
+	cut: Arc<super::rendition::SharedCut>,
 	/// The next part to read.
 	next: usize,
 	/// Whether the window listed the segment when the cursor opened.
@@ -763,7 +815,11 @@ pub struct Parts {
 }
 
 impl Parts {
-	pub(crate) fn new(cut: Arc<super::rendition::Cut>, listed: bool) -> Self {
+	fn cut(&self) -> &super::rendition::Cut {
+		self.cut.as_ref().borrow()
+	}
+
+	pub(crate) fn new(cut: Arc<super::rendition::SharedCut>, listed: bool) -> Self {
 		#[cfg(not(feature = "server"))]
 		let _ = listed;
 		Self {
@@ -776,7 +832,7 @@ impl Parts {
 
 	/// The identity whose segment this is.
 	pub(crate) fn owner(&self) -> &Arc<Rendition> {
-		self.cut.owner()
+		self.cut().owner()
 	}
 
 	/// Whether the window listed the segment when the cursor opened, so it will end whole unless
@@ -788,7 +844,7 @@ impl Parts {
 
 	/// The next part, or how the segment ended.
 	pub(crate) fn poll_cut(&mut self, waiter: &kio::Waiter) -> Poll<Result<Cutting>> {
-		let cutting = ready!(self.cut.poll_part(waiter, self.next))?;
+		let cutting = ready!(self.cut().poll_part(waiter, self.next))?;
 		if let Cutting::Part(_) = cutting {
 			self.next += 1;
 		}
@@ -803,7 +859,7 @@ impl Parts {
 			Cutting::Part(part) => Ok(Some(part)),
 			Cutting::Whole(_) => Ok(None),
 			Cutting::Unavailable => Err(crate::Error::SegmentUnavailable {
-				segment: self.cut.segment(),
+				segment: self.cut().segment(),
 			}),
 		})
 	}
@@ -811,7 +867,7 @@ impl Parts {
 	/// The rest of the segment, its parts back to back, once every part is cut, or `None` when no
 	/// more of it will be served. Every reader shares one copy of the segment.
 	pub(crate) fn poll_whole(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
-		self.cut.poll_whole(waiter, self.next)
+		self.cut().poll_whole(waiter, self.next)
 	}
 }
 
@@ -863,13 +919,7 @@ pub struct Segment {
 pub struct Consumer {
 	state: kio::Consumer<State>,
 	rendition: Arc<Rendition>,
-	/// The reset epoch and next append position; errors leave it unchanged.
-	position: (u64, u64),
-	/// The append position the window had reached when the cursor opened, until it first peeks or
-	/// yields any row. A row listed before it whose media the source no longer serves is skipped
-	/// rather than refused: a cursor opened mid-broadcast lists rows older than the source keeps,
-	/// and has omitted nothing by starting after them. Rows listed later are never skipped.
-	listed: Option<u64>,
+	cursor: Cursor,
 	/// Each skipped row starts a fresh fetch with its own group budget.
 	skip_budget: kio::coop::Budget,
 	feed: Option<Feed>,
@@ -1002,7 +1052,7 @@ impl Consumer {
 		};
 		// `next` yields this row, never skipping past it, and every row after it is one it would
 		// omit, a gap included.
-		self.listed = None;
+		self.cursor.read();
 		Poll::Ready(Ok(Some(Info {
 			segment: row.segment,
 			bytes,
@@ -1057,9 +1107,7 @@ impl Consumer {
 				None => ready!(self.poll_skip(waiter, row.segment))?,
 			}
 		};
-		// Any row yielded, a gap included, commits the cursor: skipping a later one would omit it.
-		self.listed = None;
-		self.position.1 += 1;
+		self.cursor.emit();
 		Poll::Ready(Ok(Some(Segment {
 			segment: row.segment,
 			media,
@@ -1070,11 +1118,10 @@ impl Consumer {
 	}
 
 	fn poll_skip(&mut self, waiter: &kio::Waiter, segment: u64) -> Poll<Result<()>> {
-		if self.listed.is_none_or(|listed| self.position.1 >= listed) {
-			return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment }));
-		}
 		// Advance before yielding so the next poll starts at the next row.
-		self.position.1 += 1;
+		if let Err(err) = self.cursor.skip(segment) {
+			return Poll::Ready(Err(err));
+		}
 		self.skip_budget.poll_yield(waiter).map(Ok)
 	}
 
@@ -1086,11 +1133,8 @@ impl Consumer {
 			return Poll::Ready(Err(err));
 		}
 		let found = match ready!(self.state.poll(waiter, |state| -> Poll<Result<Option<Row>>> {
-			match state.next_at(self.position)? {
-				Next::Ready(at, row) => {
-					self.position.1 = at;
-					Poll::Ready(Ok(Some(row)))
-				}
+			match self.cursor.row(state)? {
+				Next::Ready(row) => Poll::Ready(Ok(Some(row))),
 				Next::Done => Poll::Ready(Ok(None)),
 				Next::Pending => Poll::Pending,
 			}
@@ -1140,11 +1184,25 @@ impl Consumer {
 }
 
 #[cfg(test)]
+mod model;
+#[cfg(test)]
 mod test;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The next row for a cursor at `(resets, next)` that already read media, and where the
+	/// cursor ends up.
+	fn next_at(state: &State, (resets, next): (u64, u64)) -> Result<(u64, Next)> {
+		let mut cursor = Cursor {
+			resets,
+			next,
+			listed: None,
+		};
+		let next = cursor.row(state)?;
+		Ok((cursor.next, next))
+	}
 
 	fn row(segment: u64, group: u64, pts_ms: u64, duration_ms: u64) -> Row {
 		let pts = moq_net::Timestamp::from_millis(pts_ms).unwrap();
@@ -1352,22 +1410,22 @@ mod tests {
 		live.push(row(0, 0, 0, 2_000), window);
 		live.push(row(1, 1, 2_000, 2_000), window);
 
-		let Next::Ready(0, first) = live.state.read().next_at((0, 0)).unwrap() else {
+		let (0, Next::Ready(first)) = next_at(&live.state.read(), (0, 0)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(first.segment, 0);
 		let next = |segment| (0, segment);
-		let Next::Ready(1, second) = live.state.read().next_at(next(1)).unwrap() else {
+		let (1, Next::Ready(second)) = next_at(&live.state.read(), next(1)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(second.segment, 1);
 		assert!(
-			matches!(live.state.read().next_at(next(2)).unwrap(), Next::Pending),
+			matches!(next_at(&live.state.read(), next(2)).unwrap().1, Next::Pending),
 			"nothing further while live"
 		);
 
 		live.end();
-		assert!(matches!(live.state.read().next_at(next(2)).unwrap(), Next::Done));
+		assert!(matches!(next_at(&live.state.read(), next(2)).unwrap().1, Next::Done));
 	}
 
 	#[test]
@@ -1388,14 +1446,14 @@ mod tests {
 		}
 		live.push(row(resume, 1, resume * 2_000, 2_000), window);
 		assert_eq!(live.window().sequence, resume - 1);
-		assert!(matches!(live.state.read().next_at((0, 0)), Ok(Next::Ready(0, r)) if r.segment == 0));
+		assert!(matches!(next_at(&live.state.read(), (0, 0)), Ok((0, Next::Ready(r))) if r.segment == 0));
 		live.push(row(resume + 1, 2, (resume + 1) * 2_000, 2_000), window);
 		assert!(matches!(
-			live.state.read().next_at((0, 0)),
+			next_at(&live.state.read(), (0, 0)),
 			Err(crate::Error::RecordingLagged)
 		));
 		assert!(
-			matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(at, r)) if at == resume && r.segment == resume)
+			matches!(next_at(&live.state.read(), (0, 1)), Ok((at, Next::Ready(r))) if at == resume && r.segment == resume)
 		);
 	}
 
@@ -1409,24 +1467,24 @@ mod tests {
 		}
 		// One cursor consumed the evicted row, another has not read anything yet.
 		assert!(matches!(
-			live.state.read().next_at((0, 0)),
+			next_at(&live.state.read(), (0, 0)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(..))));
+		assert!(matches!(next_at(&live.state.read(), (0, 1)), Ok((_, Next::Ready(..)))));
 		live.push(row(8, 8, 16_000, 2_000), window);
 		assert!(matches!(
-			live.state.read().next_at((0, 1)),
+			next_at(&live.state.read(), (0, 1)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((0, 3)), Ok(Next::Ready(..))));
-		assert!(matches!(live.state.read().next_at((0, 4)), Ok(Next::Pending)));
+		assert!(matches!(next_at(&live.state.read(), (0, 3)), Ok((_, Next::Ready(..)))));
+		assert!(matches!(next_at(&live.state.read(), (0, 4)), Ok((_, Next::Pending))));
 		live.clear();
 		live.push(row(0, 0, 0, 2_000), window);
 		assert!(matches!(
-			live.state.read().next_at((0, 4)),
+			next_at(&live.state.read(), (0, 4)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((1, 4)), Ok(Next::Ready(..))));
+		assert!(matches!(next_at(&live.state.read(), (1, 4)), Ok((_, Next::Ready(..)))));
 	}
 
 	#[test]

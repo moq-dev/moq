@@ -40,7 +40,7 @@ use crate::{
 		node::{self, Change, Claim, Msg},
 		relay,
 	},
-	stats::{RouteClose, Withdrawal},
+	stats::{self, RouteClose, Withdrawal},
 	util::shrink,
 };
 
@@ -211,10 +211,16 @@ struct Parts {
 	size: lite::RequestSize,
 }
 
+/// The guard lives as long as the peer holds this Announce ID, across claim changes.
+struct Announced {
+	id: u64,
+	_guard: stats::Announce,
+}
+
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
 struct Sent {
 	id: u64,
-	claims: HashMap<node::Broadcast, u64>,
+	claims: HashMap<node::Broadcast, Announced>,
 }
 
 /// Answers the prefixes a lite-07 peer asks for.
@@ -270,7 +276,7 @@ pub(in crate::lite) struct Answer {
 	/// filtering, with the key that told it.
 	told: Claims<(Source, Claim)>,
 	/// The claims such a peer holds: their Announce ID, and what it was sent.
-	live: Claims<(u64, Claim)>,
+	live: Claims<(Announced, Claim)>,
 	/// What the permit and this handle let the peer be shown, relative to the root.
 	shown: crate::auth::Members,
 	/// The claims where what the peer is shown changed, brought in line with the grant once its
@@ -798,7 +804,7 @@ impl Answer {
 			// Both ends drop every claim the removed prefixes covered.
 			for key in self.live.within(&removed) {
 				let (announce, _) = self.live.remove(&key).expect("listed above");
-				self.encoder.end(announce);
+				self.encoder.end(announce.id);
 			}
 			for key in self.told.within(&removed) {
 				self.told.remove(&key);
@@ -806,7 +812,7 @@ impl Answer {
 			// A routing peer asked for the whole tree, and now for nothing.
 			for (_, sent) in self.routes.drain() {
 				for announce in sent.claims.into_values() {
-					self.encoder.end(announce);
+					self.encoder.end(announce.id);
 				}
 			}
 			shrink(&mut self.routes);
@@ -1094,7 +1100,7 @@ impl Answer {
 				};
 				shrink(&mut self.routes);
 				for announce in sent.claims.into_values() {
-					self.encoder.end(announce);
+					self.encoder.end(announce.id);
 				}
 				writer.buffer(&Wire::RouteEnd { id: sent.id })
 			}
@@ -1113,7 +1119,7 @@ impl Answer {
 			return Ok(());
 		};
 		for (broadcast, change) in changes {
-			match (sent.claims.get(&broadcast).copied(), change) {
+			match (sent.claims.get(&broadcast).map(|held| held.id), change) {
 				(Some(id), Change::Live(claim)) => writer.buffer(&Wire::Change { id, claim })?,
 				(None, Change::Live(claim)) => {
 					// A routing peer's handle is rooted at the origin's own root.
@@ -1125,7 +1131,11 @@ impl Answer {
 						claim,
 					})?;
 					let announce = announce.expect("lite-07 assigns announce ids");
-					sent.claims.insert(broadcast, announce);
+					let held = Announced {
+						id: announce,
+						_guard: self.origin.stats().egress(broadcast.0.clone()).announce(),
+					};
+					sent.claims.insert(broadcast, held);
 				}
 				(Some(id), change) => {
 					sent.claims.remove(&broadcast);
@@ -1234,7 +1244,7 @@ impl Answer {
 				claim.item.above = claim.item.above.min(depth);
 				claim
 			});
-		match (self.live.get(&key), wanted) {
+		match (self.live.map.get_mut(&key), wanted) {
 			(None, Some(claim)) => {
 				// The peer names every claim from the session's root.
 				let relative = (key.0.strip_prefix(self.origin.root())).expect("shown claims are under the root");
@@ -1246,21 +1256,26 @@ impl Answer {
 					claim: claim.clone(),
 				})?;
 				let announce = announce.expect("lite-07 assigns announce ids");
-				self.live.insert(key, (announce, claim));
+				let held = Announced {
+					id: announce,
+					_guard: self.origin.stats().egress(key.0.clone()).announce(),
+				};
+				self.live.insert(key, (held, claim));
 				self.announced = true;
 			}
 			(Some((announce, held)), Some(claim)) => {
-				let id = *announce;
+				let id = announce.id;
 				if *held != claim {
 					writer.buffer(&Wire::Change {
 						id,
 						claim: claim.clone(),
 					})?;
-					self.live.insert(key, (id, claim));
+					*held = claim;
 				}
 			}
 			(Some(_), None) => {
-				let (id, _) = self.live.remove(&key).expect("matched above");
+				let (announce, _) = self.live.remove(&key).expect("matched above");
+				let id = announce.id;
 				// Still told, it left because the answer no longer shows it, as when a change
 				// queued before a grant change is judged by the new grant: its publisher never
 				// ended it.

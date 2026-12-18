@@ -872,6 +872,7 @@ impl FillState {
 					&& !pending.result.read().resolved.contains(&key)
 			})
 			.max_by_key(|(_, pending)| pending.start.frame);
+		let joined = boarding.is_some();
 		let id = match boarding {
 			Some((id, pending)) => {
 				pending.want(groups.clone());
@@ -906,6 +907,14 @@ impl FillState {
 			}
 		};
 		let pending = &self.pending[&id];
+		tracing::debug!(
+			target: "moq_net::cache::flight",
+			group = key,
+			frame,
+			start = pending.start.frame,
+			joined,
+			"flight asked",
+		);
 		let join = Join {
 			fills: shared.clone(),
 			id,
