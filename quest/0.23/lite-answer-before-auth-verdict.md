@@ -25,3 +25,7 @@ rename in Rust (`rs/moq-net`) and JS (`js/net`), update the auth sections of
 quests (`quest/m4/regrant-route-recheck.md` and `quest/parked/peer-grant-bound.md`).
 
 Public API: none. Wire: `moq-lite-08-wip` and its draft (`drafts/draft-lcurley-moq-lite.md`), plus Rust (`rs/moq-net`) and JS (`js/net`) parity.
+
+## Required
+
+- [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md) - re-adds `moq-lite-08-wip` version and ALPN plumbing after the `0.22.0` revert

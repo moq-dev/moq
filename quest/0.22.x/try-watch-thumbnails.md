@@ -21,6 +21,7 @@ Public API: none. Wire: none.
 ## Required
 
 - [Publish thumbnails from @moq/publish and moq CLI](/quest/0.22.x/publish-thumbnails.md) - stock publishers emit catalog `thumbnail` renditions by default
+- [Watch thumbnail previews and hover playback](/quest/0.22.x/watch-thumbnail-preview.md) - redesigned `@moq/watch` thumbnail preview and `demo/web` hover UI
 
 ## Closes
 
