@@ -57,6 +57,12 @@ fn create_after_loss(track: &moq_net::track::Producer, frame: moq_net::frame::Fr
 	group
 }
 
+/// A default playout time-stretches, as `moq play` and `@moq/watch` do; zero opts out.
+#[test]
+fn the_default_config_stretches() {
+	assert_eq!(Config::default().stretch, DEFAULT_STRETCH);
+}
+
 /// A sink's underruns reach the feedback however it goes: on a fold, dropped as a cancelled
 /// track drops it mid-stall, and handed over at the track's end.
 #[tokio::test(start_paused = true)]
