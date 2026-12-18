@@ -16,6 +16,11 @@ Final verification task (runs after all child quests finish):
 - Run the full `just rs sweep` with fresh `random` and `pct` seeds (`KIO_SIM_PROBE=1`) and confirm zero failures in both passes.
 - Update `/quest/0.22.0/sim-metamorphic-cache.md` and `/quest/0.22.0/cluster-fault-schedules.md` to clear any `#12057` waits added by PR #11648 (do not edit those two files before PR #11648 merges).
 
+The fresh findings are split into three child quests before the epic can close:
+- `/quest/0.22.0/sim-sweep-findings/net-cross-identity-wakes.md`
+- `/quest/0.22.0/sim-sweep-findings/relay-wake-diagnostics.md`
+- `/quest/0.22.0/sim-sweep-findings/relay-concurrent-group-wake.md`
+
 Public API: none. Wire: none.
 
 ## Closes
