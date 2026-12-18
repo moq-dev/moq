@@ -57,6 +57,13 @@ if [[ $suite == media || $suite == all ]]; then
     for flags in "CFLAGS_${host//-/_}" "CXXFLAGS_${host//-/_}"; do
         export "$flags=${!flags:-} -fsanitize=thread"
     done
+    # Nightly's sanitizer linker does not inherit Nix's compiler wrapper RPATH.
+    # Keep the C++ runtime discoverable when nextest starts each instrumented
+    # binary, including on runners without a system libstdc++.
+    if [[ $host == *-linux-* ]]; then
+        stdcxx=$(dirname "$(g++ -print-file-name=libstdc++.so.6)")
+        export LD_LIBRARY_PATH="$stdcxx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
     "${nextest[@]}" "${common[@]}" -p moq-ffi -p moq-transcode --lib
     # Exercise device code without sound servers or a separately built plugin.
     "${nextest[@]}" "${common[@]}" -p moq-audio --features capture,playback --lib --tests
