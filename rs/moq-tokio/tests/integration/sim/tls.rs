@@ -14,7 +14,9 @@ pub fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 	let alpn = vec![alpn.as_bytes().to_vec()];
 
-	let mut server = rustls::ServerConfig::builder()
+	let mut server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key)
 		.unwrap();
@@ -22,7 +24,9 @@ pub fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 
 	let mut roots = rustls::RootCertStore::empty();
 	roots.add(cert.der().clone()).unwrap();
-	let mut client = rustls::ClientConfig::builder()
+	let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_root_certificates(roots)
 		.with_no_client_auth();
 	client.alpn_protocols = alpn;

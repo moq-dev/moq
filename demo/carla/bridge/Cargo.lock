@@ -906,18 +906,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "578d54892f0d0edb849c35a72fd16b55eede915f9342bbb643805046b807d7c5"
+checksum = "a3c2d6987c41396fc649b2c478615efc0bdfa1f98a123f51381038f977ec2621"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.6"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4bf844f19d6a6b2c7590afcdc9e0a603ab9721c5883dde0e4c2809fe827488e"
+checksum = "1586d97eb2df391e241db93e199883305e3f98cead256e0df45935653b305080"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -925,9 +925,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdfacf51fec23ce39878d56051aa287616338536dae6ffd4f3f97aff45707c85"
+checksum = "a6174751d712a09b4258479ea98b5d94ca72e3c34891eb6ce3832f2241e00880"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
