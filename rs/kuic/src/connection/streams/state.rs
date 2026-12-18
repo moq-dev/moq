@@ -6147,8 +6147,7 @@ mod tests {
 			client.queue_max_stream_id(&mut frames);
 			frames |= stop(&mut client, id, 7);
 
-			let expected = usize::from(!fin_first);
-			assert_eq!(frames.stop_sending.len(), expected, "fin_first: {fin_first}");
+			assert_eq!(frames.stop_sending.len(), 1, "fin_first: {fin_first}");
 			assert!(frames.max_stream_id[Dir::Uni as usize], "fin_first: {fin_first}");
 			assert!(!client.recv.contains_key(&id));
 			assert_eq!(client.credit_stats().leased, 0);
