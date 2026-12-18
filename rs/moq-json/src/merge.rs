@@ -107,7 +107,9 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 					deletion: true,
 				})?;
 				if remove {
-					object.remove(key.as_ref());
+					// `Map::remove` swap-removes under `serde_json`'s `preserve_order`, scrambling
+					// remaining member order; `retain` keeps order both with and without it.
+					object.retain(|k, _| k != key.as_ref());
 				}
 			} else {
 				let mut value = Value::Null;
@@ -182,5 +184,12 @@ mod test {
 		json_patch::merge(&mut expected, &serde_json::from_slice(patch).unwrap());
 		apply_bytes(&mut target, patch, &mut Scratch::default()).unwrap();
 		assert_eq!(target, expected);
+	}
+
+	#[test]
+	fn deletion_preserves_remaining_member_order() {
+		let mut target: Value = serde_json::from_str(r#"{"a":1,"b":2,"c":3}"#).unwrap();
+		apply_bytes(&mut target, br#"{"a":null}"#, &mut Scratch::default()).unwrap();
+		assert_eq!(serde_json::to_string(&target).unwrap(), r#"{"b":2,"c":3}"#);
 	}
 }
