@@ -314,8 +314,10 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
 
     def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so the
-        # strict gate compiles moq-net without them, for moq-net and its dependencies.
+        # Every other build unifies `async` and `test-support` back in, so
+        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
+        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
+        # dependencies.
         recipes = ("rs no-async", "rs net-fuzz")
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
@@ -326,8 +328,9 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path, action=action):
                 non_strict = self.selected(path, action=action, strict=False)
                 calls = self.selected(path, action=action, strict=True)
+                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
+                self.assertNotIn("rs net-fuzz", non_strict)
                 for recipe in recipes:
-                    self.assertNotIn(recipe, non_strict)
                     self.assertEqual(calls.count(recipe), 1, calls)
         # A crate with no moq-net dependents needs no extra compile, and the
         # test and fix lanes build the default features only.
