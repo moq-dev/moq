@@ -31,6 +31,14 @@ impl<T: Default> Default for InlineMutex<T> {
 impl<T> std::panic::UnwindSafe for InlineMutex<T> {}
 impl<T> std::panic::RefUnwindSafe for InlineMutex<T> {}
 
+// SAFETY: the wrapped lock is `Send` and `Sync` exactly when `T: Send`, as
+// `std::sync::Mutex` is. Stating it directly keeps the wrapper from adding
+// depth to every `Send` proof through frame and group storage.
+#[cfg(feature = "unsafe")]
+unsafe impl<T: Send> Send for InlineMutex<T> {}
+#[cfg(feature = "unsafe")]
+unsafe impl<T: Send> Sync for InlineMutex<T> {}
+
 #[cfg(test)]
 #[test]
 fn inline_mutex_has_no_storage_overhead() {
