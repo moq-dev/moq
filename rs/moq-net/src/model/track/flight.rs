@@ -265,6 +265,7 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 	// the clean end, when the end settled). Clearing here would abort finished groups a
 	// slower reader has not pulled yet. The pool's idle expiry bounds how long they stay.
 	let released = state.outcome.is_released();
+	let edge = state.settled_edge();
 	let (resume, open) = state.tear_down(err.clone());
 	let end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
@@ -275,6 +276,7 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 		end,
 		resume,
 		retry,
+		edge,
 	};
 	if !released {
 		state.close_cache();

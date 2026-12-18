@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](https://github.com/moq-dev/moq/pull/11620) - covers `kuic` stream/recovery/lease state machines and `kongest` arithmetic
-- [Prove Linux cmsg bounds and termination in kuic-sock and moq-uring with Kani](/quest/0.22.0/kani-kuic-sock-cmsg.md) - sibling Kani proof on the UDP control-message boundary
+- [Prove Linux cmsg bounds and termination in kuic-sock and moq-uring with Kani](https://github.com/moq-dev/moq/pull/12504) - sibling Kani proof on the UDP control-message boundary

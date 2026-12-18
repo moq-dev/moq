@@ -5539,27 +5539,46 @@ fn closing_a_broadcast_ends_its_fill_handlers() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A live fill handler keeps no track open: freeing the track unfinished ends it for its readers,
-/// and ends the handler with `0`.
+/// A fill handler live when its track is freed unfinished goes on serving the track's history, the
+/// groups below where it dropped, until its broadcast closes, which ends the handler with `0`.
 #[test]
-fn freeing_a_track_ends_its_fill_handler() {
+fn a_freed_track_s_fill_handler_serves_until_its_broadcast_closes() {
 	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"fill-handler-free");
 	let name = b"data";
-	let track =
-		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	// Kept past newer groups, so the history below the newest stays readable.
+	let info = moq_track_info {
+		max_age_unlimited: true,
+		..MICRO_TRACK
+	};
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) });
 	let demand_cb = ProtocolCallback::new();
 	let _watcher = id(unsafe { moq_publish_track_demand(track, Some(protocol_callback), demand_cb.ptr) });
 	assert_eq!(demand_cb.recv().0, moq_demand::MOQ_DEMAND_UNWANTED as i32);
 	let fill_cb = Callback::new();
-	let _requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	let requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	// Created through the handler, so the groups below it stay owed rather than skipped.
+	let live = b"live";
+	let group = id(unsafe { moq_publish_requests_create_group(requests, live.as_ptr(), live.len(), &micros(10)) });
+	assert_eq!(moq_publish_group_finish(group), 0);
 
 	assert_eq!(moq_publish_track_free(track), 0);
-	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its track");
+	let fetch = fetch_group(broadcast, "data", 5, 0);
+	let request = id(fill_cb.recv());
+	let group = id(moq_group_request_accept(request));
+	let payload = b"history";
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(5)) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(fetch.recv_timeout(TIMEOUT).unwrap().unwrap(), (0, payload.to_vec()));
+
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its broadcast");
 	let (code, protocol) = demand_cb.recv();
 	assert_eq!(code, 0, "the released track nobody wants ends cleanly");
 	assert!(protocol.is_none());
-	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
@@ -6370,13 +6389,14 @@ fn outstanding_group_request(path: &[u8]) -> Outstanding {
 	}
 }
 
-/// A handler that ends with its track withdraws a group request still unanswered, as it would
+/// A handler that ends with its broadcast withdraws a group request still unanswered, as it would
 /// once its reader left: nothing watches for that reader any more, and the request would hold its
-/// fill.
+/// fill. Freeing the track first ends neither: the handler goes on serving the track's history.
 #[test]
-fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
+fn a_handler_ended_by_its_broadcast_withdraws_its_unanswered_group_request() {
 	let outstanding = outstanding_group_request(b"track-dynamic-withdrawn");
 	assert_eq!(moq_publish_track_free(outstanding.track), 0);
+	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(outstanding.group_cb.recv_terminal(), 0);
 	let mut start = 0u64;
 	assert!(
@@ -6384,7 +6404,6 @@ fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
 		"withdrawn with its handler"
 	);
 	drop(outstanding.reader);
-	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(moq_origin_close(outstanding.origin), 0);
 }
 

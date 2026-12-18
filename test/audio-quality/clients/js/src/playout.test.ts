@@ -2,9 +2,6 @@
  * The click detector on what the browser player renders: arrivals replayed through its consumer,
  * ring, and render worklet step (`js/watch/src/audio/replay.test-util.ts`), fades and comfort noise
  * included, on a simulated clock.
- *
- * Clicks are reported, not yet held to zero: each known discontinuity is a `test.failing` naming the
- * fix that should turn it into a plain assertion, so the fix cannot land without flipping it.
  */
 import { afterEach, beforeEach, expect, type Mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
@@ -54,32 +51,21 @@ test("an evenly paced sender renders without a click or a buzz once playing", as
 	expect(detector.buzzEvents).toEqual([]);
 });
 
-// The browser-playout quest (quest/0.22.0/audio-playout-fixes/browser-playout.md) owns each fix below.
-
-// The ring's first quantum steps from silence straight into the waveform, with no fade in.
-test.failing("playback starts without a click", async () => {
+test("playback starts without a click", async () => {
 	const detector = await rendered(paced(6), options(6020));
-	expect(detector.clicks).toBe(0);
+	expect(detector.clickEvents).toEqual([]);
 });
 
-// The ring plays a missing frame as zeros, with no ramp either side of them.
-test.failing("a frame missing inside a group renders without a click", async () => {
+test("a frame missing inside a group renders without a click", async () => {
 	const trace = paced(6).filter((_, i) => i !== 152);
 	const detector = await rendered(trace, options(6020));
-	expect(detector.clicks).toBe(0);
+	expect(detector.clickEvents).toEqual([]);
 });
 
-// A declared silence held between two buffered utterances is filled with comfort noise and then
-// faded in again every render quantum, which sounds as a 375 Hz buzz.
-test.failing("a declared silence between buffered utterances plays comfort noise without a buzz", async () => {
-	expect((await silence()).buzz).toBe(0);
-});
-
-test("the buzz fixture plays its silence as comfort noise between the utterances", async () => {
-	// Guards the fixture above: a change that stops it reaching the held silence would pass it vacuously.
+test("a buffered declared silence plays comfort noise without a buzz or click", async () => {
 	const detector = await silence();
-	expect(detector.buzz).toBeGreaterThan(0);
-	expect(detector.clicks).toBe(0);
+	expect(detector.buzz).toBe(0);
+	expect(detector.clickEvents).toEqual([]);
 });
 
 /** Two seconds of talk, the publisher's end at 2 s, and the next utterance from 2.3 s, held ahead in a buffered ring. */
@@ -87,7 +73,18 @@ async function silence(): Promise<Detector> {
 	const first = paced(2);
 	const end: Arrival = { at: 2030, timestamp: 2000, group: 100, duration: 0, end: true };
 	const second = paced(2, 2300, 200);
-	return rendered([...first, end, ...second], options(5000, { delay: Duration.millis(500), lookahead: 1000 }));
+	const detector = new Detector({ rate: RATE });
+	let energy = 0;
+	for await (const quantum of replay(
+		[...first, end, ...second],
+		options(5000, { delay: Duration.millis(500), lookahead: 1000 }),
+	)) {
+		detector.push([quantum.rendered]);
+		if (quantum.at > 2600 && quantum.at < 2700) for (const sample of quantum.rendered) energy += sample * sample;
+	}
+	expect(energy).toBeGreaterThan(0);
+	expect(energy).toBeLessThan(0.01);
+	return detector;
 }
 
 test("a declared pause is no stall, and an outage of the same length is one", async () => {

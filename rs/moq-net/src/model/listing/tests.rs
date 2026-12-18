@@ -358,6 +358,20 @@ fn a_track_leaving_the_table_is_removed() {
 	assert_eq!(drain(&mut tracks), ["-a", "-b"]);
 }
 
+/// A track dropped unfinished stays listed while its fill handler still serves its history.
+#[test]
+fn a_dropped_track_is_listed_while_its_history_is_served() {
+	let broadcast = Info::new().produce();
+	let a = broadcast.create_track("a", None).unwrap();
+	let fills = a.requests();
+	let mut tracks = broadcast.consume().tracks().unwrap();
+	assert_eq!(drain(&mut tracks), ["+a", "synced"]);
+	drop(a);
+	assert_eq!(drain(&mut tracks), NONE);
+	drop(fills);
+	assert_eq!(drain(&mut tracks), ["-a"]);
+}
+
 /// A track whose producer declared its end leaves as finished; one dropped or aborted
 /// without an end leaves unfinished.
 #[test]
@@ -541,7 +555,9 @@ fn a_track_served_on_request_is_never_listed() {
 	// Listing asks the handler for nothing.
 	dynamic.assert_no_request();
 
-	let _resolved = consumer.resolve_track(&"x".into(), None).unwrap();
+	let _resolved = consumer
+		.resolve_track(&"x".into(), crate::model::track::Read::Info)
+		.unwrap();
 	let _x = dynamic.assert_request().accept(None);
 	assert_eq!(drain(&mut tracks), NONE);
 }

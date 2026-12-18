@@ -67,7 +67,8 @@ fn mint<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>, only_open: bool) -> Op
 }
 
 /// Mint a consumer, whether or not the channel is still open. A closed channel's
-/// consumer reads its final value and then reports the closure.
+/// consumer reads its final value, which only [`Producer::write_any`](crate::Producer::write_any)
+/// still changes, and then reports the closure.
 #[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn consume<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>) -> Consumer<T> {
 	mint(state, counts, false).expect("minting is infallible for an open-or-closed channel")

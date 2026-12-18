@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
 	Closed, Counts,
-	channel::{Channel, Ref},
+	channel::{Channel, Mut, Ref},
 	consumer::Consumer,
 	producer::Producer,
 	waiter::*,
@@ -74,6 +74,16 @@ impl<T> Weak<T> {
 		let state = self.state.upgrade()?;
 		let guard = state.read();
 		Some(f(&guard))
+	}
+
+	/// [`Producer::write_any`](crate::Producer::write_any) while another handle keeps the
+	/// state allocated, even once the channel closed, which stays closed. Counts as neither a
+	/// producer nor a consumer, so it never keeps the state allocated past `f`: `None` once
+	/// every other handle dropped it.
+	#[cfg_attr(debug_assertions, track_caller)]
+	pub fn write_any<R>(&self, f: impl FnOnce(Mut<'_, T>) -> R) -> Option<R> {
+		let state = self.state.upgrade()?;
+		Some(f(Mut::new(state.read())))
 	}
 }
 

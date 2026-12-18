@@ -11,8 +11,8 @@ use moq_mux::estimate::Mode;
 use moq_mux::estimate::Target;
 
 use super::buffer::Buffer;
+use super::output::Event;
 use super::output::Output;
-use super::window::Event;
 use moq_mux::sync::Producer as Presentation;
 
 /// A few surfaces, independent of the requested playout delay. A codec batch
@@ -635,6 +635,7 @@ pub(super) mod tests {
 				stretch: Duration::ZERO.into(),
 				catalog_format: None,
 				metrics: None,
+				render: Default::default(),
 				vaapi_device: None,
 				v4l2_decoder: None,
 				select: Default::default(),

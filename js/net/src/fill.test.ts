@@ -16,7 +16,14 @@ import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import type { FillGroups, Producer, Requests, Subscriber, Subscription } from "./track.ts";
+import {
+	type FillGroups,
+	type Producer,
+	type Requests,
+	type Subscriber,
+	type Subscription,
+	Producer as TrackProducer,
+} from "./track.ts";
 import { wireOf } from "./wire.ts";
 
 const enc = new TextEncoder();
@@ -96,6 +103,7 @@ const unwritable = {
 	dropGroups: () => {},
 	skipGroups: () => {},
 	skipUnclaimed: () => {},
+	idle: () => {},
 };
 
 const history: Subscription = withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" });
@@ -615,21 +623,77 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	broadcast.close();
 });
 
-test("fill: a held handler keeps no track open, and its fill loop ends with the track", async () => {
+test("fill: a released track's handler serves its history until the broadcast closes", async () => {
 	for (const finished of [false, true]) {
 		const { broadcast, track } = resumed(5n);
 		const requests = track.requests();
 		const waiting = requests.requestedFill();
-		const reader = track.subscribe(history);
 		if (finished) track.finish();
 		track.close();
+		expect(await Promise.race([waiting, yieldNow().then(() => "serving")])).toBe("serving");
+		broadcast.close();
 		expect(await waiting).toBeUndefined();
 		expect(await requests.requestedFill()).toBeUndefined();
-		// Its readers end with the track, the handle still held.
-		const ended = drain(reader).then(() => true);
-		expect(await Promise.race([ended, yieldNow().then(() => false)])).toBe(true);
+	}
+});
+
+test("fill: a reader from before a release or after it reads the history its handler fills, then ends as the track did", async () => {
+	for (const [finished, late] of [
+		[false, false],
+		[true, false],
+		[false, true],
+		[true, true],
+	]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		const early = late ? undefined : track.subscribe(history);
+		if (finished) track.finish();
+		track.close();
+		const reader = early ?? broadcast.consume().track("video").subscribe(history);
+		const fills = respond(requests, new Map([[2n, ["old"]]]));
+		const starts: bigint[] = [];
+		let ended: unknown;
+		try {
+			for (let group = await reader.recvGroup(); group; group = await reader.recvGroup()) {
+				starts.push(group.start);
+				group.close();
+			}
+		} catch (err) {
+			ended = err;
+		}
+		// The held group as it was, then the one filled.
+		expect(starts).toEqual([5n, 2n]);
+		expect(fills.length).toBeGreaterThan(0);
+		// A finished track ends the read cleanly; a released one ends it as its release did.
+		if (finished) expect(ended).toBeUndefined();
+		else expect(ended).toBe(hooks.trackReleased(track).peek());
 		broadcast.close();
 	}
+});
+
+test("fill: a released track no broadcast keeps ends its fill loop with it", async () => {
+	const track = new TrackProducer("video", { maxAge: null });
+	const requests = track.requests();
+	const waiting = requests.requestedFill();
+	track.close();
+	expect(await waiting).toBeUndefined();
+	expect(await requests.requestedFill()).toBeUndefined();
+});
+
+test("fill: a released track's history serves a fetch below its cut, and nothing past it", async () => {
+	const { broadcast, track } = resumed(5n);
+	const requests = track.requests();
+	track.close();
+	const fills = respond(requests, new Map([[2n, ["old"]]]));
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 5n))).toEqual(["live 5"]);
+	await expect(wireOf(broadcast).fetchGroup("video", 6n)).rejects.toBeInstanceOf(NotFound);
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+
+	// Once its handler leaves, only what the cache holds is left.
+	requests.close();
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+	broadcast.close();
 });
 
 test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {

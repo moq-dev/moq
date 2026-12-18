@@ -21,7 +21,10 @@
 //! one read, so replay answers the keys they cover as skipped, including keys already answered as
 //! not found before the record was listed. A fetch of a group past the newest one stored waits
 //! for the recording to reach it. Once the prefix holds `.end`, each track ends as recorded and
-//! refreshing stops, and such a fetch reads as the hole up to the track's end. Without it the archive stays
+//! refreshing stops, and such a fetch reads as the hole up to the track's end. A track recorded
+//! without an end drops just past its newest stored group, as its recording did: a read past
+//! that ends with [`moq_net::Error::Dropped`], while the track stays listed and its history
+//! stays served until the broadcast closes. Without `.end` the archive stays
 //! live by default. A host that knows the writer has stopped can set [`Config::finished`] when
 //! opening or call [`Finisher::finish`] while serving. Both leave the store untouched.
 //!
@@ -121,8 +124,9 @@ impl Config {
 pub struct Consumer<S> {
 	shared: Arc<Shared<S>>,
 	broadcast: broadcast::Producer,
-	/// Answers requests for names the archive does not hold, and says when the broadcast closed.
-	requests: broadcast::Requests,
+	/// Says when the broadcast closed. With no handler, a name the archive does not hold is
+	/// not found.
+	closed: broadcast::Consumer,
 	refresh: Duration,
 	tracks: HashMap<String, Track>,
 	/// Tracks skipped since a listing confirmed their `.info` gone.
@@ -199,7 +203,7 @@ impl<S: ObjectStore> Consumer<S> {
 		});
 		let mut consumer = Self {
 			shared,
-			requests: broadcast.requests(),
+			closed: broadcast.consume(),
 			broadcast,
 			refresh: config.refresh,
 			tracks: HashMap::new(),
@@ -280,16 +284,7 @@ impl<S: ObjectStore> Consumer<S> {
 				{
 					return Poll::Ready(Event::Refreshed(refreshed));
 				}
-				loop {
-					match self.requests.poll_requested_track(waiter) {
-						// Every stored track already exists, so the archive holds no such name.
-						Poll::Ready(Ok(request)) => {
-							request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-						}
-						Poll::Ready(Err(_)) => return Poll::Ready(Event::Closed),
-						Poll::Pending => return Poll::Pending,
-					}
-				}
+				self.closed.poll_closed(waiter).map(|()| Event::Closed)
 			})
 			.await;
 

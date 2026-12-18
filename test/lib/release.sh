@@ -17,7 +17,7 @@ release_binary() {
     esac
     digest=""
     if [[ -n "$triple" ]]; then
-        asset="$tag-$triple"
+        asset="$tag-$triple.tar.gz"
         # A release without SHA256SUMS (404), or without this host's asset in it, ships no binary
         # to use. Any other answer, once retries run out, is a failure: building instead would
         # pass without testing the published asset.
@@ -38,8 +38,9 @@ release_binary() {
             echo "error: $tag lists a malformed checksum for $asset" >&2
             return 1
         }
-        curl -fLsS --retry 3 "https://github.com/moq-dev/moq/releases/download/$tag/$asset" -o "$root/bin/$binary"
-        printf '%s  %s\n' "$digest" "$root/bin/$binary" | sha256sum -c - >&2
+        curl -fLsS --retry 3 "https://github.com/moq-dev/moq/releases/download/$tag/$asset" -o "$root/$asset"
+        printf '%s  %s\n' "$digest" "$root/$asset" | sha256sum -c - >&2
+        tar -xOzf "$root/$asset" "$tag-$triple/bin/$binary" >"$root/bin/$binary"
         chmod +x "$root/bin/$binary"
     else
         cargo install --locked --version "$version" --root "$root" --target-dir "$WORKSPACE/target/compat-released" "$crate"

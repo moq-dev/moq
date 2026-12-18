@@ -1133,6 +1133,44 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	drop(broadcast);
 }
 
+/// `P` releases its track unfinished while `live` stays announced. Readers arriving later, at
+/// `P` through its origin and at `R` over the link, still read what `P`'s cache holds, then
+/// end, as a reader of `P`'s broadcast itself does. A front asking again once a read failed
+/// gets that same content back, which reaches no further, so neither loops on the cut.
+#[kio::test]
+async fn a_track_released_while_announced_still_serves_late_readers() {
+	let links = Links::new();
+	let [p, r] = [1, 2].map(produce_origin);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let _p_r = links.link("p-r", &p, &r, 1).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let start = kio::clock::now();
+	let mut feed = Feed::new(track.clone(), start, STEP);
+	feed.run(2 * FRAMES).await;
+	drop((feed, track));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	for (node, at) in [(&p, "P"), (&r, "R")] {
+		let mut late = reader(node, "live", start).await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let got: Vec<Got> = std::iter::from_fn(|| late.try_recv().ok()).collect();
+		assert!(got.iter().any(Result::is_ok), "{at}: a late reader reads what was kept");
+		assert!(got.last().is_some_and(Result::is_err), "{at}: then ends: {got:?}");
+	}
+	let asked = links.subscriptions().get("p-r").copied().unwrap_or_default();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert_eq!(
+		links.subscriptions().get("p-r").copied().unwrap_or_default(),
+		asked,
+		"nothing asked again once the reads ended"
+	);
+	assert!(asked <= 2, "R asked P {asked} times");
+	drop(broadcast);
+}
+
 /// `C` reads `live` through the relay `R`, which reaches the publisher `P` over one link. The
 /// link closes and a new one opens after `gap`, for each gap up to past the claim's debounce
 /// and each latency on the link. While `R` shows the claim unavailable, the new link's route

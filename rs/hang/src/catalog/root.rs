@@ -259,7 +259,7 @@ impl<'de, E: DeserializeOwned + Default> Deserialize<'de> for Catalog<E> {
 /// Deserialize a JSON value while refusing an object repeating a member, which a
 /// [`Value`](serde_json::Value) would silently collapse to its last. Without it,
 /// `{"version":5,"version":3}` would read as 3.
-fn deserialize_strict<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_strict<'de, D: serde::Deserializer<'de>>(
 	deserializer: D,
 ) -> std::result::Result<serde_json::Value, D::Error> {
 	struct Strict;

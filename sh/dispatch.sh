@@ -158,6 +158,9 @@ module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bi
 # run, and the vectors the tests share with JS and the docs.
 module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
+# Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
+module rs_snippets '^(rs/|doc/.*\.md$|doc/lib/snippets/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$)' \
+    tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
 # lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
@@ -166,6 +169,8 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 # change there lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
+# Standalone manifests can live outside the Rust workspace selection.
+module standalone_locks '(^|/)Cargo\.(toml|lock)$' tools='cargo cc' compiles='check fix' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
@@ -248,10 +253,14 @@ carla_bridge_scope() {
             cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
             cargo metadata --no-deps --format-version 1
         } | jq --binary -rs '
-            (.[1].workspace_root + "/") as $root
-            | (.[1].packages | map({key: (.manifest_path | rtrimstr("/Cargo.toml")), value: [.dependencies[] | select(.kind != "dev") | .path // empty]}) | from_entries) as $deps
+            def path: gsub("\\\\"; "/");
+            (.[1].workspace_root | path + "/") as $root
+            | (.[1].packages | map({
+                key: (.manifest_path | path | rtrimstr("/Cargo.toml")),
+                value: [.dependencies[] | select(.kind != "dev") | .path // empty | path]
+            }) | from_entries) as $deps
             | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
-            [.[0].packages[].dependencies[] | .path // empty] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
+            [.[0].packages[].dependencies[] | .path // empty | path] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
             tr '\n' '|'
     )
     [[ -n "$crates" ]] || {
@@ -553,6 +562,7 @@ step() {
                 TMPDIR="$logs" task --only js-doc
             else
                 run just js check-changed "$js_list"
+                run python3 doc/lib/snippets/check.py ts
             fi
             ;;
         check:go | check:c | check:cpp)
@@ -564,6 +574,7 @@ step() {
         # Under CI_STRICT, check also runs rustdoc and the isolated Rust lints;
         # the test phase enforces the remaining clippy checks in its existing build.
         check:rs) run just rs lint-changed "$rs_list" ;;
+        check:rs_snippets) run python3 doc/lib/snippets/check.py rust ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
         check:carla_bridge) run just carla bridge-check ;;
         check:bench)
@@ -583,6 +594,7 @@ step() {
             # the last 25 lines.
             run bash sh/local.sh nix flake check --print-build-logs
             ;;
+        check:standalone_locks) run just rs standalone-locks --check ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome)
             files biome
@@ -624,6 +636,7 @@ step() {
         test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
+        fix:standalone_locks) run just rs standalone-locks ;;
         fix:cargo_nix) run just rs cargo-nix ;;
         fix:js) run just js fix-changed "$js_list" ;;
         fix:biome)

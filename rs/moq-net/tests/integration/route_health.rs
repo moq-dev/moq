@@ -214,6 +214,33 @@ async fn silent_kill_loses_what_detection_outlasts() {
 	}
 }
 
+/// A default reader skips superseded groups but still needs the current payload.
+#[kio::test]
+async fn a_default_reader_recovers_a_payload_stall_within_two_seconds() {
+	const SPAN: Duration = Duration::from_secs(6);
+	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
+		let Stalled { e, gap, .. } = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(stall, SPAN, track::Subscription::default(), true, After::Nothing),
+		)
+		.await
+		.expect("timed out");
+		assert!(!e.ended, "{stall:?}: E's subscription ended");
+		assert!(
+			gap <= Duration::from_secs(2) + HANDOVER,
+			"{stall:?}: E went {gap:?} without a frame"
+		);
+		for group in 4..2 + SPAN.as_secs() {
+			for frame in 0..FRAMES {
+				assert!(
+					e.arrivals.contains_key(&(group, frame)),
+					"{stall:?}: E lost frame {frame} of group {group}"
+				);
+			}
+		}
+	}
+}
+
 /// When `M1` closes its session to `E` cleanly, `E` moves to `M2` at once, standby or not: it
 /// loses nothing and reads on within one handover.
 #[kio::test]
@@ -285,9 +312,8 @@ async fn video(origin: &origin::Producer) -> track::Consumer {
 	remote.track("video").unwrap()
 }
 
-/// A live subscription to the track at `origin` under `budget`, once answered.
-async fn subscribe(origin: &origin::Producer, budget: Duration) -> track::Subscriber {
-	let prefs = track::Subscription::default().with_max(budget);
+/// A live subscription to the track at `origin` with the given preferences, once answered.
+async fn subscribe(origin: &origin::Producer, prefs: track::Subscription) -> track::Subscriber {
 	video(origin).await.subscribe(prefs).await.unwrap()
 }
 
@@ -393,8 +419,14 @@ const CLOSED_AFTER: u64 = 2;
 
 /// `E` reads through `M1` while `W` reads the same track through `M2`, and `M1` stalls
 /// per `stall` after group 1 while `P` keeps writing for `span`, then `after` it. `E` keeps a
-/// standby when `standby`, and reads under `budget`.
-async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: bool, after: After) -> Stalled {
+/// standby when `standby`, and reads with `prefs`.
+async fn payload_stall(
+	stall: Stall,
+	span: Duration,
+	prefs: track::Subscription,
+	standby: bool,
+	after: After,
+) -> Stalled {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
 		relay(1, false),
@@ -413,10 +445,10 @@ async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: 
 	let m1_e = link(version, &m1, &e).await;
 	let m2_w = link(version, &m2, &w).await;
 
-	let mut e_sub = subscribe(&e, budget).await;
-	let mut e_rx = read_concurrently(subscribe(&e, budget).await);
-	let mut w_sub = subscribe(&w, budget).await;
-	let mut w_rx = read(subscribe(&w, budget).await);
+	let mut e_sub = subscribe(&e, prefs.clone()).await;
+	let mut e_rx = read_concurrently(subscribe(&e, prefs.clone()).await);
+	let mut w_sub = subscribe(&w, prefs.clone()).await;
+	let mut w_rx = read(subscribe(&w, prefs).await);
 	let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
 	settle().await;
 
@@ -504,7 +536,13 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
 		let Stalled { e, w, .. } = kio::clock::timeout(
 			TEST_TIMEOUT,
-			payload_stall(stall, SPAN, Duration::from_secs(2), false, After::Nothing),
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(Duration::from_secs(2)),
+				false,
+				After::Nothing,
+			),
 		)
 		.await
 		.expect("timed out");
@@ -544,9 +582,18 @@ async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 	const SPAN: Duration = Duration::from_secs(10);
 	const BUDGET: Duration = Duration::from_secs(2);
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
-		let stalled = kio::clock::timeout(TEST_TIMEOUT, payload_stall(stall, SPAN, BUDGET, true, After::Nothing))
-			.await
-			.expect("timed out");
+		let stalled = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(BUDGET),
+				true,
+				After::Nothing,
+			),
+		)
+		.await
+		.expect("timed out");
 		assert_eq!(stalled.late(BUDGET), [], "{stall:?}: E read frames past its budget");
 		let Stalled { e, w, gap, .. } = stalled;
 		assert!(!e.ended, "{stall:?}: E's subscription ended");
@@ -576,9 +623,18 @@ async fn a_clean_close_ends_a_payload_stall() {
 	const SPAN: Duration = Duration::from_secs(10);
 	const BUDGET: Duration = Duration::from_secs(2);
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
-		let stalled = kio::clock::timeout(TEST_TIMEOUT, payload_stall(stall, SPAN, BUDGET, false, After::Close))
-			.await
-			.expect("timed out");
+		let stalled = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(BUDGET),
+				false,
+				After::Close,
+			),
+		)
+		.await
+		.expect("timed out");
 		assert_eq!(stalled.late(BUDGET), [], "{stall:?}: E read frames past its budget");
 		let Stalled { e, gap, .. } = stalled;
 		assert!(!e.ended, "{stall:?}: E's subscription ended");
@@ -608,7 +664,13 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 	const BUDGET: Duration = Duration::from_secs(2);
 	let Stalled { e, gap, .. } = kio::clock::timeout(
 		TEST_TIMEOUT,
-		payload_stall(Stall::Held, SPAN, BUDGET, true, After::Relapse),
+		payload_stall(
+			Stall::Held,
+			SPAN,
+			track::Subscription::default().with_max(BUDGET),
+			true,
+			After::Relapse,
+		),
 	)
 	.await
 	.expect("timed out");
@@ -722,7 +784,7 @@ async fn an_info_only_reader_opens_no_standby() {
 	let asked = diamond.m1_e.client_transport.bidi_types().len();
 	// What `E` asks `M1` goes unanswered for now.
 	diamond.m1_e.client_transport.hold_bidis();
-	let mut rx = read(subscribe(&d, Duration::from_secs(2)).await);
+	let mut rx = read(subscribe(&d, track::Subscription::default().with_max(Duration::from_secs(2))).await);
 	settle().await;
 	assert!(
 		e_d.client_transport.bidi_types().contains(&SUBSCRIBE),
@@ -755,8 +817,16 @@ async fn an_info_only_reader_opens_no_standby() {
 async fn a_standby_lasts_while_a_payload_subscription_does() {
 	let diamond = Diamond::new().await;
 	assert_eq!(diamond.on_m2(), 0);
-	let first = subscribe(&diamond.e, Duration::from_secs(2)).await;
-	let second = subscribe(&diamond.e, Duration::from_secs(2)).await;
+	let first = subscribe(
+		&diamond.e,
+		track::Subscription::default().with_max(Duration::from_secs(2)),
+	)
+	.await;
+	let second = subscribe(
+		&diamond.e,
+		track::Subscription::default().with_max(Duration::from_secs(2)),
+	)
+	.await;
 	settle().await;
 	assert_eq!(diamond.on_m2(), 1, "one standby for both readers");
 	drop(first);

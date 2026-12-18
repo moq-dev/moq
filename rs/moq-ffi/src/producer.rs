@@ -645,10 +645,11 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// Returns `None` when the broadcast closes or the track's last producer drops. This handler
-	/// doesn't keep the track open. The broadcast keeps a finished track for late readers until
-	/// it closes. An abort returns the track's error. Explicit [cancellation](Self::cancel)
-	/// returns [`MoqError::Cancelled`].
+	/// Returns `None` when the broadcast closes, or when a reader still on the track renews it,
+	/// whose next producer's own handler serves it. This handler doesn't keep the track live: once
+	/// the track's last producer drops, finished or not, it goes on serving the groups below
+	/// where the track ended until then. An abort returns the track's error. Explicit
+	/// [cancellation](Self::cancel) returns [`MoqError::Cancelled`].
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads

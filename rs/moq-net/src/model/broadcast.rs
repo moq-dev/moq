@@ -123,6 +123,10 @@ struct BroadcastData {
 	// The cache reclaims closed entries incrementally on insert so a long-lived
 	// broadcast churning distinct track names stays bounded by the live count.
 	tracks: WeakCache<track::Key, track::TrackWeak>,
+	// Tracks a new one under their name replaced while their handlers still served their
+	// history (see `track::TrackWeak::end_history`), which ends with the broadcast as theirs
+	// does. Pruned as each joins.
+	displaced: Vec<track::TrackWeak>,
 
 	// Shared across suffixes and producer clones; cache eviction must not reset IDs.
 	unique: u64,
@@ -236,8 +240,14 @@ impl BroadcastState {
 	/// Cache a track under its name and hand it to every [`Demand`], unless a live track
 	/// already holds the name, which is returned instead.
 	fn cache_track(&mut self, weak: track::TrackWeak) -> Option<track::TrackWeak> {
+		// Judged once replaced: its producer may drop in between, moving it to serve history.
+		let incumbent = self.tracks.get(weak.key());
 		if let Some(live) = self.tracks.insert(weak.key().clone(), weak.clone()) {
 			return Some(live);
+		}
+		if let Some(kept) = incumbent.filter(track::TrackWeak::serves_history) {
+			self.displaced.retain(track::TrackWeak::serves_history);
+			self.displaced.push(kept);
 		}
 		#[cfg(debug_assertions)]
 		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
@@ -274,6 +284,15 @@ impl BroadcastState {
 		}
 	}
 
+	/// End the history each track's handlers still serve once its producer left, returning the
+	/// listings they kept, to drop once the broadcast's lock is released.
+	fn end_histories(&mut self) -> Vec<Unlist> {
+		let displaced = std::mem::take(&mut self.displaced);
+		(self.tracks.values().chain(&displaced))
+			.filter_map(track::TrackWeak::end_history)
+			.collect()
+	}
+
 	/// End every listing, reporting each listed track whose producer declared its end as
 	/// finished, though that producer still holds it in the table.
 	fn close_listing(&mut self) {
@@ -286,8 +305,9 @@ impl BroadcastState {
 		self.listing.close(|name| finished.contains(name));
 	}
 
-	/// The live track cached under `key`. Writing through the guard wakes every [`Demand`]
-	/// watcher, so only reclaiming a closed entry writes: a hit or a miss just reads.
+	/// The track cached under `key`, live or kept after its producer left (see
+	/// [`WeakEntry::is_live`]). Writing through the guard wakes every [`Demand`] watcher, so
+	/// only reclaiming a closed entry writes: a hit or a miss just reads.
 	fn live_track(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<track::TrackWeak> {
 		let live = state.tracks.get(key);
 		if live.is_none() && state.tracks.contains_key(key) {
@@ -297,8 +317,10 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
+	/// One kept after its producer left serves nothing now: only a read joins it (see
+	/// [`track::TrackWeak::answers`]).
 	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<track::Passive> {
-		if let Some(weak) = Self::live_track(state, key) {
+		if let Some(weak) = Self::live_track(state, key).filter(|weak| weak.is_live()) {
 			return Some(weak.peek());
 		}
 		state.requests.peek(key)
@@ -757,7 +779,10 @@ impl Alive {
 			// and `Consumer::track` answers `Unroutable` for one asked about after this
 			// point. Say the same to whoever asked earlier.
 			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
+			let listings = state.end_histories();
 			state.close_listing();
+			drop(state);
+			drop(listings);
 		}
 		let _ = self.token.close();
 		self.retract();
@@ -765,7 +790,7 @@ impl Alive {
 
 	/// See [`Producer::close_unheld`].
 	fn close_unheld(&self) -> bool {
-		let token = {
+		let (token, listings) = {
 			let mut state = self.state.lock();
 			if state.closing {
 				return true;
@@ -783,9 +808,11 @@ impl Alive {
 			};
 			state.closing = true;
 			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
+			let listings = state.end_histories();
 			state.close_listing();
-			token
+			(token, listings)
 		};
+		drop(listings);
 		token.close();
 		self.retract();
 		true
@@ -1037,7 +1064,7 @@ impl Home {
 			|| state
 				.tracks
 				.get(weak.key())
-				.is_some_and(|live| !live.same_channel(&weak))
+				.is_some_and(|live| live.is_live() && !live.same_channel(&weak))
 		{
 			return Err(request);
 		}
@@ -1353,7 +1380,11 @@ impl Consumer {
 			}
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
-			if current.is_none() && !state.requests.has_handlers() {
+			// One kept after its producer left is still there to read.
+			if current.is_none()
+				&& !state.requests.has_handlers()
+				&& BroadcastState::live_track(&mut state, &key).is_none()
+			{
 				return Err(Error::Stream(crate::StreamError::NotFound));
 			}
 			(key, current)
@@ -1481,7 +1512,9 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn publishes_track(&self, name: &str) -> bool {
 		let mut state = self.state.lock();
-		if BroadcastState::live_track(&mut state, &track::Key::payload(name)).is_some_and(|live| live.minted()) {
+		if BroadcastState::live_track(&mut state, &track::Key::payload(name))
+			.is_some_and(|live| live.is_live() && live.minted())
+		{
 			return true;
 		}
 		let Some(Some(source)) = state.datagram_source.clone() else {
@@ -1497,8 +1530,9 @@ impl Consumer {
 	pub(super) fn resolve_track(
 		&self,
 		key: &track::Key,
-		subscription: Option<&track::Subscription>,
+		read: track::Read<'_>,
 	) -> Result<(track::Active, Option<track::Preferences>), Error> {
+		let subscription = read.subscription();
 		let mut state = loop {
 			let mut state = self.state.lock();
 
@@ -1511,16 +1545,23 @@ impl Consumer {
 			let Some(weak) = BroadcastState::live_track(&mut state, key) else {
 				break state;
 			};
+			// One kept after its producer left serves only a read it answers, which a handler
+			// could otherwise serve with a new producer whose track then replaces it.
+			let kept = !weak.is_live();
+			if kept && !weak.answers(read, state.requests.has_handlers()) {
+				break state;
+			}
 			// Join outside the lock: the subscription and the first consumer wake the
 			// serving session, which may re-enter this broadcast. The track's own lock
 			// still orders the join against its idle teardown.
 			drop(state);
-			if let Some(resolved) = weak.try_consume(subscription) {
+			if let Some(resolved) = weak.try_consume(subscription, kept) {
 				return Ok(resolved);
 			}
 			// It closed between the liveness probe and the count bump (an idle teardown
-			// committing under us). Look again: `live_track` reclaims it and the track is
-			// requested again, rather than handing back a consumer of a dead track.
+			// committing under us), or its broadcast stopped keeping it. Look again: a track
+			// kept is judged for this read as one found closed is, and one gone is reclaimed
+			// and requested again, rather than handing back a consumer of a dead track.
 		};
 
 		// Only a handler that already took the request can be watching demand, so

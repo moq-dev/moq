@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import parallel_tests
 from test_env import dispatch_env
@@ -326,20 +326,21 @@ class QueryTests(unittest.TestCase):
         path.chmod(0o755)
         # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
         # dev-dependency of rs/dep, and rs/other is unrelated.
-        root = self.repo
-        bridge = {"packages": [{"dependencies": [{"kind": None, "path": f"{root}/rs/dep"}]}]}
+        # Exercise native Cargo paths even when the gate runs on Linux.
+        root = PureWindowsPath("C:/repo")
+        bridge = {"packages": [{"dependencies": [{"kind": None, "path": str(root / "rs/dep")}]}]}
         workspace = {
             "workspace_root": str(root),
             "packages": [
                 {
-                    "manifest_path": f"{root}/rs/dep/Cargo.toml",
+                    "manifest_path": str(root / "rs/dep/Cargo.toml"),
                     "dependencies": [
-                        {"kind": None, "path": f"{root}/rs/deep"},
-                        {"kind": "dev", "path": f"{root}/rs/dev"},
+                        {"kind": None, "path": str(root / "rs/deep")},
+                        {"kind": "dev", "path": str(root / "rs/dev")},
                     ],
                 },
-                {"manifest_path": f"{root}/rs/deep/Cargo.toml", "dependencies": []},
-                {"manifest_path": f"{root}/rs/other/Cargo.toml", "dependencies": []},
+                {"manifest_path": str(root / "rs/deep/Cargo.toml"), "dependencies": []},
+                {"manifest_path": str(root / "rs/other/Cargo.toml"), "dependencies": []},
             ],
         }
         cargo = self.bin / "cargo"
@@ -377,6 +378,7 @@ class QueryTests(unittest.TestCase):
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
+            ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
             ("clippy.toml", True),
@@ -967,12 +969,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
+                # standalone_locks, cargo_nix, rs_cross, and deny run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
                     if call.startswith("rs ")
-                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                    and not call.startswith(("rs standalone-locks", "rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
@@ -1038,6 +1040,13 @@ esac
             bumped["nodes"][node]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
+
+    def test_standalone_locks_follow_manifests_outside_rs(self):
+        self.change("new/workspace/Cargo.toml")
+        self.assertIn("rs standalone-locks --check", self.run_ci())
+        self.stub_ci()
+        subprocess.run(["bash", "sh/dispatch.sh", "fix", "origin/main"], cwd=self.repo, env=self.env, check=True)
+        self.assertIn("rs standalone-locks", (self.root / "calls").read_text().splitlines())
 
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (

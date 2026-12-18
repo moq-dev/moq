@@ -33,6 +33,8 @@ pub struct Subscriber {
 	/// Counts this subscription for the connection it serves, if a session's handle made it.
 	pub(super) _seat: Option<Seat>,
 	pub(super) largest: Reported,
+	/// One past the highest arrival handed out. The delivery record also retires stale keys.
+	pub(super) arrival_end: u64,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
 	pub(super) parks: bool,
@@ -424,7 +426,10 @@ impl Subscriber {
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
 		let handed = match &res {
-			Poll::Ready(Ok(Some(group))) => Some(group.start),
+			Poll::Ready(Ok(Some(group))) => {
+				self.arrival_end = self.arrival_end.max(group.start + 1);
+				Some(group.start)
+			}
 			_ => None,
 		};
 		self.settle_record(handed);
@@ -1189,8 +1194,8 @@ impl Subscriber {
 	///
 	/// Consumes the subscriber, so one handle carries exactly one cursor: an
 	/// arrival-order [`Subscriber`] or a key-order [`Ordered`], never both at once.
-	/// The two advance independently, and interleaving them produces a group stream that
-	/// is neither, which is why the choice is a handle rather than a method.
+	/// After arrival reads, ordering starts above the highest group handed out.
+	/// Lower keys are passed even if they arrive later.
 	pub fn ordered(mut self) -> Ordered {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -1201,11 +1206,17 @@ impl Subscriber {
 			}
 			Inner::Resume(_, logical) => logical.key_order = true,
 		}
+		let at = self.arrival_end;
+		if at > 0 {
+			// Both the group walk and the gap scan must start past the arrival reads.
+			self.settle_range(0..at);
+			self.pass_gap(at);
+		}
 		Ordered {
 			inner: self,
 			held: None,
 			gaps: BTreeMap::new(),
-			at: 0,
+			at,
 			started: false,
 			idle: None,
 			skips: None,
@@ -1928,7 +1939,10 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
-				cursor.state.read().poll_range_end(&cursor.filter.window)
+				ready!(cursor.state.read().poll_range_end::<()>(&cursor.filter.window))?;
+				// Cleanly if the read reaches only below where a drop or an abort cut the track.
+				cursor.end_read()?;
+				Poll::Ready(Ok(None))
 			}
 			// From the logical track's own end, not the serving copy's drain: a group the read
 			// leaves unread keeps that copy from draining.

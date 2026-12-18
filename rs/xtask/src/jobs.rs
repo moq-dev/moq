@@ -1,10 +1,20 @@
 use crate::run;
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, process::Command, sync::Mutex, thread};
+use std::{
+	env, fs,
+	path::Path,
+	process::{Command, Stdio},
+	sync::Mutex,
+	thread,
+};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Pool {
 	Check,
+	StandaloneLocks {
+		#[arg(long)]
+		check: bool,
+	},
 	Test {
 		#[arg(allow_hyphen_values = true)]
 		changed: String,
@@ -72,6 +82,27 @@ impl Pool {
 					jobs.push(command);
 				}
 			}
+			Self::StandaloneLocks { check } => {
+				let files = Command::new("git").args(["ls-files", "-z", "**/Cargo.lock"]).output()?;
+				ensure!(files.status.success(), "{}", String::from_utf8_lossy(&files.stderr));
+				// Standalone dependencies can be absent from the root workspace's cache.
+				// Let Cargo fetch them and retain existing pins when repairing the graph.
+				for lock in std::str::from_utf8(&files.stdout)?.split_terminator('\0') {
+					if lock == "Cargo.lock" {
+						continue;
+					}
+					let mut cargo = Command::new("cargo");
+					cargo.args(["metadata", "--format-version", "1"]);
+					if check {
+						cargo.arg("--locked");
+					}
+					cargo
+						.arg("--manifest-path")
+						.arg(Path::new(lock).with_file_name("Cargo.toml"));
+					cargo.stdout(Stdio::null());
+					jobs.push(cargo);
+				}
+			}
 			Self::Lint { args } => {
 				let mut lint = |script: &str| {
 					let mut cmd = Command::new("bash");
@@ -95,11 +126,6 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				lint(
 					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
 				);
-				for manifest in ["rs/kio/verify", "rs/moq-net/verify-verus", "rs/moq-relay/verify"] {
-					lint(&format!(
-						"cargo metadata --locked --format-version 1 --manifest-path {manifest}/Cargo.toml >/dev/null"
-					));
-				}
 				lint(
 					"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
 				);

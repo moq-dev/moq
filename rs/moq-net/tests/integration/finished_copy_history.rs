@@ -254,7 +254,14 @@ async fn place_time(ask: Ask) {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
 	config.proxy = true;
-	config.pool = moq_net::cache::Pool::unbounded();
+	// Upstream keeps a finished track for later lookups while it holds a group, so a refusal
+	// waits for its cache to let them go.
+	config.pool = match ask {
+		Ask::Refused | Ask::RefusedDownstream => {
+			moq_net::cache::Pool::new(moq_net::cache::Config::default().with_expiry(moq_net::cache::DEFAULT_EXPIRY))
+		}
+		_ => moq_net::cache::Pool::unbounded(),
+	};
 	let (publisher, driver) = origin::Producer::new(config);
 	support::harness::spawn(driver);
 	let broadcast = publisher.route("bcast", origin::RouteOptions::hidden()).unwrap();
@@ -347,13 +354,15 @@ async fn place_time(ask: Ask) {
 	match ask {
 		// The track leaves upstream's listing, so a range asking it is refused.
 		// Once the relay let go of its subscription to the finished track: one still open would
-		// answer the range from what the publisher's session still reads.
+		// answer the range from what the publisher's session still reads. Upstream keeps the
+		// dropped track while it holds a group, so its broadcast forgets it once its groups expire.
 		Ask::Refused | Ask::RefusedDownstream => {
 			kio::clock::timeout(TIMEOUT, support::unwanted(upstream_demand))
 				.await
 				.expect("the relay keeps its finished subscription")
 				.unwrap();
 			ended = None;
+			kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2 + Duration::from_secs(2)).await;
 		}
 		// The placed group's header lands, and its frame is held.
 		Ask::Abandoned => upstream.server_transport.split_unis(),

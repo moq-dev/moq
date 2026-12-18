@@ -164,7 +164,9 @@ parent catalog later adds an `include` carrying a transcript). Watch
 broadcast path or retrying on a timer:
 
 ```ts
-// Run after "@moq/watch/element" has loaded and <moq-watch> has mounted.
+import "@moq/watch/element";
+
+// Run after the element module has loaded and <moq-watch> has mounted.
 const el = document.querySelector("moq-watch");
 if (!el) throw new Error("Missing <moq-watch> element");
 
@@ -188,7 +190,7 @@ broadcast consumer, and decode JSON with
 
 ```ts
 import * as Json from "@moq/json";
-import * as Moq from "@moq/net";
+import "@moq/watch/element";
 import { Hang } from "@moq/watch";
 
 // Run after the element module has loaded and the node has mounted.

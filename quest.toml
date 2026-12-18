@@ -167,6 +167,7 @@ paths = [
 ]
 run = """
 python3 sh/js/workspace.py check --units moq-doc
+python3 doc/lib/snippets/check.py ts
 python3 sh/js/workspace.py test --units moq-doc
 """
 
@@ -642,6 +643,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh"]
 run = "python3 sh/rs/sort.test.py"
+
+[tests.tooling-standalone-locks]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/standalone-locks.test.py", "sh/xtask", "rs/xtask/", "Cargo.toml", "Cargo.lock", "rs/**/Cargo.toml", ".cargo/"]
+run = "python3 sh/rs/standalone-locks.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"

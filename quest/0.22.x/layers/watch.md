@@ -45,7 +45,3 @@ Follow the 2026-12-02 replan decisions in
   there and name it in `demo/web/src/watch.html`'s help text.
 - Prove placement, animation, audio mixing, and timing against the epic's shared
   fixture, matching `moq play` within its tolerance.
-
-## Required
-
-- [Specify compose.json in draft-lcurley-moq-compose and hang::compose](/quest/0.22.x/layers/spec.md) - what `@moq/watch` reads

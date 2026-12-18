@@ -34,7 +34,7 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
 | `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
 | `export` | `archive <url>` | Record every broadcast under the prefix into an object store. |
-| `play` | | Decode and play in a native window with sound. |
+| `play` | | Decode and play with sound, in a native window or the terminal. |
 | `transcode` | | Publish a just-in-time rendition ladder next to a broadcast. |
 | `announced` | `[prefix]` | Follow the broadcasts announced on a relay. |
 | `fetch` | `<track>` | Write one group of a track to stdout. |
@@ -241,17 +241,25 @@ MPEG-TS export is covered in the [MPEG-TS guide](/bin/ts#export).
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms          # fix the delay instead of measuring it
 moq ... play --stretch 500ms        # let audio trail the clock by up to 500 ms before it skips
+moq ... play --render terminal --audio off   # video in an SSH session
 moq ... play --video off            # audio only, without a window
 moq ... play --video off --metrics play.ndjson   # log what the speaker played
 ```
 
-Decodes H.264, H.265, and AV1 video with the platform hardware decoder where
+Choose the video output with `--render <window|terminal|kitty|halfblock>`.
+The default opens a native window. `terminal` uses Kitty graphics when detected
+and truecolor half-blocks otherwise, including inside tmux. Use `kitty` or
+`halfblock` to skip detection. Terminal playback requires a TTY on stdout.
+Press **q**, **Esc**, or **Ctrl-C** to quit. Redirect stderr with `2>moq.log`
+to keep logs while watching.
+
+Playback decodes H.264, H.265, and AV1 video with the platform hardware decoder where
 available, and Opus, PCM, AAC-LC, AC-3, and E-AC-3 audio in software. On macOS, AudioToolbox
 decodes AAC, AC-3, and E-AC-3 instead, HE-AAC and multichannel AAC included, and adds MP3 and FLAC audio. The opt-in `openh264`
 feature adds software H.264, which a host without a hardware decoder needs, and
 the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
-libvpx. The log
-names the decoder each track opened.
+libvpx. The log names the decoder each track opened. During terminal playback,
+logs are available only when stderr is redirected.
 
 Playback trails the live edge by `--delay`. The default, `auto`, measures how
 unevenly audio and video arrive with the browser player's
@@ -275,8 +283,8 @@ as a push-to-talk mute, plays as comfort noise at the level of the quietest audi
 heard before it, and counts as no gap or stall. The metrics total that comfort
 noise and name the media timestamp each utterance after it resumes from.
 
-The broadcast's announcement is its online signal, followed until the window
-closes. Playback starts when the name is announced. A
+The broadcast's announcement is its online signal, followed until the player
+exits. Playback starts when the name is announced. A
 [restarted publisher](#publisher-runs) starts it over on the new run, with a
 fresh catalog, decoders, and clock. When the announcement ends, what is playing
 finishes and the player waits for the name to return. The log names each run's

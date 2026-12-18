@@ -339,13 +339,13 @@ export function encode(root: Root): Root {
 	return value;
 }
 
-/** A catalog update carried a `broadcast` reference that walks above its reader's root. */
+/** A catalog or composition update carried a `broadcast` reference that walks above its reader's root. */
 export class EscapingBroadcast extends Error {
 	/** The offending reference, normalized. */
 	readonly broadcast: RelativeBroadcast;
 
 	constructor(broadcast: RelativeBroadcast) {
-		super(`catalog broadcast reference escapes the root or exceeds the path limits: ${broadcast}`);
+		super(`broadcast reference escapes the root or exceeds the path limits: ${broadcast}`);
 		this.name = "EscapingBroadcast";
 		this.broadcast = broadcast;
 	}

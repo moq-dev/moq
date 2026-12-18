@@ -4,11 +4,9 @@
 //! A front with standbys on keeps, for each read payload track, a metadata subscription on an
 //! alternate route of its identity ([`super::front`]). Every frame that subscription reports
 //! and the copy the track reads lacks is owed from the moment it was reported; while the track
-//! has no copy yet, its route still asked, every reported frame is. Once the oldest still owed
-//! is older than the readers' budget, the track lags: the front moves it to the alternate.
-//! Comparison is the only evidence, never silence, so a quiet track is never a dead one, and a
-//! frame the copy gave up as stale (dropped, superseded, or cut) is owed no more: only a frame
-//! its readers still wait on ages.
+//! has no copy yet, its route still asked, every reported frame is. A stall lasts from the first missing
+//! report across stale group replacements, even if the next report arrives just after the drop.
+//! Only a currently owed frame can trigger a move, so silence alone never proves lag.
 //!
 //! When neither the standby nor the copy shows progress for its patience, or the standby's
 //! feed ended or never opened, the standby reports quiet, so the front can open a fresh one,
@@ -234,6 +232,13 @@ impl Evidence {
 	}
 }
 
+/// A stale drop can precede the replacement report by the routes' latency difference.
+enum Stall {
+	Clear,
+	Owed(Instant),
+	Gap { since: Instant, cleared: Instant },
+}
+
 /// One track's standby; see the module docs.
 pub(super) struct Standby {
 	feed: Feed,
@@ -242,6 +247,7 @@ pub(super) struct Standby {
 	doublings: u32,
 	/// When either route last showed progress, the copy's progress then, and the reports seen.
 	progress: (Instant, Option<(u64, usize)>, u64),
+	stall: Stall,
 	deadline: Deadline,
 	timers: Deadlines,
 	/// It reported a lag, which it reports once: the front opens a fresh standby if one is
@@ -271,6 +277,7 @@ impl Standby {
 			},
 			doublings: patience,
 			progress: (now, None, 0),
+			stall: Stall::Clear,
 			deadline: Deadline::new(timers),
 			timers: timers.clone(),
 			fired: false,
@@ -301,14 +308,32 @@ impl Standby {
 		}
 		loop {
 			let now = self.observe(copy, budget, waiter);
-			let lag = self.evidence.owed.front().map(|owed| self.evidence.due(owed.at));
+			let seen = (copy.and_then(track::Consumer::progress), self.evidence.reports);
+			// Payload progress or a full budget without debt ends the carried stall.
+			if seen.0.is_some() && seen.0 != self.progress.1
+				|| matches!(self.stall, Stall::Gap { cleared, .. } if self.evidence.due(cleared) <= now)
+			{
+				self.stall = Stall::Clear;
+			}
+			let lag = if let Some(owed) = self.evidence.owed.front() {
+				let since = match self.stall {
+					Stall::Clear => owed.at,
+					Stall::Owed(since) | Stall::Gap { since, .. } => since,
+				};
+				self.stall = Stall::Owed(since);
+				Some(self.evidence.due(since))
+			} else {
+				if let Stall::Owed(since) = self.stall {
+					self.stall = Stall::Gap { since, cleared: now };
+				}
+				None
+			};
 			if lag.is_some_and(|lag| lag <= now) {
 				self.fired = true;
 				return Poll::Ready(Verdict::Lagged);
 			}
 			// A standby with no feed sees no progress: it reports quiet, and the front opens a
 			// fresh one, no sooner than the patience it doubles each time.
-			let seen = (copy.and_then(track::Consumer::progress), self.evidence.reports);
 			let over = self.feed.is_over();
 			if !over && (self.progress.1, self.progress.2) != seen {
 				self.progress = (now, seen.0, seen.1);

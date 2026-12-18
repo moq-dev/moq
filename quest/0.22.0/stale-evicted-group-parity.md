@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#12315](https://github.com/moq-dev/moq/issues/12315)
-
-## Related
-
-- [JS publisher accounting parity](/quest/0.22.0/js-publisher-accounting-parity.md) - touches `publisher_accounting` test suites (open PR #12287, non-blocking)

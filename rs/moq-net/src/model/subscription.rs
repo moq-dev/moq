@@ -650,6 +650,17 @@ impl Subscription {
 		floor
 	}
 
+	/// Whether every group this reads lies below `edge`: each range ends below it, none is a
+	/// live join, and the reader needs no live feed. What a track cut off at `edge` may answer
+	/// whole from its history.
+	pub(crate) fn below(&self, edge: u64) -> bool {
+		!self.feed
+			&& self.ranges.iter().all(|range| {
+				range.is_empty()
+					|| (!matches!(range.start, Start::Live { .. }) && range.end.is_some_and(|end| end < edge))
+			})
+	}
+
 	/// Whether every range starts at an exact group (a lite-07 Position) and ends, and nothing
 	/// asks for the live feed or waits on an upstream answer to place a start: a read whose
 	/// groups are named outright, which history can answer whole.

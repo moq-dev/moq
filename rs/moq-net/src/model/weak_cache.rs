@@ -9,8 +9,15 @@ use super::ordered::Ordered;
 /// Implemented by the weak consumer handles cached for dynamic dedup
 /// ([`super::broadcast::WeakConsumer`], [`super::track::TrackWeak`]).
 pub(crate) trait WeakEntry {
-	/// True once the underlying channel has closed (every producer dropped).
+	/// True once the entry can go: its underlying channel closed (every producer dropped), and
+	/// nothing keeps it for later lookups.
 	fn is_closed(&self) -> bool;
+
+	/// True while a producer serves the entry, which an insert under its key never replaces. An
+	/// entry neither live nor closed is kept for lookups until another takes its key.
+	fn is_live(&self) -> bool {
+		!self.is_closed()
+	}
 
 	/// True if both handles reference the same underlying channel.
 	fn same_channel(&self, other: &Self) -> bool;
@@ -42,7 +49,7 @@ where
 	K: Clone + Eq + Hash,
 	V: WeakEntry + Clone,
 {
-	/// Return a live handle for `key`, ignoring a closed one.
+	/// Return the handle for `key`, live or kept, ignoring a closed one.
 	///
 	/// Takes `&self` so a hit read through a shared guard writes nothing; a caller
 	/// reclaims a closed entry it finds with [`Self::remove`].
@@ -59,10 +66,10 @@ where
 	/// Returns the existing live handle (leaving it in place) when the key is
 	/// already live, so a caller racing to serve the same key can dedup onto it
 	/// rather than replace a good entry. Otherwise inserts `value` (replacing a
-	/// closed entry), runs a bounded GC pass, and returns `None`.
+	/// closed or kept entry), runs a bounded GC pass, and returns `None`.
 	pub fn insert(&mut self, key: K, value: V) -> Option<V> {
 		if let Some(existing) = self.map.get(&key)
-			&& !existing.is_closed()
+			&& existing.is_live()
 		{
 			return Some(existing.clone());
 		}

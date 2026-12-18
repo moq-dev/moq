@@ -57,6 +57,11 @@ fix *args:
     cargo hakari generate
     bash sh/rs/sort.sh
 
+# Refresh tracked standalone Cargo.lock files, or verify them with --check.
+[positional-arguments]
+standalone-locks *args:
+    sh/xtask jobs standalone-locks "$@"
+
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
 cargo-nix *args:
@@ -180,6 +185,12 @@ media-defaults:
 # nextest never builds examples, so every test run with `moq-audio/plugin-host` builds it first.
 test-plugins:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
+
+# Open the test plugins' editors in windows of the plugin host's own, on a
+# private virtual X server. macOS and Windows run them with `--run-ignored only`
+# on a desktop session.
+plugin-editors: test-plugins
+    xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp" just rs test -p moq-audio --features plugin-host --run-ignored only -E 'test(/^filter::plugin::tests::/)'
 
 # Test the capture, playback, and plugin host features, which the default test pass skips.
 # The capture and playback tests drive synthetic devices, so they need no hardware.
@@ -525,12 +536,14 @@ tsan suite="all":
 kani crate="":
     #!/usr/bin/env bash
     set -euo pipefail
-    crates=(kongest kuic moq-auth moq-net kixel-net)
+    crates=(kongest kuic kuic-sock moq-uring moq-auth moq-net kixel-net)
     target="${CARGO_TARGET_DIR:-target}/kani"
     prove() {
         case "$1" in
             kongest) cargo kani -p kongest --target-dir "$target" ;;
             kuic) cargo kani -p kuic --target-dir "$target" ;;
+            kuic-sock) cargo kani -p kuic-sock --target-dir "$target" ;;
+            moq-uring) cargo kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
             moq-auth) kani rs/moq-auth/verify/path.rs ;;
             moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
             kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
@@ -638,16 +651,21 @@ ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
 # Run moq-audio's ignored device tests: output devices against a private PulseAudio
-# null sink, then system and per-application capture against a private PipeWire.
+# null sink, system and per-application capture against a private PipeWire, and
+# the plugin editors on a private virtual X server. Each runs even when another fails.
 audio-devices:
     #!/usr/bin/env bash
     set -euo pipefail
+    source sh/checks.sh
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    python3 test/lib/pulse.py --dir "$dir/run" -- \
+    run python3 test/lib/pulse.py --dir "$dir/run" -- \
         just rs test -p moq-audio --features capture,playback,pulseaudio --run-ignored only -E 'not test(/benchmark_/)'
-    python3 test/lib/pipewire.py --dir "$dir/pw" -- \
+    run python3 test/lib/pipewire.py --dir "$dir/pw" -- \
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
+    # Outside the audio wrappers, which clear DISPLAY.
+    run just rs plugin-editors
+    finish
 
 # Compare a moq-net wire corpus with js/net after `just js install frozen`.
 [positional-arguments]

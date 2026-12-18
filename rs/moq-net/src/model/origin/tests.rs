@@ -180,6 +180,7 @@ async fn a_finished_logical_track_does_not_warn() {
 			query: None,
 			staged: None,
 			copy: None,
+			reached: None,
 			held: None,
 			wanted: true,
 			watch: None,

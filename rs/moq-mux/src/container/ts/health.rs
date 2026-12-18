@@ -1094,6 +1094,11 @@ mod test {
 						self.pmt(0, &[VIDEO, PEER]);
 					}
 				}
+				// On a constant-rate feed the PCR must occupy the same packet position
+				// in every slot, even when the tables aren't due.
+				while (self.out.len() - start) / 188 < self.slot.min(2) {
+					self.null();
+				}
 				if keep(t, Part::Pcr) {
 					self.pcr(clock(t, Part::Pcr) % PCR_WRAP, false);
 				}

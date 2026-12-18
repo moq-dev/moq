@@ -57,6 +57,9 @@ class SelectionTest(unittest.TestCase):
         (sh / "js").mkdir()
         (sh / "js/install.py").write_text("# Dependency setup is outside this selector fixture.\n")
         (sh / "coverage-tables.py").write_text("# Coverage validation is outside this selector fixture.\n")
+        snippets = self.root / "doc/lib/snippets"
+        snippets.mkdir(parents=True)
+        (snippets / "check.py").write_text("import pathlib, sys\npathlib.Path('checked').write_text(sys.argv[1])\n")
         changed = sh / "changed.sh"
         changed.write_text("#!/bin/sh\nprintf '%s\\n' js/auth/src/token.ts demo/pub/worker.ts quest/unrelated.md\n")
         changed.chmod(0o755)
@@ -97,6 +100,7 @@ class SelectionTest(unittest.TestCase):
         just.chmod(0o755)
         subprocess.run(["bash", "sh/dispatch.sh", "ci", "base"], cwd=self.root, env=env, check=True)
         self.assertEqual(calls.read_text().splitlines(), ["js test-changed", "js/auth/src/token.ts"])
+        self.assertEqual((self.root / "checked").read_text(), "ts")
         self.assertFalse(summary.exists())
 
     def test_cli_loads_without_shadowing_standard_library_modules(self):

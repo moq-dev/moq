@@ -77,7 +77,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	}
 }
 
-fn json_error(err: moq_json::Error) -> crate::Error {
+pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
 	match err {
 		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
 		moq_json::Error::Net(err) => crate::Error::Moq(err),

@@ -228,6 +228,9 @@ pub(crate) trait CMsgHdr {
 #[cfg(unix)]
 pub(crate) use imp::LEN;
 
+#[cfg(all(kani, target_os = "linux"))]
+mod proof;
+
 #[cfg(all(test, unix))]
 mod tests {
 	use std::mem;

@@ -5,10 +5,9 @@
  * A front with standbys on keeps, for each read payload track, a metadata subscription on an
  * alternate route of its identity (see `resume.ts`). Every frame that subscription reports and the
  * copy the track reads lacks is owed from the moment it was reported; while the track has no copy
- * to compare, every reported frame is. Once the oldest still owed is older than the readers'
- * budget, the track lags: the front moves it to the alternate. Comparison is the only evidence,
- * never silence, so a quiet track is never a dead one, and a frame the copy gave up as stale
- * (dropped, superseded, or cut) is owed no more: only a frame its readers still wait on ages.
+ * to compare, every reported frame is. A stall lasts from the first missing
+ * report across stale group replacements, even if the next report arrives just after the drop.
+ * Only a currently owed frame can trigger a move, so silence alone never proves lag.
  *
  * When neither the standby nor the copy shows progress for its patience, or the standby's feed
  * ended or never opened, the standby reports quiet, so the front can open a fresh one, on another
@@ -279,6 +278,7 @@ export class Standby {
 		settle: () => Instant | undefined = () => undefined,
 	): Promise<Verdict | undefined> {
 		const reading = this.#read(copy);
+		let stall: { since: Instant; cleared?: Instant } | undefined;
 		try {
 			for (;;) {
 				if (this.#closed) return undefined;
@@ -291,12 +291,25 @@ export class Standby {
 				const floor = settle();
 				const held = copy();
 				if (held) this.#evidence.settle(held);
+				const seen = { copy: held && hooks.cachedProgress(held), reports: this.#evidence.reports };
+				// Payload progress or a full budget without debt ends the carried stall.
+				if (
+					(seen.copy !== undefined && seen.copy !== this.#progress.copy) ||
+					(stall?.cleared && this.#evidence.due(stall.cleared).le(at))
+				) {
+					stall = undefined;
+				}
 				const oldest = this.#evidence.owed[0];
-				const lag = oldest && this.#evidence.due(oldest.at);
+				let lag: Instant | undefined;
+				if (oldest) {
+					stall = { since: stall?.since ?? oldest.at };
+					lag = this.#evidence.due(stall.since);
+				} else if (stall) {
+					stall.cleared ??= at;
+				}
 				if (lag?.le(at)) return "lagged";
 				// A standby with no feed sees no progress: it reports quiet, and the front opens a
 				// fresh one, no sooner than the patience it doubles each time.
-				const seen = { copy: held && hooks.cachedProgress(held), reports: this.#evidence.reports };
 				if (
 					!this.#feed.over &&
 					(seen.copy !== this.#progress.copy || seen.reports !== this.#progress.reports)

@@ -53,7 +53,7 @@ moq --connect https://relay.example.com --broadcast my-stream.hang export ts | \
     ffplay -
 ```
 
-Play the broadcast in a native window and speaker (requires `--features play` when building):
+Play the broadcast in a native window, or the terminal with `--render terminal`, and the speaker (requires `--features play` when building):
 
 ```bash
 moq --connect https://relay.example.com --broadcast my-stream.hang play

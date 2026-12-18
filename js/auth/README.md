@@ -79,9 +79,11 @@ know, so check `request.relay` before sending one newer than that relay:
 ```typescript
 import { type Grant, RequestSchema } from "@moq/auth";
 
-const request = RequestSchema.parse(await body.json());
-const grant: Grant = { subscribe: { path: [""], rate: 8_000_000 }, expires: 4102444800, revalidate: 60 };
-return Response.json(grant);
+async function authorize(body: Request) {
+  const request = RequestSchema.parse(await body.json());
+  const grant: Grant = { subscribe: { path: [""], rate: 8_000_000 }, expires: 4102444800, revalidate: 60 };
+  return Response.json(grant);
+}
 ```
 
 ### Working example

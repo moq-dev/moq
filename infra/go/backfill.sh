@@ -37,9 +37,9 @@ for v in $versions; do
     if grep -qxF "$v" <<<"$have"; then
         continue
     fi
-    gomod=$(go mod download -json "$MODULE@$v" | jq -r .GoMod)
+    gomod=$(go mod download -json "$MODULE@$v" | jq --binary -r .GoMod)
     # A version since the per-platform split also needs the lib modules it requires.
-    libs=$(go mod edit -json "$gomod" | jq -r --arg prefix "$MODULE/lib/" \
+    libs=$(go mod edit -json "$gomod" | jq --binary -r --arg prefix "$MODULE/lib/" \
         '.Require[]? | select(.Path | startswith($prefix)) | .Path')
     for m in "$MODULE" $libs; do
         [[ "$m" == "$MODULE" ]] || go mod download "$m@$v"

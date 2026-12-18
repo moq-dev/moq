@@ -1287,11 +1287,10 @@ fn send_one(
 ) -> io::Result<()> {
 	let SendOne {
 		to,
-		ecn,
-		src_ip,
 		segment,
 		resent,
 		payload,
+		..
 	} = *one;
 	// SAFETY: `index` is within the headers `TxBuf::send` reserved, and every
 	// operation gets its own.
@@ -1307,6 +1306,46 @@ fn send_one(
 	hdr.hdr.msg_iov = &raw mut hdr.iov;
 	hdr.hdr.msg_iovlen = 1;
 
+	encode_control(hdr, one);
+	let hdr_ptr = &raw const hdr.hdr;
+
+	// Count the send before the slab owns it, so the `SendOp` below is the only
+	// thing that can release the slot. Completions only run from the worker's
+	// pump, so the count cannot reach zero while this call is still staging.
+	staging.sock.stage_tx(staging.id);
+	let key = shared.insert(Op::Send(SendOp {
+		sock: staging.sock.clone(),
+		id: staging.id,
+		expect: len,
+		to,
+		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
+		resent,
+		payload,
+	}));
+	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
+		.build()
+		.user_data(key);
+	if let Err(err) = shared.push(&entry) {
+		// Dropping the send can wake a new submitter inline.
+		let op = shared.ops.borrow_mut().remove(key as usize);
+		drop(op);
+		return Err(err);
+	}
+	staging.sock.metrics.tx_sends.add(1);
+	Ok(())
+}
+
+#[cfg(kani)]
+mod proof;
+
+fn encode_control(hdr: &mut SendHdr, one: &SendOne) {
+	let SendOne {
+		to,
+		ecn,
+		src_ip,
+		segment,
+		..
+	} = *one;
 	// SAFETY: the control buffer is zeroed, aligned, and `CONTROL_LEN` holds
 	// every message at once (a u16 fits where `CONTROL_LEN` budgets an int);
 	// `msg_controllen` is set to the total first so `CMSG_NXTHDR` walks it.
@@ -1383,32 +1422,6 @@ fn send_one(
 			None => {}
 		}
 	}
-	let hdr_ptr = &raw const hdr.hdr;
-
-	// Count the send before the slab owns it, so the `SendOp` below is the only
-	// thing that can release the slot. Completions only run from the worker's
-	// pump, so the count cannot reach zero while this call is still staging.
-	staging.sock.stage_tx(staging.id);
-	let key = shared.insert(Op::Send(SendOp {
-		sock: staging.sock.clone(),
-		id: staging.id,
-		expect: len,
-		to,
-		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
-		resent,
-		payload,
-	}));
-	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
-		.build()
-		.user_data(key);
-	if let Err(err) = shared.push(&entry) {
-		// Dropping the send can wake a new submitter inline.
-		let op = shared.ops.borrow_mut().remove(key as usize);
-		drop(op);
-		return Err(err);
-	}
-	staging.sock.metrics.tx_sends.add(1);
-	Ok(())
 }
 
 /// Arm (or re-arm) the socket's receive. Failure is recorded on the socket.

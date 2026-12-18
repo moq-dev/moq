@@ -5286,7 +5286,7 @@ mod tests {
 		}
 		// Segment 2's group ended, as a listed segment's always has, and the cache let it go, so
 		// serving it asks the track that gives up, as a relay's copy asks upstream.
-		let _requests = video0.track.requests();
+		let requests = video0.track.requests();
 		let frame = vp8_frame(4_000_000, true);
 		let lost = create_with(
 			&video0.track,
@@ -5308,7 +5308,8 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		video0.track.evict(lost.start);
-		drop(video0);
+		// The rung retires whole: a fill handler left behind would keep serving its history.
+		drop((video0, requests));
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
 			match segment {

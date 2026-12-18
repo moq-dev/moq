@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
 - `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`), kept once `stats::Config::with_tracks(true)` opts in. Off by default, so sessions keep no per-track state, and published stats gain no per-track rows either way.
 
+### Changed
+
+- A track whose producer drops, finished or not, stays readable in its open broadcast while its cache holds a group or its `track::Requests` handler lives: that handler keeps serving fills below where the track was cut until it drops or the broadcast closes, and a fetch below the cut or a read bounded below it (or below the declared end) is answered from what was kept, ending cleanly. With no `broadcast::Requests` handler to serve the name anew, any other read reaching a group it holds, or that its `track::Requests` handler still fills, drains what was kept, then ends as the track did (`Error::Dropped` if it never finished); otherwise a live read is asked anew, or finds nothing. Creating a track under its name replaces it. A relay's received copy answers only reads naming groups it holds whole, every frame of them still held.
+- An origin re-asking a source after a copy failed splices the answer only if it reaches past every copy of the track that failed (by written group and frame), so a source answering with the same content again, on the same channel or a fresh one, ends the track rather than looping.
+
 ### Deprecated
 
 - `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.

@@ -54,10 +54,10 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 capture = ["moq-video/capture", "moq-audio/capture"]
 # Just-in-time transcoding (moq ... transcode).
 transcode = ["dep:moq-transcode"]
-# Native playback (`moq ... play`): decode into a wgpu window and a cpal
+# Native playback (`moq ... play`): decode into a wgpu window or the terminal, and a cpal
 # speaker. Off by default because it pulls both graphics and audio device stacks
 # into a binary that may only be routing containers or serving gateways.
-play = ["moq-video/render", "moq-audio/playback", "dep:pollster", "dep:wgpu", "dep:winit"]
+play = ["moq-video/render", "moq-audio/playback", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows"]
 # Preflight asks the native decoder tables which backends could open a
 # rendition. Only play needs device output and rendering. Forward the same
 # features to the decoders in both builds.
@@ -129,7 +129,11 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 wgpu = { workspace = true, optional = true }
 winit = { version = "0.30.13", optional = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = ["Win32_System_Console", "Win32_Foundation"] }
+
 [target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 sd-notify = { workspace = true }
 
 [dev-dependencies]
@@ -157,10 +161,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # Plays the `announced` view's frames on a virtual terminal, scrolling included.
 vt100 = "0.18.1"
 workspace-hack = { path = "../workspace-hack" }
-
-[target.'cfg(unix)'.dev-dependencies]
-# Sends the signals the `auth serve` shutdown test checks.
-libc = { workspace = true }
 
 [[bench]]
 name = "play_buffer"
