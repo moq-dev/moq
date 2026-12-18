@@ -891,6 +891,7 @@ impl Driver {
 		let channels = config.channels as usize;
 		let sample_rate = config.sample_rate as f64;
 		let mut epoch = None;
+		let mut previous = None;
 		let health = failures.failures.clone();
 
 		device
@@ -900,14 +901,18 @@ impl Driver {
 					let timestamp = info.timestamp();
 					let epoch = *epoch.get_or_insert(timestamp.callback);
 					let now = timestamp.callback.saturating_duration_since(epoch);
-					let played_at = timestamp.playback.saturating_duration_since(epoch)
-						+ Duration::from_secs_f64((data.len() / channels) as f64 / sample_rate);
+					let frames = data.len() / channels;
+					let delay = confirmed_delay(
+						&mut previous,
+						timestamp.playback.checked_duration_since(timestamp.callback),
+					);
+					let ahead = delay.unwrap_or_default();
+					let played_at = now
+						.saturating_add(ahead)
+						.saturating_add(Duration::from_secs_f64(frames as f64 / sample_rate));
 					mixer.complete(now);
-					// Audio is placed on the clock where it is heard: the buffer's first
-					// frame sounds this long after the callback.
-					let delay = timestamp.playback.checked_duration_since(timestamp.callback);
-					mixer.latency(delay, data.len() / channels);
-					mixer.fill(data, played_at, crate::ring::host() + delay.unwrap_or_default());
+					mixer.latency(delay, frames);
+					mixer.fill(data, played_at, crate::ring::host() + ahead);
 					health.played.fetch_add(1, Ordering::Relaxed);
 				},
 				move |error| {
@@ -1071,8 +1076,15 @@ impl Driver {
 	}
 }
 
+// A single bad host timestamp must neither hold a drain open nor become the
+// five-second peak. Count only delay present in two successive callbacks.
+fn confirmed_delay(previous: &mut Option<Duration>, delay: Option<Duration>) -> Option<Duration> {
+	std::mem::replace(previous, delay).zip(delay).map(|(a, b)| a.min(b))
+}
+
 #[cfg(test)]
 mod tests {
+	mod timestamp;
 	use super::*;
 	use crate::playback::sink::{self, Input};
 
