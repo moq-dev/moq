@@ -33,12 +33,10 @@ own tests. Check every reference to either wire engine under
 helper in `group.rs` and `ietf::Version` in `group.rs`, `object.rs` and
 `track.rs`. Keep the shared pieces internal to the lower layer.
 
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ judge the 0.23 wire split by
+measuring the dependency graph and build cost against the real baseline
+(rejected: keeping the six-package target and requiring further dependency cuts).
+
 ## Role
 
 - advice
-
-## Waiting
-
-- Maintainer: The wire split targets roughly six dependents, but those six alone currently select 16 packages for testing. How should the 0.23 plan judge the split?
-  - Measure the dependency graph and build cost (Recommended) - Keep the architecture and check independent engine edits against the real baseline.
-  - Keep the six-package target - Require further dependency cuts beyond moving the engines to reach it.

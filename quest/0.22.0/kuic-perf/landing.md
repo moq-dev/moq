@@ -47,8 +47,11 @@ Guidance, for the implementer to confirm against the tree:
   included, has no bound against its base since the maintainer removed
   kuic's 1% per-row budget
   ([moq-dev/moq#11565](https://github.com/moq-dev/moq/pull/11565#issuecomment-7676555344))
-  and its fixed multipath budgets (2026-12-17); what the landing count flags
-  for those rows is under `## Waiting`.
+  and its fixed multipath budgets (2026-12-17).
+  Decided 2026-12-18 (maintainer, `/quest-run`): ✅ post the landing's risen
+  rows on its PR, and file a `0` quest only for a control row that moved
+  (rejected: filing a `0` quest when a row rises past its PR's `## Validation`
+  figure; keeping a landing-only per-row bound).
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
   [ci/README.md](/quest/0.22.0/ci/README.md)'s 2026-12-06 rule banning per-repo
@@ -101,10 +104,3 @@ revert it and check the revert's count passes; and check a landing outside
 the trigger runs nothing.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: each increase is measured and explained on its PR). What should this post-merge landing count flag for rows other than the controls, which no longer have a bound?
-  - Post the landing's risen rows on its PR, and file a `0` quest only for a control row that moved (Recommended) - matches the per-PR rule, which explains rises rather than bounding them
-  - File a `0` quest for a row that rose beyond the figure its PR's `## Validation` recorded - catches a landing that differs from what was reviewed, but needs the count to parse PR bodies
-  - Keep a landing-only per-row bound that files a `0` quest - restores, post-merge only, the fixed threshold the maintainer removed as arbitrary

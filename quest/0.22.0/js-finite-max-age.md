@@ -35,9 +35,7 @@ unlimited. Check both directions through the model and codec, including
 an update from finite to unlimited, OLD versus DROP and ledger grace.
 Keep a legacy round trip and run `just test interop --all`.
 
-## Waiting
-
-- Maintainer: The JS model treats the largest accepted live Max Age as unlimited and loses its OLD verdict. How should it handle this boundary?
-  - Move the internal bound to `2 ** 53` (Recommended) - Preserve numeric comparisons and match Rust's observable behavior. This would retain an internal sentinel outside the accepted input range.
-  - Use explicit unlimited state - Remove the sentinel by carrying `number | null` through range folding, joins, retunes and expiry, at the cost of changing comparisons throughout the hot path.
-  - Leave the alias in place - Avoid changing the hot path and accept the discrepancy at this extreme value.
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ move the internal bound to
+`2 ** 53` ms and derive `ledger.ts`'s `UNLIMITED` from it, preserving numeric
+comparisons and matching Rust's observable behavior (rejected: explicit
+`number | null` unlimited state through the hot path; leaving the alias in place).
