@@ -51,10 +51,12 @@ export interface Sample<S> {
  * deltas but still reports a reset: arrival times say nothing about the time between the samples,
  * since a congested report arrives late and in a burst.
  */
-export function withUptime<S extends { transport?: Stats.Transport }>(
-	sample: Sample<S>,
-	previous: Report<S>,
-): Sample<S> {
+export function withUptime<
+	S extends {
+		/** The transport stats whose `uptime` times the interval. */
+		transport?: Stats.Transport;
+	},
+>(sample: Sample<S>, previous: Report<S>): Sample<S> {
 	const before = previous.snapshot.transport?.uptime;
 	const after = sample.current.snapshot.transport?.uptime;
 	if (before === undefined || after === undefined || after.le(before)) {

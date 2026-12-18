@@ -724,15 +724,19 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 
 /** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
 export interface EventOptions {
+	/** Listen in the capture phase. */
 	capture?: boolean;
+	/** Remove the listener after its first call. */
 	once?: boolean;
+	/** Promise the listener never calls `preventDefault()`. */
 	passive?: boolean;
+	/** Remove the listener when this signal aborts, as well as when the effect reruns or closes. */
 	signal?: AbortSignal;
 }
 
 /** Any object with a DOM-style `addEventListener`: an element, `window`, a `WebSocket`, or an `EventTarget`. */
 export interface EventTargetLike {
-	// `never` accepts every target's listener type: their overloads differ, and only the call is typed.
+	/** Register `listener` for `type`. It is typed `never` so every target's overloads match: only the call is typed. */
 	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
 }
 
@@ -743,7 +747,10 @@ export interface EventTargetLike {
  */
 export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
 	? Exclude<E, string>
-	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+	: T extends {
+				/** The generic overload whose listener the event is inferred from. */
+				addEventListener(type: string, listener: infer L, ...rest: never[]): unknown;
+			}
 		? L extends (event: infer E) => unknown
 			? E
 			: never

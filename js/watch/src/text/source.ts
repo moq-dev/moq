@@ -14,9 +14,10 @@ export function renderable(config: Catalog.TextConfig): boolean {
 
 /** Signals the source reads. */
 export type SourceInput = {
+	/** The broadcast to read captions from. */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The selected caption track name, or `undefined` for off (the default; captions are opt-in).
+	/** The selected caption rendition ID, or `undefined` for off (the default; captions are opt-in). */
 	target: Getter<string | undefined>;
 };
 
@@ -25,14 +26,15 @@ export type SourceProps = Inputs<SourceInput>;
 
 /** Signals the source derives. */
 export type SourceOutput = {
-	// The catalog text section, or undefined when the broadcast publishes no captions.
+	/** The catalog text section, or undefined when the broadcast publishes no captions. */
 	catalog: Getter<Catalog.Text | undefined>;
 
-	// Every text rendition, keyed by track name, for a picker to list.
+	/** Every text rendition, keyed by rendition ID, for a picker to list. */
 	available: Getter<Record<string, Catalog.TextConfig>>;
 
-	// The selected track name and its config, or undefined when off / not found.
+	/** The selected rendition ID, or undefined when off or not found. */
 	track: Getter<string | undefined>;
+	/** The selected rendition's config, whose `track` names the track it reads. */
 	config: Getter<Catalog.TextConfig | undefined>;
 };
 

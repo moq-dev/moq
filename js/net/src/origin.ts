@@ -2023,7 +2023,12 @@ export interface RouteOptions {
 	 * epoch wins over every older one of the identity, cheaper or not. Naming an identity grants
 	 * nothing: publishing still needs the path's grant.
 	 */
-	identity?: { id: Identity.Valid; epoch: bigint };
+	identity?: {
+		/** The stable identity to serve. */
+		id: Identity.Valid;
+		/** The restart counter, higher than every epoch this identity announced before. */
+		epoch: bigint;
+	};
 }
 
 /** Options for a new {@link Producer}. */

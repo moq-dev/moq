@@ -7,10 +7,12 @@ import { normalizeSource, type Source } from "./types.ts";
 
 /** Signals the capture reads. */
 export type CaptureInput = {
-	// The raw capture source to pump frames from.
+	/** The raw capture source to pump frames from. */
 	source: Getter<Source | undefined>;
-	// Clockwise turn a landscape frame needs to appear upright, usually a Camera's `orientation`.
-	// Ignored for portrait frames and for frames that carry their own rotation. Defaults to 0.
+	/**
+	 * Clockwise turn a landscape frame needs to appear upright, usually a Camera's `orientation`.
+	 * Ignored for portrait frames and for frames that carry their own rotation. Defaults to 0.
+	 */
 	orientation: Getter<number>;
 };
 
@@ -28,10 +30,22 @@ export type CaptureOutput = {
 	 * `latestFrame(effect, capture.out.frames)` to follow replacements and borrow the latest.
 	 */
 	frames: Getter<Fanout<VideoFrame> | undefined>;
-	// The captured dimensions and source scale, sampled together for each frame.
-	display: Getter<{ width: number; height: number; scale?: number } | undefined>;
-	// Clockwise rotation needed to show the live frames upright. Frames never carry their own
-	// VideoFrame.rotation: it is moved here, so every reader applies exactly one turn.
+	/** The captured dimensions and source scale, sampled together for each frame. */
+	display: Getter<
+		| {
+				/** The frame width in pixels. */
+				width: number;
+				/** The frame height in pixels. */
+				height: number;
+				/** Native pixels per logical pixel, from the source config; undefined for a source without one. */
+				scale?: number;
+		  }
+		| undefined
+	>;
+	/**
+	 * Clockwise rotation needed to show the live frames upright. Frames never carry their own
+	 * VideoFrame.rotation: it is moved here, so every reader applies exactly one turn.
+	 */
 	rotation: Getter<number>;
 };
 

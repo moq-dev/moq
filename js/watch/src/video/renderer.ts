@@ -21,12 +21,13 @@ export type Visible = "never" | "always" | (string & {});
 
 /** Signals the renderer reads. */
 export type RendererInput = {
+	/** The canvas to draw into, or undefined to draw nothing. */
 	canvas: Getter<Video.Canvas | undefined>;
 
-	// When video is downloaded relative to the canvas position. See {@link Visible}. Defaults to "20%".
+	/** When video is downloaded relative to the canvas position. See {@link Visible}. Defaults to "20%". */
 	visible: Getter<Visible>;
 
-	// Which graphics API draws the frames. See {@link Video.Backend}. Defaults to "auto".
+	/** Which graphics API draws the frames. See {@link Video.Backend}. Defaults to "auto". */
 	backend: Getter<Video.Backend>;
 };
 

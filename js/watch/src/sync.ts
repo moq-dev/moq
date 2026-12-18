@@ -87,8 +87,10 @@ export type SyncProps = Inputs<SyncInput>;
 
 /** Signals the sync derives. */
 export type SyncOutput = {
-	// Derived: whether the delay is "instant". Numeric and "auto" delays share `false`, so readers
-	// that only care about the mode don't rerun when the number changes.
+	/**
+	 * Derived: whether the delay is "instant". Numeric and "auto" delays share `false`, so readers
+	 * that only care about the mode don't rerun when the number changes.
+	 */
 	instant: Getter<boolean>;
 
 	/**
@@ -102,22 +104,30 @@ export type SyncOutput = {
 	 */
 	reference: Getter<number | undefined>;
 
-	// The resolved delay from the live edge to the playhead: the configured number, or in "auto" the
-	// largest registered playout target, at most DELAY_MAX. Zero for "instant".
+	/**
+	 * The resolved delay from the live edge to the playhead: the configured number, or in "auto" the
+	 * largest registered playout target, at most DELAY_MAX. Zero for "instant".
+	 */
 	delay: Getter<Duration>;
 
-	// The media timestamp of the most recently received frame.
+	/** The greatest media timestamp received across tracks. */
 	timestamp: Getter<Duration | undefined>;
 
-	// Derived: true when a lookahead is configured. Buffered playback lets the reference stay
-	// anchored so future-dated frames build up, re-anchoring (skipping ahead) only once they
-	// would sit further than `maxDelay` ahead of the playhead, and subscribes oldest group first.
-	// See `reset()`.
+	/**
+	 * Derived: true in DVR playback, and in live playback when a lookahead is configured and the
+	 * delay is not "instant", which ignores the lookahead. Buffered playback lets the reference stay
+	 * anchored so future-dated frames build up, re-anchoring (skipping ahead) only once they
+	 * would sit further than `maxDelay` ahead of the playhead, and subscribes oldest group first.
+	 * See `reset()`.
+	 */
 	buffered: Getter<boolean>;
 
-	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Feeds the
-	// transport subscription and the container consumer, which bound the same span and join this far
-	// behind the live edge. Always finite.
+	/**
+	 * Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead; "instant"
+	 * counts no lookahead, and DVR playback without one reads one second ahead. Feeds the transport
+	 * subscription and the container consumer, which bound the same span and join this far behind the
+	 * live edge. Always finite.
+	 */
 	maxDelay: Getter<Duration>;
 };
 

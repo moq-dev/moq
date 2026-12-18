@@ -110,11 +110,23 @@ export interface WebSocketLike {
 	/** Called once the handshake completes. */
 	onopen: ((ev: unknown) => void) | null;
 	/** Called with each message received. */
-	onmessage: ((ev: { data: unknown }) => void) | null;
+	onmessage:
+		| ((ev: {
+				/** The message payload. */
+				data: unknown;
+		  }) => void)
+		| null;
 	/** Called when the connection fails. */
 	onerror: ((ev: unknown) => void) | null;
 	/** Called once the connection closes. */
-	onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+	onclose:
+		| ((ev: {
+				/** The close code, if the peer sent one. */
+				code?: number;
+				/** The close reason, if the peer sent one. */
+				reason?: string;
+		  }) => void)
+		| null;
 }
 
 /** A socket the ponyfill can wrap. The platform `WebSocket` types its event handlers

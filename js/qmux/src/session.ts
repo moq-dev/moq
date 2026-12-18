@@ -456,7 +456,9 @@ export interface SendStream extends WritableStream<Uint8Array> {
 
 /** A bidirectional stream whose send half is a {@link SendStream}. */
 export interface BidirectionalStream {
+	/** The receive half. */
 	readonly readable: ReceiveStream;
+	/** The send half. */
 	readonly writable: SendStream;
 }
 
@@ -2082,9 +2084,13 @@ export class Session {
 		return "reliable-only" as const;
 	}
 
-	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is required by the W3C dictionary. */
+	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is always empty: no datagram stats are reported, but the W3C dictionary requires it. */
 	async getStats() {
-		return { datagrams: {}, ...this.#creditStats.snapshot() };
+		return {
+			/** Always empty: no datagram stats are reported, but the W3C dictionary requires it. */
+			datagrams: {},
+			...this.#creditStats.snapshot(),
+		};
 	}
 }
 

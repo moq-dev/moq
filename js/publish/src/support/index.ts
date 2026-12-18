@@ -16,34 +16,50 @@ export type { Level };
 
 /** Whether a codec encodes in hardware and in software. */
 export type Codec = {
-	hardware?: boolean; // undefined when we can't detect hardware acceleration
+	/** Whether a hardware encoder exists, or undefined when acceleration can't be detected. */
+	hardware?: boolean;
+	/** Whether a software encoder exists. */
 	software: boolean;
 };
 
 /** Which audio codecs encode. */
 export type Audio = {
+	/** AAC encoding. */
 	aac: Level;
+	/** Opus encoding. */
 	opus: Level;
 };
 
 /** Which video codecs encode. */
 export type Video = {
+	/** H.264 encoding. */
 	h264: Codec;
+	/** H.265 encoding. */
 	h265: Codec;
+	/** VP8 encoding. */
 	vp8: Codec;
+	/** VP9 encoding. */
 	vp9: Codec;
+	/** AV1 encoding. */
 	av1: Codec;
 };
 
 /** The full publishing support report. */
 export type Full = {
+	/** `full` with WebTransport, `partial` when the connection falls back to WebSocket. */
 	webtransport: Level;
+	/** Audio capture and encoding. */
 	audio: {
+		/** Whether the browser can capture audio, which needs an AudioWorklet. */
 		capture: boolean;
+		/** Which audio codecs encode. */
 		encoding: Audio;
 	};
+	/** Video capture and encoding. */
 	video: {
+		/** How well the browser captures video. */
 		capture: Level;
+		/** Which video codecs encode, or undefined without WebCodecs. */
 		encoding: Video | undefined;
 	};
 };

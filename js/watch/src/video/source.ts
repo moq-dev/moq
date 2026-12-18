@@ -9,34 +9,45 @@ import { accepted } from "./supported.ts";
 
 /** What the viewer wants from the video rendition; the source picks the best one within it. */
 export type Target = {
-	// Optional manual override for the selected rendition name.
+	/** A rendition ID to select, overriding every other field while that rendition is enabled and this browser can decode it. */
 	name?: string;
 
-	// Maximum desired pixel area (codedWidth * codedHeight).
+	/** Maximum desired pixel area (codedWidth * codedHeight). */
 	pixels?: number;
 
-	// Maximum desired width in pixels as shown: the coded width, or the coded height once the
-	// section's rotation turns the picture sideways.
+	/**
+	 * Maximum desired width in pixels as shown: the coded width, or the coded height once the
+	 * section's rotation turns the picture sideways.
+	 */
 	width?: number;
 
-	// Maximum desired height in pixels as shown, like `width`. With `width`, the box's shape also prefers the
-	// renditions shown in its orientation, landscape or portrait.
+	/**
+	 * Maximum desired height in pixels as shown, like `width`. With `width`, the box's shape also prefers the
+	 * renditions shown in its orientation, landscape or portrait.
+	 */
 	height?: number;
 
-	// Maximum desired bitrate in bits per second, a cap rather than a hint: selection picks the
-	// best rendition within it, and `0` picks the lowest rendition with a known bitrate.
-	// Omit it to select from the `rate` input instead.
+	/**
+	 * Desired bitrate budget in bits per second: selection picks the highest-bitrate rendition within
+	 * it, or the lowest rendition with a known bitrate when none fits (so `0` picks the lowest). Not a
+	 * guarantee: `name` overrides it, orientation and preference narrow the candidates first, and a
+	 * size budget's ranking wins where they conflict. Omit it to select from the `rate` input instead.
+	 */
 	bitrate?: number;
 };
 
 /** Signals the source reads. */
 export type SourceInput = {
+	/** The broadcast to read video from. */
 	broadcast: Getter<Broadcast | undefined>;
+	/** The desired rendition, or automatic selection when unset. */
 	target: Getter<Target | undefined>;
 
-	// The receive rate in bits per second this video may spend, used to auto-select a rendition
-	// when the target has no explicit bitrate. A `Player` wires its viewer grant less its audio.
-	// While `undefined`, selection keeps the last rate it had, or ranks alone without one.
+	/**
+	 * The receive rate in bits per second this video may spend, used to auto-select a rendition
+	 * when the target has no explicit bitrate. A `Player` wires its viewer grant less its audio.
+	 * While `undefined`, selection keeps the last rate it had, or ranks alone without one.
+	 */
 	rate: Getter<number | undefined>;
 };
 
@@ -45,15 +56,20 @@ export type SourceProps = Inputs<SourceInput>;
 
 /** Signals the source derives. */
 export type SourceOutput = {
+	/** The catalog's video section, or undefined when it has none. */
 	catalog: Getter<Catalog.Video | undefined>;
+	/** The renditions this browser can decode, keyed by ID. */
 	available: Getter<Record<string, Catalog.VideoConfig>>;
 
-	// Why no rendition can be chosen, or undefined while healthy or still probing. A
-	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	/**
+	 * Why no rendition can be chosen, or undefined while healthy or still probing. A
+	 * `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	 */
 	error: Getter<Error | undefined>;
 
-	// The name of the active rendition.
+	/** The active rendition's ID. */
 	track: Getter<string | undefined>;
+	/** The active rendition's config. */
 	config: Getter<Catalog.VideoConfig | undefined>;
 
 	/**

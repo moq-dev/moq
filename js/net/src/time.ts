@@ -10,7 +10,10 @@ import { StreamCode, Stream as StreamError } from "./error.ts";
 import { toNumber } from "./util/bigint.ts";
 
 /** Units per second for a {@link Timestamp}'s value, e.g. `1000` for milliseconds. */
-export type Timescale = number & { readonly _brand: "timescale" };
+export type Timescale = number & {
+	/** Brands the number, so a plain number is not accepted as a timescale. */
+	readonly _brand: "timescale";
+};
 
 /**
  * Named timescales and a checked constructor.

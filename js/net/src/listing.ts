@@ -36,7 +36,19 @@ export type Kind = "track" | "datagrams";
  *
  * @public
  */
-export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; info: datagram.Info };
+export type Listed =
+	| {
+			/** A track of groups. */
+			type: "track";
+			/** The track's fixed properties. */
+			info: track.Info;
+	  }
+	| {
+			/** A datagram track. */
+			type: "datagrams";
+			/** The datagram track's fixed properties. */
+			info: datagram.Info;
+	  };
 
 /**
  * What a {@link Tracks} listing reports, in order.
@@ -54,13 +66,40 @@ export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; 
  * @public
  */
 export type TracksEvent =
-	| ({ kind: "added"; name: string } & Listed)
-	| { kind: "synced" }
-	| { kind: "removed"; name: string; type: Kind }
-	| { kind: "finished"; name: string; type: Kind };
+	| ({
+			/** A track is now listed. */
+			kind: "added";
+			/** The track's name, unique within its kind. */
+			name: string;
+	  } & Listed)
+	| {
+			/** Every track listed once the listing was complete has been reported. */
+			kind: "synced";
+	  }
+	| {
+			/** A track is no longer listed, unfinished. */
+			kind: "removed";
+			/** The track's name, as its `added` reported it. */
+			name: string;
+			/** The track's kind, as its `added` reported it. */
+			type: Kind;
+	  }
+	| {
+			/** A track is no longer listed because it finished. */
+			kind: "finished";
+			/** The track's name, as its `added` reported it. */
+			name: string;
+			/** The track's kind, as its `added` reported it. */
+			type: Kind;
+	  };
 
 /** A listing change, including loss of completeness until the next `synced`. */
-export type TracksUpdate = TracksEvent | { kind: "incomplete" };
+export type TracksUpdate =
+	| TracksEvent
+	| {
+			/** The listing is no longer known to be complete; a `synced` follows once it is again. */
+			kind: "incomplete";
+	  };
 
 /** A producer whose track the listing lists. */
 type Own = { type: "track"; producer: track.Producer } | { type: "datagrams"; producer: datagram.Producer };

@@ -111,7 +111,12 @@ function taken(read: () => Recv): GroupConsumer | undefined {
 /** What {@link Ordered.nextItem} returns next. Mirrors the Rust `track::Item`. */
 export type Item =
 	/** A group, with a higher key than any group or gap returned before. */
-	| { kind: "group"; group: GroupConsumer }
+	| {
+			/** A group to read. */
+			kind: "group";
+			/** The group, with a higher key than any group or gap returned before. */
+			group: GroupConsumer;
+	  }
 	/**
 	 * Groups `[start, end)` this reader gave up on, which it will not return, with what a read of
 	 * them would have ended with. `group` is absent, so `item?.group` reads a group or nothing.
@@ -119,7 +124,20 @@ export type Item =
 	 * has since evicted it: a reader timing arrivals learns when what it never read came in, such
 	 * as a join's backlog skipped as stale.
 	 */
-	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+	| {
+			/** Groups this reader gave up on. */
+			kind: "gap";
+			/** The first skipped group key. */
+			start: bigint;
+			/** The group key after the last skipped one. */
+			end: bigint;
+			/** What a read of the skipped groups would have ended with. */
+			error: Error;
+			/** When the latest skipped group landed here; undefined when none did or the cache evicted it. */
+			landed?: Instant;
+			/** Always absent, so `item?.group` reads a group or nothing. */
+			group?: never;
+	  };
 
 /** A run of group keys `[start, end)` the publisher declared skipped. */
 export interface Skip {
@@ -418,7 +436,12 @@ export interface Range {
  * - `{ live }`, a live join `min` behind the live edge, whose groups go stale `max` behind it; see
  *   {@link Live}.
  */
-export type Start = bigint | { live: Live };
+export type Start =
+	| bigint
+	| {
+			/** A live join and its staleness bound; see {@link Live}. */
+			live: Live;
+	  };
 
 /**
  * A live join: where it starts behind the live edge, and how long its groups stay worth
@@ -9542,7 +9565,15 @@ export class Ordered {
 	 * learn why a group failed. Treat the returned frame bytes as read-only; they are shared with
 	 * other consumers.
 	 */
-	readFrame(): Promise<({ group: bigint; frame: number } & Frame) | undefined> {
+	readFrame(): Promise<
+		| ({
+				/** The key of the frame's group. */
+				group: bigint;
+				/** The frame's position within its group, from 0. */
+				frame: number;
+		  } & Frame)
+		| undefined
+	> {
 		return ordered_.readFrame(this.#subscriber);
 	}
 }

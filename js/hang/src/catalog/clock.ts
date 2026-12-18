@@ -18,13 +18,17 @@ const clockTimescaleSchema = z.number().check(z.int(), z.positive(), z.lte(4_294
  * not a new epoch, and a system-clock adjustment never retimes it.
  */
 export const ClockSchema = z.object({
-	// The wall-clock time of PTS zero, in `timescale` units since the moq epoch. Must fit in a
-	// JSON-safe integer so browsers read back exactly what the publisher wrote.
+	/**
+	 * The wall-clock time of PTS zero, in `timescale` units since the moq epoch. Must fit in a
+	 * JSON-safe integer so browsers read back exactly what the publisher wrote.
+	 */
 	wall: u53Schema,
 
-	// Units per second for `wall`. Defaults to 1_000_000 (microseconds), the broadcast clock's
-	// own timescale. Zero is refused: no timestamp can be expressed in it. Bounded to u32 so
-	// Rust and JS accept the same catalogs.
+	/**
+	 * Units per second for `wall`. Defaults to 1_000_000 (microseconds), the broadcast clock's
+	 * own timescale. Zero is refused: no timestamp can be expressed in it. Bounded to u32 so
+	 * Rust and JS accept the same catalogs.
+	 */
 	timescale: z._default(clockTimescaleSchema, 1_000_000),
 });
 

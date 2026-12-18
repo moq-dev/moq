@@ -70,5 +70,6 @@ export type Constraints = Omit<
 	"autoGainControl" | "channelCount" | "echoCancellation" | "noiseSuppression" | "sampleRate" | "sampleSize"
 > & {
 	// TODO update @types/web
+	/** Whether the browser may crop and scale the camera's output to meet the constraints, or must deliver it unchanged. */
 	resizeMode?: "none" | "crop-and-scale";
 };
