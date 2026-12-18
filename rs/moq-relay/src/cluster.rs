@@ -3376,7 +3376,7 @@ impl Cluster {
 				Ok(()) => return Ok(()),
 				Err(err) => err,
 			};
-			tracing::warn!(%err, "cluster peer error; will retry");
+			tracing::warn!(%err, peer = %target.key, "cluster peer error; will retry");
 
 			let wait = redial.next(connected, &mut kio::clock::rng());
 			tokio::select! {
