@@ -1564,6 +1564,7 @@ impl Producer {
 			stats_sub: Some(stats::Subscription::default()),
 			_seat: None,
 			largest: Reported::default(),
+			arrival_end: 0,
 			parks: false,
 			held: None,
 		}

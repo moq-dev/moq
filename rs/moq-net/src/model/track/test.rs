@@ -13233,6 +13233,50 @@ fn ordered_and_arrival_cursors_are_independent() {
 
 #[test]
 #[cfg(feature = "async")]
+fn ordered_after_arrival_reads() {
+	for arrivals in [[1, 2], [2, 0]] {
+		let producer = track_producer("test", Info::timed());
+		let mut sub = producer.subscribe(replay());
+		let write = |key| {
+			producer
+				.create_empty(group::Info { start: key })
+				.unwrap()
+				.finish()
+				.unwrap()
+		};
+		for key in arrivals {
+			write(key);
+			assert_eq!(sub.assert_group().start, key);
+		}
+		let mut ordered = sub.ordered();
+		if !arrivals.contains(&1) {
+			write(1);
+		}
+		producer.drop_groups(3..4);
+		write(4);
+		assert_eq!(held_next(&mut ordered), Some(Err(3..4)));
+		assert_eq!(held_next(&mut ordered), Some(Ok(4)));
+	}
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_after_arrival_preserves_a_gap_before_a_retired_stale_group() {
+	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
+	let mut sub = producer.subscribe(replay().with_range(0..3));
+	write_group(&producer, 0);
+	assert_eq!(sub.assert_group().start, 0);
+	producer.drop_groups(1..2);
+	// Group 3 ends group 2, and the live edge puts it past max age outside the window.
+	for key in [2, 3, 2000] {
+		write_group(&producer, key);
+	}
+	assert!(drain_groups(&mut sub).is_empty());
+	assert_eq!(held_next(&mut sub.ordered()), Some(Err(1..2)));
+}
+
+#[test]
+#[cfg(feature = "async")]
 fn end_at_caps_next_group() {
 	let producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(replay()).ordered();

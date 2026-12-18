@@ -1385,6 +1385,7 @@ impl Subscribing {
 			stats_sub: None,
 			_seat: seat,
 			largest: Reported::default(),
+			arrival_end: 0,
 			parks: false,
 			held: None,
 		};

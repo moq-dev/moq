@@ -4409,6 +4409,28 @@ fn a_read_range_waits_for_a_route_to_end() {
 	));
 }
 
+#[test]
+fn ordered_after_arrival_reads() {
+	for arrivals in [[1, 2], [2, 0]] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let producer = copy();
+		routes.serve(producer.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		for key in arrivals {
+			write(&producer, key);
+			assert_eq!(drain(&mut sub, false), [key]);
+		}
+		let mut ordered = sub.ordered();
+		if !arrivals.contains(&1) {
+			write(&producer, 1);
+		}
+		producer.drop_groups(3..4);
+		write(&producer, 4);
+		assert_eq!(drain_items(&mut ordered), ["gap 3..4 not found", "group 4"]);
+	}
+}
+
 /// An ordered read after arrival reads passes a group the new copy replays that an arrival
 /// read already handed out, and takes the next.
 #[test]
@@ -10151,7 +10173,7 @@ fn an_ordered_read_never_goes_back_over_folded_history() {
 			}
 			false => 14,
 		};
-		while next(&mut ordered).is_some_and(|item| item != "gap 12..13") {}
+		assert_eq!(next(&mut ordered).as_deref(), Some("gap 12..13"));
 
 		let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
 		routes.serve(b.consume());
