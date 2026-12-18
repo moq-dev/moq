@@ -891,7 +891,7 @@ impl Driver {
 		let channels = config.channels as usize;
 		let sample_rate = config.sample_rate as f64;
 		let mut epoch = None;
-		let mut previous = None;
+		let mut previous = (None, None);
 		let health = failures.failures.clone();
 
 		device
@@ -1078,14 +1078,23 @@ impl Driver {
 
 // A single bad host timestamp must neither hold a drain open nor become the
 // five-second peak. Count only delay present in two successive callbacks.
-fn confirmed_delay(previous: &mut Option<Duration>, delay: Option<Duration>) -> Option<Duration> {
+fn confirmed_delay(
+	previous: &mut (Option<Duration>, Option<Duration>),
+	delay: Option<Duration>,
+) -> Option<Duration> {
 	match delay {
 		Some(delay) => {
-			let accepted = previous.map_or(delay, |previous| previous.min(delay));
-			*previous = Some(delay);
-			Some(accepted)
+			let confirmed = previous.0.zip(Some(delay)).map(|(old, new)| old.min(new));
+			previous.0 = Some(delay);
+			if confirmed.is_some() {
+				previous.1 = confirmed;
+			}
+			previous.1
 		}
-		None => *previous,
+		None => {
+			previous.0 = None;
+			previous.1
+		}
 	}
 }
 
