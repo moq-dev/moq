@@ -160,6 +160,10 @@ struct Pictures {
 	planes: Planes,
 	/// Whether a picture has come back since the queue was negotiated.
 	seen: bool,
+	/// Whether the sequence has ended since the queue was negotiated or restarted. A Jetson
+	/// marks the end once, with an empty picture, so a source change taken after it was
+	/// dequeued must not wait for it again.
+	ended: bool,
 	/// The reader for a Jetson's block-linear pictures, which `planes` cannot address.
 	linear: Option<Box<Linear>>,
 }
@@ -343,6 +347,7 @@ impl V4l2 {
 			queue,
 			planes,
 			seen: false,
+			ended: false,
 			linear,
 		});
 		Ok(())
@@ -406,7 +411,10 @@ impl V4l2 {
 			let buffer = match pictures.queue.dequeue(&self.device)? {
 				Dequeue::Buffer(buffer) => buffer,
 				Dequeue::Empty => return Ok(false),
-				Dequeue::Ended => return Ok(true),
+				Dequeue::Ended => {
+					pictures.ended = true;
+					return Ok(true);
+				}
 			};
 
 			// A zero-length picture is the driver marking the end of a sequence
@@ -442,6 +450,7 @@ impl V4l2 {
 			}
 			// `libnvv4l2` ends a drain with an empty picture rather than `V4L2_BUF_FLAG_LAST`.
 			if buffer.last() || (buffer.written(0) == 0 && self.device.jetson()) {
+				pictures.ended = true;
 				return Ok(true);
 			}
 		}
@@ -478,6 +487,11 @@ impl V4l2 {
 	/// `Documentation/userspace-api/media/v4l/dev-decoder.rst`, "Dynamic Resolution
 	/// Change".
 	fn drain_tail(&mut self) -> Result<(), Error> {
+		if let Phase::Decoding(pictures) = &self.phase
+			&& pictures.ended
+		{
+			return Ok(());
+		}
 		let start = self.ready.len();
 		let deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 		loop {
@@ -562,6 +576,7 @@ impl V4l2 {
 			return Ok(());
 		};
 		pictures.queue.restart(&self.device)?;
+		pictures.ended = false;
 		while let Some(index) = pictures.queue.take_free() {
 			pictures.queue.queue(&self.device, index, &[], Duration::ZERO)?;
 		}
@@ -610,6 +625,7 @@ impl V4l2 {
 	fn drain_jetson(&mut self) -> Result<(), Error> {
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		let index = loop {
+			self.follow_source_change()?;
 			self.reclaim_coded()?;
 			self.drain()?;
 			if let Some(index) = self.coded.take_free() {
@@ -635,13 +651,31 @@ impl V4l2 {
 		}
 	}
 
+	/// Take a pending source change on a Jetson: collect the old format's last pictures and
+	/// negotiate the new one. Returns whether there was one.
+	fn follow_source_change(&mut self) -> Result<bool, Error> {
+		if !self.device.take_source_change() {
+			return Ok(false);
+		}
+		self.drain_tail()?;
+		self.negotiate()?;
+		Ok(true)
+	}
+
 	/// Wait for the empty picture that answers a Jetson's end of stream, collecting every
 	/// picture before it.
 	fn await_jetson_eos(&mut self) -> Result<(), Error> {
 		let mut deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 		loop {
 			let before = self.ready.len();
-			if self.drain()? {
+			// The decoder stops at the old format until it is renegotiated, so a change still
+			// pending when the flush began holds back every access unit after it, the empty one
+			// included. The end of the old format's pictures is not the end of the stream.
+			if self.follow_source_change()? {
+				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
+				continue;
+			}
+			if self.drain()? && !self.follow_source_change()? {
 				return Ok(());
 			}
 			if self.reclaim_coded()? > 0 || self.ready.len() > before {

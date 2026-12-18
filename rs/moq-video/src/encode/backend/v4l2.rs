@@ -44,8 +44,9 @@ use kodecs_v4l::sys::{
 	V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
 	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
 	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-	V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START,
-	V4L2_ENC_CMD_STOP, v4l2_mpeg_mfc51_video_force_frame_type_V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_I_FRAME,
+	V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+	V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP,
+	v4l2_mpeg_mfc51_video_force_frame_type_V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_I_FRAME,
 	v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED,
 	v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
 	v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED, v4l2_mpeg_video_h264_level,
@@ -633,9 +634,12 @@ impl Backend for V4l2 {
 /// driver has a ceiling control, and is put back when the driver refuses the
 /// ceiling, so a ceiling that does not take leaves the floor as it was. A
 /// floor `qp` asks for itself stays set either way.
-fn set_qp(device: &Device, qp: Qp) -> String {
-	const FLOOR: u32 = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
-	const CEILING: u32 = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
+fn set_qp(device: &Device, codec: Codec, qp: Qp) -> String {
+	// Each codec has its own pair: an H.265 encoder never reads the H.264 one.
+	let (floor_id, ceiling_id) = match codec {
+		Codec::H265 => (V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP),
+		_ => (V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_MAX_QP),
+	};
 	// Writes `value` and names what the driver took, `None` when it refuses.
 	let write = |id: u32, value: u8, name: &str| {
 		device.try_control(id, value.into()).then(|| match device.control(id) {
@@ -651,20 +655,20 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
 	};
 	// The driver's floor, read only when a ceiling might have to lower it.
-	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
+	let driver_floor = qp.max.and_then(|_| device.control(floor_id).ok());
 	let lowered = qp.max.zip(driver_floor).filter(|&(max, floor)| floor > i32::from(max));
 	let (floor, ceiling) = match (qp.min, lowered) {
 		// Only the ceiling asked for, below the driver's floor.
 		(None, Some((max, was))) => {
-			if !device.has_control(CEILING) {
+			if !device.has_control(ceiling_id) {
 				(None, Some(", no QP ceiling".to_string()))
 			} else {
-				let floor = bound(FLOOR, Some(max), "floor");
-				match write(CEILING, max, "ceiling") {
+				let floor = bound(floor_id, Some(max), "floor");
+				match write(ceiling_id, max, "ceiling") {
 					Some(ceiling) => (floor, Some(ceiling)),
 					None => {
 						let ceiling = Some(format!(", QP ceiling {max} refused"));
-						match device.try_control(FLOOR, was) {
+						match device.try_control(floor_id, was) {
 							true => (None, ceiling),
 							false => (floor, ceiling),
 						}
@@ -673,12 +677,12 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 			}
 		}
 		(Some(_), Some(_)) => {
-			let floor = bound(FLOOR, qp.min, "floor");
-			(floor, bound(CEILING, qp.max, "ceiling"))
+			let floor = bound(floor_id, qp.min, "floor");
+			(floor, bound(ceiling_id, qp.max, "ceiling"))
 		}
 		(_, None) => {
-			let ceiling = bound(CEILING, qp.max, "ceiling");
-			(bound(FLOOR, qp.min, "floor"), ceiling)
+			let ceiling = bound(ceiling_id, qp.max, "ceiling");
+			(bound(floor_id, qp.min, "floor"), ceiling)
 		}
 	};
 	[floor, ceiling].into_iter().flatten().collect()
@@ -886,7 +890,7 @@ fn configure(device: &Device, config: &Config) -> Result<Settings, Error> {
 		}
 	}
 	let frame_drops = config.frame_drops;
-	let qp = set_qp(device, config.qp);
+	let qp = set_qp(device, config.codec, config.qp);
 
 	// The parameter sets belong in the first access unit rather than on a coded
 	// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
@@ -1588,6 +1592,60 @@ mod tests {
 		for codec in [Codec::H264, Codec::H265] {
 			jetson_round_trip(codec);
 		}
+	}
+
+	/// A flush that starts with a size change still pending gives back every picture: the old
+	/// size's end of sequence is not taken for the end of the stream, so the picture after the
+	/// change is not dropped. Skips on a host without a Jetson's codecs.
+	#[test]
+	fn a_jetson_flush_keeps_a_pending_size_change() {
+		use crate::Surface;
+		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
+
+		if !crate::v4l2::jetson_codecs() {
+			return;
+		}
+		// The last size has one frame, so its source change is still pending when the flush
+		// begins rather than handled by a later decode call.
+		let sizes = [(crate::Size::new(320, 240), 4u64), (crate::Size::new(640, 480), 1)];
+		let mut units = Vec::new();
+		let mut index = 0u64;
+		for (size, frames) in sizes {
+			let config = Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				..config(size.width, size.height, 30)
+			};
+			let mut encoder = V4l2::open(&config).expect("open the encoder");
+			let rgba = vec![128u8; size.width as usize * size.height as usize * 4];
+			for frame in 0..frames {
+				let picture = Frame::new(micros(index * 33_333), Surface::rgba(&rgba, size).unwrap());
+				encoder.encode(&picture, frame == 0).expect("encode");
+				units.extend(encoder.receive_all().expect("receive"));
+				index += 1;
+			}
+			units.extend(encoder.flush_all().expect("flush"));
+		}
+		assert_eq!(units.len() as u64, index, "access units went missing");
+
+		let decode_config = crate::decode::Config {
+			backend: crate::decode::Backend::Named(NAME.into()),
+			..crate::decode::Config::new()
+		};
+		let mut decoder = decode::open(&DecodeCodec::H264.into(), &decode_config).expect("open the decoder");
+		let mut pictures = Vec::new();
+		for unit in units {
+			pictures.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode"),
+			);
+		}
+		pictures.extend(decoder.flush_all().expect("decoder flush"));
+		let got: Vec<_> = pictures
+			.iter()
+			.map(|picture| (picture.surface.width(), picture.surface.height()))
+			.collect();
+		assert_eq!(got, [(320, 240), (320, 240), (320, 240), (320, 240), (640, 480)]);
 	}
 
 	/// With no backend named, a Jetson's encoder is the one chosen for every codec it encodes:
