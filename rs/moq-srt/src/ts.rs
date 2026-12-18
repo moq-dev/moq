@@ -312,12 +312,17 @@ impl Subscriber {
 		}))
 	}
 
-	/// Pull the next paced run (TS bytes + media timestamp), or `None` once the
-	/// broadcast ends with nothing to follow. Dropping the future before it resolves loses
+	/// Pull the next paced run, or `None` once the broadcast ends with nothing to follow. Its
+	/// timestamp is the time it paces on: a remuxed run's program clock
+	/// ([`ts::Export::clock`]), which keeps counting through the runs before the media's zero,
+	/// and a passthrough run's media timestamp. Dropping the future before it resolves loses
 	/// nothing.
 	pub async fn next(&mut self) -> Result<Option<Frame>> {
 		Ok(match self {
-			Self::Semantic(follower) => follower.next().await?,
+			Self::Semantic(follower) => follower.next().await?.map(|mut frame| {
+				frame.timestamp = follower.export().clock().unwrap_or(frame.timestamp);
+				frame
+			}),
 			Self::Passthrough(follower) => follower.next().await?,
 		})
 	}
