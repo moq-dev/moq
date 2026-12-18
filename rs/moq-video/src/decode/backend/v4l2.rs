@@ -160,7 +160,7 @@ struct Pictures {
 	planes: Planes,
 	/// Whether a picture has come back since the queue was negotiated.
 	seen: bool,
-	/// Whether the sequence has ended since the queue was negotiated or restarted. A Jetson
+	/// Whether the sequence has ended since the queue was negotiated, restarted or resumed. A Jetson
 	/// marks the end once, with an empty picture, so a source change taken after it was
 	/// dequeued must not wait for it again.
 	ended: bool,
@@ -607,6 +607,11 @@ impl V4l2 {
 				self.reset()?;
 				return Err(err);
 			}
+			// Resumed, the sequence goes on in the same CAPTURE queue, so a later source change
+			// has a tail of its own to collect.
+			if let Phase::Decoding(pictures) = &mut self.phase {
+				pictures.ended = false;
+			}
 
 			// A source change can leave work for the new format inside the decoder
 			// even after every OUTPUT buffer was returned. Resume it, then always run
@@ -657,9 +662,19 @@ impl V4l2 {
 		if !self.device.take_source_change() {
 			return Ok(false);
 		}
-		self.drain_tail()?;
-		self.negotiate()?;
+		self.change_format()?;
 		Ok(true)
+	}
+
+	/// Collect the old format's last pictures and negotiate the new one, once a source change
+	/// has been taken. Taking it consumed the event, so nothing would announce the new format
+	/// again: the decoder is [`Phase::Failed`] unless both succeed.
+	fn change_format(&mut self) -> Result<(), Error> {
+		if let Err(err) = self.drain_tail() {
+			self.phase = Phase::Failed;
+			return Err(err);
+		}
+		self.negotiate()
 	}
 
 	/// Wait for the empty picture that answers a Jetson's end of stream, collecting every
@@ -675,8 +690,12 @@ impl V4l2 {
 				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 				continue;
 			}
-			if self.drain()? && !self.follow_source_change()? {
-				return Ok(());
+			if self.drain()? {
+				if !self.follow_source_change()? {
+					return Ok(());
+				}
+				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
+				continue;
 			}
 			if self.reclaim_coded()? > 0 || self.ready.len() > before {
 				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
@@ -725,8 +744,7 @@ impl Backend for V4l2 {
 		} else if self.device.take_source_change() {
 			// The pictures decoded before the change are still in the CAPTURE queue,
 			// and the kernel wants them taken before the queue is released.
-			self.drain_tail()?;
-			self.negotiate()?;
+			self.change_format()?;
 		}
 
 		self.drain()?;
