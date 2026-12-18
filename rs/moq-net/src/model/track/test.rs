@@ -19218,6 +19218,72 @@ fn a_looked_up_time_range_reads_the_history() {
 	assert_eq!(read, [5, 7, 6]);
 }
 
+/// A group accepted unverified below the eviction watermark before any handler serves the
+/// track's history still places a time range over it once one registers, as with the handler
+/// registered first: a time start resolves against group keys, never a start indexed when the
+/// group's first frame landed. Its key floors the lookup for a time inside its span, and a
+/// handler dropping that lookup starts the reader at it.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_handler_places_a_time_range_over_an_unverified_group() {
+	for late in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let early = (!late).then(|| producer.requests());
+		for key in (0..100).step_by(10) {
+			write_group(&producer, key);
+		}
+		for key in [50, 60, 70, 80] {
+			evict(&producer, key);
+		}
+		// Back below the watermark at 80, unverified, spanning 60 through 68.
+		let mut group = producer.create_empty(group::Info { start: 60 }).unwrap();
+		for millis in [60, 68] {
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
+				.unwrap();
+		}
+		assert_eq!(group.handle().timestamp(), None, "accepted unverified");
+		group.finish().unwrap();
+		let dynamic = early.unwrap_or_else(|| producer.requests());
+		let waiter = kio::Waiter::noop();
+		let lookup = |time: u64| {
+			let mut reader = producer.subscribe(replay().with_ranges([Range::from(Start::Time(time)).with_end(time)]));
+			assert_eq!(
+				drain_groups(&mut reader),
+				Vec::<u64>::new(),
+				"late {late}: waits on its lookup"
+			);
+			let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
+				panic!("late {late}: the time start asks for its group");
+			};
+			assert_eq!((start.start().group, start.floor()), (time, 61), "late {late}");
+			(reader, start)
+		};
+
+		// The index holds nothing from 61 through 65, so the group held below holds the time.
+		let (mut inside, start) = lookup(65);
+		start.drop_groups(61..66);
+		drop(start);
+		assert_eq!(drain_groups(&mut inside), [60], "late {late}");
+		// Then the keys past it through the time, an ordinary miss the index holds none of.
+		let Poll::Ready(Ok(Some(rest))) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("late {late}: the keys past the held group are missed");
+		};
+		assert_eq!((rest.start().group, rest.end(), rest.is_time_start()), (61, 66, false));
+		rest.drop_groups(61..66);
+		drop(rest);
+		assert!(
+			matches!(inside.poll_recv_group(&waiter), Poll::Ready(Ok(None))),
+			"late {late}"
+		);
+
+		let (mut past, start) = lookup(75);
+		write_filled(start.accept(70, None), 70);
+		drop(start);
+		assert_eq!(drain_groups(&mut past), [70], "late {late}");
+	}
+}
+
 /// An ordered read beside an overlapping live join with no `max` waits on a history range's
 /// lookup, and hands out the group it answers, which that join alone would long have given up:
 /// the lookup may answer with any group from its floor, so none of them goes stale for the

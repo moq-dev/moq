@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `MoqAudioConsumer::sample_rate` and `channels` report the decoded PCM rate and channel count as soon as the subscription opens.
+- `MoqFill::floor` names the oldest group that may answer a reader's time start, so a handler with an index answers it with the group containing the time through `accept`; the Python, Swift, and Go wrappers expose it as `Fill.floor` / `Fill.Floor`.
 
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.29...moq-ffi-v0.22.0) - 2026-12-06
 

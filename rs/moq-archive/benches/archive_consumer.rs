@@ -1,5 +1,5 @@
-//! Archive replay per delivered group (within and past the cache), cold seek per track, and
-//! one incremental refresh per track.
+//! Archive replay per delivered group (within and past the cache, open or bounded by a time
+//! end), cold seek per track, and one incremental refresh per track.
 //! Run with `cargo bench -p moq-archive --bench archive_consumer`.
 
 use std::collections::BTreeMap;
@@ -90,7 +90,13 @@ async fn open(store: impl ObjectStore, config: Config) -> (broadcast::Producer, 
 }
 
 async fn subscribe(source: &broadcast::Producer, track: u64, time: u64) -> track::Ordered {
-	let range = track::Range::from(track::Start::Time(time)).with_order(Order::Ascending);
+	subscribe_range(source, track, time, None).await
+}
+
+async fn subscribe_range(source: &broadcast::Producer, track: u64, time: u64, end: Option<u64>) -> track::Ordered {
+	let range = track::Range::from(track::Start::Time(time))
+		.with_end(end)
+		.with_order(Order::Ascending);
 	let track = source.consume().track(&track.to_string()).unwrap();
 	track
 		.subscribe(Subscription::default().with_ranges([range]))
@@ -163,6 +169,56 @@ fn replay((case, source, mut run): (Case, broadcast::Producer, Run)) -> Run {
 		for reader in &mut readers {
 			assert!(reader.next_group().await.unwrap().is_none());
 		}
+	}));
+	run
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+	objects: u64,
+	bounded: bool,
+}
+
+impl Span {
+	// The groups read: a bounded read stops inside the second-to-last, short of the last.
+	fn groups(self) -> u64 {
+		self.objects - u64::from(self.bounded)
+	}
+}
+
+impl fmt::Display for Span {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		let end = if self.bounded { "bounded" } else { "open" };
+		write!(f, "{}_objects/{end}", self.objects)
+	}
+}
+
+fn spans() -> Vec<Span> {
+	[64, 512, 4096]
+		.into_iter()
+		.flat_map(|objects| [false, true].map(|bounded| Span { objects, bounded }))
+		.collect()
+}
+
+fn span_vod(span: Span) -> (Span, broadcast::Producer, Run) {
+	let (_, source, run) = vod(Case {
+		objects: span.objects,
+		width: 1,
+	});
+	(span, source, run)
+}
+
+// A time range from inside the first group, open or ending inside the second-to-last with a
+// stored group past it, so the time end's cost shows as the bounded read's against the open one.
+#[bench(args = spans(), setup = span_vod, items = |s: Span| s.groups())]
+fn span((span, source, mut run): (Span, broadcast::Producer, Run)) -> Run {
+	RUNTIME.block_on(serve(&mut run, async {
+		let end = span.bounded.then(|| (span.objects - 2) * 10 + 3);
+		let mut reader = subscribe_range(&source, 0, 7, end).await;
+		for index in 0..span.groups() {
+			check(&mut reader, 0, index).await;
+		}
+		assert!(reader.next_group().await.unwrap().is_none());
 	}));
 	run
 }

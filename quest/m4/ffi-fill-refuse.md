@@ -23,10 +23,6 @@ Public API: additive `refuse_groups` method on `MoqFill` / `libmoq` and all lang
 
 - [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) - avoids double-updating all language wrappers
 
-## Related
-
-- [Archive time followups](/quest/0.22.x/archive-time-followups.md) - also extends `MoqFill` (`floor`) across bindings
-
 ## Closes
 
 - [#10226](https://github.com/moq-dev/moq/issues/10226)

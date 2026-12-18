@@ -804,7 +804,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     pending = asyncio.create_task(consumer.fetch_group("events", 7, moq.FetchGroupOptions(priority=11)))
     fill = await asyncio.wait_for(dynamic.requested_fill(), timeout=5.0)
     assert fill is not None
-    assert (fill.start, fill.end) == (moq.Position(group=7, frame=0), 8)
+    assert (fill.start, fill.floor, fill.end) == (moq.Position(group=7, frame=0), 7, 8)
     assert fill.priority == 11
     assert fill.wanted() == 7
     assert fill.is_wanted(7)
