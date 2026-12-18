@@ -61,7 +61,7 @@ impl Fixture {
 		self.timers
 			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
 		self.standby
-			.poll(Some(&self.copy.track.consume()), BUDGET, None, &kio::Waiter::noop())
+			.poll(Some(&self.copy.track.consume()), None, &kio::Waiter::noop())
 	}
 }
 
@@ -181,16 +181,12 @@ fn an_ended_copy_still_owes_its_unfinished_group() {
 	let _finished = copy.finish().unwrap();
 	assert_eq!(consumer.owed_from(0, 0), Some(1), "the group's second frame is owed");
 	assert_eq!(
-		fixture
-			.standby
-			.poll(Some(&consumer), BUDGET, None, &kio::Waiter::noop()),
+		fixture.standby.poll(Some(&consumer), None, &kio::Waiter::noop()),
 		Poll::Pending
 	);
 	fixture.timers.advance(Instant::ZERO.saturating_add(BUDGET));
 	assert_eq!(
-		fixture
-			.standby
-			.poll(Some(&consumer), BUDGET, None, &kio::Waiter::noop()),
+		fixture.standby.poll(Some(&consumer), None, &kio::Waiter::noop()),
 		Poll::Ready(Verdict::Lagged)
 	);
 }
@@ -223,7 +219,7 @@ fn a_standby_a_sweep_waits_on_reports_quiet_no_sooner_than_its_setup() {
 	let settle = Some(Instant::ZERO.saturating_add(Duration::from_secs(3)));
 	let mut at = |millis: u64| {
 		timers.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
-		standby.poll(None, BUDGET, settle, &kio::Waiter::noop())
+		standby.poll(None, settle, &kio::Waiter::noop())
 	};
 	assert_eq!(at(2_000), Poll::Pending, "its patience ran out");
 	assert_eq!(at(2_999), Poll::Pending);
@@ -283,26 +279,6 @@ fn a_run_caught_up_frame_by_frame_keeps_its_report_time() {
 	);
 }
 
-/// The readers narrowing their budget judges what is already owed by the new one, from when
-/// it was reported.
-#[test]
-fn a_narrowed_budget_judges_what_is_owed() {
-	let mut fixture = Fixture::new(4);
-	fixture.alternate.write(0);
-	assert_eq!(fixture.at(0), Poll::Pending);
-	let narrow = Duration::from_secs(1);
-	let mut at = |millis| {
-		fixture
-			.timers
-			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
-		fixture
-			.standby
-			.poll(Some(&fixture.copy.track.consume()), narrow, None, &kio::Waiter::noop())
-	};
-	assert_eq!(at(999), Poll::Pending);
-	assert_eq!(at(1_000), Poll::Ready(Verdict::Lagged));
-}
-
 /// A standby with no feed, its route unanswered, reports quiet after its patience however
 /// the copy progresses, so the front opens another.
 #[test]
@@ -314,14 +290,14 @@ fn a_standby_without_a_feed_reports_quiet() {
 		copy.write(tick / 10 * 1_000);
 		timers.advance(Instant::ZERO.saturating_add(Duration::from_millis(tick * 100)));
 		assert_eq!(
-			standby.poll(Some(&copy.track.consume()), BUDGET, None, &kio::Waiter::noop()),
+			standby.poll(Some(&copy.track.consume()), None, &kio::Waiter::noop()),
 			Poll::Pending,
 			"tick {tick}"
 		);
 	}
 	timers.advance(Instant::ZERO.saturating_add(BUDGET));
 	assert_eq!(
-		standby.poll(Some(&copy.track.consume()), BUDGET, None, &kio::Waiter::noop()),
+		standby.poll(Some(&copy.track.consume()), None, &kio::Waiter::noop()),
 		Poll::Ready(Verdict::Quiet)
 	);
 }
@@ -335,17 +311,9 @@ fn a_track_without_a_copy_owes_every_report() {
 		fixture
 			.timers
 			.advance(Instant::ZERO.saturating_add(Duration::from_millis(millis)));
-		fixture.standby.poll(None, BUDGET, None, &kio::Waiter::noop())
+		fixture.standby.poll(None, None, &kio::Waiter::noop())
 	};
 	assert_eq!(at(0), Poll::Pending);
 	assert_eq!(at(1_999), Poll::Pending);
 	assert_eq!(at(2_000), Poll::Ready(Verdict::Lagged));
-}
-
-/// A reader asking no max age, or a zero one, gets the default budget.
-#[test]
-fn the_budget_is_the_widest_max_age_or_the_default() {
-	assert_eq!(budget(Duration::MAX), DEFAULT_BUDGET);
-	assert_eq!(budget(Duration::ZERO), DEFAULT_BUDGET);
-	assert_eq!(budget(Duration::from_secs(5)), Duration::from_secs(5));
 }

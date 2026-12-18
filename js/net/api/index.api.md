@@ -612,7 +612,7 @@ export namespace Origin {
 		withPriority(priority: number): Origin.Producer;
 	}
 	export interface ProducerOptions {
-		standby?: boolean;
+		standby?: Duration;
 	}
 	export interface Reader {
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;

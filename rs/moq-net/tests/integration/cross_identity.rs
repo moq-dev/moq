@@ -50,7 +50,7 @@ fn lite07() -> Version {
 fn relay(hop: u64, standby: bool) -> origin::Producer {
 	let mut config = origin::Config::new(NonZeroU64::new(hop).unwrap());
 	config.proxy = true;
-	config.standby = standby;
+	config.standby = standby.then_some(BUDGET);
 	let (producer, driver) = origin::Producer::new(config);
 	crate::support::harness::spawn(driver);
 	producer
@@ -1284,12 +1284,12 @@ async fn fronts_of_one_identity_share_one_verdict() {
 	}
 }
 
-/// A reader asking a 30 s budget reads alongside one asking the default, and leaves: the probe's
-/// patience follows the budget the remaining reader asks. `A` goes silent and `B`, ranked first,
-/// never writes, so the probe of `B` moves on to `C` a budget after `A`'s last frame is seen, not
-/// 30 s, and the follower moves to `C`.
+/// A reader asking a 30 s cache age does not delay standby failover: the probe uses the
+/// configured standby timeout (`BUDGET`), not the reader's `max_age`. `A` goes silent and `B`,
+/// ranked first, never writes, so the probe moves on to `C` within the standby timeout, not 30 s,
+/// and the follower moves to `C`.
 #[kio::test]
-async fn a_narrowed_budget_moves_the_probe_on_sooner() {
+async fn reader_max_age_does_not_delay_standby_failover() {
 	let mut a = Publisher::new("A", 1);
 	let b = Publisher::new("B", 2);
 	let mut c = Publisher::new("C", 3);
@@ -1300,10 +1300,8 @@ async fn a_narrowed_budget_moves_the_probe_on_sooner() {
 		priced_link(lite07(), &c.origin, &e, Some(100)).await,
 	];
 	settle().await;
-	let wide = Follower::reading(&e, Reads::Payload(&["video"], Some(Duration::from_secs(30))));
+	let _wide = Follower::reading(&e, Reads::Payload(&["video"], Some(Duration::from_secs(30))));
 	let mut follower = Follower::new(&e);
-	run(Duration::from_secs(3), &mut [&mut a, &mut c]).await;
-	drop(wide);
 	run(Duration::from_secs(3), &mut [&mut a, &mut c]).await;
 
 	let stopped = kio::clock::now();
@@ -1312,7 +1310,7 @@ async fn a_narrowed_budget_moves_the_probe_on_sooner() {
 	let names: Vec<&str> = read.iter().map(|(name, _)| *name).collect();
 	assert_eq!(names, ["C"]);
 	// With nothing from `B` to wake it, the probe sees `A` stopped only as its patience runs out:
-	// two patiences, then `C`'s budget.
+	// two patiences, then `C`'s timeout.
 	let moved = read[0].1.saturating_duration_since(stopped);
 	assert!(moved <= 3 * BUDGET + HANDOVER, "moved {moved:?} after A stopped");
 	assert_eq!(follower.handed(), (2, false));

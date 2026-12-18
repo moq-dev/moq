@@ -19,14 +19,11 @@ use std::time::Duration;
 use crate::clock::{Deadline, Deadlines, Instant};
 use crate::{Result, meta, track};
 
-/// The budget a reader asking no max age, or a zero one, gets.
-pub(super) const DEFAULT_BUDGET: Duration = Duration::from_secs(2);
-
 /// The most a patience doubles, so it never overflows.
 pub(super) const MAX_DOUBLINGS: u32 = 16;
 
-/// The owed frames reported within this fraction of the budget of each other share an entry,
-/// so a standby reporting frames fast costs a bounded number of entries per budget.
+/// The owed frames reported within this fraction of the timeout of each other share an entry,
+/// so a standby reporting frames fast costs a bounded number of entries per timeout.
 const GRANULARITY: u32 = 64;
 
 /// At most this many owed entries are held. Past it, a newer report replaces the newest: the
@@ -38,20 +35,11 @@ const MAX_OWED: usize = 256;
 /// every header it had ready was read.
 const MAX_GROUPS: usize = 8;
 
-/// The staleness budget a lag is judged against, from the widest the readers ask
-/// (`Duration::MAX` for no limit): [`DEFAULT_BUDGET`] for readers asking none or zero.
-pub(super) fn budget(widest: Duration) -> Duration {
-	match widest {
-		Duration::ZERO | Duration::MAX => DEFAULT_BUDGET,
-		widest => widest,
-	}
-}
-
-/// The live edge only, as far back as `budget`: an older frame says nothing of lag.
-fn live(budget: Duration) -> track::Subscription {
+/// The live edge only, as far back as `timeout`: an older frame says nothing of lag.
+fn live(timeout: Duration) -> track::Subscription {
 	track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
 		min: None,
-		max: Some(budget),
+		max: Some(timeout),
 	})])
 }
 
@@ -89,10 +77,10 @@ pub(super) enum Feed {
 
 impl Feed {
 	/// A feed on `meta`, a metadata copy of the track (`None`, or why there is none, leaving
-	/// it nothing to report), asking for the live edge as far back as `budget`.
-	pub(super) fn open(meta: Result<Option<track::Consumer>>, budget: Duration) -> Self {
+	/// it nothing to report), asking for the live edge as far back as `timeout`.
+	pub(super) fn open(meta: Result<Option<track::Consumer>>, timeout: Duration) -> Self {
 		match meta {
-			Ok(Some(meta)) => Self::Subscribing(meta::Consumer::new(meta).subscribe(live(budget)).into_inner()),
+			Ok(Some(meta)) => Self::Subscribing(meta::Consumer::new(meta).subscribe(live(timeout)).into_inner()),
 			Ok(None) | Err(_) => Self::Over,
 		}
 	}
@@ -105,18 +93,6 @@ impl Feed {
 	/// Whether its subscription was accepted, so it reports what arrives from here on.
 	pub(super) fn is_reading(&self) -> bool {
 		matches!(self, Self::Reading { .. })
-	}
-
-	/// Ask the feed for the live edge as far back as `budget`.
-	pub(super) fn update(&mut self, budget: Duration) {
-		let updated = match self {
-			Self::Subscribing(subscribing) => subscribing.update(live(budget)),
-			Self::Reading { subscriber, .. } => subscriber.update(live(budget)),
-			Self::Over => Ok(()),
-		};
-		if updated.is_err() {
-			*self = Self::Over;
-		}
 	}
 
 	/// Take every header the feed reported, handing `report` each one's group and frame index.
@@ -169,11 +145,11 @@ impl Feed {
 	}
 }
 
-/// What the standby reported that the copy lacks, against the readers' budget.
+/// What the standby reported that the copy lacks, against the standby timeout.
 #[derive(Debug)]
 struct Evidence {
 	owed: VecDeque<Owed>,
-	budget: Duration,
+	timeout: Duration,
 	/// How many frames the standby reported.
 	reports: u64,
 }
@@ -181,7 +157,7 @@ struct Evidence {
 impl Evidence {
 	/// When a frame reported at `at` lags.
 	fn due(&self, at: Instant) -> Instant {
-		at.saturating_add(self.budget)
+		at.saturating_add(self.timeout)
 	}
 
 	/// The standby reported `frame` of `group` at `now`: owed if `copy` lacks it, or if the
@@ -191,7 +167,7 @@ impl Evidence {
 		if copy.is_some_and(|copy| copy.owed_from(group, frame).is_none_or(|lacking| lacking > frame)) {
 			return;
 		}
-		let window = self.budget / GRANULARITY;
+		let window = self.timeout / GRANULARITY;
 		if let Some(last) = self.owed.back_mut()
 			&& last.group == group
 			&& last.last.checked_add(1) == Some(frame)
@@ -260,19 +236,19 @@ pub(super) struct Standby {
 impl Standby {
 	/// A standby reading `meta`, an alternate's metadata copy of the track (`None` while its
 	/// route is still asked, or why there is none, either leaving it nothing to report), against
-	/// the readers' `budget`, reporting quiet after `patience` doublings of it without progress.
+	/// `timeout`, reporting quiet after `patience` doublings of it without progress.
 	pub(super) fn new(
 		meta: Result<Option<track::Consumer>>,
-		budget: Duration,
+		timeout: Duration,
 		patience: u32,
 		timers: &Deadlines,
 	) -> Self {
 		let now = timers.now();
 		Self {
-			feed: Feed::open(meta, budget),
+			feed: Feed::open(meta, timeout),
 			evidence: Evidence {
 				owed: VecDeque::new(),
-				budget,
+				timeout,
 				reports: 0,
 			},
 			doublings: patience,
@@ -288,18 +264,16 @@ impl Standby {
 	/// How long it waits for progress before reporting quiet.
 	fn patience(&self) -> Duration {
 		self.evidence
-			.budget
+			.timeout
 			.saturating_mul(1 << self.doublings.min(MAX_DOUBLINGS))
 	}
 
-	/// Read what the standby reported, compare it with `copy`, the copy the track reads now, under
-	/// the readers' `budget` as it stands, and resolve to a verdict, or register `waiter` for the
-	/// next report or deadline. A frame keeps the time it was first reported when the budget
-	/// moves. It reports quiet no sooner than `settle`, while a sweep waits for its route to answer.
+	/// Read what the standby reported, compare it with `copy`, the copy the track reads now, and
+	/// resolve to a verdict, or register `waiter` for the next report or deadline. It reports
+	/// quiet no sooner than `settle`, while a sweep waits for its route to answer.
 	pub(super) fn poll(
 		&mut self,
 		copy: Option<&track::Consumer>,
-		budget: Duration,
 		settle: Option<Instant>,
 		waiter: &kio::Waiter,
 	) -> Poll<Verdict> {
@@ -307,9 +281,9 @@ impl Standby {
 			return Poll::Pending;
 		}
 		loop {
-			let now = self.observe(copy, budget, waiter);
+			let now = self.observe(copy, waiter);
 			let seen = (copy.and_then(track::Consumer::progress), self.evidence.reports);
-			// Payload progress or a full budget without debt ends the carried stall.
+			// Payload progress or a full timeout without debt ends the carried stall.
 			if seen.0.is_some() && seen.0 != self.progress.1
 				|| matches!(self.stall, Stall::Gap { cleared, .. } if self.evidence.due(cleared) <= now)
 			{
@@ -350,19 +324,10 @@ impl Standby {
 		}
 	}
 
-	/// Take every header the standby reported, under the readers' `budget` as it stands, and
-	/// settle what `copy` no longer owes, registering `waiter` for the next report: what
-	/// [`Self::owes`] and [`Self::accepted`] tell, as of the returned now.
-	pub(super) fn observe(
-		&mut self,
-		copy: Option<&track::Consumer>,
-		budget: Duration,
-		waiter: &kio::Waiter,
-	) -> Instant {
-		if budget != self.evidence.budget {
-			self.evidence.budget = budget;
-			self.feed.update(budget);
-		}
+	/// Take every header the standby reported and settle what `copy` no longer owes, registering
+	/// `waiter` for the next report: what [`Self::owes`] and [`Self::accepted`] tell, as of the
+	/// returned now.
+	pub(super) fn observe(&mut self, copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Instant {
 		let now = self.timers.now();
 		let evidence = &mut self.evidence;
 		self.feed

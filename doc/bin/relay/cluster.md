@@ -408,35 +408,36 @@ behind TCP's retransmit backoff.
 
 A route can stop delivering without going away: a peer that vanished without a
 close keeps its session until the idle timeout, and one whose payload stalls
-while the session stays up never times out. With `cluster.standby`, a relay
-watches each track it reads from a peer on the next-best route to the same
-identity, through a metadata subscription that carries frame headers alone. Once
-a frame that route reported is still missing from the route the track reads after
-the readers' max age (2 s for readers asking none), the track moves to the
-standby's route, continuing from the first frame its readers lack, and stays
-there while that route delivers.
+while the session stays up never times out. With `cluster.standby` set to a
+duration, a relay watches each track it reads from a peer on the next-best
+route to the same identity, through a metadata subscription that carries frame
+headers alone. Once a frame that route reported is still missing from the route
+the track reads after that duration (independent of reader cache age), the track
+moves to the standby's route, continuing from the first frame its readers lack,
+and stays there while that route delivers.
 
 ```toml
 [cluster]
-standby = true
+standby = "2s"
 ```
 
-The same setting is `--cluster-standby` or `MOQ_CLUSTER_STANDBY`, and it is off
-by default. Each read track then costs its standby's metadata subscription on a
-second route. A group the serving route gives up as stale while it keeps
-delivering newer groups on time is no reason to move, and a track quiet on both
-routes never moves. A track moves alone: the rest of the broadcast stays on the
-route it reads. A track whose subscription the serving route never answers moves
-the same way. Only a route to a moq-lite-07 peer can be a standby: only that version
-carries the broadcast's identity, which says two routes serve the same stream.
+The same setting is `--cluster-standby` or `MOQ_CLUSTER_STANDBY`, and it is
+unset (off) by default. Each read track then costs its standby's metadata
+subscription on a second route. A group the serving route gives up as stale
+while it keeps delivering newer groups on time is no reason to move, and a track
+quiet on both routes never moves. A track moves alone: the rest of the broadcast
+stays on the route it reads. A track whose subscription the serving route never
+answers moves the same way. Only a route to a moq-lite-07 peer can be a standby:
+only that version carries the broadcast's identity, which says two routes serve
+the same stream.
 
 A publisher can also go silent without its route going: an importer whose
 source froze keeps its session and announcement up. With `cluster.standby`, the
 relay also watches one other publisher at the path through frame headers alone.
-Once the winning publisher shows no new frame for the readers' max age while the
-other reports one, and the standbys found none on the winner's other routes, the
-other replaces it at that path, and the relay's followers and listings move to
-it, as to any [redundant publisher](/setup/redundancy). Only publishers
+Once the winning publisher shows no new frame for the configured standby
+duration while the other reports one, and the standbys found none on the
+winner's other routes, the other replaces it at that path, and the relay's
+followers and listings move to it, as to any [redundant publisher](/setup/redundancy). Only publishers
 announced at the path itself over moq-lite-07 under an identity they named, or
 published in the relay's own process, are watched (one that crossed an older
 wire never is, even connected directly), and the verdict stays the relay's own;

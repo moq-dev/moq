@@ -1096,21 +1096,21 @@ pub struct Config {
 	pub tier: Option<String>,
 
 	/// Keep a standby for each track read from a peer: a metadata subscription on the
-	/// next-best route to the same publisher, which moves the track there once its frames
-	/// are later than the route it reads by more than the readers' max age (2 s for readers
-	/// asking none). It recovers a peer that stops delivering without closing, which
-	/// otherwise waits out the idle timeout, or forever while the session stays up.
+	/// next-best route to the same publisher, which moves the track there once a reported frame
+	/// is still missing after this duration. Acts as a media-layer keep-alive independent of
+	/// reader cache age, recovering a peer that stops delivering without closing (which
+	/// otherwise waits out the idle timeout, or forever while the session stays up).
 	/// While such a track is read, another publisher at the path is also watched in turn, and
-	/// once the one it reads shows no new frame for that budget while the other advances,
-	/// followers here move to the other. Boolean flag, off by default.
+	/// once the one it reads shows no new frame for this duration while the other advances,
+	/// followers here move to the other. Unset (the default) turns standbys off.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",
 		env = "MOQ_CLUSTER_STANDBY",
-		setting = "cluster.standby",
-		bool_value
+		setting = "cluster.standby"
 	)]
-	pub standby: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub standby: Option<moq_tokio::cli::Duration>,
 }
 
 impl Config {
@@ -2329,7 +2329,14 @@ impl Cluster {
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
-		origin_config.standby = config.standby;
+		origin_config.standby = match config.standby {
+			Some(duration) => {
+				let duration: Duration = duration.into();
+				anyhow::ensure!(!duration.is_zero(), "--cluster-standby must be greater than 0");
+				Some(duration)
+			}
+			None => None,
+		};
 		let (origin, driver) = origin::Producer::new(origin_config);
 		let inspection = driver.inspection();
 		work.push(Child::new("origin driver", async move {
@@ -5287,12 +5294,20 @@ mod tests {
 
 	#[tokio::test]
 	async fn cluster_standby_reaches_the_shared_origin() {
-		assert!(!new_cluster(Config::default()).unwrap().origin.config().standby);
+		assert_eq!(new_cluster(Config::default()).unwrap().origin.config().standby, None);
 		let config = Config {
-			standby: true,
+			standby: Some(Duration::from_secs(2).into()),
 			..Default::default()
 		};
-		assert!(new_cluster(config).unwrap().origin.config().standby);
+		assert_eq!(
+			new_cluster(config).unwrap().origin.config().standby,
+			Some(Duration::from_secs(2))
+		);
+		let zero = Config {
+			standby: Some(Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(new_cluster(zero).is_err(), "zero standby duration must be rejected");
 	}
 
 	#[tokio::test]

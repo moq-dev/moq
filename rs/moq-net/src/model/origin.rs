@@ -170,43 +170,44 @@ pub struct Config {
 	/// publisher, so neither waits. Zero disables this too.
 	pub(crate) update_hold: Duration,
 
-	/// Whether a track read here watches a second route to the same broadcast and moves to it
-	/// once its own stalls: off (the default) or on.
+	/// How long a track read here waits before moving to a second route (or another publisher at
+	/// the path) once its own stalls: `None` (the default, or zero) turns standbys off.
 	///
-	/// On, each track a reader here subscribes to for its payload holds a metadata-only
-	/// subscription, a standby, on the next-best route to the same broadcast identity. When a
-	/// frame the standby reported is still missing from the route the track reads after the
-	/// readers' budget (the widest max age they ask, or 2 s), that track alone moves to the
-	/// standby's route, resuming from its first missing frame, and the route it left serves it
-	/// again only once that one stops. This recovers a route that died without a close before
-	/// the transport's idle timeout, and one whose session stays up while its media stalls,
-	/// which nothing else does. A standby about doubles a track's subscription state and sends
-	/// its headers down a second path: a node on links that stall turns it on, a CDN tier
-	/// leaves it off. Off, it costs nothing. Only a route that carries the broadcast's identity
-	/// (moq-lite-07) can be a standby. A reader that only fetches groups, or only asks a
-	/// track's info, gets no standby: its track stays on its route as it would with this off.
+	/// When set to a non-zero duration, each track a reader here subscribes to for its payload
+	/// holds a metadata-only subscription, a standby, on the next-best route to the same
+	/// broadcast identity. When a frame the standby reported is still missing from the route the
+	/// track reads after this duration, that track alone moves to the standby's route, resuming
+	/// from its first missing frame, and the route it left serves it again only once that one
+	/// stops. This acts like a media-layer keep-alive independent of reader cache age: it recovers
+	/// a route that died without a close before the transport's idle timeout, and one whose
+	/// session stays up while its media stalls, which nothing else does. A standby about doubles
+	/// a track's subscription state and sends its headers down a second path: a node on links
+	/// that stall turns it on, a CDN tier leaves it off. Off, it costs nothing. Only a route that
+	/// carries the broadcast's identity (moq-lite-07) can be a standby. A reader that only
+	/// fetches groups, or only asks a track's info, gets no standby: its track stays on its route
+	/// as it would with this off.
 	///
-	/// On, while such a track is read, the origin also watches one other identity at its path, a
+	/// While such a track is read, the origin also watches one other identity at its path, a
 	/// rival, through a metadata-only subscription per such track, judging the identity once for
 	/// every handle that reads it there. Once no track read from the identity an unpinned request
-	/// for the path resolves to shows a new frame for the readers' current budget while the rival
-	/// reports one, each such track's standby first sweeps its identity's other routes, watching
-	/// each a full budget, so a healthy route behind stalled ones keeps the path. Only if none
-	/// delivers, and the rival reports again, does the rival replace the silent identity at the
-	/// path for unpinned requests, followers, and listings: followers move to it as to any
-	/// replacement. That holds, readers or not, until the rival's last route at the path leaves or
-	/// stops serving it, or the silent identity's last route there is withdrawn or announces a newer
-	/// epoch. When neither shows a new frame for a while, the next other identity takes its turn as
-	/// the rival, each pass reaching every one at the path when it began (one arriving since waits
-	/// for the next), the patience doubling after each pass until either shows a new frame again. Only a local broadcast or a route that carries the identity
-	/// its publisher named (moq-lite-07) and was announced at the path itself is watched or judged:
-	/// an older hop, even one a moq-lite-07 relay forwards since, would fetch the payload a
-	/// metadata probe skips, and a claim covering the path from above, or this origin's own
-	/// application claim at it ([`Producer::claim`]), would start work on demand.
-	/// Both quiet moves nothing, and a request pinned to the silent identity still resolves it.
-	/// The verdict is this origin's alone: the claims it forwards to moq-lite-07 peers keep their
-	/// order.
-	pub standby: bool,
+	/// for the path resolves to shows a new frame for this duration while the rival reports one,
+	/// each such track's standby first sweeps its identity's other routes, watching each for this
+	/// duration, so a healthy route behind stalled ones keeps the path. Only if none delivers,
+	/// and the rival reports again, does the rival replace the silent identity at the path for
+	/// unpinned requests, followers, and listings: followers move to it as to any replacement.
+	/// That holds, readers or not, until the rival's last route at the path leaves or stops
+	/// serving it, or the silent identity's last route there is withdrawn or announces a newer
+	/// epoch. When neither shows a new frame for a while, the next other identity takes its turn
+	/// as the rival, each pass reaching every one at the path when it began (one arriving since
+	/// waits for the next), the patience doubling after each pass until either shows a new frame
+	/// again. Only a local broadcast or a route that carries the identity its publisher named
+	/// (moq-lite-07) and was announced at the path itself is watched or judged: an older hop,
+	/// even one a moq-lite-07 relay forwards since, would fetch the payload a metadata probe
+	/// skips, and a claim covering the path from above, or this origin's own application claim at
+	/// it ([`Producer::claim`]), would start work on demand. Both quiet moves nothing, and a
+	/// request pinned to the silent identity still resolves it. The verdict is this origin's
+	/// alone: the claims it forwards to moq-lite-07 peers keep their order.
+	pub standby: Option<Duration>,
 }
 
 /// Lite-06 churn: the mitigations an announce cursor applies while a withdrawal hunts
@@ -272,7 +273,7 @@ impl Default for Config {
 			cache_duration: None,
 			proxy: false,
 			update_hold: DEFAULT_UPDATE_HOLD,
-			standby: false,
+			standby: None,
 		}
 	}
 }
@@ -3010,7 +3011,7 @@ impl Producer {
 			scope: OriginScope::empty(),
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
-			shared: kio::Shared::new(SendCell::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
+			shared: kio::Shared::new(SendCell::new(OriginState::new(DEFAULT_UPDATE_HOLD, None))),
 			// Direct session reads still cache groups, even with discovery disabled.
 			pool: Config::default().pool,
 			cache_duration: None,
@@ -5380,6 +5381,7 @@ struct JudgeTask {
 	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	identity: Identity,
+	standby: Duration,
 	probes: kio::Consumer<Probes>,
 	/// Wakes the judge when a route covering its path changes.
 	watch: Watch,
@@ -5524,16 +5526,13 @@ impl JudgeTask {
 			// Woken by any probe registering, changing, or leaving, and by its readers' demand.
 			let _ = self.probes.poll(waiter, |_| Poll::<()>::Pending);
 			let state = self.probes.read();
-			// The probes a reader reads the payload of, with their readers' budget.
-			let active: Vec<(&Arc<str>, &Probe, Duration)> = (state.fronts.values())
+			// The probes a reader reads the payload of.
+			let active: Vec<(&Arc<str>, &Probe)> = (state.fronts.values())
 				.flat_map(HashMap::iter)
-				.filter_map(|(name, probe)| {
-					let widest = probe.weak.poll_budget(waiter)?;
-					Some((name, probe, super::standby::budget(widest)))
-				})
+				.filter(|(_, probe)| probe.weak.poll_subscribed(waiter))
 				.collect();
 			let mut horizons: Vec<Horizon> = Vec::new();
-			for (_, probe, _) in &active {
+			for (_, probe) in &active {
 				if !horizons.contains(&probe.horizon) {
 					horizons.push(probe.horizon);
 				}
@@ -5548,7 +5547,7 @@ impl JudgeTask {
 				return Poll::Ready(());
 			}
 			self.heard
-				.retain(|id, _| active.iter().any(|(_, probe, _)| probe.id == *id));
+				.retain(|id, _| active.iter().any(|(_, probe)| probe.id == *id));
 			match &mut self.rival {
 				None => {
 					self.quiet.set(None);
@@ -5558,6 +5557,7 @@ impl JudgeTask {
 				Some(rival) if matches!(rival.reach, RivalReach::Idle) => Judged::Ask(rival.route),
 				Some(rival) => {
 					let mut judge = Judge {
+						standby: self.standby,
 						heard: &mut self.heard,
 						sweep: &mut self.sweep,
 						doublings: &mut self.doublings,
@@ -5609,9 +5609,9 @@ impl JudgeTask {
 }
 
 /// Call off `sweep`, telling the `active` probes it asked to stop.
-fn end_sweep(sweep: &mut Option<super::rival::Sweep<u64>>, active: &[(&Arc<str>, &Probe, Duration)]) {
+fn end_sweep(sweep: &mut Option<super::rival::Sweep<u64>>, active: &[(&Arc<str>, &Probe)]) {
 	let Some(sweep) = sweep.take() else { return };
-	for (_, probe, _) in active.iter().filter(|(_, probe, _)| sweep.asks(&probe.id)) {
+	for (_, probe) in active.iter().filter(|(_, probe)| sweep.asks(&probe.id)) {
 		if probe.sweep.swap(0, Ordering::AcqRel) != 0 {
 			probe.wake.wake_by_ref();
 		}
@@ -5620,6 +5620,7 @@ fn end_sweep(sweep: &mut Option<super::rival::Sweep<u64>>, active: &[(&Arc<str>,
 
 /// What a judge weighs its probes with, besides the rival.
 struct Judge<'a> {
+	standby: Duration,
 	heard: &'a mut HashMap<u64, super::rival::Seen>,
 	sweep: &'a mut (Option<super::rival::Sweep<u64>>, u64),
 	doublings: &'a mut u32,
@@ -5628,19 +5629,19 @@ struct Judge<'a> {
 
 impl Judge<'_> {
 	/// Weigh the `active` probes against `rival` at `now`: the serving identity's progress on any
-	/// probe restarts the window and calls off a sweep, and a rival report a full budget into a
-	/// silent one has the silent probes' standbys sweep the identity's other routes; once they all
-	/// did, the next such report makes the identity silent. Progress on either side brings the
-	/// patience back to one budget. Arms `quiet` with the patience the widest budget asks now.
+	/// probe restarts the window and calls off a sweep, and a rival report a full standby timeout
+	/// into a silent one has the silent probes' standbys sweep the identity's other routes; once
+	/// they all did, the next such report makes the identity silent. Progress on either side
+	/// brings the patience back to one timeout. Arms `quiet` with the current patience.
 	fn judge(
 		&mut self,
 		rival: &mut RivalIo,
-		active: &[(&Arc<str>, &Probe, Duration)],
+		active: &[(&Arc<str>, &Probe)],
 		now: Instant,
 		waiter: &kio::Waiter,
 	) -> Judged {
 		let mut progress = false;
-		for (_, probe, _) in active {
+		for (_, probe) in active {
 			let seen = (self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
 			progress |= seen.heard(probe.copy.as_ref(), probe.owes);
 		}
@@ -5648,20 +5649,15 @@ impl Judge<'_> {
 			rival.silence.hear(now);
 			end_sweep(&mut self.sweep.0, active);
 		}
-		let widest = (active.iter())
-			.map(|(_, _, budget)| *budget)
-			.max()
-			.unwrap_or(super::standby::DEFAULT_BUDGET);
 		let mut ready = false;
 		let before = rival.silence.active();
 		match &rival.reach {
 			RivalReach::Attached(source) => {
 				let horizons = &rival.horizons;
-				let watched = |id: &u64| {
-					(active.iter()).any(|(_, probe, _)| probe.id == *id && horizons.contains(&probe.horizon))
-				};
+				let watched =
+					|id: &u64| (active.iter()).any(|(_, probe)| probe.id == *id && horizons.contains(&probe.horizon));
 				rival.watches.retain(|id, _| watched(id));
-				for (name, probe, budget) in active {
+				for (name, probe) in active {
 					if !horizons.contains(&probe.horizon) {
 						continue;
 					}
@@ -5670,9 +5666,9 @@ impl Judge<'_> {
 							name: Arc::clone(name),
 							meta: true,
 						};
-						super::rival::Watch::new(source_track(source, &meta), *budget)
+						super::rival::Watch::new(source_track(source, &meta), self.standby)
 					});
-					ready |= (watch.poll(&mut rival.silence, *budget, now, waiter)).is_ready();
+					ready |= (watch.poll(&mut rival.silence, now, waiter)).is_ready();
 				}
 			}
 			_ => rival.watches.clear(),
@@ -5680,23 +5676,23 @@ impl Judge<'_> {
 		if progress || rival.silence.active() != before {
 			*self.doublings = 0;
 		}
-		if ready && rival.silence.silent(now, widest) {
+		if ready && rival.silence.silent(now, self.standby) {
 			let (sweep, sweeps) = &mut *self.sweep;
 			match sweep {
 				None => {
 					*sweeps += 1;
 					let generation = *sweeps;
-					for (_, probe, _) in active {
+					for (_, probe) in active {
 						probe.sweep.store(generation, Ordering::Release);
 						probe.wake.wake_by_ref();
 					}
 					*sweep = Some(super::rival::Sweep::new(
 						generation,
-						active.iter().map(|(_, probe, _)| probe.id),
+						active.iter().map(|(_, probe)| probe.id),
 					));
 				}
 				Some(sweep) => {
-					if sweep.done(active.iter().map(|(_, probe, _)| (probe.id, probe.swept))) {
+					if sweep.done(active.iter().map(|(_, probe)| (probe.id, probe.swept))) {
 						end_sweep(&mut self.sweep.0, active);
 						return Judged::Silent(rival.identity.clone());
 					}
@@ -5704,9 +5700,9 @@ impl Judge<'_> {
 			}
 		}
 		// Backed off, the serving identity's return wakes the judge, so its patience comes back
-		// to one budget at once rather than once the doubled one runs out.
+		// to one timeout at once rather than once the doubled one runs out.
 		if *self.doublings > 0 {
-			for (_, probe, _) in active {
+			for (_, probe) in active {
 				let returned = (self.heard.get(&probe.id))
 					.is_some_and(|seen| seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready());
 				if returned {
@@ -5714,7 +5710,7 @@ impl Judge<'_> {
 				}
 			}
 		}
-		let patience = super::rival::patience(widest, *self.doublings);
+		let patience = super::rival::patience(self.standby, *self.doublings);
 		if rival.silence.quiet(now, patience) {
 			return Judged::Quiet;
 		}
@@ -6281,6 +6277,8 @@ struct FrontServe {
 	/// content is from.
 	identities: HashMap<u64, (Identity, u64)>,
 	sources: HashMap<u64, broadcast::Consumer>,
+	/// The configured standby timeout, if standbys are on; see [`Config::standby`].
+	standby: Option<Duration>,
 	front: Front,
 	listing: Option<FrontListing>,
 	lister: broadcast::Lister,
@@ -6343,7 +6341,8 @@ impl FrontServe {
 			next_source: 0,
 			identities: HashMap::new(),
 			sources: HashMap::new(),
-			front: Front::new(track::IDLE_LINGER).with_standby(standby),
+			standby,
+			front: Front::new(track::IDLE_LINGER).with_standby(standby.is_some()),
 			listing: None,
 			lister,
 			dynamic,
@@ -6463,7 +6462,8 @@ impl FrontServe {
 	/// only with standbys on, for a front no request pinned, since a verdict moves the requests
 	/// that resolve the path, not those naming an identity. See [`super::rival`].
 	fn join_judge(&mut self) {
-		if self.judging.is_some() || !self.front.standby() || self.pin.is_some() {
+		let Some(standby) = self.standby else { return };
+		if self.judging.is_some() || self.pin.is_some() {
 			return;
 		}
 		let Some(identity) = self.resolved.clone() else { return };
@@ -6483,6 +6483,7 @@ impl FrontServe {
 					shared: self.shared.clone(),
 					path,
 					identity,
+					standby,
 					probes: probes.consume(),
 					watch,
 					seen: 0,
@@ -6707,32 +6708,30 @@ impl FrontServe {
 					let delivered = copy.written() > io.reached;
 					return Poll::Ready(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
-				// The readers' budget as it stands, which their edits move. Only a payload
-				// subscription opens a standby or makes the track a probe of the judge: a fetch or a
-				// downstream standby's info lookup holds the track without one, and gets neither,
-				// and a metadata track never has a standby.
-				let widest = match (&io.watch, &self.judging) {
-					(None, None) => None,
-					(None, Some(_)) if name.meta => None,
-					_ => io.weak.poll_budget(waiter),
+				// Only a payload subscription opens a standby or makes the track a probe of the
+				// judge: a fetch or a downstream standby's info lookup holds the track without
+				// one, and gets neither, and a metadata track never has a standby.
+				let subscribed = match (&io.watch, &self.judging) {
+					(None, None) => false,
+					(None, Some(_)) if name.meta => false,
+					_ => io.weak.poll_subscribed(waiter),
 				};
 				let copy = io.copy.as_ref().map(|(_, copy, _)| copy);
-				let standby = match (&mut io.watch, widest) {
-					(None, _) => None,
-					(Some(watch), None) => {
+				let standby = match (&mut io.watch, self.standby, subscribed) {
+					(None, _, _) | (_, None, _) => None,
+					(Some(watch), Some(_), false) => {
 						watch.standby = None;
 						None
 					}
-					(Some(watch), Some(widest)) => {
-						let budget = super::standby::budget(widest);
+					(Some(watch), Some(timeout), true) => {
 						let standby = match &mut watch.standby {
 							Some(standby) => standby,
 							None => watch
 								.standby
-								.insert(watch.open(&name, &self.sources, budget, &self.timers)),
+								.insert(watch.open(&name, &self.sources, timeout, &self.timers)),
 						};
 						// What it reported so far, so the sweep sees a frame owed as soon as it arrived.
-						standby.observe(copy, budget, waiter);
+						standby.observe(copy, waiter);
 						let watched = super::rival::Watched {
 							route: watch.route,
 							sent: watch.sent,
@@ -6741,32 +6740,30 @@ impl FrontServe {
 						Some((watched, standby))
 					}
 				};
-				// Before the standby's verdict, so a route it watched a full budget counts before
+				// Before the standby's verdict, so a route it watched a full timeout counts before
 				// its own patience moves it on: the sweep the judge asked of it.
 				if io.sweep.sync()
-					&& let Some(widest) = widest
-					&& !name.meta
+					&& subscribed && !name.meta
+					&& let Some(timeout) = self.standby
 				{
 					let owes = standby.as_ref().is_some_and(|(_, standby)| standby.owes());
 					let watching = standby.as_ref().map(|(watched, _)| *watched);
 					let routes = self.front.standby_candidates(&name);
-					let budget = super::standby::budget(widest);
 					if (io
 						.sweep
-						.poll_move(&routes, watching, owes, budget, &self.timers, waiter))
+						.poll_move(&routes, watching, owes, timeout, &self.timers, waiter))
 					.is_ready()
 					{
 						return Poll::Ready(FrontStep::Sweep(name.clone()));
 					}
 				}
 				if let Some((watched, standby)) = standby
-					&& let Some(widest) = widest
+					&& let Some(timeout) = self.standby
 				{
-					let budget = super::standby::budget(widest);
 					// While a sweep waits for the route to answer, the standby stays there that long.
 					let settle = (io.sweep.examining() && watched.accepted.is_none())
-						.then(|| watched.sent.saturating_add(super::rival::setup(budget)));
-					if let Poll::Ready(verdict) = standby.poll(copy, budget, settle, waiter) {
+						.then(|| watched.sent.saturating_add(super::rival::setup(timeout)));
+					if let Poll::Ready(verdict) = standby.poll(copy, settle, waiter) {
 						return Poll::Ready(FrontStep::Standby(name.clone(), verdict));
 					}
 				}
@@ -6774,7 +6771,7 @@ impl FrontServe {
 				if let Some(judging) = &self.judging
 					&& !name.meta
 				{
-					let probe = widest.map(|_| {
+					let probe = subscribed.then(|| {
 						let owes = (io.watch.as_ref())
 							.and_then(|watch| watch.standby.as_ref())
 							.is_some_and(super::standby::Standby::owes);
@@ -9454,8 +9451,8 @@ struct OriginState {
 	// this state.
 	route_node: Option<(crate::route::Node, std::sync::Weak<std::sync::Mutex<OwnClaims>>)>,
 
-	// Whether each front's read payload tracks keep a standby; see [`Config::standby`].
-	standby: bool,
+	// Standby failover timeout for each front's read payload tracks, if enabled; see [`Config::standby`].
+	standby: Option<Duration>,
 
 	// The judge of each identity at each path, which the fronts serving it share while any
 	// lives; see [`super::rival`]. Weak, so the judge ends with the last of them.
@@ -9463,9 +9460,9 @@ struct OriginState {
 }
 
 impl OriginState {
-	fn new(update_hold: Duration, standby: bool) -> Self {
+	fn new(update_hold: Duration, standby: Option<Duration>) -> Self {
 		Self {
-			standby,
+			standby: standby.filter(|duration| !duration.is_zero()),
 			update_hold,
 			routes: RouteTable::default(),
 			#[cfg(feature = "_relay")]

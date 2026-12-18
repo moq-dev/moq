@@ -23,8 +23,8 @@ and C++ wrappers alongside Python and Swift when adding the field to
 `MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync; Dart dropped 2026-12-10
 per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)).
 
-Public API: `standby` on `moq_origin_config`, `MoqOriginConfig`, and every
-language wrapper's origin constructor/config. Wire: none.
+Public API: optional `standby` duration (`Option<Duration>` / milliseconds, unset = off) on `moq_origin_config`, `MoqOriginConfig`, and every
+language wrapper's origin constructor/config (matching `origin::Config::standby: Option<Duration>`). Wire: none.
 
 ## Waiting
 

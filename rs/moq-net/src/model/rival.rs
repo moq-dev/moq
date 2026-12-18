@@ -131,37 +131,26 @@ impl Seen {
 /// One probe's watch on the rival's copy of its track.
 pub(super) struct Watch {
 	feed: Feed,
-	budget: Duration,
+	timeout: Duration,
 	/// When the feed began reporting, before which no window opens.
 	since: Option<Instant>,
 }
 
 impl Watch {
 	/// A watch reading `meta`, the rival's metadata copy of the track (or why there is none), at
-	/// the live edge as far back as `budget`.
-	pub(super) fn new(meta: Result<track::Consumer>, budget: Duration) -> Self {
+	/// the live edge as far back as `timeout`.
+	pub(super) fn new(meta: Result<track::Consumer>, timeout: Duration) -> Self {
 		Self {
-			feed: Feed::open(meta.map(Some), budget),
-			budget,
+			feed: Feed::open(meta.map(Some), timeout),
+			timeout,
 			since: None,
 		}
 	}
 
-	/// Read what the rival reported under the readers' `budget` at `now`, after `silence` heard
-	/// what the serving identity showed. Resolves once the rival reported a frame a full budget
-	/// into a window in which `silence` heard nothing; registers `waiter` for the next report
-	/// otherwise.
-	pub(super) fn poll(
-		&mut self,
-		silence: &mut Silence,
-		budget: Duration,
-		now: Instant,
-		waiter: &kio::Waiter,
-	) -> Poll<()> {
-		if budget != self.budget {
-			self.budget = budget;
-			self.feed.update(budget);
-		}
+	/// Read what the rival reported at `now`, after `silence` heard what the serving identity
+	/// showed. Resolves once the rival reported a frame a full timeout into a window in which
+	/// `silence` heard nothing; registers `waiter` for the next report otherwise.
+	pub(super) fn poll(&mut self, silence: &mut Silence, now: Instant, waiter: &kio::Waiter) -> Poll<()> {
 		let reading = self.feed.is_reading();
 		let mut reported = false;
 		self.feed.read(waiter, |_, _| reported = true);
@@ -172,7 +161,7 @@ impl Watch {
 			self.since = Some(now);
 		}
 		match self.since {
-			Some(since) if reported && since.max(silence.heard).saturating_add(budget) <= now => Poll::Ready(()),
+			Some(since) if reported && since.max(silence.heard).saturating_add(self.timeout) <= now => Poll::Ready(()),
 			_ => Poll::Pending,
 		}
 	}
@@ -217,11 +206,11 @@ impl<K: Eq + Hash> Sweep<K> {
 	}
 }
 
-/// How long a sweep waits for a route to accept the standby's feed: twice the readers' `budget`,
-/// and no less than [`super::standby::DEFAULT_BUDGET`], whatever the standby's own backed-off
-/// patience. A route slower than that to answer is passed over.
-pub(super) fn setup(budget: Duration) -> Duration {
-	budget.saturating_mul(2).max(super::standby::DEFAULT_BUDGET)
+/// How long a sweep waits for a route to accept the standby's feed: twice the standby `timeout`,
+/// whatever the standby's own backed-off patience. A route slower than that to answer is passed
+/// over.
+pub(super) fn setup(timeout: Duration) -> Duration {
+	timeout.saturating_mul(2)
 }
 
 /// What one probe's standby examined of the serving identity's other routes for a [`Sweep`]: each

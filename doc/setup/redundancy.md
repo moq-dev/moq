@@ -59,13 +59,13 @@ identity, so it may rank either way.
 
 A publisher can also stall without its route going: an importer whose source
 froze keeps its session and announcement, so the path keeps resolving to it.
-Turn on `cluster.standby` (`--cluster-standby`) where the followers read, on
-their relay or on a `moq` client itself, to switch past it: once no track read
-from the winning publisher shows a new frame for the readers' max age (2s for
-readers asking none) while another publisher's copy keeps advancing, that node
-first watches each of the winning publisher's other routes for that max age,
-then replaces the silent publisher with the live one at the path and its
-followers switch to it, as above. With three or more publishers, the node gives
+Set `cluster.standby` (for example `--cluster-standby 2s`) where the followers
+read, on their relay or on a `moq` client itself, to switch past it: once no
+track read from the winning publisher shows a new frame for that duration while
+another publisher's copy keeps advancing, that node first watches each of the
+winning publisher's other routes for that duration, then replaces the silent
+publisher with the live one at the path and its followers switch to it, as
+above. With three or more publishers, the node gives
 each of the others a turn, waiting twice as long after each full round, until
 one shows progress. Both publishers quiet switches nothing, and the silent
 publisher wins again only once the live one stops serving the path or leaves it,

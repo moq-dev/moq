@@ -2756,19 +2756,13 @@ impl TrackWeak {
 		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
 	}
 
-	/// The widest staleness budget the readers' subscriptions ask (see
-	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
-	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
-	pub(in super::super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
-		let (subs, bound) = self.state.subscriptions();
+	/// Whether any reader currently subscribes to this track, without building its ranges.
+	/// `waiter` wakes once subscriptions change.
+	pub(in super::super) fn poll_subscribed(&self, waiter: &kio::Waiter) -> bool {
+		let (subs, _) = self.state.subscriptions();
 		let mut subs = subs.lock();
 		subs.watch(waiter);
-		// A history range or an unlimited live one asks no limit, which the bound would mistake
-		// for one as wide as the cache.
-		(subs.len() != 0).then(|| match subs.max_delay() {
-			Duration::MAX => Duration::MAX,
-			widest => clamp_max_delay(widest, bound),
-		})
+		subs.len() != 0
 	}
 
 	/// Arm `waiter` for the next change to the readers' aggregate demand.

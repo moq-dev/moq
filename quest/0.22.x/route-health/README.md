@@ -26,10 +26,12 @@ made by the maintainer on 2026-10-13 and 2026-11-02 from the stalls
 [moq-dev/moq#7096](https://github.com/moq-dev/moq/pull/7096) measured:
 
 - ✅ Evidence is comparison, never silence. Switch when the active route's
-  delivered media time lags what the standby reports by more than the
-  reader's max delay, or 2 s for a reader without one, while the reader
-  demands. A quiet track is not a dead one, and `largest()` values are never
-  compared.
+  delivered media lags what the standby reports by more than the configured
+  standby duration (`origin::Config::standby: Option<Duration>`, off when
+  `None`), independent of reader cache age (`max_age`), while a reader demands.
+  A quiet track is not a dead one, and `largest()` values are never compared.
+  (Decided 2026-12-18 by maintainer: configurable optional duration instead of
+  bool + reader `max_age` / 2 s fallback.)
 - ✅ One standby per demanded track: the next-best route to the same
   Instance. Only payload demand creates a standby, so metadata observers
   never branch into a monitoring tree of their own.
