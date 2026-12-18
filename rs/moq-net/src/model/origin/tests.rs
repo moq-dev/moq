@@ -11501,6 +11501,21 @@ async fn scope_exact_is_served_by_a_covering_claim() {
 	through.await.expect("resolves");
 }
 
+/// A covering root keeps a claim above a prefix scope when it serves one of its exact paths.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_covering_root_keeps_claim_above_reader() {
+	let producer = origin(1).produce();
+	let _claim = producer.forward("room", RouteInfo::new()).unwrap();
+	let exact = producer
+		.consume()
+		.scope_exact("room/a", &exact_paths(&["", "b"]))
+		.unwrap();
+	let mut covering = exact.covering().routes();
+	covering.expect_next_active("").await;
+	covering.assert_next_wait();
+}
+
 /// A broadcast from a handle limited to exact `room` shadows nothing beneath it: a request for
 /// `room/x` falls through to a broader claim, as it does past a claim from that handle.
 #[kio::test]

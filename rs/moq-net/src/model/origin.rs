@@ -3826,8 +3826,8 @@ impl Producer {
 	/// exact path beneath it, as is a moq-lite-07 claim shown beneath the prefix it was made at.
 	/// A plain listing for a reader limited to a deeper exact path, such as `room/a/b` beneath a
 	/// peer's claim on `room`, then shows nothing, though its request is served. A covering
-	/// listing rooted at or above `room` shows the claim; one rooted at `room/a`, which the reader
-	/// may not ask for, shows nothing either.
+	/// listing rooted at or above `room` shows the claim; one rooted at `room/a` shows it when the
+	/// claim serves one of the reader's exact paths.
 	///
 	/// The limit stays local: a peer of any version is told each such filing as a claim on the
 	/// prefix it is filed at, where it may serve that path, and on moq-lite-07 how far beneath the
@@ -10293,7 +10293,7 @@ impl OriginState {
 				let best = |admit: &dyn Fn(&Identity) -> bool| {
 					let visible = |entries: &Entries, entry: &RouteEntry| {
 						cursor.visible(entry)
-							&& entry.authorizes(&absolute)
+							&& entry.permits(&absolute)
 							&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
 							&& admit(&entry.identity)
 					};
@@ -10316,7 +10316,7 @@ impl OriginState {
 					&& routes.node(&last.prefix).is_some_and(|entries| {
 						entries.has_legacy_transit()
 							&& entries.of(&last.identity).any(|entry| {
-								cursor.visible(entry) && entry.authorizes(&absolute) && entries.dominated(entry)
+								cursor.visible(entry) && entry.permits(&absolute) && entries.dominated(entry)
 							})
 					})
 			});

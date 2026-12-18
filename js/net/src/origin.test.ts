@@ -5018,11 +5018,24 @@ test("a listing rooted at an exact path shows a claim above it only if it serves
 		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
 		await settle();
 		const view = early ?? (await open());
-		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [] });
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [Path.empty()] });
 		await view.close();
 		handle.close();
 		origin.close();
 	}
+});
+
+// A covering listing rooted beneath a peer claim shows it when the reader can ask for a deeper path.
+test("a prefix scope keeps a covering root claim", async () => {
+	const origin = new Producer();
+	const reader = origin.scope(Path.from("room/a"), Path.Prefixes.all());
+	const view = await announcedView(reader, Path.empty(), { covering: true });
+	const handle = wireOf(origin).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+	await settle();
+	expect([...view.peek().keys()]).toEqual([Path.empty()]);
+	await view.close();
+	handle.close();
+	origin.close();
 });
 
 // A listing rooted above its own prefix shows a claim only where it serves that prefix: an exact

@@ -3825,7 +3825,7 @@ export class Consumer implements Reader {
 		// With no member, nothing is seen at all.
 		const rooted = (filing: Filing) => {
 			if (!filing.only) return true;
-			return named.has(root) ? filing.only.admits(root) && sharing(root, filing) : above(root, filing);
+			return named.has(root) ? (reach === "above" ? filing.only.admits(root) : true) && sharing(root, filing) : above(root, filing);
 		};
 		const at = (path: Path.Valid): Presented | undefined => {
 			if (key(path) === Path.empty()) path = root;
