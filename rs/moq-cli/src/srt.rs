@@ -137,13 +137,14 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 }
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
-pub async fn listen_import(
-	target: ImportTarget,
-	addr: SocketAddr,
-	args: ImportArgs,
-	stop: tokio_util::sync::CancellationToken,
-) -> anyhow::Result<()> {
-	let ImportTarget { origin, name, ingest } = target;
+pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
+	let ImportTarget {
+		origin,
+		name,
+		ingest,
+		stop: target_stop,
+	} = target;
+	let stop = target_stop;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;

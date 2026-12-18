@@ -903,7 +903,7 @@ fn spawn_import(
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
 					let name = require_broadcast(name, "import rtmp --listen")?;
-					tasks.spawn(rtmp::listen_import(target(name), addr, stop.clone()));
+					tasks.spawn(rtmp::listen_import(target(name), addr));
 				} else if let Some(url) = rtmp.connect {
 					tasks.spawn(rtmp::connect_import(target(name), url));
 				}
@@ -911,7 +911,7 @@ fn spawn_import(
 			ImportSource::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt, stop.clone()));
+					tasks.spawn(srt::listen_import(target(name), addr, srt));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
 					tasks.spawn(srt::connect_import(target(name), url, srt));
 				}

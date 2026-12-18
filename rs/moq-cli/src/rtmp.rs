@@ -65,8 +65,14 @@ impl ExportArgs {
 }
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).
-pub async fn listen_import(target: ImportTarget, addr: SocketAddr, stop: CancellationToken) -> anyhow::Result<()> {
-	let ImportTarget { origin, name, ingest } = target;
+pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
+	let ImportTarget {
+		origin,
+		name,
+		ingest,
+		stop: target_stop,
+	} = target;
+	let stop = target_stop;
 	let name = moq_net::Path::new(&name)?;
 	let mut server = Server::bind(addr).await?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
