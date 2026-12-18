@@ -281,6 +281,33 @@ pub(crate) struct StorageBench {
 
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
+	#[cfg(feature = "_fuzz")]
+	pub(crate) fn group_heap(live: fn() -> usize) -> (usize, u64) {
+		let pool = cache::Pool::unbounded();
+		let account = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		let charge = account.charge();
+		let baseline = pool.used();
+		let before = live();
+		let contents = Contents::default();
+		let content = Content::new(&charge, None);
+		content.attach(&charge);
+		contents.insert(0, &content, &charge);
+		assert!(Arc::ptr_eq(&contents.get(0).unwrap(), &content));
+
+		let entry = Entry::plain(frame::Frame::new(Timestamp::ZERO, Bytes::new()).into(), 0);
+		entry.release();
+		let release = Release::new(charge.extra());
+		assert!(release.error.lock().is_none());
+
+		// Sibling vector capacity is separate from the content, index and release bills.
+		let siblings = content.siblings.heap();
+		assert!(siblings > 0);
+		let heap = live() - before - siblings;
+		let billed = pool.used() - baseline;
+		content.detach(Error::Dropped);
+		(heap, billed)
+	}
+
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
 		Self::build(frames, views, false)
 	}

@@ -69,3 +69,14 @@ fn chunked_canonical_charge_tracks_real_memory() {
 		);
 	}
 }
+
+/// Per-group allocations must not disappear into the per-frame average.
+#[test]
+fn attached_group_charge_tracks_real_memory() {
+	let live = || LIVE.with(Cell::get);
+	CanonicalStorage::group_heap(live);
+	let before = live();
+	let (heap, billed) = CanonicalStorage::group_heap(live);
+	assert_eq!(live(), before, "dropping the group releases all of it");
+	assert_eq!(heap as u64, billed);
+}
