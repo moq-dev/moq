@@ -1078,10 +1078,7 @@ impl Driver {
 
 // A single bad host timestamp must neither hold a drain open nor become the
 // five-second peak. Count only delay present in two successive callbacks.
-fn confirmed_delay(
-	previous: &mut (Option<Duration>, Option<Duration>),
-	delay: Option<Duration>,
-) -> Option<Duration> {
+fn confirmed_delay(previous: &mut (Option<Duration>, Option<Duration>), delay: Option<Duration>) -> Option<Duration> {
 	match delay {
 		Some(delay) => {
 			let confirmed = previous.0.zip(Some(delay)).map(|(old, new)| old.min(new));

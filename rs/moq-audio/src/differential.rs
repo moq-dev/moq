@@ -88,7 +88,10 @@ fn audio_properties() {
 			input.extend((0..s.frames).map(|j| samples[(written + s.gap + j) % samples.len()]));
 			assert_eq!(writer.push(&input), ring::Push::Ok);
 			let mut pcm = vec![0.; input.len()];
-			assert_eq!(reader.read_at_frame(&mut pcm, written, input.len(), input.len()), ring::Read::Ok);
+			assert_eq!(
+				reader.read_at_frame(&mut pcm, written, input.len(), input.len()),
+				ring::Read::Ok
+			);
 			assert_eq!(pcm, s.pcm, "{seed}/{i} ring");
 			assert_eq!(reader.available(), 0);
 			written += input.len();

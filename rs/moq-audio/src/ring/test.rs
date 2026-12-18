@@ -754,7 +754,10 @@ fn a_refill_waits_for_the_whole_callback() {
 	for _ in 0..3 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
-	assert_eq!(cons.read_at(&mut out, now, callback, callback), Read::Underflow { frames: 0 });
+	assert_eq!(
+		cons.read_at(&mut out, now, callback, callback),
+		Read::Underflow { frames: 0 }
+	);
 	for _ in 0..2 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
