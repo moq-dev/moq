@@ -15758,6 +15758,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_fuzz"
+          "_wire"
           "async"
           "default"
           "test-support"
@@ -20503,6 +20504,7 @@ rec {
             name = "kixel-net";
             packageId = "kixel-net";
             usesDefaultFeatures = false;
+            features = [ "_wire" ];
           }
           {
             name = "num_enum";

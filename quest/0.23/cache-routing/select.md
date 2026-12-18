@@ -144,7 +144,7 @@ Once the outside events stop and the route layer settles (its own TLA+
 model and sweeps cover that), every rank is fixed; then the lowest rank's
 pulls settle, then the next, by induction on the rank. No relay's demand
 comes back to it as a price, the reflection every fence of the pick chased.
-`rs/moq-net/verify/warm/` (the `verify-warm` skill) checks it with TLA+ from
+`rs/kixel-net/verify/warm/` (the `verify-warm` skill) checks it with TLA+ from
 every state the bounded outside events reach, delivering each neighbour's
 words late: what one relay tells a neighbour (its pull's rank, its answer,
 its advert) arrives together as that neighbour's newest word, any number of
@@ -487,7 +487,7 @@ models verification on demand. Measure that combination before porting it.
   from [the reconnect proof](https://github.com/moq-dev/moq/pull/11931)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - Replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
+  - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla`) and
     `.agents/skills/verify-warm/` with a pure `kla` liveness proof
     (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
@@ -496,7 +496,7 @@ models verification on demand. Measure that combination before porting it.
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
   - If the maintainer drops this quest under Waiting, retire
-    `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
+    `rs/kixel-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
   The query is enabled only once the active model holds with it.
 - Close the model bound the spike left open: a reader change during an

@@ -1,5 +1,5 @@
 //! Proves the route and claim steps the router calls are the route algebra's
-//! (`rs/moq-net/verify/route-algebra`) for every input up to a bound, where
+//! (`rs/kixel-net/verify/route-algebra`) for every input up to a bound, where
 //! `tests/algebra.rs` samples them into `Vectors.agda` and `ClaimVectors.agda`.
 //!
 //! [`extend`] and the `*_key` functions restate `Increasing.agda`'s `extend` and order,

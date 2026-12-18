@@ -1,3 +1,4 @@
+use crate::path::Rejoin as _;
 use crate::{broadcast, cache, stats, track};
 use kio::Task;
 use std::{

@@ -2,7 +2,7 @@
 //! path length and the neighbour in [`relay::order`].
 //!
 //! Staying on the next hop in use makes the choice depend on what came first, so the
-//! stable state is not unique. The route proof (`rs/moq-net/verify/route-algebra`,
+//! stable state is not unique. The route proof (`rs/kixel-net/verify/route-algebra`,
 //! `Sticky.agda` and `StickyRoute.agda`) shows the rule still settles, at every node on
 //! the rank and mark the fixed order would give it; these tests check both on the router
 //! itself, around the functions the proof binds.

@@ -1,4 +1,4 @@
-//! Binds the route proof (`rs/moq-net/verify/route-algebra`) to [`relay::Router`], the
+//! Binds the route proof (`rs/kixel-net/verify/route-algebra`) to [`relay::Router`], the
 //! router that ships.
 //!
 //! The proof states the route rule, and the claims that ride on it, as increasing path
@@ -35,7 +35,7 @@ const ME: NodeName = NodeName {
 /// The checked-in samples, which `ROUTE_VECTORS=write` regenerates.
 fn vectors_path(file: &str) -> PathBuf {
 	PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("../moq-net/verify/route-algebra")
+		.join("verify/route-algebra")
 		.join(file)
 }
 

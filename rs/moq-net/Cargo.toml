@@ -53,7 +53,7 @@ flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
-kixel-net = { workspace = true }
+kixel-net = { workspace = true, features = ["_wire"] }
 num_enum = { workspace = true }
 rand = { workspace = true }
 rangemap = { workspace = true }

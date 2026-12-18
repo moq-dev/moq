@@ -360,7 +360,7 @@ hang-fuzz:
 tla *paths:
     bash ../sh/tla.sh {{ paths }}
 
-# Type-check the route rule's convergence proof (rs/moq-net/verify/route-algebra) with its own pinned Agda.
+# Type-check the route rule's convergence proof (rs/kixel-net/verify/route-algebra) with its own pinned Agda.
 route-proof:
     nix build ..#route-proof --no-link --print-build-logs
 

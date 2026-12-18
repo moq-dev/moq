@@ -137,7 +137,6 @@ pub struct Served {
 
 /// A change to what a session serves into the origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
@@ -168,7 +167,6 @@ pub enum Output {
 
 /// Why a session stops serving a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Gone {
 	/// Another session serves it now.
 	Moved,
@@ -191,7 +189,6 @@ pub trait Orphan: Send {
 
 /// Where a request a peer sent goes; see [`Node::poll_forward`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Via {
 	/// The origin serves it itself.
 	Here,
