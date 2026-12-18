@@ -2518,6 +2518,8 @@ class Reader implements ResumeSource {
 				if (!hooks.spent(copy.sub, start, undefined, delivered)) return true;
 				// A group read from a copy it replaced may still continue from it.
 				if (this.#backs(copy, true, grace(Duration.millis(this.#budget())))) return true;
+				// What its terminal read judged gone after the last take is reported all the same.
+				this.#collectDrops(copy);
 			} else {
 				const retains = this.#retains(copy, delivered);
 				if (retains === "wait") waits = true;

@@ -20,10 +20,6 @@ Steps:
 
 Public API: none (behavior parity). Wire: none.
 
-## Required
-
-- [Bring @moq/net direct and relayed gap reporting into parity with Rust](/quest/0.22.0/js-publisher-accounting-parity.md) - lands the JS released-boundary `#appended` behavior ([moq-dev/moq#12287](https://github.com/moq-dev/moq/pull/12287))
-
 ## Closes
 
 - [#12408](https://github.com/moq-dev/moq/issues/12408)

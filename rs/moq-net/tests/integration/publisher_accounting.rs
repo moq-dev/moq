@@ -869,6 +869,105 @@ async fn a_time_start_in_an_evicted_group() {
 	.await;
 }
 
+/// [`a_time_start_in_an_evicted_group`] once the pool's expiry let go of every group but the
+/// live edge: the time falls in a skip the expiry keeps, so only the expired group at 3000 is
+/// missing.
+#[kio::test]
+async fn a_time_start_in_expired_groups() {
+	check(Case {
+		name: "time in expired",
+		pool: expiring,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+			Step::Expire,
+		],
+		after: &[Step::Finish],
+		early: &["gap 3000..3001 not found", "group 4000"],
+		ordered: &["gap 3000..3001 not found", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// Groups created through a released `Requests` handle that the pool expired are gaps too: the
+/// publisher produced them, so no reader waits on them.
+#[kio::test]
+async fn created_groups_the_pool_expired_are_not_found() {
+	check(Case {
+		name: "created then expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Create(0), Step::Create(1), Step::Release, Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..1 not found", "group 1"],
+		ordered: &["gap 0..1 not found", "group 1", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A track that finished after the pool expired its older groups, before any reader looked: the
+/// finish settles the history, which the readers still learn is gone, past the skip the expiry
+/// keeps.
+#[kio::test]
+async fn a_track_finished_after_expiry() {
+	check(Case {
+		name: "finished after expiry",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(0), Step::Append(1000), Step::Expire, Step::Finish],
+		after: &[],
+		early: &["gap 0..1 not found", "group 1000", "end"],
+		ordered: &["gap 0..1 not found", "group 1000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A bounded read of a track that finished after the pool expired the group it names: the
+/// readers still learn it is gone before the end.
+#[kio::test]
+async fn a_bounded_read_finished_after_expiry() {
+	check(Case {
+		name: "bounded read finished after expiry",
+		pool: expiring,
+		time: None,
+		until: Some(0),
+		before: &[Step::Append(0), Step::Append(1), Step::Expire, Step::Finish],
+		after: &[],
+		early: &["gap 0..1 not found", "end"],
+		ordered: &["gap 0..1 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// Groups created apart through a released `Requests` handle, the lower one expired: the skip
+/// the release declared between them outlives it, so only the expired group is gone.
+#[kio::test]
+async fn sparse_created_groups_the_pool_expired_are_not_found() {
+	check(Case {
+		name: "sparse created then expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Create(0), Step::Create(2), Step::Release, Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..1 not found", "group 2"],
+		ordered: &["gap 0..1 not found", "group 2", "end"],
+		join: None,
+	})
+	.await;
+}
+
 /// A time start before every group starts at the first group.
 #[kio::test]
 async fn a_time_start_before_every_group() {

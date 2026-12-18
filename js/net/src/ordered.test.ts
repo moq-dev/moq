@@ -755,7 +755,7 @@ test("a closed track keeps a held group its fills never placed", () => {
 	expect(items(ordered)).toEqual([]);
 	expect(hooks.keyAfter(sub, 2n)).toBe(4n);
 	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
-	expect(items(ordered)).toEqual(["group 2", "gap 3..4 (old)", "group 4"]);
+	expect(items(ordered)).toEqual(["group 2", "gap 3..4 (not found)", "group 4"]);
 });
 
 test("a track closed with an error keeps a held group for a widening", () => {
