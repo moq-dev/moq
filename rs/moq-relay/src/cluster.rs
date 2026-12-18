@@ -1100,7 +1100,9 @@ pub struct Config {
 	/// are later than the route it reads by more than the readers' max age (2 s for readers
 	/// asking none). It recovers a peer that stops delivering without closing, which
 	/// otherwise waits out the idle timeout, or forever while the session stays up.
-	/// Boolean flag, off by default.
+	/// While such a track is read, another publisher at the path is also watched in turn, and
+	/// once the one it reads shows no new frame for that budget while the other advances,
+	/// followers here move to the other. Boolean flag, off by default.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",

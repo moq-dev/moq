@@ -189,10 +189,28 @@ export class Ranking<K> {
 		return this.#index().rows.values();
 	}
 
-	/** The best route, as {@link bestOfTier} picks it among every route held. */
-	best(): (Filing & { readonly key: K }) | undefined {
+	/**
+	 * The best route, as {@link bestOfTier} picks it among every route held, past those of the
+	 * `skip`ped identities.
+	 */
+	best(skip?: ReadonlySet<Identity.Valid | undefined>): (Filing & { readonly key: K }) | undefined {
 		const state = this.#state;
-		return state instanceof Index ? state.sorted.first() : state;
+		if (!(state instanceof Index)) return state && !skip?.has(state.route.identity) ? state : undefined;
+		const first = state.sorted.first();
+		if (!first || !skip?.size) return first;
+		for (const row of state.sorted.from(first)) if (!skip.has(row.route.identity)) return row;
+		return undefined;
+	}
+
+	/** Each identity's best route, best first, as {@link best} walks them past the skipped. */
+	*ranked(): Generator<Filing & { readonly key: K }> {
+		const state = this.#state;
+		if (!(state instanceof Index)) {
+			if (state) yield state;
+			return;
+		}
+		const first = state.sorted.first();
+		if (first) yield* state.sorted.from(first);
 	}
 
 	/** The identities its routes carry, oldest first: by when each was filed, or last arrived anew. */
@@ -285,13 +303,16 @@ export class Front<K> {
 		this.#insert(identity);
 	}
 
-	/** The best route, refilling only when the last known candidate has left. */
-	best(): (Filing & { readonly key: K }) | undefined {
+	/**
+	 * The best route, past those of the `skip`ped identities, refilling only when the last known
+	 * candidate has left. Past every retained candidate of a truncated front, none.
+	 */
+	best(skip?: ReadonlySet<Identity.Valid | undefined>): (Filing & { readonly key: K }) | undefined {
 		if (this.#truncated && !this.size) {
 			// An exact claim at its own depth outranks every ancestor. Leave the front
 			// unbuilt until a withdrawal or a change of Above makes them compete.
 			const exact = this.#filed.get(this.path)?.best();
-			if (exact && (exact.route.above ?? 0n) === 0n) return exact;
+			if (exact && (exact.route.above ?? 0n) === 0n && !skip?.has(exact.route.identity)) return exact;
 			this.#truncated = false;
 			const identities = new Set<Identity.Valid | undefined>();
 			for (const at of this.#prefixes) {
@@ -299,7 +320,8 @@ export class Front<K> {
 			}
 			for (const id of identities) this.#insert(id);
 		}
-		return this.#rows[0];
+		if (!skip?.size) return this.#rows[0];
+		return this.#rows.find((row) => !skip.has(row.route.identity));
 	}
 
 	/** The best serving or shadowing claim of one pinned identity, regardless of the front. */

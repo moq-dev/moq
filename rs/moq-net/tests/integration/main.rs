@@ -21,6 +21,7 @@ mod claim_reach;
 mod claim_refused_exact_route;
 mod compress;
 mod control_stats;
+mod cross_identity;
 mod datagram;
 mod dial_split_horizon;
 mod direct_consume;

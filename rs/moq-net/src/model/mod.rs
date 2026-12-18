@@ -21,6 +21,8 @@ mod follow;
 mod front;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use front::StandbyBench;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use origin_impl::{RivalBench, VerdictBench};
 
 mod bytes;
 mod clock;
@@ -46,6 +48,8 @@ mod resume;
 pub use resume::bench::SkipSwitch;
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
+// What a front's rival compares: another identity at the path advancing while its own is silent.
+mod rival;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;

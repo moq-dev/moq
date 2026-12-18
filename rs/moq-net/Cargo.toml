@@ -286,6 +286,11 @@ name = "standby"
 harness = false
 required-features = ["_fuzz"]
 
+[[bench]]
+name = "rivals"
+harness = false
+required-features = ["_fuzz"]
+
 # Weighs canonical frame storage through the private `fuzz` fixture.
 [[test]]
 name = "canonical_charge"

@@ -183,6 +183,7 @@ async fn a_finished_logical_track_does_not_warn() {
 			held: None,
 			wanted: true,
 			watch: None,
+			sweep: Sweeping::new(&crate::clock::sim()),
 		};
 		let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
 		io.end(Ok(()), None);
@@ -4695,16 +4696,19 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 		let watch = state.watch(&consumer.shared, &path);
 		(request, watch)
 	};
-	let mut front = FrontServe::new(FrontTask {
-		shared: consumer.shared.clone(),
-		broadcast,
-		path,
-		horizon: Horizon::default(),
-		pin: None,
-		watch,
-		request,
-		timers: consumer.timers.clone(),
-	});
+	let mut front = FrontServe::new(
+		FrontTask {
+			shared: consumer.shared.clone(),
+			broadcast,
+			path,
+			horizon: Horizon::default(),
+			pin: None,
+			watch,
+			request,
+			timers: consumer.timers.clone(),
+		},
+		consumer.tasks.clone(),
+	);
 	let waiter = kio::Waiter::noop();
 	assert!(kio::Task::poll(&mut front, &waiter).is_pending());
 	let Poll::Ready(Ok(first)) = consumer
@@ -12017,4 +12021,131 @@ fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
 	let mut stale = consumer.request_gate(&auth, &path, Some(&pin));
 	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
 	assert!(claim.lock().unwrap().is_none());
+}
+
+/// A demotion replaces the silent identity with the one proven live at its path for unpinned
+/// requests and every announce cursor but those feeding this node's own claims, which the route
+/// layer forwards unchanged; a request pinned to the identity still resolves it. It holds only
+/// while the identity proven live has an available route there, and lifts once either leaves the
+/// path.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_demotion_replaces_the_silent_identity() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (silent, live): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(silent.clone(), 0))).unwrap();
+	let b = (producer.forward("live", RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))).unwrap();
+	let mut any = producer.consume().routes();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let mut lookup = producer.consume().path_routes("live").unwrap();
+	for cursor in [&mut any, &mut own] {
+		assert_eq!(cursor.expect_next_active("live").await.identity(), &silent);
+	}
+	let started = lookup.next().await.unwrap();
+	assert_eq!(
+		(started.kind, started.announce.route.identity),
+		(RouteKind::Start, Some(silent.clone()))
+	);
+	let winner = |node: NodeFilter| {
+		let table = producer.shared.read();
+		let horizon = Horizon {
+			node,
+			..Horizon::default()
+		};
+		(table.best_route(&path, horizon, &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+
+	producer.shared.lock().demote(&path, silent.clone(), live.clone());
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+	assert_eq!(
+		winner(NodeFilter::Own),
+		Some(silent.clone()),
+		"own claims rank as before"
+	);
+	assert!(
+		(producer.shared.read().routes)
+			.best_of(&path, Horizon::default(), &HashSet::new(), &silent)
+			.is_some(),
+		"a pin still resolves the silent identity"
+	);
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &live);
+	let restarted = lookup.next().await.unwrap();
+	assert_eq!(
+		(restarted.kind, restarted.announce.route.identity),
+		(RouteKind::Restart, Some(live.clone()))
+	);
+	own.assert_next_wait();
+
+	// The live identity's route going unavailable leaves nothing better: the silent one serves.
+	b.update(
+		RouteInfo::new()
+			.with_identity(live.clone(), 0)
+			.with_cost(5)
+			.with_available(false),
+	)
+	.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	b.update(RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))
+		.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+
+	// The live identity leaving lifts the demotion for good.
+	drop(b);
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	assert!(producer.shared.read().routes.demoted.is_empty());
+}
+
+/// A chain of verdicts, `A` for `B` and `B` for `C`, holds `C` while `B` cannot reach the path:
+/// each applies through the furthest replacement down the chain in reach. `B` returning changes
+/// nothing, and `B` leaving collapses the chain to `A` for `C`.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_chain_of_verdicts_holds_past_an_unreachable_replacement() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let [a, b, c]: [Identity; 3] = ["a", "b", "c"].map(|id| id.parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(a.clone(), 0))).unwrap();
+	let route = |available| (RouteInfo::new().with_identity(b.clone(), 0).with_cost(5)).with_available(available);
+	let routed = producer.forward("live", route(true)).unwrap();
+	let _c = (producer.forward("live", RouteInfo::new().with_identity(c.clone(), 0).with_cost(9))).unwrap();
+	let mut any = producer.consume().routes();
+	assert_eq!(any.expect_next_active("live").await.identity(), &a);
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	producer.shared.lock().demote(&path, b.clone(), c.clone());
+	assert_eq!(winner(), Some(c.clone()));
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &c);
+
+	routed.update(route(false)).unwrap();
+	assert_eq!(winner(), Some(c.clone()), "B out of reach keeps C");
+	routed.update(route(true)).unwrap();
+	assert_eq!(winner(), Some(c.clone()));
+	drop(routed);
+	assert_eq!(winner(), Some(c.clone()), "B leaving keeps C");
+	any.assert_next_wait();
+}
+
+/// A demotion of an identity proven live in turn lifts it: the two swap.
+#[kio::test]
+async fn a_demotion_for_a_demoted_identity_lifts_it() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (a, b): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = producer
+		.forward("live", RouteInfo::new().with_identity(a.clone(), 0))
+		.unwrap();
+	let _b = (producer.forward("live", RouteInfo::new().with_identity(b.clone(), 0).with_cost(5))).unwrap();
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	assert_eq!(winner(), Some(b.clone()));
+	producer.shared.lock().demote(&path, b.clone(), a.clone());
+	assert_eq!(winner(), Some(a.clone()));
+	assert_eq!(producer.shared.read().routes.demoted[&path].len(), 1);
 }

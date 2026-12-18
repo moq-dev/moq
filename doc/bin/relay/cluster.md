@@ -430,6 +430,19 @@ route it reads. A track whose subscription the serving route never answers moves
 the same way. Only a route to a moq-lite-07 peer can be a standby: only that version
 carries the broadcast's identity, which says two routes serve the same stream.
 
+A publisher can also go silent without its route going: an importer whose
+source froze keeps its session and announcement up. With `cluster.standby`, the
+relay also watches one other publisher at the path through frame headers alone.
+Once the winning publisher shows no new frame for the readers' max age while the
+other reports one, and the standbys found none on the winner's other routes, the
+other replaces it at that path, and the relay's followers and listings move to
+it, as to any [redundant publisher](/setup/redundancy). Only publishers
+announced at the path itself over moq-lite-07 under an identity they named, or
+published in the relay's own process, are watched (one that crossed an older
+wire never is, even connected directly), and the verdict stays the relay's own;
+[`origin::Config::standby`](https://docs.rs/moq-net/latest/moq_net/origin/struct.Config.html#structfield.standby)
+has the details.
+
 ## Authentication
 
 Peers dial with **mTLS** (recommended: `connect.tls.cert`/`key` on the dialer,

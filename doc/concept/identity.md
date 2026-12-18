@@ -93,7 +93,11 @@ A route resolving a path is chosen in this order:
    takes over from its lingering session at once.
 
 `Consumer::request` in Rust and `origin.request` in JavaScript resolve by this
-order, and so does every relay deciding what to advertise.
+order, and so does every relay deciding what to advertise. A node with
+[standbys](/bin/relay/cluster) on is the one exception: it passes over a
+publisher it found silent at a path for one it found live there, for its own
+requests, followers, and listings, while the claims it forwards to moq-lite 07
+peers keep this order.
 
 ## Routes over older wires
 

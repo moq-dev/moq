@@ -185,6 +185,27 @@ pub struct Config {
 	/// leaves it off. Off, it costs nothing. Only a route that carries the broadcast's identity
 	/// (moq-lite-07) can be a standby. A reader that only fetches groups, or only asks a
 	/// track's info, gets no standby: its track stays on its route as it would with this off.
+	///
+	/// On, while such a track is read, the origin also watches one other identity at its path, a
+	/// rival, through a metadata-only subscription per such track, judging the identity once for
+	/// every handle that reads it there. Once no track read from the identity an unpinned request
+	/// for the path resolves to shows a new frame for the readers' current budget while the rival
+	/// reports one, each such track's standby first sweeps its identity's other routes, watching
+	/// each a full budget, so a healthy route behind stalled ones keeps the path. Only if none
+	/// delivers, and the rival reports again, does the rival replace the silent identity at the
+	/// path for unpinned requests, followers, and listings: followers move to it as to any
+	/// replacement. That holds, readers or not, until the rival's last route at the path leaves or
+	/// stops serving it, or the silent identity's last route there is withdrawn or announces a newer
+	/// epoch. When neither shows a new frame for a while, the next other identity takes its turn as
+	/// the rival, each pass reaching every one at the path when it began (one arriving since waits
+	/// for the next), the patience doubling after each pass until either shows a new frame again. Only a local broadcast or a route that carries the identity
+	/// its publisher named (moq-lite-07) and was announced at the path itself is watched or judged:
+	/// an older hop, even one a moq-lite-07 relay forwards since, would fetch the payload a
+	/// metadata probe skips, and a claim covering the path from above, or this origin's own
+	/// application claim at it ([`Producer::claim`]), would start work on demand.
+	/// Both quiet moves nothing, and a request pinned to the silent identity still resolves it.
+	/// The verdict is this origin's alone: the claims it forwards to moq-lite-07 peers keep their
+	/// order.
 	pub standby: bool,
 }
 
@@ -1893,6 +1914,23 @@ impl RouteEntry {
 	/// Whether cursors see the entry and requests resolve through it.
 	fn live(&self) -> bool {
 		self.advertised && !self.stale && !self.retired
+	}
+
+	/// Whether a metadata probe through the route costs no payload, so a front may watch it as
+	/// a rival or serve it while watching one: a broadcast published here, or a route that
+	/// carries the identity its publisher named (moq-lite-07). An identity a session minted came
+	/// over an older hop, even when a moq-lite-07 relay forwards it since, and that hop would
+	/// fetch the payload a probe asks only the headers of.
+	fn probeable(&self) -> bool {
+		self.local || !self.identity.is_minted()
+	}
+
+	/// Whether the route is an application's claim ([`Producer::claim`]), whose handler answers a
+	/// request by starting a job: a judge never watches one as its rival, since asking it would
+	/// start that job while the path's winner may be healthy. The job's own exact route is watched
+	/// once it announces.
+	fn answers_on_demand(&self) -> bool {
+		self.server.as_ref().is_some_and(|server| server.lock().publishing)
 	}
 
 	fn is_anonymous(&self) -> bool {
@@ -5028,11 +5066,97 @@ struct TrackIo {
 	wanted: bool,
 	/// What the front asked the track's standby to watch; see [`super::standby`].
 	watch: Option<Watching>,
+	/// The sweep of its identity's other routes the judge asked of its standby.
+	sweep: Sweeping,
+}
+
+/// What a judge asked of a track's standby: to sweep its identity's other routes before a verdict
+/// ([`super::rival::Sweep`]), and how far it got.
+struct Sweeping {
+	/// The generation of the sweep the judge asks for, or 0 for none.
+	asked: Arc<AtomicU64>,
+	examined: Option<super::rival::Examined>,
+	/// When the route the standby watches has had its budget.
+	deadline: crate::clock::Deadline,
+}
+
+impl Sweeping {
+	fn new(timers: &Deadlines) -> Self {
+		Self {
+			asked: Arc::default(),
+			examined: None,
+			deadline: crate::clock::Deadline::new(timers),
+		}
+	}
+
+	/// Whether the judge asks for a sweep now, numbered afresh if it is a new one.
+	fn sync(&mut self) -> bool {
+		let asked = self.asked.load(Ordering::Acquire);
+		if asked == 0 {
+			self.examined = None;
+			self.deadline.set(None);
+		} else if self
+			.examined
+			.as_ref()
+			.is_none_or(|examined| examined.generation() != asked)
+		{
+			self.examined = Some(super::rival::Examined::new(asked));
+		}
+		self.examined.is_some()
+	}
+
+	/// Ready once the standby, on `watching` and owing a frame or not, examined the route it
+	/// watches under `budget` and has another of `routes` left; registers `waiter` for when the
+	/// route it watches had its budget otherwise.
+	fn poll_move(
+		&mut self,
+		routes: &[u64],
+		watching: Option<super::rival::Watched>,
+		owes: bool,
+		budget: Duration,
+		timers: &Deadlines,
+		waiter: &kio::Waiter,
+	) -> Poll<()> {
+		let Some(examined) = &mut self.examined else {
+			return Poll::Pending;
+		};
+		loop {
+			match examined.step(routes, watching, owes, budget, timers.now()) {
+				super::rival::Examine::Move => return Poll::Ready(()),
+				super::rival::Examine::Until(at) => {
+					self.deadline.set(Some(at));
+					if self.deadline.poll(waiter).is_pending() {
+						return Poll::Pending;
+					}
+				}
+				super::rival::Examine::Done | super::rival::Examine::Wait => {
+					self.deadline.set(None);
+					return Poll::Pending;
+				}
+			}
+		}
+	}
+
+	/// Whether its standby is examining routes for a sweep it has not finished.
+	fn examining(&self) -> bool {
+		self.examined.as_ref().is_some_and(|examined| !examined.is_done())
+	}
+
+	/// The latest sweep its standby finished, or 0.
+	fn swept(&self) -> u64 {
+		(self.examined.as_ref())
+			.filter(|examined| examined.is_done())
+			.map_or(0, super::rival::Examined::generation)
+	}
 }
 
 /// A track's standby as the front asked for it: on the alternate whose source is `source`
 /// (`None` while its route is still asked), reporting quiet after `patience` doublings.
 struct Watching {
+	route: u64,
+	/// When the standby was sent to `route`: a sweep allows its setup there
+	/// [`super::rival::setup`].
+	sent: Instant,
 	source: Option<u64>,
 	patience: u32,
 	/// Open only while the track has a payload subscription: a reader holding the track
@@ -5064,6 +5188,563 @@ impl Watching {
 			})
 			.transpose();
 		super::standby::Standby::new(copy, budget, self.patience, timers)
+	}
+}
+
+/// The read payload tracks of every front serving one identity at one path, which the judge of
+/// that identity there weighs; see [`super::rival`]. Each front keeps its own tracks registered
+/// while a reader reads their payload, and takes them with it when it goes.
+#[derive(Default)]
+struct Probes {
+	/// How many fronts joined, which numbers each, and how many probes registered, which numbers
+	/// each.
+	next: (u64, u64),
+	/// Each front's probes, by track name.
+	fronts: BTreeMap<u64, HashMap<Arc<str>, Probe>>,
+}
+
+/// One read payload track of a front, as its judge weighs it.
+struct Probe {
+	/// Numbers it among the judge's probes for as long as it stays registered.
+	id: u64,
+	/// Its front's horizon: it watches a rival only through a route that horizon admits.
+	horizon: Horizon,
+	/// Its readers' demand and budget.
+	weak: track::TrackWeak,
+	/// The serving identity's copy it reads, if any.
+	copy: Option<track::Consumer>,
+	/// Whether its own standby owes a frame.
+	owes: bool,
+	/// The latest sweep its standby finished, or 0.
+	swept: u64,
+	/// Asks its standby for a sweep by generation, 0 for none, which `wake` makes its front see.
+	sweep: Arc<AtomicU64>,
+	wake: Waker,
+}
+
+/// A front's place with the judge of the identity it serves; see [`Probes`].
+struct Judging {
+	probes: kio::Producer<Probes>,
+	front: u64,
+}
+
+impl Judging {
+	/// Keep `name`, a payload track of the front, registered as `probe` has it: its copy, whether
+	/// its standby owes a frame, and the latest sweep its standby finished; or let it go with
+	/// `None`, once nobody reads its payload. `track` is the driver's side of it: its readers, the
+	/// judge's ask for a sweep, and the wake that makes the front see that ask.
+	fn sync(
+		&self,
+		name: &Arc<str>,
+		track: (
+			&track::TrackWeak,
+			&Arc<AtomicU64>,
+			&Arc<crate::util::QueueWake<track::Key>>,
+		),
+		horizon: Horizon,
+		probe: Option<(Option<&track::Consumer>, bool, u64)>,
+	) {
+		// Unchanged, it tells the judge nothing, which a write would wake.
+		let same = {
+			let state = self.probes.read();
+			let current = state.fronts.get(&self.front).and_then(|probes| probes.get(&**name));
+			match (current, &probe) {
+				(None, None) => true,
+				(Some(current), Some((copy, owes, swept))) => {
+					current.owes == *owes
+						&& current.swept == *swept
+						&& match (&current.copy, copy) {
+							(None, None) => true,
+							(Some(current), Some(copy)) => current.same_channel(copy),
+							_ => false,
+						}
+				}
+				_ => false,
+			}
+		};
+		if same {
+			return;
+		}
+		let Ok(mut state) = self.probes.write() else { return };
+		let Probes { next, fronts } = &mut *state;
+		let probes = fronts.entry(self.front).or_default();
+		match probe {
+			None => {
+				// A sweep it was asked for ends with it, so readers that return start none.
+				if probes.remove(&**name).is_some() {
+					track.1.store(0, Ordering::Release);
+				}
+			}
+			Some((copy, owes, swept)) => match probes.get_mut(&**name) {
+				Some(current) => {
+					current.copy = copy.cloned();
+					current.owes = owes;
+					current.swept = swept;
+				}
+				None => {
+					next.1 += 1;
+					let (weak, sweep, ready) = track;
+					probes.insert(
+						name.clone(),
+						Probe {
+							id: next.1,
+							horizon,
+							weak: weak.clone(),
+							copy: copy.cloned(),
+							owes,
+							swept,
+							sweep: sweep.clone(),
+							wake: Waker::from(ready.clone()),
+						},
+					);
+				}
+			},
+		}
+	}
+
+	/// Let `name` go, a track the front forgot.
+	fn remove(&self, name: &str) {
+		let registered = (self.probes.read().fronts.get(&self.front)).is_some_and(|probes| probes.contains_key(name));
+		if registered
+			&& let Ok(mut state) = self.probes.write()
+			&& let Some(probes) = state.fronts.get_mut(&self.front)
+		{
+			probes.remove(name);
+		}
+	}
+}
+
+/// A front leaving takes its probes with it.
+impl Drop for Judging {
+	fn drop(&mut self) {
+		if let Ok(mut state) = self.probes.write() {
+			state.fronts.remove(&self.front);
+		}
+	}
+}
+
+/// The route of another identity a judge may watch in turn as its rival, and the horizons of its
+/// probes' fronts that admit it: a probe watches a rival only through a route its front sees.
+#[derive(Clone)]
+struct Rival {
+	route: u64,
+	identity: Identity,
+	horizons: Vec<Horizon>,
+}
+
+/// The rival a judge watches; see [`super::rival`].
+struct RivalIo {
+	route: u64,
+	identity: Identity,
+	/// The horizons of the probes' fronts that see its route.
+	horizons: Vec<Horizon>,
+	reach: RivalReach,
+	silence: super::rival::Silence,
+	/// Each probe's watch on the rival's copy of its track, by the probe's id.
+	watches: HashMap<u64, super::rival::Watch>,
+}
+
+/// How far asking the rival's route for the judge's path got.
+enum RivalReach {
+	/// Not asked: asked once a reader wants it.
+	Idle,
+	Asking(FrontUpstream),
+	Attached(broadcast::Consumer),
+	/// It refused, failed, or its source closed: it reports nothing until the rival moves on.
+	Spent,
+}
+
+/// What a judge's look at its probes came to.
+enum Judged {
+	/// The serving identity showed no progress, the standbys it asked swept its other routes and
+	/// found none, and the rival, this identity, reported a frame afresh.
+	Silent(Identity),
+	/// Neither identity showed progress for the patience: the rival moves on.
+	Quiet,
+	/// The rival's route is to be asked.
+	Ask(u64),
+	/// Something changed while it looked: look again.
+	Again,
+	Waiting,
+}
+
+/// The judge of one identity at one path, shared by every front serving it; see
+/// [`super::rival`]. It runs while any front serving the identity there lives: only with standbys
+/// on, for fronts no request pinned.
+struct JudgeTask {
+	shared: kio::Shared<SendCell<OriginState>>,
+	path: Path,
+	identity: Identity,
+	probes: kio::Consumer<Probes>,
+	/// Wakes the judge when a route covering its path changes.
+	watch: Watch,
+	/// The watch generation the last selection saw.
+	seen: u64,
+	timers: Deadlines,
+	/// The horizons of the fronts whose probes have a reader, as the last selection saw them: a
+	/// rival none of them sees is never watched.
+	horizons: Vec<Horizon>,
+	/// The other identities whose turn as the rival is still to come this pass, best first, as the
+	/// path ranked them when the pass began: one that arrives since waits for the next pass, so
+	/// every pass ends.
+	pass: VecDeque<Identity>,
+	/// Whether a rival's turn ended quiet this pass, so the next pass doubles the patience.
+	turned: bool,
+	/// How many passes ended with a quiet turn since either identity last showed progress, which
+	/// doubles the patience.
+	doublings: u32,
+	rival: Option<RivalIo>,
+	/// The serving identity's progress on each probe as last seen, by the probe's id.
+	heard: HashMap<u64, super::rival::Seen>,
+	/// The sweep the judge asked of its silent probes' standbys, by probe id, and how many it
+	/// asked, which numbers each.
+	sweep: (Option<super::rival::Sweep<u64>>, u64),
+	/// When neither identity has shown progress for long enough to move the rival on.
+	quiet: crate::clock::Deadline,
+}
+
+impl JudgeTask {
+	/// Look at the path afresh: no rival unless the identity wins it for an unpinned request
+	/// through a route a probe costs no payload through. The rival in turn is watched through the
+	/// same route while that one still is one ([`RouteTable::rival_at`]), so a route change
+	/// elsewhere at the path, its own identity's other routes repricing included, costs a lookup
+	/// and keeps the evidence. Once it is not, as when it left or a newer epoch of its identity
+	/// superseded it, the turn ends there and the pass's next identity takes its turn, so no
+	/// churn of one identity's routes holds a pass up; the identity comes again next pass.
+	fn select(&mut self) {
+		let shared = self.shared.clone();
+		let table = shared.lock();
+		self.seen = self.watch.seen();
+		let winner = (table.routes).best_route(&self.path, Horizon::default(), &HashSet::new(), |_| true);
+		let judged =
+			!table.closed && winner.is_some_and(|winner| winner.identity == self.identity && winner.probeable());
+		if !judged {
+			drop(table);
+			self.rival = None;
+			return;
+		}
+		if let Some(rival) = &mut self.rival
+			&& let Some(still) = (table.routes).rival_at(&self.path, &self.horizons, &self.identity, rival.route)
+			&& still.identity == rival.identity
+		{
+			rival.horizons = still.horizons;
+			return;
+		}
+		let next = self.next_rival(&table.routes);
+		drop(table);
+		self.watch_rival(next);
+	}
+
+	/// The next identity of the pass that still has a route to watch, or, once none is left, the
+	/// first of a new pass, which ranks the path afresh and doubles the patience when a turn of
+	/// the last one ended quiet.
+	fn next_rival(&mut self, routes: &RouteTable) -> Option<Rival> {
+		for fresh in [false, true] {
+			while let Some(identity) = self.pass.pop_front() {
+				if let Some(rival) = routes.rival(&self.path, &self.horizons, &self.identity, &identity) {
+					return Some(rival);
+				}
+			}
+			if fresh {
+				break;
+			}
+			if std::mem::take(&mut self.turned) {
+				self.doublings = self.doublings.saturating_add(1);
+			}
+			self.pass = routes.rival_identities(&self.path, &self.horizons, &self.identity);
+		}
+		None
+	}
+
+	/// Watch `picked` as the rival from here on. Another route or another identity starts the
+	/// watching over, so no answer or verdict outlives the route it came from.
+	fn watch_rival(&mut self, picked: Option<Rival>) {
+		let now = self.timers.now();
+		self.rival = picked.map(|picked| RivalIo {
+			route: picked.route,
+			identity: picked.identity,
+			horizons: picked.horizons,
+			reach: RivalReach::Idle,
+			silence: super::rival::Silence::new(now),
+			watches: HashMap::new(),
+		});
+	}
+
+	/// Whether an answer the rival's `route` gave for `asked` would serve another identity than
+	/// the rival's: the route moved off it, or another rival took its place.
+	fn rival_stale(&self, route: u64, asked: &(Identity, u64)) -> bool {
+		let table = self.shared.read();
+		let entry = table.routes.covering(&self.path).find(|entry| entry.id == route);
+		entry.is_none_or(|entry| entry.identity != asked.0)
+			|| self.rival.as_ref().is_none_or(|rival| rival.identity != asked.0)
+	}
+
+	/// Take one step, ready while something changed, so the judge looks again.
+	fn step(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		if self.watch.poll_changed(waiter, self.seen).is_ready() {
+			self.select();
+			return Poll::Ready(());
+		}
+		// The rival's answer, and its source's end, need no probe.
+		let answered = match self.rival.as_ref().map(|rival| &rival.reach) {
+			Some(RivalReach::Asking(upstream)) => upstream
+				.pending
+				.poll(waiter, |pending| match &pending.resolved {
+					Some(result) => Poll::Ready(result.clone()),
+					None => Poll::Pending,
+				})
+				.map(|result| Some(result.unwrap_or(Err(Error::Stream(crate::StreamError::Unroutable))))),
+			Some(RivalReach::Attached(source)) => source.poll_closed(waiter).map(|()| None),
+			_ => Poll::Pending,
+		};
+		if let Poll::Ready(answered) = answered {
+			let Some(rival) = &mut self.rival else {
+				return Poll::Ready(());
+			};
+			let reach = match (std::mem::replace(&mut rival.reach, RivalReach::Spent), answered) {
+				(RivalReach::Asking(upstream), Some(Ok(source)))
+					if upstream.renewals.load(Ordering::Acquire) == upstream.asked_renewals
+						&& !self.rival_stale(upstream.route, &upstream.asked) =>
+				{
+					RivalReach::Attached(source)
+				}
+				_ => RivalReach::Spent,
+			};
+			if let Some(rival) = &mut self.rival {
+				rival.reach = reach;
+			}
+			return Poll::Ready(());
+		}
+		let judged = {
+			// Woken by any probe registering, changing, or leaving, and by its readers' demand.
+			let _ = self.probes.poll(waiter, |_| Poll::<()>::Pending);
+			let state = self.probes.read();
+			// The probes a reader reads the payload of, with their readers' budget.
+			let active: Vec<(&Arc<str>, &Probe, Duration)> = (state.fronts.values())
+				.flat_map(HashMap::iter)
+				.filter_map(|(name, probe)| {
+					let widest = probe.weak.poll_budget(waiter)?;
+					Some((name, probe, super::standby::budget(widest)))
+				})
+				.collect();
+			let mut horizons: Vec<Horizon> = Vec::new();
+			for (_, probe, _) in &active {
+				if !horizons.contains(&probe.horizon) {
+					horizons.push(probe.horizon);
+				}
+			}
+			// A rival nobody wants is let go, and one they can reach picked once they return.
+			if horizons.len() != self.horizons.len() || horizons.iter().any(|horizon| !self.horizons.contains(horizon))
+			{
+				drop(active);
+				drop(state);
+				self.horizons = horizons;
+				self.select();
+				return Poll::Ready(());
+			}
+			self.heard
+				.retain(|id, _| active.iter().any(|(_, probe, _)| probe.id == *id));
+			match &mut self.rival {
+				None => {
+					self.quiet.set(None);
+					end_sweep(&mut self.sweep.0, &active);
+					return Poll::Pending;
+				}
+				Some(rival) if matches!(rival.reach, RivalReach::Idle) => Judged::Ask(rival.route),
+				Some(rival) => {
+					let mut judge = Judge {
+						heard: &mut self.heard,
+						sweep: &mut self.sweep,
+						doublings: &mut self.doublings,
+						quiet: &mut self.quiet,
+					};
+					judge.judge(rival, &active, self.timers.now(), waiter)
+				}
+			}
+		};
+		match judged {
+			Judged::Ask(route) => {
+				let reach = match ask(&self.shared, &self.path, route) {
+					Ask::Source(source, _) => RivalReach::Attached(source),
+					Ask::Missing | Ask::Refused => RivalReach::Spent,
+					Ask::Pending(upstream) => RivalReach::Asking(upstream),
+				};
+				if let Some(rival) = &mut self.rival {
+					rival.reach = reach;
+				}
+				Poll::Ready(())
+			}
+			Judged::Silent(live) => {
+				let silent = self.identity.clone();
+				tracing::info!(path = %self.path, %silent, %live, "demoting a silent identity");
+				self.shared.lock().demote(&self.path, silent, live);
+				self.rival = None;
+				self.pass.clear();
+				self.turned = false;
+				self.doublings = 0;
+				Poll::Ready(())
+			}
+			Judged::Quiet => {
+				// Asked afresh even when the same identity's turn comes again.
+				if let Some(rival) = self.rival.take() {
+					tracing::debug!(path = %self.path, rival = %rival.identity, "moving a quiet rival on");
+					self.turned = true;
+				}
+				let shared = self.shared.clone();
+				let table = shared.lock();
+				let next = self.next_rival(&table.routes);
+				drop(table);
+				self.watch_rival(next);
+				Poll::Ready(())
+			}
+			Judged::Again => Poll::Ready(()),
+			Judged::Waiting => Poll::Pending,
+		}
+	}
+}
+
+/// Call off `sweep`, telling the `active` probes it asked to stop.
+fn end_sweep(sweep: &mut Option<super::rival::Sweep<u64>>, active: &[(&Arc<str>, &Probe, Duration)]) {
+	let Some(sweep) = sweep.take() else { return };
+	for (_, probe, _) in active.iter().filter(|(_, probe, _)| sweep.asks(&probe.id)) {
+		if probe.sweep.swap(0, Ordering::AcqRel) != 0 {
+			probe.wake.wake_by_ref();
+		}
+	}
+}
+
+/// What a judge weighs its probes with, besides the rival.
+struct Judge<'a> {
+	heard: &'a mut HashMap<u64, super::rival::Seen>,
+	sweep: &'a mut (Option<super::rival::Sweep<u64>>, u64),
+	doublings: &'a mut u32,
+	quiet: &'a mut crate::clock::Deadline,
+}
+
+impl Judge<'_> {
+	/// Weigh the `active` probes against `rival` at `now`: the serving identity's progress on any
+	/// probe restarts the window and calls off a sweep, and a rival report a full budget into a
+	/// silent one has the silent probes' standbys sweep the identity's other routes; once they all
+	/// did, the next such report makes the identity silent. Progress on either side brings the
+	/// patience back to one budget. Arms `quiet` with the patience the widest budget asks now.
+	fn judge(
+		&mut self,
+		rival: &mut RivalIo,
+		active: &[(&Arc<str>, &Probe, Duration)],
+		now: Instant,
+		waiter: &kio::Waiter,
+	) -> Judged {
+		let mut progress = false;
+		for (_, probe, _) in active {
+			let seen = (self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
+			progress |= seen.heard(probe.copy.as_ref(), probe.owes);
+		}
+		if progress {
+			rival.silence.hear(now);
+			end_sweep(&mut self.sweep.0, active);
+		}
+		let widest = (active.iter())
+			.map(|(_, _, budget)| *budget)
+			.max()
+			.unwrap_or(super::standby::DEFAULT_BUDGET);
+		let mut ready = false;
+		let before = rival.silence.active();
+		match &rival.reach {
+			RivalReach::Attached(source) => {
+				let horizons = &rival.horizons;
+				let watched = |id: &u64| {
+					(active.iter()).any(|(_, probe, _)| probe.id == *id && horizons.contains(&probe.horizon))
+				};
+				rival.watches.retain(|id, _| watched(id));
+				for (name, probe, budget) in active {
+					if !horizons.contains(&probe.horizon) {
+						continue;
+					}
+					let watch = rival.watches.entry(probe.id).or_insert_with(|| {
+						let meta = track::Key {
+							name: Arc::clone(name),
+							meta: true,
+						};
+						super::rival::Watch::new(source_track(source, &meta), *budget)
+					});
+					ready |= (watch.poll(&mut rival.silence, *budget, now, waiter)).is_ready();
+				}
+			}
+			_ => rival.watches.clear(),
+		}
+		if progress || rival.silence.active() != before {
+			*self.doublings = 0;
+		}
+		if ready && rival.silence.silent(now, widest) {
+			let (sweep, sweeps) = &mut *self.sweep;
+			match sweep {
+				None => {
+					*sweeps += 1;
+					let generation = *sweeps;
+					for (_, probe, _) in active {
+						probe.sweep.store(generation, Ordering::Release);
+						probe.wake.wake_by_ref();
+					}
+					*sweep = Some(super::rival::Sweep::new(
+						generation,
+						active.iter().map(|(_, probe, _)| probe.id),
+					));
+				}
+				Some(sweep) => {
+					if sweep.done(active.iter().map(|(_, probe, _)| (probe.id, probe.swept))) {
+						end_sweep(&mut self.sweep.0, active);
+						return Judged::Silent(rival.identity.clone());
+					}
+				}
+			}
+		}
+		// Backed off, the serving identity's return wakes the judge, so its patience comes back
+		// to one budget at once rather than once the doubled one runs out.
+		if *self.doublings > 0 {
+			for (_, probe, _) in active {
+				let returned = (self.heard.get(&probe.id))
+					.is_some_and(|seen| seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready());
+				if returned {
+					return Judged::Again;
+				}
+			}
+		}
+		let patience = super::rival::patience(widest, *self.doublings);
+		if rival.silence.quiet(now, patience) {
+			return Judged::Quiet;
+		}
+		self.quiet.set(Some(rival.silence.deadline(patience)));
+		match self.quiet.poll(waiter) {
+			Poll::Ready(()) => Judged::Quiet,
+			Poll::Pending => Judged::Waiting,
+		}
+	}
+}
+
+impl kio::Task for JudgeTask {
+	type Output = ();
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		loop {
+			// Every front serving the identity at the path is gone.
+			if self.probes.poll_closed(waiter).is_ready() {
+				return Poll::Ready(());
+			}
+			if self.step(waiter).is_pending() {
+				return Poll::Pending;
+			}
+		}
+	}
+}
+
+/// A judge that ends leaves the origin's judges, unless a successor took its place.
+impl Drop for JudgeTask {
+	fn drop(&mut self) {
+		let mut table = self.shared.lock();
+		let key = (self.path.clone(), self.identity.clone());
+		if (table.judges.get(&key)).is_some_and(|probes| probes.upgrade().is_none()) {
+			table.judges.remove(&key);
+		}
 	}
 }
 
@@ -5336,7 +6017,7 @@ impl kio::Task for FrontServeRun {
 					else {
 						unreachable!("matched above");
 					};
-					self.state = FrontRunState::Serve(FrontServe::new(task));
+					self.state = FrontRunState::Serve(FrontServe::new(task, self.origin.clone()));
 				}
 				FrontRunState::Serve(serve) => {
 					let in_flight = ready!(serve.poll(waiter));
@@ -5441,18 +6122,95 @@ enum FrontStep {
 	AlternateResolved(u64, Result<broadcast::Consumer, Error>),
 	/// A track's standby concluded.
 	Standby(track::Key, super::standby::Verdict),
+	/// A track's standby examined the route it watches for the judge's sweep: on to the next.
+	Sweep(track::Key),
 }
 
 /// What asking a route for the front's path came to at once.
 enum Ask {
-	/// A source, registered under this id.
-	Source(u64),
+	/// A source, with the route's identity and epoch when asked.
+	Source(broadcast::Consumer, (Identity, u64)),
 	/// The route left the table or stopped serving: its refusal speaks for nobody.
 	Missing,
 	/// The route cannot serve, though it stands.
 	Refused,
 	/// Its claimant is asked; the answer arrives on the request.
 	Pending(FrontUpstream),
+}
+
+/// Ask `route` for `path`: a source it already serves, or a request to its claimant. A route that
+/// materialized the path attaches without another round trip.
+fn ask(shared: &kio::Shared<SendCell<OriginState>>, path: &Path, route: u64) -> Ask {
+	// The entry and what it serves.
+	let (found, published) = {
+		let table = shared.read();
+		let found = table
+			.routes
+			.covering(path)
+			.find(|entry| entry.id == route && entry.live())
+			.map(|entry| {
+				let identity = (entry.identity.clone(), entry.epoch);
+				(entry.source.clone(), entry.server.clone(), identity)
+			});
+		let published = found
+			.as_ref()
+			.is_some_and(|(_, _, (identity, _))| publishes(&table, path, identity));
+		(found, published)
+	};
+	let Some((source, server, identity)) = found else {
+		return Ask::Missing;
+	};
+	if let Some(source) = source {
+		return Ask::Source(source, identity);
+	}
+	let Some(server) = server else {
+		return Ask::Refused;
+	};
+	let mut serve = server.lock();
+	// Retracted under us, its handler dropped while the announcement stands, or an
+	// application claim asked while a broadcast this origin publishes wins the path (see
+	// [`Claim::poll_requested`]): it cannot serve. A retraction leaves the table before it
+	// closes the server, so the table tells it apart.
+	if serve.closed || (serve.publishing && published) {
+		return Ask::Refused;
+	}
+	// A source this route already materialized for the path attaches without another
+	// upstream round trip. Its session retires a source nothing holds, atomically with this
+	// mint, so one found closed is gone and the route is asked afresh.
+	if let Some(source) = serve
+		.served
+		.get(path)
+		.map(|weak| weak.consume())
+		.filter(|source| !source.is_closed())
+	{
+		drop(serve);
+		return Ask::Source(source, identity);
+	}
+	// A request nobody waits on any more is final: its claimant may already be skipping it,
+	// so ask afresh rather than revive it. `join` refuses atomically, since its last reader
+	// leaves outside this lock.
+	let pending = match serve.requests.join(path).map(|producer| producer.join()) {
+		Some(Some(consumer)) => consumer,
+		stale => {
+			if stale.is_some() {
+				serve.requests.take(path);
+			}
+			let producer = kio::Producer::<PendingBroadcast>::default();
+			let consumer = producer.consume();
+			match serve.requests.insert(path.clone(), producer) {
+				Ok(()) => consumer,
+				// No live handler behind the route: it cannot serve, whatever the table says.
+				Err(_) => return Ask::Refused,
+			}
+		}
+	};
+	Ask::Pending(FrontUpstream {
+		route,
+		asked: identity,
+		pending,
+		renewals: serve.renewals.clone(),
+		asked_renewals: serve.renewals.load(Ordering::Acquire),
+	})
 }
 
 /// The candidate the machine knows `entry` by.
@@ -5508,6 +6266,11 @@ struct FrontServe {
 	alternate_upstreams: HashMap<u64, FrontUpstream>,
 	/// The alternates last fed to the machine, and those a selection found changed since.
 	alternates: (Vec<Candidate>, Option<Vec<Candidate>>),
+	/// The front's place with the judge of the identity it resolved, once it joined one: only
+	/// with standbys on, for a front no request pinned. See [`super::rival`].
+	judging: Option<Judging>,
+	/// Where a judge the front starts runs.
+	tasks: TasksWeak,
 	next_source: u64,
 	/// The identity and epoch each source's route served when it was asked: what its
 	/// content is from.
@@ -5539,7 +6302,7 @@ fn source_track(source: &broadcast::Consumer, key: &track::Key) -> Result<track:
 }
 
 impl FrontServe {
-	fn new(task: FrontTask) -> Self {
+	fn new(task: FrontTask, tasks: TasksWeak) -> Self {
 		let FrontTask {
 			shared,
 			broadcast,
@@ -5570,6 +6333,8 @@ impl FrontServe {
 			upstream: None,
 			alternate_upstreams: HashMap::new(),
 			alternates: (Vec::new(), None),
+			judging: None,
+			tasks,
 			next_source: 0,
 			identities: HashMap::new(),
 			sources: HashMap::new(),
@@ -5679,6 +6444,73 @@ impl FrontServe {
 		}
 	}
 
+	/// Let `name` go from the judge, a payload track the front forgot or replaced: a metadata
+	/// track is never a probe, and its payload track stays one.
+	fn retire_probe(&self, name: &track::Key) {
+		if let Some(judging) = &self.judging
+			&& !name.meta
+		{
+			judging.remove(&name.name);
+		}
+	}
+
+	/// Join the judge of the identity the front resolved at its path, starting one if none runs:
+	/// only with standbys on, for a front no request pinned, since a verdict moves the requests
+	/// that resolve the path, not those naming an identity. See [`super::rival`].
+	fn join_judge(&mut self) {
+		if self.judging.is_some() || !self.front.standby() || self.pin.is_some() {
+			return;
+		}
+		let Some(identity) = self.resolved.clone() else { return };
+		let mut table = self.shared.lock();
+		if table.closed {
+			return;
+		}
+		let key = (self.path.clone(), identity);
+		let (probes, task) = match table.judges.get(&key).and_then(kio::Weak::upgrade) {
+			Some(probes) => (probes, None),
+			None => {
+				let probes = kio::Producer::<Probes>::default();
+				table.judges.insert(key.clone(), probes.downgrade());
+				let watch = table.watch(&self.shared, &self.path);
+				let (path, identity) = key;
+				let task = JudgeTask {
+					shared: self.shared.clone(),
+					path,
+					identity,
+					probes: probes.consume(),
+					watch,
+					seen: 0,
+					timers: self.timers.clone(),
+					horizons: Vec::new(),
+					pass: VecDeque::new(),
+					turned: false,
+					doublings: 0,
+					rival: None,
+					heard: HashMap::new(),
+					sweep: (None, 0),
+					quiet: crate::clock::Deadline::new(&self.timers),
+				};
+				(probes, Some(task))
+			}
+		};
+		drop(table);
+		// Outside the table's lock: a set already gone drops the task, which takes it.
+		if let Some(task) = task {
+			self.tasks.push(task);
+		}
+		let front = match probes.write() {
+			Ok(mut state) => {
+				state.next.0 += 1;
+				state.next.0
+			}
+			Err(_) => return,
+		};
+		self.judging = Some(Judging { probes, front });
+		// Each read payload track registers as it looks again.
+		self.tracks.values().for_each(|io| io.ready.wake_by_ref());
+	}
+
 	/// Whether a route's refusal is the answer: only the current winner speaks for the
 	/// path. A retraction resolves like a rejection, and a route beaten while its
 	/// request was pending speaks for nobody, so either one re-selects instead.
@@ -5724,79 +6556,9 @@ impl FrontServe {
 
 	/// Ask `route` for the front's path: a source it already serves, or a request to its
 	/// claimant. A route that materialized the path attaches without another round trip.
-	fn ask(&mut self, route: u64) -> Ask {
-		// The entry and what it serves.
-		let (found, published) = {
-			let table = self.shared.read();
-			let found = table
-				.routes
-				.covering(&self.path)
-				.find(|entry| entry.id == route && entry.live())
-				.map(|entry| {
-					let identity = (entry.identity.clone(), entry.epoch);
-					(entry.source.clone(), entry.server.clone(), identity)
-				});
-			let published = found
-				.as_ref()
-				.is_some_and(|(_, _, (identity, _))| publishes(&table, &self.path, identity));
-			(found, published)
-		};
-		let Some((source, server, identity)) = found else {
-			return Ask::Missing;
-		};
-		if let Some(source) = source {
-			return Ask::Source(self.register(source, identity));
-		}
-		let Some(server) = server else {
-			return Ask::Refused;
-		};
-		let mut serve = server.lock();
-		// Retracted under us, its handler dropped while the announcement stands, or an
-		// application claim asked while a broadcast this origin publishes wins the path (see
-		// [`Claim::poll_requested`]): it cannot serve. A retraction leaves the table before it
-		// closes the server, so the table tells it apart.
-		if serve.closed || (serve.publishing && published) {
-			return Ask::Refused;
-		}
-		// A source this route already materialized for the path attaches without another
-		// upstream round trip. Its session retires a source nothing holds, atomically with this
-		// mint, so one found closed is gone and the route is asked afresh.
-		if let Some(source) = serve
-			.served
-			.get(&self.path)
-			.map(|weak| weak.consume())
-			.filter(|source| !source.is_closed())
-		{
-			drop(serve);
-			return Ask::Source(self.register(source, identity));
-		}
-		// A request nobody waits on any more is final: its claimant may already be skipping it,
-		// so ask afresh rather than revive it. `join` refuses atomically, since its last reader
-		// leaves outside this lock.
-		let pending = match serve.requests.join(&self.path).map(|producer| producer.join()) {
-			Some(Some(consumer)) => consumer,
-			stale => {
-				if stale.is_some() {
-					serve.requests.take(&self.path);
-				}
-				let producer = kio::Producer::<PendingBroadcast>::default();
-				let consumer = producer.consume();
-				match serve.requests.insert(self.path.clone(), producer) {
-					Ok(()) => consumer,
-					// No live handler behind the route: it cannot serve, whatever the table says.
-					Err(_) => return Ask::Refused,
-				}
-			}
-		};
-		Ask::Pending(FrontUpstream {
-			route,
-			asked: identity,
-			pending,
-			renewals: serve.renewals.clone(),
-			asked_renewals: serve.renewals.load(Ordering::Acquire),
-		})
+	fn ask(&self, route: u64) -> Ask {
+		ask(&self.shared, &self.path, route)
 	}
-
 	/// Register `source`, from the route's `identity` and epoch when asked, under a fresh id.
 	fn register(&mut self, source: broadcast::Consumer, identity: (Identity, u64)) -> u64 {
 		let id = self.next_source;
@@ -5940,27 +6702,80 @@ impl FrontServe {
 					let delivered = copy.latest_key().is_some();
 					return Poll::Ready(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
-				if let Some(watch) = &mut io.watch {
-					// Judged against the readers' budget as it stands, which their edits move. Only
-					// a payload subscription opens one: a fetch or a downstream standby's info
-					// lookup holds the track without one, and gets no standby.
-					match io.weak.poll_budget(waiter) {
-						None => watch.standby = None,
-						Some(widest) => {
-							let budget = super::standby::budget(widest);
-							let standby = match &mut watch.standby {
-								Some(standby) => standby,
-								None => watch
-									.standby
-									.insert(watch.open(&name, &self.sources, budget, &self.timers)),
-							};
-							if let Poll::Ready(verdict) =
-								standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
-							{
-								return Poll::Ready(FrontStep::Standby(name.clone(), verdict));
-							}
-						}
+				// The readers' budget as it stands, which their edits move. Only a payload
+				// subscription opens a standby or makes the track a probe of the judge: a fetch or a
+				// downstream standby's info lookup holds the track without one, and gets neither,
+				// and a metadata track never has a standby.
+				let widest = match (&io.watch, &self.judging) {
+					(None, None) => None,
+					(None, Some(_)) if name.meta => None,
+					_ => io.weak.poll_budget(waiter),
+				};
+				let copy = io.copy.as_ref().map(|(_, copy, _)| copy);
+				let standby = match (&mut io.watch, widest) {
+					(None, _) => None,
+					(Some(watch), None) => {
+						watch.standby = None;
+						None
 					}
+					(Some(watch), Some(widest)) => {
+						let budget = super::standby::budget(widest);
+						let standby = match &mut watch.standby {
+							Some(standby) => standby,
+							None => watch
+								.standby
+								.insert(watch.open(&name, &self.sources, budget, &self.timers)),
+						};
+						// What it reported so far, so the sweep sees a frame owed as soon as it arrived.
+						standby.observe(copy, budget, waiter);
+						let watched = super::rival::Watched {
+							route: watch.route,
+							sent: watch.sent,
+							accepted: standby.accepted(),
+						};
+						Some((watched, standby))
+					}
+				};
+				// Before the standby's verdict, so a route it watched a full budget counts before
+				// its own patience moves it on: the sweep the judge asked of it.
+				if io.sweep.sync()
+					&& let Some(widest) = widest
+					&& !name.meta
+				{
+					let owes = standby.as_ref().is_some_and(|(_, standby)| standby.owes());
+					let watching = standby.as_ref().map(|(watched, _)| *watched);
+					let routes = self.front.standby_candidates(&name);
+					let budget = super::standby::budget(widest);
+					if (io
+						.sweep
+						.poll_move(&routes, watching, owes, budget, &self.timers, waiter))
+					.is_ready()
+					{
+						return Poll::Ready(FrontStep::Sweep(name.clone()));
+					}
+				}
+				if let Some((watched, standby)) = standby
+					&& let Some(widest) = widest
+				{
+					let budget = super::standby::budget(widest);
+					// While a sweep waits for the route to answer, the standby stays there that long.
+					let settle = (io.sweep.examining() && watched.accepted.is_none())
+						.then(|| watched.sent.saturating_add(super::rival::setup(budget)));
+					if let Poll::Ready(verdict) = standby.poll(copy, budget, settle, waiter) {
+						return Poll::Ready(FrontStep::Standby(name.clone(), verdict));
+					}
+				}
+				// After the standby, as it stands once it read its reports.
+				if let Some(judging) = &self.judging
+					&& !name.meta
+				{
+					let probe = widest.map(|_| {
+						let owes = (io.watch.as_ref())
+							.and_then(|watch| watch.standby.as_ref())
+							.is_some_and(super::standby::Standby::owes);
+						(io.copy.as_ref().map(|(_, copy, _)| copy), owes, io.sweep.swept())
+					});
+					judging.sync(&name.name, (&io.weak, &io.sweep.asked, &io.ready), self.horizon, probe);
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -6053,6 +6868,10 @@ impl kio::Task for FrontServe {
 				if selected && let Some(routes) = self.alternates.1.take() {
 					self.alternates.0 = routes.clone();
 					self.events.push_front(Event::Alternates { routes });
+					// Each probe tells the judge how many routes its standby takes turns on.
+					if self.judging.is_some() {
+						self.tracks.values().for_each(|io| io.ready.wake_by_ref());
+					}
 				}
 				for action in actions {
 					match action {
@@ -6062,7 +6881,10 @@ impl kio::Task for FrontServe {
 						}
 						Action::Request { route } => {
 							let event = match self.ask(route) {
-								Ask::Source(id) => Event::Resolved { route, result: Ok(id) },
+								Ask::Source(source, identity) => Event::Resolved {
+									route,
+									result: Ok(self.register(source, identity)),
+								},
 								Ask::Missing => Event::Resolved {
 									route,
 									result: Err(Refusal {
@@ -6086,7 +6908,7 @@ impl kio::Task for FrontServe {
 						}
 						Action::RequestAlternate { route } => {
 							let result = match self.ask(route) {
-								Ask::Source(id) => Ok(id),
+								Ask::Source(source, identity) => Ok(self.register(source, identity)),
 								Ask::Missing | Ask::Refused => Err(Error::Stream(crate::StreamError::Unroutable)),
 								Ask::Pending(upstream) => {
 									self.alternate_upstreams.insert(route, upstream);
@@ -6097,12 +6919,19 @@ impl kio::Task for FrontServe {
 						}
 						Action::Watch {
 							track: name,
+							route,
 							source,
 							patience,
 						} => {
 							let Some(io) = self.tracks.get_mut(&name) else { continue };
 							io.ready.wake_by_ref();
+							// The route answering keeps the time the standby was sent there.
+							let sent = (io.watch.as_ref())
+								.filter(|watch| watch.route == route)
+								.map_or_else(|| self.timers.now(), |watch| watch.sent);
 							io.watch = Some(Watching {
+								route,
+								sent,
 								source,
 								patience,
 								standby: None,
@@ -6110,6 +6939,8 @@ impl kio::Task for FrontServe {
 						}
 						Action::Unwatch { track: name } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
+								// Its standby owes nothing from here on, which its probe tells.
+								io.ready.wake_by_ref();
 								io.watch = None;
 							}
 						}
@@ -6146,6 +6977,7 @@ impl kio::Task for FrontServe {
 							// The identity names the routes standbys watch, which a selection
 							// before it could not: read them now, not on the table's next change.
 							if self.front.standby() {
+								self.join_judge();
 								let event = self.select();
 								self.events.push_back(event);
 							}
@@ -6270,6 +7102,7 @@ impl kio::Task for FrontServe {
 							if let Some(io) = self.tracks.remove(&name) {
 								io.routes.park();
 							}
+							self.retire_probe(&name);
 							self.events.push_back(Event::Forgotten { track: name });
 						}
 						Action::Finish { track: name } => {
@@ -6424,8 +7257,12 @@ impl kio::Task for FrontServe {
 							held: None,
 							wanted: false,
 							watch: None,
+							sweep: Sweeping::new(&self.timers),
 						},
 					);
+					// A track replacing one by its name is a new probe: the judge weighs its readers,
+					// not the ones the old one had.
+					self.retire_probe(&name);
 					Event::TrackAssigned {
 						track: name,
 						now: self.timers.now(),
@@ -6500,6 +7337,7 @@ impl kio::Task for FrontServe {
 					};
 					Event::AlternateResolved { route, result }
 				}
+				FrontStep::Sweep(track) => Event::Sweep { track },
 				FrontStep::Standby(track, super::standby::Verdict::Lagged) => Event::Lagged { track },
 				FrontStep::Standby(track, super::standby::Verdict::Quiet) => Event::Quiet { track },
 				FrontStep::Info(name, source, result) => {
@@ -6706,6 +7544,24 @@ impl kio::Task for FrontServe {
 #[derive(Default)]
 struct RouteTable {
 	root: RouteNode,
+	/// The identities demoted at each path; see [`OriginState::demote`]. Empty unless a front
+	/// with standbys on proved one silent, so ranking costs nothing for them otherwise.
+	demoted: HashMap<Path, Vec<Demotion>>,
+	/// Whether a route change lifted or rewrote a verdict since the last sync: a verdict falls
+	/// back past a live identity a cursor cannot see to one it can, so every cursor beneath
+	/// ranks again, even one that cannot see the route that changed.
+	reconciled: bool,
+}
+
+/// An identity proven silent at a path while another, proven live there, advanced; see
+/// [`OriginState::demote`].
+struct Demotion {
+	silent: Identity,
+	live: Identity,
+	/// The newest epoch of `silent` among its live routes announced at the path itself when it
+	/// was proven silent, the tier a judge serves: a newer one there, its publisher restarted, is
+	/// heard afresh. A claim covering the path from above keeps epochs of its own.
+	epoch: u64,
 }
 
 /// One prefix in the [`RouteTable`]: what is announced exactly there, which
@@ -7840,6 +8696,8 @@ impl RouteTable {
 	/// at its root ranks it ([`Self::best_at_root`]), so a peer stacking claims at `path` costs
 	/// work only in those ranked above the winner. A most specific tier with nothing serving
 	/// `path` still shadows what is broader, and resolves to nothing.
+	///
+	/// An identity demoted at `path` ([`Self::demoted_at`]) ranks behind every other there.
 	fn best_route(
 		&self,
 		path: &Path,
@@ -7847,15 +8705,241 @@ impl RouteTable {
 		excluded: &HashSet<u64>,
 		only: impl Fn(&RouteEntry) -> bool,
 	) -> Option<&RouteEntry> {
+		let own = horizon.node == NodeFilter::Own;
+		let best = |admit: &dyn Fn(&Identity) -> bool| {
+			let visible = |_: &Entries, entry: &RouteEntry| {
+				entry.live()
+					&& entry.authorizes(path)
+					&& horizon.admits(entry)
+					&& !excluded.contains(&entry.id)
+					&& admit(&entry.identity)
+					&& only(entry)
+			};
+			(self.best_at_root(path, own, visible)).filter(|entry| entry.serves(path))
+		};
+		Self::demoting(&self.demoted_at(path, horizon.node), best)
+	}
+
+	/// Whether `entry`, at `path`, is a route a judge of `serving` may watch as its rival, through
+	/// those of `horizons` that admit it: another identity's route a probe costs no payload
+	/// through ([`RouteEntry::probeable`]), the one its identity serves the path through. Only routes
+	/// announced at the path itself, the tier of a winner the judge serves
+	/// ([`RouteEntry::specificity`]): a claim covering it from above answers on demand, so asking
+	/// one, even a tier-mate of a winning claim such as another worker's of the same pool, would
+	/// start a job. An application's claim at the path itself would too
+	/// ([`RouteEntry::answers_on_demand`]).
+	fn rival_of<'a>(
+		&'a self,
+		path: &Path,
+		horizons: &[Horizon],
+		serving: &Identity,
+		entry: &'a RouteEntry,
+		showings: &mut HashMap<&'a Identity, Showing<'a>>,
+	) -> Option<Rival> {
+		let depth = path.parts().count();
 		let visible = |_: &Entries, entry: &RouteEntry| {
 			entry.live()
 				&& entry.authorizes(path)
-				&& horizon.admits(entry)
-				&& !excluded.contains(&entry.id)
-				&& only(entry)
+				&& entry.serves(path)
+				&& entry.specificity() == depth
+				&& horizons.iter().any(|horizon| horizon.admits(entry))
+				&& entry.identity != *serving
+				&& entry.probeable()
+				&& !entry.answers_on_demand()
 		};
-		let own = horizon.node == NodeFilter::Own;
-		(self.best_at_root(path, own, visible)).filter(|entry| entry.serves(path))
+		let eligible = entry.prefix == *path && visible(self.node(path)?, entry);
+		(eligible && wins(entry, self.nodes(path), &visible, showings)).then(|| Rival {
+			route: entry.id,
+			identity: entry.identity.clone(),
+			horizons: (horizons.iter())
+				.filter(|horizon| horizon.admits(entry))
+				.copied()
+				.collect(),
+		})
+	}
+
+	/// The rival a judge of `serving` at `path` watches through `route`, if that still is one: a
+	/// lookup, so a judge pays nothing for the other routes at the path changing, and a route
+	/// superseded by a newer epoch of its identity is no rival.
+	fn rival_at(&self, path: &Path, horizons: &[Horizon], serving: &Identity, route: u64) -> Option<Rival> {
+		let entry = self.node(path)?.get(route)?;
+		self.rival_of(path, horizons, serving, entry, &mut HashMap::new())
+	}
+
+	/// The route of `identity` a judge of `serving` at `path` may watch as its rival, its best
+	/// one there, if it has one: a lookup among that identity's own routes, taken when a pass
+	/// reaches it.
+	fn rival(&self, path: &Path, horizons: &[Horizon], serving: &Identity, identity: &Identity) -> Option<Rival> {
+		let entries = self.node(path)?;
+		let mut showings = HashMap::new();
+		(entries.of(identity))
+			.filter_map(|entry| {
+				let rival = self.rival_of(path, horizons, serving, entry, &mut showings)?;
+				Some((Entries::ranking(entry)?, rival))
+			})
+			.min_by(|(a, _), (b, _)| a.cmp(b))
+			.map(|(_, rival)| rival)
+	}
+
+	/// The other identities at `path` a judge of `serving` may watch as its rival, best first and
+	/// those a verdict demoted there last: the members of a pass. One walk of the path's own
+	/// ranking, taken only once a pass ends.
+	fn rival_identities(&self, path: &Path, horizons: &[Horizon], serving: &Identity) -> VecDeque<Identity> {
+		let Some(entries) = self.node(path) else {
+			return VecDeque::new();
+		};
+		let own = horizons.iter().all(|horizon| horizon.node == NodeFilter::Own);
+		let mut showings = HashMap::new();
+		let mut seen = HashSet::new();
+		let mut identities: Vec<Identity> = Vec::new();
+		for entry in entries.ordered(own) {
+			if seen.contains(&entry.identity) || self.rival_of(path, horizons, serving, entry, &mut showings).is_none()
+			{
+				continue;
+			}
+			seen.insert(&entry.identity);
+			identities.push(entry.identity.clone());
+		}
+		let demoted = self.demoted_at(path, NodeFilter::Any);
+		identities.sort_by_key(|identity| demoted.iter().any(|(silent, _)| *silent == identity));
+		identities.into()
+	}
+
+	/// The verdicts in force at `path` for a reader of `node`'s routes, as (silent, live): each
+	/// identity proven silent there, and the furthest replacement down its chain of verdicts that
+	/// still has an available route announced at the path itself, past any in between that cannot
+	/// reach it for now. One with none in reach is suspended, not forgotten. Only a reader of every
+	/// node's routes ranks by them: this node's own claims and a request naming a claim's node rank
+	/// as the route layer does, which demotes nothing.
+	fn demoted_at(&self, path: &Path, node: NodeFilter) -> Vec<(&Identity, &Identity)> {
+		if self.demoted.is_empty() || node != NodeFilter::Any {
+			return Vec::new();
+		}
+		let Some(demotions) = self.demoted.get(path) else {
+			return Vec::new();
+		};
+		(demotions.iter())
+			.filter_map(|demotion| {
+				let mut live = &demotion.live;
+				let mut reached = self.exact(path, live, true).then_some(live);
+				// Each verdict demotes the identity its live one replaced no more, so the chain ends.
+				for _ in 0..demotions.len() {
+					let Some(next) = demotions.iter().find(|next| next.silent == *live) else {
+						break;
+					};
+					live = &next.live;
+					if self.exact(path, live, true) {
+						reached = Some(live);
+					}
+				}
+				Some((&demotion.silent, reached?))
+			})
+			.collect()
+	}
+
+	/// What `best` picks among the routes of the identities it admits, past the `demotions` in
+	/// force: a winner proven silent gives way to the identity proven live in its place, down a
+	/// chain of verdicts, or failing that to the best identity no verdict demoted, or stands
+	/// when nothing else serves.
+	fn demoting<'a>(
+		demotions: &[(&Identity, &Identity)],
+		best: impl Fn(&dyn Fn(&Identity) -> bool) -> Option<&'a RouteEntry>,
+	) -> Option<&'a RouteEntry> {
+		let winner = best(&|_| true)?;
+		let mut replacement = &winner.identity;
+		// Each verdict demotes the identity its live one replaced no more, so the chain ends.
+		for _ in 0..demotions.len() {
+			match demotions.iter().find(|(silent, _)| *silent == replacement) {
+				Some((_, live)) => replacement = live,
+				None => break,
+			}
+		}
+		if *replacement == winner.identity {
+			return Some(winner);
+		}
+		let silent = |identity: &Identity| demotions.iter().any(|(silent, _)| *silent == identity);
+		best(&|identity| identity == replacement)
+			.or_else(|| best(&|identity| !silent(identity)))
+			.or(Some(winner))
+	}
+
+	/// Whether a live route of `identity` announced at `path` itself, the tier a judge serves and
+	/// watches, stands there, and when `available`, can reach it. A claim covering the path from
+	/// above answers on demand, so it neither keeps a verdict nor proves anything.
+	fn exact(&self, path: &Path, identity: &Identity, available: bool) -> bool {
+		let depth = path.parts().count();
+		(self.node(path).into_iter().flat_map(Entries::iter)).any(|entry| {
+			entry.identity == *identity
+				&& entry.live()
+				&& entry.specificity() == depth
+				&& (!available || entry.available)
+		})
+	}
+
+	/// Forget the demotions naming `identity` at `path`, once no live route of it announced there
+	/// itself remains: a demoted identity that announces again ranks as any other, and one
+	/// demoted for an identity that left serves again, unless that one was demoted in turn, when
+	/// it gives way to its own replacement instead: an identity proven silent stays out while the
+	/// chain still ends in one proven live. A verdict binds the two identities' routes at the path
+	/// itself, so a route anywhere else changes none.
+	fn undemote(&mut self, path: &Path, identity: &Identity) {
+		let names = |demotion: &Demotion| demotion.silent == *identity || demotion.live == *identity;
+		if !self
+			.demoted
+			.get(path)
+			.is_some_and(|demotions| demotions.iter().any(names))
+			|| self.exact(path, identity, false)
+		{
+			return;
+		}
+		self.reconciled = true;
+		let Some(demotions) = self.demoted.get_mut(path) else {
+			return;
+		};
+		let onward = (demotions.iter())
+			.find(|demotion| demotion.silent == *identity)
+			.map(|demotion| demotion.live.clone());
+		demotions.retain_mut(|demotion| {
+			if demotion.silent == *identity {
+				return false;
+			}
+			if demotion.live != *identity {
+				return true;
+			}
+			match &onward {
+				Some(onward) if *onward != demotion.silent => {
+					demotion.live = onward.clone();
+					true
+				}
+				_ => false,
+			}
+		});
+		if demotions.is_empty() {
+			self.demoted.remove(path);
+		}
+	}
+
+	/// Forget the verdicts that proved `identity` silent at `prefix`, when a live route of it with
+	/// `specificity` announced at that path itself announces an `epoch` past the one it was proven
+	/// silent at: its publisher restarted, so it is heard afresh. Verdicts naming it live, those for an
+	/// alternate route at the same epoch, and a claim covering the path from above, whose epochs
+	/// are its own, leave them standing.
+	fn reheard(&mut self, prefix: &Path, identity: &Identity, epoch: u64, specificity: usize) {
+		if specificity != prefix.parts().count() {
+			return;
+		}
+		let Some(demotions) = self.demoted.get_mut(prefix) else {
+			return;
+		};
+		let stale = |demotion: &Demotion| demotion.silent == *identity && demotion.epoch < epoch;
+		if !demotions.iter().any(stale) {
+			return;
+		}
+		demotions.retain(|demotion| !stale(demotion));
+		self.reconciled = true;
+		if demotions.is_empty() {
+			self.demoted.remove(prefix);
+		}
 	}
 
 	/// [`Self::best_route`] among the routes of `identity` alone: what a request pinned to it,
@@ -8057,6 +9141,16 @@ impl RouteTable {
 
 	/// Add a route at its prefix, creating the nodes down to it.
 	fn insert(&mut self, entry: RouteEntry) {
+		// A route announcing a newer epoch of an identity proven silent, its publisher restarted,
+		// lifts the verdict even while an older route of it lingers.
+		let reheard = (!self.demoted.is_empty() && entry.live()).then(|| {
+			(
+				entry.prefix.clone(),
+				entry.identity.clone(),
+				entry.epoch,
+				entry.specificity(),
+			)
+		});
 		let mut roots = Vec::new();
 		let entries = (self.root.reach(entry.prefix.parts(), Below::NONE)).collect_roots(&mut roots);
 		if !roots.is_empty() {
@@ -8066,6 +9160,9 @@ impl RouteTable {
 			}
 		}
 		entries.insert(entry);
+		if let Some((prefix, identity, epoch, specificity)) = reheard {
+			self.reheard(&prefix, &identity, epoch, specificity);
+		}
 	}
 
 	/// Rank afresh the fronts that `roots` drained.
@@ -8090,6 +9187,35 @@ impl RouteTable {
 	/// Change the route `id` announced at `prefix` in place, re-ranking it at the cursor roots
 	/// beneath.
 	fn edit<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
+		if self.demoted.is_empty() {
+			return self.edit_entry(prefix, id, f);
+		}
+		let live = |table: &Self| {
+			(table.node(prefix).and_then(|entries| entries.get(id)))
+				.filter(|entry| entry.live())
+				.map(|entry| (entry.identity.clone(), entry.epoch, entry.specificity()))
+		};
+		let before = live(self);
+		let result = self.edit_entry(prefix, id, f)?;
+		let after = live(self);
+		// A route withdrawn, gone stale, moved to another identity, or announced from above in
+		// place leaves its identity's verdicts as a removal would.
+		if let Some((identity, _, specificity)) = &before
+			&& after
+				.as_ref()
+				.is_none_or(|(now, _, then)| now != identity || then != specificity)
+		{
+			self.undemote(prefix, identity);
+		}
+		// One announcing, or announcing again, a newer epoch than its identity was proven silent
+		// at, its publisher restarted, is heard afresh.
+		if let Some((identity, epoch, specificity)) = after {
+			self.reheard(prefix, &identity, epoch, specificity);
+		}
+		Some(result)
+	}
+
+	fn edit_entry<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
 		let mut roots = Vec::new();
 		let entries = self.node_mut(prefix)?.collect_roots(&mut roots);
 		if roots.is_empty() {
@@ -8133,6 +9259,9 @@ impl RouteTable {
 			.flatten();
 		if !drained.is_empty() {
 			self.refill(drained);
+		}
+		if let Some(entry) = &entry {
+			self.undemote(&entry.prefix, &entry.identity);
 		}
 		entry
 	}
@@ -8316,6 +9445,10 @@ struct OriginState {
 
 	// Whether each front's read payload tracks keep a standby; see [`Config::standby`].
 	standby: bool,
+
+	// The judge of each identity at each path, which the fronts serving it share while any
+	// lives; see [`super::rival`]. Weak, so the judge ends with the last of them.
+	judges: HashMap<(Path, Identity), kio::Weak<Probes>>,
 }
 
 impl OriginState {
@@ -8336,6 +9469,7 @@ impl OriginState {
 			listeners: Vec::new(),
 			next_listener: 0,
 			route_node: None,
+			judges: HashMap::new(),
 		}
 	}
 
@@ -8443,6 +9577,7 @@ impl OriginState {
 		if let Some(changes) = &self.changes {
 			changes.notify();
 		}
+		let reconciled = std::mem::take(&mut self.routes.reconciled);
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
 		let (changed_entry, added) = match changed {
@@ -8456,11 +9591,16 @@ impl OriginState {
 					.node(prefix)
 					.is_some_and(|entries| entries.dominance_affected_by(entry, added))
 		});
+		// A verdict falls back past a live identity a cursor cannot see to one it can, so a route it
+		// cannot see may still move what it lists at the verdict's path, as may one lifting the
+		// last. A verdict binds routes filed at its path itself, so only a change there can.
+		let demoted_here = reconciled || routes.demoted.contains_key(prefix);
 		for id in routes.cursors_touching(prefix) {
 			let Some(cursor) = self.cursors.get_mut(&id) else {
 				continue;
 			};
 			if !(dominance_changed && cursor.horizon.node == NodeFilter::Own)
+				&& !demoted_here
 				&& changed_entry.is_some_and(|changed| !cursor.visible(changed))
 			{
 				continue;
@@ -8473,6 +9613,32 @@ impl OriginState {
 		}
 		// The fronts and requesters under the prefix re-select from the table.
 		routes.poke_below(prefix);
+	}
+
+	/// Demote `silent` at `path`, which a front proved delivers nothing there while `live`
+	/// advances: an unpinned request and every cursor but those feeding this node's own claims
+	/// rank it behind every other identity at the path for as long as `live` has an available
+	/// route announced at the path itself, so a follower moves to `live` as it would to any other
+	/// winner. Proof that `live` went silent in turn lifts it, as does either's last route at the
+	/// path itself leaving, or `silent` announcing a newer epoch there, its publisher restarted;
+	/// nothing else does, readers leaving included, so it never takes the path back while `live`
+	/// delivers. `live` is demoted no more.
+	fn demote(&mut self, path: &Path, silent: Identity, live: Identity) {
+		// A verdict binds the two identities' routes at the path itself, which a judge serves and
+		// watches; one that left since proves nothing.
+		if !self.routes.exact(path, &silent, false) || !self.routes.exact(path, &live, false) {
+			return;
+		}
+		let depth = path.parts().count();
+		let epoch = (self.routes.node(path).into_iter().flat_map(Entries::iter))
+			.filter(|entry| entry.identity == silent && entry.live() && entry.specificity() == depth)
+			.map(|entry| entry.epoch)
+			.max()
+			.unwrap_or(0);
+		let demotions = self.routes.demoted.entry(path.clone()).or_default();
+		demotions.retain(|demotion| demotion.silent != live && demotion.silent != silent);
+		demotions.push(Demotion { silent, live, epoch });
+		self.sync_route(path, Gone::End);
 	}
 
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
@@ -8592,18 +9758,29 @@ impl OriginState {
 			true => cursor.root.clone(),
 			false => cursor.root.rejoin(presented),
 		};
-		let visible = |entries: &Entries, entry: &RouteEntry| {
-			cursor.visible(entry)
-				&& entry.authorizes(&absolute)
-				&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
-		};
 		let best = match presented.is_empty() {
+			// Resolved as a request resolves it, demotions included.
 			true if cursor.lookup => {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true if cursor.ranks_above() => routes.best_at_root(&absolute, own, visible),
-			_ => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
+			root => {
+				let ranks_above = root && cursor.ranks_above();
+				let best = |admit: &dyn Fn(&Identity) -> bool| {
+					let visible = |entries: &Entries, entry: &RouteEntry| {
+						cursor.visible(entry)
+							&& entry.authorizes(&absolute)
+							&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
+							&& admit(&entry.identity)
+					};
+					match ranks_above {
+						true => routes.best_at_root(&absolute, own, visible),
+						false => (routes.node(&absolute))
+							.and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
+					}
+				};
+				RouteTable::demoting(&routes.demoted_at(&absolute, cursor.horizon.node), best)
+			}
 		};
 
 		// When a previously advertised pre-lite-07 transit claim is retracted solely because
@@ -10473,7 +11650,10 @@ impl Consumer {
 	/// Among identities it is the preferred link ([`Producer::with_priority`]), then
 	/// the cheapest, then a broadcast published on this origin, then the shortest hop
 	/// chain, then a hash of the identity and the path, which every relay agrees on and
-	/// which spreads a pool's paths over its hosts.
+	/// which spreads a pool's paths over its hosts. An origin with [`Config::standby`] on
+	/// passes over an identity it found silent at the path for the one it found live there:
+	/// an unpinned request resolves the live one, while the claims this origin forwards keep
+	/// the order above.
 	///
 	/// When its serving source dies or a better route of the same identity appears,
 	/// including a higher epoch, the front switches to it, invisibly to subscribers: the
@@ -11329,6 +12509,139 @@ impl TestSelection {
 	pub(crate) fn replace(&mut self) {
 		let route = RouteInfo::new().with_via(Hop::new(Self::PEER).unwrap());
 		self.replacement = Some(self.origin.forward("room/a", route).unwrap());
+	}
+}
+
+/// A judge's view of one path stacked with other identities' routes, for the `rivals` bench.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct RivalBench {
+	origin: Producer,
+	_driver: Driver,
+	_routes: Vec<Route>,
+	path: Path,
+	serving: Identity,
+	/// The rival in turn: its identity and route.
+	rival: (Identity, u64),
+	horizons: Vec<Horizon>,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl RivalBench {
+	/// The judged identity winning `live`, with `identities` other identities announced there
+	/// behind it, the best of them the rival in turn.
+	pub(crate) fn new(identities: usize) -> Self {
+		let (origin, driver) = Producer::new(Config::default());
+		let path = Path::new("live").expect("a valid path");
+		let announce = |cost: u64| {
+			let options = RouteOptions::hidden()
+				.with_cost(cost)
+				.with_identity(Identity::random(), 0);
+			let route = origin.route(path.clone(), options).expect("in scope");
+			route.announce().expect("announced");
+			route
+		};
+		let routes: Vec<Route> = (0..=identities as u64).map(announce).collect();
+		let serving = routes[0].identity();
+		let horizons = vec![Horizon::default()];
+		let identity = routes[1].identity();
+		let route = {
+			let table = origin.shared.read();
+			(table.routes)
+				.rival(&path, &horizons, &serving, &identity)
+				.expect("a rival")
+				.route
+		};
+		Self {
+			origin,
+			_driver: driver,
+			_routes: routes,
+			path,
+			serving,
+			rival: (identity, route),
+			horizons,
+		}
+	}
+
+	/// One more identity announcing at the path and leaving it, the judge looking again after each,
+	/// as on every change at the path: what a stacked claim costs a judge that holds its rival.
+	pub(crate) fn churn(&mut self) {
+		let options = RouteOptions::hidden()
+			.with_cost(u64::from(u32::MAX))
+			.with_identity(Identity::random(), 0);
+		let route = self.origin.route(self.path.clone(), options).expect("in scope");
+		route.announce().expect("announced");
+		self.look();
+		drop(route);
+		self.look();
+	}
+
+	/// A pass beginning: one walk of the path's ranking for every identity that takes a turn in it.
+	pub(crate) fn pass(&self) -> usize {
+		let table = self.origin.shared.read();
+		(table.routes)
+			.rival_identities(&self.path, &self.horizons, &self.serving)
+			.len()
+	}
+
+	/// What [`JudgeTask::select`] does on a change: the winner, then the rival in turn kept.
+	fn look(&self) {
+		let table = self.origin.shared.read();
+		let winner = (table.routes).best_route(&self.path, Horizon::default(), &HashSet::new(), |_| true);
+		assert!(winner.is_some_and(|winner| winner.identity == self.serving));
+		let (identity, route) = &self.rival;
+		let rival = (table.routes).rival_at(&self.path, &self.horizons, &self.serving, *route);
+		assert!(
+			rival.is_some_and(|rival| rival.identity == *identity),
+			"the rival in turn stays"
+		);
+	}
+}
+
+/// An origin holding a verdict at each of many paths, for the `rivals` bench's `verdicts`.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct VerdictBench {
+	origin: Producer,
+	_driver: Driver,
+	_routes: Vec<Route>,
+	/// A path no verdict holds at.
+	path: Path,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl VerdictBench {
+	/// `verdicts` paths, each with a silent identity demoted for a live one.
+	pub(crate) fn new(verdicts: usize) -> Self {
+		let (origin, driver) = Producer::new(Config::default());
+		let mut routes = Vec::with_capacity(2 * verdicts);
+		for index in 0..verdicts {
+			let path = Path::new(&format!("live/{index}")).expect("a valid path");
+			let announce = |cost: u64| {
+				let options = RouteOptions::hidden()
+					.with_cost(cost)
+					.with_identity(Identity::random(), 0);
+				let route = origin.route(path.clone(), options).expect("in scope");
+				route.announce().expect("announced");
+				route
+			};
+			let (silent, live) = (announce(0), announce(1));
+			origin.shared.lock().demote(&path, silent.identity(), live.identity());
+			routes.extend([silent, live]);
+		}
+		assert_eq!(origin.shared.read().routes.demoted.len(), verdicts);
+		Self {
+			origin,
+			_driver: driver,
+			_routes: routes,
+			path: Path::new("other").expect("a valid path"),
+		}
+	}
+
+	/// A route announcing at a path no verdict holds at, and leaving it.
+	pub(crate) fn churn(&mut self) {
+		let options = RouteOptions::hidden().with_identity(Identity::random(), 0);
+		let route = self.origin.route(self.path.clone(), options).expect("in scope");
+		route.announce().expect("announced");
+		drop(route);
 	}
 }
 

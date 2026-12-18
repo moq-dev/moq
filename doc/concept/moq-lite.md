@@ -134,7 +134,9 @@ as before.
   wins. Within one identity only its highest epoch is eligible, ahead of cost.
   Among identities the order is link priority, cost, a broadcast published
   locally, hop length, then a hash of the identity and the path, so relays
-  agree and a pool's paths spread over its hosts. See
+  agree and a pool's paths spread over its hosts. A node with
+  [standbys](/bin/relay/cluster) on also passes over a publisher it found
+  silent for one it found live, for its own readers alone. See
   [choosing a route](/concept/identity#choosing-a-route).
 - **Same identity resumes.** A subscription moves between routes with the same
   identity without a seam, continuing from the first frame it lacks. That is a
