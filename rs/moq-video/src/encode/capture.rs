@@ -335,6 +335,7 @@ pub fn publish_capture<E: CatalogExt>(
 	let state = starting();
 	let publication = Publication {
 		state: state.consume(),
+		finish: state.clone(),
 		observed: 0,
 	};
 	let driver = Driver {
@@ -352,6 +353,7 @@ pub fn publish_capture<E: CatalogExt>(
 /// [`Driver`] owns the publication.
 pub struct Publication {
 	state: kio::Consumer<Published>,
+	finish: kio::Producer<Published>,
 	observed: u64,
 }
 
@@ -359,6 +361,7 @@ impl Clone for Publication {
 	fn clone(&self) -> Self {
 		Self {
 			state: self.state.clone(),
+			finish: self.finish.clone(),
 			observed: self.state.read().revision,
 		}
 	}
@@ -408,7 +411,7 @@ impl Publication {
 	/// Stop reading frames and finish all renditions after draining the encoder.
 	/// Repeated requests are harmless. Await the driver for completion.
 	pub fn finish(&self) {
-		let Ok(mut published) = self.state.write() else { return };
+		let Ok(mut published) = self.finish.write() else { return };
 		if !published.finished {
 			published.finished = true;
 			published.revision = published.revision.wrapping_add(1);
