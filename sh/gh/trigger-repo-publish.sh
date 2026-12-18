@@ -20,9 +20,6 @@ set -euo pipefail
 
 TAG="${TAG:?TAG must be set}"
 
-echo "Dispatching release-brew.yml on $TAG..."
-gh workflow run release-brew.yml --ref "$TAG"
-
 echo "Dispatching apt-repo.yml on release for tag $TAG..."
 gh workflow run apt-repo.yml --ref release -f "tag=$TAG"
 
@@ -40,6 +37,9 @@ fi
 # leaves this release's run, and release-brew chained on it, green. Last, so
 # a failed dispatch on the tag, which runs the tag's own copy of the workflow,
 # cannot skip the deploys above under `set -e`.
+echo "Dispatching release-brew.yml on $TAG..."
+gh workflow run release-brew.yml --ref "$TAG"
+
 if [[ "$TAG" == moq-cli-v* || "$TAG" == moq-relay-v* ]]; then
     echo "Dispatching release-winget.yml on $TAG..."
     gh workflow run release-winget.yml --ref "$TAG"

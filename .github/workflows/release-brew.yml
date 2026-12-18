@@ -31,30 +31,14 @@ permissions:
 jobs:
   publish:
     name: Publish formula to homebrew-tap
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && (startsWith(github.ref_name, 'moq-relay-v') || startsWith(github.ref_name, 'moq-cli-v') || startsWith(github.ref_name, 'moq-gst-v'))
     runs-on: ubuntu-latest
-    # The moq-bot key lives in the `bot` Environment, which only protected
     # Only protected release tags can deploy to this environment.
     environment: bot
 
     steps:
-      # Confirm the protected tag resolves to the commit that triggered this run.
-      - name: Require a release tag at the run's commit
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [[ "$commit" != "$SHA" ]]; then
-            echo "::error::$TAG is not a release tag at $SHA"
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.ref }}
           persist-credentials: false
 
       - uses: ./.github/actions/just

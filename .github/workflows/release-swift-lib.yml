@@ -16,6 +16,11 @@ on:
   push:
     branches:
       - release
+    paths:
+      - swift/**
+      - rs/moq-ffi/**
+      - .github/workflows/release-swift-lib.yml
+  workflow_dispatch:
   workflow_call:
     inputs:
       ffi-published:
@@ -32,34 +37,9 @@ concurrency:
   queue: max
 
 jobs:
-  ffi-release:
-    name: Check FFI publisher
-    runs-on: ubuntu-latest
-    if: github.repository_owner == 'moq-dev'
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      ready: ${{ steps.ready.outputs.ready || steps.publisher.outputs.ready }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/just
-      - name: Accept FFI coordinator result
-        id: ready
-        if: inputs.ffi-published
-        run: echo "ready=true" >> "$GITHUB_OUTPUT"
-      - name: Check independent publisher
-        id: publisher
-        if: github.event_name == 'push'
-        run: just gh ffi completed swift
-
   build:
     name: Build wrapper package
-    needs: [ffi-release]
-    if: needs.ffi-release.outputs.ready == 'true'
+    if: github.repository_owner == 'moq-dev'
     runs-on: macos-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -67,7 +47,7 @@ jobs:
       ffi_unreleased: ${{ steps.ffi-diff.outputs.unreleased }}
       # Nightly and other dry-runs only build. On `release` we publish when the
       # version is not already tagged on the mirror.
-      publish: ${{ (github.event_name == 'push' || inputs.ffi-published) && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
+      publish: ${{ (inputs.ffi-published || (github.event_name == 'push' && github.ref == 'refs/heads/release')) && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
@@ -80,8 +60,6 @@ jobs:
 
       - name: Read versions
         id: version
-        env:
-          HEAD_BRANCH: ${{ github.ref_name }}
         run: |
           VERSION=$(tr -d '[:space:]' < swift/VERSION)
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
@@ -97,7 +75,7 @@ jobs:
       # Dry-runs show whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
-        if: github.event_name == 'push'
+        if: !inputs.ffi-published
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -140,8 +118,7 @@ jobs:
     # failed) when the pinned moq-ffi version isn't mirrored yet, so the first
     # bootstrap doesn't deadlock on a not-yet-published FFI package.
     name: Verify staged package resolves
-    # Directly on ffi-release: its gate is what makes the tag commit checkout trusted.
-    needs: [ffi-release, build]
+    needs: [build]
     runs-on: macos-latest
 
     steps:
@@ -154,7 +131,7 @@ jobs:
 
       - name: Check FFI mirror tag
         id: ffi
-        if: needs.build.outputs.publish == 'true' || (github.event_name != 'push' && !inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
+        if: needs.build.outputs.publish == 'true' || (!inputs.ffi-published && needs.build.outputs.ffi_unreleased != 'true')
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         # Treat a missing mirror repo / unreachable remote as "not published"
@@ -181,19 +158,21 @@ jobs:
         run: echo "::notice::moq-ffi has unreleased changes; skipping the published-package cross-resolve and deferring wrapper publication to the FFI release chain."
 
       - name: Unpublished FFI notice
-        if: (needs.build.outputs.publish == 'true' || (github.event_name != 'push' && !inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
+        if: (needs.build.outputs.publish == 'true' || (!inputs.ffi-published)) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         run: echo "::notice::moq-swift-ffi ${FFI_VERSION} not published yet; skipping cross-package resolve."
 
   publish:
     name: Publish to Swift Package mirror
-    # Directly on ffi-release: its gate is what makes the tag commit checkout trusted.
-    needs: [ffi-release, build, verify]
+    needs: [build, verify]
     runs-on: ubuntu-latest
     if: ${{ needs.build.outputs.publish == 'true' }}
+    concurrency:
+      group: release-swift-lib-publish
+      queue: max
     # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to: `release`, and `main` for tag release.
+    # refs can deploy to: `release` and `moq-ffi-v*`.
     environment: bot
 
     steps:
@@ -234,7 +213,7 @@ jobs:
     name: Publish dry-run
     needs: [build]
     runs-on: ubuntu-latest
-    if: github.event_name != 'push' && !inputs.ffi-published
+    if: !inputs.ffi-published
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6

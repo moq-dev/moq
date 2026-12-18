@@ -43,38 +43,13 @@ concurrency:
   queue: max
 
 jobs:
-  ffi-release:
-    name: Check FFI publisher
-    runs-on: ubuntu-latest
-    if: github.repository_owner == 'moq-dev'
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      ready: ${{ steps.ready.outputs.ready || steps.publisher.outputs.ready }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/just
-      - name: Accept FFI coordinator result
-        id: ready
-        if: inputs.ffi-published
-        run: echo "ready=true" >> "$GITHUB_OUTPUT"
-      - name: Check independent publisher
-        id: publisher
-        if: github.event_name == 'push'
-        run: just gh ffi completed go
-
   build:
     name: Build wrapper module
-    needs: [ffi-release]
-    if: needs.ffi-release.outputs.ready == 'true'
+    if: github.repository_owner == 'moq-dev'
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.gate.outputs.skip }}
-      publish: ${{ (github.event_name == 'push' || inputs.ffi-published) && steps.gate.outputs.skip != 'true' }}
+      publish: ${{ (inputs.ffi-published || (github.event_name == 'push' && github.ref == 'refs/heads/release')) && steps.gate.outputs.skip != 'true' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,8 +82,6 @@ jobs:
       # just published (tag release), or the current crate version (release push).
       - name: Resolve ffi version
         id: ffi
-        env:
-          HEAD_BRANCH: ${{ github.ref_name }}
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#moq-ffi-v}"
@@ -123,7 +96,7 @@ jobs:
       # may call API added to rs/moq-ffi since that version was tagged.
       - name: Check for unreleased ffi changes (push only)
         id: ffi-diff
-        if: github.event_name == 'push'
+        if: !inputs.ffi-published
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -135,7 +108,7 @@ jobs:
       # the version is guaranteed present and this gate doesn't run for them.
       - name: Gate on published ffi (push only)
         id: gate
-        if: github.event_name == 'push'
+        if: !inputs.ffi-published
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
           FFI_UNRELEASED: ${{ steps.ffi-diff.outputs.unreleased }}
@@ -183,12 +156,14 @@ jobs:
 
   publish:
     name: Publish to Go module mirror
-    # Directly on ffi-release: its gate is what makes the tag commit checkout trusted.
-    needs: [ffi-release, build]
+    needs: [build]
     if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-go-publish
+      queue: max
     # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to: `release`, and `main` for tag release.
+    # refs can deploy to: `release` and `moq-ffi-v*`.
     environment: bot
 
     steps:
