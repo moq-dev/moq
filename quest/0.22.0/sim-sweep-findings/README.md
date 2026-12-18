@@ -16,6 +16,12 @@ Final verification task (runs after all child quests finish):
 - Run the full `just rs sweep` with fresh `random` and `pct` seeds (`KIO_SIM_PROBE=1`) and confirm zero failures in both passes.
 - Update `/quest/0.22.0/sim-metamorphic-cache.md` and `/quest/0.22.0/cluster-fault-schedules.md` to clear any `#12057` waits added by PR #11648 (do not edit those two files before PR #11648 merges).
 
+Fresh workspace sweep on 2026-12-18 (6,184 tests per pass, probe enabled):
+- Random failed 34 tests and PCT failed 36. Keep both oracle waits until both passes are green.
+- `moq-net` integration: 32 lost wakeups per pass in `cross_identity`. Replay `a_demoted_publisher_returns_once_its_rival_withdraws` with random seed `14136104003387599871`. PCT (`pct:3:1000`) seed `4761305685206603212` also selected C instead of B in `a_local_follower_returns_once_the_replacement_leaves`.
+- `moq-relay`: `stats_end_with_the_driver` saw a wake from another thread on both schedules (random `18021509258820415379`, PCT `14611524031756134028`). Both simulated drills `bursts_cross_a_cluster` and `bursts_cross_a_flapping_peer` saw the same diagnostic on PCT (`11148177031583218359` and `16356620803399162977`). Seeds cannot control host thread timing.
+- `moq-relay` integration: `quic_sim::concurrent_groups_carry_bulk_transfers_losslessly` reported a lost wakeup in the group publisher child pushed at `rs/moq-net/src/lite/publisher.rs:5727` (random `2427050527938544249`).
+
 The fresh findings are split into three child quests before the epic can close:
 - `/quest/0.22.0/sim-sweep-findings/net-cross-identity-wakes.md`
 - `/quest/0.22.0/sim-sweep-findings/relay-wake-diagnostics.md`
