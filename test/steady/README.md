@@ -17,7 +17,7 @@ cuts a group a second. Growth that scales with groups shows in minutes.
 ```bash
 just test steady
 just test steady --version moq-lite-06 --seconds 1200 --fps 120
-just test steady --semantic [--revision-period 25]
+just test steady --semantic
 ```
 
 It runs the chain over lite-07, then again over lite-06, which clients still
@@ -115,12 +115,10 @@ groups a second plus AAC's ten. Slopes run from 300 s to 900 s, per video group:
 | 25 s            | jemalloc, allocated | +9.7 B | +24 B | +11 B  |
 | 25 s            | system, VmRSS       | +9.9 B | +51 B | +29 B  |
 
-The relay keeps about 31 KB for every revision: its heap slope is flat with no
-revisions and five times steeper at a 2 s period
-([#12394](https://github.com/moq-dev/moq/issues/12394)). Until that is fixed, the
-weekly run revises every 25 s (`--revision-period 25`), where the relay's slope
-sits under its 32 B bound with little margin. A 10 s period still reproduces the
-leak locally.
+These measurements predate the fix for [#12394](https://github.com/moq-dev/moq/issues/12394).
+Before that fix, the
+relay retained about 31 KB per revision. The weekly run now uses the default
+10 s period. Use `--revision-period 2` to amplify revision-related growth.
 
 `PER_GROUP_RSS` is 256 B a group, 2.8 times the worst system-allocator slope
 above. One run cannot show how far VmRSS swings, and on jemalloc the passthrough

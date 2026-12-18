@@ -21,7 +21,10 @@ a blocker for this line.
 ## Plan
 
 Deferred to m2 in the 2026-09-30 audit: the consumer is moq.pro's edge. SRT
-landed in [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269):
+originally landed in [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269),
+is reverted for `0.22.0` in [revert-one-port-srt-demux](/quest/0.22.0/revert-one-port-srt-demux.md)
+because it left `kuic-sock` and `moq-srt` half-wired, and re-lands cleanly in
+[srt-demux](/quest/0.22.x/one-port/srt-demux.md):
 `moq_tokio::quic::demux::Demux::srt` (or `moq_relay::Relay::srt`) feeds
 `moq_srt::Server::feed`, which drives `kodecs-srt`, kodecs's sans-io
 [fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs.

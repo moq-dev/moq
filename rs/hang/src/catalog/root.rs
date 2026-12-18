@@ -489,7 +489,7 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 		probe.check()?;
 		// Checked, so taken out of what an extension would otherwise receive.
 		if let Some(root) = value.as_object_mut() {
-			root.remove("version");
+			crate::catalog::take(root, "version");
 		}
 		let mut catalog: Self = Wire::deserialize(value)?;
 		catalog.check_renditions()?;

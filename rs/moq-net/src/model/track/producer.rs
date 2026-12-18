@@ -1726,7 +1726,8 @@ impl Finished {
 /// [`Producer::requests`] or [`Request::requests`]) to pull past groups
 /// from upstream. While at least one is alive a reader's miss queues a [`FillGroups`] for it
 /// to serve; with none, the miss is named dropped, and a cache-miss
-/// [`Consumer::fetch_group`] on an accepted track fails fast with `Error::Stream(StreamError::NotFound)`.
+/// [`Consumer::fetch_group`] on an accepted track fails fast with `Error::Stream(StreamError::NotFound)`
+/// for drops or `Error::Stream(StreamError::Skip)` for declared skips.
 /// Keep taking fills until it drops: a reader waits on its fill until it is answered or
 /// dropped, so a handle left alive but unread stalls that reader.
 ///

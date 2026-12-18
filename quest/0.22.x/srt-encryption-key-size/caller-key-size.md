@@ -14,9 +14,9 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12395](https://g
 
 Guidance:
 
-1. **Additive `moq-srt` API (`phase = "additive"`, `rs/moq-srt/src/passphrase.rs`, `server.rs`, `dial.rs`, `lib.rs`)**:
-   - Define our own `KeySize` enum (`Aes128`, `Aes192`, `Aes256`, `#[non_exhaustive]`, `Default` = `Aes128`; do not re-export `kodecs_srt::options::KeySize` per `rs/AGENTS.md`) and `#[non_exhaustive]` `Encryption` struct holding `pub passphrase: Passphrase` and `pub key_size: KeySize` (with `Encryption::new(passphrase: Passphrase)` defaulting to `KeySize::Aes128`).
-   - Add `pub encryption: Option<Encryption>` to `Import` and `Export` alongside existing `pub passphrase: Option<Passphrase>`, deprecating `passphrase` for removal in `0.23` so `0.22.x` stays semver-compatible. Fail loudly if both `encryption` and `passphrase` are set on the same `Import`/`Export`, and reject a non-default `KeySize` (`Aes192`/`Aes256`) on listener `Publish::accept` / `Play::accept` / `handshake` until `listener-min-key-size.md` lands (never silently admit weaker callers when a listener asked for AES-192/256).
+1. **Wire `Encryption::key_size` in `moq-srt` (`rs/moq-srt/src/dial.rs`, `server.rs`)**:
+   - `moq_srt::KeySize` and `moq_srt::Encryption` (with `Import::encryption` / `Export::encryption` and deprecated `passphrase`) land in [cleanup-srt-import-export](/quest/0.22.0/cleanup-srt-import-export.md).
+   - Reject a non-default `KeySize` (`Aes192`/`Aes256`) on listener `Publish::accept` / `Play::accept` / `handshake` until `listener-min-key-size.md` lands (never silently admit weaker callers when a listener asked for AES-192/256).
    - In `Client::call` (`rs/moq-srt/src/dial.rs`), map `encryption.key_size` onto `options.encryption.key_size` instead of hardcoding `KeySize::AES128`, and log the negotiated key length.
 2. **`moq-cli` flags and URL parsing (`rs/moq-cli/src/srt.rs`, `rs/moq-cli/src/srt/test.rs`)**:
    - Add `--pbkeylen` (env `MOQ_SRT_PBKEYLEN`, accepting `16`, `24`, `32`) and parse `pbkeylen=16|24|32` from `--connect` URL queries, defaulting to `16` (AES-128).
@@ -27,6 +27,10 @@ Guidance:
    - Add CLI unit tests for `--pbkeylen`, `MOQ_SRT_PBKEYLEN`, URL `pbkeylen=`, conflicts, invalid values, and missing passphrase.
 
 Public API: additive (`moq_srt::Encryption`, `moq_srt::KeySize`, `Import::encryption`, `Export::encryption`, deprecation of `Import::passphrase`/`Export::passphrase`, additive CLI `--pbkeylen` / `MOQ_SRT_PBKEYLEN` / `pbkeylen=`). Wire: standard SRT KM key length negotiation.
+
+## Required
+
+- [Clean up moq-srt Import/Export API](/quest/0.22.0/cleanup-srt-import-export.md) - introduces `moq_srt::Encryption` and `moq_srt::KeySize`
 
 ## Related
 

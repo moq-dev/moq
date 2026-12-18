@@ -174,6 +174,47 @@ test("fill: without a handler, a fetch of a group not written yet fails at once,
 	broadcast.close();
 });
 
+test("fill: a dropped or skipped group fails a fetch before and during its fill", async () => {
+	for (const skip of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		if (skip) requests.skipGroups(2n, 3n);
+		else requests.dropGroups(2n, 3n);
+		await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toMatchObject({
+			code: skip ? StreamCode.Skip : StreamCode.NotFound,
+		});
+		requests.close();
+		broadcast.close();
+
+		const next = resumed(5n);
+		const pendingRequests = next.track.requests();
+		const fetching = wireOf(next.broadcast).fetchGroup("video", 2n);
+		const fill = await pendingRequests.requestedFill();
+		if (!fill) throw new Error("no fill of groups");
+		if (skip) pendingRequests.skipGroups(2n, 3n);
+		else pendingRequests.dropGroups(2n, 3n);
+		await expect(fetching).rejects.toMatchObject({ code: skip ? StreamCode.Skip : StreamCode.NotFound });
+		pendingRequests.close();
+		next.broadcast.close();
+	}
+});
+
+test("fill: a stale group remains refillable after its old verdict", async () => {
+	const { broadcast, track } = resumed(1n);
+	const requests = track.requests();
+	hooks.dropTrackGroups(track, 0n, 1n, staleHole(1_000));
+	const fetching = wireOf(broadcast).fetchGroup("video", 0n);
+	const fill = await requests.requestedFill();
+	if (!fill) throw new Error("no fill of groups");
+	const group = defined(fill.accept(0n));
+	group.writeFrame({ payload: enc.encode("refilled"), timestamp: Timestamp.unscaled(0n) });
+	group.finish();
+	fill.close();
+	expect(await frames(await fetching)).toEqual(["refilled"]);
+	requests.close();
+	broadcast.close();
+});
+
 test("fill: a fetch of a group about to be written asks the handler at once, and the write answers it", async () => {
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
@@ -616,9 +657,9 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	// not, so what it left queued fails as never produced.
 	track.finish();
 	requests.close();
-	await expect(b).rejects.toMatchObject({ code: StreamCode.NotFound, message: "group never produced" });
+	await expect(b).rejects.toMatchObject({ code: StreamCode.Skip, message: "group was skipped" });
 	// The last handler left, so a miss fails at once again.
-	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
+	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toMatchObject({ code: StreamCode.Skip });
 
 	broadcast.close();
 });
@@ -1186,7 +1227,7 @@ test("fill: a reader joins a fill still served after its handler's handle closed
 	expect(await frames(await first)).toEqual(["shared"]);
 	expect(await frames(await second)).toEqual(["shared"]);
 	// With the fill answered and no handle open, a new miss fails at once again.
-	await expect(wireOf(broadcast).fetchGroup("video", 3n)).rejects.toBeInstanceOf(NotFound);
+	await expect(wireOf(broadcast).fetchGroup("video", 3n)).rejects.toMatchObject({ code: StreamCode.Skip });
 
 	broadcast.close();
 });

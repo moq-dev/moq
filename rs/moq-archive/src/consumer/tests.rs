@@ -805,14 +805,20 @@ async fn a_fetch_past_a_growing_archive_waits_for_its_group() {
 	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
 	archive.object("video", 0, vec![frames(true, 3, 0..1)]).await;
 	assert_eq!(next.await.unwrap().unwrap(), expected(true, 1, 0..2));
-	not_found(passed.await.unwrap());
+	assert!(matches!(
+		passed.await.unwrap(),
+		Err(moq_net::Error::Stream(moq_net::StreamError::Skip))
+	));
 	sleep(3 * REFRESH).await;
 	assert!(!ended.is_finished(), "group 4 still waits for the recording");
 
 	// The recording ends past group 4 without storing it.
 	archive.end("video", End::Finish(At { group: 6, frame: 0 })).await;
 	archive.complete().await;
-	not_found(ended.await.unwrap());
+	assert!(matches!(
+		ended.await.unwrap(),
+		Err(moq_net::Error::Stream(moq_net::StreamError::Skip))
+	));
 }
 
 /// Retention pruning a growing archive's newest object before the reader lists again leaves a
@@ -2047,7 +2053,10 @@ async fn fetch_verdicts(broadcast: &broadcast::Producer, track: &str, expected: 
 	for (key, verdict) in expected {
 		let fetched = fetch(broadcast, track, *key).await;
 		match verdict {
-			Verdict::Skipped => assert!(matches!(fetched, Err(moq_net::Error::Skipped)), "{key}: {fetched:?}"),
+			Verdict::Skipped => assert!(
+				matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Skip))),
+				"{key}: {fetched:?}"
+			),
 			Verdict::NotFound => not_found(fetched),
 		}
 	}

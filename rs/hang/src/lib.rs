@@ -36,6 +36,10 @@ pub mod compose;
 /// The container is the contents of each media track.
 pub mod container;
 
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
+
 /// Reading a broadcast's latest thumbnail still on demand.
 pub mod thumbnail;
 

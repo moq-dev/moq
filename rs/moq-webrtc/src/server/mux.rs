@@ -433,6 +433,9 @@ async fn demux(socket: Arc<UdpSocket>, state: Arc<UdpSocketState>, registry: Arc
 	}
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
 #[cfg(all(test, target_os = "linux"))]
 mod reply;
 

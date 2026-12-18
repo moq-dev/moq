@@ -67,8 +67,9 @@ pub trait MediaSink: Send {
 /// What the session does with the negotiated media stream.
 #[non_exhaustive]
 pub enum MediaRole {
-	/// RTP-in: dispatch peer frames into a [`MediaSink`].
-	Ingest(Box<dyn MediaSink>),
+	/// RTP-in: dispatch peer frames into a [`MediaSink`], through the [`Ingest`] that decides
+	/// which reach it and where on the session timeline.
+	Ingest(Box<dyn MediaSink>, Ingest),
 	/// RTP-out: pull frames from a [`crate::egress::EgressSource`] and forward to the peer.
 	Egress(Box<EgressSource>),
 }
@@ -104,17 +105,12 @@ pub struct Session {
 	writes_rx: Option<Writes>,
 	/// Where an egress source's catalog stands.
 	catalog: Catalog,
-	/// Rebases each ingested track's raw RTP timestamps onto one session
-	/// timeline so audio and video stay in sync. Unused by egress sessions.
-	ingest_clock: IngestClock,
 	/// Maps the shared MoQ presentation timeline to str0m's sender-report
 	/// wallclock. Unused by ingest sessions.
 	egress_clock: EgressClock,
 	/// The ingest's cap, metered and steered through REMB. `None` until
 	/// [`Session::with_rate`], so always for egress sessions.
 	rate: Option<IngestRate>,
-	/// Which ingested frames may reach the sink. Unused by egress sessions.
-	ingest_order: IngestOrder,
 }
 
 impl Session {
@@ -123,14 +119,12 @@ impl Session {
 	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>, raw_packets: bool) -> Result<Self> {
 		Ok(Self {
 			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
-			role: MediaRole::Ingest(sink),
+			role: MediaRole::Ingest(sink, Ingest::default()),
 			opened_media: HashSet::new(),
 			writes_rx: None,
 			catalog: Catalog::Settled,
-			ingest_clock: IngestClock::default(),
 			egress_clock: EgressClock::default(),
 			rate: None,
-			ingest_order: IngestOrder::default(),
 		})
 	}
 
@@ -145,10 +139,8 @@ impl Session {
 			opened_media: HashSet::new(),
 			writes_rx: Some(writes_rx),
 			catalog: Catalog::Following(catalog_end),
-			ingest_clock: IngestClock::default(),
 			egress_clock: EgressClock::default(),
 			rate: None,
-			ingest_order: IngestOrder::default(),
 		})
 	}
 
@@ -187,7 +179,7 @@ impl Session {
 	/// Finish an ingest and return its owner so a server can keep serving the tracks.
 	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
 		match self.role {
-			MediaRole::Ingest(mut sink) => Ok(Some((sink.finish()?, sink))),
+			MediaRole::Ingest(mut sink, _) => Ok(Some((sink.finish()?, sink))),
 			MediaRole::Egress(_) => Ok(None),
 		}
 	}
@@ -355,48 +347,24 @@ impl Session {
 				}
 			}
 			Event::MediaData(data) => {
-				// `ingest_clock` and `role` are disjoint fields, so the borrow checker lets
-				// us rebase the (random, per-track) RTP base and feed the sink in one
-				// block; egress sessions never get here so the clock stays untouched.
-				if let MediaRole::Ingest(sink) = &mut self.role {
-					let arrival = Instant::from_std(data.network_time);
-					// Ordered on the line's own RTP time: the session timeline keeps each line
-					// strictly increasing, which would hide a late frame.
-					let media_us = media_time_to_micros(&data.time);
-					match self
-						.ingest_order
-						.admit(data.mid, data.is_keyframe(), media_us, Instant::now())
-					{
-						Admit::Forward => {}
-						Admit::Drop => return Ok(()),
-						Admit::Request => {
-							request_keyframe(&mut self.agent, data.mid, data.rid)?;
-							return Ok(());
-						}
+				// Egress sessions never get here.
+				if let MediaRole::Ingest(sink, ingest) = &mut self.role {
+					let (mid, rid) = (data.mid, data.rid);
+					let frame = Ingested {
+						mid,
+						keyframe: data.is_keyframe(),
+						media_us: media_time_to_micros(&data.time),
+						arrival: Instant::from_std(data.network_time),
+						payload: bytes::Bytes::from_owner(data.data),
+					};
+					if ingest.frame(sink.as_mut(), frame, Instant::now())? {
+						request_keyframe(&mut self.agent, mid, rid)?;
 					}
-					let opens_group = data.is_keyframe() || self.ingest_order.is_audio(data.mid);
-					let mapped = self.ingest_clock.normalize(data.mid, arrival, media_us, opens_group);
-					// A video step waits for a keyframe, which a publisher that sends one only
-					// when asked never volunteers.
-					if mapped.deferred && self.ingest_order.keyframe_due(data.mid, Instant::now()) {
-						request_keyframe(&mut self.agent, data.mid, data.rid)?;
-					}
-					if mapped.stepped {
-						sink.on_discontinuity(data.mid)?;
-					}
-					let timestamp_us = mapped.timestamp_us;
-					sink.on_frame(
-						data.mid,
-						codec::Frame {
-							timestamp_us,
-							payload: bytes::Bytes::from_owner(data.data),
-						},
-					)?;
 				}
 			}
 			Event::SenderFeedback(feedback) => {
-				if matches!(&self.role, MediaRole::Ingest(_)) {
-					self.ingest_clock.observe(feedback.mid, feedback.sender_info);
+				if let MediaRole::Ingest(_, ingest) = &mut self.role {
+					ingest.observe(feedback.mid, feedback.sender_info);
 				}
 			}
 			Event::EgressBitrateEstimate(str0m::bwe::BweKind::Remb { estimate, mid }) => {
@@ -427,7 +395,7 @@ impl Session {
 		};
 		let kind = media.kind();
 		let flow = match &self.role {
-			MediaRole::Ingest(_) => MediaFlow::Ingest,
+			MediaRole::Ingest(..) => MediaFlow::Ingest,
 			MediaRole::Egress(_) => MediaFlow::Egress,
 		};
 		if !flow.accepts(media.direction()) {
@@ -454,17 +422,22 @@ impl Session {
 		self.opened_media.insert(mid);
 
 		match &mut self.role {
-			MediaRole::Ingest(sink) => {
+			MediaRole::Ingest(sink, ingest) => {
 				let codec = spec.codec;
 				let audio_params = if codec.is_audio() {
 					Some((spec.clock_rate.get(), spec.channels.unwrap_or(1) as u32))
 				} else {
 					None
 				};
-				sink.on_track(mid, kind, codec, audio_params)?;
-				let video = kind == str0m::media::MediaKind::Video;
 				let pli = negotiated.iter().any(|params| params.fb_pli());
-				self.ingest_order.open(mid, video, pli, Instant::now());
+				let line = Line {
+					mid,
+					kind,
+					codec,
+					audio_params,
+					pli,
+				};
+				ingest.open(sink.as_mut(), line, Instant::now())?;
 				// REMB only where the publisher negotiated it; str0m offers it on video alone.
 				if let Some(rate) = &mut self.rate
 					&& negotiated.iter().any(|params| params.fb_remb())
@@ -566,6 +539,87 @@ fn request_keyframe(
 			.map_err(Error::rtc)?;
 	}
 	Ok(())
+}
+
+/// A negotiated line an ingest session opens: what [`MediaSink::on_track`] is told, and whether the
+/// publisher answers a keyframe request.
+pub(crate) struct Line {
+	pub mid: str0m::media::Mid,
+	pub kind: str0m::media::MediaKind,
+	pub codec: str0m::format::Codec,
+	pub audio_params: Option<(u32, u32)>,
+	/// Whether the line negotiated PLI.
+	pub pli: bool,
+}
+
+/// One frame str0m depacketized on an ingest line.
+pub(crate) struct Ingested {
+	pub mid: str0m::media::Mid,
+	pub keyframe: bool,
+	/// The line's own RTP time, in microseconds from its random base.
+	pub media_us: u64,
+	/// When its first packet arrived.
+	pub arrival: Instant,
+	pub payload: bytes::Bytes,
+}
+
+/// The ingest half of a session: which of str0m's frames reach the [`MediaSink`], and where on the
+/// session timeline.
+#[derive(Default)]
+pub(crate) struct Ingest {
+	order: IngestOrder,
+	clock: IngestClock,
+}
+
+impl Ingest {
+	/// Open a negotiated line on `sink`.
+	pub(crate) fn open(&mut self, sink: &mut dyn MediaSink, line: Line, now: Instant) -> Result<()> {
+		let Line {
+			mid,
+			kind,
+			codec,
+			audio_params,
+			pli,
+		} = line;
+		sink.on_track(mid, kind, codec, audio_params)?;
+		self.order.open(mid, kind == str0m::media::MediaKind::Video, pli, now);
+		Ok(())
+	}
+
+	/// Record a line's sender report.
+	pub(crate) fn observe(&mut self, mid: str0m::media::Mid, sender: str0m::rtp::rtcp::SenderInfo) {
+		self.clock.observe(mid, sender);
+	}
+
+	/// Hand `frame` to `sink` if its line admits it, on the session timeline, returning whether to
+	/// ask the line's publisher for a keyframe.
+	pub(crate) fn frame(&mut self, sink: &mut dyn MediaSink, frame: Ingested, now: Instant) -> Result<bool> {
+		let Ingested {
+			mid,
+			keyframe,
+			media_us,
+			arrival,
+			payload,
+		} = frame;
+		// Ordered on the line's own RTP time: the session timeline keeps each line strictly
+		// increasing, which would hide a late frame.
+		match self.order.admit(mid, keyframe, media_us, now) {
+			Admit::Forward => {}
+			Admit::Drop => return Ok(false),
+			Admit::Request => return Ok(true),
+		}
+		let opens_group = keyframe || self.order.is_audio(mid);
+		let mapped = self.clock.normalize(mid, arrival, media_us, opens_group);
+		// A video step waits for a keyframe, which a publisher that sends one only when asked
+		// never volunteers.
+		let request = mapped.deferred && self.order.keyframe_due(mid, now);
+		if mapped.stepped {
+			sink.on_discontinuity(mid)?;
+		}
+		let timestamp_us = mapped.timestamp_us;
+		sink.on_frame(mid, codec::Frame { timestamp_us, payload })?;
+		Ok(request)
+	}
 }
 
 /// Which ingested frames may reach the sink, line by line.

@@ -45,6 +45,9 @@
 #![warn(missing_docs)]
 
 pub mod client;
+/// Test support for the `fuzz/` harness: the target bodies and their seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 mod rate;
 pub mod server;
 

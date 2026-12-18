@@ -2008,9 +2008,8 @@ impl Bbr3 {
     /// Startup, Drain, and ProbeRTT are BBR3's own: Startup ends on its plateau or on loss, and
     /// Drain and ProbeRTT already send below the estimate.
     ///
-    /// A round that has measured no rate, as a zero-interval sample leaves it, bounds nothing,
-    /// as `update_max_bw` skips that sample: a zero bound would stop pacing until a probe the
-    /// path carries raised it.
+    /// A round that has measured no rate bounds nothing, as `update_max_bw` skips such a sample:
+    /// a zero bound would stop pacing until a probe the path carries raised it.
     fn bound_queue_growth(&mut self, now: Instant) {
         let Some(rs) = self.rs else {
             return;
@@ -2635,6 +2634,7 @@ impl Factory for Config {
 
 #[cfg(test)]
 mod test {
+    mod clock;
     mod recovery;
 
     use super::*;
@@ -7284,7 +7284,8 @@ mod test {
     }
 
     /// An interval shorter than the previous min RTT counts when this ACK lowers the RTT, and a
-    /// zero interval carries no bandwidth rather than the previous sample's.
+    /// zero interval, which only a zero RTT admits, counts as one microsecond rather than
+    /// carrying no bandwidth or the previous sample's.
     #[test]
     fn short_intervals() {
         let mut sim = scripted();
@@ -7302,8 +7303,8 @@ mod test {
         let rs = sim.bbr.rs.unwrap();
         // Packet 2 was sent after two packets were delivered.
         assert_eq!(rs.prior_delivered, 2 * 1200);
-        assert_eq!(rs.delivery_rate, 0.0);
-        assert_eq!(sim.bbr.max_bw, 240_000.0);
+        assert_eq!(rs.delivery_rate, 1_200_000_000.0);
+        assert_eq!(sim.bbr.max_bw, 1_200_000_000.0);
     }
 
     /// Neither a loss nor an ACK that delivers no tracked packet folds the last sample again.
@@ -9081,10 +9082,8 @@ mod test {
         let mut sim = scripted();
         sim.send(0, 1);
         sim.ack(10 * MS, [0], false);
-        sim.send(10 * MS, 1);
-        // A zero interval, which carries no bandwidth
-        sim.ack(10 * MS, [1], false);
-        assert_eq!(sim.bbr.rs.unwrap().delivery_rate, 0.0);
+        // A sample that measured no rate
+        sim.bbr.rs.as_mut().unwrap().delivery_rate = 0.0;
 
         sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
         sim.bbr.bw_latest = 0.0;

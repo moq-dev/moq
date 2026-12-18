@@ -1503,7 +1503,8 @@ pub(crate) struct FetchOptions {
 ///
 /// Awaited via the [`kio::Pending`] wrapper; resolves to the
 /// [`group::Consumer`] once the group lands in the track's cache (already present,
-/// or produced after a wire FETCH), or `Error::Stream(StreamError::NotFound)` if it can never exist.
+/// or produced after a wire FETCH), or a stream error if it can never exist. Drops return
+/// `StreamError::NotFound`, while declared skips return `StreamError::Skip`.
 pub struct Fetching {
 	backend: Backend<CachedFetch, crate::util::SendBox<super::super::resume::Fetching>>,
 	stats: stats::Scope,

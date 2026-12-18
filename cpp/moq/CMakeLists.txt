@@ -48,6 +48,7 @@ add_library(moq-cpp STATIC EXCLUDE_FROM_ALL src/moq.cpp)
 add_library(moq::cpp ALIAS moq-cpp)
 add_dependencies(moq-cpp moq_ffi)
 target_compile_features(moq-cpp PUBLIC cxx_std_17)
+target_compile_options(moq-cpp PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_include_directories(moq-cpp PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"

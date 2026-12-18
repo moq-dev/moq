@@ -641,7 +641,7 @@ test("a run of billions of sequences is settled by each reader in one step, drop
 		expect(got).toEqual(
 			expect.arrayContaining([
 				["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
-				["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.NotFound],
+				["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.Skip],
 				["group", 1n + 2n * BILLIONS],
 			]),
 		);
@@ -683,7 +683,7 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 			hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, staleHole(1500));
 		else hooks.skipTrackGroups(chained.track, 1n, 1n + BILLIONS);
 		chained.write(Number(1n + BILLIONS));
-		const expected = judged === "unsettled by a widening" ? StreamCode.Old : StreamCode.NotFound;
+		const expected = judged === "unsettled by a widening" ? StreamCode.Old : StreamCode.Skip;
 		expect(settled(await next(reader))[3]).toBe(expected);
 		expect(settled(await next(reader))).toEqual(["group", 1n + BILLIONS]);
 		if (wide) await drain(clock, wide);

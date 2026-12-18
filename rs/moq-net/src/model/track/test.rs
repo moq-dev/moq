@@ -13805,6 +13805,56 @@ async fn fetch_cache_hit() {
 
 #[kio::test]
 #[cfg(feature = "async")]
+async fn fetch_group_given_up() {
+	for skip in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		let consumer = producer.consume();
+		let mut pending = consumer.fetch_group(5, None);
+		let _unanswered = requests.requested_fill_group().await.unwrap();
+		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		assert!(kio::Task::poll(&mut *pending, &waiter).is_pending());
+		if skip {
+			requests.skip_groups(5..7);
+		} else {
+			requests.drop_groups(5..7).unwrap();
+		}
+		assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+		for fetch in [pending, consumer.fetch_group(6, None)] {
+			let result = fetch.now_or_never().expect("no fill answer needed");
+			if skip {
+				assert!(matches!(result, Err(Error::Stream(StreamError::Skip))));
+			} else {
+				assert!(matches!(result, Err(Error::Stream(StreamError::NotFound))));
+			}
+		}
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn fetch_group_refills_old_and_evicted() {
+	for old in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		if old {
+			producer.give_up(0..1, Hole::superseded());
+		} else {
+			producer.append_next().unwrap().finish().unwrap();
+			producer.evict(0);
+		}
+		let mut fetch = producer.consume().fetch_group(0, None);
+		let fill = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		producer.give_up(0..1, Hole::stale(Duration::ZERO));
+		assert!(kio::Task::poll(&mut *fetch, &kio::Waiter::noop()).is_pending());
+		fill.accept(Info::timed()).unwrap().unwrap().finish().unwrap();
+		assert_eq!(fetch.await.unwrap().start, 0);
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
 async fn fetch_miss_signals_dynamic() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -13872,7 +13922,7 @@ async fn fetch_miss_drop_rejects() {
 		.unwrap();
 
 	drop(req);
-	assert!(matches!(pending.await, Err(Error::Dropped)));
+	assert!(matches!(pending.await, Err(Error::Stream(StreamError::NotFound))));
 }
 
 /// A request stays wanted while any joined fetch waits, and once the last leaves it
@@ -22188,7 +22238,10 @@ async fn fill_dropped_unanswered_names_the_rest_dropped() {
 	let dynamic = producer.requests();
 	write_group(&producer, 5);
 	kio::clock::sim::advance(Duration::from_secs(60)).await;
-	assert!(matches!(drop_through_fill(&producer, &dynamic, false), Error::Dropped));
+	assert!(matches!(
+		drop_through_fill(&producer, &dynamic, false),
+		Error::Stream(StreamError::NotFound)
+	));
 	assert_eq!(drops(&producer), vec![3..4]);
 }
 

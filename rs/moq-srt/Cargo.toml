@@ -12,6 +12,10 @@ rust-version.workspace = true
 keywords = ["srt", "moq", "media", "live", "mpeg-ts"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
+[features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = ["moq-mux/_fuzz"]
+
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
@@ -39,11 +43,18 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
+# The fuzz tests replay each target under its heap bound.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
 # A QUIC client beside an SRT caller on a demuxed port.
 url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

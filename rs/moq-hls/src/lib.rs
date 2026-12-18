@@ -39,6 +39,8 @@ pub mod bench;
 mod error;
 #[cfg(feature = "async")]
 pub mod export;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod import;
 #[cfg(feature = "server")]

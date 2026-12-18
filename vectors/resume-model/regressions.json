@@ -1,0 +1,3389 @@
+[
+	{
+		"name": "Ordered gap stays passed",
+		"note": "An ordered read that returned group 0 as a gap, once its only route gave it up, never returns it, though a route that comes up later carries it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 0
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Short budget survives route flap",
+		"note": "Draining the replaced copies once the track finishes leaves the serving copy's budget alone, so a short-budget read ends after its route flaps back.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "short",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "advance",
+					"ms": 30
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Backfill stops at its end",
+		"note": "A backfill already asked of the route covers a gap only up to its own end, so one capped below the gap's end leaves the rest to ask for.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 2
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Move range below resume point",
+		"note": "A range moved under the serving copy's resume point starts at the group holding its start time, which only a backfill from below that point places, not at a key equal to the time.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [8, 12],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 3
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 6,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 6,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 8,
+					"frames": 3
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [7, 12]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue short group after switch",
+		"note": "A group the serving route closes short as it fails reads on from the route that replaces it, which holds the rest.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 7,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 1,
+					"group": 7,
+					"down": true
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Resolve moved range after failover",
+		"note": "After a failover, a range moved back resolves from the first copy to answer it, even a replaced one under a failover cap, so the groups below that cap stay owed.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 7,
+					"frames": 2
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 2,
+					"range": [1, 8]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wait for a received time anchor",
+		"note": "A time start on a received copy that never reports its live edge waits for a group rather than reading everything, so it stops at its end.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [2, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "End past a finished range",
+		"note": "An ordered reader whose range a finished track already passed ends.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "End after last gap",
+		"note": "An ordered reader ends once the rest of its range was given up.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 8],
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 1,
+					"slot": 2,
+					"group": 7
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Empty capped replacement",
+		"note": "A copy replaced before its first group, whose cap empties the range it was asked, says nothing of where a later reader's time start resolves: the serving copy does.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 2],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Bounds exclude all drops",
+		"note": "Local bounds below the subscription's range leave no drops to report.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [11, 12],
+						"drops": true
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 0,
+					"range": [0, 1]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Report replaced copy drop once",
+		"note": "A drop held for a replaced copy is reported once that copy only backs a read.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "short",
+						"drops": true
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 6,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Late group after route flap",
+		"note": "A group below the resume point lands late once the route flapped back.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Widen past a switch",
+		"note": "Ranges widened past a route change owe what they newly cover below the resume point.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [4, 10],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Narrow ordered range to standby head",
+		"note": "An ordered reader whose ranges narrowed to groups only a standby route's head fill can complete reads them and ends with the track.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [8, 11]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 8,
+					"frames": 1
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Keep groups below local floor",
+		"note": "Groups in range under the resume point that the local floor keeps out stay owed, so the read does not end once the copies read everything above them.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 6,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [0, 8]
+				},
+				{
+					"kind": "bounds",
+					"reader": 1,
+					"range": [3, 8]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wake on fill after drop poll",
+		"note": "A read parked on a fill wakes once it answers, though the drop poll resolved after it parked: the track's end with groups the fill gave up ends the read, so groups landing below the end afterwards are not owed.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": true
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 1,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "End after fill gives up",
+		"note": "The same, once the serving route's fill of a group the reader already holds gives it up: the read ends with the track.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": true
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 1,
+					"group": 8
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Give up partial group after join",
+		"note": "The replacement gives up group 1 after the first route starts it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": true
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 1,
+					"group": 1
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Backfill missing group at end",
+		"note": "A switch's backfill of a group the finished route never had lets the track end.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "end",
+					"identity": 1,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Exhausted replacement stays exhausted",
+		"note": "A replaced copy that ran out stays out once the track's end bounds it, so local bounds below the range end the read with the track.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [3, 4],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 3,
+					"range": [0, 1]
+				}
+			],
+			"finish": true
+		}
+	},
+	{
+		"name": "Cap time range at backfill end",
+		"note": "A backfill's cap cuts short where it resolves a time range's end, which then says nothing of where the reader's range ends.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 7,
+					"frames": 2
+				},
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 2,
+					"range": [6, 9]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Drop fetched tail on give-up",
+		"note": "A route giving up a group it held only a fetched tail of drops it from its live feed, so an ordered read on that route moves past it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 5,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 1,
+					"slot": 1,
+					"group": 5
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wait for in-flight groups at end",
+		"note": "The serving route ends while a replaced copy holds the read open for a group under its bound: groups in range still in flight on the ended route land, and are read.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [6, 8],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Bound in-flight groups without range",
+		"note": "The same for a reader without a range, once the serving copy's first group bounds the replaced one below the groups still in flight.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Place time start below resume",
+		"note": "A time start under the serving copy's resume point is placed where it names, not at the floor that raised it, so the read waits on a group the local floor keeps out.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 3
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "bounds",
+					"reader": 2,
+					"range": [8, 9]
+				},
+				{
+					"kind": "ranges",
+					"reader": 2,
+					"range": [7, 9]
+				},
+				{
+					"kind": "read",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Widen below failover cap",
+		"note": "Ranges widened under the resume point of a copy whose failover cap cut their end short start where they name, and keep their own end.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [3, 7],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 5,
+					"frames": 3
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [1, 7]
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wait below a later group",
+		"note": "An ordered read of a received route waits for key 0 below group 1, which landed past its range, rather than passing it: `an_ordered_read_of_a_received_copy_waits_below_a_later_group` in `track.rs` pins the wait.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 3,
+					"range": [0, 1]
+				},
+				{
+					"kind": "advance",
+					"ms": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wait below a later group across failure",
+		"note": "The same once the route fails, with the key below landing on the next route.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "ranges",
+					"reader": 3
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Clear range after route loss",
+		"note": "A route given up on under an ordered reader's range, its range then dropped, never panics its drop cursor.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 9,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [7, 12],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"frames": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 2,
+					"group": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep earlier window below local floor",
+		"note": "A group the local floor keeps out of where an earlier copy placed a range, below where the serving copy places it: the read runs without a stall, and stays open for that group, which every live route held when the range placed, so the oracle owes it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [8, 9],
+						"drops": false
+					}
+				},
+				{
+					"kind": "bounds",
+					"reader": 2,
+					"range": [1, 9]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Reject short end behind reader",
+		"note": "A group read past where the serving copy then closes it short cannot end cleanly there: no route said it ends at the frames read.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 5,
+					"frames": 2
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 5,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 1,
+					"down": false
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep short close after give-up",
+		"note": "A short close from a route that failed stands once the route replacing it gave the group up, so nothing continues it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 1,
+					"group": 5
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 5,
+					"frames": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 2,
+					"down": true
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Refetch below serving floor",
+		"note": "A serving copy whose floor lies above every group the reader's range now names was asked for nothing, so its own resolution is empty: the copy replacing it, from a lower boundary, is asked from where the reader placed the range instead.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 3,
+					"range": [0, 6]
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Refetch below shifted boundary",
+		"note": "The same once a failover moves the boundary below a time start the replaced copy placed at a lower group.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [6, 7],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"group": 7,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"group": 1,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Widen across backfill",
+		"note": "A backfill passed a group outside the reader's range, which a widening then owes: the serving route is asked for it, since the backfill will not hand it out again.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [3, 4],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep history group after range change",
+		"note": "A group a history read holds stays owed once its ranges move off it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [3, 4]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Report drops past capped group",
+		"note": "A copy capped at a switch, whose reader reported the drops past the group it handed out, retires the gap between them: returning to its route still reads the group landing there. `a_returning_route_hands_out_a_group_its_capped_copy_retired` in `resume.rs` pins it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 6
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": true
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Revisit disjoint ranges",
+		"note": "Ranges moved off groups 0 and 2 forget them, so ranges holding them again may hand group 2 out a second time: only a range holding a group throughout keeps it once.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [4, 5]
+				},
+				{
+					"kind": "ranges",
+					"reader": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue last group after track end",
+		"note": "The serving copy finished the track at its last group while that group was open, then closed it short and failed: the reader's group reads on from the route replacing it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 1,
+					"down": true
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Resume at zero",
+		"note": "A copy resumed at group 0 is asked from there, its ranges clamped where the reader's window placed them, as any other resume point: the group holding a time start reads on through it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [2, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue on next route",
+		"note": "A group whose route failed continues on the next route once it lands there.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue after cache expiry",
+		"note": "A group the replaced route failed is still continued once its cache let go of it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "expire"
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Deliver after drop",
+		"note": "A group a route gave up and the next route carries is handed out after its drop.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": true
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 1,
+					"slot": 2,
+					"group": 0
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 2
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Outlive replaced copy",
+		"note": "A group read on from the serving copy outlives the replaced copy it was handed out from.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 8,
+					"frames": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 8
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Late group after widening",
+		"note": "A widened cursor owes a group below where a route change resumed, landing late.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 2],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 0
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Clear fully read range",
+		"note": "A read right after a fully read range is replaced by none follows live, not the old range's end.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Exclude buffered group after narrowing",
+		"note": "A read right after the ranges narrow hands out no buffered group they left out.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 0,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [1, 2]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Wait below passed group after widening",
+		"note": "A read right after the ranges widen below a group the copy passed waits for it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [1, 2]
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [0, 1]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Honor reader window over copy start",
+		"note": "A copy places a time start against the groups it holds, which may put it below where the reader's window did: the window decides, so the read hands out no group under it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Resolve from newest copy",
+		"note": "After a failover, ranges replaced resolve from the newest copy to answer them, not from a replaced one whose cache lacks the group they start at.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 2,
+					"range": [2, 3]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Resolve on closed copy",
+		"note": "Ranges replaced once the only route went down resolve on the closed copy, which places them against the groups it holds, so the read hands out no buffered group they leave out.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [1, 2]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Refetch without resume point",
+		"note": "A group the window dropped from a copy with no resume point is asked of its route again once the ranges widen to name it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [3, 4],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Refetch after widening",
+		"note": "Ranges widened below the serving copy's resume point ask its route for the groups they newly cover, as a route change does.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 3
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Lower ordered reader floor",
+		"note": "An ordered reader reads a cached group its local floor kept out once the floor is lowered: the read stays open while the floor keeps it out.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "bounds",
+					"reader": 3,
+					"range": [1, 2]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 3
+				},
+				{
+					"kind": "read",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep bounded group below resume",
+		"note": "A bounded read ends by the window its copies placed, so a group under the resume point that the local floor keeps out stays owed.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 4],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 2,
+					"range": [2, 4]
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "short",
+						"drops": false
+					}
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Give-up leaves earlier gap fresh",
+		"note": "A route's give-up is no arrival, so the gap below it does not age from then: a group landing there later still reaches the backfill asked for it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "giveUp",
+					"identity": 1,
+					"slot": 1,
+					"group": 2
+				},
+				{
+					"kind": "expire"
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "leave",
+					"reader": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Local subscribers preserve forgotten drop",
+		"note": "What a local track's subscribers ask for is no feed floor, so a drop it forgets under that is still accounted and the read ends with the track.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [9, 12],
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 1,
+					"group": 1
+				},
+				{
+					"kind": "expire"
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": true,
+			"local": true
+		}
+	},
+	{
+		"name": "End empty range under floor",
+		"note": "A local floor holds a read open only for a group the cache holds under it, so a range whose groups never arrived ends.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 2],
+						"drops": false
+					}
+				},
+				{
+					"kind": "bounds",
+					"reader": 1,
+					"range": [6, 12]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 11,
+					"frames": 3
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Local first arrival preserves drop",
+		"note": "A forgotten drop reaching a local track's first arrival stays accounted once a lower group lands, so no replaced copy is waited on for it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [10, 12],
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 1
+				},
+				{
+					"kind": "expire"
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				}
+			],
+			"finish": true,
+			"local": true
+		}
+	},
+	{
+		"name": "Restrict wait to reader window",
+		"note": "A replaced copy is waited on only for groups the reader's window names.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 9,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 2,
+					"range": [1, 2]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Freeze cursor at track end",
+		"note": "A read that ends with the track owed the groups its cursor named then, as the Rust model judges it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "end",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 0
+				},
+				{
+					"kind": "advance",
+					"ms": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Widen ordered range across switch",
+		"note": "An ordered read waits for the lower key across a route switch even when the range widens.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 0,
+					"down": true
+				},
+				{
+					"kind": "ranges",
+					"reader": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Fail on shorter replacement",
+		"note": "The failed copy holds fewer frames than the reader already read. Its short close cannot end the group cleanly.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 3,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 2
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 1,
+					"down": true
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "ranges",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Place received start before switch",
+		"note": "A received route places a time start at the newest group it holds at or before it, so the group holding it is handed out before a switch, not placed later at the time's own key.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [1, 2]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Close while switching at time start",
+		"note": "The switch route closes the group as it fails. The reader keeps the time start placed before the switch.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"range": [1, 2],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "close",
+					"identity": 1,
+					"slot": 1,
+					"group": 0,
+					"down": true
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep give-up across expiry",
+		"note": "A route's give-up outlives an expiry, as a Rust route's does, so an ordered read joining after it is not held on the group given up.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "short",
+						"range": [2, 3],
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 1
+				},
+				{
+					"kind": "expire"
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "advance",
+					"ms": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue buffered ordered group",
+		"note": "An ordered read waiting below a group its route then closes short and fails takes that group from the failed copy, still buffered for it, and reads on from the next route.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [0, 5],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "close",
+					"identity": 1,
+					"slot": 1,
+					"down": true
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue after end then short close",
+		"note": "Once the track ended, a group still read that its route closes short and then fails continues from the copy the front serves next, as the Rust front's reader does.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 0,
+					"down": true
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue after short close then end",
+		"note": "The same once a route that closed the group short ends the track and then fails.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 2,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"range": [5, 12],
+						"drops": false
+					}
+				},
+				{
+					"kind": "close",
+					"identity": 1,
+					"slot": 2,
+					"down": false
+				},
+				{
+					"kind": "end",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 2
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Continue fetch across two failures",
+		"note": "A group taken from its copy only after that copy's route failed is continued by a fetch from the serving route, which closes it short and fails too: it reads on from the next route instead of ending at that close.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 1,
+					"range": [3, 8]
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 7,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "down",
+					"identity": 0,
+					"slot": 0
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 2,
+					"down": true
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Keep history group through widening",
+		"note": "A group a history read holds stays owed once its ranges move off it.",
+		"case": {
+			"ops": [
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "join",
+					"reader": 3,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 3,
+					"range": [2, 3]
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 0
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Splice last group after clean end",
+		"note": "A copy that declared the track's end closes the last group short and fails, so its clean end hides the failure: the group waits for the copy the front is splicing in, and reads on from it instead of ending at that close.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 2,
+					"down": true
+				}
+			],
+			"finish": false
+		}
+	}
+]

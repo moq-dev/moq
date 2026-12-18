@@ -824,7 +824,8 @@ async fn locate(
 		let options = moq_net::group::Fetch::default().with_priority(fill.priority());
 		return match track.fetch_group(sequence, options).await {
 			Ok(group) => Ok(Some((sequence, group, None))),
-			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => Ok(None),
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip))
+			| Err(moq_net::Error::Skipped) => Ok(None),
 			Err(err) => Err(err),
 		};
 	}

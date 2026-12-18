@@ -241,6 +241,11 @@ pub struct Config {
 	#[cfg(test)]
 	pub(crate) deterministic_packet_numbers: bool,
 
+	/// How far a packet number may run past the largest the peer acknowledged before the
+	/// connection closes, lowered so tests reach it
+	#[cfg(test)]
+	pub(crate) max_unacked_distance: u64,
+
 	/// Build each connection on the many-path route from the start, rather than moving it there as
 	/// the handshake completes, for the test that checks both send the same
 	#[cfg(test)]
@@ -399,6 +404,8 @@ impl Default for Config {
 			#[cfg(test)]
 			deterministic_packet_numbers: false,
 			#[cfg(test)]
+			max_unacked_distance: crate::packet::MAX_UNACKED_DISTANCE,
+			#[cfg(test)]
 			many_route: false,
 		}
 	}
@@ -433,6 +440,8 @@ impl fmt::Debug for Config {
 			reset_stream_at,
 			#[cfg(test)]
 				deterministic_packet_numbers: _,
+			#[cfg(test)]
+				max_unacked_distance: _,
 			#[cfg(test)]
 				many_route: _,
 		} = self;

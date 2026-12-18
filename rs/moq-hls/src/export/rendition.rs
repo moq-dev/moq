@@ -4295,7 +4295,10 @@ fn is_cache_miss(err: &moq_net::Error) -> bool {
 	matches!(
 		err,
 		moq_net::Error::Stream(
-			moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
+			moq_net::StreamError::NotFound
+				| moq_net::StreamError::Skip
+				| moq_net::StreamError::Old
+				| moq_net::StreamError::Evicted
 		)
 	)
 }

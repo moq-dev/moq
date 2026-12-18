@@ -16,6 +16,7 @@ fn produce_origin() -> moq_net::origin::Producer {
 }
 
 use super::*;
+use crate::fuzz::two_programs;
 
 /// Real 5s H.264 + AAC capture with SCTE-35 time_signal cues on a
 /// CUEI-registered section PID (0x21, stream_type 0x86), the same fixture
@@ -194,110 +195,6 @@ async fn a_clock_step_republishes_under_a_new_identity() {
 			"{step}: the egress switched programs: {generations:?}"
 		);
 	}
-}
-
-/// One payload-only TS packet carrying a complete PSI section (PUSI + pointer_field
-/// 0), padded to 188 with stuffing.
-fn psi_packet(pid: u16, section: &[u8]) -> Vec<u8> {
-	let mut p = vec![0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10, 0x00];
-	p.extend_from_slice(section);
-	p.resize(188, 0xff);
-	p
-}
-
-/// Append the CRC-32/MPEG-2 the PSI parser checks (poly 0x04c11db7, init all-ones,
-/// unreflected, no final xor) over everything written so far.
-fn seal(mut section: Vec<u8>) -> Vec<u8> {
-	let mut crc = 0xffff_ffffu32;
-	for byte in &section {
-		crc ^= u32::from(*byte) << 24;
-		for _ in 0..8 {
-			crc = if crc & 0x8000_0000 != 0 {
-				(crc << 1) ^ 0x04c1_1db7
-			} else {
-				crc << 1
-			};
-		}
-	}
-	section.extend_from_slice(&crc.to_be_bytes());
-	section
-}
-
-/// A PAT listing each `(program_number, pmt_pid)`.
-fn pat(programs: &[(u16, u16)]) -> Vec<u8> {
-	let len = 9 + 4 * programs.len();
-	let mut s = vec![0x00, 0xb0, len as u8, 0x00, 0x01, 0xc1, 0x00, 0x00];
-	for &(program, pmt_pid) in programs {
-		s.extend_from_slice(&program.to_be_bytes());
-		s.extend_from_slice(&[0xe0 | (pmt_pid >> 8) as u8, pmt_pid as u8]);
-	}
-	seal(s)
-}
-
-/// A PMT for `program` declaring a single elementary stream of `stream_type` on `es_pid`.
-fn pmt(program: u16, stream_type: u8, es_pid: u16) -> Vec<u8> {
-	let mut s = vec![0x02, 0xb0, 0x12];
-	s.extend_from_slice(&program.to_be_bytes());
-	s.extend_from_slice(&[0xc1, 0x00, 0x00]);
-	s.extend_from_slice(&[0xe0 | (es_pid >> 8) as u8, es_pid as u8]);
-	s.extend_from_slice(&[0xf0, 0x00]);
-	s.extend_from_slice(&[stream_type, 0xe0 | (es_pid >> 8) as u8, es_pid as u8, 0xf0, 0x00]);
-	seal(s)
-}
-
-/// One TS packet carrying a whole private PES with a PTS, stuffed in its adaptation field
-/// so the PES ends exactly at its declared length.
-fn pes_packet(pid: u16, pts: u64) -> Vec<u8> {
-	let mut pes = vec![0x00, 0x00, 0x01, 0xbd, 0x00, 10, 0x80, 0x80, 0x05];
-	pes.extend_from_slice(&[
-		0x21 | (((pts >> 30) & 0x07) << 1) as u8,
-		(pts >> 22) as u8,
-		0x01 | (((pts >> 15) & 0x7f) << 1) as u8,
-		(pts >> 7) as u8,
-		0x01 | ((pts & 0x7f) << 1) as u8,
-	]);
-	pes.extend_from_slice(&[0xde, 0xad]);
-	let stuffing = 188 - 4 - pes.len();
-	let mut p = vec![
-		0x47,
-		0x40 | (pid >> 8) as u8,
-		pid as u8,
-		0x30,
-		(stuffing - 1) as u8,
-		0x00,
-	];
-	p.resize(4 + stuffing, 0xff);
-	p.extend_from_slice(&pes);
-	p
-}
-
-/// A two-program multiplex, each program carrying one private PES stream (carried
-/// verbatim) and its first PES plus a PCR window on each program's clock:
-/// program 1's on PID 0x101, program 2's on 0x201.
-fn two_programs() -> Bytes {
-	let mut ts = psi_packet(0x0000, &pat(&[(1, 0x0100), (2, 0x0200)]));
-	ts.extend_from_slice(&psi_packet(0x0100, &pmt(1, 0x06, 0x0101)));
-	ts.extend_from_slice(&psi_packet(0x0200, &pmt(2, 0x06, 0x0201)));
-	ts.extend_from_slice(&pes_packet(0x0101, 90_000));
-	ts.extend_from_slice(&pes_packet(0x0201, 90_000));
-	// A clock for each program.
-	for index in 0..=8u64 {
-		let base = index * 22_500;
-		for pid in [0x0101u16, 0x0201] {
-			let mut packet = vec![0x47, (pid >> 8) as u8, pid as u8, 0x20, 183, 0x10];
-			packet.extend_from_slice(&[
-				(base >> 25) as u8,
-				(base >> 17) as u8,
-				(base >> 9) as u8,
-				(base >> 1) as u8,
-				((base & 1) as u8) << 7 | 0x7e,
-				0,
-			]);
-			packet.resize(188, 0xff);
-			ts.extend_from_slice(&packet);
-		}
-	}
-	ts.into()
 }
 
 /// The PAT program number and the stream PIDs the catalog at `path` records, once it is

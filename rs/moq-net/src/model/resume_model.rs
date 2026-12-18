@@ -18,7 +18,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
 use super::origin::{Producer, RouteInfo};
 use crate::{Error, Hop, Hops, Identity, SessionError, StreamError, Timestamp, broadcast, group, origin, track};
@@ -57,7 +57,8 @@ const GIVE_UP: StreamError = StreamError::DeliveryTimeout;
 
 /// The staleness budget of a reader with no range. Only a live join has one: a reader with a
 /// range asks for history and reads all of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Budget {
 	/// Nothing in a case outlives it, so the reader takes every group from the oldest, as
 	/// history.
@@ -66,12 +67,14 @@ enum Budget {
 	Short,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Spec {
 	/// Key order through [`track::Ordered`] rather than arrival order.
 	ordered: bool,
 	budget: Budget,
 	/// The subscription's one group range, or the default.
+	#[serde(skip_serializing_if = "Option::is_none")]
 	range: Option<(u64, u64)>,
 	/// Polls drops from the start, as a publisher forwarding them does.
 	drops: bool,
@@ -84,7 +87,8 @@ impl Spec {
 	}
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Op {
 	/// The route announces itself to the origin.
 	Up {
@@ -101,6 +105,7 @@ enum Op {
 	Write {
 		identity: usize,
 		slot: usize,
+		#[serde(skip_serializing_if = "Option::is_none")]
 		group: Option<u64>,
 		frames: usize,
 	},
@@ -111,6 +116,7 @@ enum Op {
 	Close {
 		identity: usize,
 		slot: usize,
+		#[serde(skip_serializing_if = "Option::is_none")]
 		group: Option<u64>,
 		down: bool,
 	},
@@ -140,11 +146,13 @@ enum Op {
 	/// Replace the subscription's group range.
 	Ranges {
 		reader: usize,
+		#[serde(skip_serializing_if = "Option::is_none")]
 		range: Option<(u64, u64)>,
 	},
 	/// Replace the reader's local group bounds.
 	Bounds {
 		reader: usize,
+		#[serde(skip_serializing_if = "Option::is_none")]
 		range: Option<(u64, u64)>,
 	},
 	/// Poll the reader whether or not it was woken.
@@ -153,11 +161,14 @@ enum Op {
 	},
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Case {
 	ops: Vec<Op>,
 	/// Every live route declares the end once it has caught up.
 	finish: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	local: bool,
 }
 
 fn range() -> impl Strategy<Value = Option<(u64, u64)>> {
@@ -198,7 +209,11 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-	(proptest::collection::vec(op(), 1..64), any::<bool>()).prop_map(|(ops, finish)| Case { ops, finish })
+	(proptest::collection::vec(op(), 1..64), any::<bool>()).prop_map(|(ops, finish)| Case {
+		ops,
+		finish,
+		local: false,
+	})
 }
 
 /// One route's copy of the logical track, as its upstream publishes it.
@@ -208,7 +223,7 @@ struct Copy {
 	serving: kio::clock::sim::JoinHandle<()>,
 	_broadcast: broadcast::Producer,
 	/// Fetches of groups the copy lacks, which the route forwards to the publisher.
-	fills: track::Requests,
+	fills: Option<track::Requests>,
 	/// The cached copies of each group: the live feed's, and any a fetch for its tail filled.
 	groups: BTreeMap<u64, Vec<Part>>,
 	given_up: BTreeSet<u64>,
@@ -437,6 +452,7 @@ fn fail(reader: usize, what: impl std::fmt::Display) -> TestCaseError {
 }
 
 struct Model {
+	local: bool,
 	origin: Producer,
 	consumer: origin::Consumer,
 	identities: [Publisher; IDENTITIES],
@@ -444,7 +460,7 @@ struct Model {
 }
 
 impl Model {
-	fn new() -> Self {
+	fn new(local: bool) -> Self {
 		let origin = origin::Config {
 			node: Some(std::num::NonZeroU64::MIN),
 			update_hold: Duration::ZERO,
@@ -453,6 +469,7 @@ impl Model {
 		let (origin, driver) = Producer::new(origin);
 		kio::clock::sim::spawn(crate::clock::run(driver));
 		Self {
+			local,
 			consumer: origin.consume(),
 			origin,
 			identities: Default::default(),
@@ -625,8 +642,14 @@ impl Model {
 		let requests = self.origin.forward(PATH, route).unwrap();
 		let broadcast = broadcast::Info::new().produce();
 		let track = broadcast.create_track("video", track::Info::timed()).unwrap();
-		// The route's live feed, received from its publisher: its groups land in any order.
-		track.received();
+		// A local publisher waits for future groups. Registering a fill handler would
+		// instead ask the model to restore them before they have been written.
+		let fills = if self.local {
+			None
+		} else {
+			track.received();
+			Some(track.requests())
+		};
 		let upstream = broadcast.consume();
 		let serving = kio::clock::sim::spawn(async move {
 			while let Some(request) = kio::wait(|waiter| requests.poll_requested(waiter)).await {
@@ -634,7 +657,7 @@ impl Model {
 			}
 		});
 		self.identities[identity].routes[slot] = Some(Copy {
-			fills: track.requests(),
+			fills,
 			track,
 			serving,
 			_broadcast: broadcast,
@@ -701,7 +724,8 @@ impl Model {
 			for slot in 0..SLOTS {
 				while let Some(Poll::Ready(Ok(Some(fill)))) = self.identities[identity].routes[slot]
 					.as_ref()
-					.map(|copy| copy.fills.poll_requested_fill(&kio::Waiter::noop()))
+					.and_then(|copy| copy.fills.as_ref())
+					.map(|fills| fills.poll_requested_fill(&kio::Waiter::noop()))
 				{
 					filled = true;
 					let (start, end) = (fill.start().group, fill.end());
@@ -1164,7 +1188,7 @@ impl Model {
 
 fn run(case: &Case) -> Result<(), TestCaseError> {
 	kio::clock::sim::run(async {
-		let mut model = Model::new();
+		let mut model = Model::new(case.local);
 		model.up(0, 0);
 		for op in &case.ops {
 			model.apply(op).await?;
@@ -1187,14 +1211,20 @@ fn readers_match_the_logical_track() {
 		failure_persistence: None,
 		..Default::default()
 	});
-	runner.run(&case(), |case| run(&case)).unwrap();
+	if let Err(error) = runner.run(&case(), |case| run(&case)) {
+		if let TestError::Fail(_, case) = &error {
+			let entry = serde_json::json!({"name": format!("proptest-{seed}"), "case": case});
+			eprintln!("{entry}");
+		}
+		panic!("{error}");
+	}
 }
 
 /// An Up or Down that leaves the winning route serving still delivers a group only a standby route has.
 #[test]
 fn unchanged_routes_keep_groups_owed() {
 	kio::clock::sim::run(async {
-		let mut model = Model::new();
+		let mut model = Model::new(false);
 		model.up(0, 0);
 		let ops = [
 			Op::Up { identity: 0, slot: 2 },
@@ -1229,1133 +1259,40 @@ fn unchanged_routes_keep_groups_owed() {
 	});
 }
 
-/// Failures the sweep found, as it shrank them.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Target {
+	Rust,
+	Js,
+}
+
+#[derive(serde::Deserialize)]
+struct Skip {
+	target: Target,
+	quest: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Regression {
+	name: String,
+	case: Case,
+	#[serde(default)]
+	skip: Vec<Skip>,
+}
+
+/// Replay the histories minimized by both property tests.
 #[test]
 fn regressions() {
-	let spec = |ordered, budget, range, drops| Spec {
-		ordered,
-		budget,
-		range,
-		drops,
-	};
-	let cases = [
-		// An ordered read that returned group 0 as a gap, once its only route gave it up,
-		// never returns it, though a route that comes up later carries it.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(true, Budget::Hour, None, false),
-				},
-				Op::GiveUp {
-					identity: 0,
-					slot: 0,
-					group: 0,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: None,
-					frames: 1,
-				},
-				Op::Down { identity: 0, slot: 0 },
-			],
-			finish: false,
-		},
-		// Draining the replaced copies once the track finishes leaves the serving copy's
-		// budget alone, so a short-budget read ends after its route flaps back.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Short, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(8),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Down { identity: 0, slot: 1 },
-				Op::Advance { ms: 30 },
-			],
-			finish: true,
-		},
-		// A backfill already asked of the route covers a gap only up to its own end, so one
-		// capped below the gap's end leaves the rest to ask for.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(1),
-					frames: 2,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(3),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Down { identity: 0, slot: 2 },
-			],
-			finish: false,
-		},
-		// A range moved under the serving copy's resume point starts at the group holding its
-		// start time, which only a backfill from below that point places, not at a key equal
-		// to the time.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, Some((8, 12)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(8),
-					frames: 3,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(6),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(6),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(8),
-					frames: 3,
-				},
-				Op::Down { identity: 0, slot: 0 },
-				Op::Ranges {
-					reader: 0,
-					range: Some((7, 12)),
-				},
-			],
-			finish: false,
-		},
-		// A group the serving route closes short as it fails reads on from the route that
-		// replaces it, which holds the rest.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(7),
-					frames: 1,
-				},
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Close {
-					identity: 0,
-					slot: 1,
-					group: Some(7),
-					down: true,
-				},
-			],
-			finish: false,
-		},
-		// After a failover, a range moved back resolves from the first copy to answer it,
-		// even a replaced one under a failover cap, so the groups below that cap stay owed.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 2,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(7),
-					frames: 2,
-				},
-				Op::Up { identity: 0, slot: 0 },
-				Op::Down { identity: 0, slot: 1 },
-				Op::Ranges {
-					reader: 2,
-					range: Some((1, 8)),
-				},
-			],
-			finish: false,
-		},
-		// A time start on a received copy that never reports its live edge waits for a group
-		// rather than reading everything, so it stops at its end.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(true, Budget::Hour, Some((2, 3)), false),
-				},
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::End { identity: 0, slot: 0 },
-			],
-			finish: false,
-		},
-		// An ordered reader whose range a finished track already passed ends.
-		Case {
-			ops: vec![Op::Join {
-				reader: 0,
-				spec: spec(true, Budget::Hour, Some((0, 1)), false),
-			}],
-			finish: true,
-		},
-		// An ordered reader ends once the rest of its range was given up.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 2 },
-				Op::Join {
-					reader: 0,
-					spec: spec(true, Budget::Hour, Some((0, 8)), false),
-				},
-				Op::GiveUp {
-					identity: 1,
-					slot: 2,
-					group: 7,
-				},
-			],
-			finish: true,
-		},
-		// A copy replaced before its first group, whose cap empties the range it was asked,
-		// says nothing of where a later reader's time start resolves: the serving copy does.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, Some((1, 2)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: None,
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-		// Local bounds below the subscription's range leave no drops to report.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, Some((11, 12)), true),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Bounds {
-					reader: 0,
-					range: Some((0, 1)),
-				},
-			],
-			finish: false,
-		},
-		// A drop held for a replaced copy is reported once that copy only backs a read.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Short, None, true),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: Some(6),
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-		// A group below the resume point lands late once the route flapped back.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Down { identity: 0, slot: 1 },
-			],
-			finish: false,
-		},
-		// Ranges widened past a route change owe what they newly cover below the resume point.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, Some((4, 10)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(4),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Ranges { reader: 1, range: None },
-				Op::Down { identity: 0, slot: 0 },
-			],
-			finish: false,
-		},
-		// An ordered reader whose ranges narrowed to groups only a standby route's head
-		// fill can complete reads them and ends with the track.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Join {
-					reader: 0,
-					spec: spec(true, Budget::Hour, None, false),
-				},
-				Op::Ranges {
-					reader: 0,
-					range: Some((8, 11)),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(8),
-					frames: 1,
-				},
-			],
-			finish: true,
-		},
-		// Groups in range under the resume point that the local floor keeps out stay owed,
-		// so the read does not end once the copies read everything above them.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(6),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Ranges {
-					reader: 1,
-					range: Some((0, 8)),
-				},
-				Op::Bounds {
-					reader: 1,
-					range: Some((3, 8)),
-				},
-			],
-			finish: false,
-		},
-		// A read parked on a fill wakes once it answers, though the drop poll resolved after
-		// it parked: the track's end with groups the fill gave up ends the read, so groups
-		// landing below the end afterwards are not owed.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 0 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, true),
-				},
-				Op::Write {
-					identity: 1,
-					slot: 0,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::End { identity: 1, slot: 0 },
-			],
-			finish: false,
-		},
-		// The same, once the serving route's fill of a group the reader already holds gives
-		// it up: the read ends with the track.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, true),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(8),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::GiveUp {
-					identity: 0,
-					slot: 1,
-					group: 8,
-				},
-			],
-			finish: true,
-		},
-		Case {
-			ops: vec![
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, true),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::GiveUp {
-					identity: 0,
-					slot: 1,
-					group: 1,
-				},
-			],
-			finish: true,
-		},
-		// A switch's backfill of a group the finished route never had lets the track end.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 1 },
-				Op::Up { identity: 1, slot: 2 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 1,
-					slot: 1,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 1,
-					slot: 2,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Down { identity: 1, slot: 2 },
-				Op::End { identity: 1, slot: 1 },
-			],
-			finish: false,
-		},
-		// A replaced copy that ran out stays out once the track's end bounds it, so local
-		// bounds below the range end the read with the track.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 0 },
-				Op::Join {
-					reader: 3,
-					spec: spec(false, Budget::Hour, Some((3, 4)), false),
-				},
-				Op::Up { identity: 1, slot: 1 },
-				Op::Bounds {
-					reader: 3,
-					range: Some((0, 1)),
-				},
-			],
-			finish: true,
-		},
-		// A backfill's cap cuts short where it resolves a time range's end, which then says
-		// nothing of where the reader's range ends.
-		Case {
-			ops: vec![
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(7),
-					frames: 2,
-				},
-				Op::Join {
-					reader: 2,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Down { identity: 0, slot: 0 },
-				Op::Ranges {
-					reader: 2,
-					range: Some((6, 9)),
-				},
-			],
-			finish: false,
-		},
-		// A route giving up a group it held only a fetched tail of drops it from its live
-		// feed, so an ordered read on that route moves past it.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 0 },
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 1,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Up { identity: 1, slot: 1 },
-				Op::Join {
-					reader: 0,
-					spec: spec(true, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 1,
-					slot: 0,
-					group: Some(5),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 1,
-					slot: 1,
-					group: None,
-					frames: 1,
-				},
-				Op::GiveUp {
-					identity: 1,
-					slot: 1,
-					group: 5,
-				},
-			],
-			finish: false,
-		},
-		// The serving route ends while a replaced copy holds the read open for a group under
-		// its bound: groups in range still in flight on the ended route land, and are read.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, Some((6, 8)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(2),
-					frames: 1,
-				},
-				Op::End { identity: 0, slot: 1 },
-			],
-			finish: false,
-		},
-		// The same for a reader without a range, once the serving copy's first group bounds
-		// the replaced one below the groups still in flight.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(2),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::End { identity: 0, slot: 1 },
-			],
-			finish: false,
-		},
-		// A time start under the serving copy's resume point is placed where it names, not at
-		// the floor that raised it, so the read waits on a group the local floor keeps out.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 2,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(8),
-					frames: 3,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Down { identity: 0, slot: 0 },
-				Op::Bounds {
-					reader: 2,
-					range: Some((8, 9)),
-				},
-				Op::Ranges {
-					reader: 2,
-					range: Some((7, 9)),
-				},
-				Op::Read { reader: 0 },
-			],
-			finish: false,
-		},
-		// Ranges widened under the resume point of a copy whose failover cap cut their end short
-		// start where they name, and keep their own end.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 0 },
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, Some((3, 7)), false),
-				},
-				Op::Up { identity: 1, slot: 1 },
-				Op::Write {
-					identity: 1,
-					slot: 1,
-					group: Some(3),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 1,
-					slot: 1,
-					group: Some(5),
-					frames: 3,
-				},
-				Op::Down { identity: 1, slot: 1 },
-				Op::Ranges {
-					reader: 1,
-					range: Some((1, 7)),
-				},
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-			],
-			finish: false,
-		},
-		// An ordered read of a received route waits for key 0 below group 1, which landed past its
-		// range, rather than passing it: `an_ordered_read_of_a_received_copy_waits_below_a_later_group`
-		// in `track.rs` pins the wait.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 3,
-					spec: spec(true, Budget::Hour, Some((0, 1)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Ranges {
-					reader: 3,
-					range: Some((0, 1)),
-				},
-				Op::Advance { ms: 1 },
-			],
-			finish: false,
-		},
-		// The same once the route fails, with the key below landing on the next route.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 2 },
-				Op::Join {
-					reader: 3,
-					spec: spec(true, Budget::Hour, Some((0, 1)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Down { identity: 0, slot: 2 },
-				Op::Ranges { reader: 3, range: None },
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(0),
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-		// A route given up on under an ordered reader's range, its range then dropped, never
-		// panics its drop cursor.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(9),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Join {
-					reader: 1,
-					spec: spec(true, Budget::Hour, Some((7, 12)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: None,
-					frames: 1,
-				},
-				Op::GiveUp {
-					identity: 0,
-					slot: 2,
-					group: 1,
-				},
-				Op::Ranges { reader: 1, range: None },
-			],
-			finish: false,
-		},
-		// A group the local floor keeps out of where an earlier copy placed a range, below where
-		// the serving copy places it: the read runs without a stall, and stays open for that
-		// group, which every live route held when the range placed, so the oracle owes it.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 2,
-					spec: spec(false, Budget::Hour, Some((8, 9)), false),
-				},
-				Op::Bounds {
-					reader: 2,
-					range: Some((1, 9)),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-			],
-			finish: false,
-		},
-		// A group read past where the serving copy then closes it short cannot end cleanly
-		// there: no route said it ends at the frames read.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(5),
-					frames: 2,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(5),
-					frames: 1,
-				},
-				Op::Down { identity: 0, slot: 0 },
-				Op::Close {
-					identity: 0,
-					slot: 1,
-					group: None,
-					down: false,
-				},
-			],
-			finish: false,
-		},
-		// A short close from a route that failed stands once the route replacing it gave the
-		// group up, so nothing continues it.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 2 },
-				Op::Up { identity: 0, slot: 1 },
-				Op::GiveUp {
-					identity: 0,
-					slot: 1,
-					group: 5,
-				},
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: Some(5),
-					frames: 1,
-				},
-				Op::Close {
-					identity: 0,
-					slot: 2,
-					group: None,
-					down: true,
-				},
-			],
-			finish: false,
-		},
-		// A serving copy whose floor lies above every group the reader's range now names was
-		// asked for nothing, so its own resolution is empty: the copy replacing it, from a lower
-		// boundary, is asked from where the reader placed the range instead.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 3,
-					spec: spec(false, Budget::Hour, Some((0, 1)), false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(8),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: None,
-					frames: 1,
-				},
-				Op::Ranges {
-					reader: 3,
-					range: Some((0, 6)),
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(2),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: None,
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-		// The same once a failover moves the boundary below a time start the replaced copy
-		// placed at a lower group.
-		Case {
-			ops: vec![
-				Op::Up { identity: 1, slot: 2 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, Some((6, 7)), false),
-				},
-				Op::Up { identity: 1, slot: 0 },
-				Op::Write {
-					identity: 1,
-					slot: 2,
-					group: Some(7),
-					frames: 1,
-				},
-				Op::Down { identity: 1, slot: 2 },
-				Op::Up { identity: 1, slot: 2 },
-				Op::Write {
-					identity: 1,
-					slot: 0,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 1,
-					slot: 2,
-					group: Some(1),
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-		// A backfill passed a group outside the reader's range, which a widening then owes: the
-		// serving route is asked for it, since the backfill will not hand it out again.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, Some((3, 4)), false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(1),
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(4),
-					frames: 1,
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: None,
-					frames: 1,
-				},
-				Op::Down { identity: 0, slot: 0 },
-				Op::Ranges { reader: 0, range: None },
-			],
-			finish: false,
-		},
-		// A group a history read holds stays owed once its ranges move off it.
-		Case {
-			ops: vec![
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 2,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(3),
-					frames: 1,
-				},
-				Op::Ranges {
-					reader: 1,
-					range: Some((3, 4)),
-				},
-			],
-			finish: false,
-		},
-		// A copy capped at a switch, whose reader reported the drops past the group it handed out,
-		// retires the gap between them: returning to its route still reads the group landing
-		// there. `a_returning_route_hands_out_a_group_its_capped_copy_retired` in `resume.rs`
-		// pins it.
-		Case {
-			ops: vec![
-				Op::GiveUp {
-					identity: 0,
-					slot: 0,
-					group: 6,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::GiveUp {
-					identity: 0,
-					slot: 0,
-					group: 2,
-				},
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, true),
-				},
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: None,
-					frames: 1,
-				},
-				Op::Down { identity: 0, slot: 1 },
-			],
-			finish: false,
-		},
-		// Ranges moved off groups 0 and 2 forget them, so ranges holding them again may hand
-		// group 2 out a second time: only a range holding a group throughout keeps it once.
-		Case {
-			ops: vec![
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(2),
-					frames: 1,
-				},
-				Op::Join {
-					reader: 1,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Up { identity: 0, slot: 2 },
-				Op::Up { identity: 0, slot: 0 },
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: None,
-					frames: 1,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 2,
-					group: Some(4),
-					frames: 1,
-				},
-				Op::Ranges {
-					reader: 1,
-					range: Some((4, 5)),
-				},
-				Op::Ranges { reader: 1, range: None },
-			],
-			finish: false,
-		},
-		// The serving copy finished the track at its last group while that group was open, then
-		// closed it short and failed: the reader's group reads on from the route replacing it.
-		Case {
-			ops: vec![
-				Op::Up { identity: 0, slot: 1 },
-				Op::Write {
-					identity: 0,
-					slot: 1,
-					group: Some(11),
-					frames: 1,
-				},
-				Op::End { identity: 0, slot: 1 },
-				Op::Join {
-					reader: 0,
-					spec: spec(false, Budget::Hour, None, false),
-				},
-				Op::Close {
-					identity: 0,
-					slot: 1,
-					group: None,
-					down: true,
-				},
-				Op::Write {
-					identity: 0,
-					slot: 0,
-					group: Some(0),
-					frames: 1,
-				},
-			],
-			finish: false,
-		},
-	];
-	for case in cases {
-		if let Err(err) = run(&case) {
-			panic!("{case:?}: {err}");
+	let cases: Vec<Regression> =
+		serde_json::from_str(include_str!("../../../../vectors/resume-model/regressions.json")).unwrap();
+	assert!(!cases.is_empty());
+	for Regression { name, case, skip } in cases {
+		if let Some(skip) = skip.iter().find(|s| matches!(s.target, Target::Rust)) {
+			let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&case)))
+				.is_ok_and(|result| result.is_ok());
+			assert!(!passed, "{name} passed, remove skip for {}", skip.quest);
+		} else if let Err(err) = run(&case) {
+			panic!("{name}: {err}");
 		}
 	}
 }

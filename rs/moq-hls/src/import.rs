@@ -283,6 +283,10 @@ impl Fetcher {
 		// Same origin, so a file URL exactly when the entry is one.
 		let Some(client) = &self.client else {
 			let path = url.to_file_path().map_err(|_| Error::InvalidFileUrl)?;
+			#[cfg(any(test, feature = "_fuzz"))]
+			if !fuzz::readable(&path) {
+				return Err(Error::ResourceRefused);
+			}
 			let mut file = tokio::fs::File::open(&path).await?;
 			let source = match resource.range {
 				Some(range) => {
@@ -1395,9 +1399,13 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 	})
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
 #[cfg(test)]
 mod tests {
 	mod languages;
+	use super::fuzz::fmp4_parts;
 	use super::*;
 	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
@@ -1427,33 +1435,6 @@ mod tests {
 		let cfg = Config::new(Url::from_file_path(&playlist_path).unwrap());
 		let import = Import::new(broadcast, catalog.clone(), cfg).unwrap();
 		(import, catalog)
-	}
-
-	/// The init segment plus `count` media fragments carved out of the fMP4 fixture.
-	fn fmp4_parts(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-		let data = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
-		let mut moofs = Vec::new();
-		let mut position = 0usize;
-		while position + 8 <= data.len() {
-			let size = u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize;
-			if size < 8 || position + size > data.len() {
-				break;
-			}
-			if &data[position + 4..position + 8] == b"moof" {
-				moofs.push(position);
-			}
-			position += size;
-		}
-		// `windows(2)` yields one fragment per adjacent moof pair.
-		assert!(moofs.len() > count, "fixture has too few fragments for {count}");
-
-		let init = data[..moofs[0]].to_vec();
-		let fragments = moofs
-			.windows(2)
-			.take(count)
-			.map(|window| data[window[0]..window[1]].to_vec())
-			.collect();
-		(init, fragments)
 	}
 
 	fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
