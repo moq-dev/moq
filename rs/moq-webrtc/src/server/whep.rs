@@ -170,7 +170,11 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		offer,
 		rate,
 	} = request;
-	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
+	let sdp::Offer {
+		sdp: offer,
+		refused,
+		password,
+	} = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
 
 	let source = resolve(subscriber, broadcast).await?;
 	let codecs = source.catalog_codecs();
@@ -199,6 +203,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let socket =
 		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(subscriber.stats());
 	let mut session = session::Session::egress(rtc, socket, source, raw_packets)?;
+	session.set_peer_password(password);
 	if let Some(limit) = rate {
 		session.pace(limit);
 	}

@@ -57,8 +57,7 @@ Not to be filed:
   maintainer approval and a check of the upstream AI policy.
 
 - **str0m/dimpl:** the DTLS retry budget runs out before ICE picks a
-  path, found in #7379. Not filed while the
-  [WebRTC epic](/quest/0.22.0/webrtc/README.md) vendored str0m. Since
+  path, found in #7379. Not filed while moq-webrtc vendored str0m. Since
   2026-11-16 moq-webrtc [returns to upstream](https://github.com/moq-dev/moq/pull/8963),
   so this and two more become candidates once their quests show the
   public API cannot do it: [DTLS waits for ICE](/quest/m4/webrtc-dtls-after-ice.md),
