@@ -70,11 +70,6 @@ impl Import {
 		self.track.finish_in_place()
 	}
 
-	/// Record the media duration emitted together by the TS importer.
-	pub(crate) fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
-		self.track.burst(duration)
-	}
-
 	/// Close the current group at `end`, or without declaring an end when none is known, so the
 	/// producer doesn't extrapolate one from the gap before the last frame.
 	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {

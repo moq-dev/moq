@@ -6,7 +6,6 @@ import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
-import { Order } from "./order.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
@@ -194,12 +193,6 @@ export class Broadcast {
 
 	/** The network broadcast, the group length it declared, and the registered renditions, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
-
-	/**
-	 * @internal The highest timestamp each rendition has written, which each encoder measures its
-	 * catalog `delay` against. Per broadcast, so a swapped one starts fresh.
-	 */
-	readonly order = new Order();
 
 	// The writable signals backing each Rendition's read-only `track` and `slot`, keyed by name.
 	// A static network track is exposed here while it is open. On-demand gates non-audio tracks

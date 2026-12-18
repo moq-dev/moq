@@ -1,12 +1,9 @@
-import { Duration, type Instant, now, origin } from "@moq/clock";
+import { origin } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { Time } from "@moq/net";
-import { Effect } from "@moq/signals";
-
-// Estimate-only edits publish at most this often.
-const ESTIMATE_INTERVAL = Duration.millis(1000);
+import type { Effect } from "@moq/signals";
 
 /** Serve `catalog` on `track` until `effect` closes; for {@link Broadcast}, which owns the catalog track. */
 export let serveCatalog: (catalog: CatalogProducer, track: Moq.Track.Producer, effect: Effect) => void;
@@ -33,10 +30,8 @@ export class CatalogProducer {
 	#wire: Catalog.Root = Catalog.encode(this.#value);
 	// Each output and the track it writes, whose newest start the next update must pass.
 	#outputs = new Map<Json.Snapshot.Producer<Catalog.Root>, Moq.Track.Producer>();
-	#lastEstimate: Instant | undefined;
-	#pending: Effect | undefined;
 
-	/** Edit the catalog; estimate-only changes publish at most once a second with a trailing update. */
+	/** Edit the catalog, publishing the result if it changed. */
 	mutate(fn: (catalog: Catalog.Root) => void): void {
 		const draft = structuredClone(this.#value);
 		fn(draft);
@@ -53,26 +48,10 @@ export class CatalogProducer {
 				}
 			}
 		}
-		const estimateOnly = Json.deepEqual(structure(this.#wire), structure(value));
 		const changed = !Json.deepEqual(this.#wire, value);
 		this.#value = draft;
 		this.#wire = value;
-		if (!changed || this.#outputs.size === 0) return;
-
-		const at = now();
-		const next = this.#lastEstimate === undefined ? undefined : this.#lastEstimate.saturatingAdd(ESTIMATE_INTERVAL);
-		if (!estimateOnly || next === undefined || at.ge(next)) {
-			this.#publish(estimateOnly || this.#pending !== undefined);
-		} else if (!this.#pending) {
-			this.#pending = new Effect();
-			this.#pending.timer(() => this.#publish(true), next.since(at));
-		}
-	}
-
-	#publish(estimate: boolean): void {
-		this.#pending?.close();
-		this.#pending = undefined;
-		if (estimate) this.#lastEstimate = now();
+		if (!changed) return;
 		// One timestamp past every output's newest start, so each opens its group at the same time.
 		let at = Time.Timestamp.now();
 		for (const track of this.#outputs.values()) at = Json.next(track, at);
@@ -93,32 +72,8 @@ export class CatalogProducer {
 		effect.cleanup(() => {
 			this.#outputs.delete(output);
 			output.finish();
-			if (this.#outputs.size === 0) {
-				this.#pending?.close();
-				this.#pending = undefined;
-				this.#lastEstimate = undefined;
-			}
 		});
 	}
-}
-
-// Strip only the schema's estimate fields, so config edits and arbitrary extension sections remain
-// immediate even when an extension happens to contain a property named jitter or delay.
-function structure(catalog: Catalog.Root): Catalog.Root {
-	const value = structuredClone(catalog);
-	for (const tracks of [
-		value.audio?.renditions,
-		value.video?.renditions,
-		value.text?.renditions,
-		value.json?.tracks,
-		value.binary?.tracks,
-	]) {
-		for (const config of Object.values(tracks ?? {})) {
-			delete config.jitter;
-			delete config.delay;
-		}
-	}
-	return value;
 }
 
 type Advertised = { broadcast?: string; track?: string; jitter?: number; delay?: number };

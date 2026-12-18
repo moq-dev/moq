@@ -213,9 +213,11 @@ impl Import {
 		self.track.report_bitrate(bitrate);
 	}
 
-	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
-	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
-	/// container supplies this since the elementary stream alone carries no decode time.
+	/// Record a frame's reorder delay (`PTS - DTS`) so the track's
+	/// [`estimate`](crate::container::Producer::estimate) `jitter` reflects the B-frame reorder
+	/// depth (the decode buffer a transmuxer/player must hold). The catalog keeps the `jitter` its
+	/// config declares. The container supplies this since the elementary stream alone carries no
+	/// decode time.
 	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
@@ -242,7 +244,7 @@ impl Import {
 	}
 
 	/// Write split frames to the track, resolving the avc3 config from the first
-	/// keyframe's inline SPS and refining the catalog jitter as it goes.
+	/// keyframe's inline SPS.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for mut frame in frames {
 			// A delta between a new record and its keyframe decodes against neither, so it never
@@ -303,7 +305,7 @@ impl Import {
 	}
 
 	/// Publish split frames, resolving the avc3 config from the first keyframe's
-	/// inline SPS and refining the catalog jitter as it goes.
+	/// inline SPS.
 	pub fn decode(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		self.write_frames(frames)
 	}

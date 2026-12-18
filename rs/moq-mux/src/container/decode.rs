@@ -1,15 +1,47 @@
 //! The bench `decode_clock` compiles this file on its own, so it names nothing else in the crate.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
-use kio::clock::Instant;
+use kio::clock::{Instant, Sleep};
 
 /// The largest supported reorder span in 90 kHz ticks.
 pub(crate) const MAX_REORDER: u64 = 2 * 90_000;
 
+/// [`MAX_REORDER`] as a duration: the longest any decode clock holds a frame.
+pub(crate) const MAX_REORDER_SPAN: Duration = Duration::from_nanos(MAX_REORDER * 1_000_000_000 / 90_000);
+
 /// The most frames any supported codec reorders: H.264's and H.265's 16-picture DPB.
 const MAX_REORDER_FRAMES: usize = 16;
+
+/// How long a [`DecodeClock`] holds a frame before its slot is settled, and how early it decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+	/// Until the highest PTS read is `lookahead` ticks past the slot (the catalog `jitter`, or the
+	/// sequence header's depth at its picture period), each frame decoding at least `floor` ticks
+	/// before its slot.
+	Ticks { floor: u64, lookahead: u64 },
+	/// Until more than this many frames held follow the slot in presentation order, for a stream
+	/// that declares no timing: one reordering no more pictures than that presents no frame still
+	/// to come before it. Each frame decodes at least that many of the least step between slots
+	/// before its own, so at a fixed picture rate no frame decodes after it is presented.
+	Pictures(u32),
+}
+
+impl Bound {
+	/// Time a live frame this bound's clock releases from the read that settled it (`latest`): it
+	/// arrives no earlier. A count of pictures holds every frame until later ones are read, so its
+	/// frame counts as read then too: the jitter clock sets the video's lead by that hold rather
+	/// than by when the frame was read, and doesn't judge a frame held past its delay as late.
+	pub(crate) fn release(self, arrived: &mut Instant, read: &mut Instant, latest: Instant) {
+		*arrived = (*arrived).max(latest);
+		if matches!(self, Self::Pictures(_)) {
+			*read = (*read).max(latest);
+		}
+	}
+}
 
 /// Which frames [`DecodeClock::pop`] gives out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,22 +66,26 @@ pub(crate) enum Settle {
 /// when that is more). On a source muxed that way this is its DTS, frame for frame.
 ///
 /// A frame's slot is settled once no frame still to come can be presented before it. A later
-/// frame decodes after this one, and is presented at most the catalog `jitter` after it
-/// decodes, so the slot is settled once the highest PTS read is that far past it. Frames wait
-/// here until then, as long as the reordering spans and well inside the jitter buffer's delay.
-/// Without a `jitter`, the SPS's depth bounds it, and so does how far a frame was presented
-/// below the highest PTS read before it. A frame that still comes in below a settled slot
+/// frame decodes after this one, and is presented at most the `jitter` its publisher declares in
+/// the catalog after it decodes, so the slot is settled once the highest PTS read is that far
+/// past it. Frames wait here until then, as long as the reordering spans and well inside the
+/// jitter buffer's delay.
+/// Without a `jitter`, the SPS's depth at its picture period bounds it, and so does how far a
+/// frame was presented below the highest PTS read before it. With no timing at all, a count of
+/// pictures does ([`Bound::Pictures`]). A frame that still comes in below a settled slot
 /// (reordering deeper than all of those) is nudged one tick past the last DTS, so the clock
 /// stays strictly increasing until the end of the tick range, where only a publisher's bogus
 /// timestamps reach and it holds.
 ///
 /// A source whose PTS stops advancing would hold every frame after it here, so a frame that
-/// has waited longer than its lookahead plus the export's delay is overdue, and settled at
-/// once ([`Self::settle`]): a live source's PTS keeps pace with its arrival, so the frames
-/// held stay within what the source sends in that time, like the jitter buffer's. A burst read
-/// at once never makes a frame overdue, so the frame held longest is also settled once the clock
-/// holds the export's byte budget and more frames than any codec reorders: no frame still to
-/// come can then belong before it, however large one frame is.
+/// has waited longer than its bound allows is overdue, and settled at once ([`Self::overdue`]):
+/// a live source's PTS keeps pace with its arrival, so the frames held stay within what the
+/// source sends in that time, like the jitter buffer's. A live source that goes silent reads
+/// nothing more to judge that by, so a timer does for a clock counting pictures
+/// ([`Self::poll_overdue`]). A burst read at once never makes a frame overdue, so the frame
+/// held longest is also settled once the clock holds the export's byte budget and more frames
+/// than any codec reorders: no frame still to come can then belong before it, however large one
+/// frame is.
 ///
 /// That settling, and a delay that only grows, depend on everything read before, so two
 /// exporters that joined or lost frames at different points can clock the same frame apart.
@@ -73,8 +109,12 @@ pub(crate) struct DecodeClock<T> {
 	reach: u64,
 	/// The reorder delay in effect. It never shrinks: that would step the clock back.
 	delay: u64,
-	/// The last DTS handed out.
-	last: Option<u64>,
+	/// The least step between two slots held at once, the picture period at a fixed rate.
+	step: Option<u64>,
+	/// The last DTS handed out, in signed ticks.
+	last: Option<i128>,
+	/// Fires once the frame held longest is overdue ([`Self::poll_overdue`]).
+	timer: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T> Default for DecodeClock<T> {
@@ -87,7 +127,9 @@ impl<T> Default for DecodeClock<T> {
 			high: None,
 			reach: 0,
 			delay: 0,
+			step: None,
 			last: None,
+			timer: None,
 		}
 	}
 }
@@ -103,6 +145,14 @@ impl<T> DecodeClock<T> {
 		}
 		self.high = Some(self.high.map_or(pts, |high| high.max(pts)));
 		let at = self.slots.partition_point(|&slot| slot <= pts);
+		let below = at
+			.checked_sub(1)
+			.and_then(|below| self.slots.get(below))
+			.map(|&slot| pts - slot);
+		let above = self.slots.get(at).map(|&slot| slot - pts);
+		for step in [below, above].into_iter().flatten().filter(|&step| step > 0) {
+			self.step = Some(self.step.map_or(step, |least| least.min(step)));
+		}
 		self.slots.insert(at, pts);
 		self.bounded = self.bounded.min(at);
 		let cost = bytes + std::mem::size_of::<(T, u64, Instant, usize)>();
@@ -110,25 +160,34 @@ impl<T> DecodeClock<T> {
 		self.held.push_back((item, pts, arrived, cost));
 	}
 
-	/// The next frame and its DTS, once its slot is settled `lookahead` past (the catalog
-	/// `jitter`), or at once as `settle` says. `floor` is the least reorder delay, in ticks.
-	pub(crate) fn pop(&mut self, lookahead: u64, floor: u64, settle: Settle) -> Option<(T, u64)> {
+	/// The next frame and its DTS in signed ticks, once its slot is settled under `bound`, or at
+	/// once as `settle` says. Frames presented within the reorder delay of the timeline's start
+	/// decode before it, keeping their spacing: a clock that counts pictures releases them that
+	/// far apart, so a DTS clamped at zero would judge all but the first late.
+	pub(crate) fn pop(&mut self, bound: Bound, settle: Settle) -> Option<(T, i128)> {
 		let high = self.high?;
-		let lookahead = self.lookahead(lookahead);
-		let front = *self.slots.front()?;
-		let settled = |slot: u64| match settle {
-			Settle::All => true,
-			Settle::Front if slot <= front => true,
-			_ => high >= slot.saturating_add(lookahead),
+		let lookahead = self.lookahead(bound);
+		let floor = match bound {
+			Bound::Ticks { floor, .. } => floor,
+			Bound::Pictures(depth) => u64::from(depth).saturating_mul(self.step.unwrap_or(0)),
 		};
-		if !settled(front) {
+		let front = *self.slots.front()?;
+		let held = self.held.len();
+		// Whether the slot of the given rank among those held is settled.
+		let settled = |rank: usize, slot: u64| match (settle, bound) {
+			(Settle::All, _) => true,
+			(Settle::Front, _) if slot <= front => true,
+			(_, Bound::Ticks { .. }) => high >= slot.saturating_add(lookahead),
+			(_, Bound::Pictures(depth)) => held - rank > depth as usize,
+		};
+		if !settled(0, front) {
 			return None;
 		}
 		// Every settled frame bounds the delay, so one decoding later never steps it back.
-		let mut delay = self.delay.max(floor);
+		let mut delay = self.delay.max(floor.min(MAX_REORDER));
 		let mut bounded = self.bounded;
 		for (&slot, (_, pts, ..)) in self.slots.range(bounded..).zip(self.held.range(bounded..)) {
-			if !settled(slot) {
+			if !settled(bounded, slot) {
 				break;
 			}
 			delay = delay.max(slot.saturating_sub(*pts));
@@ -140,9 +199,9 @@ impl<T> DecodeClock<T> {
 		let slot = self.slots.pop_front()?;
 		let (item, .., cost) = self.held.pop_front()?;
 		self.bytes -= cost;
-		let dts = slot.saturating_sub(self.delay);
+		let dts = i128::from(slot) - i128::from(self.delay);
 		let dts = match self.last {
-			Some(last) if dts <= last => last.saturating_add(1),
+			Some(last) if dts <= last => (last + 1).min(i128::from(u64::MAX)),
 			_ => dts,
 		};
 		self.last = Some(dts);
@@ -150,22 +209,74 @@ impl<T> DecodeClock<T> {
 	}
 
 	/// What [`Self::pop`] settles short of a flush: [`Settle::Front`] once the frame held
-	/// longest is overdue, having waited, by the `latest` arrival read, longer than `lookahead`
-	/// plus the export's `delay`, else [`Settle::Due`]. Once the clock holds `max_bytes` in more
-	/// frames than any codec reorders, [`Settle::All`]: the frame held longest goes out, and the
-	/// delay counts every frame held, as the B-frames already read may be what sets it.
-	pub(crate) fn settle(&self, lookahead: u64, latest: Instant, delay: Duration, max_bytes: usize) -> Settle {
-		let Some((_, _, arrived, _)) = self.held.front() else {
-			return Settle::Due;
-		};
+	/// longest is overdue by the `latest` arrival read ([`Self::overdue`]), else [`Settle::Due`].
+	/// Once the clock holds `max_bytes` in more frames than any codec reorders, [`Settle::All`]:
+	/// the frame held longest goes out, and the delay counts every frame held, as the B-frames
+	/// already read may be what sets it.
+	pub(crate) fn settle(&self, bound: Bound, latest: Instant, delay: Duration, max_bytes: usize) -> Settle {
 		if self.bytes >= max_bytes && self.held.len() > MAX_REORDER_FRAMES {
 			return Settle::All;
 		}
-		let lookahead = Duration::from_nanos(self.lookahead(lookahead) * 1_000_000_000 / 90_000);
-		match latest.saturating_duration_since(*arrived) > lookahead + delay {
+		match self.overdue(bound, delay).is_some_and(|overdue| latest >= overdue) {
 			true => Settle::Front,
 			false => Settle::Due,
 		}
+	}
+
+	/// Ready with the time once the frame held longest under a count of pictures is overdue
+	/// ([`Self::overdue`]), waking `waiter` then otherwise: a live source gone silent reads no
+	/// later arrival to judge it by, so the caller settles it at this time instead. Pending while
+	/// nothing is held. A clock bounded in ticks falls overdue only past the deadline its frame
+	/// was read for, so it keeps the frame until a later read or the stream's end settles it
+	/// rather than expiring it just to be dropped as late.
+	pub(crate) fn poll_overdue(&mut self, bound: Bound, delay: Duration, waiter: &kio::Waiter) -> Poll<Instant> {
+		let overdue = self
+			.overdue(bound, delay)
+			.filter(|_| matches!(bound, Bound::Pictures(_)));
+		let Some(at) = overdue else {
+			self.timer = None;
+			return Poll::Pending;
+		};
+		let timer = self.timer.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(at)));
+		if timer.deadline() != at {
+			timer.as_mut().reset(at);
+		}
+		ready!(waiter.poll_future(timer.as_mut()));
+		Poll::Ready(kio::clock::now())
+	}
+
+	/// The first instant the frame held longest is overdue, having waited longer than `bound`
+	/// allows. One bounded in ticks waits its lookahead plus the export's `delay`. One counting
+	/// pictures waits as long as they take at the least step held, so one settled then counts as
+	/// read when the pictures that settle it would have been, and the jitter clock, which sets
+	/// the video's lead by that hold, sees no lag. Before two slots held at once show that step,
+	/// a frame read alone waits the delay for the next, keeping a first frame inside the
+	/// acquisition that awaits it; at zero delay, where nothing is late, it waits as long as any
+	/// reordering spans, or each picture of a live source would go out alone before the next and
+	/// decode where no B-frame fits.
+	fn overdue(&self, bound: Bound, delay: Duration) -> Option<Instant> {
+		let (_, _, arrived, _) = self.held.front()?;
+		let lookahead = Duration::from_nanos(self.lookahead(bound) * 1_000_000_000 / 90_000);
+		let wait = match bound {
+			Bound::Ticks { .. } => lookahead + delay,
+			Bound::Pictures(_) if self.step.is_some() => lookahead,
+			Bound::Pictures(_) if delay.is_zero() => MAX_REORDER_SPAN,
+			Bound::Pictures(_) => delay,
+		};
+		Some(arrived.saturating_add(wait + Duration::from_nanos(1)))
+	}
+
+	/// Whether `bound` counts pictures and the clock still holds the first frame of its timeline,
+	/// having given out no DTS yet: that frame goes out only once enough pictures follow it, which
+	/// can take longer than the export's delay, so an acquisition waits for it
+	/// ([`crate::jitter::Engine::await_held`]).
+	pub(crate) fn holds_first(&self, bound: Bound) -> bool {
+		matches!(bound, Bound::Pictures(_)) && self.last.is_none() && !self.held.is_empty()
+	}
+
+	/// The frame held longest, the next in decode order.
+	pub(crate) fn front(&self) -> Option<&T> {
+		self.held.front().map(|(item, ..)| item)
 	}
 
 	/// How many frames are held.
@@ -174,8 +285,14 @@ impl<T> DecodeClock<T> {
 		self.held.len()
 	}
 
-	/// How far past a slot the highest PTS must be to settle it, under `lookahead`.
-	fn lookahead(&self, lookahead: u64) -> u64 {
+	/// How far past a slot the highest PTS must be to settle it under `bound`: for
+	/// [`Bound::Pictures`], how long that many pictures take at the least step held, which only
+	/// judges a frame overdue.
+	fn lookahead(&self, bound: Bound) -> u64 {
+		let lookahead = match bound {
+			Bound::Ticks { lookahead, .. } => lookahead,
+			Bound::Pictures(depth) => u64::from(depth).saturating_mul(self.step.unwrap_or(0)),
+		};
 		lookahead.max(self.reach).min(MAX_REORDER)
 	}
 }

@@ -52,15 +52,18 @@ struct State<E: CatalogExt> {
 	/// importer offsets onto it instead.
 	anchored: bool,
 
-	/// Holds estimate-driven publishes to one per [`ESTIMATE_WINDOW`].
-	estimates: Throttle,
+	/// Every media track's join interval, declared once as `sync.interval`.
+	intervals: super::interval::Intervals,
+	/// How many media tracks have joined, so a [`Reserved`](super::Reserved) knows whether any
+	/// joined while it was live.
+	joins: u64,
 
 	/// The last revision [`Producer::fresh_track`] handed out per base name, so a successor never
 	/// reuses a name.
 	revisions: std::collections::HashMap<String, u64>,
 
 	/// What the MSF catalog declares.
-	msf: Msf<E>,
+	msf: Msf,
 }
 
 impl<E: CatalogExt> State<E> {
@@ -76,6 +79,19 @@ impl<E: CatalogExt> State<E> {
 	/// track. The track scan runs last, so releasing each of many reservations stays linear.
 	fn gate_opens(&mut self) -> bool {
 		matches!(self.gate, Gate::Buffering { reservers: 0, .. }) && self.lists_track()
+	}
+
+	/// The initial publish is going out as a buffering gate opens: the media tracks reserved by
+	/// then may be the publisher's whole set, so it carries their join interval once every one has
+	/// its interval (see [`Intervals::open`](super::interval::Intervals::open)). The publisher's own
+	/// `sync.interval` stands.
+	fn settle(&mut self) {
+		let batch = matches!(self.gate, Gate::Buffering { batch: true, .. });
+		if let Some(interval) = self.intervals.open(batch)
+			&& self.catalog.sync.interval.is_none()
+		{
+			self.catalog.sync.interval = Some(interval);
+		}
 	}
 
 	/// Whether the catalog names anything this broadcast can serve, which the initial publish
@@ -105,83 +121,29 @@ impl<E: CatalogExt> State<E> {
 	}
 }
 
-/// How often a rising `jitter` or `delay` estimate may republish the catalog. Each republish makes
-/// every viewer update every media subscription, and an overloaded publisher's estimate rises a
-/// millisecond at a time.
-const ESTIMATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// The window an estimate-driven publish opens (see [`Guard::commit_estimate`]).
-///
-/// No timer: a held estimate goes out on the first observation after the window ends, so the
-/// catalog needs no runtime. If media stops, so does the estimate it would carry.
-#[derive(Default)]
-struct Throttle {
-	/// When the last publish carrying an estimate went out.
-	last: Option<kio::clock::Instant>,
-	/// An estimate is in the catalog but not yet on the wire.
-	pending: bool,
-}
-
-impl Throttle {
-	/// A publish is going out: any held estimate rides it and opens a new window.
-	fn fold(&mut self) {
-		if std::mem::take(&mut self.pending) {
-			self.last = Some(kio::clock::now());
-		}
-	}
-}
-
 /// The MSF catalog's publish state.
 ///
-/// MSF declares only the estimates a publisher hinted, never measured ones: a demand-driven
-/// publisher measures nothing until a viewer subscribes, and an MSF viewer finds its tracks only
-/// through this catalog. MSF-01 §5.3 fixes a declared track's attributes, so each track keeps the
-/// estimates it was first declared with, and the MSF catalog changes only when the track list or a
-/// track's identity does. The hang catalog keeps updating its estimates in place.
-struct Msf<E: CatalogExt> {
+/// MSF-01 §5.3 fixes a declared track's attributes, so each track keeps the estimates (`bitrate`,
+/// `framerate`, `jitter`, `delay`) it was first declared with, and the MSF catalog changes only when
+/// the track list or a track's identity does. The hang catalog carries an explicit edit to them in
+/// place.
+#[derive(Default)]
+struct Msf {
 	/// The whole-multiplex track, whose MSFTS fields do not belong to the Hang catalog.
 	mpeg2ts: Option<moq_msf::Track>,
-	/// The hinted estimates of each listed rendition that measures its own, keyed like
-	/// [`State::owned`]. MSF declares these in place of what the catalog carries.
-	hints: HashMap<(std::any::TypeId, String), Hint<E>>,
 	/// The estimates each MSF track was first declared with, by namespace and name.
 	declared: HashMap<(Option<String>, String), Declared>,
 	/// The last MSF catalog written, so an identical one isn't written again.
 	last: Option<String>,
 }
 
-impl<E: CatalogExt> Default for Msf<E> {
-	fn default() -> Self {
-		Self {
-			mpeg2ts: None,
-			hints: HashMap::new(),
-			declared: HashMap::new(),
-			last: None,
-		}
-	}
-}
-
-/// A rendition's hinted estimates, and how to write them into its config.
-struct Hint<E: CatalogExt> {
-	estimate: super::Estimate,
-	apply: fn(&mut Catalog<E>, &str, super::Estimate),
-}
-
-impl<E: CatalogExt> Msf<E> {
+impl Msf {
 	/// The MSF catalog to write for `catalog`, or `None` when it matches the last one written.
 	///
 	/// Nothing is recorded until [`commit`](Self::commit): a publish that fails before the MSF
 	/// group finishes must leave a retry to write the same catalog again.
-	fn render(&self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<Rendered>> {
-		let mut msf = if self.hints.is_empty() {
-			to_msf(catalog, base)
-		} else {
-			let mut hinted = catalog.clone();
-			for ((_, name), hint) in &self.hints {
-				(hint.apply)(&mut hinted, name, hint.estimate.clone());
-			}
-			to_msf(&hinted, base)
-		};
+	fn render<E: CatalogExt>(&self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<Rendered>> {
+		let mut msf = to_msf(catalog, base);
 		msf.tracks.extend(self.mpeg2ts.iter().cloned());
 		// Rebuilt from the listed tracks, so a removed track's declaration goes with it.
 		let mut declared = HashMap::with_capacity(msf.tracks.len());
@@ -213,17 +175,6 @@ struct Rendered {
 	json: String,
 	/// The declarations it makes, which become [`Msf::declared`] once it is written.
 	declared: HashMap<(Option<String>, String), Declared>,
-}
-
-/// Write `estimate` over the estimates of the `C` config under `name`.
-fn apply_hint<E: CatalogExt, C: super::RenditionConfig<E>>(
-	catalog: &mut Catalog<E>,
-	name: &str,
-	estimate: super::Estimate,
-) {
-	if let Some(config) = C::get_mut(catalog, name) {
-		config.set_estimate(estimate);
-	}
 }
 
 /// The estimated fields an MSF track was first declared with.
@@ -348,6 +299,10 @@ enum Gate {
 		/// The timestamp the last staged change was given (see [`Producer::modify`]), or `None`
 		/// to stamp the initial publish when it goes out.
 		at: Option<moq_net::Timestamp>,
+		/// An explicit outer reservation held the gate: one that reserved no track or several, so
+		/// the tracks present at the opening are the publisher's whole set (see
+		/// [`Intervals::open`](super::interval::Intervals::open)).
+		batch: bool,
 	},
 	/// The initial snapshot went out: every change publishes.
 	Published,
@@ -466,7 +421,7 @@ impl<E: CatalogExt> Tracks<E> {
 	fn emit(
 		&mut self,
 		catalog: &Catalog<E>,
-		msf: &mut Msf<E>,
+		msf: &mut Msf,
 		clock: &crate::Clock,
 		at: Option<moq_net::Timestamp>,
 	) -> crate::Result<()> {
@@ -545,8 +500,6 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// tracks before closing the broadcast under them.
 	broadcast: moq_net::broadcast::Producer,
 
-	/// Every media track's join interval, declared once as `sync.interval`.
-	intervals: super::interval::Intervals,
 	/// The max age of the media tracks minted under this catalog, or `None` for no publisher
 	/// limit. Fixed at construction, so every clone and every [`Reserved`](super::Reserved)
 	/// mints tracks under one policy. See [`Config::with_max_age`].
@@ -554,8 +507,8 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// Connection allocator passthrough tracks claim their peak-hold bitrate on.
 	/// See [`Config::with_bandwidth`].
 	bandwidth: moq_net::bandwidth::Allocator,
-	/// The write order across this catalog's renditions, which each rendition's advertised
-	/// `delay` is measured against.
+	/// The write order across this catalog's renditions, which each media track's measured
+	/// [`Estimate::delay`](super::Estimate::delay) is read against.
 	order: super::estimate::Order,
 	/// What each media track minted under this catalog has written. See [`stats`](Self::stats).
 	pub(crate) sent: Arc<crate::stats::Registry<crate::stats::Sent>>,
@@ -572,7 +525,6 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			current: self.current.clone(),
 			reader: self.reader.clone(),
 			failed: self.failed.clone(),
-			intervals: self.intervals.clone(),
 			max_age: self.max_age,
 			bandwidth: self.bandwidth.clone(),
 			order: self.order.clone(),
@@ -664,7 +616,7 @@ impl<E: CatalogExt> Config<E> {
 		self
 	}
 
-	/// Claim each media track's peak-hold catalog bitrate on `bandwidth`.
+	/// Claim each media track's locally measured peak bitrate on `bandwidth`.
 	///
 	/// A passthrough import has no configured ceiling, so it reserves the
 	/// measured maximum instead: taken on the first 1 s window, raised when a
@@ -747,13 +699,13 @@ impl<E: CatalogExt> Producer<E> {
 				failed: failed.clone(),
 				clock,
 				anchored,
-				estimates: Throttle::default(),
+				intervals: Default::default(),
+				joins: 0,
 				revisions: Default::default(),
 				msf: Msf::default(),
 			})),
 			reader,
 			failed,
-			intervals: Default::default(),
 			max_age: config.max_age,
 			bandwidth: config.bandwidth,
 			order: Default::default(),
@@ -802,6 +754,7 @@ impl<E: CatalogExt> Producer<E> {
 		f(&mut guard);
 		let state = &guard.state;
 		let before = (state.clock.clone(), state.anchored, state.gate);
+		let opening = state.intervals.opening();
 		guard.hold = Some(kio::hold());
 		guard
 			.publish()
@@ -816,6 +769,10 @@ impl<E: CatalogExt> Producer<E> {
 			.inspect_err(|_| {
 				guard.restore();
 				let state = &mut *guard.state;
+				if matches!(before.2, Gate::Buffering { .. }) && matches!(state.gate, Gate::Published) {
+					// The gate opened on a publish that failed, so its declaration never reached the wire.
+					state.intervals.reclose(opening);
+				}
 				(state.clock, state.anchored, state.gate) = before;
 			})
 	}
@@ -919,8 +876,9 @@ impl<E: CatalogExt> Producer<E> {
 		state.clock.clone()
 	}
 
-	/// The clock as it stands, without fixing it: for readers that follow it on every use.
-	pub(super) fn current_clock(&self) -> crate::Clock {
+	/// The clock as it stands, without fixing it.
+	#[cfg(test)]
+	fn current_clock(&self) -> crate::Clock {
 		take(&self.current).clock.clone()
 	}
 
@@ -1118,6 +1076,11 @@ impl<E: CatalogExt> Producer<E> {
 		Ok(())
 	}
 
+	/// How many media tracks have joined so far.
+	pub(super) fn joins(&self) -> u64 {
+		take(&self.current).joins
+	}
+
 	/// Register a live [`Reserved`](super::Reserved) handle.
 	pub(super) fn add_reserver(&self) {
 		let mut state = take(&self.current);
@@ -1127,7 +1090,9 @@ impl<E: CatalogExt> Producer<E> {
 					reservers: 1,
 					pending: false,
 					at: None,
-				}
+					batch: false,
+				};
+				state.intervals.hold();
 			}
 			Gate::Buffering { reservers, .. } => *reservers += 1,
 			// Only the initial publish waits for reservations.
@@ -1137,11 +1102,21 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Drop a [`Reserved`](super::Reserved) handle, flushing the initial snapshot if that was the
 	/// last thing gating it and the catalog names a track.
-	pub(super) fn release_reserver(&mut self) {
+	/// A `batch` reservation is an explicit outer one, which marks the track set the gate opens
+	/// on as the publisher's whole set, if it held anything back: a reservation still outstanding
+	/// or a change staged. One released before anything was reserved under it bounds nothing.
+	pub(super) fn release_reserver(&mut self, batch: bool) {
 		{
 			let mut state = take(&self.current);
-			if let Gate::Buffering { reservers, .. } = &mut state.gate {
+			if let Gate::Buffering {
+				reservers,
+				pending,
+				batch: batched,
+				..
+			} = &mut state.gate
+			{
 				*reservers = reservers.saturating_sub(1);
+				*batched |= batch && (*reservers > 0 || *pending);
 			}
 		}
 		self.flush_if_ready();
@@ -1161,10 +1136,10 @@ impl<E: CatalogExt> Producer<E> {
 		if !state.gate_opens() {
 			return;
 		}
+		state.settle();
 		state.gate = Gate::Published;
 		// A snapshot on the wire is a mapping a reader may have copied.
 		state.anchored = true;
-		state.estimates.fold();
 		// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
 		let state = &mut *state;
 		// A catalog closed before its initial publish has nothing left to publish to.
@@ -1292,7 +1267,12 @@ impl<E: CatalogExt> Producer<E> {
 	/// because it writes groups by hand instead of using a [`container::Producer`](crate::container::Producer).
 	pub(crate) fn join(&self, interval: Option<std::time::Duration>) -> super::interval::Member {
 		let catalog = self.clone();
-		self.intervals.join(
+		let intervals = {
+			let mut state = take(&self.current);
+			state.joins += 1;
+			state.intervals.clone()
+		};
+		intervals.join(
 			interval,
 			Box::new(move |interval| {
 				let mut catalog = catalog.clone();
@@ -1314,7 +1294,7 @@ impl<E: CatalogExt> Producer<E> {
 	/// The join interval declared from the media tracks, once every one had its own.
 	#[cfg(test)]
 	pub(crate) fn declared_interval(&self) -> Option<std::time::Duration> {
-		self.intervals.declared()
+		take(&self.current).intervals.declared()
 	}
 
 	/// Publish `track` as a latest-value JSON track, advertising it in the catalog.
@@ -1328,8 +1308,8 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// `config` is a [`json::Config`](crate::json::Config) for the `json` section, or an
 	/// application's own entry embedding a [`JsonConfig`](hang::catalog::JsonConfig) (see
-	/// [`IntoRendition`](super::IntoRendition)). The producer sets its `mode` and fills an absent
-	/// `bitrate` from what it writes. With
+	/// [`IntoRendition`](super::IntoRendition)). The producer sets its `mode`, and publishes the
+	/// rest as declared. With
 	/// [`deltas`](crate::json::Config::deltas), create `track` with a
 	/// [`refresh`](moq_net::track::Info::refresh) ratio and drive
 	/// [`Snapshot::poll_refresh`](crate::json::Snapshot::poll_refresh), so joiners get a fresh group.
@@ -1399,8 +1379,6 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// Finish publishing to this catalog.
-	///
-	/// An estimate rise still held by the once-a-second limit is not published: media has ended.
 	///
 	/// A failure is final: both catalog tracks are dropped, so their readers end, and every later
 	/// call reports it.
@@ -1672,53 +1650,15 @@ impl<E: CatalogExt> Guard<'_, E> {
 			if !self.state.gate_opens() {
 				return Ok(());
 			}
+			self.state.settle();
 		}
 		self.state.gate = Gate::Published;
 		// A snapshot on the wire is a mapping a reader may have copied.
 		self.state.anchored = true;
 
-		// Folded only once it is on the wire, so a failed emit leaves the estimate held.
 		let state = &mut *self.state;
 		let tracks = state.outputs.open_mut()?;
-		tracks.emit(&state.catalog, &mut state.msf, &state.clock, at)?;
-		self.state.estimates.fold();
-		Ok(())
-	}
-
-	/// Publish an estimate-driven edit, at most once per [`ESTIMATE_WINDOW`] when `throttle` is set.
-	///
-	/// The first estimate publishes at once. Later ones inside the window stay in the catalog and go
-	/// out with the first call after the window ends, which an unchanged estimate makes too, or with
-	/// any [`commit`](Self::commit) before then. Without `throttle` it publishes at once, still
-	/// opening a window.
-	pub(super) fn commit_estimate(mut self, throttle: bool) -> crate::Result<()> {
-		if std::mem::take(&mut self.updated) {
-			self.state.estimates.pending = true;
-		}
-		let estimates = &self.state.estimates;
-		if !estimates.pending {
-			return Ok(());
-		}
-		let now = kio::clock::now();
-		if throttle
-			&& estimates
-				.last
-				.is_some_and(|last| now < last.saturating_add(ESTIMATE_WINDOW))
-		{
-			return Ok(());
-		}
-		self.updated = true;
-		self.publish()
-	}
-
-	/// Declare `estimate` in MSF for the rendition holding `name` in `C`'s section, in place of
-	/// whatever it measures. It goes out with the next publish.
-	pub(super) fn hint<C: super::RenditionConfig<E>>(&mut self, name: &str, estimate: super::Estimate) {
-		let hint = Hint {
-			estimate,
-			apply: apply_hint::<E, C>,
-		};
-		self.state.msf.hints.insert(owner_key::<C>(name), hint);
+		tracks.emit(&state.catalog, &mut state.msf, &state.clock, at)
 	}
 
 	/// Mark the rendition holding `name` in `C`'s section as listed, so it counts toward the
@@ -1740,7 +1680,6 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// name is not: nothing would ever reserve it again.
 	pub(super) fn release<C: super::RenditionConfig<E>>(&mut self, name: &str, present: bool) {
 		self.state.owned.remove(&owner_key::<C>(name));
-		self.state.msf.hints.remove(&owner_key::<C>(name));
 
 		if present {
 			// Not saved for an unwind to restore: the name is already free, so an entry put back
@@ -3212,6 +3151,281 @@ mod test {
 		);
 	}
 
+	/// A media track reserved under `catalog` with `interval` as its hint: video0 or audio0.
+	fn hinted<R: super::super::RenditionConfig<()>>(
+		broadcast: &mut moq_net::broadcast::Producer,
+		catalog: &Producer,
+		interval: Option<std::time::Duration>,
+		config: R,
+	) -> crate::container::Producer<crate::catalog::hang::Wire, R> {
+		let video = std::any::TypeId::of::<R>() == std::any::TypeId::of::<VideoConfig>();
+		let (name, priority, kind) = match video {
+			true => ("video0", hang::catalog::PRIORITY.video, crate::container::Kind::Video),
+			false => ("audio0", hang::catalog::PRIORITY.audio, crate::container::Kind::Audio),
+		};
+		let net = broadcast.create_track(name, catalog.track_info(priority)).unwrap();
+		catalog
+			.reserve()
+			.with_interval(interval)
+			.track(net, crate::catalog::hang::Wire::legacy(kind), config)
+			.unwrap()
+	}
+
+	fn opus_config() -> AudioConfig {
+		AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2)
+	}
+
+	fn vp8() -> VideoConfig {
+		VideoConfig::new(hang::catalog::VideoCodec::VP8)
+	}
+
+	/// Write `secs` of media to both tracks: audio a group every 20ms, video a group every 2s, with
+	/// frame sizes and spacing varying as a live encoder's do.
+	fn play<A: crate::container::Container, V: crate::container::Container>(
+		audio: &mut crate::container::Producer<A, AudioConfig>,
+		video: &mut crate::container::Producer<V, VideoConfig>,
+		secs: u64,
+	) where
+		crate::Error: From<A::Error> + From<V::Error>,
+	{
+		let frame = |ms: u64, size: usize, keyframe| crate::container::Frame {
+			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
+			decode: None,
+			duration: None,
+			payload: Bytes::from(vec![0u8; size]),
+			keyframe,
+		};
+		for tick in 0..secs * 50 {
+			let ms = tick * 20;
+			audio.write(frame(ms, 100 + (tick as usize % 7) * 40, true)).unwrap();
+			// A stalled encoder now and then: a frame late and twice as large.
+			if tick % 2 == 0 && tick % 37 != 1 {
+				video
+					.write(frame(ms, 2_000 + (tick as usize % 11) * 900, tick % 100 == 0))
+					.unwrap();
+			}
+		}
+	}
+
+	/// Hinted audio and video reserved together declare the larger hint in the very first catalog,
+	/// and media written afterwards, however its rate and spacing vary, republishes nothing.
+	#[test]
+	fn a_batched_hinted_set_declares_in_the_first_catalog() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(sent(&catalog), None, "the gate holds the catalog");
+		drop(gate);
+
+		assert_eq!(sent(&catalog), Some(0));
+		let first = wire(&catalog);
+		assert_eq!(first.sync.interval, Some(std::time::Duration::from_secs(2)));
+		play(&mut audio, &mut video, 5);
+		assert_eq!(sent(&catalog), Some(0), "writes republished the catalog");
+		assert_eq!(msf_sent(&catalog), Some(0), "writes republished MSF");
+		assert_eq!(wire(&catalog), first);
+		let video = &first.video.renditions["video0"];
+		let audio = &first.audio.renditions["audio0"];
+		assert_eq!(
+			(video.bitrate, video.framerate, video.jitter, video.delay),
+			(None, None, None, None)
+		);
+		assert_eq!((audio.bitrate, audio.jitter, audio.delay), (None, None, None));
+	}
+
+	/// Tracks added one at a time open the gate on the first alone, so its short hint must not lock
+	/// the interval ahead of a longer one added next: it waits for a window as before.
+	#[test]
+	fn sequential_reservations_do_not_lock_the_first_hint() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		assert_eq!(sent(&catalog), Some(0), "the audio alone opened the gate");
+		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			None,
+			"nothing has measured a window yet"
+		);
+
+		play(&mut audio, &mut video, 3);
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			Some(std::time::Duration::from_secs(2)),
+			"not the audio's 100ms"
+		);
+	}
+
+	/// A short track that writes a whole window while a longer one is still reserved declares
+	/// nothing: the gate opening declares the largest of the batch.
+	#[test]
+	fn a_window_written_behind_the_gate_waits_for_the_batch() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		for tick in 0..100 {
+			audio
+				.write(crate::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(tick * 20).unwrap(),
+					decode: None,
+					duration: None,
+					payload: Bytes::from_static(b"opus"),
+					keyframe: true,
+				})
+				.unwrap();
+		}
+		assert_eq!(catalog.declared_interval(), None, "the gate holds the declaration");
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		drop(gate);
+
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// An initial publish refused at the gate opening forgets the interval it declared, so the
+	/// corrected publish declares it again.
+	#[test]
+	fn a_refused_opening_declares_again() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let reservation = catalog.reserve();
+		let _audio = catalog.join(Some(std::time::Duration::from_millis(100)));
+		let _video = catalog.join(Some(std::time::Duration::from_secs(2)));
+		drop(reservation);
+		assert_eq!(sent(&catalog), None, "nothing staged, so the gate stays closed");
+
+		let result = catalog.mutate(
+			|catalog| {
+				catalog.video.renditions.insert("main".to_string(), vp8());
+				catalog.audio.renditions.insert("main".to_string(), opus_config());
+			},
+			catalog.next_timestamp(),
+		);
+		assert!(result.is_err(), "a cross-kind duplicate ID is refused");
+		assert_eq!(catalog.snapshot().sync.interval, None);
+		assert_eq!(catalog.declared_interval(), None, "the refused opening still declared");
+
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.insert("video".to_string(), vp8());
+					catalog.audio.renditions.insert("audio".to_string(), opus_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+		assert_eq!(catalog.declared_interval(), Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// A lone hinted track behind an explicit outer reservation is the publisher's whole set, so
+	/// its hint goes out in the first catalog.
+	#[test]
+	fn a_lone_hinted_track_behind_an_outer_reservation_declares_at_once() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(sent(&catalog), None, "the gate holds the catalog");
+		drop(gate);
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, Some(std::time::Duration::from_secs(2)));
+	}
+
+	/// An outer reservation released before anything reserved under it bounds no batch: the
+	/// lone track reserved after it may be the first of several.
+	#[test]
+	fn an_empty_outer_reservation_bounds_nothing() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		drop(catalog.reserve());
+		let _video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(wire(&catalog).sync.interval, None, "waits for a window");
+	}
+
+	/// Clones of an outer reservation released before any track joined bound nothing either, even
+	/// one released while another was still live: sequential 100 ms audio then 2 s video still wait
+	/// for a window rather than locking the audio's hint.
+	#[test]
+	fn released_clones_of_an_empty_reservation_bound_nothing() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		drop(gate.clone());
+		drop(gate);
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		assert_eq!(sent(&catalog), Some(0), "the audio alone opened the gate");
+		assert_eq!(
+			wire(&catalog).sync.interval,
+			None,
+			"the audio may be the first of several"
+		);
+		let mut video = hinted(&mut broadcast, &catalog, Some(std::time::Duration::from_secs(2)), vp8());
+		play(&mut audio, &mut video, 3);
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			Some(std::time::Duration::from_secs(2)),
+			"not the audio's 100ms"
+		);
+	}
+
+	/// A batch with an unhinted track probes it before declaring, then declares the largest.
+	#[test]
+	fn a_batch_with_an_unhinted_track_probes_it_first() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let gate = catalog.reserve();
+		let mut audio = hinted(
+			&mut broadcast,
+			&catalog,
+			Some(std::time::Duration::from_millis(100)),
+			opus_config(),
+		);
+		let mut video = hinted(&mut broadcast, &catalog, None, vp8());
+		drop(gate);
+		assert_eq!(wire(&catalog).sync.interval, None, "the video has not been probed");
+
+		play(&mut audio, &mut video, 5);
+		assert_eq!(
+			catalog.snapshot().sync.interval,
+			Some(std::time::Duration::from_secs(2))
+		);
+		assert_eq!(sent(&catalog), Some(1), "one republish, for the interval");
+	}
+
 	/// Without a hint, the interval is measured over a second or a group, whichever is longer,
 	/// then declared and never changed.
 	#[tokio::test(start_paused = true)]
@@ -4592,27 +4806,6 @@ mod test {
 		assert_eq!(video.max_obj_sap_starting_type, None);
 	}
 
-	/// A catalog with live video renditions named `names`, each already set.
-	fn estimating(names: &[&str]) -> (moq_net::broadcast::Producer, Producer, Vec<super::super::VideoTrack>) {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let reserved = catalog.reserve();
-		let renditions = names
-			.iter()
-			.map(|name| {
-				let mut rendition = reserved.init::<VideoConfig>(*name).unwrap();
-				rendition.set(VideoConfig::new(hang::catalog::VideoCodec::VP8)).unwrap();
-				rendition
-			})
-			.collect();
-		drop(reserved);
-		(broadcast, catalog, renditions)
-	}
-
-	fn jitter(ms: u64) -> super::super::Estimate {
-		super::super::Estimate::default().with_jitter(std::time::Duration::from_millis(ms))
-	}
-
 	/// How many catalogs have gone out on the wire.
 	/// How many hang catalogs went out before the newest, or `None` before the first.
 	fn sent<E: CatalogExt>(catalog: &Producer<E>) -> Option<u64> {
@@ -4628,255 +4821,6 @@ mod test {
 			Poll::Ready(Ok(Some(catalog))) => catalog.value,
 			_ => panic!("a published catalog"),
 		}
-	}
-
-	fn wire_jitter(catalog: &Producer, name: &str) -> Option<std::time::Duration> {
-		wire(catalog).video.renditions[name].jitter
-	}
-
-	/// Two renditions with two B-frames plus audio, written in lockstep in decode order, one frame
-	/// each per 20 ms and a group per frame, each reading handed to its rendition after every write.
-	/// The tracks in `late` start measuring at the third frame, as after a late join or a
-	/// discontinuity; the audio may be `offset` behind. Returns each delay on the wire.
-	async fn lockstep_on_the_wire(late: &[usize], offset: u64) -> Vec<Option<std::time::Duration>> {
-		let names = ["hevc", "avc", "audio"];
-		let (_broadcast, catalog, mut renditions) = estimating(&names);
-		let order = super::super::estimate::Order::default();
-		let mut estimators: Vec<_> = (0..3)
-			.map(|_| super::super::Estimator::with_order(order.clone()))
-			.collect();
-		let decode_order = [0u64, 60, 20, 40].into_iter().chain((1..50u64).flat_map(|gop| {
-			let base = gop * 60;
-			[base + 60, base + 20, base + 40]
-		}));
-		for (tick, pts) in decode_order.enumerate() {
-			let audio = (tick as u64 * 20).saturating_sub(offset);
-			for (i, pts) in [pts, pts, audio].into_iter().enumerate() {
-				if tick < 2 && late.contains(&i) {
-					continue;
-				}
-				estimators[i].write(moq_net::Timestamp::from_micros(pts * 1_000).unwrap(), 1_000);
-				estimators[i].cut(None);
-				renditions[i].estimate(estimators[i].reading()).unwrap();
-			}
-			tokio::time::advance(std::time::Duration::from_millis(20)).await;
-		}
-		names
-			.iter()
-			.map(|name| wire(&catalog).video.renditions[*name].delay)
-			.collect()
-	}
-
-	/// A track that starts measuring on a B-frame, or on audio trailing one, never publishes the
-	/// reorder as `delay`, which the catalog could then never lower. A constant offset still does.
-	///
-	/// Regression, from [moq-dev/moq#7689](https://github.com/moq-dev/moq/pull/7689): the least
-	/// trail over everything written so far started at the reorder, went out, and stuck.
-	#[tokio::test(start_paused = true)]
-	async fn a_late_start_publishes_no_reorder_delay() {
-		assert_eq!(lockstep_on_the_wire(&[], 0).await, [None, None, None]);
-		assert_eq!(lockstep_on_the_wire(&[0, 2], 0).await, [None, None, None]);
-		let ms = std::time::Duration::from_millis;
-		assert_eq!(lockstep_on_the_wire(&[0, 2], 200).await, [None, None, Some(ms(200))]);
-	}
-
-	/// A rising estimate publishes at once, then coalesces until an observation after the window,
-	/// which carries the latest value. Regression: every rise republished the catalog.
-	#[tokio::test(start_paused = true)]
-	async fn estimate_rises_publish_at_the_leading_edge_and_coalesce() {
-		let (_broadcast, catalog, mut renditions) = estimating(&["v"]);
-		let v = &mut renditions[0];
-		let initial = sent(&catalog);
-
-		v.estimate(jitter(1)).unwrap();
-		let leading = sent(&catalog);
-		assert_ne!(leading, initial, "the first rise publishes at once");
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(1)));
-
-		for ms in 2..=17 {
-			tokio::time::advance(std::time::Duration::from_millis(50)).await;
-			v.estimate(jitter(ms)).unwrap();
-		}
-		assert_eq!(sent(&catalog), leading, "rises inside the window are held");
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].jitter,
-			Some(std::time::Duration::from_millis(17)),
-			"the held value is already in the catalog"
-		);
-
-		// No timer: the window ending publishes nothing until the next observation.
-		tokio::time::advance(std::time::Duration::from_millis(200)).await;
-		assert_eq!(sent(&catalog), leading);
-		v.estimate(jitter(17)).unwrap();
-		let trailing = sent(&catalog);
-		assert_ne!(trailing, leading, "an unchanged observation releases the held rise");
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(17)));
-
-		// Nothing is held, so later observations publish nothing.
-		tokio::time::advance(std::time::Duration::from_secs(2)).await;
-		v.estimate(jitter(17)).unwrap();
-		assert_eq!(sent(&catalog), trailing);
-
-		// A rise a window after the trailing publish is a new leading edge.
-		v.estimate(jitter(18)).unwrap();
-		assert_ne!(sent(&catalog), trailing);
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(18)));
-	}
-
-	/// A structural edit never waits, carries the held estimate, and opens a new window.
-	#[tokio::test(start_paused = true)]
-	async fn structural_edit_folds_a_held_estimate() {
-		let (_broadcast, mut catalog, mut renditions) = estimating(&["v"]);
-		let v = &mut renditions[0];
-		v.estimate(jitter(1)).unwrap();
-		tokio::time::advance(std::time::Duration::from_millis(100)).await;
-		v.estimate(jitter(2)).unwrap();
-		let held = sent(&catalog);
-
-		catalog
-			.mutate(
-				|catalog| {
-					catalog.video.display = Some(hang::catalog::Display {
-						width: 1280,
-						height: 720,
-					})
-				},
-				catalog.next_timestamp(),
-			)
-			.unwrap();
-		let folded = sent(&catalog);
-		assert_ne!(folded, held, "a structural edit publishes at once");
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(2)));
-
-		// The fold opened a window: the next rise inside it is held, and nothing is left to flush.
-		tokio::time::advance(std::time::Duration::from_millis(950)).await;
-		v.estimate(jitter(3)).unwrap();
-		assert_eq!(sent(&catalog), folded);
-		tokio::time::advance(std::time::Duration::from_millis(50)).await;
-		v.estimate(jitter(3)).unwrap();
-		assert_ne!(sent(&catalog), folded);
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(3)));
-	}
-
-	/// The window is the catalog's, so a delay rise on one track waits behind a jitter rise on
-	/// another, and any track's next observation releases it.
-	#[tokio::test(start_paused = true)]
-	async fn estimate_window_is_shared_across_renditions() {
-		let (_broadcast, catalog, mut renditions) = estimating(&["a", "b"]);
-		let [a, b] = renditions.as_mut_slice() else {
-			unreachable!()
-		};
-		a.estimate(jitter(1)).unwrap();
-		let leading = sent(&catalog);
-		b.estimate(super::super::Estimate::default().with_delay(std::time::Duration::from_millis(7)))
-			.unwrap();
-		assert_eq!(sent(&catalog), leading);
-
-		tokio::time::advance(std::time::Duration::from_secs(1)).await;
-		a.estimate(jitter(1)).unwrap();
-		assert_ne!(sent(&catalog), leading);
-		let snapshot = wire(&catalog);
-		assert_eq!(
-			snapshot.video.renditions["b"].delay,
-			Some(std::time::Duration::from_millis(7))
-		);
-	}
-
-	/// Bitrate and framerate are already measured per second, so a new value never waits, but it
-	/// still opens a window for the jitter it carries.
-	#[tokio::test(start_paused = true)]
-	async fn a_bitrate_estimate_publishes_immediately() {
-		let (_broadcast, catalog, mut renditions) = estimating(&["v"]);
-		let v = &mut renditions[0];
-		v.estimate(jitter(1).with_bitrate(1_000_000)).unwrap();
-		let first = sent(&catalog);
-		v.estimate(jitter(2).with_bitrate(1_000_000)).unwrap();
-		assert_eq!(sent(&catalog), first, "the bitrate publish opened a window");
-
-		tokio::time::advance(std::time::Duration::from_millis(10)).await;
-		v.estimate(jitter(3).with_bitrate(2_000_000)).unwrap();
-		assert_ne!(sent(&catalog), first);
-		let snapshot = wire(&catalog);
-		assert_eq!(snapshot.video.renditions["v"].bitrate, Some(2_000_000));
-		assert_eq!(
-			snapshot.video.renditions["v"].jitter,
-			Some(std::time::Duration::from_millis(3))
-		);
-	}
-
-	/// A rise while the initial catalog is reserved is held by the gate, goes out with the first
-	/// snapshot, and that snapshot opens the window.
-	#[tokio::test(start_paused = true)]
-	async fn estimate_rise_waits_for_the_reservation_gate() {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let reserved = catalog.reserve();
-		let mut v = reserved.init::<VideoConfig>("v").unwrap();
-		v.set(VideoConfig::new(hang::catalog::VideoCodec::VP8)).unwrap();
-		v.estimate(jitter(1)).unwrap();
-		assert_eq!(sent(&catalog), None, "the gate withholds the rise");
-
-		drop(reserved);
-		assert_eq!(sent(&catalog), Some(0));
-		assert_eq!(wire_jitter(&catalog, "v"), Some(std::time::Duration::from_millis(1)));
-		v.estimate(jitter(2)).unwrap();
-		assert_eq!(sent(&catalog), Some(0), "the gated publish opened a window");
-	}
-
-	fn delay(ms: u64) -> super::super::Reading {
-		super::super::Reading {
-			estimate: super::super::Estimate::default().with_delay(std::time::Duration::from_millis(ms)),
-			period: Some(std::time::Duration::from_millis(10)),
-			interval: None,
-		}
-	}
-
-	/// A measured delay creeping a millisecond at a time republishes once per frame duration it
-	/// crosses, carrying the value measured then. Regression: every rise republished, once a second.
-	#[tokio::test(start_paused = true)]
-	async fn a_creeping_delay_republishes_once_per_frame() {
-		let (_broadcast, catalog, mut renditions) = estimating(&["v"]);
-		let v = &mut renditions[0];
-		let initial = sent(&catalog).unwrap();
-
-		let mut published = Vec::new();
-		for ms in 1..=35 {
-			// Past the once-a-second window, so only the frame step holds a rise back.
-			tokio::time::advance(std::time::Duration::from_secs(2)).await;
-			let before = sent(&catalog);
-			v.estimate(delay(ms)).unwrap();
-			if sent(&catalog) != before {
-				published.push(wire(&catalog).video.renditions["v"].delay.unwrap().as_millis());
-			}
-		}
-		assert_eq!(published, [10, 20, 30]);
-		assert_eq!(sent(&catalog), Some(initial + 3));
-		assert_eq!(
-			catalog.snapshot().video.renditions["v"].delay,
-			Some(std::time::Duration::from_millis(30)),
-			"a rise short of a frame is not even staged"
-		);
-	}
-
-	/// A known framerate sets the step, whatever shorter advance the timestamps show.
-	#[tokio::test(start_paused = true)]
-	async fn a_framerate_sets_the_delay_step() {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let reserved = catalog.reserve();
-		let mut v = reserved.init::<VideoConfig>("v").unwrap();
-		let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
-		config.framerate = Some(25.0);
-		v.set(config).unwrap();
-		drop(reserved);
-
-		v.estimate(delay(39)).unwrap();
-		assert_eq!(wire(&catalog).video.renditions["v"].delay, None);
-		v.estimate(delay(40)).unwrap();
-		assert_eq!(
-			wire(&catalog).video.renditions["v"].delay,
-			Some(std::time::Duration::from_millis(40))
-		);
 	}
 
 	/// How many MSF catalogs have gone out on the wire.
@@ -4928,38 +4872,10 @@ mod test {
 		assert_eq!(msf_sent(&catalog), Some(0));
 	}
 
-	/// A demand-driven track measures nothing until a viewer subscribes, which an MSF viewer can do
-	/// only once MSF lists it. So an unhinted track declares MSF at once without estimates, and they
-	/// stay absent once hang measures them. Regression: MSF waited for the estimates.
+	/// MSF declares the estimates a track declared, and keeps those it first declared when an
+	/// explicit edit changes one in hang.
 	#[tokio::test(start_paused = true)]
-	async fn an_unhinted_track_declares_msf_at_once() {
-		let (_broadcast, catalog, mut renditions) = estimating(&["v"]);
-		let v = &mut renditions[0];
-		assert_eq!(msf_sent(&catalog), Some(0), "no media has been written");
-		let track = &msf_wire(&catalog).tracks[0];
-		assert_eq!((track.bitrate, track.framerate), (None, None));
-		assert_eq!((track.jitter, track.delay), (None, None));
-
-		// 25 fps in 2 s groups.
-		let mut estimator = super::super::Estimator::new();
-		for i in 0..=150u64 {
-			let ts = moq_net::Timestamp::from_micros(i * 40_000).unwrap();
-			if i % 50 == 0 {
-				estimator.cut(Some(ts));
-			}
-			estimator.write(ts, 1_000);
-			v.estimate(estimator.reading()).unwrap();
-		}
-		let hang = &wire(&catalog).video.renditions["v"];
-		assert!(hang.bitrate.is_some());
-		assert_eq!(hang.framerate, Some(25.0));
-		assert_eq!(msf_sent(&catalog), Some(0), "measurements leave MSF alone");
-	}
-
-	/// MSF declares the estimates a track hinted, and keeps those it first declared when a hint
-	/// changes. A field left unhinted stays absent whatever hang measures.
-	#[tokio::test(start_paused = true)]
-	async fn a_hinted_track_carries_its_hints() {
+	async fn msf_keeps_a_tracks_first_declared_estimates() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -4973,10 +4889,8 @@ mod test {
 		let track = &msf_wire(&catalog).tracks[0];
 		assert_eq!((track.bitrate, track.framerate), (Some(1_000_000), Some(30.0)));
 
-		v.estimate(delay(40)).unwrap();
 		v.supply_bitrate(2_000_000).unwrap();
 		let hang = &wire(&catalog).video.renditions["v"];
-		assert_eq!(hang.delay, Some(std::time::Duration::from_millis(40)));
 		assert_eq!(hang.bitrate, Some(2_000_000));
 		assert_eq!(msf_sent(&catalog), Some(0));
 		let track = &msf_wire(&catalog).tracks[0];

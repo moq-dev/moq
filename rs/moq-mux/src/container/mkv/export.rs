@@ -13,7 +13,7 @@ use crate::catalog::Stream;
 use crate::container::ExportSource;
 use crate::container::Frame;
 use crate::container::consumer::Event;
-use crate::container::decode::{DecodeClock, Settle};
+use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::mkv::Error;
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
@@ -88,12 +88,14 @@ struct MkvTrack {
 	declared: Option<crate::container::declared::DeclaredClock<crate::jitter::Arrival<Frame>>>,
 	config: Option<VideoConfig>,
 	restart: u64,
-	reorder: Option<(u64, u64)>,
+	/// How the inferred clock bounds the reordering, read once the codec config is known.
+	reorder: Option<Bound>,
 	source: ExportSource,
 	pending: Option<crate::jitter::Arrival<Frame>>,
 	// When the source was subscribed: nothing it delivers reached the export before then.
 	subscribed: kio::clock::Instant,
-	// The latest arrival read from the source, which settles the frames held for their DTS.
+	// The latest arrival read from the source, or the time the decode clock's timer found the
+	// frame held longest overdue, which settles the frames held for their DTS.
 	latest: kio::clock::Instant,
 	read: Read,
 	/// The catalog rendition the track reads: the one the header declared it for, or a spare
@@ -243,8 +245,9 @@ impl MkvTrack {
 			}
 		}
 		let Some(config) = &self.config else { return Ok(()) };
-		let (floor, lookahead) = *self.reorder.get_or_insert_with(|| {
-			let declared = self.source.description().and_then(|description| match config.codec {
+		let bound = *self.reorder.get_or_insert_with(|| {
+			let description = self.source.description();
+			let declared = description.and_then(|description| match config.codec {
 				VideoCodec::H264(_) => {
 					crate::codec::h264::sps_reorder(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
 				}
@@ -253,31 +256,28 @@ impl MkvTrack {
 				),
 				_ => None,
 			});
-			let (floor, lookahead) = declared.map_or((0, 0), |reorder| reorder.timing(config.framerate));
-			let limit = crate::container::decode::MAX_REORDER;
-			let lookahead = lookahead
-				.max(
-					config
-						.jitter
-						.map_or(0, |jitter| (jitter.as_nanos() * 90_000 / 1_000_000_000) as u64),
-				)
-				.min(limit);
-			(floor.min(limit), lookahead)
+			let fields = description
+				.filter(|_| matches!(config.codec, VideoCodec::H264(_)))
+				.and_then(|description| {
+					crate::codec::h264::sps_interlaced(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+				})
+				.unwrap_or(false);
+			crate::codec::video::Reorder::bound(declared, fields, crate::codec::video::CatalogTiming::new(config))
 		});
 		loop {
 			let settle = match flush {
 				true => Settle::All,
 				false => self
 					.clock
-					.settle(lookahead, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
+					.settle(bound, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
 			};
-			let Some((mut arrival, dts)) = self.clock.pop(lookahead, floor, settle) else {
+			let Some((mut arrival, dts)) = self.clock.pop(bound, settle) else {
 				break;
 			};
 			if !self.finished() && !flush {
-				arrival.arrived = arrival.arrived.max(self.latest);
+				bound.release(&mut arrival.arrived, &mut arrival.read, self.latest);
 			}
-			arrival.decode = moq_net::Timestamp::from_scale(dts, 90_000)?.try_into()?;
+			arrival.decode = crate::jitter::Decode::from_ticks(dts);
 			jitter.push(name.to_owned(), arrival)?;
 		}
 		Ok(())
@@ -551,6 +551,8 @@ impl<S: Stream> Export<S> {
 	fn fill(&mut self, waiter: &kio::Waiter) -> Result<()> {
 		let mut lost = Vec::new();
 		for (name, track) in &mut self.tracks {
+			// The source has nothing more to read right now, rather than more held back for room.
+			let mut silent = false;
 			loop {
 				if self.header_emitted && self.jitter.full(name, waiter) {
 					let _ = track.source.poll_received(waiter);
@@ -587,7 +589,10 @@ impl<S: Stream> Export<S> {
 							track.read = Read::Finished;
 							break;
 						}
-						Poll::Pending => break,
+						Poll::Pending => {
+							silent = true;
+							break;
+						}
 					};
 					track.latest = track.latest.max(arrived);
 					let geometry_ready = track.kind == TrackKind::Audio
@@ -647,6 +652,13 @@ impl<S: Stream> Export<S> {
 			if track.finished() {
 				track.release(name, &mut self.jitter, true)?;
 			}
+			// A silent source reads no later arrival to settle what its clock holds, so its timer does.
+			if let Some(bound) = track.reorder.filter(|_| silent) {
+				while let Poll::Ready(now) = track.clock.poll_overdue(bound, self.jitter.delay(), waiter) {
+					track.latest = track.latest.max(now);
+					track.release(name, &mut self.jitter, false)?;
+				}
+			}
 		}
 		let mut continued = false;
 		for (name, err) in lost {
@@ -657,7 +669,25 @@ impl<S: Stream> Export<S> {
 		if self.settle_spares()? || continued {
 			return self.fill(waiter);
 		}
+		self.await_held();
 		Ok(())
+	}
+
+	/// The clock is acquired only once video whose decode clock counts pictures has released the
+	/// first frame it holds, waiting up to [`MAX_REORDER_SPAN`], as that hold can outlast two
+	/// delays ([`crate::jitter::Engine::await_held`]). Set after what was read reached the clocks,
+	/// before the jitter buffer is polled.
+	fn await_held(&mut self) {
+		let held = (self.tracks.iter())
+			.filter(|(_, track)| {
+				track.kind == TrackKind::Video
+					&& track.read == Read::Live
+					&& track.declared.is_none()
+					&& track.reorder.is_some_and(|bound| track.clock.holds_first(bound))
+			})
+			.map(|(name, _)| name.clone())
+			.collect();
+		self.jitter.await_held(held, MAX_REORDER_SPAN);
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Self::fill`] ended.

@@ -1068,6 +1068,93 @@ mod publish {
 		.await
 	}
 
+	/// The driver holds the catalog from [`publish_capture`] until its probe registers the
+	/// rendition, so the lone hinted video opens it with its join interval declared at once, before
+	/// any frame is captured, rather than waiting a window it won't fill without a viewer.
+	#[tokio::test(start_paused = true)]
+	async fn a_capture_declares_its_join_interval_in_the_first_catalog() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let (_probed, probe) = camera();
+			let source = Streams::new([probe]);
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+			let snapshot = catalog.snapshot();
+			assert_eq!(snapshot.video.renditions.len(), 1);
+			assert!(
+				snapshot.sync.interval.is_some(),
+				"the join interval waits for no window"
+			);
+			run.abort();
+		})
+		.await;
+	}
+
+	/// Cancelling the driver while its probe waits on a camera nobody grants releases the catalog it
+	/// held: a viewer's first catalog lists the audio published meanwhile, and no video.
+	#[tokio::test(start_paused = true)]
+	async fn cancelling_a_stalled_probe_releases_the_catalog_to_concurrent_audio() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let source = Streams::new([]);
+			let opens = source.opens.clone();
+			let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			until(|| opens.load(Ordering::SeqCst) == 1).await;
+
+			// Audio joins while the probe stalls.
+			let reserved = catalog.reserve().with_interval(Duration::from_millis(20));
+			let track = broadcast
+				.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let _audio = reserved
+				.audio(
+					track,
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+				)
+				.unwrap();
+			drop(reserved);
+
+			let first = tokio::task::spawn_local(async move {
+				let mut catalogs =
+					moq_mux::catalog::Consumer::<()>::new(&consumer, moq_mux::catalog::CatalogFormat::Hang)
+						.await
+						.unwrap();
+				catalogs.next().await.unwrap().expect("a catalog").value
+			});
+			for _ in 0..100 {
+				tokio::task::yield_now().await;
+			}
+			assert!(!first.is_finished(), "the stalled probe withholds the catalog");
+
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+			let first = first.await.unwrap();
+			assert_eq!(
+				first.audio.renditions.keys().collect::<Vec<_>>(),
+				["audio"],
+				"the first catalog lists the audio"
+			);
+			assert!(first.video.renditions.is_empty(), "and no video: {:?}", first.video);
+		})
+		.await;
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {

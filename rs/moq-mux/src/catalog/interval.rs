@@ -4,10 +4,14 @@
 //! Each video and audio track a catalog mints joins as a [`Member`], carrying its hint (the GOP an
 //! encoder or ingest knows it writes) or, without one, the longest group its
 //! [`Estimator`](super::Estimator) measured over its first window of a second or a group, whichever
-//! is longer. Nothing is declared before some track has written a whole window, so the tracks a
-//! publisher adds one at a time are all present, and then only once every member present has its
-//! interval: the catalog declares the largest, unless the publisher already set `sync.interval`
-//! itself. The interval is the grid an HLS or DASH export numbers
+//! is longer. Nothing is declared while a reservation gate still buffers the initial catalog, since
+//! a reserved track may yet join, nor until the track set is known to be complete: either the gate
+//! opened on a batch, several media tracks at once or an explicit outer reservation (see
+//! [`Intervals::open`]), or some track has written a whole window, so the tracks a publisher adds
+//! one at a time are all present. Then, once every
+//! member present has its interval, the catalog declares the largest, unless the publisher already
+//! set `sync.interval` itself. A track set whose members are all hinted declares in the initial
+//! catalog. The interval is the grid an HLS or DASH export numbers
 //! segments on, so it is never changed once declared: a track that later reports a longer group
 //! overruns it, which the export tolerates, and a warning says so.
 
@@ -30,19 +34,43 @@ struct State {
 	/// Some track has written a whole window or finished, so the publisher has had time to add
 	/// its tracks.
 	measured: bool,
+	/// A reservation gate opened on a whole track set, a batch or several tracks: all a failed
+	/// opening [undoes](Intervals::reclose), not a window measured as it published.
+	opened: bool,
 	/// The longest interval of a member that left, which the declaration still covers.
 	departed: Option<Duration>,
-	/// The interval declared, once declared.
-	declared: Option<Duration>,
+	phase: Phase,
 	/// A member's longer group was already warned about, so the warning does not repeat.
 	warned: bool,
 }
 
+/// Where the declaration stands.
+#[derive(Clone, Copy, Default)]
+enum Phase {
+	/// Declared once [ready](State::ready).
+	#[default]
+	Open,
+	/// A reservation gate buffers the initial catalog, so a reserved track may still join: what
+	/// the members report accumulates, and the gate opening declares (see [`Intervals::open`]).
+	Held,
+	/// Declared, and never changed.
+	Declared(Duration),
+}
+
+/// The declaration's state before a gate [opened](Intervals::open), which a failed opening
+/// [restores](Intervals::reclose).
+#[derive(Clone, Copy)]
+pub(crate) struct Opening {
+	phase: Phase,
+	opened: bool,
+}
+
 impl State {
-	/// The interval to declare now, if this is the moment: nothing is declared yet, some track has
-	/// written a whole window, and every present member has its interval.
+	/// The interval to declare now, if this is the moment: nothing is declared yet, no gate holds
+	/// it, the track set is complete ([measured](Self::measured) or [opened](Self::opened)), and
+	/// every present member has its interval.
 	fn ready(&mut self) -> Option<Duration> {
-		if self.declared.is_some() || !self.measured {
+		if !matches!(self.phase, Phase::Open) || !(self.measured || self.opened) {
 			return None;
 		}
 		let present = self
@@ -53,13 +81,13 @@ impl State {
 		if interval.is_zero() {
 			return None;
 		}
-		self.declared = Some(interval);
+		self.phase = Phase::Declared(interval);
 		Some(interval)
 	}
 
 	/// Warn once that a member's group overran the declared interval.
 	fn check(&mut self, interval: Duration) {
-		if let Some(declared) = self.declared
+		if let Phase::Declared(declared) = self.phase
 			&& interval > declared
 			&& !self.warned
 		{
@@ -98,10 +126,63 @@ impl Intervals {
 		}
 	}
 
+	/// A reservation gate started buffering the initial catalog: hold the declaration until it
+	/// [opens](Self::open), since a reserved track may still join.
+	pub fn hold(&self) {
+		let mut state = self.lock();
+		if matches!(state.phase, Phase::Open) {
+			state.phase = Phase::Held;
+		}
+	}
+
+	/// A reservation gate opened, making the initial catalog publish: the members present then are
+	/// the publisher's track set if it was a `batch` (an explicit outer reservation held the gate)
+	/// or holds several tracks, so the interval to declare in that catalog, once every one of them
+	/// has its interval, from a hint or a window it wrote while the gate held. A lone member
+	/// reserved on its own could be the first of tracks added one at a time, such as a short audio
+	/// GOP ahead of a longer video one, so without a window of its own it still waits for one.
+	///
+	/// The caller writes the result into the catalog it is about to publish: unlike a [`Declare`],
+	/// this runs under the catalog's lock. If that publish fails and the gate goes back to
+	/// buffering, [`reclose`](Self::reclose) undoes this.
+	pub fn open(&self, batch: bool) -> Option<Duration> {
+		let mut state = self.lock();
+		if matches!(state.phase, Phase::Held) {
+			state.phase = Phase::Open;
+		}
+		if batch || state.members.len() >= 2 {
+			state.opened = true;
+		}
+		state.ready()
+	}
+
+	/// The declaration's state now, for [`reclose`](Self::reclose) to restore should the gate
+	/// opening after it fail.
+	pub fn opening(&self) -> Opening {
+		let state = self.lock();
+		Opening {
+			phase: state.phase,
+			opened: state.opened,
+		}
+	}
+
+	/// The publish that [opened](Self::open) the gate failed and the gate buffers again: put the
+	/// declaration back as it was `before`, forgetting what the opening declared, which never
+	/// reached the wire, and that it settled the track set. A window a track measured meanwhile
+	/// stands: its member reports it only once.
+	pub fn reclose(&self, before: Opening) {
+		let mut state = self.lock();
+		state.phase = before.phase;
+		state.opened = before.opened;
+	}
+
 	/// The interval declared, once every member had one.
 	#[cfg(test)]
 	pub fn declared(&self) -> Option<Duration> {
-		self.lock().declared
+		match self.lock().phase {
+			Phase::Declared(interval) => Some(interval),
+			Phase::Open | Phase::Held => None,
+		}
 	}
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -197,97 +278,4 @@ impl Drop for Member {
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-
-	fn secs(secs: f64) -> Duration {
-		Duration::from_secs_f64(secs)
-	}
-
-	fn recorder() -> (Arc<Mutex<Vec<Duration>>>, impl Fn() -> Declare) {
-		let declared = Arc::new(Mutex::new(Vec::new()));
-		let make = {
-			let declared = declared.clone();
-			move || -> Declare {
-				let declared = declared.clone();
-				Box::new(move |interval| declared.lock().unwrap().push(interval))
-			}
-		};
-		(declared, make)
-	}
-
-	#[test]
-	fn nothing_is_declared_before_a_window_closes() {
-		let (declared, declare) = recorder();
-		let intervals = Intervals::default();
-		let mut audio = intervals.join(Some(secs(0.1)), declare());
-		let video = intervals.join(Some(secs(3.0)), declare());
-		assert!(
-			declared.lock().unwrap().is_empty(),
-			"the tracks have written nothing yet"
-		);
-		audio.report(Some(secs(0.02)));
-		assert_eq!(
-			*declared.lock().unwrap(),
-			[secs(3.0)],
-			"the largest hint, not the first"
-		);
-		drop(video);
-		assert_eq!(intervals.declared(), Some(secs(3.0)), "fixed once declared");
-	}
-
-	#[test]
-	fn an_unmeasured_member_holds_the_declaration_back() {
-		let (declared, declare) = recorder();
-		let intervals = Intervals::default();
-		let mut audio = intervals.join(None, declare());
-		let mut video = intervals.join(None, declare());
-		audio.report(Some(secs(0.02)));
-		assert!(declared.lock().unwrap().is_empty(), "the video is still measuring");
-		video.report(Some(secs(2.0)));
-		assert_eq!(*declared.lock().unwrap(), [secs(2.0)]);
-		video.report(Some(secs(3.0)));
-		assert_eq!(*declared.lock().unwrap(), [secs(2.0)], "fixed once declared");
-	}
-
-	#[test]
-	fn a_member_dropped_while_measuring_releases_the_declaration() {
-		let (declared, declare) = recorder();
-		let intervals = Intervals::default();
-		let mut audio = intervals.join(None, declare());
-		let video = intervals.join(None, declare());
-		audio.report(Some(secs(1.0)));
-		drop(video);
-		assert_eq!(*declared.lock().unwrap(), [secs(1.0)]);
-	}
-
-	/// A publication shorter than a window still declares: each finished track counts what it
-	/// saw, or its hint.
-	#[test]
-	fn a_short_publication_declares_at_its_end() {
-		let (declared, declare) = recorder();
-		let intervals = Intervals::default();
-		let mut video = intervals.join(Some(secs(2.0)), declare());
-		let mut audio = intervals.join(None, declare());
-		video.finish(Some(secs(0.5)));
-		drop(video);
-		assert!(declared.lock().unwrap().is_empty(), "the audio is still measuring");
-		audio.finish(Some(secs(0.1)));
-		drop(audio);
-		assert_eq!(
-			*declared.lock().unwrap(),
-			[secs(2.0)],
-			"the hint, though the video left first"
-		);
-	}
-
-	#[test]
-	fn a_hint_is_never_replaced_by_a_measurement() {
-		let (_, declare) = recorder();
-		let intervals = Intervals::default();
-		let mut video = intervals.join(Some(secs(2.0)), declare());
-		video.report(Some(secs(1.0)));
-		video.report(Some(secs(3.0)));
-		assert_eq!(video.interval(), Some(secs(2.0)));
-	}
-}
+mod test;

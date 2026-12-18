@@ -120,7 +120,7 @@ struct Run {
 
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
 /// [`Muxer`] it builds reads, so a segment URL names the same bytes on every edge, whenever the
-/// edge built the rendition. The publisher's live estimates never reach the bytes.
+/// edge built the rendition. Fields a publisher edits in place never reach the bytes.
 #[allow(
 	clippy::large_enum_variant,
 	reason = "one per rendition, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
@@ -404,7 +404,7 @@ fn normalize_video(config: &VideoConfig) -> VideoConfig {
 	config.label = None;
 	config.enabled = true;
 	config.preference = 0;
-	// Publishers estimate it and republish once it settles. Nothing muxed reads it.
+	// A publisher may edit it in place. Nothing muxed reads it.
 	config.framerate = None;
 	config
 }
@@ -519,9 +519,19 @@ struct At {
 	media: moq_net::Timestamp,
 }
 
+/// What a rendition is advertised at, from its catalog config.
+#[derive(Clone, Copy)]
+enum Price {
+	/// The catalog's bitrate: its encoder's ceiling, which nothing measured raises.
+	Declared(u64),
+	/// No bitrate declared: video at what its coded size typically costs, if known, else the kind's
+	/// default, and never below the peak segment rate served (see [`Rendition::bandwidth`]).
+	Estimated(Option<u64>),
+}
+
 /// Catalog hints that can change without replacing the media or its window.
 pub(super) struct Metadata {
-	bitrate: Option<u64>,
+	price: Price,
 	framerate: Option<f64>,
 	enabled: bool,
 	lang: Option<String>,
@@ -531,7 +541,7 @@ pub(super) struct Metadata {
 impl From<&AudioConfig> for Metadata {
 	fn from(config: &AudioConfig) -> Self {
 		Self {
-			bitrate: config.bitrate,
+			price: config.bitrate.map_or(Price::Estimated(None), Price::Declared),
 			framerate: None,
 			enabled: config.enabled,
 			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
@@ -543,7 +553,13 @@ impl From<&AudioConfig> for Metadata {
 impl From<&VideoConfig> for Metadata {
 	fn from(config: &VideoConfig) -> Self {
 		Self {
-			bitrate: config.bitrate,
+			// A sized rendition that declares no bitrate, such as a transcoder's copy of its
+			// source, is advertised at what a typical encoder caps its size at, so it still ranks
+			// above smaller rungs that declare theirs.
+			price: match config.bitrate {
+				Some(bitrate) => Price::Declared(bitrate),
+				None => Price::Estimated(config.expected_bitrate()),
+			},
 			framerate: config.framerate,
 			enabled: config.enabled,
 			lang: None,
@@ -585,6 +601,9 @@ pub struct Rendition {
 	target_duration: u64,
 	/// Segments listed past the target duration, counted to rate-limit their warning.
 	overruns: AtomicU64,
+	/// The peak rate, in bits per second, of the whole segments this edge served, which floors an
+	/// undeclared [`bandwidth`](Self::bandwidth); zero before any.
+	served: AtomicU64,
 	/// Payload group lookups made for indexing, apart from delivery to clients.
 	pub(super) probes: AtomicU64,
 	/// The catalog's `sync.clock`: the wall anchor segment times map through. Absent when the
@@ -760,7 +779,7 @@ impl kio::Task for Idle {
 impl Rendition {
 	/// Whether `config` describes the same media this rendition is already serving, i.e. whether
 	/// it decodes and muxes identically from the same track. Fields the publisher revises
-	/// without touching the media (its bitrate, jitter, and framerate estimates, a label) are
+	/// without touching the media (its bitrate, jitter, framerate, a label) are
 	/// ignored here, and the bitrate and framerate are picked up by [`refresh`](Self::refresh)
 	/// instead.
 	pub(crate) fn matches_video(&self, config: &VideoConfig) -> bool {
@@ -817,17 +836,36 @@ impl Rendition {
 	}
 
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
-	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
+	/// and the DASH `bandwidth`: the catalog's bitrate, else for video what its coded size typically
+	/// costs ([`VideoConfig::expected_bitrate`]), else a per-kind default. An undeclared one never
+	/// advertises less than the peak segment rate this edge served, as HLS defines `BANDWIDTH`, so a
+	/// source sending more than its size's typical cost isn't offered to a player that can't carry it.
 	pub fn bandwidth(&self) -> u64 {
-		self.metadata().bitrate.unwrap_or(default_bandwidth(self.kind))
+		let price = self.metadata().price;
+		match price {
+			Price::Declared(bitrate) => bitrate,
+			Price::Estimated(estimate) => {
+				let served = self.served.load(Ordering::Relaxed);
+				estimate.unwrap_or(default_bandwidth(self.kind)).max(served)
+			}
+		}
+	}
+
+	/// Count a whole segment this edge served: `bytes` of media presenting for `duration`. It is
+	/// measured over at least the segment length, so a segment a break cut short can't spike the
+	/// peak, which only ever rises.
+	fn serve(&self, bytes: usize, duration: Duration) {
+		let nanos = duration.max(self.segment).as_nanos().max(1);
+		let rate = u64::try_from(bytes as u128 * 8 * 1_000_000_000 / nanos).unwrap_or(u64::MAX);
+		self.served.fetch_max(rate, Ordering::Relaxed);
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
 	///
-	/// The publisher's estimator republishes the catalog whenever its measured bitrate moves, so
-	/// this is the common update by far: rebuilding the rendition for it would reset the playlist
-	/// window, the cached init segment, and `EXT-X-MEDIA-SEQUENCE` several times a minute. A
-	/// disable keeps all three too, so a rendition that re-enables resumes where it was.
+	/// A publisher may edit a rendition's bitrate, framerate, or label in place: rebuilding the
+	/// rendition for it would reset the playlist window, the cached init segment, and
+	/// `EXT-X-MEDIA-SEQUENCE`. A disable keeps all three too, so a rendition that re-enables resumes
+	/// where it was.
 	pub(super) fn refresh(&self, metadata: Metadata) {
 		*self.metadata.write().expect("metadata lock poisoned") = metadata;
 	}
@@ -848,6 +886,7 @@ impl Rendition {
 
 	/// Take the language and label from the same catalog update.
 	pub(super) fn audio_variant(&self, uri: String, include: Option<&str>) -> super::master::LiveAudio {
+		let bandwidth = self.bandwidth();
 		let metadata = self.metadata();
 		let name = metadata.label.clone().unwrap_or_else(|| match include {
 			Some(id) => format!("{id}/{}", self.name),
@@ -857,7 +896,7 @@ impl Rendition {
 			variant: super::master::AudioVariant {
 				name,
 				uri,
-				bandwidth: metadata.bitrate.unwrap_or(DEFAULT_AUDIO_BITRATE),
+				bandwidth,
 				codec: self.codec.clone(),
 			},
 			lang: metadata.lang.clone(),
@@ -901,6 +940,7 @@ impl Rendition {
 			config: Config::Video(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
+			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
@@ -945,6 +985,7 @@ impl Rendition {
 			config: Config::Audio(normalized),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
+			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
@@ -1679,9 +1720,9 @@ impl Rendition {
 
 	/// A muxer for this rendition's normalized config.
 	///
-	/// No catalog estimate reaches it: an estimated framerate would pick the timescale and an
-	/// estimated bitrate the AAC descriptor, so edges that built the rendition before and after
-	/// an estimate would serve different bytes under one URL. Each segment times its last sample
+	/// No field a publisher edits in place reaches it: a framerate would pick the timescale and a
+	/// bitrate the AAC descriptor, so edges that built the rendition before and after an edit
+	/// would serve different bytes under one URL. Each segment times its last sample
 	/// from its own row instead.
 	pub(crate) fn muxer(&self) -> Result<Muxer> {
 		Ok(match &self.config {
@@ -2332,6 +2373,7 @@ impl Fetch {
 			part.bytes = body.slice(offset..offset + len);
 			offset += len;
 		}
+		rendition.serve(body.len(), row.duration);
 		Ok(Fetching::Whole(body))
 	}
 

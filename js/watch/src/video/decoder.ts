@@ -19,6 +19,7 @@ import {
 } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
+import { Meter } from "./meter.ts";
 import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
@@ -428,6 +429,7 @@ export class Decoder {
 		const previous = outgoing ? { path: outgoing.broadcast.path, consumer: outgoing.consumer } : this.#retired;
 		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
+		const feedback: Key = { path: broadcast.in.name.peek(), id: track };
 		const rendition = new Rendition({
 			onFrame: (track, frame) => {
 				if (track === this.#active.peek()) this.#publish(frame);
@@ -441,7 +443,8 @@ export class Decoder {
 			identity: key,
 			stats: this.#out.stats,
 			tally: this.#tally,
-			key: { path: broadcast.in.name.peek(), id: track },
+			key: feedback,
+			observe: (rate) => this.source.observe(feedback, playback, rate),
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
@@ -682,6 +685,8 @@ interface RenditionProps {
 	// The rendition's feedback counters, under `key`: its ID in the catalog it was selected from.
 	tally: Tally;
 	key: Key;
+	// Told each rate, in bits per second, the rendition's media was measured to need.
+	observe: (rate: number) => void;
 	// The subscription's priority.
 	priority: Getter<number>;
 }
@@ -689,6 +694,9 @@ interface RenditionProps {
 /** One rendition's playback through one WebCodecs decoder. */
 class Rendition {
 	readonly #onFrame: RenditionProps["onFrame"];
+	readonly #observe: RenditionProps["observe"];
+	// Measures what the accepted media needs, for selection to price it.
+	readonly #meter = new Meter();
 	error = new Signal<Error | undefined>(undefined);
 	sync: Sync;
 	clock: Track;
@@ -773,6 +781,7 @@ class Rendition {
 
 	constructor(props: RenditionProps) {
 		this.#onFrame = props.onFrame;
+		this.#observe = props.observe;
 		this.sync = props.sync;
 		this.clock = props.clock;
 		this.broadcast = props.broadcast;
@@ -804,6 +813,9 @@ class Rendition {
 	// arrived too late for playout. Classifies ingress before decoder backpressure changes the
 	// delivery clock.
 	#receive(frame: Container.ReceivedFrame, accepted: boolean): void {
+		// Only accepted frames play, so a superseded group's never moves the window.
+		const rate = accepted ? this.#meter.frame(frame) : undefined;
+		if (rate !== undefined) this.#observe(rate);
 		const timestamp = frame.timestamp as Duration;
 		const late = accepted && this.clock.received(timestamp, frame.arrival);
 		const bytes = frame.payload.byteLength;
@@ -1227,6 +1239,7 @@ class Rendition {
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
 		this.clock.reset();
+		this.#meter.reset();
 		this.#resetPending = true;
 	}
 

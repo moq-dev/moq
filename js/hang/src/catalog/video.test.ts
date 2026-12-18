@@ -238,3 +238,15 @@ test("orientation follows the shown shape", () => {
 	expect(Catalog.Video.orientation(display, sized(1920, 1080))).toBe("portrait");
 	expect(Catalog.Orientation.of(1, 1)).toBeUndefined();
 });
+
+// The corpus rs/hang also loads, so both languages expect the same bitrate of a rendition.
+const expected = (await Bun.file(
+	new URL("../../../../rs/hang/fixtures/expected-bitrate.json", import.meta.url),
+).json()) as { name: string; config: unknown; bitrate: number | null }[];
+
+for (const c of expected) {
+	test(`shared expected bitrate fixture: ${c.name}`, () => {
+		const config = VideoConfigSchema.parse(c.config);
+		expect(Catalog.Video.expectedBitrate(config)).toBe(c.bitrate ?? undefined);
+	});
+}

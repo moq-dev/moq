@@ -16,7 +16,7 @@ pub(crate) mod captions;
 mod consumer;
 mod declared;
 pub use declared::ReorderError;
-mod decode;
+pub(crate) mod decode;
 #[cfg(test)]
 mod end_test;
 mod group;

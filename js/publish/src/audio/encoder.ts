@@ -7,7 +7,6 @@ import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
-import { Estimator, type Order } from "../order.ts";
 import { identity, Slot } from "../publication.ts";
 import type { AudioFrame, Capture, Format } from "./capture.ts";
 import { Gain } from "./gain.ts";
@@ -331,9 +330,6 @@ export class Encoder {
 	// The capture inputs #runCaptureRecovery last saw, carried across a gap in the source or format.
 	#seen?: { capture?: Capture; source?: unknown; format?: Format };
 	#signals = new Effect();
-	#estimator = new Estimator();
-	// The estimator's delay, republished whenever it rises.
-	#estimate = new Signal<Estimator["estimate"]>({});
 	// What this rendition keeps for the current network broadcast's track: its bitrate maximum, last
 	// config, and failure. A network broadcast keeps a rendition's track when it re-registers, so
 	// returning to one continues them, while a new one starts its own.
@@ -587,7 +583,7 @@ export class Encoder {
 
 				// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
 				const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
-				this.#encode(broadcast.order, maxAge, effect);
+				this.#encode(maxAge, effect);
 			});
 		});
 
@@ -771,7 +767,6 @@ export class Encoder {
 	// muted, which keeps subscribers attached for the next word; otherwise nothing is coming until the
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
 	#runCatalog(effect: Effect): void {
-		const estimate = effect.get(this.#estimate);
 		const lang = effect.get(this.config)?.lang;
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
 		const muted = effect.get(this.muted);
@@ -781,10 +776,7 @@ export class Encoder {
 		if (!config) {
 			const last = this.#held ? slot.last : undefined;
 			const stillEnabled = enabled && muted;
-			effect.set(
-				this.#out.catalog,
-				last && { ...last, lang, ...estimate, ...(!stillEnabled && { enabled: false }) },
-			);
+			effect.set(this.#out.catalog, last && { ...last, lang, ...(!stillEnabled && { enabled: false }) });
 			return;
 		}
 		this.#held = false;
@@ -801,7 +793,7 @@ export class Encoder {
 		// retunes the encoder without lowering what the catalog advertises.
 		slot.bitrate = Math.max(slot.bitrate, config.bitrate ?? 0);
 		const bitrate = slot.bitrate > 0 ? Catalog.u53(slot.bitrate) : undefined;
-		slot.last = { ...config, lang, bitrate, ...estimate };
+		slot.last = { ...config, lang, bitrate };
 		effect.set(this.#out.catalog, slot.last);
 	}
 
@@ -846,15 +838,13 @@ export class Encoder {
 
 	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
 	// track's lifetime, so this never closes it; a fatal encoder error closes only the live track.
-	#encode(order: Order, retention: Duration, effect: Effect): void {
+	#encode(retention: Duration, effect: Effect): void {
 		// The parent owns the config subscription before the async codec scope is opened.
 		const resolved = this.#config.peek();
 		if (!resolved) return;
 		const format = resolved.captured;
 		const duration = frameDuration(resolved);
 		const shift = resolved.shift.asMicros();
-		// A stopped rendition stops holding the others' delay back.
-		effect.cleanup(() => order.leave(this.#estimator));
 		effect.spawn(async () => {
 			// A running switch primes a reserved name. An idle one publishes first
 			// to attract demand. Neither may drain new PCM into the outgoing track.
@@ -908,8 +898,6 @@ export class Encoder {
 				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
 				const limit = Math.max(8, Math.ceil(Container.JOIN.asMicros() / duration.asMicros()));
 				let outstanding = 0;
-				// The prefix of outstanding live inputs already in flight at the last drop.
-				let stale = 0;
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
@@ -939,11 +927,7 @@ export class Encoder {
 							return;
 						}
 						const timestamp = input.timestamp;
-						const measure = !input.history && stale === 0;
-						if (!input.history) {
-							outstanding--;
-							if (stale) stale--;
-						}
+						if (!input.history) outstanding--;
 
 						this.#out.stats.update((stats) => ({
 							...stats,
@@ -971,10 +955,6 @@ export class Encoder {
 								live.start = undefined;
 							} else {
 								live.start = start;
-							}
-							// Neither replay nor work held across a drop measures steady-state delay.
-							if (measure && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
-								this.#estimate.set({ ...this.#estimator.estimate });
 							}
 						}
 						settle();
@@ -1098,8 +1078,6 @@ export class Encoder {
 					const timestamp = Duration.micros(stamp(data.timestamp));
 					if (!history) {
 						if (outstanding >= limit) {
-							stale = outstanding;
-							this.#estimator.restart();
 							cut();
 							return;
 						}

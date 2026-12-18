@@ -118,7 +118,7 @@ impl Producer {
 
 	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
 		let Ok(mut state) = self.state.write() else { return };
-		// Republished estimates leave the root sync section as is, so only a change wakes the children.
+		// A catalog edit that leaves the root sync section as is wakes no children.
 		if *self.context.root.read() != catalog.sync
 			&& let Ok(mut root) = self.context.root.write()
 		{

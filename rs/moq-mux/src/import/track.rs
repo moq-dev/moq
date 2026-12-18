@@ -1455,34 +1455,6 @@ mod tests {
 		assert_eq!(collect_groups(subscriber).await, vec![2, 1]);
 	}
 
-	/// A caller-provided `cut(Some(end))` boundary reaches the bitrate estimator: it finalizes the
-	/// pending window at `end` so the caller's segment cut is measured. Without it the last window
-	/// stays open, the 1s averaging window never closes, and no bitrate is detected. Regression for
-	/// the metrics hole in caller-driven grouping (a bare `cut(None)` stays neutral by design).
-	#[tokio::test(start_paused = true)]
-	async fn explicit_cut_finalizes_bitrate_at_boundary() {
-		let (mut broadcast, catalog) = new_broadcast();
-		let (mut import, _subscriber) = opus_import(&mut broadcast, &catalog);
-
-		// A full second of audio, then an explicit boundary at 1s. The estimator averages bitrate
-		// over a 1s window, so it's the boundary that closes the final packet's window and carries
-		// the accumulated duration to the reporting threshold.
-		let payload = vec![0u8; 4_000];
-		for us in [0u64, 250_000, 500_000, 750_000] {
-			import
-				.decode(&payload, Some(Timestamp::from_micros(us).unwrap()))
-				.unwrap();
-		}
-		import.cut(Some(Timestamp::from_micros(1_000_000).unwrap())).unwrap();
-		let _finished = import.finish().unwrap();
-
-		let audio = catalog.snapshot().audio.renditions.get("audio").cloned().unwrap();
-		assert!(
-			audio.bitrate.is_some(),
-			"an explicit cut boundary should finalize the bitrate window"
-		);
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn existing_track_h264_uses_existing_name_in_catalog() {
 		let (broadcast, catalog) = new_broadcast();

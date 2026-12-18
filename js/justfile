@@ -86,11 +86,6 @@ serve-bench:
     bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/serve-browser.ts
 
-# Sweep catalog estimate publishes and subscribe updates over tracks x viewers.
-catalog-bench:
-    uv run --no-project python ../sh/js/install.py frozen
-    bun publish/bench/catalog.ts
-
 # Sweep paced video frame distribution over decoders x readers.
 video-fanout-bench:
     uv run --no-project python ../sh/js/install.py frozen
