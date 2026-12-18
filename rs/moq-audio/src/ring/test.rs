@@ -190,7 +190,7 @@ fn neither_end_queues_for_an_absent_other() {
 	);
 	assert_eq!(prod.push(&[0.5; 2 * STEREO]), Push::NotReady);
 	let mut out = [1.0; 4 * STEREO];
-	assert_eq!(cons.read(&mut out), Read::Ok);
+	assert_eq!(cons.read(&mut out), Read::NotReady);
 	assert_eq!(out, [0.0; 4 * STEREO], "primed with silence");
 
 	let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_millis(100));
@@ -1256,4 +1256,34 @@ fn a_delay_below_the_cushion_settles_rather_than_cycling() {
 		let lag = cons.lag(0).0 as f64 * 1000.0 / rate as f64;
 		assert!((0.0..=40.0).contains(&lag), "{packet}: {lag} ms behind");
 	}
+}
+
+#[test]
+fn a_clock_reanchored_after_a_long_mute_still_plays() {
+	let (mut prod, mut cons, pcm) = tone(192_000, Duration::ZERO);
+	let now = prod.base + Duration::from_secs(30_000);
+	prod.push(&pcm);
+	prod.due(now + Duration::from_millis(20), Duration::ZERO);
+	let mut out = vec![0.0; pcm.len()];
+	assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
+	assert_eq!(out, pcm);
+}
+
+#[test]
+fn pending_conversion_is_part_of_the_audible_queue() {
+	let (mut prod, _) = queue(96_000, 48_000, Duration::from_secs(1));
+	prod.push(&[1.0; 192 * STEREO]);
+	assert_eq!(prod.heard_in(prod.base), Duration::from_millis(52));
+}
+
+#[test]
+fn downsampling_rejects_a_tone_above_nyquist() {
+	let (mut prod, mut cons) = queue(96_000, 48_000, Duration::from_secs(1));
+	let input: Vec<_> = (0..9600)
+		.flat_map(|i| [(std::f32::consts::TAU * i as f32 / 3.0).sin(); STEREO])
+		.collect();
+	prod.push(&input);
+	let mut out = vec![0.0; 6000 * STEREO];
+	assert_eq!(cons.read(&mut out), Read::Ok);
+	assert!(out[3000 * STEREO..].iter().all(|s| s.abs() < 0.01));
 }
