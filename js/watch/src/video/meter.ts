@@ -2,11 +2,11 @@ import { Duration } from "@moq/clock";
 import type * as Container from "@moq/hang/container";
 
 /** The least media a measurement spans, so a keyframe never dominates it. */
-export const WINDOW = Duration.secs(1);
+const WINDOW = Duration.secs(1);
 
 /**
  * Measures the rate a rendition's media needs, in bits per second: the bytes read from one group
- * start to the first at least {@link WINDOW} later, over the media time between them.
+ * start to the first at least a second later, over the media time between them.
  *
  * Only what arrived counts, so a link too slow for the rendition, whose groups are cut short or
  * skipped, measures about what it carried: never more than the media needs.

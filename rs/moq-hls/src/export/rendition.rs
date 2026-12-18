@@ -862,7 +862,11 @@ impl Rendition {
 		match price {
 			Price::Declared(bitrate) => bitrate,
 			Price::Estimated(estimate) => {
-				let served = self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate();
+				let served = self
+					.served
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.rate();
 				estimate.unwrap_or(default_bandwidth(self.kind)).max(served)
 			}
 		}
