@@ -93,8 +93,11 @@ impl Machine for Connection {
 					self.state.end(Some(()));
 				}
 			}
-			// No transition consults the absolute revision, which grows on each failed retry.
+			// No transition consults the absolute revision, which grows on each failed retry,
+			// or the drop count and time.
 			self.state.lifecycle_revision = 0;
+			self.state.disconnects = 0;
+			self.state.last_disconnected = None;
 			let pairs = self.state.connects.min(self.state.ended);
 			self.state.connects -= pairs;
 			self.state.ended -= pairs;

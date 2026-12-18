@@ -2,7 +2,7 @@
 use futures::{FutureExt, StreamExt};
 use moq_relay::{cluster::Peer, sim};
 
-use crate::memory;
+use crate::{logs::Logs, memory};
 
 #[test]
 fn outbound_peer_changes() {
@@ -10,6 +10,8 @@ fn outbound_peer_changes() {
 }
 
 async fn outbound_peer_changes_inner() {
+	let logs = Logs::default();
+	let _logging = logs.capture();
 	let net = sim::Net::new();
 	let _healthy = net.upstream("healthy", &sim::origin());
 	let cluster =
@@ -48,6 +50,11 @@ async fn outbound_peer_changes_inner() {
 	let connected = peers.changed().await.unwrap();
 	assert_eq!(&connected.peers[0], healthy);
 	assert_eq!(connected.peers[1].connections.len(), 1);
+	assert_eq!(
+		connected.peers[1].reconnects, 0,
+		"a first connect after retries is no reconnect"
+	);
+	assert!(connected.peers[1].last_disconnected.is_none());
 	let at = connected.peers[1].last_connected.unwrap();
 
 	net.link_down("edge", "dynamic");
@@ -55,12 +62,36 @@ async fn outbound_peer_changes_inner() {
 	assert_eq!(&offline.peers[0], healthy);
 	assert!(offline.peers[1].connections.is_empty());
 	assert_eq!(offline.peers[1].last_connected, Some(at));
+	assert_eq!(offline.peers[1].reconnects, 0);
+	let down = offline.peers[1].last_disconnected.unwrap();
+	assert!(down >= at);
 
 	net.link_up("edge", "dynamic");
 	let recovered = peers.changed().await.unwrap();
 	assert_eq!(&recovered.peers[0], healthy);
 	assert_eq!(recovered.peers[1].connections.len(), 1);
-	assert!(recovered.peers[1].last_connected.unwrap() > at);
+	assert!(recovered.peers[1].last_connected.unwrap() > down);
+	assert_eq!(recovered.peers[1].reconnects, 1);
+	assert_eq!(recovered.peers[1].last_disconnected, Some(down));
+	assert_eq!(healthy.reconnects, 0);
+
+	// One event per change, none for the refused attempts or the healthy peer.
+	let text = logs.text();
+	let events: Vec<&str> = text
+		.lines()
+		.filter_map(|line| Some(line.split_once("moq_relay::nodes: ")?.1))
+		.collect();
+	let healthy_url = &healthy.url;
+	assert_eq!(
+		events,
+		[
+			format!("cluster peer up peer={healthy_url} state=\"up\" reconnects=0"),
+			format!("cluster peer up peer={url} state=\"up\" reconnects=0"),
+			format!("cluster peer down peer={url} state=\"down\" reconnects=0"),
+			format!("cluster peer up peer={url} state=\"up\" reconnects=1"),
+		],
+		"{text}"
+	);
 
 	drop(registration);
 	assert_eq!(peers.changed().await.unwrap().peers, std::slice::from_ref(healthy));
