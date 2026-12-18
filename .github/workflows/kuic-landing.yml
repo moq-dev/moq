@@ -15,8 +15,8 @@ on:
       - .cargo/config.toml
       - flake.lock
       - flake.nix
-      - sh/rs/instructions.sh
-      - bench/kuic.py
+      - sh/rs/instructions.*
+      - bench/kuic.*
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
           overall=0
           mapfile -t landings < <(git rev-list --first-parent --reverse "${{ github.event.before }}..${{ github.sha }}" -- \
             rs/kuic rs/kio rs/kongest rs/moq-crypto rs/workspace-hack Cargo.lock Cargo.toml \
-            rust-toolchain.toml .cargo/config.toml flake.lock flake.nix sh/rs/instructions.sh bench/kuic.py)
+            rust-toolchain.toml .cargo/config.toml flake.lock flake.nix sh/rs/instructions.* bench/kuic.*)
           printf '%s\n' "${landings[@]}" > "$RUNNER_TEMP/kuic/landings"
           for landing in "${landings[@]}"; do
             git checkout --detach "$landing"
