@@ -2965,7 +2965,12 @@ mod tests {
 						.map(|b| f32::from_le_bytes(*b))
 						.collect();
 					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
-					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms, *pcm.last().unwrap())
+					Event::Frame(
+						frame.timestamp.as_micros().unwrap(),
+						pcm.len(),
+						rms,
+						*pcm.last().unwrap(),
+					)
 				}
 				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
 				Read::End { end } => Event::End(end.as_micros().unwrap()),

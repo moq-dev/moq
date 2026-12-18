@@ -53,4 +53,3 @@ Public API: additive (`moq_mux::sync::Delay { network, extra }` and `Track::set_
 ## Related
 
 - [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser consumer of `Sync`
-- [Fix native Rust audio ring, resampler, clicks, backlog, and device bugs](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native consumer of `moq_mux::sync`

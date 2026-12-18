@@ -40,7 +40,6 @@ Public API: none. Wire: none.
 
 - [Verify Safari/iOS resampling, Bluetooth transitions, and native A/V lip sync](/quest/0.22.x/audio-playout-quality/safari-bt-native-av.md) - stage 1 high-priority platform verification this follows
 - [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser fixes tested under Firefox QUIC, drift, and failover
-- [Fix native Rust audio ring, resampler, clicks, backlog, and device bugs](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native resampler and ring fixes tested on PipeWire, CoreAudio, and WASAPI
 
 ## Related
 
