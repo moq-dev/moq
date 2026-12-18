@@ -274,7 +274,7 @@ impl State {
 
 #[derive(Clone, Debug)]
 struct Published {
-	finish: kio::Producer<()>,
+	finished: bool,
 	state: State,
 	revision: u64,
 	// Observers must not keep a retired track's share of the uplink reserved.
@@ -284,7 +284,7 @@ struct Published {
 /// A new publication's state, before its driver runs.
 fn starting() -> kio::Producer<Published> {
 	kio::Producer::new(Published {
-		finish: kio::Producer::new(()),
+		finished: false,
 		state: State {
 			status: Status::Starting,
 		},
@@ -408,13 +408,26 @@ impl Publication {
 	/// Stop reading frames and finish all renditions after draining the encoder.
 	/// Repeated requests are harmless. Await the driver for completion.
 	pub fn finish(&self) {
-		let _ = self.state.read().finish.close();
+		let Ok(mut published) = self.state.write() else { return };
+		if !published.finished {
+			published.finished = true;
+			published.revision = published.revision.wrapping_add(1);
+		}
 	}
 
 	/// Whether the driver has exited.
 	pub fn is_finished(&self) -> bool {
 		self.state.is_closed()
 	}
+}
+
+async fn wait_finished(state: &kio::Producer<Published>) {
+	let _ = state
+		.wait(|published| match published.finished {
+			true => std::task::Poll::Ready(()),
+			false => std::task::Poll::Pending,
+		})
+		.await;
 }
 
 /// The task that captures, encodes, and publishes one video track.
@@ -526,7 +539,6 @@ impl<E: CatalogExt> Driver<E> {
 		// This buys renditions that say exactly what the streams will carry, rather than ones every
 		// consumer has to treat as provisional, and lets a consumer size itself against them without
 		// waiting for an encoder that may not run yet.
-		let finish = self.state.read().finish.clone();
 		let probe = async {
 			let camera = source.open(&options.capture).await?;
 			let framerate = options
@@ -546,7 +558,7 @@ impl<E: CatalogExt> Driver<E> {
 		};
 		let (renditions, configs, camera) = tokio::select! {
 			biased;
-			() = finish.closed() => return Ok(()),
+			() = wait_finished(&self.state) => return Ok(()),
 			result = probe => result?,
 		};
 
@@ -901,7 +913,6 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	catalog: &mut moq_mux::catalog::Producer<E>,
 	state: &kio::Producer<Published>,
 ) -> Result<(), Error> {
-	let finish = state.read().finish.clone();
 	let clock = &catalog.clock();
 	let capture = &options.capture;
 	let mut turn = Turn::new(catalog.clone());
@@ -925,7 +936,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		}
 		let demand = tokio::select! {
 			biased;
-			() = finish.closed() => return Ok(()),
+			() = wait_finished(state) => return Ok(()),
 			result = until_capturing(demands(producers), on_demand, true) => result,
 		};
 		if let Err(err) = demand {
@@ -937,7 +948,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		// Open the camera, and size every encoder to its negotiated mode.
 		let opened = tokio::select! {
 			biased;
-			() = finish.closed() => return Ok(()),
+			() = wait_finished(state) => return Ok(()),
 			result = wait_capture(demands(producers), on_demand, source.open(capture)) => result?,
 		};
 		let Some(mut camera) = opened else {
@@ -1009,7 +1020,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 					.collect();
 				tokio::select! {
 					biased;
-					() = finish.closed(), if stopping.is_none() => stopping = Some(Stopping::Ended),
+					() = wait_finished(state), if stopping.is_none() => stopping = Some(Stopping::Ended),
 					released = until_capturing(watching, on_demand, false), if stopping.is_none() => match released {
 						Ok(()) => {
 							// A write released mid-encode leaves its encoder refusing the next call,
