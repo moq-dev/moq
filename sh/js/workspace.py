@@ -169,13 +169,14 @@ def node_loaded(manifest):
     return not manifest.get("private") and bool(TSC.search(build)) and "vite build" not in build
 
 
-def runtime_closure(manifests, names):
-    """The workspace packages a consumer of these installs alongside them."""
+def closure(manifests, names, fields=("dependencies", "peerDependencies")):
+    """The workspace packages these depend on through FIELDS, transitively: by default, the ones a
+    consumer installs alongside them."""
     found = set()
     pending = list(names)
     while pending:
         manifest = manifests[pending.pop()]
-        for field in ("dependencies", "peerDependencies"):
+        for field in fields:
             for dep in manifest.get(field, {}):
                 if dep in manifests and dep not in found:
                     found.add(dep)
@@ -328,33 +329,64 @@ def run(action, plan):
         if failed:
             raise RuntimeError(f"js: {verb} failed in {' '.join(sorted(failed))}")
 
-    def build(names, *checks):
-        # One renderer shares TypeScript's parsed library. It reads only its package's dist/
-        # and dependencies' sources, so it can start as each build finishes.
+    def build(names, *checks, extra=()):
+        # One renderer shares TypeScript's parsed library. A report reads its package's dist/ and the
+        # declarations its published workspace dependencies emitted in this run, building the unselected
+        # ones alongside, so it starts once those builds finish. EXTRA builds more unselected packages.
+        manifests = plan["manifests"]
         published = {name for name, p in packages.items() if "release" in p["manifest"].get("scripts", {})}
+        reads = ("dependencies", "peerDependencies", "optionalDependencies")
+        extra = sorted((set(extra) | closure(manifests, published, reads)) - set(names) - INSTALL_BUILT)
         with dist_lock():
             if not published:
-                scripts("build", names)
+                scripts("build", [*names, *extra])
                 parallel(*checks)
                 return
+            building = {
+                name
+                for name in [*names, *extra]
+                if "build" in manifests[name].get("scripts", {}) and name not in INSTALL_BUILT
+            }
+            waits = {name: closure(manifests, [name], reads) & building for name in published}
+            declared = {name for name in building if "release" in manifests[name].get("scripts", {})}
+            finished = set()
+            pending = sorted(published)
             args = ["bun", "js/common/api.ts", "check", "-"]
             with subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer:
 
-                def report(name):
-                    if name not in published or renderer.stdin.closed:
+                def send(name):
+                    if renderer.stdin.closed:
                         return
                     try:
-                        renderer.stdin.write(json.dumps(packages[name]["directory"]) + "\n")
+                        renderer.stdin.write(
+                            json.dumps({"dir": packages[name]["directory"], "built": built(name)}) + "\n"
+                        )
                         renderer.stdin.flush()
                     except BrokenPipeError:
                         # Keep collecting build failures. Closing can retry the failed flush.
                         with contextlib.suppress(BrokenPipeError):
                             renderer.stdin.close()
 
-                for name in published:
-                    if name in INSTALL_BUILT or "build" not in packages[name]["manifest"]["scripts"]:
-                        report(name)
-                scripts("build", names, report)
+                # A report waits for every dependency build, so a failed one leaves its dependents unreported
+                # rather than rendering them against sources.
+                def flush():
+                    for name in list(pending):
+                        own = name not in building or name in finished
+                        if own and waits[name] <= finished:
+                            pending.remove(name)
+                            send(name)
+
+                def report(name):
+                    if name in building:
+                        finished.add(name)
+                    flush()
+
+                # Only the dependencies the report reads, so its cache key never depends on build order.
+                def built(name):
+                    return sorted(plan["directories"][dep] for dep in waits[name] & declared)
+
+                flush()
+                scripts("build", [*names, *extra], report)
                 disconnected = renderer.stdin.closed
                 renderer.stdin.close()
                 parallel(*checks)
@@ -461,14 +493,14 @@ def run(action, plan):
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(key)
 
+    # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
+    # rewrites only those ending in `.ts`, so check_dist loads every published `tsc` build under Node.
+    loaded = [name for name, package in packages.items() if node_loaded(package["manifest"])]
+    # It loads each workspace dependency from its dist, so the unselected ones build with the rest.
+    missing = sorted(closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT)
+
     def check_dist():
-        # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
-        # rewrites only those ending in `.ts`, so load every published `tsc` build under Node.
-        loaded = [name for name, package in packages.items() if node_loaded(package["manifest"])]
         if loaded:
-            # The check loads each workspace dependency from its dist, so build the unselected ones.
-            if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
-                scripts("build", missing)
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
         if "@moq/clock" in packages:
             command("bun", "sh/js/clock-copies.mjs")
@@ -486,7 +518,7 @@ def run(action, plan):
         lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
         check_harnesses,
-        lambda: build(built, check_dist, site),
+        lambda: build(built, check_dist, site, extra=missing),
     )
 
 

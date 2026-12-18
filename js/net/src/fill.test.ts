@@ -11,12 +11,12 @@ import { checkFlight } from "./flight.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual } from "./mock.ts";
+import { createMockTransportPair, manual, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import type { FillGroups, Producer, Requests, Subscription } from "./track.ts";
+import type { FillGroups, Producer, Requests, Subscriber, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
 
 const enc = new TextEncoder();
@@ -2487,3 +2487,146 @@ test("fill: a fill answers what the cache holds whole without the handler", asyn
 test("fill: the archive resumes at the rider's frame", async () => {
 	await checkFlight((fill) => serve(fill, new Map([[2n, ["c0", "c1", "c2", "c3", "c4"]]])));
 });
+
+// A received copy with no fill handler, whose feed reports no start: what its readers miss is refused
+// at once, as the Rust `FillState::join` finds it unfillable, but only once the live feed no longer
+// owes it.
+function handlerless(): { broadcast: BroadcastProducer; track: Producer; write: (key: bigint) => void } {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	hooks.receiveTrack(track);
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(track, key);
+		group.writeFrame({ payload: enc.encode(`${key}`), timestamp: Timestamp.unscaled(key) });
+		group.finish();
+	};
+	return { broadcast, track, write };
+}
+
+// Every item an ordered reader hands out right now.
+function items(ordered: ReturnType<Subscriber["ordered"]>): string[] {
+	const read: string[] = [];
+	for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+		read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+	return read;
+}
+
+test("fill: a handler-less received copy invents no gap below a live join's first arrival", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const ordered = track.subscribe(withMax({ ranges: [{}], delay: { max: Duration.secs(3600) } })).ordered();
+	await clock.advance(Duration.ZERO);
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual(["group 4"]);
+	await clock.advance(Duration.secs(30));
+	expect(items(ordered)).toEqual([]);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a handler-less received copy refuses a miss only once the feed's grace passes it", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const ordered = track
+		.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }))
+		.ordered();
+	await clock.advance(Duration.ZERO);
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	// The groups below may still land out of order, so nothing is refused yet.
+	expect(items(ordered)).toEqual([]);
+	write(2n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual([]);
+	await clock.advance(Duration.secs(30));
+	expect(items(ordered)).toEqual(["gap 0..2", "group 2", "gap 3..4", "group 4"]);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a handler-less received copy's ordered reader keeps no refusal it passed", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const subscriber = track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }));
+	const ordered = subscriber.ordered();
+	write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual(["group 0"]);
+	let most = 0;
+	for (let key = 2n; key <= 40n; key += 2n) {
+		write(key);
+		await clock.advance(Duration.secs(30));
+		expect(items(ordered)).toEqual([`gap ${key - 1n}..${key}`, `group ${key}`]);
+		most = Math.max(most, hooks.fillRuns(subscriber));
+	}
+	// Each refusal is let go once told, so the reader holds at most the last few.
+	expect(most).toBeLessThanOrEqual(2);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a second reader joins a fill its handler left before refusing the miss", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const requests = track.requests();
+	const budget = withMax({ ranges: [{}], delay: { max: Duration.secs(3600) } });
+	const first = track.subscribe(budget).ordered();
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(items(first)).toEqual([]);
+	// Taken as soon as the reader asks, or never.
+	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
+	if (!fill) throw new Error("no fill");
+	expect([fill.start, fill.end]).toEqual([0n, 4n]);
+	// The handler leaves, but the fill it took still brings what it asked.
+	requests.close();
+	const second = track.subscribe(budget).ordered();
+	await clock.advance(Duration.ZERO);
+	expect(items(second)).toEqual([]);
+	serve(fill, new Map([[2n, ["2"]]]));
+	await clock.advance(Duration.ZERO);
+	const read = items(second);
+	expect(read.indexOf("group 2")).toBeGreaterThanOrEqual(0);
+	expect(read.indexOf("group 2")).toBeLessThan(read.indexOf("group 4"));
+	first.close();
+	second.close();
+	broadcast.close();
+});
+
+// Each way a bounded read below a declared start ends: the grace passes, the miss lands late, or
+// the feed goes away.
+for (const ending of ["grace", "late", "cached"] as const) {
+	test(`fill: a handler-less miss below the feed's declared start waits for its feed (${ending})`, async () => {
+		using clock = manual();
+		const { broadcast, track, write } = handlerless();
+		const subscriber = track.subscribe(withMax({ ranges: [{ start: 0n, end: 1n }], delay: { max: null } }));
+		const ordered = subscriber.ordered();
+		hooks.startTrack(track, { start: 10n, requested: 0n });
+		write(10n);
+		expect(hooks.sourceStart(subscriber)).toBe(10n);
+		const next = ordered.nextItem();
+		await clock.advance(Duration.ZERO);
+		// A declared start promises nothing: group 0 may still arrive.
+		expect(await settlesWithin(next, clock)).toBe(false);
+		if (ending === "grace") {
+			await clock.advance(Duration.secs(30));
+			// Its range ends past key 1, inclusive.
+			expect(await next).toMatchObject({ kind: "gap", start: 0n, end: 2n, error: expect.any(NotFound) });
+		} else if (ending === "late") {
+			write(1n);
+			write(0n);
+			expect(await next).toMatchObject({ kind: "group", group: { start: 0n } });
+			expect(await ordered.nextItem()).toMatchObject({ kind: "group", group: { start: 1n } });
+		} else {
+			// Nothing feeds the copy anymore, so nothing is owed: refused at once.
+			hooks.cacheTrack(track);
+			expect(await settlesWithin(next, clock)).toBe(true);
+			expect(await next).toMatchObject({ kind: "gap", start: 0n, end: 2n, error: expect.any(NotFound) });
+		}
+		expect(await settlesWithin(ordered.nextItem(), clock)).toBe(true);
+		expect(await ordered.nextItem()).toBeUndefined();
+		ordered.close();
+		broadcast.close();
+	});
+}

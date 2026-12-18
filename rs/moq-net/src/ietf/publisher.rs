@@ -1,4 +1,5 @@
 use crate::driver::Transport;
+use crate::path::Rejoin as _;
 use crate::transport::poll::Session as _;
 use crate::{frame, group, origin, track};
 use std::{

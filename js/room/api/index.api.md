@@ -3,6 +3,7 @@
 ```ts
 import { Audio } from "@moq/publish";
 import { Bandwidth } from "@moq/net";
+import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
@@ -90,8 +91,12 @@ export class Local {
 
 export type LocalInput = {
 	bandwidth: Getter<Bandwidth.Handle | undefined>;
+	echoPath?: Getter<Path.Relative | undefined>;
 	identity: Getter<Path.Valid>;
 	origin: Getter<Origin.Table | undefined>;
+	probe?: Getter<Connection.Probe | undefined>;
+	sample?: Getter<Connection.Sample | undefined>;
+	stats?: Getter<boolean>;
 };
 
 export type LocalOutput = {

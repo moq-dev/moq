@@ -42,10 +42,7 @@ export const ALPN = {
  * Use this narrower type for version-branched encode/decode to get exhaustive matching.
  */
 export type IetfVersion =
-	| typeof Version.DRAFT_18
-	| typeof Version.DRAFT_20
-	| typeof Version.DRAFT_22
-	| typeof Version.DRAFT_23;
+	typeof Version.DRAFT_18 | typeof Version.DRAFT_20 | typeof Version.DRAFT_22 | typeof Version.DRAFT_23;
 
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_18]: "moq-transport-18",

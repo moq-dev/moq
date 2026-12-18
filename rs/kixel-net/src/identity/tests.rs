@@ -1,3 +1,4 @@
+use super::wire::{decoded, minted};
 use super::*;
 
 #[test]

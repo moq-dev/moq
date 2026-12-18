@@ -282,6 +282,21 @@ class Fill:
         return self._inner.start()
 
     @property
+    def floor(self) -> int:
+        """The oldest group the first group may start at.
+
+        :attr:`start`'s group, unless that is a reader's time start no cached group places: then
+        the first group is the one containing the time, the newest starting at or before it, from
+        the floor up. A handler with an index may :meth:`accept` that group, or drop the start's
+        key when none from the floor does; one knowing groups only by key serves the start as
+        any other. A drop starts the reader at the group just below the floor, at its end once
+        that group ended whole at or before the time, or past the time when the floor is 0.
+        Readers still want the start's key, not the group answering it, so watch
+        :meth:`is_wanted` and :meth:`unwanted` on the start's key while serving that group.
+        """
+        return self._inner.floor()
+
+    @property
     def end(self) -> int:
         """The exclusive end group."""
         return self._inner.end()

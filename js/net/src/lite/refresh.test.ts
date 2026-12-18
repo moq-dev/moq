@@ -42,7 +42,7 @@ test.each([ALPN_06, ALPN_07])("refresh joins reach a browser publisher on %s", a
 				accept({ url, transport: pair.server, publish: source.consume() }),
 			])),
 		);
-		const announcements = b.routes();
+		const announcements = b.wireRoutes();
 		while ((await announcements.next())?.kind !== "start") {}
 		const request = b.request(Path.from("room"));
 		const remote = (await request.broadcast()).track("data");
@@ -182,7 +182,7 @@ test("a refresh resolves once the session sends it upstream", async () => {
 				accept({ url, transport: pair.server, publish: source.consume() }),
 			])),
 		);
-		const announcements = b.routes();
+		const announcements = b.wireRoutes();
 		while ((await announcements.next())?.kind !== "start") {}
 		const remote = (await b.request(Path.from("room")).broadcast()).track("data");
 		const reader = remote.subscribe();

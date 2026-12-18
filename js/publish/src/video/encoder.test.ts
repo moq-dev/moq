@@ -56,13 +56,30 @@ class FakeVideoEncoder {
 	// H.264 does; accepts the mode and ignores the value, as Firefox does; or honors it.
 	static quantizer: "refused" | "ignored" | "honored" = "refused";
 
+	// How many probe pictures a configured codec's encoder holds before emitting the oldest, each
+	// taken a microtask after encode() as a hardware encoder takes it. Infinite holds every picture
+	// until flush, as Firefox's software H.264 does under realtime latency.
+	static delay: (codec: string) => number = () => Number.POSITIVE_INFINITY;
+
 	state: CodecState = "unconfigured";
+	encodeQueueSize = 0;
+	// An accessor, like WebCodecs' event handler attribute, so the prototype reports it.
+	#ondequeue: (() => void) | null = null;
+	get ondequeue(): (() => void) | null {
+		return this.#ondequeue;
+	}
+	set ondequeue(handler: (() => void) | null) {
+		this.#ondequeue = handler;
+	}
 	// Every config and encode option this instance took, oldest first.
 	configs: VideoEncoderConfig[] = [];
 	options: VideoEncoderEncodeOptions[] = [];
 	#output: VideoEncoderInit["output"];
 	#codec?: string;
 	#error: VideoEncoderInit["error"];
+	// Probe pictures taken but not yet emitted, and whether any came out.
+	#held: number[] = [];
+	#emitted = false;
 
 	constructor(init: VideoEncoderInit) {
 		this.#output = init.output;
@@ -97,12 +114,35 @@ class FakeVideoEncoder {
 		this.configs.push(config);
 	}
 
-	encode(_frame: unknown, options: VideoEncoderEncodeOptions): void {
+	encode(frame: unknown, options: VideoEncoderEncodeOptions): void {
 		this.options.push(options);
+		const delay = FakeVideoEncoder.delay(this.#codec ?? "");
+		if (!(frame instanceof FakeVideoFrame) || !Number.isFinite(delay)) return;
+		this.encodeQueueSize++;
+		queueMicrotask(() => {
+			if (this.state !== "configured") return;
+			this.encodeQueueSize--;
+			this.#held.push(frame.timestamp);
+			const oldest = this.#held.length > delay ? this.#held.shift() : undefined;
+			if (oldest !== undefined) this.#emit(oldest);
+			this.ondequeue?.();
+		});
 	}
 
 	// Only the probe flushes, so only it sees an output; the live encoder holds every frame.
 	async flush(): Promise<void> {
+		// Take every queued picture first, then emit what the encoder still holds.
+		await null;
+		for (const timestamp of this.#held.splice(0)) this.#emit(timestamp);
+		if (!this.#emitted) this.#emit(0);
+		if (this.#codec && FakeVideoEncoder.reorders(this.#codec)) {
+			for (const timestamp of [66_666, 33_333]) this.#emit(timestamp, "delta");
+		}
+		this.#emitted = false;
+	}
+
+	#emit(timestamp: number, type: "key" | "delta" = "key"): void {
+		this.#emitted = true;
 		const codec = this.#codec && FakeVideoEncoder.report(this.#codec);
 		// A slice NAL unit behind an Annex B start code, or behind Safari's four-byte big-endian length.
 		const size = this.#codec ? FakeVideoEncoder.lengthPrefixed(this.#codec) : undefined;
@@ -119,16 +159,13 @@ class FakeVideoEncoder {
 				? Math.round(100_000 * 2 ** (-quantizer / 6))
 				: 0;
 		const chunk = {
-			type: "key",
-			timestamp: 0,
+			type,
+			timestamp,
 			byteLength: data.byteLength + padding,
 			copyTo: (dest: Uint8Array) => dest.set(data),
 		};
-		this.#output(chunk as never, (codec ? { decoderConfig: { codec, description } } : {}) as never);
-		if (this.#codec && FakeVideoEncoder.reorders(this.#codec)) {
-			for (const timestamp of [66_666, 33_333])
-				this.#output({ ...chunk, type: "delta", timestamp } as never, {} as never);
-		}
+		const metadata = type === "key" && codec ? { decoderConfig: { codec, description } } : {};
+		this.#output(chunk as never, metadata as never);
 	}
 
 	close(): void {
@@ -137,7 +174,10 @@ class FakeVideoEncoder {
 }
 
 class FakeVideoFrame {
-	timestamp = 0;
+	timestamp: number;
+	constructor(_data?: unknown, init?: { timestamp?: number }) {
+		this.timestamp = init?.timestamp ?? 0;
+	}
 	close(): void {}
 }
 
@@ -158,6 +198,7 @@ function installFakeVideoEncoder() {
 			FakeVideoEncoder.reorders = () => false;
 			FakeVideoEncoder.lengthPrefixed = () => undefined;
 			FakeVideoEncoder.quantizer = "refused";
+			FakeVideoEncoder.delay = () => Number.POSITIVE_INFINITY;
 			if (original) {
 				Object.defineProperty(globalThis, "VideoEncoder", original);
 			} else {
@@ -719,6 +760,102 @@ test("an encoder that reorders frames is skipped for the next codec", async () =
 	}
 });
 
+// Run `fn` as Firefox 157, whose encoders only work in software here, with H.264 and VP8 available.
+async function asFirefox(fn: () => Promise<void>): Promise<void> {
+	const userAgent = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+	Object.defineProperty(navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 Firefox/157.0" });
+	const probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+		supported:
+			config.hardwareAcceleration === "prefer-software" &&
+			(config.codec.startsWith("avc1") || config.codec === "vp8"),
+	}));
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await fn();
+	} finally {
+		probe.mockRestore();
+		warn.mockRestore();
+		error.mockRestore();
+		if (userAgent) Object.defineProperty(navigator, "userAgent", userAgent);
+		else Reflect.deleteProperty(navigator, "userAgent");
+	}
+}
+
+// A capture that only needs a codec chosen.
+function stillCapture() {
+	return {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width: 1280, height: 720 }) },
+	};
+}
+
+test("Firefox software H.264 that emits nothing before flush is skipped for VP8", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.delay = (codec) => (codec === "vp8" ? 0 : Number.POSITIVE_INFINITY);
+	await asFirefox(async () => {
+		const encoder = new Encoder("video", { enabled: true, capture: stillCapture() as never });
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()?.codec).toBe("vp8");
+			expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("avc1.42E01E"));
+		} finally {
+			encoder.close();
+		}
+	});
+});
+
+test("Firefox software H.264 that emits while the probe still feeds it is kept", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.delay = () => 3;
+	await asFirefox(async () => {
+		const encoder = new Encoder("video", { enabled: true, capture: stillCapture() as never });
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()?.codec).toBe("avc1.640028");
+		} finally {
+			encoder.close();
+		}
+	});
+});
+
+test("an explicit H.264 request on Firefox leaves no codec when every profile buffers", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.delay = (codec) => (codec === "vp8" ? 0 : Number.POSITIVE_INFINITY);
+	await asFirefox(async () => {
+		const encoder = new Encoder("video", {
+			enabled: true,
+			capture: stillCapture() as never,
+			config: { codec: "avc1" },
+		});
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()).toBeUndefined();
+			// No codec fits, so `<moq-publish>` must stop waiting on this rendition to announce.
+			expect(encoder.settled.peek()).toBe(true);
+		} finally {
+			encoder.close();
+		}
+	});
+});
+
+test("another browser's software H.264 that emits only at flush is kept", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	// A hardware encoder may emit only once it has taken several frames, so outside Firefox's
+	// software H.264 emitting nothing before flush proves nothing.
+	const probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+		supported: config.hardwareAcceleration === "prefer-software" && config.codec.startsWith("avc1"),
+	}));
+	const encoder = new Encoder("video", { enabled: true, capture: stillCapture() as never });
+	try {
+		await settle();
+		expect(encoder.out.resolved.peek()?.codec).toBe("avc1.640028");
+	} finally {
+		encoder.close();
+		probe.mockRestore();
+	}
+});
+
 test("an encoder that ignores the requested Annex B format is skipped for the next codec", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	// Safari 26: HEVC is supported, but its chunks come out length-prefixed (a 59-byte first NAL in the
@@ -958,6 +1095,7 @@ for (const version of [140, 142, 143, 152]) {
 			configurable: true,
 			value: `Mozilla/5.0 Firefox/${version}.0`,
 		});
+		FakeVideoEncoder.delay = () => 0;
 		const probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async () => ({
 			supported: true,
 		}));

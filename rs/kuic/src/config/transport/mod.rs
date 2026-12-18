@@ -23,6 +23,10 @@ const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
 /// The stream limit [`Limits::max_streams`] defaults to
 const MAX_STREAMS: u64 = 100;
 
+/// The connection-wide window [`Limits::receive_window`] defaults to, bounding what one peer can
+/// make us buffer across all of its streams: the same as moq-tokio's and moq-uring's
+const RECEIVE_WINDOW: u64 = 4 << 20;
+
 /// Which directions to advertise for QUIC address discovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -56,7 +60,7 @@ pub struct Config {
 	/// Flow-control windows, stream counts, and the PING interval
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
-	/// stream, an unlimited connection window, 10 MB of unacknowledged outgoing data, and a PING
+	/// stream, a 4 MiB connection window, 10 MB of unacknowledged outgoing data, and a PING
 	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
@@ -284,7 +288,7 @@ impl Config {
 
 	/// The receive window across every stream
 	pub(crate) fn receive_window(&self) -> VarInt {
-		varint(self.limits.receive_window, VarInt::MAX.into_inner())
+		varint(self.limits.receive_window, RECEIVE_WINDOW)
 	}
 
 	/// The unacknowledged outgoing data to buffer across every stream

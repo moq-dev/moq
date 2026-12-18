@@ -1100,7 +1100,9 @@ pub struct Config {
 	/// are later than the route it reads by more than the readers' max age (2 s for readers
 	/// asking none). It recovers a peer that stops delivering without closing, which
 	/// otherwise waits out the idle timeout, or forever while the session stays up.
-	/// Boolean flag, off by default.
+	/// While such a track is read, another publisher at the path is also watched in turn, and
+	/// once the one it reads shows no new frame for that budget while the other advances,
+	/// followers here move to the other. Boolean flag, off by default.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",
@@ -1342,7 +1344,11 @@ pub struct Options {
 	/// Cluster identity, peers, and discovery.
 	pub config: Config,
 
-	/// Shared group pool. `None` uses an unbounded pool with the standard idle window.
+	/// Shared group pool. `None` resolves [`crate::cache::Config::default`], as the relay
+	/// binary runs: a governor targeting 10% of memory free, the standard idle window, a
+	/// 1% budget for consumer pins, and 5 s of history kept behind the live edge of
+	/// every track a client or in-process publisher sends. [`crate::cache::Cache::unbounded`] opts out of all
+	/// of these but the idle window.
 	pub cache: Option<crate::cache::Cache>,
 
 	/// Stats publishing on the cluster's origin. Disabled by default.
@@ -2277,7 +2283,9 @@ impl Cluster {
 	///
 	/// Errors if the `peer.quic` receive window does not fit a QUIC varint,
 	/// `config.tier` is not a valid stats tier, a LAN option is set without
-	/// `--cluster-lan`, or the stats config is invalid.
+	/// `--cluster-lan`, the stats config is invalid, or, with no
+	/// [`Options::cache`], system memory cannot be read or watched for the default
+	/// cache governor.
 	pub fn new(options: Options) -> anyhow::Result<(Self, Driver)> {
 		let Options {
 			config,
@@ -2311,11 +2319,13 @@ impl Cluster {
 				.filter(|max| max.get() <= 32)
 				.context("--cluster-max-hops must be from 1 to 32")?;
 		}
-		if let Some(cache) = cache {
-			origin_config.pool = cache.pool;
-			if let Some(governor) = cache.governor {
-				work.push(Child::new("cache governor", governor));
-			}
+		let cache = match cache {
+			Some(cache) => cache,
+			None => crate::cache::Config::default().init()?,
+		};
+		origin_config.pool = cache.pool;
+		if let Some(governor) = cache.governor {
+			work.push(Child::new("cache governor", governor));
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
@@ -3874,7 +3884,11 @@ impl Driver {
 impl Cluster {
 	/// [`Self::new`] with its [`Driver`] spawned onto the ambient runtime, the way a
 	/// test edge runs it. A failed driver panics its task.
-	pub(crate) fn spawn(options: Options) -> anyhow::Result<Self> {
+	///
+	/// With no cache given, it uses [`crate::cache::Cache::unbounded`] rather than the
+	/// governed default, so a test's evictions never depend on the host's free memory.
+	pub(crate) fn spawn(mut options: Options) -> anyhow::Result<Self> {
+		options.cache.get_or_insert_with(crate::cache::Cache::unbounded);
 		let (cluster, driver) = Self::new(options)?;
 		tokio::spawn(crate::task::boxed(async move {
 			if let Err(err) = driver.run().await {
@@ -5151,6 +5165,31 @@ mod tests {
 		let (mut mesh, _commands) = test_mesh();
 		mesh.sources.push(Child::new("test source", async { Ok(()) }));
 		assert!(matches!(mesh.poll(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
+	}
+
+	/// A cluster given no cache governs its pool toward a memory target, as the relay
+	/// binary does, so an embedder's publishers cannot grow it without bound; the
+	/// unbounded pool is an explicit opt-out.
+	#[tokio::test(start_paused = true)]
+	async fn default_cache_is_governed() {
+		/// The origin pool's byte target once the driver has run its first turns.
+		async fn capacity(options: Options) -> Option<u64> {
+			let (cluster, driver) = Cluster::new(options).expect("cluster");
+			tokio::spawn(driver.run());
+			for _ in 0..16 {
+				tokio::task::yield_now().await;
+			}
+			cluster.origin.config().pool.capacity()
+		}
+
+		assert!(
+			capacity(Options::default()).await.is_some(),
+			"the default pool is unbounded"
+		);
+		assert_eq!(
+			capacity(Options::default().with_cache(crate::cache::Cache::unbounded())).await,
+			None
+		);
 	}
 
 	/// Cache settings land on the one origin serving and stats share. A handle

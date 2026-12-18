@@ -34,7 +34,8 @@
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
-//! Before restarting a producer, ensure LIST sees the preceding run's writes. In particular,
+//! Resuming needs read-after-write LIST consistency: before restarting a producer, ensure LIST
+//! sees the preceding run's writes, or use a fresh prefix when you cannot. In particular,
 //! finishing with media still invisible can seal the track before its last stored group.
 //! The producer writes `.info`, objects and inferred ends create-only (`If-None-Match: *` on S3).
 //! A collision with different stored content fails with [`Error::Conflict`] or a property mismatch,

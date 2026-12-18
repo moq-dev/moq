@@ -84,6 +84,19 @@ pub struct Config {
 }
 
 impl Config {
+	/// Parse the process arguments, rendering failures through [`moq_tokio::cli::answer`]
+	/// so a rejected `--connect` URL is never echoed.
+	fn parse_args() -> Self {
+		let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+		let argv: Vec<&std::ffi::OsStr> = args.iter().skip(1).map(std::ffi::OsString::as_os_str).collect();
+		if let Some(reply) = Self::completion_request(args.get(1..).unwrap_or_default()) {
+			print!("{reply}");
+			std::process::exit(0);
+		}
+		Self::parse_from(&argv)
+			.unwrap_or_else(|err| moq_tokio::cli::answer(Self::spec(), Self::command(), &argv, err).exit())
+	}
+
 	/// Refuse a config parsed from released spellings, naming what replaced each.
 	///
 	/// Checked before anything reads the config: those spellings land on hidden
@@ -513,7 +526,7 @@ fn run_emulator(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-	let config = Config::parse();
+	let config = Config::parse_args();
 	config.log.init()?;
 	config.check_deprecated()?;
 

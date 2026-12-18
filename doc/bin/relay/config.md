@@ -311,7 +311,7 @@ cert = "cert.pem"                    # cert, key, and root need listen.
 key = "key.pem"
 
 [internal]
-listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private.
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private. Defaults stats.mode to aggregate.
 ```
 
 `listen.timeout` also closes HTTP connections with no complete request in flight,
@@ -343,7 +343,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
-standby = false                                       # Watch a second route per track and move off one that stalls.
+standby = false                                       # Watch a second route per track and move off one that stalls, or off a silent publisher.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
@@ -510,6 +510,8 @@ roots = true                         # Also give each root its own stats under <
 For node totals on the internal [`/metrics`](./http#get-metrics) endpoint alone,
 set `mode = "aggregate"` (`--stats-mode=aggregate`). It combines all tiers under
 the empty label and publishes no broadcast. Omit `enabled` and `roots` in this mode.
+It is the default when [`internal.listen`](#web) is set and neither `mode` nor
+`enabled` is; only `mode = "off"` (`--stats-mode=off`) skips collection then.
 
 In full mode each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this

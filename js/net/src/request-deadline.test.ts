@@ -10,6 +10,7 @@ import { StreamId } from "./lite/stream.ts";
 import { Subscriber as LiteSubscriber } from "./lite/subscriber.ts";
 import { Version as Lite } from "./lite/version.ts";
 import * as Path from "./path.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 
 // A transport whose creates wait for stream credit until `release`, or open at once.
 function limited(mode: "queue" | "open") {
@@ -29,14 +30,14 @@ function limited(mode: "queue" | "open") {
 			},
 		}),
 	});
-	const quic = {
+	const quic = fakeTransport({
 		closed: new Promise(() => {}),
 		createBidirectionalStream: (opts: unknown) => {
 			options.push(opts);
 			created.resolve();
 			return mode === "open" ? Promise.resolve(stream()) : slot.promise.then(stream);
 		},
-	} as unknown as WebTransport;
+	});
 	return {
 		quic,
 		created: created.promise,
@@ -184,7 +185,7 @@ for (const protocol of ["lite", "ietf"] as const) {
 				protocol === "lite"
 					? new LiteSubscriber(transport.quic, Lite.DRAFT_06, toHop(1n))
 					: new IetfSubscriber({ session: new NativeSession(transport.quic, Ietf.DRAFT_18, true) });
-			const announced = subscriber.routes();
+			const announced = subscriber.wireRoutes();
 			try {
 				await transport.created;
 				await clock.advance(Duration.ZERO);
@@ -237,13 +238,13 @@ for (const protocol of ["lite", "ietf"] as const) {
 
 for (const protocol of ["lite", "ietf"] as const) {
 	test(`${protocol}: a create the closed session fails reports the session`, async () => {
-		const quic = {
+		const quic = fakeTransport({
 			closed: Promise.resolve({ closeCode: SessionCode.Unauthorized, reason: "bye" }),
 			createBidirectionalStream: () =>
 				Promise.reject(
 					Object.assign(new Error("session closed"), { source: "session", streamErrorCode: null }),
 				),
-		} as unknown as WebTransport;
+		});
 		const subscriber =
 			protocol === "lite"
 				? new LiteSubscriber(quic, Lite.DRAFT_07, toHop(1n))
@@ -310,10 +311,10 @@ test("lite-07: concurrent setups queue each SUBSCRIBE behind its own TRACK", asy
 			}),
 		};
 	};
-	const quic = {
+	const quic = fakeTransport({
 		closed: new Promise(() => {}),
 		createBidirectionalStream: () => new Promise((resolve) => admits.push(() => resolve(stream()))),
-	} as unknown as WebTransport;
+	});
 	const subscriber = new LiteSubscriber(quic, Lite.DRAFT_07, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
 	const tracks = ["a", "b", "c"].map((name) => broadcast.track(name).subscribe());

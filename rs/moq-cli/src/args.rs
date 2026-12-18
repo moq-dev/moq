@@ -488,14 +488,8 @@ fn parse_error(
 	spec: &usage_rs::argv::spec::Spec<'_>,
 	root: &usage_rs::Command<'_>,
 	argv: &[&OsStr],
-	mut err: usage_rs::Error<'_, '_>,
+	err: usage_rs::Error<'_, '_>,
 ) -> ParseError {
-	// Usage echoes a failed conversion's input, including secrets in malformed URLs.
-	if let usage_rs::Error::InvalidValue(value) = &mut err
-		&& matches!(value.name, "passphrase" | "srt-connect")
-	{
-		value.value = "[redacted]".into();
-	}
 	let kind = match &err {
 		usage_rs::Error::Help { .. } | usage_rs::Error::HelpAll { .. } => ParseErrorKind::DisplayHelp,
 		usage_rs::Error::Version { .. } => ParseErrorKind::DisplayVersion,
@@ -1627,6 +1621,91 @@ mod tests {
 		}
 	}
 
+	/// A value that fails to parse never reaches `RedactedUrl`, so the parse diagnostic
+	/// must hide it whole while still naming the flag and the parse reason.
+	#[test]
+	fn malformed_value_diagnostics_hide_secrets() {
+		let url = "https://user:fixture-pass@example:bad/?jwt=fixture-query#fixture-frag";
+		let at_in_query = "https://example:bad/?email=a@b&jwt=fixture";
+		let rtmp_key = "rtmp://live.example:bad/app/fixture-key";
+		for (argv, flag, reason) in [
+			(
+				vec!["moq", "--connect", url, "import", "ts"],
+				"connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "--connect", at_in_query, "import", "ts"],
+				"connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "rtsp", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "rtmp", "--connect", rtmp_key],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "export", "rtmp", "--connect", rtmp_key],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "srt", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "webrtc", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(vec!["moq", "import", "archive", url], "<STORE>", "invalid port number"),
+			(vec!["moq", "export", "archive", url], "<STORE>", "invalid port number"),
+			(
+				vec![
+					"moq",
+					"import",
+					"srt",
+					"--listen",
+					"127.0.0.1:1",
+					"--passphrase",
+					"fixture",
+				],
+				"--passphrase",
+				"10 to 79 bytes",
+			),
+		] {
+			let Err(err) = Invocation::try_parse_from(&argv) else {
+				panic!("{argv:?} parsed");
+			};
+			let err = err.to_string();
+			assert!(!err.contains("fixture"), "{argv:?} leaked: {err}");
+			assert!(err.contains(&format!("'[redacted]' for '{flag}': ")), "{argv:?}: {err}");
+			assert!(err.contains(reason), "{argv:?}: {err}");
+		}
+	}
+
+	#[test]
+	fn malformed_url_environment_diagnostics_hide_secrets() {
+		if !test_env::Env::default()
+			.set("MOQ_CONNECT", "https://example:bad/?jwt=fixture")
+			.isolate()
+		{
+			return;
+		}
+		let Err(err) = Invocation::try_parse_from(["moq", "import", "ts"]) else {
+			panic!("a malformed MOQ_CONNECT parsed");
+		};
+		let err = err.to_string();
+		assert!(!err.contains("fixture"), "{err}");
+		assert!(err.contains("'[redacted]' for 'connect': invalid port number"), "{err}");
+	}
+
 	#[test]
 	fn hls_tls_environment_is_independent_of_the_moq_listener() {
 		if !test_env::Env::default()
@@ -2219,6 +2298,21 @@ mod tests {
 		] {
 			let err = import(broadcast, path).unwrap_err().to_string();
 			assert!(err.contains("--echo-path"), "{broadcast} {path}: {err}");
+		}
+	}
+
+	/// `export hls` reads the catalog `--catalog-format` names.
+	#[test]
+	fn export_hls_takes_a_catalog_format() {
+		use moq_mux::catalog::CatalogFormat;
+		for (flag, format) in [("hang", CatalogFormat::Hang), ("msf", CatalogFormat::Msf)] {
+			let cli = export(&["--catalog-format", flag, "hls", "--hls-listen", "127.0.0.1:8080"]).unwrap();
+			cli.validate().unwrap();
+			let Command::Export(export) = &cli.stages[0] else {
+				panic!("an export stage");
+			};
+			assert!(matches!(export.sink, ExportSink::Hls(_)));
+			assert_eq!(export.catalog_format.map(CatalogFormat::from), Some(format), "{flag}");
 		}
 	}
 

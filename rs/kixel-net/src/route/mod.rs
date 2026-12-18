@@ -22,7 +22,7 @@ use std::fmt;
 use crate::Path;
 
 pub use node::Node;
-pub use prefix::{ancestors, below, heads, within, within_any, within_set};
+pub use prefix::{ancestors, below, below_except, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
 /// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
@@ -151,7 +151,6 @@ pub struct Event<A, K = Id> {
 
 /// A refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
 	/// Link cost was zero.
 	#[error("zero-cost link")]

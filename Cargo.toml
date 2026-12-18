@@ -55,6 +55,10 @@ resolver = "2"
 # Minimum for all crates. rust-toolchain.toml explains the newer build toolchain.
 rust-version = "1.96"
 
+[workspace.lints.rust]
+# Kani sets `cfg(kani)` for its harnesses; `just rs kani` proves them.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"

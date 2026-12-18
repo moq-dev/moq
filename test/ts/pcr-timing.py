@@ -37,14 +37,14 @@ import statistics
 import sys
 import time
 
-PKT = 188
-SYNC = 0x47
+from tslib import PCR_WRAP as PCR_MODULUS
+from tslib import SIZE as PKT
+from tslib import SYNC
+from tslib import pcr as parse_pcr
+from tslib import pid as pid_of
+
 HARD, SHAPE = "hard", "shape"
 TICKS_PER_MS = 27_000.0
-# The 33-bit PCR base counts 90 kHz ticks and the 9-bit extension counts 27 MHz ticks
-# within one of them, so the whole field restarts after this many 27 MHz ticks, roughly
-# every 26.5 hours.
-PCR_MODULUS = (1 << 33) * 300
 
 
 def percentile(xs, p):
@@ -53,21 +53,6 @@ def percentile(xs, p):
         return float("nan")
     k = min(len(s) - 1, max(0, int(round(p / 100.0 * (len(s) - 1)))))
     return s[k]
-
-
-def parse_pcr(p):
-    """The 33+9-bit PCR of an adaptation field, in 27 MHz ticks, or None."""
-    if (p[3] >> 4) & 0x3 not in (2, 3):  # adaptation_field_control
-        return None
-    # A PCR occupies six bytes after the flags byte, so an adaptation field shorter than
-    # seven cannot hold one however the flag is set. Without this a stream that sets
-    # PCR_flag on a short field yields a value read out of stuffing or payload, and that
-    # sample then feeds all three timing checks.
-    if p[4] < 7 or not (p[5] & 0x10):  # adaptation_field_length, PCR_flag
-        return None
-    base = (p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7)
-    ext = ((p[10] & 0x01) << 8) | p[11]
-    return base * 300 + ext
 
 
 class Scan:
@@ -98,7 +83,7 @@ class Scan:
             return
         if p[1] & 0x80:
             self.transport_error += 1
-        pid = ((p[1] & 0x1F) << 8) | p[2]
+        pid = pid_of(p)
 
         # ISO 13818-1 2.4.3.3 allows the counter to jump when the adaptation field sets
         # discontinuity_indicator, and allows one packet to be sent twice, repeating its
@@ -187,8 +172,9 @@ def scan_file(path):
             scan.feed(p)
 
 
-def scan_live(seconds):
-    """Read stdin one packet at a time, stamping each read.
+def scan_live(seconds, until_eof=False):
+    """Read stdin one packet at a time, stamping each read, for `seconds` or with `until_eof`
+    through the writer's EOF (its own process deadline bounds that).
 
     The granularity is deliberate: a coarser read cannot distinguish a run of
     packets released together from a run released on a cadence, which is the
@@ -197,7 +183,7 @@ def scan_live(seconds):
     """
     scan = Scan()
     fd = sys.stdin.buffer
-    deadline = time.monotonic() + seconds
+    deadline = math.inf if until_eof else time.monotonic() + seconds
 
     def read_exactly(n):
         """Read n bytes, or return None once the capture window has expired.
@@ -211,7 +197,7 @@ def scan_live(seconds):
         buf = b""
         while len(buf) < n:
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], left)[0]:
+            if left <= 0 or not select.select([fd], [], [], None if math.isinf(left) else left)[0]:
                 return None
             chunk = fd.read1(n - len(buf))
             if not chunk:
@@ -672,6 +658,11 @@ def main():
     ap.add_argument("--live", action="store_true", help="read stdin and stamp arrivals, grading release timing")
     ap.add_argument("--seconds", type=float, default=45.0, help="live capture window (default 45)")
     ap.add_argument(
+        "--until-eof",
+        action="store_true",
+        help="with --live, read through the writer's EOF; --seconds then only sets the coverage floor",
+    )
+    ap.add_argument(
         "--repetition-ms", type=float, default=100.0, help="max PCR value interval, TR 101 290 V1.4.1 (default 100)"
     )
     ap.add_argument(
@@ -750,7 +741,7 @@ def main():
         ap.error("--mux-rate must be positive")
 
     if args.live:
-        scan = scan_live(args.seconds)
+        scan = scan_live(args.seconds, args.until_eof)
     elif args.path:
         scan = scan_file(args.path)
     else:

@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-transcode` supports demand-driven audio transcoding (AAC <-> Opus and AC-3/E-AC-3 -> AAC/Opus, backed by pure-Rust codecs on Linux with zero FFmpeg linkage), same-resolution video codec compatibility rungs (such as HEVC/AV1 -> H.264), framerate halving (60 -> 30 fps), and auto-deinterlacing of 1080i broadcast feeds so any ingest reaches any gateway or browser. Non-goals: 10-bit HDR / tone-mapping (dropped), AV1/VP9 encoding (hardware-gated in `/quest/parked/nvenc-av1.md`), loudness normalization (LUFS), or FFmpeg dependencies.
+`moq-transcode` supports demand-driven audio transcoding (AAC <-> Opus and AC-3/E-AC-3 -> AAC/Opus, backed by pure-Rust codecs on Linux with zero FFmpeg linkage), same-resolution video codec compatibility rungs (such as HEVC/AV1 -> H.264), framerate halving (60 -> 30 fps), and auto-deinterlacing of 1080i broadcast feeds so any ingest reaches any gateway or browser. Non-goals: 10-bit HDR / tone-mapping (dropped), AV1/VP9 encoding (AV1 encoding tracked in `/quest/0.22.x/av1-encode/README.md`), loudness normalization (LUFS), or FFmpeg dependencies.
 
 ## Plan
 

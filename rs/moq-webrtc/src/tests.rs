@@ -1,4 +1,5 @@
 mod clean_end;
+mod ffmpeg;
 mod wire;
 use std::time::Duration;
 
@@ -165,7 +166,8 @@ async fn raw_view(
 	tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
 	let udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	raw_view_on(url, udp).await
+	let (task, viewer, _client_hellos) = raw_view_on(url, udp).await;
+	(task, viewer)
 }
 
 /// [`raw_view`] from `udp`.
@@ -175,11 +177,13 @@ async fn raw_view_on(
 ) -> (
 	tokio::task::JoinHandle<()>,
 	tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+	std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
 	use str0m::media::{Direction, MediaKind};
 
 	let local = udp.local_addr().unwrap();
 	let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+	let client_hellos = socket.client_hellos();
 	let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
 	for addr in socket.locals() {
 		rtc.add_local_candidate(str0m::Candidate::host(*addr, "udp").unwrap());
@@ -204,7 +208,7 @@ async fn raw_view_on(
 			}
 		}
 	});
-	(task, rx)
+	(task, rx, client_hellos)
 }
 
 /// The next payload `viewer` receives, or `None` once the server closed.
@@ -421,7 +425,9 @@ async fn a_whep_viewer_joining_after_the_catalog_ends_plays_the_rest() {
 }
 
 /// A viewer re-offering from the address its abandoned session still holds plays on its
-/// new session: the new session's ICE confirms the path, so the address moves to it.
+/// new session: the new session's ICE confirms the path, so the address moves to it. Its
+/// first DTLS flight, which can beat that confirm, reaches the new session, so it plays
+/// without resending its ClientHello.
 #[tokio::test]
 async fn a_reoffer_from_the_same_address_plays() {
 	kio::clock::host_time(); // real sockets
@@ -431,16 +437,21 @@ async fn a_reoffer_from_the_same_address_plays() {
 
 	let (url, http, mut sessions) = serve_whep(&origin).await;
 	let udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	let (old, mut viewer) = raw_view_on(url.clone(), udp.clone()).await;
+	let (old, mut viewer, _) = raw_view_on(url.clone(), udp.clone()).await;
 	let _old_session = sessions.recv().await.unwrap();
 	assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
 
 	// The peer drops its connection without a word, then offers again from the same address.
 	old.abort();
 	let _ = old.await;
-	let (_new, mut viewer) = raw_view_on(url, udp).await;
+	let (_new, mut viewer, client_hellos) = raw_view_on(url, udp).await;
 	let _new_session = sessions.recv().await.unwrap();
 	assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
+	assert_eq!(
+		client_hellos.load(std::sync::atomic::Ordering::Relaxed),
+		1,
+		"the first flight was lost and retransmitted"
+	);
 	http.abort();
 }
 
@@ -513,26 +524,29 @@ async fn a_whip_push_stays_on_its_identity_until_the_route_dies() {
 	http.abort();
 }
 
-/// Serve WHIP at `/whip/ingested` under `rate`, sending each session's task out.
-async fn serve_capped_whip(
-	rate: moq_net::bandwidth::Limit,
+/// Serve WHIP at `/whip/ingested`, under `rate` if any, sending each session's task out,
+/// and the origin it ingests into.
+async fn serve_whip(
+	rate: Option<moq_net::bandwidth::Limit>,
 ) -> (
 	std::net::SocketAddr,
 	tokio::task::JoinHandle<()>,
 	tokio::sync::mpsc::Receiver<tokio::task::JoinHandle<crate::Result<()>>>,
+	moq_net::origin::Producer,
 ) {
 	let server = Server::bind("127.0.0.1:0".parse().unwrap(), server::Config::default())
 		.await
 		.unwrap();
 	let origin = moq_tokio::origin::spawn();
+	let ingest = origin.clone();
 	let (sessions_tx, sessions) = tokio::sync::mpsc::channel(1);
 	let app = Router::new().route(
 		"/whip/ingested",
 		axum::routing::post(move |offer: String| {
-			let (server, origin, rate, sessions) = (server.clone(), origin.clone(), rate.clone(), sessions_tx.clone());
+			let (server, origin, rate, sessions) = (server.clone(), ingest.clone(), rate.clone(), sessions_tx.clone());
 			async move {
 				let mut request = server::whip::Request::new(&origin, moq_net::Path::from_static("ingested"), &offer);
-				request.rate = Some(rate);
+				request.rate = rate;
 				let response = server::whip::accept(&server, request).await.unwrap();
 				let answer = response.answer.clone();
 				let location = format!("/whip/ingested/{}", response.resource_id);
@@ -542,7 +556,7 @@ async fn serve_capped_whip(
 		}),
 	);
 	let (address, http) = serve(app).await;
-	(address, http, sessions)
+	(address, http, sessions, origin)
 }
 
 /// Push the `source` broadcast in `origin` to the WHIP server at `address`.
@@ -592,7 +606,7 @@ async fn a_capped_whip_publisher_is_steered_by_remb() {
 	);
 
 	let rate = moq_net::bandwidth::Limit::new(moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_mbps(2)));
-	let (address, http, mut sessions) = serve_capped_whip(rate.clone()).await;
+	let (address, http, mut sessions, _) = serve_whip(Some(rate.clone())).await;
 	let pushed = push_whip(&origin, address).await;
 	let session = kio::clock::timeout(TIMEOUT, sessions.recv()).await.unwrap().unwrap();
 
@@ -619,7 +633,7 @@ async fn a_whip_publisher_past_its_cap_plus_burst_is_closed() {
 	// 8 kbps with a tenth of a second of burst allows 100 bytes up front.
 	let cap =
 		moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_kbps(8)).with_burst(Duration::from_millis(100));
-	let (address, http, mut sessions) = serve_capped_whip(moq_net::bandwidth::Limit::new(cap)).await;
+	let (address, http, mut sessions, _) = serve_whip(Some(moq_net::bandwidth::Limit::new(cap))).await;
 	const LOUD: &[u8] = &[0xfc; 1000];
 	let mut live = Live::new(&mut *opus);
 	live.push(LOUD);

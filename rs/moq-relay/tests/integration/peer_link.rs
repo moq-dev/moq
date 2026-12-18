@@ -993,6 +993,38 @@ async fn unlisted_direct_reads_follow_each_viewers_source_grant() {
 	}
 }
 
+/// A served session keeps its cluster: with the caller's handle gone, a subscriber's
+/// unlisted read still reaches the resolver and its frames.
+#[kio::test]
+async fn unlisted_reads_outlive_the_callers_cluster_handle() {
+	use moq_net::{Path, broadcast, origin, track};
+	let recording = broadcast::Info::new().produce();
+	let video = recording
+		.create_track(
+			"video",
+			track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
+		.unwrap();
+	let answer = origin::Unlisted::new(Path::from_static("camera/a"), &recording);
+	let cluster = crate::memory::cluster();
+	cluster.on_unlisted(move |request| {
+		if request.path().as_str() == "replay/a" {
+			request.serve_unlisted(answer.clone());
+		}
+	});
+	let (session, _lease) = viewer(&cluster, newest(), read_grant("camera/a")).await;
+	drop(cluster);
+	let replay = session.consume_broadcast("replay/a").unwrap();
+	let mut sub = replay.track("video").unwrap().subscribe(None).await.unwrap();
+	video
+		.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"first"))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = sub.recv_group().await.unwrap().unwrap();
+	assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"first".as_ref());
+}
+
 #[kio::test]
 async fn peers_never_consult_the_unlisted_resolver() {
 	let cluster = crate::memory::cluster();

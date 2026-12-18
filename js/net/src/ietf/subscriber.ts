@@ -6,6 +6,7 @@ import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway } from "../connection/goaway.ts";
+import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -25,7 +26,7 @@ import {
 } from "../error.ts";
 import { askedAlone, type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
-import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
+import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute, withDraining } from "../hop.ts";
 import { dropHole, finalKey, hiddenBelow, hooks, runGaps } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
@@ -250,8 +251,11 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Settles when the peer sends GOAWAY, ranking this session's routes last.
-	#goaway?: GetPromise<Goaway>;
+	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	#draining: Getter<boolean>;
+	// The drain state every route through this session carries: what a route announced anew
+	// takes and what a change is compared against, so a flip between the two never strands one.
+	#drain: boolean;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
@@ -270,6 +274,7 @@ export class Subscriber {
 		cluster,
 		hidden = false,
 		goaway,
+		liveness,
 		grant,
 		auth,
 		limits = LIMITS,
@@ -283,8 +288,10 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Settles when the peer sends GOAWAY. */
+		/** Settles when the peer sends GOAWAY, which ranks this session's routes last. */
 		goaway?: GetPromise<Goaway>;
+		/** The peer's liveness, on a transport that probes it: stale ranks routes last until heard. */
+		liveness?: Getter<Liveness>;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
@@ -299,29 +306,32 @@ export class Subscriber {
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
-		this.#goaway = goaway;
 		this.#grant = grant;
 		this.#auth = auth;
-		// A draining peer usually stops publishing namespaces, so rank its routes last from the
-		// signal itself. Waiting for another message would leave the route primary until close.
-		void goaway?.then(() => this.#drainAnnounced());
+		// A draining peer usually stops publishing namespaces, and a stale one says nothing, so
+		// rank its routes last from the session's state itself, and restore them once a stale
+		// peer is heard. Waiting for another message would leave the route primary until close.
+		// Requests keep opening here until a replacement session's route outranks this one,
+		// deliberately past draft-22 section 9.2's SHOULD NOT: refusing them would fail
+		// requests that land before the replacement is up.
+		this.#draining = draining(goaway, liveness);
+		this.#drain = this.#draining.peek();
+		// Let go once the session ends: a caller may hold its `liveness` long after.
+		const stop = this.#draining.subscribe(() => this.#redrain());
+		void quic?.closed.then(stop, stop);
 	}
 
-	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
-	// session's route outranks this one, deliberately past draft-22 section 9.2's SHOULD
-	// NOT: refusing them would fail requests that land before the replacement is up.
-	#goingAway(): boolean {
-		return this.#goaway?.peek() !== undefined;
-	}
-
-	// A route ranks below every available one, at its real cost, once the peer has asked us to leave.
+	// A route ranks below every available one, at its real cost, while this session drains.
+	// moq-transport carries no drain of its own, so it drains exactly while the session does.
 	#drained(route: WireRoute): WireRoute {
-		if (!this.#goingAway() || route.draining) return route;
-		return { ...route, draining: true };
+		return withDraining(route, this.#drain);
 	}
 
-	// Rank every live advertisement last. Idempotent, since the signal stays set.
-	#drainAnnounced(): void {
+	// Re-rank every live advertisement once the session's drain state moved.
+	#redrain(): void {
+		const drain = this.#draining.peek();
+		if (drain === this.#drain) return;
+		this.#drain = drain;
 		for (const [path, info] of this.#announced) {
 			this.#settleAnnounce(path, info);
 		}
@@ -372,7 +382,7 @@ export class Subscriber {
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -428,8 +438,9 @@ export class Subscriber {
 		}
 		// moq-transport carries no identity, so each namespace the peer advertises anew is a
 		// stream of its own, even one it advertised before on this session.
-		route = this.#drained({ ...route, identity: Mint.fresh(), epoch: 0n });
-		const entry: Announced = { adverts: [{ id, route }], route };
+		route = { ...route, identity: Mint.fresh(), epoch: 0n };
+		const entry: Announced = { adverts: [{ id, route }], route: this.#drained(route) };
+		route = entry.route;
 		this.#announced.set(path, entry);
 		this.#consumes.announce(path, entry, route);
 
@@ -1220,16 +1231,19 @@ export class Subscriber {
 				ietf: this.#session.version,
 			});
 			producer = staged.producer;
-			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
+			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
+			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
 			const requests = producer.requests();
 			fills = this.#runFills(broadcast, producer, requests, signal);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
+			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
+			// only say what to ask upstream.
+			const wanted = producer.demand().wanted;
 			for (;;) {
 				if (hooks.trackReleased(producer).peek() !== undefined) return;
-				const subscription = hooks.requested(producer).peek();
-				if (!subscription) {
+				if (!wanted.peek()) {
 					hooks.releaseTrack(producer);
 					return;
 				}
@@ -1239,7 +1253,9 @@ export class Subscriber {
 					continue;
 				}
 				await untilAborted(
-					Promise.resolve(Signal.race(hooks.requested(producer), subscribing, hooks.trackReleased(producer))),
+					Promise.resolve(
+						Signal.race(hooks.requested(producer), subscribing, wanted, hooks.trackReleased(producer)),
+					),
 					signal,
 				);
 			}

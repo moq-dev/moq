@@ -283,8 +283,8 @@ impl<S: ObjectStore> Producer<S> {
 	/// Record until the broadcast ends, or a [`Finisher`] asks, then write each track `end` and
 	/// the broadcast's `.end`.
 	///
-	/// Before restarting, ensure LIST sees the previous run's media. A finish infers the
-	/// position from visible objects. A different end hidden from LIST causes
+	/// Before restarting, ensure LIST sees the previous run's media, or use a fresh prefix when
+	/// you cannot (see the crate docs). A finish infers the position from visible objects. A different end hidden from LIST causes
 	/// [`Error::Conflict`] in create-only mode. Restart once the marker is visible.
 	///
 	/// Fails at once with [`Error::InfoRefresh`] when [`Config::info_refresh`] is zero. Returns at

@@ -24,6 +24,7 @@ mod compress;
 mod corpus;
 mod datagram;
 pub(crate) mod error;
+mod fetch;
 mod goaway;
 mod group;
 mod identity;
@@ -62,6 +63,7 @@ pub use announce::*;
 pub use auth::*;
 pub(crate) use compress::*;
 pub use datagram::*;
+pub use fetch::*;
 pub use goaway::*;
 pub use group::*;
 pub use info::*;
@@ -83,3 +85,6 @@ pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;
 pub use version::Version;
+
+#[cfg(all(test, feature = "async"))]
+pub(crate) use publisher::accounting_model::scheduled;

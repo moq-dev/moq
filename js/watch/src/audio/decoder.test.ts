@@ -1924,6 +1924,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		delay,
 		enabled,
 		error: decoder.out.error,
+		jitter: defined(decoder.out.jitter),
 		// A muted preview observing the same arrivals through its own subscription.
 		preview(path: Moq.Path.Valid) {
 			enabled.set(false);
@@ -2042,6 +2043,33 @@ for (const same of [true, false]) {
 		}
 	});
 }
+
+it("exposes the measured arrival jitter while decoding", async () => {
+	const smooth = await livePlayback(1);
+	try {
+		await smooth.run(20_000);
+		const steady = smooth.jitter.peek();
+		expect(steady?.asMillis()).toBeLessThan(33);
+
+		smooth.enabled.set(false);
+		await smooth.run(20_100);
+		expect(smooth.jitter.peek()).toBeUndefined();
+	} finally {
+		await smooth.close();
+	}
+
+	// Flushed in runs of 12, so each run's first frame lands ~220ms late.
+	const bursty = await livePlayback(12);
+	try {
+		expect(bursty.jitter.peek()).toBeUndefined();
+		await bursty.run(20_000);
+		expect(bursty.jitter.peek()?.asMillis()).toBeGreaterThan(200);
+	} finally {
+		await bursty.close();
+	}
+	// Closing mid-playback stops decoding, so no estimate remains.
+	expect(bursty.jitter.peek()).toBeUndefined();
+});
 
 // The arrival estimate and the ordered read are two subscriptions to one track, and the publisher
 // sees the higher priority, so a drop reaches it only when both follow.

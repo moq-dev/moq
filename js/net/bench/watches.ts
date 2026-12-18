@@ -1,7 +1,7 @@
 /** Run with just js bench watches. Median of five fresh sessions after warmup. */
 import { chromium } from "playwright";
 import { ALPN_07 } from "../src/lite/version.ts";
-import type { Case, Measure } from "./watches-browser.ts";
+import type { Case } from "./watches-browser.ts";
 
 const build = await Bun.build({
 	entrypoints: [`${import.meta.dir}/watches-browser.ts`],
@@ -24,7 +24,10 @@ try {
 	await page.goto("https://bench.invalid/");
 	await page.addScriptTag({ content: await build.outputs[0].text() });
 	const run = (config: Case) =>
-		page.evaluate((config) => (globalThis as unknown as { measure: Measure }).measure(config), config);
+		page.evaluate((config) => {
+			if (!globalThis.measureWatches) throw new Error("the watches page has not loaded");
+			return globalThis.measureWatches(config);
+		}, config);
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send("Performance.enable", { timeDomain: "threadTicks" });
 	const cpu = async () => {

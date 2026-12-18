@@ -86,6 +86,9 @@ mod erased;
 mod atomic;
 mod specs;
 
+mod eviction;
+pub use eviction::Eviction;
+
 use specs::drain_front;
 #[cfg(verus_keep_ghost)]
 use specs::items;
@@ -1922,6 +1925,35 @@ impl<T: Send + Sync + 'static> Writer<T> {
 			false => 0,
 		};
 		self.heap + list
+	}
+
+	/// Each index whose eviction frees heap, in increasing order, with [`Self::heap`] once
+	/// [`Self::evict`] runs to it from here: the end of each segment, which retires whole.
+	pub fn evictions(&self) -> impl Iterator<Item = Eviction> + '_ {
+		let list = self.heap() - self.heap;
+		let end = |at: usize| {
+			// SAFETY: the writer's segments are live while `&self` is borrowed.
+			let segment = unsafe { self.segments[at].as_ref() };
+			segment.start + segment.filled.unverified().load(Ordering::Relaxed) as u64
+		};
+		let mut heap = self.heap;
+		(0..self.segments.len()).filter_map(move |at| {
+			// SAFETY: as above.
+			heap -= Segment::<T>::heap(unsafe { self.segments[at].as_ref() }.capacity);
+			match at + 1 == self.segments.len() {
+				// An emptied log frees its spilled list too.
+				true => Some(Eviction {
+					index: end(at),
+					heap_after: heap,
+				}),
+				// A segment ending where the next one does (an empty reservation) retires with it.
+				false if end(at + 1) == end(at) => None,
+				false => Some(Eviction {
+					index: end(at),
+					heap_after: heap + list,
+				}),
+			}
+		})
 	}
 
 	/// The committed entry at `index`, unless it was evicted.

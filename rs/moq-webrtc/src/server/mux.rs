@@ -19,10 +19,15 @@
 //! and a spoofed source proves nothing. The claim takes the address once the
 //! claimant's own ICE connects, if the address answered one of the claimant's checks
 //! ([`Route::confirm`]), which proves its peer is there since only that address saw the
-//! check (STUN responses go to both sessions meanwhile), or once the holder ends. So
+//! check (STUN responses and DTLS go to both sessions meanwhile), or once the holder ends. So
 //! a peer that re-offers from the same address reaches its new session, and neither
 //! a forged request nor a session answering its own check from a spoofed source
-//! moves anyone's traffic.
+//! moves anyone's traffic. DTLS goes to the claimant too because a re-offering peer starts
+//! its handshake as soon as its own ICE connects, which can be just before ours confirms;
+//! otherwise its first flight would reach only the abandoned session and wait out a
+//! retransmit. str0m accepts DTLS from any source but answers only on its ICE-selected
+//! pair, so a forged claimant cannot reply toward the claimed address. Media stays with
+//! the holder, so a standing forged claim copies no media, and the copy counts only once.
 //!
 //! Backpressure mirrors a UDP socket buffer: each session has a bounded inbox
 //! and a full inbox drops the datagram (WebRTC tolerates loss). A closed inbox
@@ -188,7 +193,8 @@ impl Registry {
 	/// A binding request goes to the session it names. Signed with that session's password,
 	/// it takes `src` if no live session holds it, or else claims it. A forged one moves
 	/// nothing, and the named session drops it. A STUN answer goes to both the holder and
-	/// the claimant, since either may have sent the check; anything else to the holder.
+	/// the claimant, since either may have sent the check, and so does DTLS, since a
+	/// re-offering peer's first flight can beat its claim's confirm; media to the holder.
 	fn route(&mut self, src: SocketAddr, datagram: &Datagram) -> ([Option<Arc<Entry>>; 2], bool) {
 		match datagram {
 			Datagram::Request(request) => {
@@ -220,7 +226,7 @@ impl Registry {
 				}
 				([Some(entry), None], signed)
 			}
-			Datagram::Answer => ([self.holder(src), self.claims.get(&src).cloned()], false),
+			Datagram::Answer | Datagram::Dtls => ([self.holder(src), self.claims.get(&src).cloned()], false),
 			Datagram::Other => ([self.holder(src), None], false),
 		}
 	}
@@ -276,15 +282,19 @@ enum Datagram<'a> {
 	Request(Box<StunMessage<'a>>),
 	/// A successful or failed STUN binding response.
 	Answer,
-	/// Traffic for the address holder, including STUN keepalives, DTLS, RTP and RTCP.
+	/// A DTLS record (RFC 7983).
+	Dtls,
+	/// Traffic for the address holder, including STUN keepalives, RTP and RTCP.
 	Other,
 }
 
 impl<'a> Datagram<'a> {
 	fn parse(data: &'a [u8]) -> Self {
 		// Only STUN starts with 0..=3 (RFC 7983), so media skips the parse.
-		if data.first().is_none_or(|first| *first > 3) {
-			return Self::Other;
+		match data.first() {
+			Some(0..=3) => {}
+			Some(20..=63) => return Self::Dtls,
+			_ => return Self::Other,
 		}
 		match StunMessage::parse(data) {
 			Ok(message) if message.is_binding_request() => Self::Request(Box::new(message)),
@@ -405,14 +415,19 @@ async fn demux(socket: Arc<UdpSocket>, state: Arc<UdpSocketState>, registry: Arc
 		for data in buf[..meta.len].chunks(meta.stride.max(1)) {
 			let datagram = Datagram::parse(data);
 			let (targets, signed) = registry.lock().unwrap().route(src, &datagram);
+			// DTLS fanned out to a claimant counts once. A shared STUN answer counts
+			// only on the session whose check it answers.
+			let mut counted = false;
 			for entry in targets.into_iter().flatten() {
 				// A full inbox drops the packet, just like a UDP socket.
-				let _ = entry.sender.try_send(Packet {
+				let sent = entry.sender.try_send(Packet {
 					data: data.to_vec(),
 					src,
 					dst_ip: meta.dst_ip,
 					signed,
+					copy: counted,
 				});
+				counted |= sent.is_ok() && matches!(datagram, Datagram::Dtls);
 			}
 		}
 	}
@@ -527,6 +542,7 @@ mod tests {
 				.data
 		};
 		const DTLS: &[u8] = &[22, 254, 253];
+		const RTP: &[u8] = &[128, 111, 0, 1];
 		let peer_addr = peer.local_addr().unwrap();
 		let mut buf = [0; 1024];
 		let len = StunMessage::binding_reply(TransId::new(), peer_addr)
@@ -548,8 +564,9 @@ mod tests {
 		send(answer).await;
 		assert_eq!(recv(&mut old_inbound).await, answer);
 
-		// Signed: a claim, so the new session gets the answers to its checks, while the old one
-		// keeps the address.
+		// Signed: a claim, so the new session gets the answers to its checks and DTLS, which a
+		// re-offering peer can send before the claim confirms, while the old one keeps the
+		// address and alone gets media.
 		let request = binding_request(&new);
 		send(&request).await;
 		assert_eq!(recv(&mut new_inbound).await, request);
@@ -558,11 +575,16 @@ mod tests {
 		assert_eq!(recv(&mut new_inbound).await, answer);
 		send(DTLS).await;
 		assert_eq!(recv(&mut old_inbound).await, DTLS, "a claim moved the address");
+		assert_eq!(recv(&mut new_inbound).await, DTLS, "the claimant missed DTLS");
+		send(RTP).await;
+		assert_eq!(recv(&mut old_inbound).await, RTP, "a claim moved the address");
 
 		// Confirmed: the address moves.
 		new_inbound.route.as_ref().unwrap().confirm(peer_addr);
 		send(DTLS).await;
-		assert_eq!(recv(&mut new_inbound).await, DTLS);
+		assert_eq!(recv(&mut new_inbound).await, DTLS, "an unconfirmed claim got media");
+		send(RTP).await;
+		assert_eq!(recv(&mut new_inbound).await, RTP);
 		assert!(
 			old_inbound.packets.try_recv().is_err(),
 			"the old session kept the address"

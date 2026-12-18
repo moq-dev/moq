@@ -85,6 +85,8 @@ pub(crate) struct Connection {
 	send: mpsc::Sender<(Instant, Bytes)>,
 	received: mpsc::Receiver<(Instant, Bytes)>,
 	statistics: watch::Receiver<SocketStatistics>,
+	/// Ends the connection at once instead of draining it; see [`abort`](Self::abort).
+	abort: oneshot::Sender<()>,
 }
 
 impl Connection {
@@ -101,6 +103,7 @@ impl Connection {
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
 		let (report, statistics) = watch::channel(SocketStatistics::default());
+		let (abort, aborted) = oneshot::channel();
 		let task = Task {
 			connection: DuplexConnection::new(connection),
 			clock,
@@ -111,6 +114,7 @@ impl Connection {
 			outgoing,
 			released,
 			report,
+			aborted,
 		};
 		tokio::spawn(async move {
 			let (held, released) = task.run().await;
@@ -125,7 +129,15 @@ impl Connection {
 			send,
 			received,
 			statistics,
+			abort,
 		}
+	}
+
+	/// Shut the connection down now: send the peer a shutdown, stop reading what it sends, and
+	/// report the final statistics, rather than waiting, as dropping does, for a peer that may
+	/// never stop sending.
+	pub fn abort(self) {
+		let _ = self.abort.send(());
 	}
 
 	/// What the handshake settled on, including each direction's TSBPD latency.
@@ -286,6 +298,8 @@ struct Task {
 	outgoing: mpsc::Receiver<(Instant, Bytes)>,
 	released: mpsc::Sender<(Instant, Bytes)>,
 	report: watch::Sender<SocketStatistics>,
+	/// Fires when the handle aborts, or fails once the handle is gone without aborting.
+	aborted: oneshot::Receiver<()>,
 }
 
 impl Task {
@@ -300,6 +314,7 @@ impl Task {
 		let mut sending = true;
 		// A payload TSBPD released, waiting for room in `released`.
 		let mut held = None;
+		let mut abort = false;
 		loop {
 			let now = self.clock.now();
 			if self.connection.should_close(now) {
@@ -341,11 +356,30 @@ impl Task {
 					let data = data.map(|(at, payload)| (self.clock.to_srt(at), payload));
 					self.connection.handle_data_input(self.clock.now(), data);
 				}
+				aborted = &mut self.aborted, if !self.aborted.is_terminated() => {
+					if aborted.is_ok() {
+						abort = true;
+					}
+				}
+			}
+			if abort {
+				self.abort().await;
+				break;
 			}
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
 		(held, self.released)
+	}
+
+	/// Send the peer a shutdown and stop. kodecs-srt has no public abort, and its idle timeout
+	/// is the public way to queue a shutdown and stop taking the peer's packets.
+	async fn abort(&mut self) {
+		let now = self.clock.now();
+		self.connection.on_peer_idle_timeout(now);
+		while let Some(packet) = self.connection.next_packet(now) {
+			let _ = self.socket.send(&mut self.buffer, &packet, self.local).await;
+		}
 	}
 }
 

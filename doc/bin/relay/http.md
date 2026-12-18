@@ -55,7 +55,8 @@ groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
 sessions and requests, through the wire and control bytes below, counts only
-when [stats](/bin/relay/config#stats) are collected. Aggregate mode combines
+when [stats](/bin/relay/config#stats) are collected, by default whenever the
+internal listener is set. Aggregate mode combines
 all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
 belong to a node exporter.
 

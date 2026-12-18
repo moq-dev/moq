@@ -402,6 +402,20 @@ func (f *Fill) Start() Position {
 	return f.inner.Start()
 }
 
+// Floor is the oldest group the first group may start at: Start's group, unless
+// that is a reader's time start no cached group places. Then the first group is
+// the one containing the time, the newest starting at or before it, from the
+// floor up. A handler with an index may Accept that group, or drop the start's
+// key when none from the floor does; one knowing groups only by key serves the
+// start as any other. A drop starts the reader at the group just below the
+// floor, at its end once that group ended whole at or before the time, or past
+// the time when the floor is 0. Readers still want the start's key, not the
+// group answering it, so watch IsWanted and Unwanted on the start's key while
+// serving that group.
+func (f *Fill) Floor() uint64 {
+	return f.inner.Floor()
+}
+
 // End is the exclusive end group.
 func (f *Fill) End() uint64 {
 	return f.inner.End()

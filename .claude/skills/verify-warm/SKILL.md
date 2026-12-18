@@ -1,6 +1,6 @@
 ---
 name: verify-warm
-description: Model-check warm-pull routing convergence (`rs/moq-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/moq-net`.
+description: Model-check warm-pull routing convergence (`rs/kixel-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/kixel-net`.
 paths:
   - "rs/kixel-net/**"
   - "rs/moq-net/**"
@@ -8,12 +8,12 @@ paths:
 
 # Verify warm pulls settle
 
-`rs/moq-net/verify/warm/WarmSettle.tla` checks that relays choosing between their route and a neighbour's warm copy stop moving their pulls and feed every reader once outside events stop. Its header states the model, each `Rule`, and the scope; each rule and `.cfg` carries its own comment.
+`rs/kixel-net/verify/warm/WarmSettle.tla` checks that relays choosing between their route and a neighbour's warm copy stop moving their pulls and feed every reader once outside events stop. Its header states the model, each `Rule`, and the scope; each rule and `.cfg` carries its own comment.
 
 ## Run
 
 ```sh
-quest gate just rs tla moq-net/verify/warm/WarmSettle.tla -config rs/moq-net/verify/warm/Drones.cfg
+quest gate just rs tla kixel-net/verify/warm/WarmSettle.tla -config rs/kixel-net/verify/warm/Drones.cfg
 ```
 
 | Config | States, time at four workers |

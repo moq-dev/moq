@@ -84,7 +84,9 @@ fn manual() -> kio::clock::Installed {
 
 /// Build a cluster and spawn its driver, the way an embedding edge runs one. A
 /// failed driver panics its task.
-fn spawn_cluster(options: moq_relay::cluster::Options) -> moq_relay::cluster::Cluster {
+fn spawn_cluster(mut options: moq_relay::cluster::Options) -> moq_relay::cluster::Cluster {
+	// Unbounded unless the test brings a cache, so evictions never depend on host memory.
+	options.cache.get_or_insert_with(moq_relay::cache::Cache::unbounded);
 	let (cluster, driver) = moq_relay::cluster::Cluster::new(options).expect("cluster init");
 	tokio::spawn(async move {
 		if let Err(err) = driver.run().await {

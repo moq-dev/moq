@@ -415,6 +415,8 @@ impl Operating {
 			.collect();
 		let mut options = cluster::Options::new(config);
 		options.sim = Some(moq_tokio::client::Sim::Network(network));
+		// No cache governor sampling memory beside the scrape either.
+		options.cache = Some(moq_relay::cache::Cache::unbounded());
 		let (cluster, driver) = cluster::Cluster::new(options).unwrap();
 		// No dial deadline, so an unanswered dial never times out into a redial.
 		let mut connect = moq_tokio::connect::Config::default();

@@ -112,7 +112,7 @@ impl Subscriber {
 					record.pending.insert(run, Pending::own(hole));
 				}
 				record.skipped.forget(0..end);
-				record.delivered.forget_below(end);
+				record.delivered.pass_below(end);
 			}
 			polled
 		});

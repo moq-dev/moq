@@ -1342,20 +1342,13 @@ mod tests {
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
 	}
 
-	/// With the OpenH264 fallback compiled in beside the platform's hardware
-	/// codec, automatic selection opens the hardware one to encode and to decode.
-	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
-	#[cfg_attr(
-		target_os = "android",
-		ignore = "needs an Android device or emulator: just rs android-test"
-	)]
+	/// With the OpenH264 fallback compiled in beside VideoToolbox, automatic
+	/// selection opens VideoToolbox to encode and to decode. rs/moq-android-test
+	/// checks the same of MediaCodec on a device.
+	#[cfg(all(feature = "openh264", apple))]
 	#[test]
 	fn auto_prefers_hardware_over_openh264() {
-		let hardware = if cfg!(target_os = "android") {
-			"mediacodec"
-		} else {
-			"videotoolbox"
-		};
+		let hardware = "videotoolbox";
 		// The fallback opens here, so passing it over below is selection's choice.
 		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
 

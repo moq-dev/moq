@@ -48,7 +48,12 @@ so a member who arrives late can fetch the last few seconds. While
 `microphone.enabled` is on, the microphone keeps raw audio and encodes it once
 someone listens. Turn either off to stop that capture. Turning the microphone
 off mutes it rather than removing it, so listeners stay subscribed and hear
-the next word at once.
+the next word at once. `Local` also takes `stats`, `probe`, `sample`, and
+`echoPath`, which it passes to both broadcasts (`local.camera.broadcast` and
+`local.screen.broadcast`). A path such as `viewers` resolves to the same
+`{identity}/viewers` prefix for both, so a viewer watching both gives each player
+its own echo name. The empty reference `""` keeps each broadcast's feedback under
+its own path instead. Either way, viewers need tokens that let them publish there.
 
 On a public prefix, skip the token and dial that path directly. The conferencing
 demo at [`demo/web`](https://github.com/moq-dev/moq/tree/main/demo/web) (`meet.html`)

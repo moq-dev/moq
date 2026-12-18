@@ -4,7 +4,7 @@
 
 Put active cross-language wire, catalog, and audio-jitter test fixtures in one top-level `vectors/` directory (keeping `sh/rs/reads.sh` and JS relative-path detection intact for non-vector cross-tree reads), move `rs/moq-interop`'s Rust client binaries inside `rs/moq-interop/src/bin/`, and group `test/`'s 26 flat directories into clear tiers (`lib/`, `interop/`, `scenarios/`, `quality/`, `smoke/`) while moving `test/route-bench.sh` into `bench/`.
 
-Non-goals: moving `rs/` or `js/` library crates, moving E2EE fixtures (scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md)), deleting `sh/rs/reads.sh` or `sh/js/workspace.py`'s relative-input scanner (which still protect non-vector reads such as `packaging/moq-relay/moq-relay.service`, `nix/modules/moq-relay.nix`, cross-crate `test_data/`, `verify/route-algebra`, and `stream-credit` harness imports), extracting `test/smoke/`, or changing any test assertions or protocol semantics.
+Non-goals: moving `rs/` or `js/` library crates, moving E2EE fixtures (scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md)), deleting `sh/rs/reads.sh` or `sh/js/workspace.py`'s relative-input scanner (which still protect non-vector reads such as `packaging/moq-relay/moq-relay.service`, `nix/modules/moq-relay.nix`, cross-crate `test_data/`, and `stream-credit` harness imports), extracting `test/smoke/`, or changing any test assertions or protocol semantics.
 
 ## Plan
 

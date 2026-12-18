@@ -15,7 +15,6 @@ pub(crate) fn close(err: Error) -> crate::stats::RouteClose {
 		Error::Role | Error::Partial => RouteClose::Role,
 		Error::Unasked | Error::Unrouted => RouteClose::Unasked,
 		Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => RouteClose::Other,
-		_ => RouteClose::Other,
 	}
 }
 
@@ -115,27 +114,5 @@ fn outside<'a, V>(
 	prefix: &crate::Path,
 	skips: &'a std::collections::BTreeSet<crate::Path>,
 ) -> impl Iterator<Item = (&'a crate::Path, &'a V)> + 'a {
-	use std::ops::Bound;
-	// Whole segments beneath it lie in `prefix/`..`prefix0`; the root excludes only itself.
-	let end = (!prefix.is_empty()).then(|| format!("{prefix}0"));
-	let mut from = match prefix.is_empty() {
-		true => Bound::Excluded(String::new()),
-		false => Bound::Included(format!("{prefix}/")),
-	};
-	std::iter::from_fn(move || {
-		loop {
-			let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-			let lower = from.as_ref().map(String::as_str);
-			let (path, value) = map.range::<str, _>((lower, upper)).next()?;
-			let skip = heads(path).find(|head| skips.contains(*head));
-			// Past a skipped region's own path lie its siblings, then its subtree.
-			from = match skip {
-				Some(skip) if skip != path.as_str() => Bound::Included(format!("{skip}0")),
-				_ => Bound::Excluded(path.to_string()),
-			};
-			if skip.is_none() {
-				return Some((path, value));
-			}
-		}
-	})
+	below_except(map, prefix, skips).filter(|(path, _)| !skips.contains(*path))
 }

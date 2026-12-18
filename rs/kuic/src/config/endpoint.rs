@@ -167,7 +167,7 @@ impl Config {
 				prk.expand_slice(&[b"moq-quic cid key"], &mut cid_key)
 					.expect("8 bytes fit HKDF-SHA256");
 				(
-					Arc::new(Hmac::new(sha, reset_key.as_ref())),
+					Arc::new(Hmac::new(&provider, sha, reset_key.as_ref())),
 					Some(u64::from_le_bytes(cid_key)),
 					Duration::from_millis(1),
 				)
@@ -175,7 +175,11 @@ impl Config {
 			None => {
 				let mut reset_key = [0; 64];
 				crate::entropy::secret(&provider, &mut reset_key);
-				(Arc::new(Hmac::new(sha, &reset_key)), None, Duration::from_millis(20))
+				(
+					Arc::new(Hmac::new(&provider, sha, &reset_key)),
+					None,
+					Duration::from_millis(20),
+				)
 			}
 		};
 

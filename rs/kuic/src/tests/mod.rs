@@ -2745,6 +2745,29 @@ fn conn_flow_control() {
 	);
 }
 
+/// With no `receive_window` set, one peer can make the other buffer at most 4 MiB across all of its
+/// streams, however many it opens.
+#[test]
+fn default_conn_window_is_bounded() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	let stream_window = transport::Config::default().stream_receive_window().into_inner() as usize;
+	let msg = vec![0xAB; stream_window];
+
+	let mut written = 0;
+	for _ in 0..8 {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		if let Poll::Ready(result) = pair.client_send(client_ch, s).try_write(&mut &msg[..]) {
+			written += result.unwrap();
+		}
+	}
+	assert_eq!(written, 4 << 20);
+}
+
 #[test]
 fn stop_opens_bidi() {
 	let _guard = subscribe();

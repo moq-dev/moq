@@ -49,6 +49,12 @@ jobs:
 
       - uses: ./.github/actions/just
 
+      # package-ffi.sh pins the lib modules with `go mod edit`.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sh/go/modzip/go.mod
+          cache: false
+
       - name: Select native artifacts
         id: native
         env:
@@ -112,10 +118,60 @@ jobs:
           name: go-package
           path: release-out/*
 
+  # A cgo library compiles without linking, so a missing system library in a
+  # lib module's LDFLAGS only shows when a consumer links a binary on that
+  # platform. Link one on each before publishing. A Windows failure is reported
+  # but doesn't block it: Go's default MinGW toolchain can't yet link the
+  # MSVC-built moq_ffi.lib (https://github.com/moq-dev/moq/issues/12345).
+  link:
+    name: Link (${{ matrix.platform }})
+    needs: [ffi, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - platform: darwin/arm64
+            runner: macos-latest
+          - platform: windows/amd64
+            runner: windows-latest
+            allow-failure: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.allow-failure || false }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sh/go/modzip/go.mod
+          cache: false
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: go-package
+          path: go-out
+
+      - name: Link a consumer
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: just go link-test "go-out/moq-ffi-${BUILD_VERSION}-go.tar.gz"
+
   publish:
     # sh/gh/ffi.py finds the Go publisher by this name.
     name: Publish to Go module mirror
-    needs: [ffi, package]
+    needs: [ffi, package, link]
     runs-on: ubuntu-latest
     if: github.ref_type == 'tag'
     # All versions update the same module index.

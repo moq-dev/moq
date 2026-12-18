@@ -155,14 +155,6 @@ pub(crate) fn every(_: &[u8]) -> Carriage {
 	Carriage::Carried
 }
 
-/// Catalog config for a legacy audio track. Both fields come from the frame
-/// header, never the TS stream_type.
-pub(crate) struct Config {
-	pub sample_rate: u32,
-	pub channel_count: u32,
-	pub container: hang::catalog::Container,
-}
-
 /// Legacy audio importer.
 ///
 /// Publishes each whole frame as one hang frame, into the current group until the
@@ -173,22 +165,14 @@ pub(crate) struct Import {
 }
 
 impl Import {
-	/// Publish on an existing track, reserving the rendition from `reserved`. Mint the track at
-	/// the descriptor's suffix with the catalog's
+	/// Publish `audio_config` on an existing track, reserving the rendition from `reserved`. The
+	/// caller mints the track at the codec's suffix with the catalog's
 	/// [`track_info`](crate::catalog::Producer::track_info).
 	pub fn new<E: CatalogExt>(
-		descriptor: &'static Descriptor,
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
-		config: Config,
+		audio_config: hang::catalog::AudioConfig,
 	) -> crate::Result<Self> {
-		let mut audio_config =
-			hang::catalog::AudioConfig::new(descriptor.codec.clone(), config.sample_rate, config.channel_count);
-		audio_config.container = config.container.clone();
-		// description stays None: legacy frames are self-describing and no in-repo
-		// consumer needs out-of-band config (TS export self-describes; WebCodecs
-		// cannot decode these codecs). Fill it only if a real consumer ever needs it.
-
 		tracing::debug!(name = ?track.name(), config = ?audio_config, "starting track");
 
 		// The caller's config names the container; the writer is built from that same value so the

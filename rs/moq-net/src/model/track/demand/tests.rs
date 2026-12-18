@@ -281,3 +281,6 @@ fn only_a_widening_change_moves_the_request_time() {
 		assert!(later(&subscriber), "a new span moves it");
 	});
 }
+
+#[cfg(feature = "async")]
+mod fold_model;

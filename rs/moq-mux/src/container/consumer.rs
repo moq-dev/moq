@@ -3082,6 +3082,113 @@ mod tests {
 		assert_eq!(read, expected);
 	}
 
+	/// A layer playing 400 ms behind with a max delay of its lag plus 100 ms, across a short outage
+	/// on a track of 100 ms frames and one-second groups, through a session so the publisher's
+	/// expiry of the subscription's max applies too. The next group starts during the outage and
+	/// lands first, as its newer stream sends first. A tail the retransmission recovers within the
+	/// lag plays whole, with no gap: by then the newest content is less than the lag past where the
+	/// next group starts, short of the max. A tail lost past the max is given up once the max has
+	/// passed on the wall clock since the next group arrived, no sooner; what of it landed late but
+	/// before then still plays, and what lands after never does. The give-up here is the wall-clock
+	/// bound: the newest content is still 400 ms past the next group's start. `js/hang`'s
+	/// `consumer.skips.test.ts` pairs the scenario on the media-time bound instead.
+	#[tokio::test(start_paused = true)]
+	async fn a_late_tail_within_the_lag_plays_whole_and_one_late_past_the_max_is_given_up_at_it() {
+		fn write(group: &mut Lazy, ms: u64) {
+			let frame = Frame {
+				timestamp: ts(ms * 1000),
+				decode: None,
+				payload: Bytes::from_static(&[0xDE, 0xAD]),
+				keyframe: false,
+				duration: None,
+			};
+			Wire::legacy(crate::container::Kind::Data)
+				.write(&mut group.writer(), &[frame])
+				.unwrap();
+		}
+		fn drain(reader: &mut Consumer<Wire>) -> Vec<String> {
+			let mut read = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = reader.poll_read(&kio::Waiter::noop()) {
+				read.push(match item {
+					Read::Frame { frame, .. } => (frame.timestamp.as_micros().unwrap() / 1000).to_string(),
+					Read::Gap { .. } => "gap".to_string(),
+					Read::End { .. } => "end".to_string(),
+				});
+			}
+			read
+		}
+		fn ms(range: std::ops::RangeInclusive<u64>) -> Vec<String> {
+			range.step_by(100).map(|ms| ms.to_string()).collect()
+		}
+		// A reader of a fresh copy and its group 0 up to `upto` ms, each frame landing and read as it
+		// is written, a frame per 100 ms of wall time.
+		async fn lead(upto: u64) -> (Received, Consumer<Wire>, Lazy) {
+			let copy = Received::with_info(hang::container::track_info(hang::catalog::PRIORITY.video)).await;
+			let delay = Delay::default()
+				.with_min(Duration::from_millis(400))
+				.with_max(Duration::from_millis(500));
+			let mut reader = copy.reader(delay).await;
+			let mut group0 = Lazy::new(&copy.track);
+			let mut read = Vec::new();
+			for ms in (0..=upto).step_by(100) {
+				write(&mut group0, ms);
+				carried().await;
+				read.extend(drain(&mut reader));
+				tokio::time::advance(Duration::from_millis(100)).await;
+			}
+			assert_eq!(read, ms(0..=upto));
+			(copy, reader, group0)
+		}
+
+		// Recovered within the lag: the outage holds frame 900 of group 0 and group 1's first frames
+		// until 1200 ms. Group 1 lands first, then group 0's tail, 300 ms late.
+		let (copy, mut reader, mut group0) = lead(800).await;
+		tokio::time::advance(Duration::from_millis(300)).await;
+		let mut group1 = Lazy::new(&copy.track);
+		for ms in (1000..=1200).step_by(100) {
+			write(&mut group1, ms);
+		}
+		carried().await;
+		assert!(drain(&mut reader).is_empty(), "group 0's tail is still owed");
+		write(&mut group0, 900);
+		group0.finish().unwrap();
+		carried().await;
+		assert_eq!(drain(&mut reader), ms(900..=1200), "the recovered tail plays whole");
+
+		// Lost past the max: group 0 stalls after 700 ms while group 1 lands live from 1000 ms.
+		// Frame 800 lands at 1200 ms, at the lag, and plays. Frame 900 is still lost when the max has
+		// passed since group 1 arrived, at 1500 ms, so the reader gives group 0 up then, and frame 900
+		// landing after that never plays.
+		let (copy, mut reader, mut group0) = lead(700).await;
+		tokio::time::advance(Duration::from_millis(200)).await;
+		let mut group1 = Lazy::new(&copy.track);
+		for ms in (1000..=1400).step_by(100) {
+			write(&mut group1, ms);
+			if ms == 1200 {
+				write(&mut group0, 800);
+			}
+			carried().await;
+			let read = drain(&mut reader);
+			match ms {
+				1200 => assert_eq!(read, ["800"], "the late frame that landed plays"),
+				_ => assert!(read.is_empty(), "gave group 0 up at {ms} ms"),
+			}
+			tokio::time::advance(Duration::from_millis(if ms == 1400 { 99 } else { 100 })).await;
+		}
+		carried().await;
+		assert!(drain(&mut reader).is_empty(), "gave group 0 up before the max");
+		tokio::time::advance(Duration::from_millis(1)).await;
+		carried().await;
+		let mut expected = vec!["gap".to_string()];
+		expected.extend(ms(1000..=1400));
+		assert_eq!(drain(&mut reader), expected, "group 0 is given up at the max");
+		write(&mut group0, 900);
+		group0.finish().unwrap();
+		write(&mut group1, 1500);
+		carried().await;
+		assert_eq!(drain(&mut reader), ["1500"], "the abandoned frame never plays");
+	}
+
 	/// A malformed data marker group found while looking ahead fails the reader, rather than
 	/// reading as a gap when a latency skip passes over it.
 	#[tokio::test(start_paused = true)]

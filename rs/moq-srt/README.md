@@ -75,6 +75,13 @@ SRT whatever its first byte, while QUIC from any other address stays QUIC.
 let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), moq_srt::Config::default())?;
 ```
 
+### Rate caps
+
+Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
+publisher sends. SRT has no receiver backpressure, so a publisher past the cap
+plus its burst is closed with `Error::RateLimited`. The limit is live: changing
+it applies to every session that shares it.
+
 ### Encryption
 
 Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with

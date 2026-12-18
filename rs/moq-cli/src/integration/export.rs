@@ -1064,6 +1064,129 @@ async fn redundant_failover(bufferbloat: bool) {
 	}
 }
 
+/// Feed `input` the live source until `stall` fires, then hold it open without writing: an
+/// importer whose source froze, its session and announcement still up.
+fn stalling_feed(mut input: ChildStdin, mut stall: tokio::sync::oneshot::Receiver<()>) -> JoinHandle<ChildStdin> {
+	tokio::spawn(async move {
+		let source = redundant_source();
+		let mut pace = kio::clock::interval(Duration::from_micros(30_080));
+		for chunk in source.chunks(8 * 188) {
+			tokio::select! {
+				_ = &mut stall => break,
+				_ = pace.tick() => {}
+			}
+			if input.write_all(chunk).await.is_err() {
+				break;
+			}
+		}
+		input
+	})
+}
+
+/// Wait until `export` wrote a PAT of `version`, failing if it exits first.
+async fn switched(export: &mut Export, version: u8) {
+	let found = kio::clock::timeout(TIMEOUT, async {
+		loop {
+			if export.child.try_wait().unwrap().is_some() {
+				let errors = (&mut export.stderr).await.expect("collect exporter stderr");
+				panic!("stitching export exited: {errors}");
+			}
+			if packets(&export.output.lock().unwrap()).any(|packet| pat_version(packet) == Some(version)) {
+				return;
+			}
+			kio::clock::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await;
+	if found.is_err() {
+		let _ = export.child.kill().await;
+		let errors = (&mut export.stderr).await.expect("collect exporter stderr");
+		panic!("export never switched to program {version}; exporter stderr: {errors}");
+	}
+}
+
+/// A publisher whose source freezes while its session stays up yields, for an export run with
+/// `--cluster-standby`, to the other publisher at the path once its frames stop for the readers'
+/// budget while the other's advance: one program switch back. An export without it stays on the
+/// silent publisher.
+#[tokio::test]
+#[ignore = "real-time process test: just rs cli-export"]
+async fn a_silent_publisher_yields_to_a_live_one_with_cluster_standby() {
+	let relay = relay().await;
+	let demo = moq_net::Prefixes::from(moq_net::Prefix::try_from("demo").unwrap());
+	let mut announced = relay.origin.scope("", &demo).unwrap().routes();
+	let (feed, feeding) = redundant_feed();
+	let mut live = redundant_import(&relay, &feed, &[]);
+	let first = next_identity(&mut announced).await;
+	let flags = ["--stitch", "--follow", "10s", "--delay", "3s"];
+	let mut standby = export_with(&relay, &["--cluster-standby", "--connect-version", LITE_07], &flags);
+	let mut plain = export_with(&relay, &["--connect-version", LITE_07], &flags);
+	for export in [&mut standby, &mut plain] {
+		export.output_past(0).await;
+	}
+	// A publisher that starts after the exports, announced for exactly the path, is the newest
+	// route at every node, so it takes the path from the first: this one, until its source freezes.
+	// Started before the exports instead, it would reach each in either order.
+	let mut silent = moq(
+		&relay,
+		&[
+			"--connect-version",
+			LITE_07,
+			"--quic-idle-timeout",
+			"2s",
+			"--quic-ping-interval",
+			"500ms",
+		],
+	)
+	.args(["import", "--max-age", "10s", "--linger", "10s", "ts"])
+	.stdin(Stdio::piped())
+	.spawn()
+	.expect("spawn the importer that stalls");
+	let (stall, stalling) = tokio::sync::oneshot::channel();
+	let held = stalling_feed(silent.stdin.take().unwrap(), stalling);
+	let second = next_identity(&mut announced).await;
+	assert_ne!(first, second);
+	for export in [&mut standby, &mut plain] {
+		switched(export, 1).await;
+	}
+	// Both exports read the newcomer a while before its source freezes.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	for export in [&standby, &plain] {
+		let output = export.output.lock().unwrap();
+		assert!(
+			packets(&output).all(|packet| pat_version(packet).is_none_or(|v| v <= 1)),
+			"no switch back before the stall"
+		);
+	}
+	stall.send(()).unwrap();
+	let stalled = Instant::now();
+	switched(&mut standby, 2).await;
+	let after = stalled.elapsed();
+	eprintln!("silent publisher: the standby export switched {after:?} after the stall");
+	// The plain export saw the same silence and stays on the silent publisher.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	assert!(
+		plain.child.try_wait().unwrap().is_none(),
+		"the plain export keeps following"
+	);
+	assert!(
+		packets(&plain.output.lock().unwrap()).all(|packet| pat_version(packet).is_none_or(|v| v <= 1)),
+		"the plain export never switched back"
+	);
+
+	live.kill().await.unwrap();
+	silent.kill().await.unwrap();
+	feeding.abort();
+	drop(held.await.unwrap());
+	for export in [standby, plain] {
+		let mut export = export;
+		export.child.kill().await.unwrap();
+		let (status, errors) = export.wait().await;
+		assert!(!status.success(), "test terminates the export");
+		assert!(!errors.contains("rewind"), "{errors}");
+	}
+}
+
 /// The identity of the next route announced for the path.
 async fn next_identity(announced: &mut moq_net::origin::Routes) -> moq_net::Identity {
 	kio::clock::timeout(TIMEOUT, async {

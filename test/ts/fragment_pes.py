@@ -6,22 +6,7 @@ import collections
 import json
 from pathlib import Path
 
-SIZE = 188
-
-
-def pid(packet):
-    return ((packet[1] & 31) << 8) | packet[2]
-
-
-def payload(packet):
-    control = (packet[3] >> 4) & 3
-    if control == 1:
-        return packet[4:]
-    if control == 3:
-        start = 5 + packet[4]
-        if start <= SIZE:
-            return packet[start:]
-    return b""
+from tslib import SIZE, payload, pid
 
 
 def packet(original, body, start, counter):

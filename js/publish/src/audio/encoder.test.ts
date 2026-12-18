@@ -9,6 +9,7 @@ import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
 import type { AudioFrame, Format } from "./capture.ts";
 import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
+import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 /** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
@@ -171,8 +172,8 @@ class FakeAudioEncoder {
 	encode(data: AudioData): void {
 		const duration = Math.round((data.numberOfFrames / data.sampleRate) * 1_000_000);
 		this.#base ??= data.timestamp;
-		const input = (data as unknown as FakeAudioData).data;
-		for (let i = 0; i < data.numberOfFrames; i++) this.#pcm.push(input?.[i] ?? 0);
+		const input = samplesOf(data);
+		for (let i = 0; i < data.numberOfFrames; i++) this.#pcm.push(input[i] ?? 0);
 		const samples = Float32Array.from(this.#pcm.splice(0, data.numberOfFrames));
 		this.#held.push({ timestamp: this.#base + this.#encoded, duration, samples });
 		this.#encoded += duration;
@@ -182,14 +183,7 @@ class FakeAudioEncoder {
 	}
 
 	#emit({ timestamp, duration, samples }: { timestamp: number; duration: number; samples: Float32Array }): void {
-		const chunk = {
-			type: "key",
-			timestamp,
-			duration,
-			byteLength: 1,
-			samples,
-			copyTo: (dest: Uint8Array) => dest.set([1]),
-		};
+		const chunk = new FakeEncodedAudioChunk({ timestamp, duration, samples });
 		const config = this.#config;
 		const description = config && FakeAudioEncoder.description?.(config);
 		const metadata =
@@ -203,7 +197,7 @@ class FakeAudioEncoder {
 						},
 					}
 				: undefined;
-		this.#output(chunk as unknown as EncodedAudioChunk, metadata);
+		this.#output(chunk, metadata);
 	}
 
 	async flush(): Promise<void> {
@@ -233,28 +227,6 @@ class FakeAudioEncoder {
 	}
 }
 
-class FakeAudioData {
-	readonly timestamp: number;
-	readonly numberOfFrames: number;
-	readonly sampleRate: number;
-	// Planar samples, first channel first.
-	readonly data: Float32Array | undefined;
-
-	constructor(init: AudioDataInit) {
-		// WebIDL's `long long` conversion truncates a fractional timestamp.
-		this.timestamp = Math.trunc(init.timestamp);
-		this.numberOfFrames = init.numberOfFrames;
-		this.sampleRate = init.sampleRate;
-		this.data = init.data instanceof Float32Array ? init.data : undefined;
-	}
-
-	copyTo(dest: Float32Array): void {
-		dest.set(this.data?.subarray(0, this.numberOfFrames) ?? new Float32Array(this.numberOfFrames));
-	}
-
-	close(): void {}
-}
-
 // Plays back the samples FakeAudioEncoder carries, priming included, trimming nothing.
 class FakeAudioDecoder {
 	state: CodecState = "unconfigured";
@@ -271,7 +243,7 @@ class FakeAudioDecoder {
 	}
 
 	decode(chunk: EncodedAudioChunk): void {
-		const samples = (chunk as unknown as { samples: Float32Array }).samples;
+		const samples = samplesOf(chunk);
 		const data = new FakeAudioData({
 			format: "f32-planar",
 			sampleRate: this.#rate,
@@ -280,7 +252,7 @@ class FakeAudioDecoder {
 			timestamp: chunk.timestamp,
 			data: Float32Array.from(samples),
 		});
-		this.#output(data as unknown as AudioData);
+		this.#output(data);
 	}
 
 	async flush(): Promise<void> {}
@@ -427,9 +399,7 @@ for (const codec of ["opus", "aac"] as const) {
 					late = broadcast.out.active.peek()?.track("audio").subscribe(within(1000));
 					await settle();
 				}
-				const emitted = encode.mock.calls.map(
-					([chunk]) => (chunk as unknown as { samples: Float32Array }).samples[0],
-				);
+				const emitted = encode.mock.calls.map(([chunk]) => samplesOf(chunk)[0]);
 				expect(emitted).toEqual(mode === "overflow" ? [3, 4] : [1, 2, 3, 4]);
 			} finally {
 				probe.resolve();
@@ -505,8 +475,7 @@ for (const onDemand of ["off", "retain"] as const) {
 			expect(encode.mock.calls.slice(8).map(([, timestamp]) => timestamp.asMillis())).toEqual([
 				0, 20, 40, 60, 80, 100, 120, 140, 160,
 			]);
-			const samples = (index: number) =>
-				(encode.mock.calls[index][0] as unknown as { samples: Float32Array }).samples;
+			const samples = (index: number) => samplesOf(encode.mock.calls[index][0]);
 			expect(samples(13)[120]).toBeCloseTo(1);
 			expect(samples(13)[240]).toBe(2);
 			expect(samples(14)[240]).toBe(3);
@@ -2284,9 +2253,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 				[1_083_999, 0],
 				[1_956_000, 1],
 			]);
-			const pcm = encode.mock.calls
-				.slice(6)
-				.flatMap(([frame]) => [...(frame as unknown as { samples: Float32Array }).samples]);
+			const pcm = encode.mock.calls.slice(6).flatMap(([frame]) => [...samplesOf(frame)]);
 			expect(pcm).toHaveLength(4096);
 			expect(pcm.findIndex((sample) => sample !== 0)).toBe(2112);
 			expect(pcm[2112]).toBe(0.5);

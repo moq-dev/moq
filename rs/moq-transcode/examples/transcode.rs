@@ -31,7 +31,12 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
 	moq_tokio::Log::new(tracing::Level::INFO).init()?;
-	let args = Args::parse();
+	// Rendered through `answer` rather than the generated `parse()`, which would echo a
+	// malformed `--url` whole.
+	let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+	let argv: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsString::as_os_str).collect();
+	let args = Args::parse_from(&argv)
+		.unwrap_or_else(|err| moq_tokio::cli::answer(Args::spec(), Args::command(), &argv, err).exit());
 	let source_path = moq_net::Path::try_from(args.source)?;
 	let output_path = moq_net::Path::try_from(
 		args.output

@@ -24,8 +24,10 @@ kio = { workspace = true, features = ["runtime"] }
 # Pure-Rust sans-io SRT (no libsrt / ffmpeg), driven on tokio here. SRT carries MPEG-TS,
 # demuxed by moq-mux.
 kodecs-srt = { workspace = true }
+# The token bucket each capped connection draws its media from.
+kongest = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
-moq-net = { workspace = true }
+moq-net = { workspace = true, features = ["async"] }
 # The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
 moq-tokio = { workspace = true }
 thiserror = { workspace = true }

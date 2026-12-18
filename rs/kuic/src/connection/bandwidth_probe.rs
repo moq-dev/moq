@@ -12,8 +12,8 @@
 //!
 //! An attempt that ends short of the target found the path's ceiling, and another would only
 //! spend the same duplicates finding it again. So each miss in a row doubles how long the probe
-//! sits out before retrying the target, up to a bound that finds capacity which returns within a
-//! few seconds. A miss shows within two rounds, as a round of duplicates that raised
+//! sits out before retrying the target. The controller can withhold headroom longer, as BBR3
+//! does after congestion. A miss shows within two rounds, as a round of duplicates that raised
 //! nothing, while the controller's probe lasts several rounds more before it sees the plateau
 //! itself, so an attempt stops there. Each raise restarts that count: an attempt that begins
 //! below the plateau, as once BBR3 has aged an application-limited estimate, climbs back to it
@@ -52,7 +52,7 @@ pub(super) fn report_target(controller: &mut dyn congestion::Controller, bytes_p
 /// How long the probe sits out after its first miss in a row, doubling with each further miss:
 /// the longest BBR3 waits between its own probes
 const BACKOFF: Duration = Duration::from_secs(3);
-/// The longest the probe sits out, which bounds how late it finds capacity that returns
+/// The longest the sender backs off before asking the controller for headroom again
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
 
 /// The probe's state on a connection

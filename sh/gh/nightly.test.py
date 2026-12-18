@@ -496,6 +496,21 @@ class NightlyTest(unittest.TestCase):
                 if "nix develop" in job and "runs-on: [self-hosted" not in job:
                     self.assertIn("uses: ./.github/actions/nix", job, job.splitlines()[0])
 
+    def test_kani_matrix_matches_the_recipe(self):
+        # A crate the recipe proves but the matrix omits never runs in Nightly; one the
+        # matrix names but the recipe lacks fails its job as unknown.
+        workflow = (ROOT / ".github/workflows/suite-kani.yml").read_text()
+        matrix = re.search(r"^ +crate: \[(.+)\]$", workflow, re.M)
+        self.assertIsNotNone(matrix)
+        justfile = (ROOT / "rs/justfile").read_text()
+        recipe = re.search(r"^ +crates=\((.+)\)$", justfile, re.M)
+        self.assertIsNotNone(recipe)
+        self.assertEqual([c.strip() for c in matrix[1].split(",")], recipe[1].split())
+        # Each listed crate has its own `prove` arm, and no arm is left unlisted.
+        body = justfile.split('\nkani crate="":\n', 1)[1].split("\n\n", 1)[0]
+        arms = re.findall(r"^ +([\w-]+)\) ", body, re.M)
+        self.assertEqual(sorted(arms), sorted(recipe[1].split()))
+
     def test_every_tla_leg_path_exists(self):
         # A leg naming a deleted config checks nothing and fails Nightly; an
         # exclusion naming one silently stops excluding.

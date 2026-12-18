@@ -132,7 +132,7 @@ pub mod goaway;
 #[allow(dead_code, unused_imports, reason = "async-only")]
 mod goaway;
 #[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
-pub(crate) use kixel_net::identity;
+pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
 mod lite;

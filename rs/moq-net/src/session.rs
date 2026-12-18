@@ -1489,7 +1489,7 @@ impl Drop for Working {
 /// limits.announces = 1_000;
 /// limits.tracks = 10_000;
 /// limits.announce_bytes = 256 << 10;
-/// limits.live_edges = Some(256 << 20);
+/// limits.live_edges = Some(64 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1516,7 +1516,8 @@ pub struct Limits {
 	/// session sheds its own live edges in delivery's priority order, the lowest-priority
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
-	/// written keeps its newest frame. `None` leaves them unbounded.
+	/// written keeps its newest frame. Defaults to 256 MiB; `None` leaves them unbounded, as
+	/// a relay does for its trusted peers.
 	///
 	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
 	/// too, and a session past this first gives up its floors' protection, evicting nothing,
@@ -1525,14 +1526,15 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-	/// Generous enough for a relay mesh carrying a large origin; lower it for untrusted peers.
+	/// Generous enough for a relay mesh carrying a large origin, apart from `live_edges`, which
+	/// a relay lifts for its trusted peers; lower them for untrusted peers.
 	fn default() -> Self {
 		Self {
 			announces: 100_000,
 			tracks: 100_000,
 			// An average path of about 160 bytes at the full count.
 			announce_bytes: 16 << 20,
-			live_edges: None,
+			live_edges: Some(256 << 20),
 		}
 	}
 }

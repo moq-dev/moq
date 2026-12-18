@@ -113,7 +113,7 @@ struct MkvTrack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
 	Live,
-	/// The track ended, cleanly or as a sibling identity went.
+	/// The track ended cleanly.
 	Finished,
 	/// The track itself failed. A spare of its kind may continue it.
 	Lost,
@@ -315,7 +315,9 @@ struct ClusterBuilder {
 
 impl ClusterBuilder {
 	fn new(start_ticks: u64) -> Self {
-		let mut body = BytesMut::with_capacity(64 * 1024);
+		// Grown as blocks land: a cluster per group of a sparse track holds a few bytes, and
+		// reserving more per cluster costs a publisher's every tiny group that much.
+		let mut body = BytesMut::new();
 		// Cluster.Timestamp (id = 0xE7).
 		write_tag_id(&mut body, ID_TIMESTAMP as u32);
 		let ts_bytes = encode_uint(start_ticks);

@@ -51,6 +51,7 @@ moq-archive = { path = "../moq-archive" }
 # Compile the gateways for the tests, with or without the `server` feature.
 moq-hls = { path = ".", default-features = false, features = ["async", "_bench"] }
 moq-json = { path = "../moq-json" }
+moq-msf = { path = "../moq-msf" }
 # Mints an identity for a test through the `fuzz` module, and evicts a finished group as the
 # cache pool does.
 moq-net = { path = "../moq-net", features = ["_fuzz", "test-support"] }

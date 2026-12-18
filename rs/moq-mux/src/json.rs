@@ -78,14 +78,12 @@
 //! # }
 //! ```
 
-#[cfg(feature = "async")]
 use std::task::{Poll, ready};
 
 use moq_json::Timed;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-#[cfg(feature = "async")]
 use hang::catalog::Reference;
 use hang::catalog::{JsonConfig, Mode};
 
@@ -350,19 +348,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// must skip rather than guess at.
 	#[cfg(feature = "async")]
 	pub async fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
-		let mode = config.mode.clone();
-		let inner = match &mode {
-			Mode::Snapshot => Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
-			Mode::Stream => {
-				let subscriber = track.subscribe(None).await?;
-				Inner::Stream(Box::new(moq_json::stream::Consumer::new(
-					subscriber,
-					Default::default(),
-				)))
-			}
-			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
-		};
-		Ok(Self { inner, mode })
+		let mut subscribing = Subscribing::from_track(track, config)?;
+		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
 	}
 
 	/// The mode the publisher chose.
@@ -408,39 +395,178 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 	/// Errors if the entry declares a mode this build doesn't implement.
 	#[cfg(feature = "async")]
 	pub async fn subscribe<T: DeserializeOwned>(&self, source: &crate::Source) -> crate::Result<Consumer<T>> {
-		let binding = source.bind(self.config().broadcast.as_ref())?;
-		let name = self.config().track(self.name());
-		let mode = self.config().mode.clone();
-		let inner = match &mode {
-			Mode::Snapshot => {
-				// Construct the snapshot consumer inside the opener so SUBSCRIBE is pipelined
-				// immediately, without an extra TRACK_INFO round trip and without requiring `T: 'static`.
-				struct Opening<T>(Option<moq_json::snapshot::Consumer<T>>);
-				impl<T: DeserializeOwned> kio::Task for Opening<T> {
-					type Output = crate::Result<moq_json::snapshot::Consumer<T>>;
+		let mut subscribing = Subscribing::from_entry(self, source)?;
+		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
+	}
+}
 
-					fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-						ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
-						Poll::Ready(Ok(self.0.take().expect("answers once")))
-					}
-				}
-				let (_, consumer) = binding
-					.open_scoped(|broadcast| {
-						Ok(Opening(Some(moq_json::snapshot::Consumer::new(
-							broadcast.track(name)?,
-							Default::default(),
-						))))
-					})
-					.await?;
-				Inner::Snapshot(Box::new(consumer))
+/// A JSON [`Consumer`] awaiting its track: [`Consumer::from_track`] and
+/// [`Entry::subscribe`](crate::catalog::Entry::subscribe) for a caller that polls.
+pub struct Subscribing<T> {
+	mode: Mode,
+	state: State<T>,
+}
+
+enum State<T> {
+	/// A snapshot track read directly: it subscribes itself, so there is nothing to wait for.
+	Ready(Inner<T>),
+	/// A stream track read directly, awaiting SUBSCRIBE_OK.
+	Track(moq_net::track::Subscribing),
+	/// An entry's track, opened through its binding so a cold claim is followed onto its job.
+	Binding {
+		kind: Kind,
+		binding: crate::source::Binding,
+		name: String,
+		lookup: Option<crate::source::Lookup<Opening<T>>>,
+	},
+	/// Resolved: the consumer was handed out.
+	Done,
+}
+
+/// A track opened on a bound broadcast, answering once the publisher accepts it.
+enum Opening<T> {
+	/// Constructed inside the opener so SUBSCRIBE is pipelined with the broadcast's answer,
+	/// without an extra TRACK_INFO round trip.
+	Snapshot(Box<moq_json::snapshot::Consumer<T>>),
+	Stream(Box<moq_net::track::Subscribing>),
+	/// Resolved: the consumer was handed out.
+	Done,
+}
+
+impl<T: DeserializeOwned> Opening<T> {
+	fn new(broadcast: &moq_net::broadcast::Consumer, name: &str, kind: Kind) -> crate::Result<Self> {
+		let track = broadcast.track(name)?;
+		Ok(match kind {
+			Kind::Stream => Self::Stream(Box::new(track.subscribe(None).into_inner())),
+			Kind::Snapshot => Self::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
+		})
+	}
+}
+
+impl<T: DeserializeOwned> kio::Task for Opening<T> {
+	type Output = crate::Result<Inner<T>>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		match self {
+			Self::Snapshot(consumer) => {
+				let info = ready!(consumer.poll_info(waiter));
+				let Self::Snapshot(consumer) = std::mem::replace(self, Self::Done) else {
+					unreachable!("matched the snapshot above");
+				};
+				info?;
+				Poll::Ready(Ok(Inner::Snapshot(consumer)))
 			}
-			Mode::Stream => {
-				let (_, track) = binding.subscribe(name, None).await?;
-				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track, Default::default())))
+			Self::Stream(subscribing) => {
+				let track = ready!(subscribing.poll_ok(waiter));
+				*self = Self::Done;
+				Poll::Ready(Ok(Inner::Stream(Box::new(moq_json::stream::Consumer::new(
+					track?,
+					Default::default(),
+				)))))
 			}
-			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
+			Self::Done => panic!("JSON track polled after it opened"),
+		}
+	}
+}
+
+/// A [`Mode`] this build implements.
+#[derive(Clone, Copy)]
+enum Kind {
+	Snapshot,
+	Stream,
+}
+
+impl Kind {
+	/// Errors unless this build implements `mode`.
+	fn of(mode: &Mode) -> crate::Result<Self> {
+		match mode {
+			Mode::Snapshot => Ok(Self::Snapshot),
+			Mode::Stream => Ok(Self::Stream),
+			other => Err(crate::Error::UnsupportedMode(other.to_string())),
+		}
+	}
+}
+
+impl<T: DeserializeOwned> Subscribing<T> {
+	/// Subscribe to a track and read it as its catalog entry declares: see
+	/// [`Consumer::from_track`].
+	///
+	/// Errors if the entry declares a mode this build doesn't implement.
+	pub fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
+		let mode = config.mode.clone();
+		let state = match Kind::of(&mode)? {
+			Kind::Stream => State::Track(track.subscribe(None).into_inner()),
+			Kind::Snapshot => State::Ready(Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(
+				track,
+				Default::default(),
+			)))),
 		};
-		Ok(Consumer { inner, mode })
+		Ok(Self { mode, state })
+	}
+
+	/// Subscribe to an entry's track through `source`: see
+	/// [`Entry::subscribe`](crate::catalog::Entry::subscribe).
+	///
+	/// Errors if the entry declares a mode this build doesn't implement, or a
+	/// [`broadcast`](JsonConfig::broadcast) reference escaping the origin root.
+	pub fn from_entry(entry: &crate::catalog::Entry<'_, JsonConfig>, source: &crate::Source) -> crate::Result<Self> {
+		let config = entry.config();
+		let binding = source.bind(config.broadcast.as_ref())?;
+		let mode = config.mode.clone();
+		let state = State::Binding {
+			kind: Kind::of(&mode)?,
+			binding,
+			name: config.track(entry.name()).to_string(),
+			lookup: None,
+		};
+		Ok(Self { mode, state })
+	}
+
+	/// The consumer, once its track subscription is confirmed (a directly read snapshot track
+	/// answers at once).
+	///
+	/// Resolves once, like a future: polling again after it returns the consumer or an error
+	/// panics.
+	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
+		let inner = match &mut self.state {
+			State::Ready(_) => match std::mem::replace(&mut self.state, State::Done) {
+				State::Ready(inner) => inner,
+				_ => unreachable!("matched ready above"),
+			},
+			State::Track(subscribing) => {
+				let track = ready!(subscribing.poll_ok(waiter));
+				self.state = State::Done;
+				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track?, Default::default())))
+			}
+			State::Binding {
+				kind,
+				binding,
+				name,
+				lookup,
+			} => {
+				let kind = *kind;
+				let opened = ready!(binding.poll_open(
+					lookup,
+					&mut |broadcast: &moq_net::broadcast::Consumer| Opening::new(broadcast, name, kind),
+					waiter
+				));
+				self.state = State::Done;
+				opened?.1
+			}
+			State::Done => panic!("JSON subscription polled after it resolved"),
+		};
+		Poll::Ready(Ok(Consumer {
+			inner,
+			mode: self.mode.clone(),
+		}))
+	}
+}
+
+impl<T: DeserializeOwned> kio::Task for Subscribing<T> {
+	type Output = crate::Result<Consumer<T>>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		self.poll_ok(waiter)
 	}
 }
 
@@ -992,20 +1118,205 @@ mod test {
 		let cfg = entry(&new_catalog, "status");
 		tokio::task::yield_now().await;
 
+		// `'a` is generic here, so the type compiles only without a `T: 'static` bound.
+		async fn read<'a>(entry: crate::catalog::Entry<'_, JsonConfig>, source: &crate::Source, _: &'a ()) -> u32 {
+			let mut reader = entry.subscribe::<Scoped<'a>>(source).await.unwrap();
+			reader.next().await.unwrap().unwrap().value.n
+		}
+
 		let source = crate::Source::new(consumer, first);
 		let marker = ();
-		let subscribe = async {
-			let entry = crate::catalog::Entry::new("status", &cfg);
-			let mut reader = entry.subscribe::<Scoped<'_>>(&source).await.unwrap();
-			let value = reader.next().await.unwrap().unwrap();
-			let _ = &marker;
-			value.value.n
-		};
+		let subscribe = read(crate::catalog::Entry::new("status", &cfg), &source, &marker);
 		let reject_old = async {
 			let req = requests.requested_track().await.unwrap();
 			req.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		};
 		let (n, ()) = tokio::join!(subscribe, reject_old);
 		assert_eq!(n, 42);
+	}
+
+	/// Records whether it was woken.
+	struct Flag(std::sync::atomic::AtomicBool);
+
+	impl std::task::Wake for Flag {
+		fn wake(self: std::sync::Arc<Self>) {
+			self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+		}
+	}
+
+	impl Flag {
+		fn waiter() -> (std::sync::Arc<Self>, kio::Waiter) {
+			let flag = std::sync::Arc::new(Self(Default::default()));
+			let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
+			(flag, waiter)
+		}
+
+		fn woken(&self) -> bool {
+			self.0.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	/// A polled stream subscription waits for its track to answer, wakes when it does, and then
+	/// reads what the publisher wrote, with no async runtime.
+	#[test]
+	fn a_polled_stream_subscription_wakes_once_its_track_answers() {
+		let _clock = crate::clock::mock();
+		let (broadcast, catalog) = catalog();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<Value>::from_track(
+			broadcast.consume().track("chat").unwrap(),
+			&JsonConfig::new(Mode::Stream),
+		)
+		.unwrap();
+
+		let (flag, waiter) = Flag::waiter();
+		assert!(subscribing.poll_ok(&waiter).is_pending());
+		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&kio::Waiter::noop()) else {
+			panic!("the subscription asks for the track");
+		};
+		let mut chat = catalog
+			.json_stream::<Value>(request.accept(timed()), Config::default())
+			.unwrap();
+		chat.append(&json!({ "text": "hello" }), catalog.clock().now()).unwrap();
+		assert!(flag.woken(), "answering the track wakes the subscription");
+
+		let Poll::Ready(Ok(mut consumer)) = subscribing.poll_ok(&kio::Waiter::noop()) else {
+			panic!("the answered subscription resolves");
+		};
+		assert_eq!(consumer.mode(), &Mode::Stream);
+		let Poll::Ready(Ok(Some(value))) = consumer.poll_next(&kio::Waiter::noop()) else {
+			panic!("the written record is readable");
+		};
+		assert_eq!(value.value, json!({ "text": "hello" }));
+	}
+
+	/// A polled snapshot subscription on a track answers at once, before the publisher does.
+	#[test]
+	fn a_polled_snapshot_subscription_answers_at_once() {
+		let _clock = crate::clock::mock();
+		let (broadcast, _catalog) = catalog();
+		let _requests = broadcast.requests();
+		let mut subscribing = Subscribing::<Value>::from_track(
+			broadcast.consume().track("status").unwrap(),
+			&JsonConfig::new(Mode::Snapshot),
+		)
+		.unwrap();
+		let Poll::Ready(Ok(consumer)) = subscribing.poll_ok(&kio::Waiter::noop()) else {
+			panic!("a snapshot reader subscribes itself");
+		};
+		assert_eq!(consumer.mode(), &Mode::Snapshot);
+	}
+
+	/// Dropping a pending subscription withdraws it: the publisher answering afterwards sees no
+	/// subscriber.
+	#[test]
+	fn dropping_a_polled_subscription_withdraws_it() {
+		let _clock = crate::clock::mock();
+		let (broadcast, _catalog) = catalog();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<Value>::from_track(
+			broadcast.consume().track("chat").unwrap(),
+			&JsonConfig::new(Mode::Stream),
+		)
+		.unwrap();
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&kio::Waiter::noop()) else {
+			panic!("the subscription asks for the track");
+		};
+
+		drop(subscribing);
+		let producer = request.accept(timed());
+		assert!(
+			producer.subscription().is_none(),
+			"the dropped subscription still demands the track"
+		);
+	}
+
+	/// An entry subscription driven by polling alone answers through its source, waking once the
+	/// publisher answers the track.
+	#[tokio::test(start_paused = true)]
+	async fn a_polled_entry_subscription_wakes_once_its_track_answers() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let source = crate::source::announced(&broadcast.consume()).await;
+
+		let config = JsonConfig::new(Mode::Stream);
+		let entry = crate::catalog::Entry::new("chat", &config);
+		let mut subscribing = Subscribing::<Value>::from_entry(&entry, &source).unwrap();
+		let (flag, waiter) = Flag::waiter();
+		assert!(subscribing.poll_ok(&waiter).is_pending());
+
+		let request = requests.requested_track().await.unwrap();
+		let mut chat = catalog
+			.json_stream::<Value>(request.accept(timed()), Config::default())
+			.unwrap();
+		chat.append(&json!({ "text": "hi" }), catalog.clock().now()).unwrap();
+		assert!(flag.woken(), "answering the track wakes the subscription");
+
+		let Poll::Ready(Ok(mut consumer)) = subscribing.poll_ok(&kio::Waiter::noop()) else {
+			panic!("the answered subscription resolves");
+		};
+		let Poll::Ready(Ok(Some(value))) = consumer.poll_next(&kio::Waiter::noop()) else {
+			panic!("the written record is readable");
+		};
+		assert_eq!(value.value, json!({ "text": "hi" }));
+	}
+
+	/// A rejected track fails a polled subscription, which then refuses to be polled again.
+	#[test]
+	#[should_panic(expected = "polled after it resolved")]
+	fn a_rejected_track_subscription_fails_then_ends() {
+		let _clock = crate::clock::mock();
+		let (broadcast, _catalog) = catalog();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<Value>::from_track(
+			broadcast.consume().track("chat").unwrap(),
+			&JsonConfig::new(Mode::Stream),
+		)
+		.unwrap();
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&kio::Waiter::noop()) else {
+			panic!("the subscription asks for the track");
+		};
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+
+		assert!(matches!(subscribing.poll_ok(&kio::Waiter::noop()), Poll::Ready(Err(_))));
+		let _ = subscribing.poll_ok(&kio::Waiter::noop());
+	}
+
+	/// A rejected entry track fails its polled subscription, which then ends rather than opening
+	/// the track again.
+	#[tokio::test(start_paused = true)]
+	#[should_panic(expected = "polled after it resolved")]
+	async fn a_rejected_entry_subscription_fails_then_ends() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let source = crate::source::announced(&broadcast.consume()).await;
+		let config = JsonConfig::new(Mode::Snapshot);
+		let entry = crate::catalog::Entry::new("status", &config);
+		let mut subscribing = Subscribing::<Value>::from_entry(&entry, &source).unwrap();
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let request = requests.requested_track().await.unwrap();
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+		let result = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
+		assert!(result.is_err());
+		let _ = subscribing.poll_ok(&kio::Waiter::noop());
+	}
+
+	/// An entry naming both an escaping broadcast and an unknown mode reports the reference, as
+	/// `Entry::subscribe` always has.
+	#[tokio::test(start_paused = true)]
+	async fn an_escaping_entry_is_refused_before_its_mode() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = crate::source::announced(&broadcast.consume()).await;
+		let mut config = JsonConfig::new(Mode::Unknown("windowed".to_string()));
+		config.broadcast = Some(moq_net::path::Relative::new("../../../escape").unwrap());
+		let entry = crate::catalog::Entry::new("status", &config);
+		assert!(matches!(
+			Subscribing::<Value>::from_entry(&entry, &source),
+			Err(crate::Error::EscapingBroadcast(_))
+		));
 	}
 }

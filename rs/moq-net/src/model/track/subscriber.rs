@@ -337,7 +337,9 @@ impl Subscriber {
 	/// The next group to arrive, picking from those held unread in the subscription's
 	/// [`Order`].
 	///
-	/// Returns each group it delivers exactly once. A reader that keeps up gets each group
+	/// Returns each group it delivers once while its ranges hold that group throughout: ranges
+	/// [`Self::update`] replaced off a group may forget it, so ranges holding it again may
+	/// hand it out again, as a new subscription would. A reader that keeps up gets each group
 	/// as it lands, out of key under network reordering or loss. One holding several unread,
 	/// a backlog or a replayed cache, gets the newest first unless [`Order::Ascending`]: ask
 	/// ascending to read them oldest first. A lower group that lands late is still
@@ -374,7 +376,8 @@ impl Subscriber {
 	/// track an origin serves from whichever of its routes is up ends
 	/// the same way, once no route it left may still deliver a group in range.
 	/// Later reads return `Ok(None)` immediately too. Widening the ranges with
-	/// [`Self::update`] resumes reading the newly covered groups without replaying any.
+	/// [`Self::update`] resumes reading the newly covered groups without replaying any read
+	/// while the ranges held it throughout.
 	///
 	/// A group one of [`Subscription::ranges`] starts or ends inside reads only the frames
 	/// they cover there. One missing the frames asked for reads [`Error::Lagged`] rather
@@ -691,7 +694,7 @@ impl Subscriber {
 		match (&mut self.inner, reserved) {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
 				let key = peeked.group.start;
-				cursor.advance_arrival(key, peeked.arrival.expect("an unordered reservation"));
+				cursor.advance_arrival(&peeked.group, peeked.arrival.expect("an unordered reservation"));
 				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
 					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
 				}
@@ -783,7 +786,7 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.skip_ordered(end);
-				cursor.record.delivered.forget_below(end);
+				cursor.record.delivered.pass_below(end);
 			}
 			Inner::Resume(_, logical) => {
 				logical.passed = logical.passed.max(end);
@@ -804,7 +807,7 @@ impl Subscriber {
 				// Its retention decisions also need the containing reader's past prefix.
 				// This records what is no longer owed, without handing a group out.
 				logical.record.skipped.forget(0..floor);
-				logical.record.delivered.forget_below(floor);
+				logical.record.delivered.pass_below(floor);
 			}
 		}
 	}
@@ -851,7 +854,7 @@ impl Subscriber {
 						record.pending.insert(run, Pending::own(hole));
 					}
 					record.skipped.forget(0..key + 1);
-					record.delivered.forget_below(key);
+					record.delivered.pass_below(key);
 				}
 				record.delivered.insert(key);
 				resume.forget_past_budget(&mut record.delivered);
@@ -1916,6 +1919,23 @@ impl Subscriber {
 			_ if may_hold && !closed => Held::Placing,
 			Some(_) => Held::Pass,
 			None => Held::Wait,
+		}
+	}
+
+	/// How a read with nothing left to hand out ends once the track closed, handing out no group:
+	/// a group still buffered stays unread.
+	pub(super) fn poll_closed_end(&mut self) -> Poll<Result<Option<group::Consumer>>> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				cursor.state.read().poll_range_end(&cursor.filter.window)
+			}
+			// From the logical track's own end, not the serving copy's drain: a group the read
+			// leaves unread keeps that copy from draining.
+			Inner::Resume(_, logical) => Poll::Ready(match logical.state.read().outcome.cut_off() {
+				Some(err) => Err(err.clone()),
+				None => Ok(None),
+			}),
 		}
 	}
 

@@ -1231,6 +1231,11 @@ impl FillGroups {
 	/// (at its End once the time is past that group's span), or past the time when the floor is
 	/// 0. A [refusal](Self::refuse_groups) fails the reader
 	/// with its error until its ranges change.
+	///
+	/// A time end asks no such lookup: group keys are their start times, so it bounds the keys
+	/// read, and the history answers the groups below it as ordinary misses. A bounded read
+	/// costs per group delivered what an open one from the same start does (moq-archive's
+	/// `archive_consumer` bench, `span` bounded against open).
 	pub fn floor(&self) -> u64 {
 		self.inner.floor.unwrap_or(self.inner.start.group)
 	}
@@ -1288,9 +1293,15 @@ impl FillGroups {
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
 	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
+		// A handler writes the group whole from its start: a reader's frame cap only bounds
+		// what that reader serves, never what the source may write.
+		let frames = group::Bounds {
+			start: self.inner.bounds(key).start,
+			end: None,
+		};
 		Ok(self
 			.inner
-			.accept(key, info.into().map(Info::authored))?
+			.accept_from(key, info.into().map(Info::authored), frames)?
 			.map(group::Producer::keyed))
 	}
 
@@ -1793,10 +1804,6 @@ impl Inner {
 		}
 	}
 
-	fn accept(&self, key: u64, info: Option<Info>) -> Result<Option<group::Producer>> {
-		self.accept_from(key, info, self.bounds(key))
-	}
-
 	fn accept_from(&self, key: u64, info: Option<Info>, frames: group::Bounds) -> Result<Option<group::Producer>> {
 		if !self.contains(key) {
 			return Err(Error::InvalidRange);
@@ -2192,7 +2199,8 @@ impl GroupFill {
 	/// Insert the group into the cache, as [`FillGroups::accept`].
 	#[cfg(test)]
 	pub(crate) fn accept(self, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		self.inner.accept(self.key, info.into())
+		self.inner
+			.accept_from(self.key, info.into(), self.inner.bounds(self.key))
 	}
 
 	/// Refuse the group with the source's answer, for the readers waiting now. Only

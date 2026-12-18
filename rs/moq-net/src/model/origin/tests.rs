@@ -183,6 +183,7 @@ async fn a_finished_logical_track_does_not_warn() {
 			held: None,
 			wanted: true,
 			watch: None,
+			sweep: Sweeping::new(&crate::clock::sim()),
 		};
 		let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
 		io.end(Ok(()), None);
@@ -1541,6 +1542,25 @@ async fn an_auth_swap_is_an_update() {
 		} => assert_eq!(update.route.auth, Some(second)),
 		other => panic!("should be an update: got {other:?}"),
 	}
+}
+
+/// An unread update keeps no replaced credential presented: once the route lets go of
+/// it, the token withdraws, though the consumer has yet to read the update replacing it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_unread_update_keeps_no_replaced_credential() {
+	let handle = crate::auth::Link::ietf();
+	let first = handle.present(bytes::Bytes::from_static(b"first"), false).unwrap();
+	let second = handle.present(bytes::Bytes::from_static(b"second"), false).unwrap();
+	let presented = first.downgrade();
+	let producer = origin(1).produce();
+	let mut announced = producer.consume().routes();
+	let route = producer.forward("room", RouteInfo::new().with_auth(first)).unwrap();
+	drop(announced.expect_next_active("room").await);
+
+	route.update(RouteInfo::new().with_auth(second.clone())).unwrap();
+	assert!(!presented.presented(), "the queued update kept the replaced credential");
+	assert_eq!(announced.expect_next_active("room").await.auth, Some(second));
 }
 
 /// A change to a closed route fails and keeps nothing, so the route holds no
@@ -4676,16 +4696,19 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 		let watch = state.watch(&consumer.shared, &path);
 		(request, watch)
 	};
-	let mut front = FrontServe::new(FrontTask {
-		shared: consumer.shared.clone(),
-		broadcast,
-		path,
-		horizon: Horizon::default(),
-		pin: None,
-		watch,
-		request,
-		timers: consumer.timers.clone(),
-	});
+	let mut front = FrontServe::new(
+		FrontTask {
+			shared: consumer.shared.clone(),
+			broadcast,
+			path,
+			horizon: Horizon::default(),
+			pin: None,
+			watch,
+			request,
+			timers: consumer.timers.clone(),
+		},
+		consumer.tasks.clone(),
+	);
 	let waiter = kio::Waiter::noop();
 	assert!(kio::Task::poll(&mut front, &waiter).is_pending());
 	let Poll::Ready(Ok(first)) = consumer
@@ -5590,9 +5613,9 @@ async fn withdrawn_peer_hides_routes_through_it() {
 }
 
 /// The route layer letting go of one copy of a lite-07 claim takes every copy of the
-/// same node, identity and showing with it, a copy still at an older epoch too: a
-/// cursor sees the claim end or go offline, never a move onto another copy first.
-/// Another node's claim of the identity stays.
+/// same identity and showing with it, a copy still at an older epoch, or one another
+/// node announced again across a scoped grant, too: a cursor sees the claim end or go
+/// offline, never a move onto another copy first. A later showing's copy stays.
 #[kio::test]
 async fn retiring_a_claim_retires_every_copy() {
 	for ended in [true, false] {
@@ -5630,8 +5653,25 @@ async fn retiring_a_claim_retires_every_copy() {
 		}
 		announced.assert_next_wait();
 
+		// Two domains' adopters claim it, one showing: the route layer lets both go.
 		let near = peer.forward("room", copy(7, 1)).unwrap();
-		let _other = peer.forward("room", copy(8, 3)).unwrap();
+		let _adopted = peer.forward("room", copy(8, 3)).unwrap();
+		announced.expect_next_active("room").await;
+		announced.assert_next_wait();
+		near.retire(ended);
+		match ended {
+			true => announced.expect_next_ended("room").await,
+			false => announced.expect_next_offline("room").await,
+		}
+		announced.assert_next_wait();
+
+		// Another node's claim in a later showing stays.
+		let later = Lane {
+			lifecycle: 1,
+			..Lane::default()
+		};
+		let near = peer.forward("room", copy(7, 1)).unwrap();
+		let _other = peer.forward("room", copy(8, 3).with_lane(later)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
 		near.retire(ended);
@@ -5640,33 +5680,61 @@ async fn retiring_a_claim_retires_every_copy() {
 	}
 }
 
+/// A route that moves and moves back before its cursor is read says nothing: the update
+/// it queued would repeat what the consumer already holds. A move that stays is delivered.
+#[kio::test]
+async fn a_move_back_before_delivery_says_nothing() {
+	let producer = origin(1).produce();
+	let peer = producer.clone().with_link(Link::Peer);
+	let mut announced = producer.consume().routes();
+	let route = |cost: u64| {
+		RouteInfo::new()
+			.with_identity(identity(), 0)
+			.with_hops(hops(&[9]))
+			.with_cost(cost)
+			.with_node(Some(node_id(9)))
+	};
+	let _far = peer.forward("room", route(2)).unwrap();
+	announced.expect_next_active("room").await;
+	announced.assert_next_wait();
+
+	let near = peer.forward("room", route(1)).unwrap();
+	drop(near);
+	announced.assert_next_wait();
+
+	let _near = peer.forward("room", route(1)).unwrap();
+	let moved = announced.expect_next_active("room").await;
+	assert_eq!(moved.cost, Cost::from(1));
+	announced.assert_next_wait();
+}
+
 /// A copy whose session releases it only after the route layer showed the claim again
 /// through another session retires its own showing, not the new one, even when the new
-/// one's chain passes through the old one's last hop.
+/// one's chain passes through the old one's last hop, whichever claimant the new one is.
 #[kio::test]
 async fn a_late_retirement_spares_a_later_showing() {
-	for ended in [true, false] {
+	for (ended, claimant) in [(true, 7), (false, 7), (true, 8), (false, 8)] {
 		let producer = origin(1).produce();
 		let peer = producer.clone().with_link(Link::Peer);
 		let mut announced = producer.consume().routes();
-		let copy = |chain: &[u64], cost: u64, lifecycle: u64| {
+		let copy = |chain: &[u64], node: u64, cost: u64, lifecycle: u64| {
 			RouteInfo::new()
 				.with_identity(identity(), 0)
 				.with_hops(hops(chain))
 				.with_cost(cost)
-				.with_node(Some(node_id(7)))
+				.with_node(Some(node_id(node)))
 				.with_lane(Lane {
 					lifecycle,
 					..Lane::default()
 				})
 		};
-		let old = peer.forward("room", copy(&[7], 1, 1)).unwrap();
+		let old = peer.forward("room", copy(&[7], 7, 1, 1)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
-		let _new = peer.forward("room", copy(&[7, 9], 2, 2)).unwrap();
+		let _new = peer.forward("room", copy(&[7, 9], claimant, 2, 2)).unwrap();
 		old.retire(ended);
 		let new = announced.expect_next_active("room").await;
-		assert_eq!(new.cost, Cost::from(2), "ended: {ended}");
+		assert_eq!(new.cost, Cost::from(2), "ended: {ended}, claimant {claimant}");
 		announced.assert_next_wait();
 	}
 }
@@ -11953,4 +12021,131 @@ fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
 	let mut stale = consumer.request_gate(&auth, &path, Some(&pin));
 	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
 	assert!(claim.lock().unwrap().is_none());
+}
+
+/// A demotion replaces the silent identity with the one proven live at its path for unpinned
+/// requests and every announce cursor but those feeding this node's own claims, which the route
+/// layer forwards unchanged; a request pinned to the identity still resolves it. It holds only
+/// while the identity proven live has an available route there, and lifts once either leaves the
+/// path.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_demotion_replaces_the_silent_identity() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (silent, live): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(silent.clone(), 0))).unwrap();
+	let b = (producer.forward("live", RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))).unwrap();
+	let mut any = producer.consume().routes();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let mut lookup = producer.consume().path_routes("live").unwrap();
+	for cursor in [&mut any, &mut own] {
+		assert_eq!(cursor.expect_next_active("live").await.identity(), &silent);
+	}
+	let started = lookup.next().await.unwrap();
+	assert_eq!(
+		(started.kind, started.announce.route.identity),
+		(RouteKind::Start, Some(silent.clone()))
+	);
+	let winner = |node: NodeFilter| {
+		let table = producer.shared.read();
+		let horizon = Horizon {
+			node,
+			..Horizon::default()
+		};
+		(table.best_route(&path, horizon, &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+
+	producer.shared.lock().demote(&path, silent.clone(), live.clone());
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+	assert_eq!(
+		winner(NodeFilter::Own),
+		Some(silent.clone()),
+		"own claims rank as before"
+	);
+	assert!(
+		(producer.shared.read().routes)
+			.best_of(&path, Horizon::default(), &HashSet::new(), &silent)
+			.is_some(),
+		"a pin still resolves the silent identity"
+	);
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &live);
+	let restarted = lookup.next().await.unwrap();
+	assert_eq!(
+		(restarted.kind, restarted.announce.route.identity),
+		(RouteKind::Restart, Some(live.clone()))
+	);
+	own.assert_next_wait();
+
+	// The live identity's route going unavailable leaves nothing better: the silent one serves.
+	b.update(
+		RouteInfo::new()
+			.with_identity(live.clone(), 0)
+			.with_cost(5)
+			.with_available(false),
+	)
+	.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	b.update(RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))
+		.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+
+	// The live identity leaving lifts the demotion for good.
+	drop(b);
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	assert!(producer.shared.read().routes.demoted.is_empty());
+}
+
+/// A chain of verdicts, `A` for `B` and `B` for `C`, holds `C` while `B` cannot reach the path:
+/// each applies through the furthest replacement down the chain in reach. `B` returning changes
+/// nothing, and `B` leaving collapses the chain to `A` for `C`.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_chain_of_verdicts_holds_past_an_unreachable_replacement() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let [a, b, c]: [Identity; 3] = ["a", "b", "c"].map(|id| id.parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(a.clone(), 0))).unwrap();
+	let route = |available| (RouteInfo::new().with_identity(b.clone(), 0).with_cost(5)).with_available(available);
+	let routed = producer.forward("live", route(true)).unwrap();
+	let _c = (producer.forward("live", RouteInfo::new().with_identity(c.clone(), 0).with_cost(9))).unwrap();
+	let mut any = producer.consume().routes();
+	assert_eq!(any.expect_next_active("live").await.identity(), &a);
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	producer.shared.lock().demote(&path, b.clone(), c.clone());
+	assert_eq!(winner(), Some(c.clone()));
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &c);
+
+	routed.update(route(false)).unwrap();
+	assert_eq!(winner(), Some(c.clone()), "B out of reach keeps C");
+	routed.update(route(true)).unwrap();
+	assert_eq!(winner(), Some(c.clone()));
+	drop(routed);
+	assert_eq!(winner(), Some(c.clone()), "B leaving keeps C");
+	any.assert_next_wait();
+}
+
+/// A demotion of an identity proven live in turn lifts it: the two swap.
+#[kio::test]
+async fn a_demotion_for_a_demoted_identity_lifts_it() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (a, b): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = producer
+		.forward("live", RouteInfo::new().with_identity(a.clone(), 0))
+		.unwrap();
+	let _b = (producer.forward("live", RouteInfo::new().with_identity(b.clone(), 0).with_cost(5))).unwrap();
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	assert_eq!(winner(), Some(b.clone()));
+	producer.shared.lock().demote(&path, b.clone(), a.clone());
+	assert_eq!(winner(), Some(a.clone()));
+	assert_eq!(producer.shared.read().routes.demoted[&path].len(), 1);
 }

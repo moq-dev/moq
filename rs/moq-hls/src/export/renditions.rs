@@ -1019,9 +1019,8 @@ mod tests {
 		));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn cursors_end_only_with_a_finished_catalog() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		assert!(cursor.poll_next(&kio::Waiter::noop()).is_pending());
@@ -1135,9 +1134,8 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failed_catalog_never_completes_a_cursor() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		producer.finish(Err(crate::Error::NoVariants));
@@ -1150,9 +1148,8 @@ mod tests {
 
 	// A cut ends the set before it cuts the windows. A catalog failure landing in that gap must
 	// not fail the windows the cut keeps, nor leave the set and its windows disagreeing.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failure_racing_a_cut_is_dropped() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		// The first half of `cut`: the set ends cleanly while its windows are not cut yet.

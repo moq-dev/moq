@@ -1308,16 +1308,24 @@ describe("Effect", () => {
 			const queue = new Map<number, (now: number) => void>();
 			const cancelled: number[] = [];
 			let id = 0;
-			const frames = globalThis as unknown as Record<string, unknown>;
-			const saved = { raf: frames.requestAnimationFrame, caf: frames.cancelAnimationFrame };
-			frames.requestAnimationFrame = (fn: (now: number) => void) => {
+			const saved = {
+				requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"),
+				cancelAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame"),
+			};
+			const request: typeof requestAnimationFrame = (fn) => {
 				queue.set(++id, fn);
 				return id;
 			};
-			frames.cancelAnimationFrame = (handle: number) => {
+			const cancel: typeof cancelAnimationFrame = (handle) => {
 				cancelled.push(handle);
 				queue.delete(handle);
 			};
+			for (const [name, value] of [
+				["requestAnimationFrame", request],
+				["cancelAnimationFrame", cancel],
+			] as const) {
+				Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+			}
 			return {
 				queue,
 				cancelled,
@@ -1328,12 +1336,9 @@ describe("Effect", () => {
 				},
 				restore() {
 					// Bun has no frame API, so put back absence rather than an undefined property.
-					for (const [key, value] of [
-						["requestAnimationFrame", saved.raf],
-						["cancelAnimationFrame", saved.caf],
-					] as const) {
-						if (value === undefined) delete frames[key];
-						else frames[key] = value;
+					for (const [name, descriptor] of Object.entries(saved)) {
+						if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+						else Reflect.deleteProperty(globalThis, name);
 					}
 				},
 			};

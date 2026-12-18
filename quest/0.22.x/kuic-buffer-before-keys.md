@@ -28,7 +28,17 @@ keys are buffered (`early_1rtt`).
   buffer moves with it rather than being handled on the old route.
 - Test: port upstream's `handshake_packet_before_initial`, delivering the
   server's Handshake packet before its Initial, and assert the client completes
-  the handshake.
+  the handshake. Also add a seeded sim test with `Link::reorder` on the
+  server-to-client path asserting handshake startup stays within one RTT
+  (folded from [moq-dev/moq#12320](https://github.com/moq-dev/moq/issues/12320),
+  seen during [moq-dev/moq#12308](https://github.com/moq-dev/moq/pull/12308)).
+- Measure with `just bench-kuic count` since buffering sits on the per-packet
+  receive path.
+
+## Hosts
+
+- linux - runs `just bench-kuic count`
+- x86_64 - `just bench-kuic count` compares against x86_64 baselines
 
 ## Waiting
 
@@ -40,3 +50,7 @@ keys are buffered (`early_1rtt`).
     one spurious ClientHello when the Initial was only reordered
   - Buffer without recovering - no spurious resend when the packets were only
     reordered, but a truly lost Initial waits for the PTO
+
+## Closes
+
+- [#12320](https://github.com/moq-dev/moq/issues/12320)

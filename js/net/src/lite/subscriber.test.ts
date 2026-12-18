@@ -34,6 +34,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { fakeTransport } from "../transport.test-util.ts";
 import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
@@ -177,12 +178,12 @@ test("time probes leave room for a join", () => {
 
 test("closing the subscriber suppresses probe stream warnings", async () => {
 	let readable!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readable = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_03, toHop(1n), new Signal<ProbeStats>({}));
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 
@@ -216,7 +217,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | u
 	// protocol violation: a stream reset alone would let the peer repeat it on the next one.
 	let onSessionClose!: (info?: WebTransportCloseInfo) => void;
 	const sessionClosed = new Promise<WebTransportCloseInfo | undefined>((resolve) => (onSessionClose = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			// A pull with no read-ahead means the request writes have finished.
 			readable: new ReadableStream<Uint8Array>(
@@ -239,7 +240,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | u
 			}
 			onSessionClose(info);
 		},
-	} as unknown as WebTransport;
+	});
 
 	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
@@ -341,7 +342,7 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 	const opening = Promise.withResolvers<void>();
 	let written = 0;
 	let closed = false;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => {
 			await opening.promise;
 			return {
@@ -354,10 +355,10 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 				}),
 			};
 		},
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
 
-	const announced = subscriber.routes(Path.from("room"));
+	const announced = subscriber.wireRoutes(Path.from("room"));
 	announced.close();
 	// The slot frees up only after the consumer left.
 	opening.resolve();
@@ -373,7 +374,7 @@ test("a local empty hop chain is not anonymous", () => {
 
 test("a max-length chain plus withheld responder is dropped", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const hops = Array.from({ length: MAX_HOPS }, (_, i) => toHop(BigInt(i + 1)));
@@ -400,7 +401,7 @@ test("a max-length chain plus withheld responder is dropped", async () => {
 
 test("an unidentified responder keeps hop 0 on a nonempty chain", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(UNKNOWN_HOP, 0).encode(w, Version.DRAFT_06));
@@ -423,7 +424,7 @@ test("an unidentified responder keeps hop 0 on a nonempty chain", async () => {
 
 test("a received hop list naming no publisher stays anonymous", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(UNKNOWN_HOP, 0).encode(w, Version.DRAFT_06));
@@ -440,7 +441,7 @@ test("a received hop list naming no publisher stays anonymous", async () => {
 
 test("a received chain starting with hop 0 is forwarded unchanged", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -461,7 +462,7 @@ test("a received chain starting with hop 0 is forwarded unchanged", async () => 
 
 test("an update moves the route in place, even from another publisher", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -518,7 +519,7 @@ for (const [name, v] of [
 ] as const) {
 	test(`a starred claim is kept on record but never listed on ${name}`, async () => {
 		const { subscriber, send, ok, settle } = announceHarness(v);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 		await ok();
 
@@ -538,7 +539,7 @@ for (const [name, v] of [
 
 test("a lite-07 restart replaces the identity, and the next consume subscribes fresh", async () => {
 	const { subscriber, send, ok, settle } = announceHarness(Version.DRAFT_07);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -579,8 +580,8 @@ test("a lite-07 restart replaces the identity, and the next consume subscribes f
 
 test("lite-07 sends a burst of sibling watches in one request", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
-	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	await ok();
 	await subscriber.announce({ status: "synced", prefix: 0n });
@@ -595,14 +596,14 @@ test("lite-07 sends a burst of sibling watches in one request", async () => {
 
 test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
-	const c = subscriber.routes(Path.from("c"));
+	const c = subscriber.wireRoutes(Path.from("c"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(a.synced.peek()).toBe(true);
-	const child = subscriber.routes(Path.from("a/child"));
+	const child = subscriber.wireRoutes(Path.from("a/child"));
 	await settle();
 	expect(child.synced.peek()).toBe(true);
 	for (const reader of [b, c]) expect(reader.synced.peek()).toBe(false);
@@ -616,11 +617,11 @@ test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
 
 test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
-	const hidden = subscriber.routes(Path.from("a/.private"));
+	const hidden = subscriber.wireRoutes(Path.from("a/.private"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(hidden.synced.peek()).toBe(false);
 	expect(a.synced.peek()).toBe(false);
@@ -635,12 +636,12 @@ test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", as
 
 test("lite-07 a retiring parent cannot sync a replacement child", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const parent = subscriber.routes(Path.from("a"));
-	const child = subscriber.routes(Path.from("a/x"));
+	const parent = subscriber.wireRoutes(Path.from("a"));
+	const child = subscriber.wireRoutes(Path.from("a/x"));
 	await ok();
 	parent.close();
 	await settle();
-	const again = subscriber.routes(Path.from("a"));
+	const again = subscriber.wireRoutes(Path.from("a"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	for (const reader of [child, again]) expect(reader.synced.peek()).toBe(false);
 	await ok();
@@ -659,17 +660,17 @@ test("lite-07 waits for the replacement prefix and releases siblings independent
 	const v = Version.DRAFT_07;
 	const { subscriber, ok, settle } = announceHarness(v);
 	const synced = (prefix: bigint) => subscriber.announce({ status: "synced", prefix });
-	const child = subscriber.routes(Path.from("room/a/x"));
+	const child = subscriber.wireRoutes(Path.from("room/a/x"));
 	await ok();
-	const parent = subscriber.routes(Path.from("room/a"));
+	const parent = subscriber.wireRoutes(Path.from("room/a"));
 	await settle();
-	const sibling = subscriber.routes(Path.from("room/a!"));
+	const sibling = subscriber.wireRoutes(Path.from("room/a!"));
 	// The first snapshot ends while the peer is replacing it with its parent.
 	await synced(0n);
 	expect(child.synced.peek()).toBe(false);
 	await ok();
 	await ok();
-	const duplicate = subscriber.routes(Path.from("room/a/x"));
+	const duplicate = subscriber.wireRoutes(Path.from("room/a/x"));
 	await synced(2n);
 	expect(sibling.synced.peek()).toBe(true);
 	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(false);
@@ -685,11 +686,11 @@ test("a grant widened during an edit waits for a subsequent acknowledgement", as
 		subscribe: Path.Prefixes.parse(["a"]),
 	});
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
-	const all = subscriber.routes();
+	const all = subscriber.wireRoutes();
 	await settle();
 	grant.set({ publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a", "b"]) });
-	const b = subscriber.routes(Path.from("b"));
-	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.wireRoutes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(a.synced.peek()).toBe(true);
@@ -709,11 +710,11 @@ test("a grant narrowed back during an edit releases the readers its widening hel
 	});
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
-	const all = subscriber.routes();
+	const all = subscriber.wireRoutes();
 	await settle();
 	grant.set(subscribe("a", "b"));
-	const b = subscriber.routes(Path.from("b"));
-	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.wireRoutes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
@@ -739,8 +740,8 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	});
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
-	const everything = subscriber.routes();
-	const a = subscriber.routes(Path.from("a"));
+	const everything = subscriber.wireRoutes();
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
 	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
@@ -749,7 +750,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(a.synced.peek()).toBe(true);
 
 	grant.set(subscribe("a", "b"));
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	// The whole tree holds `b`, which may already be in the peer's answer; `a` cannot gain from it.
@@ -772,7 +773,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(everything.synced.peek()).toBe(true);
 	expect(a.synced.peek()).toBe(true);
 
-	const duplicate = subscriber.routes(Path.from("a"));
+	const duplicate = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	expect(duplicate.synced.peek()).toBe(true);
 	duplicate.close();
@@ -790,7 +791,7 @@ test("a lite-07 grant gaining a prefix too long for a path keeps every reader sy
 	});
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
-	const everything = subscriber.routes();
+	const everything = subscriber.wireRoutes();
 	await settle();
 	await ok();
 	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
@@ -817,7 +818,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	});
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
-	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
+	const readers = Array.from({ length: 17 }, (_, i) => subscriber.wireRoutes(Path.from(`a/${i}${"x".repeat(4000)}`)));
 	// The burst is coarsened to one request for the root.
 	await settle();
 	await ok();
@@ -828,7 +829,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	signal.set(grant("a", "b"));
 	// Noticed before the reader arrives, while no reader's prefix holds `b`.
 	await settle();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	await ok();
@@ -845,10 +846,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 test("a lite-07 unresolved claim outlives another prefix's removal", async () => {
 	const v = Version.DRAFT_07;
 	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	await ok();
 
@@ -887,7 +888,7 @@ test("a lite-07 claim is charged the bytes of its resolved path", async () => {
 		...LIMITS,
 		announceBytes: 100,
 	});
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
 
@@ -921,7 +922,7 @@ test.each([
 	["an end then a start", Version.DRAFT_06],
 ] as const)("%s of a prefix stops sharing what was consumed beneath it", async (_, version) => {
 	const { subscriber, send, ok, settle } = announceHarness(version);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const pool = Path.from("pool");
 	const job = Path.from("pool/job");
@@ -956,7 +957,7 @@ test.each([
 
 test("an update that re-prices the same publisher emits the new route", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -989,7 +990,7 @@ test("an update that re-prices the same publisher emits the new route", async ()
 
 test("a lite-05 duplicate announce follows the same update rule", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_05);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_05));
@@ -1013,7 +1014,7 @@ test("a lite-05 duplicate announce follows the same update rule", async () => {
 // that updates in place and keeps the shared broadcast, as does one that names a publisher.
 test("an update from an unidentified publisher updates in place", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -1067,12 +1068,12 @@ async function probeBytes(probes: Probe[], version: Version): Promise<Uint8Array
  */
 async function runProbeScript(version: Version, probes: Probe[], initial: ProbeStats = {}): Promise<ProbeStats> {
 	let readableController!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readableController = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 
 	const signal = new Signal<ProbeStats>(initial);
 	const subscriber = new Subscriber(quic, version, toHop(1n), signal);
@@ -1120,7 +1121,7 @@ test("an announce skipped as a reflected loop still holds its path", async () =>
 	// The subscriber's own origin, so a chain naming it reflects back through us.
 	const SELF = 1n;
 	const { subscriber, send, abortReason, sessionEnded, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1162,7 +1163,7 @@ test("an announce skipped as a reflected loop still holds its path", async () =>
 test("an update replaces an announce that was skipped as a reflected loop", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1192,7 +1193,7 @@ test("an update replaces an announce that was skipped as a reflected loop", asyn
 test("retiring an id whose announce was skipped ends nothing", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1227,7 +1228,7 @@ test("retiring an id whose announce was skipped ends nothing", async () => {
 
 test("a draft-02 initial announcement can still be retracted", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	// ANNOUNCE_INIT carries the initial set. These are advertisements like any other, so
@@ -1245,7 +1246,7 @@ test("a draft-02 initial announcement can still be retracted", async () => {
 test("a duplicate start is reported even when its own route reflects", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1279,7 +1280,7 @@ test("a duplicate start is reported even when its own route reflects", async () 
 
 test("a draft-02 initial set naming a path twice is refused", async () => {
 	const { subscriber, send, abortReason, sessionEnded, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	// One advertisement per path, and the initial set is advertisements. Two entries for
@@ -1303,7 +1304,7 @@ test("a draft-02 initial set naming a path twice is refused", async () => {
 test("a violation on a very long path still ends the session", async () => {
 	const SELF = 1n;
 	const { subscriber, send, sessionEnded, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1330,7 +1331,7 @@ test.each([Version.DRAFT_02, Version.DRAFT_06])(
 		const { subscriber, send, sessionEnded, settle } = announceHarness(version);
 		// Each half fits on the wire alone; the joined path is one byte over.
 		const half = Path.from("x".repeat(Path.MAX_BYTES / 2));
-		const announced = subscriber.routes(half);
+		const announced = subscriber.wireRoutes(half);
 		await settle();
 
 		if (version === Version.DRAFT_02) {
@@ -1355,7 +1356,7 @@ test("a draft-04 duplicate start is a violation, not an update", async () => {
 	// update, is exempt. The Rust loop routes every other version through `start_announce`,
 	// which rejects it.
 	const { subscriber, send, sessionEnded, settle } = announceHarness(Version.DRAFT_04);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const active: AnnounceBroadcast = { status: "active", suffix: Path.from("room"), hops: [PUBLISHER_A] };
@@ -1372,7 +1373,7 @@ test("a draft-04 duplicate start is a violation, not an update", async () => {
 
 test("a draft-05 duplicate start is still an update", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_05);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_05));
@@ -1396,7 +1397,7 @@ test("a draft-05 duplicate start is still an update", async () => {
 // Mirrors the Rust `an_unknown_announce_type_keeps_the_stream`.
 test("an unknown announce type between starts keeps the stream", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const start = (suffix: string) => (w: Writer) =>
@@ -1446,7 +1447,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 		return streams[index];
 	}
 	const closes: (WebTransportCloseInfo | undefined)[] = [];
-	const quic = {
+	const quic = fakeTransport({
 		close: (info?: WebTransportCloseInfo) => void closes.push(info),
 		createBidirectionalStream: () => {
 			let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -1508,7 +1509,9 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 					onAbort(reason);
 				},
 			});
-			const opened = new Promise((resolve) => (release = () => resolve({ readable, writable })));
+			const opened = new Promise<WebTransportBidirectionalStream>(
+				(resolve) => (release = () => resolve({ readable, writable })),
+			);
 			if (!park.includes(streams.length)) release();
 			const stop = (reason: unknown) =>
 				new Promise<void>((refused) => {
@@ -1518,7 +1521,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 			count.set(streams.length);
 			return opened;
 		},
-	} as unknown as WebTransport;
+	});
 	return { quic, streams, opened, closes };
 }
 
@@ -3211,7 +3214,7 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	async (version) => {
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await opened(0);
 		const send = async (encode: (writer: Writer) => Promise<void>) => {
 			const writer = new Writer(
@@ -3323,7 +3326,7 @@ test.each([
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	try {
 		await opened(0);
 		const pool = await unpinnedPool(version, streams, announced);
@@ -3369,7 +3372,7 @@ test("a withdrawal while the subscribe opens closes the answered track", async (
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([2]);
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	try {
 		await opened(0);
 		const pool = await unpinnedPool(version, streams, announced);
@@ -3544,7 +3547,7 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])(
 	"a more specific start replaces an existing consume on %s",
 	async (version) => {
 		const { subscriber, send, ok, settle } = announceHarness(version);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 		await ok();
 		const pool = Path.from("pool");
@@ -3572,7 +3575,7 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	async (version) => {
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await opened(0);
 		const peer = new Writer(
 			new WritableStream<Uint8Array>({
@@ -5054,7 +5057,7 @@ const announceStart = (suffix: string) => (w: Writer) =>
 
 test("a counted initial set syncs once the reader is past its last announce", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 2).encode(w, Version.DRAFT_06));
@@ -5078,7 +5081,7 @@ test("a counted initial set syncs once the reader is past its last announce", as
 
 test("an empty initial set syncs on the answer", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	expect(announced.synced.peek()).toBe(false);
 
@@ -5093,7 +5096,7 @@ test("an empty initial set syncs on the answer", async () => {
 test("a counted initial set cut short is a protocol violation", async () => {
 	for (const cut of ["ended", "fin"] as const) {
 		const { subscriber, send, finish, sessionEnded, settle } = announceHarness(Version.DRAFT_06);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 
 		await send((w) => new AnnounceOk(PEER, 2).encode(w, Version.DRAFT_06));
@@ -5116,7 +5119,7 @@ test.each([Version.DRAFT_03, Version.DRAFT_04])(
 	async (version) => {
 		const yielding = spyOn(Budget.prototype, "poll").mockImplementation(() => yieldNow());
 		const { subscriber, settle } = announceHarness(version);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		try {
 			expect(announced.synced.peek()).toBe(false);
 			await settle();
@@ -5131,7 +5134,7 @@ test.each([Version.DRAFT_03, Version.DRAFT_04])(
 
 test("announce init is the initial set", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceInit([Path.from("room")]).encode(w, Version.DRAFT_02));
@@ -5206,7 +5209,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 	const released = new Promise<void>((resolve) => (release = resolve));
 	let reset!: (reason: unknown) => void;
 	const aborted = new Promise<unknown>((resolve) => (reset = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (inbound = controller) }),
 			writable: new WritableStream<Uint8Array>({
@@ -5232,7 +5235,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 				close: () => written.close(),
 			}),
 		}),
-	} as unknown as WebTransport;
+	});
 	const peerSetup = new Signal<Setup | undefined>(new Setup({ probe: level }));
 	const subscriber = new Subscriber(quic, version, toHop(1n), new Signal<ProbeStats>({}), peerSetup);
 	return {
@@ -5533,11 +5536,11 @@ async function routedStream(options?: RouteOptions, scope?: Path.Valid) {
 	};
 
 	const another = async (scope?: Path.Valid, more?: RouteOptions) => {
-		const announced = subscriber.routes(scope, more ?? options);
+		const announced = subscriber.wireRoutes(scope, more ?? options);
 		await settled();
 		return { announced };
 	};
-	const announced = subscriber.routes(scope, options);
+	const announced = subscriber.wireRoutes(scope, options);
 	while (edits.length === 0) await yieldNow();
 	await settled();
 	// The TRACK request a consume of `path` opens as the session's `index`th bidirectional stream.
@@ -5815,7 +5818,7 @@ test("a lite-07 edit drops the claims within a prefix it removed", async () => {
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "start" });
 
 	// A wider reader moves the request up, which removes the narrower prefix.
-	const wide = subscriber.routes(Path.from("a"));
+	const wide = subscriber.wireRoutes(Path.from("a"));
 	await settled();
 	expect(edits[1]).toEqual({ remove: [0n], add: [{ prefix: Path.from("a"), hidden: false }] });
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "offline" });
@@ -5947,7 +5950,7 @@ test("an old OK cannot release a region revoked and granted again", async () => 
 	const grant = new GrantView(() => tally);
 	const region = { publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a"]) };
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
-	const all = subscriber.routes();
+	const all = subscriber.wireRoutes();
 	try {
 		await ok();
 		await subscriber.announce({ status: "synced", prefix: 0n });

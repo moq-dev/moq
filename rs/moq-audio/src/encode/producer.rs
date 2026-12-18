@@ -149,6 +149,52 @@ pub struct Producer {
 	activity: Activity,
 	/// Whether a voice encode declared the end of speech, and drops packets until it resumes.
 	silent: bool,
+	/// Where a capture publication counts what this encode writes and discards.
+	recording: Recording,
+}
+
+/// Counts a capture publication's packets and discarded input as they happen, so its stats never
+/// lag a write. Records nothing for an encode no capture publishes.
+#[derive(Default)]
+struct Recording {
+	#[cfg(feature = "capture")]
+	stats: Option<kio::Producer<super::Stats>>,
+}
+
+impl Recording {
+	/// Count a packet of `bytes` stamped `timestamp`, just written to the track.
+	#[cfg_attr(
+		not(feature = "capture"),
+		allow(unused_variables, reason = "only a capture publication records")
+	)]
+	fn wrote(&self, bytes: usize, timestamp: Timestamp) {
+		#[cfg(feature = "capture")]
+		if let Some(stats) = &self.stats
+			&& let Ok(mut stats) = stats.write()
+		{
+			stats.frames += 1;
+			stats.bytes += bytes as u64;
+			stats.last_write = Some(super::PacketWrite {
+				timestamp,
+				wall: kio::clock::wall(),
+			});
+		}
+	}
+
+	/// Count `samples` interleaved input samples discarded before encoding.
+	#[cfg_attr(
+		not(feature = "capture"),
+		allow(unused_variables, reason = "only a capture publication records")
+	)]
+	fn discarded(&self, samples: u64) {
+		#[cfg(feature = "capture")]
+		if samples > 0
+			&& let Some(stats) = &self.stats
+			&& let Ok(mut stats) = stats.write()
+		{
+			stats.dropped_samples += samples;
+		}
+	}
 }
 
 type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
@@ -319,6 +365,7 @@ impl Reserved {
 			decoder_boundary: true,
 			activity: Activity::Active,
 			silent: false,
+			recording: Recording::default(),
 		}
 	}
 }
@@ -568,6 +615,12 @@ impl Producer {
 		self.reset_state();
 	}
 
+	/// Count packets, their latest write, and discarded input into `stats` from now on.
+	#[cfg(feature = "capture")]
+	pub(super) fn record(&mut self, stats: kio::Producer<super::Stats>) {
+		self.recording.stats = Some(stats);
+	}
+
 	#[cfg(feature = "capture")]
 	pub(super) fn report_capture_loss(&self, samples: u64, remainder: &mut u128) {
 		// Convert interleaved input samples to codec packets, carrying fractional packets
@@ -602,6 +655,26 @@ impl Producer {
 		if let Some(drift) = self.drift.as_mut() {
 			drift.restart();
 		}
+	}
+
+	/// [`reanchor`](Self::reanchor) after a gap, counting the input it discards as lost: what the
+	/// resampler and partial frame hold, which no codec frame took.
+	#[cfg(feature = "capture")]
+	pub(super) fn reanchor_lost(&mut self) {
+		self.recording.discarded(self.held_input());
+		self.reanchor();
+	}
+
+	/// Interleaved input samples given since the last reset that no codec frame took, filter delay
+	/// included, in the input's rate and layout.
+	fn held_input(&self) -> u64 {
+		// Codec frames everything written maps to, less those already stamped.
+		let held = match &self.resampler {
+			Some(resampler) => (resampler.position() - self.frames_produced as f64).max(0.0),
+			None => (self.pending.len() / self.encoder.codec_channels() as usize) as f64,
+		};
+		let input = held * f64::from(self.input.sample_rate) / f64::from(self.encoder.codec_rate());
+		input.round() as u64 * u64::from(self.input.layout.channels())
 	}
 
 	/// Push one [`Frame`] of PCM in the layout declared by [`Input`]. Encodes and
@@ -681,8 +754,14 @@ impl Producer {
 		match drift.observe(frame.timestamp, pts, duration) {
 			Steer::Hold => {}
 			Steer::Ratio(relative) => resampler.adjust(relative)?,
-			Steer::Resync => self.reanchor(),
-			Steer::Drop => return Ok(false),
+			Steer::Resync => {
+				self.recording.discarded(self.held_input());
+				self.reanchor();
+			}
+			Steer::Drop => {
+				self.recording.discarded(frames * channels as u64);
+				return Ok(false);
+			}
 		}
 		Ok(true)
 	}
@@ -957,8 +1036,10 @@ impl Producer {
 		if keyframe {
 			self.grouped = 0;
 		}
+		let bytes = encoded.payload.len();
 		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
 		self.track.live()?.write(mux_frame)?;
+		self.recording.wrote(bytes, stamp.start);
 		self.published = Some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
@@ -975,6 +1056,7 @@ impl Producer {
 	/// where their group ends.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+		recording: &Recording,
 		terminal: Terminal,
 	) -> Result<Timestamp, Error> {
 		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
@@ -987,7 +1069,9 @@ impl Producer {
 				.convert(terminal.start.scale().ok_or(moq_net::TimeOverflow)?)?;
 
 			let timestamp = terminal.start.checked_add(offset)?;
+			let bytes = packet.payload.len();
 			track.write(MuxFrame::new(timestamp, packet.payload))?;
+			recording.wrote(bytes, timestamp);
 			if timestamp > end {
 				end = timestamp;
 			}
@@ -1145,6 +1229,7 @@ impl Producer {
 		if discard_padding > 0 {
 			let cut = Self::publish_terminal(
 				self.track.live()?,
+				&self.recording,
 				Terminal {
 					packets,
 					end,

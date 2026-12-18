@@ -39,10 +39,10 @@ loop {
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
-	let end = client.pull(route.broadcast(), &catalog).await;
+	// A failed pull aborted its tracks: return, which drops the catalog unfinished too.
+	client.pull(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
 	route.broadcast().close();
-	end?;
 }
 ```
 

@@ -43,10 +43,8 @@ throws `NotSupportedError`.
 `Session.accept` runs the other role, over a WebSocket your server has already accepted. The host
 performs the upgrade. Pass the value `selectSubprotocol` picks to both the host and
 `Session.accept` so the session knows the wire version even if the socket omits it.
-This example uses JavaScript because Deno's socket type currently fails the
-TypeScript check against `WebSocketLike`.
 
-```js
+```ts
 import { Session, selectSubprotocol } from "@moq/qmux"
 
 Deno.serve((req) => {

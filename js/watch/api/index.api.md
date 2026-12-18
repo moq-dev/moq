@@ -7,6 +7,7 @@ import { BufferedRanges } from "@moq/hang/container";
 import { Catalog } from "@moq/msf";
 import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
+import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { Inputs } from "@moq/signals";
@@ -39,6 +40,7 @@ export namespace Audio {
 		context: Getter<AudioContext | undefined>;
 		ended: Getter<boolean>;
 		error: Getter<Error | undefined>;
+		jitter?: Getter<Duration | undefined>;
 		root: Getter<AudioNode | undefined>;
 		sampleRate: Getter<number | undefined>;
 		stalled: Getter<boolean>;
@@ -164,7 +166,9 @@ export class Player {
 	readonly broadcast: Broadcast;
 	close(): void;
 	readonly emitter: Audio.Emitter;
+	feedback(): Record<string, Echo.RenditionInput>;
 	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
+	readonly out: Readonlys<PlayerOutput>;
 	readonly renderer: Video.Renderer;
 	reset(): void;
 	seek(timestamp: Duration): void;
@@ -208,6 +212,10 @@ export type PlayerInput = {
 		max: Getter<number | undefined>;
 		viewers: Getter<Pick<Bandwidth.Viewers, "watch"> | undefined>;
 	};
+};
+
+export type PlayerOutput = {
+	grant: Getter<number | undefined>;
 };
 
 export type PlayerProps = Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Inputs<PlayerInput[K]> };

@@ -1147,6 +1147,30 @@ where
 		self.close(None, None, None, None, false).map(|_| ())
 	}
 
+	/// [`cut`](Self::cut) the current group ahead of a keyframe at `next`, ending it at `known`, an
+	/// end its source measured past its newest frame, else at its estimated end. An end past `next`
+	/// would move the keyframe off its own time, so the group ends at `next` instead, or declares no
+	/// end when `next` isn't past its newest frame. The next write must be a keyframe.
+	pub(crate) fn cut_before(
+		&mut self,
+		next: moq_net::Timestamp,
+		known: Option<moq_net::Timestamp>,
+	) -> crate::Result<()> {
+		let key = |timestamp| crate::start::key(&self.inner, timestamp).ok();
+		let past_newest = |end| self.newest.is_some_and(|newest| key(end) > key(newest));
+		let known = known.filter(|known| past_newest(*known));
+		if known
+			.or_else(|| self.estimated_end())
+			.is_some_and(|end| key(end) > key(next))
+		{
+			return match past_newest(next) {
+				true => self.cut(Some(next)),
+				false => self.cut_unended(),
+			};
+		}
+		self.cut(known)
+	}
+
 	/// Where a group cut at `end` ends: there, or at its moved keyframe when only that frame
 	/// presents past it.
 	fn bound(&self, end: Option<moq_net::Timestamp>) -> crate::Result<Option<moq_net::Timestamp>> {

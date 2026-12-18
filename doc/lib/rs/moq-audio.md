@@ -64,8 +64,8 @@ A tap reads one source's own samples, stamped on the same clock, as they
 enter the bus before its sync delay, pan, gain, and mute, so a caller can time an
 event in that source (a clap, for a sync calibration) against the clock.
 
-A capture encodes for the whole publish unless `encode::Capture::on_demand` is set. Then,
-without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
+A capture encodes on demand by default (`encode::Capture::on_demand`; set it `false` to
+encode for the whole publish): without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
 up to the track's `max_age`, then encodes the part of that history within the
 subscribers want, from a live join's lag (its playout delay plus the codec's warmup)
 bounded by its max delay, before continuing live when someone subscribes. A join with

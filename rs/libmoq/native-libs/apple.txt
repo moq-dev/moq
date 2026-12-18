@@ -17,7 +17,7 @@
 # rustls / std
 framework:CoreFoundation
 framework:Security
-# notify/FSEvents (see go/moq/cgo.go, which needs the same for moq-ffi)
+# notify/FSEvents (see go/ffi/lib/darwin_arm64/lib.go, which needs the same for moq-ffi)
 framework:CoreServices
 
 # moq-video / moq-audio: capture, hardware H.264/H.265 encode and decode

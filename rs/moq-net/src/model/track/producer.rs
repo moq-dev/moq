@@ -501,6 +501,15 @@ impl Producer {
 		self.writer().create_unopened(group)
 	}
 
+	/// Create group `key` as a fill brings it: fetched, so it sets no live edge.
+	#[cfg(test)]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn create_fetched(&self, key: u64) -> Result<group::Producer> {
+		self.modify()?
+			.insert_group_request(key, group::Bounds::default(), None)?
+			.ok_or(Error::Duplicate)
+	}
+
 	/// [`Self::create_empty`], unless another live group already holds the start.
 	#[cfg(test)]
 	pub(crate) fn claim_empty(&self, group: group::Info) -> Result<Option<group::Producer>> {

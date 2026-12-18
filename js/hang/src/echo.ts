@@ -54,6 +54,8 @@ export const RenditionSchema = z.object({
 });
 /** One rendition's delivery counters and latest playout measurements. */
 export type Rendition = z.infer<typeof RenditionSchema>;
+/** What a viewer writes for one rendition: {@link Rendition} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
+export type RenditionInput = z.input<typeof RenditionSchema>;
 /** One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
 export const SnapshotSchema = z.looseObject({
 	// Connection measurements; unavailable fields remain absent.

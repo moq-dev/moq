@@ -82,6 +82,10 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// media, so every frame late enough to move the target is measured.
 const REACH: Duration = Duration::from_secs(2);
 
+/// The default [`Config::stretch`]: after a stall, audio trails the clock by up
+/// to this much while it speeds back up, rather than skipping.
+pub const DEFAULT_STRETCH: Duration = Duration::from_millis(200);
+
 /// How a [`Playout`] places its track.
 ///
 /// `#[non_exhaustive]`: construct via [`Config::default`] and set fields.
@@ -91,8 +95,8 @@ pub struct Config {
 	/// The depth each sink opens on, which also sizes its ring: a fixed playout
 	/// delay, or the floor under an estimated one. At least [`MIN_LATENCY`].
 	pub latency: Duration,
-	/// How far audio may trail the clock before it skips ahead; zero turns the
-	/// time stretch off.
+	/// How far audio may trail the clock before it skips ahead, [`DEFAULT_STRETCH`]
+	/// by default; zero turns the time stretch off.
 	pub stretch: Duration,
 	/// Where the media of the track this one replaces ended, so a join reaching
 	/// back past it resumes there rather than replay what that track already played.
@@ -106,7 +110,7 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			latency: MIN_LATENCY,
-			stretch: Duration::ZERO,
+			stretch: DEFAULT_STRETCH,
 			resume: None,
 			report: None,
 		}

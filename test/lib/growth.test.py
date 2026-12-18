@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -124,6 +125,22 @@ class HeapLines(unittest.TestCase):
             self.assertEqual(growth.heap_lines(proc._read_lines()), [{"allocated": 100, "resident": 200, "tasks": 3}])
             # Nothing new appended: nothing re-read.
             self.assertEqual(proc._read_lines(), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "samples a live child through /proc")
+    def test_rss_only_samples_without_a_heap(self):
+        # No SIGUSR1 reaches a process without jemalloc: the default action would kill it.
+        with tempfile.TemporaryDirectory() as tmp:
+            child = subprocess.Popen(["sleep", "30"])
+            try:
+                proc = growth.Process(f"plain={child.pid}={Path(tmp) / 'none.log'}", heap=False)
+                proc.wait_ready()
+                record = proc.sample()
+                self.assertGreater(record["rss"], 0)
+                self.assertNotIn("allocated", record)
+                self.assertIsNone(child.poll())
+            finally:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

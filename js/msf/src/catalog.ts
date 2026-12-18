@@ -70,6 +70,9 @@ const trackShape = {
 	// Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
 	// A rendition cannot trail the earliest by a negative amount, so that is malformed.
 	delay: z.optional(z.number().check(z.nonnegative())),
+
+	/** The longest any group of this track lasts, in milliseconds (draft-ietf-moq-msf-02 §5.2.26). */
+	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 };
 
 /** Zod schema describing a single track entry in an MSF catalog. */

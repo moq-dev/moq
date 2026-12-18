@@ -46,6 +46,7 @@ macro_rules! lite_message {
 			29 => $visit!(lite::Datagrams<'_>, "Datagrams", $version),
 			30 => $visit!(lite::DatagramsUpdate, "DatagramsUpdate", $version),
 			31 => $visit!(lite::DatagramsInfo, "DatagramsInfo", $version),
+			32 => $visit!(lite::Fetch<'_>, "Fetch", $version),
 			_ => unreachable!("kind is taken modulo LITE_KINDS"),
 		}
 	};
@@ -315,6 +316,11 @@ impl CanonicalStorage {
 		Self(crate::model::group::StorageBench::new(frames, views))
 	}
 
+	/// A group of `frames` 64-byte frames, each streamed in two chunks.
+	pub fn chunked(frames: usize) -> Self {
+		Self(crate::model::group::StorageBench::chunked(frames))
+	}
+
 	/// The group's stored bytes.
 	pub fn size(&self) -> u64 {
 		self.0.size()
@@ -396,6 +402,41 @@ impl Standbys {
 	}
 }
 
+/// A judge's path stacked with other identities, for the rivals bench.
+pub struct Rivals(crate::model::RivalBench);
+
+impl Rivals {
+	/// The judged identity winning a path with `identities` others announced behind it.
+	pub fn new(identities: usize) -> Self {
+		Self(crate::model::RivalBench::new(identities))
+	}
+
+	/// One more identity announcing at the path and leaving it, the judge looking again after each.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+
+	/// A pass beginning, walking the path's ranking once for its members.
+	pub fn pass(&self) -> usize {
+		self.0.pass()
+	}
+}
+
+/// An origin holding a verdict at each of many paths, for the rivals bench.
+pub struct Verdicts(crate::model::VerdictBench);
+
+impl Verdicts {
+	/// `verdicts` paths, each with a silent identity demoted for a live one.
+	pub fn new(verdicts: usize) -> Self {
+		Self(crate::model::VerdictBench::new(verdicts))
+	}
+
+	/// A route announcing at a path no verdict holds at, and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+}
+
 /// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-net/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
@@ -442,7 +483,7 @@ fn ietf_versions() -> impl Iterator<Item = (u8, ietf::Version)> {
 }
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 32;
+const LITE_KINDS: u8 = 33;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;

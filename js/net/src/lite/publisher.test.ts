@@ -1109,6 +1109,39 @@ test("lite-07 an initial range inside a whole span gets no start", async () => {
 	}
 });
 
+// A range the SUBSCRIBE carries starting inside a whole group's span and reaching past it starts
+// at the span's end, as when an update adds it (see "an added range starts where the source
+// holds it"), never at a key no group starts at. Mirrors the Rust
+// `lite07_a_carried_range_inside_a_span_starts_as_an_added_one_does`.
+test("lite-07 an initial range across a whole span starts at its end", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		// The first range holds group 0, so delivery starts below the span.
+		ranges: [
+			{ start: { absolute: 0n }, end: { absolute: 1000n } },
+			{ start: { absolute: 1100n }, end: { absolute: 3000n } },
+			{ start: { absolute: 3000n } },
+		],
+	});
+	try {
+		for (const start of [0n, 1000n, 2000n]) {
+			const group = hooks.createEmpty(sub.track, start);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(start))));
+			group.finishAt(start + 1000n);
+		}
+		sub.serve(3000n);
+		for (;;) {
+			const [id, start] = await nextStart(sub);
+			if (id !== 1n) continue;
+			expect(start).toBe(2000n);
+			break;
+		}
+	} finally {
+		await sub.close();
+	}
+});
+
 async function nextStart(sub: Awaited<ReturnType<typeof servedSubscription>>) {
 	for (;;) {
 		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_07);
@@ -1150,8 +1183,8 @@ async function historySubscription(routed = false) {
 			expect(await nextStart(sub)).toEqual([0n, 3000n]);
 			expect(await sub.servedSequence()).toBe(3000n);
 		},
-		async add(start: bigint, end: bigint) {
-			const ranges = [{ start: { absolute: start }, end: { absolute: end } }];
+		async add(start: bigint, end?: bigint) {
+			const ranges = [{ start: { absolute: start }, end: end === undefined ? undefined : { absolute: end } }];
 			await replayUpdate({ priority: 0, ranges }).encode(sub.client.writer, version);
 			return nextStart(sub);
 		},
@@ -1221,12 +1254,14 @@ test("lite-07 an added range inside a span skips it on a fill handler source", a
 	}
 });
 
-test("lite-07 an added range starts at the first held group after a skip", async () => {
+// A bounded absolute range is a lookup of history, as the Rust `Start::Time` it maps to: it starts
+// at its own start, and the skip below the first group held is named, not passed over.
+test("lite-07 an added bounded range starts at its own start before a skip", async () => {
 	const { sub, begin, add } = await historySubscription();
 	try {
 		for (const key of [1000, 3000]) sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(key))).finish();
 		await begin();
-		expect(await add(0n, 3000n)).toEqual([1n, 1000n]);
+		expect(await add(0n, 3000n)).toEqual([1n, 0n]);
 		expect(await sub.servedSequence()).toBe(1000n);
 	} finally {
 		await sub.close();
@@ -1234,7 +1269,9 @@ test("lite-07 an added range starts at the first held group after a skip", async
 });
 
 for (const cached of [false, true]) {
-	test(`lite-07 an added range on a relay without upstream placement clamps to delivery (cached=${cached})`, async () => {
+	// A bounded range the copy floored starts where it was placed, as history does; an open one
+	// clamps to delivery, since nothing upstream vouches for the groups below it.
+	test(`lite-07 an added range on a relay without upstream placement (cached=${cached})`, async () => {
 		const { sub, begin, add } = await historySubscription();
 		try {
 			hooks.receiveTrack(sub.track);
@@ -1245,8 +1282,10 @@ for (const cached of [false, true]) {
 			sub.serve(3000n);
 			await begin();
 			if (cached) hooks.cacheTrack(sub.track);
-			expect(await add(1000n, 3000n)).toEqual([1n, undefined]);
-			expect(await add(1000n, 4000n)).toEqual([2n, 3000n]);
+			expect(await add(1000n, 3000n)).toEqual([1n, 1000n]);
+			expect(await add(1000n, 4000n)).toEqual([2n, 1000n]);
+			// An open range follows the live edge, which only the uncached copy knows here.
+			if (!cached) expect(await add(1000n)).toEqual([3n, 3000n]);
 		} finally {
 			await sub.close();
 		}
@@ -6755,6 +6794,9 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	const watching = track.demand().wanted.subscribe((value) => wanted.push(value));
 	const live: boolean[] = [];
 	const watchingLive = track.subscription.subscribe((value) => live.push(value !== undefined));
+	// The wire's aggregate, which a requested track's handler reads, leaves those fetches out too.
+	const requested: boolean[] = [];
+	const watchingRequested = hooks.requested(track).subscribe((value) => requested.push(value !== undefined));
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const serveBidi = (async () => {
 		const reader = pair.server.incomingBidirectionalStreams.getReader();
@@ -6825,11 +6867,13 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(served).toEqual([0n, 1n]);
 		expect(wanted).not.toContain(true);
 		expect(live).not.toContain(true);
+		expect(requested).not.toContain(true);
 
 		// 2) Group 2, past the newest, waits for live production, and asks for it.
 		const past = fetch(2n, 2n);
 		for (let i = 0; i < 5; i++) await yieldNow();
 		expect(track.demand().wanted.peek()).toBe(true);
+		expect(hooks.requested(track).peek()).toBeDefined();
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
 		// The group stream can still be in flight once its subscribe stream ends.
@@ -6838,6 +6882,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	} finally {
 		watching();
 		watchingLive();
+		watchingRequested();
 		pair.client.close();
 		pair.server.close();
 		await serveBidi;

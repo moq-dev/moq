@@ -28,7 +28,9 @@ The [audit PR](https://github.com/moq-dev/moq/pull/11834) records the checks and
   for code-level `kla` replacements first. Compare stale-copy recovery, live
   subscription settlement and receive credit with current Rust before relying
   on any remaining standalone models. The baseline used `StaleRecover.cfg`,
-  `SubscribeAccountingCutGroupEnd.cfg` and `ReceiveCredit.cfg`. Check range
+  `SubscribeAccountingCutGroupEnd.cfg` and `ReceiveCredit.cfg`; the last two now
+  run in Rust as `moq-net`'s `accounting_model` and
+  [kuic's receive-credit graph](/rs/kuic/src/connection/streams/lease/model.rs). Check range
   coverage and caps, a reset cutting only the group end, and release of
   evicted bytes against the implementation.
 

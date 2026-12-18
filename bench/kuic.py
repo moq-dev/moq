@@ -46,9 +46,10 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # (moq-dev/moq#11395, 2026-12-12).
 NEGOTIATED_BOUND = Fraction(8, 100)
 # The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
-# for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
-# the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
-NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
+# for each path ID either end may open. The maintainer set 35% on moq-dev/moq#11240 (2026-12-10) over
+# the path lifecycle's +30.8%; once the reset-token key kept its HMAC midstates the row measured
+# +25.2%, and the budget keeps the same 4.2 points of headroom over that (moq-dev/moq#12229).
+NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(294, 1000)
 NEGOTIATED = "_negotiated"
 NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each

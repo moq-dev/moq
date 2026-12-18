@@ -9,7 +9,7 @@
 //! ([`origin::Config::standby`]), `E` watches `M2` with a metadata subscription and moves the
 //! track there once a frame `M2` reported is still missing past the reader's budget.
 
-use super::route_change::{Delivery, link, payload, priced_link, read, settle, timed};
+use super::route_change::{Delivery, link, payload, priced_link, read, read_concurrently, settle, timed};
 use crate::WithMax as _;
 use crate::support::EveryRange;
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock};
@@ -414,7 +414,7 @@ async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: 
 	let m2_w = link(version, &m2, &w).await;
 
 	let mut e_sub = subscribe(&e, budget).await;
-	let mut e_rx = read(subscribe(&e, budget).await);
+	let mut e_rx = read_concurrently(subscribe(&e, budget).await);
 	let mut w_sub = subscribe(&w, budget).await;
 	let mut w_rx = read(subscribe(&w, budget).await);
 	let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
@@ -536,10 +536,9 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 /// With a standby on `M2`, each stall moves `E`'s track to `M2` once a frame `M2` reported is a
 /// budget late: `E` reads on within the budget plus one handover, its subscription never ends,
 /// it reads every group from the one the move lands in, and it reads no group past the budget.
-/// The two groups before it began a budget or less before the move. Whether `E` reads them
-/// depends on the stall: when `E` held their headers, it was already reading the first, which
-/// recovers from `M2`, and the second ages out of the copy `M2` replaced while `E` reads the
-/// newer groups first.
+/// The two groups before it began a budget or less before the move. `E` reads every group it is
+/// handed at once, so it reads the second whatever the stall, however the move's groups land,
+/// and the first when it held that group's header: already reading it, it recovers from `M2`.
 #[kio::test]
 async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 	const SPAN: Duration = Duration::from_secs(10);
@@ -556,12 +555,7 @@ async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 			gap <= BUDGET + HANDOVER,
 			"{stall:?}: E went {gap:?} without a frame, past its budget {BUDGET:?}"
 		);
-		let read = match stall {
-			Stall::Upstream | Stall::Downstream => 3..2 + SPAN.as_secs(),
-			Stall::Headers => 4..2 + SPAN.as_secs(),
-			Stall::Held => unreachable!(),
-		};
-		let read = read.chain(matches!(stall, Stall::Headers).then_some(2));
+		let read = (3..2 + SPAN.as_secs()).chain(matches!(stall, Stall::Headers).then_some(2));
 		for group in read {
 			for frame in 0..FRAMES {
 				assert!(

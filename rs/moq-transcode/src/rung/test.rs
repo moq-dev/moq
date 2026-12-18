@@ -544,7 +544,7 @@ async fn a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it() {
 	let (_drainer, draining) = Retire::channel();
 	spawn_fill(&mut tasks, rung.clone(), fill, Arc::new(Semaphore::new(1)), draining);
 	// The fills that follow, as the pause past the group's End.
-	let (_finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (_finished, mut finishing) = tokio::sync::watch::channel(None);
 	let serving = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	let first = reader.next_group().await.unwrap().expect("a group past the time");
 	assert_eq!(first.start, 60 * FRAME, "starts past the paused group, never back at 0");
@@ -745,7 +745,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 		.unwrap();
 	seven.finish().unwrap();
 
-	let (finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	let wait = std::time::Duration::from_secs(5);
 	assert!(
@@ -760,7 +760,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 				kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
 				"group 8 still waits while the live path serves"
 			);
-			finished.send(true).unwrap();
+			finished.send(Some(Ended::Unfinished)).unwrap();
 		}
 		false => retire.send(true).unwrap(),
 	}
@@ -779,7 +779,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 	// drain can't wait for one, so the rest of the fill is refused with it, not named lost.
 	requested.drop_groups(8..9);
 	// The live path ends too, as it does beside the drain in `serve`, which ends the refusals.
-	finished.send(true).unwrap();
+	finished.send(Some(Ended::Retired)).unwrap();
 	kio::clock::timeout(wait, &mut running)
 		.await
 		.expect("the drain finishes")
@@ -1097,7 +1097,7 @@ async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 		.unwrap();
 	let fills = track.requests();
 	retire.send(true).unwrap();
-	let (finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	// Past the drain's pass over what was already queued.
 	kio::clock::sleep(std::time::Duration::from_millis(10)).await;
@@ -1113,7 +1113,7 @@ async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 		"refused retryably: {fetched:?}"
 	);
 
-	finished.send(true).unwrap();
+	finished.send(Some(Ended::Retired)).unwrap();
 	kio::clock::timeout(wait, &mut running)
 		.await
 		.expect("the drain finishes")

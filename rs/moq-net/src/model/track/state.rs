@@ -1443,6 +1443,17 @@ impl TrackState {
 		})
 	}
 
+	/// How a read with nothing left in range ends once nothing more can arrive: an abort before
+	/// the end settled cut the track off, and one after it is a clean end (see `is_complete`), as
+	/// is reaching the end. A time start still looked up waits for its answer.
+	pub(super) fn poll_range_end<T>(&self, window: &Window) -> Poll<Result<Option<T>>> {
+		match self.outcome.cut_off() {
+			Some(err) => Poll::Ready(Err(err.clone())),
+			None if self.awaits_time_answer(window) => Poll::Pending,
+			None => Poll::Ready(Ok(None)),
+		}
+	}
+
 	/// Find the smallest-key cached group in `window` satisfying
 	/// `next_key <= seq < end_key (if set)`. Used by
 	/// [`Subscriber::next_group`] so the range can be widened (or unset)
@@ -1464,11 +1475,7 @@ impl TrackState {
 		let closed = self.outcome.is_final();
 		// Once nothing more is in range: an abort before the end settled cut the track
 		// off. One after it is a clean end (see `is_complete`), as is reaching the end.
-		let end = || match self.outcome.cut_off() {
-			Some(err) => Poll::Ready(Err(err.clone())),
-			None if self.awaits_time_answer(window) => Poll::Pending,
-			None => Poll::Ready(Ok(None)),
-		};
+		let end = || self.poll_range_end(window);
 
 		// If the exclusive end is already at or below where we'd resume, no
 		// group can ever satisfy this call until the cap rises or the ranges widen.

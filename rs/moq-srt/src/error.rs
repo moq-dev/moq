@@ -39,6 +39,15 @@ pub enum Error {
 	/// Passthrough carries every program, so a program selection cannot apply.
 	#[error("SRT passthrough cannot select a program")]
 	ProgramWithPassthrough,
+
+	/// A capped publisher sent MPEG-TS past its [`Import::rate`](crate::Import::rate) cap plus
+	/// burst, so the ingest closed the session. `cap` is the sustained rate it exceeded.
+	#[error("MPEG-TS exceeded the {} bps cap plus burst", cap.as_bps())]
+	#[non_exhaustive]
+	RateLimited {
+		/// The cap's sustained rate.
+		cap: moq_net::bandwidth::Rate,
+	},
 }
 
 /// Why the SRT handshake refused a caller accepted with a passphrase or without one.

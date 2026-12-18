@@ -259,6 +259,15 @@ export class Cover {
 		return end - 1n;
 	}
 
+	/** The maximal run holding `key`, which a run must cover: past the last gap before it, up to the next. */
+	run(key: bigint): Run {
+		if (!this.contains(key)) throw new Error("an uncovered key");
+		const gap = lastThrough(this.#root, 0, key, GAP);
+		const start = gap === undefined ? first(this.#root) : firstFrom(this.#root, 0, gap, COVERED);
+		if (start === undefined) throw new Error("a covered key has a run");
+		return { start, end: firstFrom(this.#root, 0, key, GAP) ?? UNBOUNDED };
+	}
+
 	/** The lowest key covered: where the first run starts. */
 	lowest(): bigint | undefined {
 		return first(this.#root);

@@ -157,6 +157,12 @@ impl Session {
 		self.agent.egress = Some(Box::new(rate::Egress::new(limit, Instant::now())));
 	}
 
+	/// Accept the peer's answers to ICE checks that leave out XOR-MAPPED-ADDRESS, once
+	/// signed with `password`, its ICE password from its offer.
+	pub(crate) fn set_peer_password(&mut self, password: Option<String>) {
+		self.agent.set_peer_password(password);
+	}
+
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
 	/// publisher under it with REMB on every video line that negotiated it.
 	pub(crate) fn with_rate(mut self, mut limit: moq_net::bandwidth::Limit) -> Self {

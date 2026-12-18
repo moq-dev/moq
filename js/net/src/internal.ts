@@ -909,6 +909,8 @@ export interface ResumeSource {
 	untell(start: bigint, end: bigint): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
+	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
+	fetches(fetches: boolean): void;
 	/** The newest key any copy has seen. */
 	latest(): bigint | undefined;
 	/** The serving copy's declared start, raised to its cursor floor, or `"pending"` until resolved. */
@@ -1213,6 +1215,8 @@ interface Hooks {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/** Create group `key` as a fill brings it: fetched, so it sets no live edge. Assigned by `track.ts`. */
+	createFetched: (producer: Producer, key: bigint) => GroupProducer;
 	/**
 	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
 	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
@@ -1474,7 +1478,7 @@ interface Hooks {
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
 	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
-	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
+	/** How many runs the subscriber holds for its fills: asked, given up, heads, adopted verdicts, and refusals. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
 	fillFloorSteps: (subscriber: Subscriber) => number;
@@ -1798,18 +1802,21 @@ interface Hooks {
 	asFetch: (subscriber: Subscriber, recovering?: boolean) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
-	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
+	/** The aggregate across every reader, one-shot fetches included except those reading only reached history: what the wire asks for. */
 	requested: (producer: Producer) => Subscriptions;
 	/** Leave a wire copy serving its cache and fills without a live feed. */
 	cacheTrack: (producer: Producer) => void;
+	/** Mark a track a received copy that no subscription feeds yet, served by its fills alone. */
+	historyTrack: (producer: Producer) => void;
 	/** Fail subscriptions reaching beyond `edge`, keeping history readers and one-shot fetches. */
 	refuseLive: (producer: Producer, edge: bigint, error: Error) => void;
 	/**
 	 * A fetch's group `key`, before it reads: `true` once it is cached or asked of a fill,
 	 * written yet or not, as the Rust `fetch_group` queues one; `false` with no handler to ask;
-	 * `"pending"` while the track awaits its accept, which opens its handler.
+	 * `"pending"` while the track awaits its accept, which opens its handler. With `cached`, asks
+	 * no fill: `false` unless the cache holds the group.
 	 */
-	askFetch: (subscriber: Subscriber, key: bigint) => boolean | "pending";
+	askFetch: (subscriber: Subscriber, key: bigint, cached?: boolean) => boolean | "pending";
 	/**
 	 * Bind a group to its track's info, so a frame whose timestamp doesn't `rescale` to the track
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.

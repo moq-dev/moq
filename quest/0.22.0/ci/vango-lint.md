@@ -14,7 +14,7 @@ Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11605](https://g
 Guidance:
 
 - Add `rust2` (`github:kixel-ai/rust2`) to `flake.nix` / `flake.lock` to bring `vango` into the dev shell, and drop `cargo-shear` and `cargo-sort` from `flake.nix`.
-- Replace `cargo shear --deny-warnings` and `cargo sort --check --no-format` (plus its `cargo metadata | jq` member loop) in `rs/xtask/src/jobs.rs` with `vango lint`, and replace `cargo shear --fix` and `cargo sort --no-format ...` in `rs/justfile`'s `fix` recipe with `vango lint --fix`.
+- Replace `cargo shear --deny-warnings` and `bash sh/rs/sort.sh --check` in `rs/xtask/src/jobs.rs` with `vango lint`, and replace `cargo shear --fix` and `bash sh/rs/sort.sh` in `rs/justfile`'s `fix` recipe with `vango lint --fix`; then delete `sh/rs/sort.sh`, `sh/rs/sort.test.py`, and their `quest.toml` and `sh/gh/test.txt` registrations.
 - Ensure local and CI lint runs have unpacked registry crate sources where `vango lint` needs them (e.g. `cargo fetch` / shared Cargo cache for `perf-event2`'s library name), and verify `just rs lint` passes cleanly on a fresh checkout and fails on both a seeded unused dependency and an unsorted manifest.
 
 Public API: none. Wire: none.

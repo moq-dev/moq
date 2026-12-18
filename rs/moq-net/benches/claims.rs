@@ -22,8 +22,14 @@
 //! `revoke` revokes and restores the grant of a region holding claims, as the publisher answers a
 //! peer reading the root: each claim ends and starts once per change, so the cost should grow with
 //! them. `narrow` moves the grant from that region to the one beneath it holding every claim, and
-//! back: the peer is sent nothing, but the publisher re-reads every claim through the narrowed read,
-//! so the cost still grows with them until the grant carries its delta.
+//! back: the peer is sent nothing, and the publisher reshapes its read in place, so the cost should
+//! not grow with them.
+//!
+//! `regions` adds and drops one region of a root reader's grant beside the one region each of
+//! its tokens grants, all beneath one mount that a single key reads: only that region moves, so
+//! the cost should not grow with the others. `pending` drops and restores the grant of a region
+//! while the peer's edit adding the prefixes it holds is still in flight, then removes them: the
+//! cost should grow with them no faster than the edits do.
 //!
 //! `token` re-grants one of the session's tokens, each granted its own region, with a region
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
@@ -152,6 +158,24 @@ fn token(bench: &mut TokenBench) {
 #[bench(args = TOKENS, setup = TokenBench::moving)]
 fn token_moving(bench: &mut TokenBench) {
 	bench.regrant();
+}
+
+fn spread(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::regions(tokens))
+}
+
+#[bench(args = TOKENS, setup = spread)]
+fn regions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn in_flight(prefixes: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::pending(prefixes))
+}
+
+#[bench(args = PREFIXES, setup = in_flight, items = |prefixes: usize| 2 * prefixes)]
+fn pending(bench: &mut Box<dyn FnMut()>) {
+	bench();
 }
 
 fn attached(tokens: usize) -> Box<dyn FnMut()> {

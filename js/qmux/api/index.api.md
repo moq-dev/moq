@@ -60,8 +60,8 @@ export interface SendStreamStats {
 }
 
 export class Session {
-	constructor(source: URL | WebSocketLike | WebSocketStreamLike | string, options?: SessionOptions);
-	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	constructor(source: URL | WebSocket | WebSocketLike | WebSocketStreamLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
 	close(info?: CloseInfo): void;
 	readonly closed: Promise<CloseInfo>;
 	get congestionControl(): "default";

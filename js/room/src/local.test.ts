@@ -18,11 +18,12 @@ class FakePipeline {
 	}
 	close() {}
 }
-const broadcasts: { enabled: Signal<boolean> }[] = [];
+type BroadcastProps = { enabled: Signal<boolean> } & Record<string, unknown>;
+const broadcasts: BroadcastProps[] = [];
 class FakeBroadcast {
 	out = { active: new Signal(undefined) };
 	catalog = { mutate: (fn: (value: object) => void) => fn({}) };
-	constructor(props: { enabled: Signal<boolean> }) {
+	constructor(props: BroadcastProps) {
 		broadcasts.push(props);
 	}
 	close() {}
@@ -139,4 +140,43 @@ test("a read-only switch is refused before anything captures", () => {
 			}),
 	).toThrow(TypeError);
 	expect(sources).toHaveLength(0);
+});
+
+test("stats, probe, sample and echoPath reach both broadcasts", () => {
+	broadcasts.length = 0;
+	const stats = new Signal(true);
+	const probe = new Signal(undefined);
+	const sample = new Signal(undefined);
+	const echoPath = new Signal(Path.normalizeRelative("viewers"));
+	const local = new Local({
+		origin: new Signal(undefined),
+		identity: Path.from("alice"),
+		stats,
+		probe,
+		sample,
+		echoPath,
+	});
+	try {
+		expect(broadcasts).toHaveLength(2);
+		for (const props of broadcasts) {
+			expect(props.stats).toBe(stats);
+			expect(props.probe).toBe(probe);
+			expect(props.sample).toBe(sample);
+			expect(props.echoPath).toBe(echoPath);
+		}
+	} finally {
+		local.close();
+	}
+});
+
+test("stats default to off", () => {
+	const { local, broadcasts } = setup();
+	try {
+		for (const props of [broadcasts.camera, broadcasts.screen]) {
+			expect((props.stats as Signal<boolean>).peek()).toBe(false);
+			expect((props.echoPath as Signal<unknown>).peek()).toBeUndefined();
+		}
+	} finally {
+		local.close();
+	}
 });

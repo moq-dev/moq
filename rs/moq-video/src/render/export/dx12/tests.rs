@@ -33,10 +33,7 @@ async fn readback_clears_a_previous_adapter() {
 /// A Direct3D12 device on the default adapter, or on the software one (WARP)
 /// every Windows host has.
 async fn dx12(software: bool) -> (wgpu::Device, wgpu::Queue) {
-	let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-		backends: wgpu::Backends::DX12,
-		..wgpu::InstanceDescriptor::new_without_display_handle()
-	});
+	let instance = crate::render::tests::instance();
 	let options = wgpu::RequestAdapterOptions {
 		force_fallback_adapter: software,
 		..Default::default()
@@ -107,10 +104,7 @@ async fn media_foundation_encodes_the_export_in_place() {
 #[tokio::test]
 #[ignore = "needs two Direct3D12 GPUs with Media Foundation H.264 encoders"]
 async fn media_foundation_encodes_on_each_adapter() {
-	let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-		backends: wgpu::Backends::DX12,
-		..wgpu::InstanceDescriptor::new_without_display_handle()
-	});
+	let instance = crate::render::tests::instance();
 	let mut adapters = std::collections::HashSet::new();
 	for adapter in instance.enumerate_adapters(wgpu::Backends::DX12).await {
 		let info = adapter.get_info();

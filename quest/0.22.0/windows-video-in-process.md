@@ -19,6 +19,15 @@ with a debugger and fix the native resource lifetime or synchronization at
 fault. Exercise the reproducer in one process without adding retries or
 serializing the suite.
 
+Noted 2026-12-16 ([#12302](https://github.com/moq-dev/moq/pull/12302)): the
+access violation did not reproduce in 13 in-process runs of the reproducer on
+the reporting machine (9 on main, 4 on #11880's base `eecd03aef7`), with the
+same GPUs and drivers. The camera returned 0x8007001F on every read around
+then, so the crash may depend on that device state. #12302 fixes a separate,
+test-only NVIDIA driver lock-order deadlock in the `render` GPU tests, which
+the reproducer does not compile, and leaves this quest open. If the crash
+recurs, dump every thread's stack from the dying process.
+
 ## Hosts
 
 - windows - native crash in the Windows test binary
