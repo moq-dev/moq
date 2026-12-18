@@ -5810,7 +5810,7 @@ mod tests {
 	}
 
 	/// An evicted stream whose final size is already known is freed by its reader's stop, which
-	/// sends its stream ID credit and no STOP_SENDING, since the peer is done.
+	/// sends its stream ID credit and STOP_SENDING so an application can re-request its data.
 	#[test]
 	fn evicted_stop_issues_stream_credit() {
 		const WINDOW: usize = 1000;
@@ -5843,7 +5843,7 @@ mod tests {
 		let pending = stop(&mut client, parked, 0);
 		assert!(!client.recv.contains_key(&parked), "freed");
 		assert!(pending.max_stream_id[Dir::Uni as usize]);
-		assert!(pending.stop_sending.is_empty());
+		assert_eq!(pending.stop_sending.len(), 1);
 	}
 
 	/// Credit left unadvertised is still credit: the peer is not stuck, it just has not heard.
