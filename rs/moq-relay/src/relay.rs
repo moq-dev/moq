@@ -1036,6 +1036,20 @@ async fn handed_set(mut handed: tokio::sync::watch::Receiver<bool>) {
 	}
 }
 
+/// Log how a drain phase ended. The final drain (`phase == None`) logs `; exiting`.
+fn log_drained(phase: Option<&str>, drained: shutdown::Drained) {
+	match (phase, drained.forced) {
+		(Some(phase), 0) => tracing::info!(phase, elapsed = ?drained.elapsed, "drain ended with every session gone"),
+		(Some(phase), forced) => {
+			tracing::warn!(phase, elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions")
+		}
+		(None, 0) => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
+		(None, forced) => {
+			tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
+		}
+	}
+}
+
 /// A signal or either trigger starts the external drain. A second signal
 /// cuts both waits short, even between the external and cluster drains.
 async fn drain(
@@ -1070,9 +1084,13 @@ async fn drain(
 			tracing::warn!(open = tally.open, ending = tally.ending, "second shutdown signal; exiting immediately");
 		}
 		() = async {
-			shutdown.drained().await;
+			let drained = shutdown.drained().await;
 			if let Some(cluster) = &trigger.cluster {
-				cluster.drained().await;
+				log_drained(Some("external"), drained);
+				let drained = cluster.drained().await;
+				log_drained(None, drained);
+			} else {
+				log_drained(None, drained);
 			}
 		} => {}
 	}
@@ -1126,6 +1144,9 @@ fn spawn_connection(
 		.with_sessions(sessions.clone());
 	tokio::spawn(crate::task::boxed(conn.run()));
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
