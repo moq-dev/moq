@@ -41,6 +41,12 @@ def require(mode):
             raise ValueError("heap profiles need jeprof; run through nix develop")
         return
     paranoid = int(Path("/proc/sys/kernel/perf_event_paranoid").read_text())
+    if mode == "instructions":
+        # perf can silently select user-only events. Probe the actual PMU and
+        # buffers separately in instructions.py after checking kernel access.
+        if paranoid > 1:
+            raise ValueError(f"instructions need kernel samples (perf_event_paranoid={paranoid}); use a host at <= 1")
+        return
     if paranoid != -1:
         raise ValueError(
             f"perf needs kernel samples and unlimited buffers (perf_event_paranoid={paranoid}); run:\n{SETUP}"
@@ -171,7 +177,7 @@ def schedstat(pid, tids):
     return {tid: int((Path("/proc") / str(pid) / "task" / tid / "schedstat").read_text().split()[0]) for tid in tids}
 
 
-def perf_script(data, *args):
+def perf_script(data, *args, inline=True):
     # Symbols come from the local binaries; never wait on a debuginfod server.
     return subprocess.run(
         [
@@ -181,7 +187,7 @@ def perf_script(data, *args):
             str(data),
             *args,
             "--show-lost-events",
-            "--inline",
+            "--inline" if inline else "--no-inline",
             "--ns",
             "-F",
             "tid,time,event,ip,sym,dso",
