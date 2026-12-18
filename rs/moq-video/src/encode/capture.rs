@@ -274,6 +274,7 @@ impl State {
 
 #[derive(Clone, Debug)]
 struct Published {
+	finish: kio::Producer<()>,
 	state: State,
 	revision: u64,
 	finished: bool,
@@ -284,6 +285,7 @@ struct Published {
 /// A new publication's state, before its driver runs.
 fn starting() -> kio::Producer<Published> {
 	kio::Producer::new(Published {
+		finish: kio::Producer::new(()),
 		state: State {
 			status: Status::Starting,
 		},
@@ -346,7 +348,7 @@ pub fn publish_capture<E: CatalogExt>(
 	Ok((publication, driver))
 }
 
-/// A handle that observes a capture publication.
+/// A handle that observes or ends a capture publication.
 ///
 /// Clones observe the same publication. Dropping it changes nothing: the
 /// [`Driver`] owns the publication.
@@ -409,6 +411,12 @@ impl Publication {
 			.ok()?;
 		self.observed = published.revision;
 		Some(published.state)
+	}
+
+	/// Stop reading frames and finish all renditions after draining the encoder.
+	/// Repeated requests are harmless. Await the driver for completion.
+	pub fn finish(&self) {
+		let _ = self.state.read().finish.close();
 	}
 
 	/// Whether the driver has exited.
@@ -526,7 +534,8 @@ impl<E: CatalogExt> Driver<E> {
 		// This buys renditions that say exactly what the streams will carry, rather than ones every
 		// consumer has to treat as provisional, and lets a consumer size itself against them without
 		// waiting for an encoder that may not run yet.
-		let (renditions, configs, camera) = async {
+		let finish = self.state.read().finish.clone();
+		let probe = async {
 			let camera = source.open(&options.capture).await?;
 			let framerate = options
 				.capture
@@ -542,8 +551,12 @@ impl<E: CatalogExt> Driver<E> {
 			// The encoders are built from the same defaults, so each probe's join is the one its
 			// encoder emits, and its ceiling the one its track first claims.
 			Ok::<_, Error>((renditions, configs, camera))
-		}
-		.await?;
+		};
+		let (renditions, configs, camera) = tokio::select! {
+			biased;
+			() = finish.closed() => return Ok(()),
+			result = probe => result?,
+		};
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
 		// to drop, and success drops ours so they never outlive the producers'.
@@ -899,6 +912,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	catalog: &mut moq_mux::catalog::Producer<E>,
 	state: &kio::Producer<Published>,
 ) -> Result<(), Error> {
+	let finish = state.read().finish.clone();
 	let clock = &catalog.clock();
 	let capture = &options.capture;
 	let mut turn = Turn::new(catalog.clone());
@@ -920,14 +934,24 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		if on_demand {
 			publish_status(state, Status::Waiting);
 		}
-		if let Err(err) = until_capturing(demands(producers), on_demand, true).await {
+		let demand = tokio::select! {
+			biased;
+			() = finish.closed() => return Ok(()),
+			result = until_capturing(demands(producers), on_demand, true) => result,
+		};
+		if let Err(err) = demand {
 			log_track_ended(err);
 			return Ok(());
 		}
 		publish_status(state, Status::Starting);
 
 		// Open the camera, and size every encoder to its negotiated mode.
-		let Some(mut camera) = wait_capture(demands(producers), on_demand, source.open(capture)).await? else {
+		let opened = tokio::select! {
+			biased;
+			() = finish.closed() => return Ok(()),
+			result = wait_capture(demands(producers), on_demand, source.open(capture)) => result?,
+		};
+		let Some(mut camera) = opened else {
 			continue;
 		};
 		// The broadcast clock's lead over this stream's timeline, in microseconds, sampled per frame.
@@ -999,6 +1023,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 					.collect();
 				tokio::select! {
 					biased;
+					() = finish.closed(), if stopping.is_none() => stopping = Some(Stopping::Ended),
 					released = until_capturing(watching, on_demand, false), if stopping.is_none() => match released {
 						Ok(()) => {
 							// A write released mid-encode leaves its encoder refusing the next call,
