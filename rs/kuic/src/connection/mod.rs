@@ -2564,14 +2564,11 @@ impl<R: Route> Conn<R> {
 		self.acked = acked;
 		let validated = self.peer_completed_address_validation();
 		let p = &mut self.paths[path];
-		if space == SpaceId::Data {
-			p.route.on_acked();
+		let up = space == SpaceId::Data && p.route.on_acked();
+		if validated {
+			p.pto_count = 0;
 		}
-
-		if validated
-			&& mem::take(&mut p.pto_count) > 0
-			&& let Some(conn) = R::many(self)
-		{
+		if up && let Some(conn) = R::many(self) {
 			conn.on_path_up(now, R::id(path));
 		}
 		if response_heard && let Some(conn) = R::many(self) {
@@ -2734,15 +2731,11 @@ impl<R: Route> Conn<R> {
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
 		p.pto_fired = Some(now);
-		// The first two of the Data space decide whether the path went silent
-		let count = match space {
-			SpaceId::Data => p.pto_count,
-			_ => 0,
-		};
-		if matches!(count, 1 | 2)
+		// The Data space's probe timeouts decide whether the path went silent
+		if space == SpaceId::Data
 			&& let Some(conn) = R::many(self)
 		{
-			conn.on_pto(R::id(path), count, due);
+			conn.on_pto(R::id(path), due);
 		}
 		// After `on_pto`, whose verdict on the first decides what the next one counts from
 		self.set_loss_detection_timer(now, path);
@@ -2926,7 +2919,6 @@ impl<R: Route> Conn<R> {
 			// silent counts from the oldest packet the peer has not answered, which later sends would
 			// otherwise push back
 			if space == SpaceId::Data
-				&& p.is_answering()
 				&& self.paths.len() > 1
 				&& let Some(oldest) = p.route.unacked_since()
 			{
@@ -4981,7 +4973,7 @@ impl<R: Route> Conn<R> {
 		let old = mem::replace(&mut p.data, data);
 		// What the path left unacknowledged went to the old 4-tuple, so a probe timeout of the new
 		// one counts from what goes there. Falling back counts the old one's again.
-		p.route.on_acked();
+		p.route.on_moved();
 		self.ack_frequency.sync_controller(&mut p.data);
 		// What an address left unvalidated, or still challenged after a short challenge, sent
 		// counted toward its own anti-amplification limit, so the answers still queued to it have
