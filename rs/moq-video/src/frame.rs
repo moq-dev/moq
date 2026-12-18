@@ -676,9 +676,14 @@ impl Surface {
 				}
 			},
 			// A Jetson's decoded and scaled frames stay in NVMM, scaled by the VIC
-			// into a surface the Jetson's encoder takes as it is.
+			// into a surface the Jetson's encoder takes as it is. A named render node
+			// is where the caller wants the scaled buffer, so it takes the VA-API path.
 			#[cfg(all(target_os = "linux", feature = "v4l2"))]
-			Surface::DmaBuf(buffer) if output == crate::Output::Native && crate::v4l2::nvmm(buffer).is_some() => {
+			Surface::DmaBuf(buffer)
+				if output == crate::Output::Native
+					&& config.device.render().is_none()
+					&& crate::v4l2::nvmm(buffer).is_some() =>
+			{
 				let source = crate::v4l2::nvmm(buffer).expect("checked by the guard");
 				match crate::v4l2::resize(source, size) {
 					Ok(scaled) => Surface::DmaBuf(scaled),
@@ -841,7 +846,13 @@ impl Surface {
 				"External Vulkan surfaces have no CPU mapping or download fallback".into(),
 			)),
 			#[cfg(target_os = "linux")]
-			Surface::DmaBuf(d) => Ok(Cow::Owned(d.inner.download_i420()?)),
+			Surface::DmaBuf(d) => {
+				let mut i420 = d.inner.download_i420()?;
+				if let Some(color) = d.color {
+					i420.color.get_or_insert(color);
+				}
+				Ok(Cow::Owned(i420))
+			}
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => Ok(Cow::Owned(b.download_i420()?)),
 			Surface::I420(i) => Ok(Cow::Borrowed(i)),

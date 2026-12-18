@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::io;
+#[cfg(target_pointer_width = "64")]
 use std::mem::{offset_of, size_of};
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::ptr;
@@ -81,11 +82,14 @@ struct PlaneParams {
 	_reserved: [*mut c_void; PADDING * MAX_PLANES],
 }
 
-const _: () = assert!(size_of::<PlaneParams>() == 232);
-const _: () = assert!(offset_of!(PlaneParams, height) == 20);
-const _: () = assert!(offset_of!(PlaneParams, pitch) == 36);
-const _: () = assert!(offset_of!(PlaneParams, psize) == 68);
-const _: () = assert!(offset_of!(PlaneParams, _reserved) == 104);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<PlaneParams>() == 232);
+	assert!(offset_of!(PlaneParams, height) == 20);
+	assert!(offset_of!(PlaneParams, pitch) == 36);
+	assert!(offset_of!(PlaneParams, psize) == 68);
+	assert!(offset_of!(PlaneParams, _reserved) == 104);
+};
 
 /// `NvBufSurfaceMappedAddr`.
 #[repr(C)]
@@ -97,9 +101,12 @@ struct MappedAddr {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<MappedAddr>() == 88);
-const _: () = assert!(offset_of!(MappedAddr, egl_image) == 32);
-const _: () = assert!(offset_of!(MappedAddr, _reserved) == 56);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<MappedAddr>() == 88);
+	assert!(offset_of!(MappedAddr, egl_image) == 32);
+	assert!(offset_of!(MappedAddr, _reserved) == 56);
+};
 
 /// `NvBufSurfaceParams`, one buffer of a batch.
 #[repr(C)]
@@ -119,14 +126,17 @@ struct Params {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<Params>() == 416);
-const _: () = assert!(offset_of!(Params, layout) == 16);
-const _: () = assert!(offset_of!(Params, buffer_desc) == 24);
-const _: () = assert!(offset_of!(Params, data_ptr) == 40);
-const _: () = assert!(offset_of!(Params, plane_params) == 48);
-const _: () = assert!(offset_of!(Params, mapped_addr) == 280);
-const _: () = assert!(offset_of!(Params, paramex) == 368);
-const _: () = assert!(offset_of!(Params, _reserved) == 384);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<Params>() == 416);
+	assert!(offset_of!(Params, layout) == 16);
+	assert!(offset_of!(Params, buffer_desc) == 24);
+	assert!(offset_of!(Params, data_ptr) == 40);
+	assert!(offset_of!(Params, plane_params) == 48);
+	assert!(offset_of!(Params, mapped_addr) == 280);
+	assert!(offset_of!(Params, paramex) == 368);
+	assert!(offset_of!(Params, _reserved) == 384);
+};
 
 /// `NvBufSurface`, a batch of buffers.
 #[repr(C)]
@@ -141,11 +151,14 @@ struct Surface {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<Surface>() == 72);
-const _: () = assert!(offset_of!(Surface, num_filled) == 8);
-const _: () = assert!(offset_of!(Surface, mem_type) == 16);
-const _: () = assert!(offset_of!(Surface, surface_list) == 24);
-const _: () = assert!(offset_of!(Surface, _reserved) == 40);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<Surface>() == 72);
+	assert!(offset_of!(Surface, num_filled) == 8);
+	assert!(offset_of!(Surface, mem_type) == 16);
+	assert!(offset_of!(Surface, surface_list) == 24);
+	assert!(offset_of!(Surface, _reserved) == 40);
+};
 
 /// `NvBufSurfaceCreateParams`.
 #[repr(C)]
@@ -161,11 +174,14 @@ struct CreateParams {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<CreateParams>() == 64);
-const _: () = assert!(offset_of!(CreateParams, is_contiguous) == 16);
-const _: () = assert!(offset_of!(CreateParams, color_format) == 20);
-const _: () = assert!(offset_of!(CreateParams, layout) == 24);
-const _: () = assert!(offset_of!(CreateParams, mem_type) == 28);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<CreateParams>() == 64);
+	assert!(offset_of!(CreateParams, is_contiguous) == 16);
+	assert!(offset_of!(CreateParams, color_format) == 20);
+	assert!(offset_of!(CreateParams, layout) == 24);
+	assert!(offset_of!(CreateParams, mem_type) == 28);
+};
 
 /// `NvBufSurfaceChromaSubsamplingParams`.
 #[repr(C)]
@@ -175,7 +191,10 @@ struct ChromaSubsampling {
 	_reserved: [u8; 6],
 }
 
-const _: () = assert!(size_of::<ChromaSubsampling>() == 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<ChromaSubsampling>() == 8);
+};
 
 /// `NvBufSurfaceAllocateParams`, the extended form `00_video_decode` allocates with.
 #[repr(C)]
@@ -189,12 +208,15 @@ struct AllocateParams {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<AllocateParams>() == 120);
-const _: () = assert!(offset_of!(AllocateParams, display_scan_format) == 64);
-const _: () = assert!(offset_of!(AllocateParams, chroma_subsampling) == 68);
-const _: () = assert!(offset_of!(AllocateParams, memtag) == 76);
-const _: () = assert!(offset_of!(AllocateParams, disable_pitch_padding) == 80);
-const _: () = assert!(offset_of!(AllocateParams, _reserved) == 88);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<AllocateParams>() == 120);
+	assert!(offset_of!(AllocateParams, display_scan_format) == 64);
+	assert!(offset_of!(AllocateParams, chroma_subsampling) == 68);
+	assert!(offset_of!(AllocateParams, memtag) == 76);
+	assert!(offset_of!(AllocateParams, disable_pitch_padding) == 80);
+	assert!(offset_of!(AllocateParams, _reserved) == 88);
+};
 
 /// `NvBufSurfTransformRect`.
 #[repr(C)]
@@ -206,8 +228,11 @@ struct Rect {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<Rect>() == 48);
-const _: () = assert!(offset_of!(Rect, height) == 12);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<Rect>() == 48);
+	assert!(offset_of!(Rect, height) == 12);
+};
 
 /// `NvBufSurfTransformParams`.
 #[repr(C)]
@@ -220,10 +245,13 @@ struct TransformParams {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<TransformParams>() == 64);
-const _: () = assert!(offset_of!(TransformParams, transform_filter) == 8);
-const _: () = assert!(offset_of!(TransformParams, src_rect) == 16);
-const _: () = assert!(offset_of!(TransformParams, dst_rect) == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<TransformParams>() == 64);
+	assert!(offset_of!(TransformParams, transform_filter) == 8);
+	assert!(offset_of!(TransformParams, src_rect) == 16);
+	assert!(offset_of!(TransformParams, dst_rect) == 24);
+};
 
 type Allocate = unsafe extern "C" fn(*mut *mut Surface, u32, *mut AllocateParams) -> c_int;
 type Destroy = unsafe extern "C" fn(*mut Surface) -> c_int;
@@ -240,8 +268,11 @@ struct ConfigParams {
 	_reserved: [*mut c_void; PADDING],
 }
 
-const _: () = assert!(size_of::<ConfigParams>() == 48);
-const _: () = assert!(offset_of!(ConfigParams, cuda_stream) == 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(size_of::<ConfigParams>() == 48);
+	assert!(offset_of!(ConfigParams, cuda_stream) == 8);
+};
 
 type FromFd = unsafe extern "C" fn(c_int, *mut *mut c_void) -> c_int;
 type Transform = unsafe extern "C" fn(*mut Surface, *mut Surface, *mut TransformParams) -> c_int;
@@ -264,8 +295,12 @@ pub(crate) struct Lib {
 }
 
 /// The process's surface libraries, loaded on first use, or `None` where either is absent.
+/// Only aarch64 looks for them: the structs above are JetPack's aarch64 layouts.
 pub(crate) fn lib() -> Option<&'static Lib> {
 	static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+	if !cfg!(target_arch = "aarch64") {
+		return None;
+	}
 	LIB.get_or_init(|| match Lib::load() {
 		Ok(lib) => Some(lib),
 		Err(err) => {

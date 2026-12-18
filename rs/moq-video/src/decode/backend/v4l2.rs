@@ -624,23 +624,35 @@ impl V4l2 {
 		};
 		self.coded.queue(&self.device, index, &[0], Duration::ZERO)?;
 
+		// Once the decoder has the empty access unit it takes nothing more until both queues
+		// restart, so every way out of here restarts them, whatever stopped the drain.
+		match self.await_jetson_eos() {
+			Ok(()) => self.reset(),
+			Err(err) => {
+				self.reset()?;
+				Err(err)
+			}
+		}
+	}
+
+	/// Wait for the empty picture that answers a Jetson's end of stream, collecting every
+	/// picture before it.
+	fn await_jetson_eos(&mut self) -> Result<(), Error> {
 		let mut deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 		loop {
 			let before = self.ready.len();
 			if self.drain()? {
-				break;
+				return Ok(());
 			}
 			if self.reclaim_coded()? > 0 || self.ready.len() > before {
 				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 			} else if Instant::now() >= deadline {
-				self.reset()?;
 				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 decoder did not finish its drain within {DRAIN_TIMEOUT:?}"
 				)));
 			}
 			self.device.wait(POLL_INTERVAL);
 		}
-		self.reset()
 	}
 }
 

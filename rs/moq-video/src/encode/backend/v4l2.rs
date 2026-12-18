@@ -1579,10 +1579,10 @@ mod tests {
 
 	/// On a Jetson, each codec's encoder gives back a stream its decoder turns into the
 	/// pictures that went in, opening on a keyframe that carries the parameter sets and keying
-	/// again where the caller cut. Skips without `/dev/v4l2-nvenc`.
+	/// again where the caller cut. Skips on a host without a Jetson's codecs.
 	#[test]
 	fn a_jetson_round_trips_each_codec() {
-		if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+		if !crate::v4l2::jetson_codecs() {
 			return;
 		}
 		for codec in [Codec::H264, Codec::H265] {
@@ -1594,7 +1594,7 @@ mod tests {
 	/// the NVIDIA backends ahead of it fail there and fall through to it.
 	#[test]
 	fn auto_chooses_the_jetson_encoder() {
-		if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+		if !crate::v4l2::jetson_codecs() {
 			return;
 		}
 		for codec in [Codec::H264, Codec::H265] {
@@ -1722,13 +1722,13 @@ mod tests {
 
 	/// On a Jetson, a transcode keeps its frames in NVMM from the decoder through the VIC's
 	/// scaling into the encoder, and the pictures that come out the far end are the ones that
-	/// went in. Skips without `/dev/v4l2-nvenc`.
+	/// went in. Skips on a host without a Jetson's codecs.
 	#[test]
 	fn a_jetson_transcodes_without_the_cpu() {
 		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
 		use crate::{I420, Output, Surface};
 
-		if !std::path::Path::new("/dev/v4l2-nvenc").exists() {
+		if !crate::v4l2::jetson_codecs() {
 			return;
 		}
 		const FRAMES: u64 = 6;

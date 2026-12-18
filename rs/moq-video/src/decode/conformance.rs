@@ -624,7 +624,7 @@ mod jetson {
 
 	/// The Jetson's decoder for `codec`, or `None` on a host without one.
 	fn open(codec: Codec) -> Option<Box<dyn Backend>> {
-		if !std::path::Path::new("/dev/v4l2-nvdec").exists() {
+		if !crate::v4l2::jetson_codecs() {
 			return None;
 		}
 		let config = Config {
@@ -718,7 +718,7 @@ mod jetson {
 	/// the NVIDIA backends ahead of it fail there and fall through to it.
 	#[test]
 	fn auto_chooses_the_jetson_decoder() {
-		if !std::path::Path::new("/dev/v4l2-nvdec").exists() {
+		if !crate::v4l2::jetson_codecs() {
 			return;
 		}
 		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
