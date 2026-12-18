@@ -105,6 +105,15 @@ impl Tail {
 			.chain(self.accounted(rest))
 	}
 
+	/// Lite-07: a stream whose header named the group at `key` was evicted before its span was
+	/// accounted for, discarding the GROUP_END that proved it. The publisher may have seen the
+	/// stream's FIN acknowledged, so it never names those starts again: the tail stops vouching
+	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
+	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
+	pub fn forget_span(&mut self, key: u64) {
+		self.ledger.forget_below(key.saturating_add(2));
+	}
+
 	/// Record that the publisher's FIN ended the track.
 	pub fn end(&mut self) {
 		self.ended = true;
