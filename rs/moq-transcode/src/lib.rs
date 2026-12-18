@@ -60,7 +60,7 @@ pub use moq_video::Deinterlace;
 
 pub use error::Error;
 
-/// Transcode `source` into `output` until the source broadcast ends.
+/// Transcode `source` into `output` as described by [`Transcoder::run`].
 ///
 /// A shorthand for [`Transcoder::new`] followed by [`Transcoder::run`], for a
 /// caller with nothing to observe.
@@ -87,7 +87,7 @@ pub async fn run(
 /// Dropping this handle or its run future cancels its catalog, including when the future was
 /// never polled, but leaves `output` open: whoever holds it decides when it ends, so a caller
 /// replacing this transcoder can keep the path announced until the successor is. [`run`](Self::run)
-/// closes `output` itself only once the source ends.
+/// closes `output` itself after shutdown.
 pub struct Transcoder {
 	source: moq_net::broadcast::Consumer,
 	output: moq_net::broadcast::Producer,
@@ -167,7 +167,12 @@ impl Transcoder {
 		self.decoded.get_or_init(decoded::Producer::default).consume()
 	}
 
-	/// Serve the ladder until the source broadcast ends.
+	/// Serve the ladder until the source catalog ends.
+	///
+	/// After broadcast closure, allow three seconds for an in-flight catalog FIN.
+	/// Only FIN finishes the derivative catalog and drains active media tracks,
+	/// which the publisher must finish or drop. An abort or expired grace period
+	/// also returns `Ok(())` once serving, leaving the derivative unfinished.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let Self {
 			source,
@@ -190,6 +195,7 @@ impl Transcoder {
 		enum State {
 			Waiting,
 			Serving,
+			Closing(kio::clock::Instant),
 			Draining,
 		}
 		let mut state = State::Waiting;
@@ -208,7 +214,7 @@ impl Transcoder {
 			tokio::select! {
 				request = dynamic.requested_track(), if state != State::Waiting => {
 					let Ok(request) = request else { break };
-					if state == State::Draining {
+					if state != State::Serving || source.is_closed() {
 						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 					} else if let Some(rung) = video.rung(request.name()) {
 						tasks.spawn(rung::serve(rung, request));
@@ -216,7 +222,26 @@ impl Transcoder {
 						tasks.spawn(task);
 					}
 				},
-				update = catalogs.next(), if state != State::Draining => match update {
+				// Withdrawal can overtake FIN on another stream. Bound the wait even if
+				// the publisher keeps sending snapshots after withdrawing.
+				() = source.closed(), if state == State::Serving => {
+					moving = None;
+					state = State::Closing(kio::clock::now().saturating_add(std::time::Duration::from_secs(3)));
+				},
+				() = async {
+					match state {
+						State::Closing(deadline) => kio::clock::sleep_until(deadline).await,
+						_ => std::future::pending().await,
+					}
+				} => break,
+				update = kio::wait(|waiter| {
+					let closed = state == State::Waiting && source.poll_closed(waiter).is_ready();
+					let update = catalogs.poll_next(waiter);
+					if closed && update.is_pending() {
+						return std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()));
+					}
+					update
+				}), if state != State::Draining => match update {
 					Ok(Some(mut snapshot)) => {
 						let audio = derived.audio.follow(source, &snapshot.value.audio, config)?;
 						// A pending video timescale must never hold an audio snapshot back.
@@ -226,18 +251,20 @@ impl Transcoder {
 						} else {
 							match video.follow(&snapshot.value).await {
 								Ok(next) => next,
-								Err(err) if audio || state == State::Serving || audio_only => {
+								Err(err) if audio || state != State::Waiting || audio_only => {
 									tracing::warn!(%err, "could not select a video source, keeping audio live");
 									None
 								}
 								Err(err) => return Err(err),
 							}
 						};
-						if audio || state == State::Serving {
+						if audio || state != State::Waiting {
 							derived.publish(&mut snapshot, video.rungs())?;
-							state = State::Serving;
+							if state == State::Waiting {
+								state = State::Serving;
+							}
 						}
-						if let Some(next) = next {
+						if let Some(next) = next.filter(|_| !source.is_closed()) {
 							let scale = Box::pin(pipeline::timescale(source, next.track()));
 							moving = Some(Moving { next, scale, snapshot });
 						}
@@ -288,13 +315,6 @@ impl Transcoder {
 						None => std::future::pending().await,
 					}
 				}, if audio_only && moving.is_some() => moving = None,
-				// A closed source may keep its catalog track open, so the catalog alone may never end.
-				() = source.closed() => {
-					if state == State::Waiting {
-						return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into());
-					}
-					break;
-				},
 				Some(result) = tasks.join_next() => match result {
 					Ok(Ok(())) => {}
 					Ok(Err(err)) => tracing::warn!(%err, "rung failed"),
@@ -303,15 +323,8 @@ impl Transcoder {
 			}
 		}
 
-		// Abort whatever is still serving. After a clean catalog end that is only what the
-		// closed source cut off, since the loop waits on the rest. A catalog-track error breaks while
-		// the source media and viewers may still be live, and a rung task only self-ends on
-		// source-media-end or broadcast-close, so awaiting it could hang here forever.
+		// On failure the media may stay live indefinitely. A clean end already joined every rung.
 		tasks.shutdown().await;
-
-		if state != State::Draining {
-			derived.finish()?;
-		}
 		output.close();
 		Ok(())
 	}
@@ -447,7 +460,10 @@ mod tests {
 	/// A source broadcast carrying a catalog and an empty video track: enough to
 	/// resolve a ladder, since no rung encodes until someone asks.
 	fn source_catalog(width: u32, height: u32) -> Source {
-		let mut broadcast = moq_net::broadcast::Info::default().produce();
+		source_catalog_on(moq_net::broadcast::Info::default().produce(), width, height)
+	}
+
+	fn source_catalog_on(mut broadcast: moq_net::broadcast::Producer, width: u32, height: u32) -> Source {
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let track = broadcast
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
@@ -1173,7 +1189,7 @@ mod tests {
 	/// A source whose catalog finishes cleanly is ending, not gone: a rung mid-group finishes
 	/// that group and then its track with its source track, rather than being cut off with the
 	/// catalog. An idle rung ends at once, and the derivative catalog finishes, so the transcoder
-	/// ends with its last serving rung even while the source broadcast stays open.
+	/// ends with its last serving rung even if the source goes offline mid-group.
 	#[tokio::test(start_paused = true)]
 	async fn a_finished_catalog_lets_the_rungs_drain() {
 		let mut source = source_catalog(320, 240);
@@ -1208,6 +1224,8 @@ mod tests {
 		// The source ends its catalog while its media is still mid-group.
 		source.catalog.finish().unwrap();
 		while catalogs.next().await.expect("the derivative catalog failed").is_some() {}
+		source.broadcast.close();
+		tokio::task::yield_now().await;
 
 		group.finish().unwrap();
 		drop(source._track.clone().finish().unwrap());
@@ -2507,6 +2525,7 @@ mod tests {
 			.expect("closing the source ends the transcoder")
 			.unwrap()
 			.unwrap();
+		assert!(catalogs.next().await.is_err(), "offline is not a catalog FIN");
 		drop(source);
 	}
 
