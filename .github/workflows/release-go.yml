@@ -27,10 +27,11 @@ on:
   push:
     branches:
       - release
-    tags:
-      - "moq-ffi-v*"
-  workflow_dispatch:
   workflow_call:
+    inputs:
+      ffi-published:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,20 +46,25 @@ jobs:
   ffi-release:
     name: Check FFI publisher
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'moq-dev'
+    if: ${{ github.repository_owner == 'moq-dev' && (inputs.ffi-published || github.event_name == 'push' || github.event_name == 'workflow_call') }}
     permissions:
       contents: read
       actions: read
     outputs:
-      ready: ${{ steps.publisher.outputs.ready }}
+      ready: ${{ steps.ready.outputs.ready || steps.publisher.outputs.ready }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/just
+      - name: Accept FFI coordinator result
+        id: ready
+        if: inputs.ffi-published || github.event_name == 'workflow_call'
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Check independent publisher
         id: publisher
+        if: github.event_name == 'push'
         run: just gh ffi completed go
 
   build:
@@ -68,6 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.gate.outputs.skip }}
+      publish: ${{ (github.event_name == 'push' || inputs.ffi-published) && steps.gate.outputs.skip != 'true' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,7 +185,7 @@ jobs:
     name: Publish to Go module mirror
     # Directly on ffi-release: its gate is what makes the tag commit checkout trusted.
     needs: [ffi-release, build]
-    if: needs.build.outputs.skip != 'true'
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
     # refs can deploy to: `release`, and `main` for tag release.

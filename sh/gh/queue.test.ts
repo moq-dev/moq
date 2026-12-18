@@ -637,6 +637,16 @@ for (const name of ["x11", "android", "cpp", "features"]) {
 for (const job of ["release-swift-lib", "release-shared-ffi", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
+const swiftLib = await workflow("release-swift-lib");
+assert.equal(
+	swiftLib.jobs["publish-dry-run"].if,
+	"github.event_name != 'push' && !inputs.ffi-published",
+	"Nightly's Swift wrapper call must retain its dry-run publisher",
+);
+assert.ok(
+	JSON.stringify(swiftLib.jobs.build).includes("inputs.ffi-published"),
+	"Swift wrapper publication must be restricted to the coordinator's FFI call or release push",
+);
 
 // Release FFI only runs nightly and on tags, so it builds every platform.
 const targets = JSON.parse(sharedFfi.jobs.native.with.targets);
