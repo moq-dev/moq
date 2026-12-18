@@ -849,7 +849,7 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 
 /// A routed listener requires a resource and defaults to publish. Only a single-broadcast
 /// listener supplies a fallback path and direction.
-fn parse_stream_id(
+pub(crate) fn parse_stream_id(
 	stream_id: Option<&str>,
 	default: Option<(&str, ConnectionMode)>,
 ) -> Option<(String, ConnectionMode)> {

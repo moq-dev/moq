@@ -1356,5 +1356,8 @@ impl Ingest {
 	}
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
 #[cfg(test)]
 mod test;

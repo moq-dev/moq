@@ -23,6 +23,9 @@
 #![warn(missing_docs)]
 
 mod diff;
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 mod merge;
 #[cfg(test)]
 mod on_demand;

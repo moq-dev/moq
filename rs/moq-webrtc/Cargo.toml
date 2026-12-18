@@ -18,6 +18,8 @@ default = ["server"]
 # stack and calls `whip::accept` / `whep::accept` drops them with
 # `default-features = false`.
 server = ["dep:axum"]
+# Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
+_fuzz = ["moq-mux/_fuzz"]
 
 # Pure library: the WHIP/WHEP <-> MoQ gateway (axum routers + WHEP/WHIP client). The CLI
 # lives in `moq-cli` (the `webrtc` endpoint); embedders mount the routers / dial with
@@ -54,11 +56,20 @@ windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Network
 
 [dev-dependencies]
 kla = { workspace = true }
+# The fuzz tests replay each target under its heap bound.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

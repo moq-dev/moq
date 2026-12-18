@@ -22,6 +22,8 @@ async = ["kio/async"]
 # Exposes the merge-patch diff to the codec bench, through the `bench` module. Off by
 # default.
 bench = []
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = []
 
 [dependencies]
 bytes = { workspace = true }
@@ -45,6 +47,13 @@ proptest = { workspace = true, features = ["handle-panics"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 swole = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "codec"

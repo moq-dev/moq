@@ -10,6 +10,8 @@ pub mod whep;
 pub mod whip;
 
 mod mux;
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) use mux::fuzz::{seeds as stun_seeds, stun};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

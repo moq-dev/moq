@@ -27,6 +27,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_with::DurationMilliSecondsWithFrac;
 
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
+
 /// The default track name for the MSF catalog.
 pub const DEFAULT_NAME: &str = "catalog";
 

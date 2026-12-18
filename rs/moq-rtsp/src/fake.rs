@@ -283,7 +283,14 @@ impl Session {
 		self.rtp(track, rtptime, true, &payload).await;
 	}
 
-	async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
+	/// Whether the client set `track` up, which a session sends on only then.
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn set_up(&self, track: usize) -> bool {
+		self.channels[track].is_some()
+	}
+
+	/// Send one RTP packet on `track`, the last of its access unit if `marker`.
+	pub(crate) async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
 		let channel = self.channels[track].expect("track was set up");
 		let pt = self.media[track].payload_type(track);
 		let mut packet = vec![0x80, pt | if marker { 0x80 } else { 0 }];

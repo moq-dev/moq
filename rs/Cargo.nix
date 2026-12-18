@@ -12193,6 +12193,7 @@ rec {
           "async" = [ "kio/async" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "default"
         ];
@@ -20049,6 +20050,11 @@ rec {
             packageId = "serde_json";
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+            optional = true;
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -20095,6 +20101,11 @@ rec {
           {
             name = "moq-msf";
             packageId = "moq-msf";
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "_fuzz" ];
           }
           {
             name = "moq-net";
@@ -20145,6 +20156,11 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [
+            "async"
+            "moq-mux/_fuzz"
+            "dep:tempfile"
+          ];
           "async" = [
             "kio/async"
             "moq-mux/async"
@@ -20160,6 +20176,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_bench"
+          "_fuzz"
           "async"
           "default"
           "server"
@@ -20342,6 +20359,7 @@ rec {
           "async" = [ "kio/async" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "bench"
           "default"
@@ -20387,7 +20405,9 @@ rec {
             packageId = "workspace-hack";
           }
         ];
-
+        features = {
+        };
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-mux" = rec {
         crateName = "moq-mux";
@@ -21502,6 +21522,7 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [ "test-support" ];
           "test-support" = [
             "dep:base64"
             "dep:tokio"
@@ -21512,7 +21533,10 @@ rec {
             "tokio/sync"
           ];
         };
-        resolvedDefaultFeatures = [ "test-support" ];
+        resolvedDefaultFeatures = [
+          "_fuzz"
+          "test-support"
+        ];
       };
       "moq-shaper" = rec {
         crateName = "moq-shaper";
@@ -21684,6 +21708,11 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
           }
@@ -21700,7 +21729,10 @@ rec {
             packageId = "workspace-hack";
           }
         ];
-
+        features = {
+          "_fuzz" = [ "moq-mux/_fuzz" ];
+        };
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-stats" = rec {
         crateName = "moq-stats";
@@ -23228,6 +23260,11 @@ rec {
             packageId = "kla";
           }
           {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "rind";
             packageId = "rind";
             usesDefaultFeatures = false;
@@ -23247,10 +23284,12 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [ "moq-mux/_fuzz" ];
           "default" = [ "server" ];
           "server" = [ "dep:axum" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "default"
           "server"
         ];
