@@ -1347,15 +1347,20 @@ describe("Decoder across a rendition's absence", () => {
 	for (const silent of ["mute", "finish"]) {
 		it(`retires the playing rendition when the selected one signals ${silent} without PCM`, async () => {
 			const playback = await play(Duration.millis(100));
+			const close = spyOn(AudioDecoder.prototype, "close");
 			try {
 				await playback.play();
 				const [ring] = playback.rings();
+				const held = ring.length;
 				playback.restore({ numberOfChannels: 1 });
 				await waitFor(playback.codecs, (n) => n === 2);
+				expect(close).not.toHaveBeenCalled();
 				if (silent === "finish") playback.finish();
 				else playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
 				await waitFor(playback.truncates, (n) => n === 1);
-				expect(ring.length).toBe(0);
+				// The playing decoder stops at once, but what it already decoded is still due.
+				expect(close).toHaveBeenCalled();
+				expect(ring.length).toBe(held);
 				if (silent === "finish") await waitFor(playback.ended, Boolean);
 				else expect(playback.ended()).toBe(false);
 			} finally {
@@ -1477,6 +1482,63 @@ describe("Decoder across a rendition's absence", () => {
 			expect(ring.length).toBe(7 * 960);
 		} finally {
 			playback.close();
+		}
+	});
+
+	for (const [label, patch, rate] of [
+		["channel-count", { numberOfChannels: 1 }, 48_000],
+		["sample-rate", { sampleRate: 24_000 }, 24_000],
+		["codec", { codec: "mp4a.40.2" }, 48_000],
+	] as const) {
+		// A joining subscription's group opens up to its join span behind live, so the replacement's
+		// first frames land behind the outgoing tail, just ahead of the playhead.
+		it(`keeps the outgoing tail when a ${label} switch opens behind it`, async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const playback = await play(Duration.millis(100));
+			try {
+				await playback.play(8);
+				const [ring] = playback.rings();
+				ring.read([new Float32Array(128), new Float32Array(128)]);
+				const held = ring.length;
+				decodedRate = rate;
+				playback.restore(patch);
+				await waitFor(playback.codecs, (value) => value === 2);
+				frameTimestamp = 20_000;
+				await playback.play(2);
+				await waitFor(playback.truncates, (value) => value === 1);
+				expect(playback.rings()).toEqual([ring]);
+				expect(ring.length).toBe(held);
+			} finally {
+				playback.close();
+				installed.close();
+			}
+		});
+	}
+
+	// A publisher that idled the rendition while nobody watched left its newest group ended, so a
+	// switch back reads that stale end before the frames of the group that resumed it.
+	it("keeps the outgoing tail when a switch back opens with a stale end", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(8);
+			const [ring] = playback.rings();
+			ring.read([new Float32Array(128), new Float32Array(128)]);
+			const held = ring.length;
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+			await waitFor(playback.truncates, (value) => value === 1);
+			frameTimestamp = 20_000;
+			await playback.play(2);
+			expect(playback.rings()).toEqual([ring]);
+			expect(ring.length).toBe(held);
+			expect(playback.stalled()).toBe(false);
+		} finally {
+			playback.close();
+			installed.close();
 		}
 	});
 

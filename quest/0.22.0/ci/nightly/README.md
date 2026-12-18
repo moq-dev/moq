@@ -849,4 +849,3 @@ Owned elsewhere:
 - `x11 / SHM and GetImage`: the unfulfilled `large_enum_variant` expectation on `PipelinedState`, changed to `allow`
   by [moq-dev/moq#12254](https://github.com/moq-dev/moq/pull/12254).
 - `Media (Firefox player and publisher)`: the channel-count switch's 20.3 ms gap, added to
-  [moq-dev/moq#12273](https://github.com/moq-dev/moq/issues/12273).

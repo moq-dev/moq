@@ -1178,7 +1178,7 @@ export class Decoder {
 		if (decoder.state === "configured") await decoder.flush();
 		if (effect.abort.aborted) return;
 		// An empty selection is authoritative too. Its predecessor must not keep
-		// playing just because there was no decoded frame to cut over on.
+		// decoding just because there was no decoded frame to cut over on.
 		if (!attempt.active.peek()) this.#takeover(attempt, Duration.ZERO);
 		this.#finish.set("read");
 		const end = written();
@@ -1272,14 +1272,21 @@ export class Decoder {
 	}
 
 	// A usable frame or a definitive silence boundary replaces the old tail.
+	//
+	// A replacement's group opens up to its join span behind live, so its first frame, or an end it
+	// declared before that frame, can land behind the outgoing tail, near the playhead. Cutting there
+	// would leave the ring only what the replacement decoded so far, so the outgoing audio stays
+	// until the replacement's own writes reach over it.
 	#takeover(attempt: Attempt, timestamp: Duration): void {
 		if (!attempt.active.peek()) this.#activate(attempt);
 		const takeover = this.#handover.takeover();
 		if (!takeover) return;
+		const tail = this.#decodeBuffered.peek().at(-1)?.end;
+		const cut = tail ? timestamp.max(tail) : timestamp;
 		const ring = this.#ring.peek();
-		ring?.truncate(timestamp.asMicros());
+		ring?.truncate(cut.asMicros());
 		if (takeover.end !== undefined) ring?.end(takeover.end);
-		this.#truncateDecodeBuffered(timestamp);
+		this.#truncateDecodeBuffered(cut);
 	}
 
 	#addDecodeBuffered(start: Duration, end: Duration): void {
