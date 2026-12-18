@@ -31,6 +31,7 @@ import type {
 	Live,
 	Position,
 	Producer,
+	Range,
 	Request,
 	Subscriber,
 	Subscription,
@@ -60,6 +61,16 @@ export function datagramTrackInfo(info: datagram.Info): Info {
  * the largest, or a reader of the newest group reaching a frame its copy shed.
  */
 export type Ask = "join" | "refresh" | "shed";
+
+/**
+ * A read a released track kept for its history may answer (see `hooks.trackAnswers`): a
+ * subscription, by its ranges and the groups any were placed at, a fetch of one group, or a lookup
+ * of its info. Mirrors the Rust `track::Read`.
+ */
+export type KeptRead =
+	| { kind: "subscribe"; ranges: readonly Range[]; placed?: ReadonlyMap<number, bigint> }
+	| { kind: "fetch"; key: bigint }
+	| { kind: "info" };
 
 /**
  * `value` rounded up to a whole millisecond, as the wire carries it: callers derive one from
@@ -1175,6 +1186,36 @@ interface Hooks {
 	 * finished: released cleanly at a declared end. Assigned by `track.ts`.
 	 */
 	onTrackRelease: (producer: Producer, listener: (finished: boolean) => void) => void;
+	/**
+	 * Home `producer` in the broadcast `closed` settles for, which keeps it for its history once it
+	 * is released: its fill handlers keep serving the groups below where it was cut until the last
+	 * of them or the broadcast closes. Mirrors the Rust `Alive::home`. Assigned by `track.ts`.
+	 */
+	homeTrack: (producer: Producer, closed: GetPromise<null>) => void;
+	/** Call `fn` once the released `producer`'s history ends, at once if it serves none. Assigned by `track.ts`. */
+	onHistoryEnd: (producer: Producer, fn: () => void) => void;
+	/**
+	 * Call `fn` once the released `producer` keeps nothing to read: its history is over and its cache
+	 * holds no group, whichever goes last. Assigned by `track.ts`.
+	 */
+	onUnkept: (producer: Producer, fn: () => void) => void;
+	/**
+	 * Whether the released `producer` answers `read` from what it kept, rather than a broadcast
+	 * handler serving the name anew (`handled` says one could): a fetch of a key below where it was
+	 * cut that it holds or its history serves, a read of its info, a subscription bounded below that
+	 * cut or its declared end, and, for its own publisher's track with no handler, one its history
+	 * still fills or reaching a group it holds, draining to its outcome. A read reaching nothing it
+	 * holds would only end there, so it is not answered. A relay's copy holds only what reached it:
+	 * it answers only reads of groups it holds whole. Kept at all, with no `read`, only while its history is served or its cache holds a
+	 * group. Mirrors the Rust `TrackWeak::answers`. Assigned by `track.ts`.
+	 */
+	trackAnswers: (producer: Producer, read: KeptRead | undefined, handled: boolean) => boolean;
+	/**
+	 * Where the released `producer`, its history still served, was cut, and the error a read reaching
+	 * past it ends with (none once it finished): undefined otherwise. Mirrors the Rust `Outcome::cut`.
+	 * Assigned by `track.ts`.
+	 */
+	trackCut: (producer: Producer) => { edge: bigint; error: Error | undefined } | undefined;
 	/**
 	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
 	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the

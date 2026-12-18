@@ -331,10 +331,11 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill. It returns (nil, nil) when the track or its
-// broadcast closes, the track's error on abort, and ErrCancelled on explicit Cancel.
-// The handler doesn't keep the track open. A finished track stays available for late
-// readers until its broadcast closes.
+// RequestedFill waits for the next fill. It returns (nil, nil) when the broadcast closes, or
+// when a reader still on the track renews it, whose next producer's own handler serves it,
+// the track's error on abort, and ErrCancelled on explicit Cancel. The handler doesn't keep
+// the track live: once the track closes, finished or not, it goes on serving the groups
+// below where the track ended until then.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {
@@ -343,7 +344,8 @@ func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	return &Fill{inner: *inner}, nil
 }
 
-// All ranges over fills until the track ends, a call errors, or the loop breaks.
+// All ranges over fills until RequestedFill returns (nil, nil), a call errors, or the loop
+// breaks.
 func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
 }

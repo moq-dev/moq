@@ -3338,12 +3338,18 @@ impl Cursor {
 		(misses.lowest_wanted(), misses.has_filled(), misses.is_waiting())
 	}
 
-	/// A settled track end still stands for readers that needed no failed backfill.
-	fn end_read(&self) -> Result<Walked> {
-		match self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
-			Some(err) => Err(err.clone()),
-			None => Ok(Walked::Ended),
+	/// A settled track end still stands for readers that needed no failed backfill, as does a
+	/// cut-off one for a read it leaves whole (see [`TrackState::read_end`]).
+	pub(super) fn end_read(&self) -> Result<Walked> {
+		if let Some(err) = self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
+			return Err(err.clone());
 		}
+		let cap = match (self.end_key, self.filter.window.end()) {
+			(Some(cap), Some(end)) => Some(cap.min(end)),
+			(cap, end) => cap.or(end),
+		};
+		self.state.read().read_end(cap)?;
+		Ok(Walked::Ended)
 	}
 
 	/// Whether a fill still owes this cursor a group, so the end of the feed is not its end.

@@ -1558,7 +1558,8 @@ const FLIGHT_FRAMES: usize = 3_072;
 /// A live group of [`FLIGHT_FRAMES`] on a track with a handler, its live reader at the edge.
 struct Flights {
 	_broadcast: broadcast::Producer,
-	// Held so the handler keeps serving: the track's last producer leaving ends its fills.
+	// Held so the track stays live: its last producer leaving cuts it, and the handler serves
+	// only what lies below the cut.
 	_track: track::Producer,
 	pool: moq_net::cache::Pool,
 	requests: track::Requests,

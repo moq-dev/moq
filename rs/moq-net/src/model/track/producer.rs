@@ -9,10 +9,19 @@ pub(super) struct Writer<'a>(pub(super) &'a kio::Producer<TrackState>, pub(super
 impl Writer<'_> {
 	/// The track's lock, refused with [`Error::Dropped`] to a handler a renewal retired.
 	pub(super) fn modify(&self) -> Result<kio::Mut<'_, TrackState>> {
-		let state = TrackState::modify(self.0)?;
+		let state = self.lock()?;
 		match self.retired(&state) {
 			true => Err(Error::Dropped),
 			false => Ok(state),
+		}
+	}
+
+	/// The track's lock, which a handler may still take to fill the history of a track whose
+	/// producer left.
+	fn lock(&self) -> Result<kio::Mut<'_, TrackState>> {
+		match self.1 {
+			Some(_) => TrackState::modify_fill(self.0),
+			None => TrackState::modify(self.0),
 		}
 	}
 
@@ -151,7 +160,8 @@ impl Writer<'_> {
 		info: group::Info,
 		admit: Admit,
 	) -> Result<Option<(Received, Option<group::Adopted>)>> {
-		if matches!(state.outcome, Outcome::Sealed(_)) || state.final_key().is_some_and(|fin| info.start >= fin) {
+		// A track whose producer left takes only the fills its handlers still serve.
+		if state.outcome.is_released() || state.final_key().is_some_and(|fin| info.start >= fin) {
 			return Err(Error::Closed);
 		}
 		// A skip says the key will never be produced, so it is final. A drop is not: a
@@ -297,8 +307,8 @@ impl Writer<'_> {
 		if groups.is_empty() {
 			return Ok(());
 		}
-		let past = |state: &TrackState| state.final_key().is_some_and(|fin| groups.end > fin);
-		let Ok(mut state) = TrackState::modify(self.0) else {
+		let past = |state: &TrackState| state.limit_key().is_some_and(|fin| groups.end > fin);
+		let Ok(mut state) = self.lock() else {
 			return match past(&self.0.read()) {
 				true => Err(Error::Closed),
 				false => Ok(()),
@@ -1641,14 +1651,16 @@ impl Producer {
 /// still take or serve an older group below that end, or be read, but not append.
 ///
 /// Dropping it releases this handle like dropping a [`Producer`]: once no clone is left, the
-/// track leaves its broadcast's listing as finished, so a new reader can no longer find it.
+/// track leaves its broadcast's listing as finished. Its broadcast still answers a read reaching
+/// the groups its cache holds, or its [`Requests`] handlers still serve, until neither is left,
+/// draining them to its end.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_append(track: moq_net::track::Finished) {
 /// let _ = track.append_next();
 /// # }
 /// ```
-#[must_use = "dropping the last handle releases the track, which new readers can then no longer find"]
+#[must_use = "dropping the last handle releases the track, leaving readers only what its cache and handlers keep"]
 pub struct Finished {
 	pub(super) producer: Producer,
 }
@@ -1798,10 +1810,11 @@ impl Requests {
 	/// newest one produced (see [`Requests`]).
 	///
 	/// A relay fetches the run upstream; an origin serves the groups its cache evicted
-	/// from its own store, as `moq-archive` does. `None` once the track's last producer
-	/// dropped, finished or not, and its abort once aborted: a handler never keeps the track
-	/// open itself, so its loop ends with the track. A track renewed for a reader still on it
-	/// ends this handler too: the next producer's own [`Producer::requests`] serves it.
+	/// from its own store, as `moq-archive` does. A handler never keeps the track live itself:
+	/// once the track's last producer drops, finished or not, it goes on serving the groups below
+	/// where the track ended while the track's broadcast stays open, then returns `None`. An
+	/// aborted track returns its abort. A track renewed for a reader still on it ends this
+	/// handler too: the next producer's own [`Producer::requests`] serves it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_requested_fill(&self, waiter: &kio::Waiter) -> Poll<Result<Option<FillGroups>>> {
 		fill::poll_requested(&self.state, &self.fills, self.generation, waiter)
@@ -1940,9 +1953,13 @@ impl Drop for Requests {
 		//
 		// Ending a queued fill wakes its fetch, which reads the track inline: wakes wait for
 		// both locks to drop.
+		//
+		// The last handle serving the history of a track whose producer left hands back the
+		// listing that history kept, withdrawn once both locks drop.
 		let _hold = kio::hold();
-		let Ok(mut state) = TrackState::modify(&self.state) else {
-			self.fills.lock().remove_handler(self.generation, self.partial);
+		let Ok(mut state) = TrackState::modify_fill(&self.state) else {
+			let listing = self.fills.lock().remove_handler(self.generation, self.partial);
+			drop(listing);
 			return;
 		};
 		let mut fills = self.fills.lock();
@@ -1951,16 +1968,18 @@ impl Drop for Requests {
 		if fills.generation() != self.generation {
 			return;
 		}
-		fills.remove_handler(self.generation, self.partial);
+		let listing = fills.remove_handler(self.generation, self.partial);
 		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
-		if !skipped {
-			return;
-		}
-		state.charge_debt();
-		let deferred = state.deferred();
+		let deferred = skipped.then(|| {
+			state.charge_debt();
+			state.deferred()
+		});
 		drop(state);
-		deferred.wake();
+		drop(listing);
+		if let Some(deferred) = deferred {
+			deferred.wake();
+		}
 	}
 }
 
@@ -2047,10 +2066,32 @@ impl Drop for Alive {
 		// Every wake the teardown makes, its fills' and a renewal's included, waits until its
 		// locks drop: a reader polled inline from one reads this track or its broadcast.
 		let _hold = kio::hold();
-		// Withdrawn before the state closes, so the track leaves the listing before a
-		// later one can take its name. It finished if its producer declared its end.
-		let finished = self.state.read().outcome.end().is_some();
-		self.unlist(finished);
+		let (finished, served) = {
+			let state = self.state.read();
+			let served = !state.data.upstream.anchors.received() && state.data.fills.read().has_handlers();
+			(state.outcome.end().is_some(), served)
+		};
+		// A local track a handler serves, of a broadcast still open, may go on serving the fills
+		// below its edge once closed (see [`Handoff`]), and an unfinished one stays listed
+		// meanwhile. Otherwise it is withdrawn before the state closes, so the track leaves the
+		// listing before a later one can take its name. It finished if its producer declared its
+		// end. Only a served track asks its broadcast, whose lock one a failed create mints may
+		// drop under.
+		let published = self.published.load(Ordering::Relaxed);
+		let home = (self.home.get()).filter(|home| served && published && !home.closing());
+		let mut handoff = Handoff {
+			home,
+			homed: published && self.home.get().is_some(),
+			state: &self.state,
+			listing: None,
+			kept: false,
+		};
+		match home.is_some() && !finished {
+			true => handoff.listing = self.listed.lock().take(),
+			false => {
+				self.unlist(finished);
+			}
+		}
 		if let Ok(mut state) = self.state.write() {
 			state.release_ingress();
 		}
@@ -2063,7 +2104,7 @@ impl Drop for Alive {
 				&& let Ok(state) = self.state.write()
 				&& matches!(state.outcome, Outcome::Open)
 			{
-				Self::drop_wanted(state, &self.name);
+				Self::drop_wanted(state, &self.name, &mut handoff);
 			} else if let Ok(mut state) = self.state.write() {
 				// Closed here, as `Request::reject` does: a `Requests` taken from it keeps none open.
 				// A fill served before the accept may have cached a group, which the closed-track
@@ -2077,7 +2118,7 @@ impl Drop for Alive {
 		// Decided under the lock a lookup joins the track under: a reader either joins in
 		// time to be handed to the next producer, or finds the track closed and asks afresh.
 		let (mut state, home, unroutable) = match self.state.write_unwanted() {
-			kio::Unwanted::Idle(state) => return Self::close_unwanted(state),
+			kio::Unwanted::Idle(state) => return Self::close_unwanted(state, &mut handoff),
 			// Asked before the track's lock, which the broadcast's precedes: a broadcast nobody
 			// serves leaves the track to end as dropped, its budget unspent, and one that closed
 			// leaves it to end as unroutable.
@@ -2103,7 +2144,7 @@ impl Drop for Alive {
 			Outcome::Ending(end) => {
 				state.outcome = Outcome::Sealed(end);
 				state.close_cache();
-				state.release_fills();
+				handoff.settle(&state);
 				// Closed here, not by the last handle: a `Requests` or taken fill keeps none open.
 				state.close();
 				return;
@@ -2124,10 +2165,10 @@ impl Drop for Alive {
 		// Each renewal spends the budget a reader joining refilled: a handler failing each time
 		// would otherwise loop for as long as the reader stays.
 		let Some(home) = home else {
-			return Self::drop_wanted(state, &self.name);
+			return Self::drop_wanted(state, &self.name, &mut handoff);
 		};
 		if std::mem::replace(state.data.renewal_spent.get_mut(), true) {
-			return Self::drop_wanted(state, &self.name);
+			return Self::drop_wanted(state, &self.name, &mut handoff);
 		}
 		// A reader still wants the track, so its broadcast asks for it again, as a later lookup
 		// would, and the reader waits on the same state for the next producer. The groups this
@@ -2158,8 +2199,57 @@ impl Drop for Alive {
 			&& state.publication == Publication::Pending
 			&& matches!(state.outcome, Outcome::Open)
 		{
-			Self::end_dropped(state, &self.name, resume);
+			let edge = state.settled_edge();
+			Self::end_dropped(state, &self.name, resume, edge, &mut handoff);
 		}
+	}
+}
+
+/// What the last producer leaving hands the track's fills. A local track of a broadcast still
+/// open, which a [`Requests`] handler serves, keeps that handler serving the fills below the
+/// edge it closed at, an unfinished one keeping its listing meanwhile (see
+/// [`fill::FillState::keep_serving`]); any other releases them. What it keeps ends with its last
+/// handler, or with the broadcast.
+pub(super) struct Handoff<'a> {
+	// The broadcast, while it was open as the producer left, of a track a handler serves.
+	home: Option<&'a broadcast::Home>,
+	// Whether a producer published the track into a broadcast, which keeps it for later
+	// lookups while it holds a group.
+	homed: bool,
+	state: &'a kio::Producer<TrackState>,
+	// The unfinished track's listing, kept while its handlers serve it and withdrawn otherwise
+	// once this drops, after the track's lock.
+	listing: Option<broadcast::Unlist>,
+	// Whether the handlers kept serving.
+	kept: bool,
+}
+
+impl Handoff<'_> {
+	/// Keep the fills serving, or release them, under the track's lock.
+	fn settle(&mut self, state: &TrackState) {
+		let mut fills = state.data.fills.lock();
+		if self.home.is_some() {
+			match fills.keep_serving(self.listing.take()) {
+				Ok(()) => {
+					self.kept = true;
+					return;
+				}
+				Err(listing) => self.listing = listing,
+			}
+		}
+		fills.release();
+	}
+}
+
+impl Drop for Handoff<'_> {
+	fn drop(&mut self) {
+		// A broadcast closing since it was found open may have swept its tracks before this one
+		// kept serving: end what it kept as that sweep would have.
+		let ended = match self.kept && self.home.is_some_and(broadcast::Home::closing) {
+			true => self.state.read().data.fills.lock().end_history(),
+			false => None,
+		};
+		drop(ended);
 	}
 }
 
@@ -2167,18 +2257,23 @@ impl Alive {
 	/// End a track nobody wants, cleanly at its live edge: no reader is left to tell, and a
 	/// later lookup finds it closed and requests it afresh. Closed under the lock a lookup
 	/// joins under, so none joins in between.
-	pub(super) fn close_unwanted(mut state: kio::Mut<'_, TrackState>) {
-		state.release_fills();
+	pub(super) fn close_unwanted(mut state: kio::Mut<'_, TrackState>, handoff: &mut Handoff<'_>) {
+		handoff.settle(&state);
 		let open = match std::mem::take(&mut state.outcome) {
 			Outcome::Open => {
+				let edge = state.settled_edge();
 				let (resume, open) = state.tear_down(Error::Stream(StreamError::Cancel));
+				// A track its broadcast keeps for later lookups, holding groups or still served
+				// by a handler, ends dropped: a reader joining it later must not take the drop
+				// for a declared end.
+				let kept = handoff.kept || (handoff.homed && state.holds_groups());
 				let end = Position::group(state.next_key());
-				state.outcome = match state.declare(end, TailState::Local, true) {
-					Ok(()) => match std::mem::take(&mut state.outcome) {
+				state.outcome = match !kept && state.declare(end, TailState::Local, true).is_ok() {
+					true => match std::mem::take(&mut state.outcome) {
 						Outcome::Ending(end) => Outcome::Sealed(end),
 						_ => unreachable!("declare sets the end"),
 					},
-					Err(_) => Outcome::Dropped { resume },
+					false => Outcome::Dropped { resume, edge },
 				};
 				Some(open)
 			}
@@ -2203,18 +2298,25 @@ impl Alive {
 	/// End a track a reader still wants and no broadcast will ask for again, abruptly, as an
 	/// abort with [`Error::Dropped`] does: the open groups go and the finished ones stay for
 	/// readers still draining.
-	pub(super) fn drop_wanted(mut state: kio::Mut<'_, TrackState>, name: &str) {
+	pub(super) fn drop_wanted(mut state: kio::Mut<'_, TrackState>, name: &str, handoff: &mut Handoff<'_>) {
+		let edge = state.settled_edge();
 		let (resume, open) = state.tear_down(Error::Dropped);
-		Self::end_dropped(state, name, resume);
+		Self::end_dropped(state, name, resume, edge, handoff);
 		open.abort();
 	}
 
-	/// End a torn-down track with [`Error::Dropped`], at the `resume` position its teardown
-	/// found: a second teardown would find the open groups already gone.
-	pub(super) fn end_dropped(mut state: kio::Mut<'_, TrackState>, name: &str, resume: Option<Position>) {
-		state.release_fills();
+	/// End a torn-down track with [`Error::Dropped`], at the `resume` position and `edge` its
+	/// teardown found: a second teardown would find the open groups already gone.
+	pub(super) fn end_dropped(
+		mut state: kio::Mut<'_, TrackState>,
+		name: &str,
+		resume: Option<Position>,
+		edge: u64,
+		handoff: &mut Handoff<'_>,
+	) {
+		handoff.settle(&state);
 		tracing::warn!(track = %name, "track::Producer dropped without finish()");
-		state.outcome = Outcome::Dropped { resume };
+		state.outcome = Outcome::Dropped { resume, edge };
 		state.close_cache();
 		state.close();
 	}
@@ -2476,25 +2578,35 @@ impl TrackWeak {
 		}
 	}
 
-	/// Join the cached track's demand, or `None` once it has closed.
+	/// Join the cached track's demand, or `None` once it has closed, unless `kept`: the caller
+	/// already found it closed but kept in its broadcast (see [`TrackState::retained`]) for a
+	/// read it [answers](Self::answers), and joins it while it stays kept.
 	///
 	/// The count moves under the same lock an idle teardown closes the track under: a
 	/// request either joins in time to be served by the next producer, or gets nothing and
-	/// re-requests the track. It is never handed a track that is already on its way out.
+	/// looks the track up again. It is never handed a track that is already on its way out,
+	/// only one its broadcast keeps after its producer left, to read what it holds.
 	pub(in super::super) fn try_consume(
 		&self,
 		subscription: Option<&Subscription>,
+		kept: bool,
 	) -> Option<(Active, Option<Preferences>)> {
 		// Register before the first consumer can wake the serving session, while
 		// still refusing a copy whose idle teardown already committed.
 		match &self.state {
 			Backend::Cached(copy) => {
 				let state = copy.read();
+				let retained = state.retained();
 				// Only a cache writer can renew. Refill before the join counts as demand.
 				state.data.renewal_spent.store(false, Ordering::Relaxed);
 				let preferences =
 					subscription.map(|value| Preferences::register(Backend::Cached(state), value.clone()));
-				Some((Backend::Cached(copy.try_consume()?), preferences))
+				let consumer = match copy.try_consume() {
+					Some(consumer) => consumer,
+					None if kept && retained => copy.consume(),
+					None => return None,
+				};
+				Some((Backend::Cached(consumer), preferences))
 			}
 			Backend::Routed(front) => {
 				let preferences =
@@ -2552,6 +2664,66 @@ impl TrackWeak {
 			state.close();
 			true
 		})
+	}
+
+	/// Whether this track, closed but kept in its broadcast (see [`TrackState::retained`]),
+	/// answers `read`, rather than the broadcast's own `handler` serving the name anew.
+	///
+	/// Below the edge a drop or an abort cut it off at, a fetch reads a group it holds, or its
+	/// handlers still fill. So does a subscription ending below that edge, or below its declared
+	/// end. The track's own publisher's copy is the truth of what it produced, so while no
+	/// handler could serve the name anew, it also answers any other read its handlers still fill
+	/// or that reaches a group it holds, which drains before ending as its producer left it. One
+	/// reaching nothing it holds would only end there: a relay resuming past the cut, or a
+	/// subscriber recovering skipped keys before lite-07, which a refusal accounts for. An
+	/// origin front asking again once a read failed refuses a replay itself, which reaches no
+	/// further than the copy that failed (see [`super::Consumer::written`]). A received copy
+	/// holds only what reached it, proving no gap: it answers only a read of groups it holds
+	/// whole, any other being upstream's.
+	pub(in super::super) fn answers(&self, read: Read<'_>, handler: bool) -> bool {
+		let Backend::Cached(copy) = &self.state else {
+			return true;
+		};
+		let state = copy.read();
+		let own = state.own_publisher();
+		let history = state.serves_history();
+		let cut = state.outcome.cut().map(|(edge, _)| edge);
+		match read {
+			Read::Info => history || !handler,
+			Read::Fetch(key) => {
+				cut.is_none_or(|edge| key < edge)
+					&& (history
+						|| state.data.lookup.get(&key).is_some_and(|slot| match own {
+							true => !slot.is_aborted(),
+							false => slot.holds_whole(),
+						}))
+			}
+			Read::Subscribe(subscription) => {
+				let below = (cut.or_else(|| state.final_key())).is_some_and(|edge| subscription.below(edge));
+				match own {
+					true => below || (!handler && (history || state.delivers(subscription))),
+					false => below && state.holds_read(subscription),
+				}
+			}
+		}
+	}
+
+	/// Whether its handlers still serve its history once its producer left.
+	pub(in super::super) fn serves_history(&self) -> bool {
+		match &self.state {
+			Backend::Cached(copy) => copy.read().serves_history(),
+			Backend::Routed(_) => false,
+		}
+	}
+
+	/// End the history its handlers still serve once its producer left, as its broadcast closing
+	/// does, handing back the listing it kept to drop once the broadcast's lock is released.
+	#[must_use = "drop the listing once the broadcast's lock is released"]
+	pub(in super::super) fn end_history(&self) -> Option<broadcast::Unlist> {
+		match &self.state {
+			Backend::Cached(copy) => copy.read().data.fills.lock().end_history(),
+			Backend::Routed(_) => None,
+		}
 	}
 
 	/// Whether its producer declared the track's end, which is how its listing ends too.
@@ -2663,8 +2835,16 @@ impl TrackWeak {
 }
 
 impl super::super::WeakEntry for TrackWeak {
+	/// Closed, and no longer kept for later lookups (see [`TrackState::retained`]).
 	fn is_closed(&self) -> bool {
-		dispatch!(&self.state, |channel| channel.is_closed())
+		match &self.state {
+			Backend::Cached(copy) => copy.is_closed() && !copy.read().retained(),
+			Backend::Routed(front) => front.is_closed(),
+		}
+	}
+
+	fn is_live(&self) -> bool {
+		dispatch!(&self.state, |channel| !channel.is_closed())
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {

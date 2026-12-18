@@ -1928,7 +1928,10 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
-				cursor.state.read().poll_range_end(&cursor.filter.window)
+				ready!(cursor.state.read().poll_range_end::<()>(&cursor.filter.window))?;
+				// Cleanly if the read reaches only below where a drop or an abort cut the track.
+				cursor.end_read()?;
+				Poll::Ready(Ok(None))
 			}
 			// From the logical track's own end, not the serving copy's drain: a group the read
 			// leaves unread keeps that copy from draining.

@@ -3931,8 +3931,9 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 /// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
 /// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
 /// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
-/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
-/// negative code if the handle is unknown.
+/// the track keeps nothing live: it goes on serving the groups below where the track ended until
+/// the broadcast closes, or that next track request renews it, either ending it with code 0.
+/// Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -3996,8 +3997,9 @@ pub unsafe extern "C" fn moq_publish_requests(
 ///
 /// Without a live handler a fetch that misses the cache fails as not found. While one is
 /// live, `on_group` is invoked with a positive group-request handle for each miss, then
-/// exactly once more with a terminal code: `0` (the track ended, or
-/// [moq_publish_requests_cancel] was called) or a negative error. After the terminal
+/// exactly once more with a terminal code: `0` (the broadcast closed, a reader still on the track
+/// renewed it, or [moq_publish_requests_cancel] was called) or a negative error. A track freed or
+/// finished meanwhile keeps the handler serving the groups below where it ended. After the terminal
 /// (`<= 0`) callback, `user_data` is never touched again. Cached groups never reach the
 /// handler. Answer each request with [moq_group_request_accept] or [moq_group_request_abort].
 /// A request whose group nobody reads any more is withdrawn: answering it then fails as not

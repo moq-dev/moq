@@ -50,9 +50,9 @@ export interface FillTrack {
 	 * in place of its cached copy. `info` commits the track's {@link Info} first if it has none.
 	 */
 	flight(key: bigint, frame: number, info: Info | undefined): GroupProducer;
-	/** Whether the track closed, so nothing more can be served. */
+	/** Whether the track closed with no history left to serve, so nothing more can be served. */
 	closed(): boolean;
-	/** Settles once the track closes. */
+	/** Settles once {@link closed} holds. */
 	readonly released: GetPromise<unknown>;
 	/** Create a group at any key, as {@link Requests.createGroup} does. */
 	createGroup(frame: Frame): GroupProducer;
@@ -67,6 +67,8 @@ export interface FillTrack {
 	 * publisher never produced, except `taken`, which a fill already handed out still answers.
 	 */
 	skipUnclaimed(taken: readonly Run[]): void;
+	/** The last handler closed: a released track's history, if it served any, ends. */
+	idle(): void;
 }
 
 /**
@@ -228,6 +230,11 @@ export class FillState {
 	/** Whether a handler is open to serve a miss now. */
 	get serving(): boolean {
 		return this.#handlers > 0 && !this.#track.closed();
+	}
+
+	/** Whether a handler is open, whether or not the track still takes fills. */
+	get handled(): boolean {
+		return this.#handlers > 0;
 	}
 
 	/** Whether a fill is out that a reader could join, handler or not. */
@@ -423,6 +430,18 @@ export class FillState {
 		for (const pending of owing) this.#resolve(pending, start, end);
 	}
 
+	/**
+	 * A release cut the track at `edge`, so no group at or past it can ever be created: no fill
+	 * owes one, and its handler no longer wants one, as the Rust `fill::Inner::wanted` stops at the
+	 * track's limit. What lies below stays owed.
+	 */
+	cut(edge: bigint): void {
+		for (const pending of [...this.#pending]) {
+			if (pending.floor >= edge) this.#finish(pending);
+			else if (!pending.exclusive) this.#resolve(pending, edge, pending.end);
+		}
+	}
+
 	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
 	// key, but until answered may answer any from its floor through its time.
 	#taken(ending?: Pending): Run[] {
@@ -478,6 +497,7 @@ export class FillState {
 			if (pending.exclusive) this.#finish(pending);
 			else this.#settle(pending);
 		}
+		this.#track.idle();
 	}
 
 	/**
@@ -750,7 +770,9 @@ export class Requests {
 	 * Wait until readers miss a run of groups, returning the {@link FillGroups} to serve, including
 	 * the group containing a reader's time start that no cached group places (see
 	 * {@link FillGroups.floor}). Resolves `undefined` once the track closes with nothing queued, or
-	 * this handle closes, even while it waits.
+	 * this handle closes, even while it waits. A track its broadcast keeps for its history once
+	 * released counts as closed only once the last handle or the broadcast closes, so a handler
+	 * keeps serving the groups below where it was cut until then.
 	 */
 	async requestedFill(): Promise<FillGroups | undefined> {
 		const pending = await this.#state.next(this.#closed);
@@ -832,7 +854,8 @@ export class Requests {
 	 * Stop serving. The last handle closing skips every key below the newest group the track's own
 	 * publisher never produced, since no handle is left to create it, except those a fill already
 	 * handed out still answers; then it names every miss still queued dropped, so its readers stop
-	 * waiting. A fill already handed out keeps its own handle. Idempotent.
+	 * waiting. A fill already handed out keeps its own handle, except on a released track, whose
+	 * history ends with the last handle, every fill handed out with it. Idempotent.
 	 */
 	close(): void {
 		if (this.#closed.peek()) return;

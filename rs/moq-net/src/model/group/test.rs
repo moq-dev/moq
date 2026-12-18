@@ -1531,6 +1531,29 @@ fn debt_sheds_the_front_but_not_the_newest_frame() {
 	assert_eq!(producer.handle.state.read().cache, 0);
 }
 
+/// A finished copy holds its frames whole only while none was shed: a shed front leaves a
+/// gap a read meets as evicted, though what it still holds past the gap stays whole.
+#[test]
+fn a_shed_front_no_longer_holds_the_group_whole() {
+	let mut producer = Info { start: 0 }.produce();
+	for index in 0..4u8 {
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![index; 1024])))
+			.unwrap();
+	}
+	let producer = producer.finish().unwrap();
+	assert!(producer.handle.finished_holding(Bounds::default()));
+
+	producer.handle.shed(2 * 1024, u64::MAX);
+	let held = producer.handle.state.read().held();
+	assert!(held > 0, "nothing shed");
+	assert!(!producer.handle.finished_holding(Bounds::default()));
+	assert!(producer.handle.finished_holding(Bounds {
+		start: held as u64,
+		end: None
+	}));
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn clone_consumer_independent() {

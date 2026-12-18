@@ -223,10 +223,11 @@ impl Consumer {
 
 	/// The track a request made now reads, joined to its consumer count. A broadcast
 	/// that cannot serve the name answers with a track closed with its error.
-	pub(super) fn resolve(&self, subscription: Option<&Subscription>) -> (Active, Option<Preferences>) {
+	pub(super) fn resolve(&self, read: Read<'_>) -> (Active, Option<Preferences>) {
+		let subscription = read.subscription();
 		let state = match &self.source {
 			Source::Track(state) => state.clone(),
-			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), subscription) {
+			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), read) {
 				Ok(resolved) => return resolved,
 				Err(Error::Stream(StreamError::Unroutable)) if let Some(current) = current => current.clone(),
 				Err(err) => {
@@ -305,7 +306,7 @@ impl Consumer {
 	/// [`Start::LATEST`] delivers only the latest group; a history range delivers every group
 	/// it covers.
 	pub fn subscribe(&self, subscription: impl Into<Option<Subscription>>) -> kio::Pending<Subscribing> {
-		let (state, subscription) = self.resolve(Some(&subscription.into().unwrap_or_default()));
+		let (state, subscription) = self.resolve(Read::Subscribe(&subscription.into().unwrap_or_default()));
 		let subscription = subscription.expect("a subscription was requested");
 		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
 		// FETCH would, as it is requested, rather than as a subscription or viewer.
@@ -765,7 +766,7 @@ impl Consumer {
 	/// on a reader's behalf, so a key the serving copy gave up for good is answered from
 	/// that drop rather than asked upstream again, as the copy's own readers are.
 	pub(crate) fn fetch_range(&self, key: u64, mut request: FetchOptions) -> kio::Pending<Fetching> {
-		let state = self.resolve(None).0;
+		let state = self.resolve(Read::Fetch(key)).0;
 		// Whether the track is compressed, or `None` until TRACK_INFO says.
 		let (cold, compressed) = match &state {
 			Backend::Cached(copy) => {
@@ -820,7 +821,7 @@ impl Consumer {
 			});
 		}
 
-		let state = match self.resolve(None).0 {
+		let state = match self.resolve(Read::Fetch(key)).0 {
 			Backend::Routed(front) => {
 				let routes = front.read().data.clone();
 				return kio::Pending::new(Fetching {
@@ -1023,7 +1024,7 @@ impl Consumer {
 		kio::Pending::new(Resolving {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
-			state: self.resolve(None).0,
+			state: self.resolve(Read::Info).0,
 			stats: self.stats.clone(),
 		})
 	}
@@ -1093,6 +1094,16 @@ impl Consumer {
 			return serving.latest_key();
 		}
 		self.with_state(|state| state?.read().data.max_key)
+	}
+
+	/// How far the track was written, rather than reported: its newest group, at the count of
+	/// frames committed to it while held. What a front weighs a copy's progress by, since a
+	/// replay of the same content reaches no further.
+	pub(crate) fn written(&self) -> Option<Position> {
+		if let Some(serving) = self.serving() {
+			return serving.written();
+		}
+		self.with_state(|state| state?.read().written())
 	}
 
 	/// See [`TrackState::skipped_below`].
@@ -1664,10 +1675,25 @@ impl CachedFetch {
 			start: frame_start,
 			end: self.frame_end,
 		};
-		let poll_cached = || match self.state.poll(waiter, |state| state.poll_fetch_cached(key, frames)) {
-			Poll::Ready(Ok(res)) => Poll::Ready(res.map(resolve)),
-			Poll::Ready(Err(closed)) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
-			Poll::Pending => Poll::Pending,
+		let poll_cached = || loop {
+			match self.state.poll(waiter, |state| state.poll_fetch_cached(key, frames)) {
+				Poll::Ready(Ok(res)) => return Poll::Ready(res.map(resolve)),
+				// A track whose producer left may still take the fill this fetch joined, whose
+				// answer wakes it. Its history ends with its broadcast, which wakes no reader of
+				// the closed track, so this waits on that too, then judges the track once more.
+				Poll::Ready(Err(closed)) if self.result.is_some() && closed.serves_history() => drop(closed),
+				Poll::Ready(Err(closed)) => {
+					return Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped)));
+				}
+				Poll::Pending => return Poll::Pending,
+			}
+			let history = self.fills.poll(waiter, |fills| match fills.serves_history() {
+				true => Poll::Pending,
+				false => Poll::Ready(()),
+			});
+			if history.is_pending() {
+				return Poll::Pending;
+			}
 		};
 		if let Poll::Ready(res) = poll_cached() {
 			return Poll::Ready(res);

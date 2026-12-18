@@ -100,8 +100,9 @@ pub(super) enum Event {
 		retry: Option<Duration>,
 	},
 	/// The spliced copy of a track ended: completed, or died. `delivered` is
-	/// whether it produced anything since it was spliced in; a copy that died
-	/// without delivering refused the track.
+	/// whether it was written past every copy of the track that failed before it; a
+	/// copy that died without delivering refused the track, even one replaying what
+	/// failed.
 	TrackEnded {
 		track: track::Key,
 		source: u64,

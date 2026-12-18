@@ -1216,6 +1216,15 @@ impl GroupState {
 		index < self.warm().len() || index >= self.held()
 	}
 
+	/// Whether every frame this copy committed from `start` is still held, for a raw read and a
+	/// plain one alike: a shed front, or one past a warm head, leaves a gap a read meets as
+	/// evicted.
+	fn resident_from(&self, start: usize) -> bool {
+		self.offset <= start
+			&& self.held() <= start.max(self.warm().len())
+			&& self.plain(false).is_none_or(|plain| !plain.shed_past(start))
+	}
+
 	/// Refuse a read at `index`: below where the copy started, or shed from its front. A
 	/// plain read of a compressed group still finds a shed slice's frame in the inflated
 	/// copy, while that holds it, and loses one the inflated copy shed even while the slice
@@ -4379,14 +4388,15 @@ impl Handle {
 	}
 
 	/// Whether the writer finished this copy holding every frame in `frames`: what it wrote,
-	/// not its transport cap, reaches `frames.end`, or the group's end when that is `None`.
+	/// not its transport cap, reaches `frames.end`, or the group's end when that is `None`, and
+	/// none of them was shed since. One guard for all of it, as for [`Self::live_first_frame`].
 	pub(super) fn finished_holding(&self, frames: Bounds) -> bool {
 		let state = self.state.read();
 		let Some(written) = state.outcome.frames() else {
 			return false;
 		};
 		state.outcome.error().is_none()
-			&& state.offset as u64 <= frames.start
+			&& usize::try_from(frames.start).is_ok_and(|start| state.resident_from(start))
 			&& match frames.end {
 				None => state.range_end.is_none(),
 				Some(end) => written as u64 >= end,

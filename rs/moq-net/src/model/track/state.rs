@@ -240,6 +240,17 @@ impl TrackState {
 		!self.data.upstream.anchors.received() && self.minted()
 	}
 
+	/// How far this copy was written, rather than reported: its newest group, at the count of
+	/// frames committed to it while held, which a teardown taking that group open keeps. See
+	/// [`Consumer::written`].
+	pub(super) fn written(&self) -> Option<Position> {
+		let key = self.data.max_key?;
+		let frames = (self.data.lookup.get(&key))
+			.and_then(|slot| slot.copies().map(group::Handle::committed).max())
+			.unwrap_or(0);
+		Some(Position::new(key, frames as u64)).max(self.data.torn)
+	}
+
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
 	/// own publisher's, for a reader told of the keys it misses from `reach` (see
 	/// [`Window`](super::super::subscription::Window)). The span of a group held whole below it holds no
@@ -562,17 +573,20 @@ impl TrackState {
 
 	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
 	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
-	/// left the cache, which a closed track's never does: nothing could ask for it again.
+	/// left the cache, which a closed track's does only while its broadcast keeps it for later
+	/// lookups: otherwise nothing could ask for it again.
 	pub(super) fn expire(cache: Option<Arc<cache::Track>>, key: u64, opened: crate::clock::Instant) -> bool {
-		let Some(track) = cache.and_then(|cache| cache.track()) else {
+		let Some(cache) = cache else {
 			return false;
 		};
-		let Ok(mut track) = track.write() else {
+		let expire = |mut track: kio::Mut<'_, Self>| (track.expire_unfed(key, opened), track.deferred());
+		let expired = match cache.track() {
+			Some(track) => track.write().ok().map(expire),
+			None => cache.kept(expire),
+		};
+		let Some((expired, deferred)) = expired else {
 			return false;
 		};
-		let expired = track.expire_unfed(key, opened);
-		let deferred = track.deferred();
-		drop(track);
 		deferred.wake();
 		expired
 	}
@@ -1552,7 +1566,9 @@ impl TrackState {
 		}
 
 		// TODO once we have drop notifications, check if index == final_key.
-		if self.is_complete() && !self.awaits_time_answer(window) {
+		// A track cut off ends the walk too: the read decides how by how far it reaches (see
+		// `Self::read_end`), once no fill below the cut owes it a group.
+		if (self.is_complete() && !self.awaits_time_answer(window)) || self.outcome.cut().is_some() {
 			Poll::Ready(Ok(false))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
@@ -1580,12 +1596,14 @@ impl TrackState {
 		})
 	}
 
-	/// How a read with nothing left in range ends once nothing more can arrive: an abort before
-	/// the end settled cut the track off, and one after it is a clean end (see `is_complete`), as
-	/// is reaching the end. A time start still looked up waits for its answer.
+	/// Whether a read with nothing left in range ends once nothing more can arrive. A drop, or an
+	/// abort before the end settled, cut the track off, which the read judges by how far it
+	/// reaches (see [`Self::read_end`]) once no fill below the cut owes it a group. An abort after
+	/// the end settled is a clean end (see `is_complete`), as is reaching the end. A time start
+	/// still looked up waits for its answer.
 	pub(super) fn poll_range_end<T>(&self, window: &Window) -> Poll<Result<Option<T>>> {
-		match self.outcome.cut_off() {
-			Some(err) => Poll::Ready(Err(err.clone())),
+		match self.outcome.cut() {
+			Some(_) => Poll::Ready(Ok(None)),
 			None if self.awaits_time_answer(window) => Poll::Pending,
 			None => Poll::Ready(Ok(None)),
 		}
@@ -1606,12 +1624,10 @@ impl TrackState {
 		end_key: Option<u64>,
 		window: &Window,
 	) -> Poll<Result<Option<group::Handle>>> {
-		// Nothing more can arrive once the track was sealed (dropped with its end
-		// declared) or aborted. Either closed the channel, so parking is not an option:
-		// the consumer would be handed the abort, or `Dropped`, instead of how it ended.
-		let closed = self.outcome.is_final();
-		// Once nothing more is in range: an abort before the end settled cut the track
-		// off. One after it is a clean end (see `is_complete`), as is reaching the end.
+		// Nothing more arrives from the feed once the last producer left, sealed, dropped, or
+		// aborted. Each closed the channel, so parking is not an option: the consumer would be
+		// handed the abort, or `Dropped`, instead of how it ended.
+		let closed = self.outcome.is_released();
 		let end = || self.poll_range_end(window);
 
 		// If the exclusive end is already at or below where we'd resume, no
@@ -2446,7 +2462,7 @@ impl TrackState {
 		}
 
 		// Past the final key: the group can never exist.
-		if self.final_key().is_some_and(|fin| key >= fin) {
+		if self.limit_key().is_some_and(|fin| key >= fin) {
 			return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 		}
 
@@ -2881,6 +2897,7 @@ impl TrackState {
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
 		let resume = self.resume_position();
+		self.data.torn = self.written();
 		let groups = {
 			let c = &mut self.data;
 			c.lookup
@@ -3084,11 +3101,13 @@ impl TrackState {
 	pub(super) fn reject(&mut self, err: Error, retry: Option<Duration>) {
 		self.release_ingress();
 		let released = self.outcome.is_released();
+		let edge = self.settled_edge();
 		self.outcome = Outcome::Aborted {
 			err,
 			end: None,
 			resume: None,
 			retry,
+			edge,
 		};
 		if !released {
 			self.close_cache();
@@ -4199,6 +4218,25 @@ impl<B> State<B> {
 	pub(super) fn final_key(&self) -> Option<u64> {
 		self.declared().and_then(Position::final_key)
 	}
+
+	/// How a read that took every group it will get ends, capped before `cap` (exclusive, `None`
+	/// for no cap): cleanly, unless a drop, or an abort before the end settled, cut the track off
+	/// below the cap, when it ends with that cut's error. A read the cut leaves whole, such as a
+	/// fetch of history below a drop, ends as if the track had.
+	pub(super) fn read_end(&self, cap: Option<u64>) -> Result<()> {
+		match self.outcome.cut() {
+			Some((edge, err)) if cap.is_none_or(|cap| cap > edge) => Err(err),
+			_ => Ok(()),
+		}
+	}
+
+	/// [`Self::final_key`], or the edge a drop froze: no group at or past it may exist.
+	pub(super) fn limit_key(&self) -> Option<u64> {
+		match self.outcome {
+			Outcome::Dropped { edge, .. } => Some(edge),
+			_ => self.final_key(),
+		}
+	}
 }
 
 impl TrackState {
@@ -4460,7 +4498,9 @@ impl TrackState {
 	pub(super) fn resume_position(&self) -> Option<Position> {
 		// A snapshot taken when the open groups were released wins; the group it was
 		// derived from may be gone.
-		if let Outcome::Dropped { resume: Some(resume) }
+		if let Outcome::Dropped {
+			resume: Some(resume), ..
+		}
 		| Outcome::Aborted {
 			resume: Some(resume), ..
 		} = self.outcome
@@ -4727,6 +4767,91 @@ impl TrackState {
 			.map_err(|r| r.outcome.aborted().cloned().unwrap_or(Error::Dropped))
 	}
 
+	/// [`Self::modify`] for a fill, which may still write the history of a track whose last
+	/// producer left while its handlers serve it (see [`fill::FillState::serves_history`]). Judged
+	/// under the track's lock, which ending that history takes too.
+	pub(super) fn modify_fill(producer: &kio::Producer<Self>) -> Result<kio::Mut<'_, Self>> {
+		let state = producer.write_any();
+		if producer.is_closed() && !state.serves_history() {
+			return Err(state.outcome.aborted().cloned().unwrap_or(Error::Dropped));
+		}
+		Ok(state)
+	}
+
+	/// Whether the cache still holds a group a reader could take, which keeps a closed track in
+	/// its broadcast for later lookups. Newest first, where one most likely survives.
+	pub(in super::super) fn holds_groups(&self) -> bool {
+		self.data.lookup.values().rev().any(|slot| !slot.is_aborted())
+	}
+
+	/// Whether this copy answers `subscription` whole from what it holds, with nothing to fill it:
+	/// an [exact bounded](Subscription::exact_bounded) read whose every group up to each range's
+	/// end, or the track's declared end, it holds whole or knows was never produced. Walks only
+	/// the groups held and the runs given up, so a wide range costs no more than the cache holds.
+	pub(in super::super) fn holds_read(&self, subscription: &Subscription) -> bool {
+		let last = |end: u64| {
+			self.final_key()
+				.map_or(Some(end), |fin| fin.checked_sub(1).map(|fin| fin.min(end)))
+		};
+		subscription.exact_bounded()
+			&& subscription.times().all(|(range, start)| {
+				let (Some(mut at), Some(end)) = (start, range.end) else {
+					return range.is_empty();
+				};
+				let Some(end) = last(end) else {
+					return true;
+				};
+				while at <= end {
+					// A group held whole spans every time up to its end, where the next begins.
+					at = match self.data.lookup.get(&at).filter(|slot| slot.holds_whole()) {
+						Some(slot) => match slot.end().filter(|&next| next > at).or_else(|| at.checked_add(1)) {
+							Some(next) => next,
+							None => return true,
+						},
+						None => match self.data.drops.gone.get(&at) {
+							Some(run) => run.end,
+							None => return false,
+						},
+					};
+				}
+				true
+			})
+	}
+
+	/// Whether `subscription` reaches a group this copy holds: one starting at or past where a
+	/// range starts, up to its end, or any for a range from the oldest group or the live edge.
+	/// A time start not yet [placed](Subscription::placed) also reaches the group held just
+	/// below it whose finished span reaches past it, the group containing that time; a placed
+	/// start reads from its own group.
+	pub(in super::super) fn delivers(&self, subscription: &Subscription) -> bool {
+		(0..).zip(&subscription.ranges).any(|(index, range)| {
+			let placed = subscription.placed.get(&index).copied();
+			let end = range.end.unwrap_or(u64::MAX);
+			let from = placed.or_else(|| range.time()).unwrap_or(0);
+			// A group finished whole spans every time up to its end, where the next begins.
+			let spans = || {
+				placed.is_none()
+					&& (self.data.lookup.range(..from).next_back())
+						.is_some_and(|(_, slot)| !slot.is_aborted() && slot.end().is_some_and(|next| next > from))
+			};
+			!range.is_empty()
+				&& from <= end
+				&& (spans() || (self.data.lookup.range(from..=end)).any(|(_, slot)| !slot.is_aborted()))
+		})
+	}
+
+	/// Whether its broadcast keeps this track, once closed, for later lookups to read: while its
+	/// handlers still fill its history, or a producer served it and its cache still holds a
+	/// group. A track nothing ever served, such as a refusal, holds nothing to read.
+	pub(in super::super) fn retained(&self) -> bool {
+		self.serves_history() || (self.minted() && self.holds_groups())
+	}
+
+	/// Whether the track's handlers still fill its history once its last producer left.
+	pub(in super::super) fn serves_history(&self) -> bool {
+		self.data.fills.read().serves_history()
+	}
+
 	/// Observe a shared track's abort, or every producer leaving, without extending its
 	/// publisher lifetime. A finish alone does not end it: lower groups may still arrive.
 	// Sessions retain shared state while a FETCH owns its group writer.
@@ -4883,7 +5008,7 @@ impl TrackState {
 		if let Some(err) = self.outcome.aborted() {
 			return Err(err.clone());
 		}
-		if let Some(fin) = self.final_key()
+		if let Some(fin) = self.limit_key()
 			&& key >= fin
 		{
 			return Err(Error::Closed);

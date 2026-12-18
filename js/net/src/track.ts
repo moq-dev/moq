@@ -46,6 +46,7 @@ import {
 	insertDrop,
 	insertDrops,
 	insertRun,
+	type KeptRead,
 	type Land,
 	LegacyDrop,
 	NO_MAX_DELAY,
@@ -795,6 +796,18 @@ function unlinkMirror(sink: TrackState, mirror: GroupConsumer): void {
 	const index = lowerBound(sink.timeline, mirror.start);
 	if (sink.timeline[index] === mirror) sink.timeline.splice(index, 1);
 	lose(sink, mirror.start);
+}
+
+/**
+ * Whether a read of `ranges` lies wholly below `edge`, where a track was cut: every range is empty,
+ * or starts at a time or the oldest group and ends below it, so the read wants nothing a live feed
+ * would bring. Mirrors the Rust `Subscription::below`.
+ */
+function below(ranges: readonly Range[], edge: bigint): boolean {
+	return ranges.every((range) => {
+		if (typeof range.start === "bigint" && range.end !== undefined && range.end < range.start) return true;
+		return typeof range.start !== "object" && range.end !== undefined && range.end < edge;
+	});
 }
 
 // Whether `next` asks for the same groups as `was`: only its policy may differ. Mirrors the span the
@@ -1872,6 +1885,24 @@ export class Producer {
 	#judging?: number;
 	// The misses its readers asked of a {@link Requests} handle.
 	#fills: FillState;
+	// The broadcast that inserted this track, which keeps it for its history once released; see
+	// `hooks.homeTrack`. Mirrors the Rust `Alive::home`.
+	#home?: GetPromise<null>;
+	// Whether its fill handlers still serve its history once released: from a release while homed
+	// in an open broadcast with a handler open, until the last handler or that broadcast closes.
+	// Mirrors the Rust `FillState::serves_history`.
+	#servesHistory = false;
+	// Where a release cut the track: its declared end, or one past its newest group or its own drop
+	// above that. Nothing at or past it is ever served. Mirrors the Rust `Outcome::Dropped::edge`.
+	#edge?: bigint;
+	// Settles once no fill can be served any more: released, and its history, if any, over.
+	#fillsEnded = new Once<null>();
+	// Told once its history ends; see `hooks.onHistoryEnd`.
+	#onHistoryEnd: (() => void)[] = [];
+	// Told once, released, it keeps nothing to read; see `hooks.onUnkept`.
+	#onUnkept: (() => void)[] = [];
+	// Ends its history once its broadcast closes, disposed as the history ends otherwise.
+	#homeWatch?: () => void;
 	// The keys the live feed delivered as a group, and the drops a reclaim forgot, which `drops`
 	// no longer holds: what a pending tail is judged by. Eviction never touches it. A gap folds away a
 	// subscription's grace after a later arrival opened it, as the session's tail does, so this
@@ -1940,7 +1971,7 @@ export class Producer {
 			cached: (key) => this.#cached.get(key)?.group,
 			flight: (key, frame, info) => {
 				if (info !== undefined && this.#state.info.peek() === undefined) this.accept(info);
-				if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
+				if (!this.#takes(key)) throw new Error("track is closed");
 				const group = this.#newGroup(key);
 				hooks.startGroup(group, frame);
 				this.#bind(group);
@@ -1954,8 +1985,8 @@ export class Producer {
 				void abandon(group).then(() => this.#ridden(key));
 				return group;
 			},
-			closed: () => this.#state.closed.peek() !== undefined,
-			released: this.#state.closed,
+			closed: () => this.#fillsEnded.peek() !== undefined,
+			released: this.#fillsEnded,
 			createGroup: (frame) => this.#create(frame),
 			createFrame: (info) => {
 				this.#checkFirst(info.size);
@@ -1982,6 +2013,9 @@ export class Producer {
 				this.#skipReceived(start, end, "answer");
 			},
 			skipUnclaimed: (taken) => this.#skipUnclaimed(taken),
+			idle: () => {
+				if (this.#state.closed.peek() !== undefined) this.#endHistory();
+			},
 		});
 		this.#account = this.#openAccount(new cache.Pool({ expiry: cache.DEFAULT_EXPIRY }));
 		if (info !== PENDING) this.accept(info);
@@ -2498,6 +2532,23 @@ export class Producer {
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
+		hooks.homeTrack = (producer, closed) => {
+			producer.#home = closed;
+		};
+		hooks.trackCut = (producer) => {
+			if (!producer.#servesHistory) return undefined;
+			const closed = producer.#state.closed.peek();
+			return { edge: producer.#edge ?? 0n, error: closed instanceof Error ? closed : undefined };
+		};
+		hooks.onHistoryEnd = (producer, fn) => {
+			if (producer.#fillsEnded.peek() !== undefined) fn();
+			else producer.#onHistoryEnd.push(fn);
+		};
+		hooks.onUnkept = (producer, fn) => {
+			producer.#onUnkept.push(fn);
+			producer.#checkUnkept();
+		};
+		hooks.trackAnswers = (producer, read, handled) => producer.#answers(read, handled);
 		hooks.legacyGap = (producer, start, end) => producer.#drop(start, end, { reason: "old" }, "preserve");
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, "abort");
 		hooks.skipHistory = (producer) => ({
@@ -3196,8 +3247,20 @@ export class Producer {
 		sink.dropsAnchors.set(this.#state.dropsAnchors.peek());
 
 		const closed = this.#state.closed.peek();
-		if (closed === undefined) {
-			if (joinsLive(sink.update.peek()?.ranges ?? [])) this.#ask("join");
+		const ranges = sink.update.peek()?.ranges ?? [];
+		// Released, it keeps a read open while its history is served, as it keeps a reader from before
+		// the release, for the fills below the cut; any other ends once it drained what is held.
+		if (closed !== undefined && this.#servesHistory) {
+			this.#sinks.add(sink);
+			const dispose = sink.closed.subscribe((c) => {
+				if (c === undefined) return;
+				this.#sinks.delete(sink);
+				if (sink.asker) this.#fills.leave(sink.asker);
+				for (const asker of sink.keptOut) this.#fills.leave(asker);
+				dispose();
+			});
+		} else if (closed === undefined) {
+			if (joinsLive(ranges)) this.#ask("join");
 			// Seated before it counts as wanted, so an allocator never sees it wanted by nobody's.
 			if (audience) this.#seat(sink, audience);
 			this.#sinks.add(sink);
@@ -3248,10 +3311,11 @@ export class Producer {
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
 		sink.owed.set(this.#state.owed.peek());
-		if (closed !== undefined) {
+		if (closed !== undefined && !this.#sinks.has(sink)) {
 			sink.aborted = this.#state.aborted;
-			closeTrackState(sink, closed instanceof Error ? closed : undefined);
-		} else if (
+			closeTrackState(sink, this.#readEnd(sink, closed instanceof Error ? closed : undefined));
+		} else if (closed !== undefined) this.#releaseOutcome(sink);
+		else if (
 			this.#wire &&
 			!this.#proven &&
 			sink.end.peek()?.tail === "settled" &&
@@ -3528,6 +3592,8 @@ export class Producer {
 		this.#unbound(entry, evicted);
 		this.#account.remove(entry);
 		hooks.chargeGroup(entry.group, undefined);
+		// Its last group gone, a released track may keep nothing to read.
+		this.#checkUnkept();
 	}
 
 	// Record live group `entry`, which the cache let go of, for the groups below it: the lowest one
@@ -3884,9 +3950,16 @@ export class Producer {
 		}
 	}
 
-	// Refuse a write once the track is closed, or at or past its declared end.
+	// Whether a group may still be written at `key`: while the track is open, or below where a
+	// release cut it while its history is served.
+	#takes(key: bigint): boolean {
+		if (this.#state.closed.peek() === undefined) return true;
+		return this.#servesHistory && this.#edge !== undefined && key < this.#edge;
+	}
+
+	// Refuse a write once the track is closed, but for its history, or at or past its declared end.
 	#writable(key: bigint): void {
-		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
+		if (!this.#takes(key)) throw new Error("track is closed");
 		const end = this.#state.end.peek()?.at;
 		if (end !== undefined && key >= finalKey(end)) {
 			throw new Error(`sequence ${key} is at or past the track's end ${end.group}/${end.frame}`);
@@ -4515,19 +4588,32 @@ export class Producer {
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) {
-			this.#close(undefined);
+			this.#close(undefined, true);
 			return;
 		}
 		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
-		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }));
+		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }), true);
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
 	// copy released because nobody wants it closes cleanly without one: a dead route, not finished
-	// content.
-	#close(abort: Error | undefined) {
+	// content. Only a producer `released`, not an abort, leaves its handlers serving its history.
+	#close(abort: Error | undefined, released = false) {
 		if (this.#state.closed.peek() !== undefined) return;
 		this.#broadcastClosed = undefined;
+		// Cut where its publisher left it: at its end, or past its newest group or its own drop above
+		// that, as `finish` would have ended it. Its history is served below that while its broadcast
+		// stays open and a handler does, as a relay's copy is never its own publisher.
+		const declared = this.#state.end.peek();
+		const next = this.#received;
+		this.#edge = declared ? finalKey(declared.at) : max(next, this.#ownDroppedEnd(next) ?? next);
+		const home = this.#home;
+		this.#servesHistory =
+			released && home !== undefined && home.peek() === undefined && !this.#copy && this.#fills.handled;
+		if (this.#servesHistory) {
+			this.#homeWatch = home?.changed(() => this.#endHistory());
+			this.#fills.cut(this.#edge);
+		}
 		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
 		// when released cleanly at a declared end, and an abort never did.
 		const finished = abort === undefined && this.#state.end.peek() !== undefined;
@@ -4566,12 +4652,19 @@ export class Producer {
 		// A group still buffered for a subscriber is left to it: the abort above already ended an
 		// unfinished one, a finished one stays readable, and a front that takes either continues it
 		// from another copy. Releasing it here would end that continuation at its next short close.
-		for (const sink of this.#sinks) {
-			// Only a sink this close ends records why: one already closed keeps its own end.
-			if (sink.closed.peek() === undefined) sink.aborted = hidden;
-			closeTrackState(sink, abort);
+		// One its history still serves is kept open, as one subscribing later is (see #addSink), until
+		// its read or that history ends, waking on this release (see `Subscriber.#groupChanged`). Any
+		// other ends as one subscribing later would on a release (see #readEnd), and with the abort
+		// itself otherwise: a front's copy capped below an abort's cut is still owed what it took.
+		if (this.#servesHistory) for (const sink of this.#sinks) this.#releaseOutcome(sink);
+		else {
+			for (const sink of this.#sinks) {
+				// Only a sink this close ends records why: one already closed keeps its own end.
+				if (sink.closed.peek() === undefined) sink.aborted = hidden;
+				closeTrackState(sink, released ? this.#readEnd(sink, abort) : abort);
+			}
+			this.#sinks.clear();
 		}
-		this.#sinks.clear();
 		for (const sink of [...this.#seats.keys()]) this.#unseat(sink);
 		this.#reportWanted();
 		// The former live edge becomes evictable too, its idle window restarted, so the close
@@ -4582,6 +4675,131 @@ export class Producer {
 			this.#account.demote(edge);
 		}
 		this.#evictExpired(true);
+		if (!this.#servesHistory) this.#endHistory();
+	}
+
+	// End the history a release left its fill handlers serving, or none: nothing more is filled, and
+	// the readers it kept open end, having read what they could below the cut. Mirrors the Rust
+	// `FillState::end_history`.
+	#endHistory(): void {
+		if (this.#fillsEnded.peek() !== undefined) return;
+		this.#servesHistory = false;
+		this.#homeWatch?.();
+		this.#homeWatch = undefined;
+		this.#fillsEnded.set(null);
+		const closed = this.#state.closed.peek();
+		for (const sink of this.#sinks) {
+			if (sink.closed.peek() === undefined) sink.aborted = this.#state.aborted;
+			closeTrackState(sink, this.#readEnd(sink, closed instanceof Error ? closed : undefined));
+		}
+		this.#sinks.clear();
+		for (const fn of this.#onHistoryEnd.splice(0)) fn();
+		this.#checkUnkept();
+	}
+
+	// Settle the outcome of `sink`, kept open by this released track's history for fills below the
+	// cut, as #endHistory will close it, so its reader's `closed` and skip cursor see the release at
+	// once, as a Rust reader sees a dropped track's outcome.
+	#releaseOutcome(sink: TrackState): void {
+		const closed = this.#state.closed.peek();
+		if (sink.outcome.peek() === undefined)
+			sink.outcome.set(this.#readEnd(sink, closed instanceof Error ? closed : undefined) ?? null);
+	}
+
+	// Tell whoever keeps this released track once it keeps nothing to read: no history served and
+	// no group held. Released, it never regains either.
+	#checkUnkept(): void {
+		if (this.#state.closed.peek() === undefined || this.#answers(undefined, false)) return;
+		for (const fn of this.#onUnkept.splice(0)) fn();
+	}
+
+	// Whether this released track answers `read` from what it kept. See `hooks.trackAnswers`.
+	#answers(read: KeptRead | undefined, handled: boolean): boolean {
+		const holds = (key: bigint) => {
+			const group = this.#cached.get(key)?.group;
+			return group !== undefined && !(group.closed.peek() instanceof Error);
+		};
+		const history = this.#servesHistory;
+		if (!history && ![...this.#cache].some(({ group }) => !(group.closed.peek() instanceof Error))) return false;
+		if (read === undefined) return true;
+		// Where a release cut it off, or, once it finished, its declared end.
+		const cut = this.#state.closed.peek() instanceof Error ? (this.#edge ?? 0n) : undefined;
+		const own = !this.#copy;
+		switch (read.kind) {
+			case "info":
+				return history || !handled;
+			case "fetch":
+				return (
+					(cut === undefined || read.key < cut) &&
+					(history || (own ? holds(read.key) : this.#restores(read.key)))
+				);
+			case "subscribe": {
+				const under = this.#edge !== undefined && below(read.ranges, this.#edge);
+				if (own) return under || (!handled && (history || this.#delivers(read.ranges, read.placed)));
+				return under && this.#holdsRead(read.ranges, read.placed);
+			}
+		}
+	}
+
+	// Whether this copy holds whole every group `ranges` read, or knows it was never produced: each
+	// range is empty, or starts at the group it was `placed` at, as a lite-07 Position names it, and
+	// ends, read up to the declared end. An unplaced time start may lie inside a group the copy no
+	// longer holds, which the skips past that group's start cannot rule out. Walks only the groups
+	// held and the runs given up, so a wide range costs no more than the cache holds. Mirrors the
+	// Rust `TrackState::holds_read`.
+	#holdsRead(ranges: readonly Range[], placed: ReadonlyMap<number, bigint> | undefined): boolean {
+		const declared = this.#state.end.peek();
+		const last = declared ? finalKey(declared.at) : undefined;
+		return ranges.every((range, index) => {
+			if (typeof range.start === "bigint" && range.end !== undefined && range.end < range.start) return true;
+			const start = placed?.get(index);
+			if (typeof range.start !== "bigint" || start === undefined || range.end === undefined) return false;
+			const end = last === undefined ? range.end : min(range.end, last - 1n);
+			for (let at = start; at <= end; ) {
+				// A group held whole spans every time up to its end, where the next begins.
+				if (this.#restores(at)) {
+					at = pastSpan(this, at);
+					continue;
+				}
+				const gone = this.#state.drops.goneAt(at);
+				if (!gone) return false;
+				at = gone.end;
+			}
+			return true;
+		});
+	}
+
+	// Whether `ranges` reach a group this copy holds: one starting at or past where a range starts, up
+	// to its end, or any for a range from the oldest group or the live edge. A time start not yet
+	// `placed` also reaches the group held just below it whose finished span reaches past it, the group
+	// containing that time; a placed start reads from its own group. Mirrors the Rust
+	// `TrackState::delivers`.
+	#delivers(ranges: readonly Range[], placed: ReadonlyMap<number, bigint> | undefined): boolean {
+		return ranges.some((range, index) => {
+			const at = placed?.get(index);
+			const from = at ?? (typeof range.start === "bigint" ? range.start : 0n);
+			if (range.end !== undefined && range.end < from) return false;
+			// A group finished whole spans every time up to its end, where the next begins.
+			if (at === undefined && wholeAround(this, from)) return true;
+			for (const [key, { group }] of this.#cached) {
+				if (key < from || (range.end !== undefined && key > range.end)) continue;
+				if (!(group.closed.peek() instanceof Error)) return true;
+			}
+			return false;
+		});
+	}
+
+	// How `sink`'s read ends once the track closed `error`, or cleanly: cleanly if it reads only below
+	// where the track was cut and is owed nothing there. Its own publisher's track owes nothing it
+	// lacks, while a relay's copy is owed every group it lacks whole. Mirrors the Rust
+	// `TrackState::read_end`.
+	#readEnd(sink: TrackState, error: Error | undefined): Error | undefined {
+		if (!error) return undefined;
+		const read = sink.update.peek();
+		const ranges = read?.ranges ?? [];
+		return below(ranges, this.#edge ?? 0n) && (!this.#copy || this.#holdsRead(ranges, read?.placed))
+			? undefined
+			: error;
 	}
 
 	// The lowest key in #cut still unresolved: no copy of it since restored every frame the track
@@ -4600,11 +4818,11 @@ export class Producer {
 	}
 
 	// Whether the cached copy of group `key` finished holding every frame the track promised of it:
-	// from frame 0, through the group's end or, written, through the declared end inside it. Mirrors
-	// the Rust `TrackState::restores`.
+	// from frame 0, none shed since, through the group's end or, written, through the declared end
+	// inside it. Mirrors the Rust `TrackState::restores`.
 	#restores(key: bigint): boolean {
 		const group = this.#cached.get(key)?.group;
-		if (!group || group.closed.peek() !== null || hooks.groupOffset(group) !== 0) return false;
+		if (!group || group.closed.peek() !== null || hooks.groupHeadless(group)) return false;
 		const at = this.#state.end.peek()?.at;
 		return at === undefined || at.group !== key || hooks.groupFrameCount(group) >= at.frame;
 	}
@@ -6325,10 +6543,16 @@ export class Subscriber {
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
 			const fetches = this.#wireFetch && own && fills.serving;
+			// Nothing at or past where a release cut the track is ever filled.
+			const cut = hooks.trackCut(producer)?.edge;
 			// A wire fetch on a received copy misses at once the holes in the history the copy reached
 			// that no subscription feeds; those one still feeds are awaited like the owed runs below.
 			const bounded = this.#wireFetch ? boundedMisses(producer, end) : undefined;
-			const edge = fetches ? end : max(min(end, this.#fillHorizon(producer)), bounded?.end ?? 0n);
+			const edge = fetches
+				? cut === undefined
+					? end
+					: min(end, cut)
+				: max(min(end, this.#fillHorizon(producer)), bounded?.end ?? 0n);
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -7050,6 +7274,26 @@ export class Subscriber {
 		return { kind: "done" };
 	}
 
+	// How a read of a released track whose history is still served ends, once no fill below where it
+	// was cut owes it a group: cleanly if it reads only below the cut, by its ranges or its local cap
+	// (see {@link withRange}), else as the cut ended the track. A fetch ends cleanly either way, so
+	// it finds its group `NotFound`, as the Rust fetch past the track's limit does. Undefined for any
+	// other track. Mirrors the Rust `Cursor::end_read`.
+	#cutEnd(): Recv | undefined {
+		const producer = this.#state.producer;
+		const cut = producer && hooks.trackCut(producer);
+		if (!cut) return undefined;
+		const end = this.#cursor.peek().end;
+		if (
+			cut.error === undefined ||
+			this.#fetch !== undefined ||
+			(end !== undefined && end <= cut.edge) ||
+			below(this.#state.update.peek()?.ranges ?? [], cut.edge)
+		)
+			return this.#done();
+		return { kind: "error", error: cut.error };
+	}
+
 	// Let go of the kept-out keys asked about, withdrawing the fills nobody else waits on, once what
 	// this reader reads moved: what is still owed is found and asked again once the read would
 	// otherwise end, and a window no longer bounded owes none. Mirrors the Rust
@@ -7693,12 +7937,26 @@ export class Subscriber {
 			const end = this.#state.end.peek()?.at;
 			if (end !== undefined) return end;
 
-			const closed = this.#state.closed.peek();
+			const closed = this.#released();
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) throw new Error("track closed before its end was known");
 
-			await Signal.race(this.#state.end, this.#state.closed);
+			const producer = this.#state.producer;
+			await Signal.race(
+				this.#state.end,
+				this.#state.closed,
+				...(producer ? [hooks.trackReleased(producer)] : []),
+			);
 		}
+	}
+
+	// How this read's track ended: as it closed, or, while a release keeps it open for the history
+	// below the cut, as that release left the track. Mirrors the Rust track outcome a reader sees.
+	#released(): Error | null | undefined {
+		const closed = this.#state.closed.peek();
+		if (closed !== undefined) return closed;
+		const producer = this.#state.producer;
+		return producer && hooks.trackCut(producer) ? hooks.trackReleased(producer).peek() : undefined;
 	}
 
 	/**
@@ -7785,11 +8043,18 @@ export class Subscriber {
 				this.#largestSeen = within;
 				return within;
 			}
-			if (this.#state.closed.peek() !== undefined || this.#state.largestEnded.peek()) {
+			if (this.#released() !== undefined || this.#state.largestEnded.peek()) {
 				this.#largestDone = true;
 				return undefined;
 			}
-			await Signal.race(this.#state.largest, this.#state.closed, this.#state.largestEnded, this.#cursor);
+			const producer = this.#state.producer;
+			await Signal.race(
+				this.#state.largest,
+				this.#state.closed,
+				this.#state.largestEnded,
+				this.#cursor,
+				...(producer ? [hooks.trackReleased(producer)] : []),
+			);
 		}
 	}
 
@@ -8115,6 +8380,8 @@ export class Subscriber {
 		}
 		if (waiting) return { kind: "idle" };
 		if (exhausted) return { kind: "done" };
+		const cut = this.#cutEnd();
+		if (cut) return cut;
 		if (!this.#complete() || this.#starting(groups)) return { kind: "idle" };
 		// An open track can still raise the cap. Keep the groups beyond it.
 		return this.#parked(groups) ? { kind: "boundary" } : this.#done();
@@ -8528,8 +8795,9 @@ export class Subscriber {
 						: []
 					: [stage.probe.group.closed.changed(fn), hooks.groupWrites(stage.probe.group).changed(fn)],
 			),
-			// A handler opening takes a miss nobody could ask before.
-			...(producer ? [fillsOf(producer).opened.changed(fn)] : []),
+			// A handler opening takes a miss nobody could ask before, and a release that keeps this read
+			// open for the history below its cut ends what it reads past that.
+			...(producer ? [fillsOf(producer).opened.changed(fn), hooks.trackReleased(producer).changed(fn)] : []),
 			// A frame past a time start a received copy waits on, or its group ending, places it with
 			// no change to the track. Mirrors the Rust `TrackState::watch_places`.
 			...(producer && receivedCopy(producer) && !this.#state.dropsAnchors.peek()
@@ -9375,6 +9643,8 @@ export class Subscriber {
 			this.#passEnd();
 			return { kind: "done" };
 		}
+		const cut = this.#cutEnd();
+		if (cut) return cut;
 		if (
 			!this.#parked(groups) &&
 			!this.#starting(groups, start) &&

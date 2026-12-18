@@ -5001,6 +5001,54 @@ fn a_closed_track_hands_out_nothing_past_a_held_group_its_join_never_placed() {
 	);
 }
 
+/// A held group whose only range is a live join fills never placed, on a track dropped
+/// unfinished rather than finished, ends the read as the drop did: the join is open-ended, so it
+/// reaches past where the drop cut the track (see `TrackState::read_end`), and never ends cleanly.
+#[test]
+#[cfg(feature = "async")]
+fn a_held_group_its_fills_never_placed_ends_the_read_with_a_drop() {
+	let producer = untimed_producer();
+	producer.received();
+	producer.anchored();
+	let mut ordered = producer
+		.subscribe(
+			Subscription::default()
+				.with_ranges([Range::from(Start::Oldest)])
+				.with_max(None),
+		)
+		.ordered();
+	for key in [0, 2, 4] {
+		let mut group = producer
+			.state
+			.write()
+			.ok()
+			.unwrap()
+			.insert_group_request(key, group::Bounds::default(), None)
+			.unwrap()
+			.unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::unscaled(key), &b"x"[..]))
+			.unwrap();
+		group.finish().unwrap();
+	}
+	producer.drop_groups(1..2);
+	assert_eq!(held_next(&mut ordered), Some(Ok(0)));
+	assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
+	let join = Range::from(Start::Live {
+		min: Some(Duration::from_secs(60)),
+		max: None,
+	});
+	ordered
+		.update(Subscription::default().with_ranges([join]).with_max(None))
+		.unwrap();
+	drop(producer);
+	assert!(matches!(ordered.next_item().now_or_never(), Some(Err(Error::Dropped))));
+	assert!(
+		!ordered.inner.record().delivered.contains(4),
+		"group 4 stays unread behind group 2"
+	);
+}
+
 /// A held group whose only range is a live join fills never placed, on a closed track,
 /// takes no group buffered past it: fetched groups set no live edge, so the join still names
 /// every key. The read ends as the track did, keeping the held group for a widening to read
@@ -11066,6 +11114,27 @@ fn session_close_is_not_completion_and_keeps_the_resume_position() {
 		Poll::Ready(Err(_))
 	));
 	assert_eq!(consumer.resume_position(), Some(Position { group: 1, frame: 2 }));
+}
+
+/// The frames a copy committed to the group it left open still count as how far it was
+/// written once an abort takes that group, so a front weighs a later copy that got further
+/// into the same group as progress.
+#[test]
+fn an_abort_keeps_how_far_the_open_group_was_written() {
+	let producer = track_producer("local", Info::timed());
+	let consumer = producer.consume();
+	producer.append_next().unwrap().finish().unwrap();
+	let mut group = producer.append_next().unwrap();
+	for payload in [b"a", b"b"] {
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(payload)))
+			.unwrap();
+	}
+	assert_eq!(consumer.written(), Some(Position { group: 1, frame: 2 }));
+	producer
+		.abort(Error::Stream(StreamError::Session(crate::SessionError::Cancel)))
+		.unwrap();
+	assert_eq!(consumer.written(), Some(Position { group: 1, frame: 2 }));
 }
 
 /// `closed` settles once the declared end is reached, not when it is declared, and an
@@ -17150,8 +17219,8 @@ fn each_track_owns_its_account() {
 	assert!(!Arc::ptr_eq(&a, &b), "each track owns its account");
 }
 
-/// A `Requests` handle doesn't keep the track open: its loop ends once the publisher lets
-/// go, though the cached groups it holds the track state for stay until it drops.
+/// A `Requests` handle doesn't keep a track outside any broadcast open: its loop ends once the
+/// publisher lets go, though the cached groups it holds the track state for stay until it drops.
 #[test]
 fn a_dynamic_holds_the_cache_but_not_the_track() {
 	let (mut producer, pool) = pooled_producer(1 << 40);

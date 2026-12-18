@@ -186,6 +186,11 @@ export class DropSet {
 		return this.#runs.walk(start, end);
 	}
 
+	/** The run of keys skipped or dropped for good holding `key`, which no budget takes back. */
+	goneAt(key: bigint): Run | undefined {
+		return this.#gone.at(key);
+	}
+
 	/** The run of keys given up holding `key`, whatever the reason, coalesced across reasons. */
 	keysAt(key: bigint): Run | undefined {
 		return this.#keys.at(key);

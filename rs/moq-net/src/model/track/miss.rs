@@ -2547,7 +2547,12 @@ impl TrackState {
 			return (None, awaited);
 		};
 		let fed = match &self.data.upstream.fed {
-			super::Fed::All if bound.fetch && self.fills_fetches() => return (bound.end.checked_sub(1), awaited),
+			// No group may exist at or past the edge a drop froze or the declared end, so the
+			// history owed stops there however far the read reaches.
+			super::Fed::All if bound.fetch && self.fills_fetches() => {
+				let end = self.limit_key().map_or(bound.end, |limit| bound.end.min(limit));
+				return (end.checked_sub(1), awaited);
+			}
 			super::Fed::All => return (None, awaited),
 			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
 			super::Fed::Groups(_) => return (None, awaited),

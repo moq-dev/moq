@@ -5061,6 +5061,11 @@ struct TrackIo {
 	/// The source whose copy serves the track, the copy, and the query holding it; plus the
 	/// subscription that query made.
 	copy: Option<(u64, track::Consumer, track::Resolving)>,
+	/// How far the copies of this track that failed were written (see
+	/// [`track::Consumer::written`]). A copy delivered only once it reaches past it: a source
+	/// keeps a failed track for later lookups while it holds a group, and any source can replay
+	/// what failed on a fresh channel, so asking again earns another try only with progress.
+	reached: Option<track::Position>,
 	held: Option<super::resume::Held>,
 	/// Whether the track had a reader as of the last demand edge.
 	wanted: bool,
@@ -6699,7 +6704,7 @@ impl FrontServe {
 							Err(Error::Stream(crate::StreamError::Cancel))
 						}
 					};
-					let delivered = copy.latest_key().is_some();
+					let delivered = copy.written() > io.reached;
 					return Poll::Ready(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				// The readers' budget as it stands, which their edits move. Only a payload
@@ -7254,6 +7259,7 @@ impl kio::Task for FrontServe {
 							query: None,
 							staged: None,
 							copy: None,
+							reached: None,
 							held: None,
 							wanted: false,
 							watch: None,
@@ -7345,11 +7351,12 @@ impl kio::Task for FrontServe {
 					let Some(asked) = io.query.take() else { continue };
 					let retry = asked.query.retry();
 					// An aborted copy with history still splices, so its readers drain that
-					// history before the outcome, as local readers do. One that delivered
-					// nothing is a refusal, which leaves a draining incumbent serving.
+					// history before the outcome, as local readers do. One reaching no further
+					// than the copies that already failed here, nothing at all on a fresh track,
+					// is a refusal, which leaves a draining incumbent serving.
 					let result = match result {
 						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(Err(err)) if asked.copy.latest_key().is_none() => Err(err),
+							Poll::Ready(Err(err)) if asked.copy.written() <= io.reached => Err(err),
 							_ => Ok(info),
 						},
 						Err(err) => Err(err),
@@ -7379,7 +7386,11 @@ impl kio::Task for FrontServe {
 				FrontStep::Ended(name, source, result, delivered) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
-					io.copy = None;
+					if let Some((_, copy, _)) = io.copy.take()
+						&& result.is_err()
+					{
+						io.reached = io.reached.max(copy.written());
+					}
 					io.held = None;
 					// A copy that failed may have failed with its route, which the table can
 					// already have replaced: the front takes that change first, so it fails over

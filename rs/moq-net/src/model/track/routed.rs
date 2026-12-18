@@ -34,6 +34,7 @@ impl RoutedState {
 			end: None,
 			resume: None,
 			retry,
+			edge: 0,
 		};
 	}
 

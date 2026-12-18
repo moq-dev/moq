@@ -2117,12 +2117,22 @@ impl Track {
 	/// hold. Takes the track lock: call with none held.
 	pub(super) fn reclaim(&self, share: u64) -> u64 {
 		let Some(state) = self.track() else {
-			return 0;
+			return self.kept(|mut state| state.reclaim(share)).unwrap_or(0);
 		};
 		let Ok(mut state) = state.write() else {
 			return 0;
 		};
 		state.reclaim(share)
+	}
+
+	/// Write an ended track its broadcast keeps for later lookups (see `TrackState::retained`),
+	/// whose groups pay the pool's pressure as an open track's do, rather than outlast every
+	/// budget until they expire.
+	pub(super) fn kept<R>(&self, f: impl FnOnce(kio::Mut<'_, TrackState>) -> R) -> Option<R> {
+		self.state
+			.as_ref()?
+			.write_any(|state| state.retained().then(|| f(state)))
+			.flatten()
 	}
 
 	/// Settle from [`Pool::sweep`], dating activity and expiring every idle candidate.
@@ -2146,6 +2156,10 @@ impl Track {
 		// Counts as a producer while it lives, which is why `track::Producer` gates
 		// its teardown on its own clone count rather than the state's.
 		let Some(state) = self.track() else {
+			// One kept for later lookups may still take fills, which pay their debt.
+			if settle_debt {
+				self.kept(|mut state| state.charge_debt());
+			}
 			// An ended track's channel is closed, but a stale consumer can still hold its
 			// groups: the sweep expires them in place, or they would never go.
 			if full

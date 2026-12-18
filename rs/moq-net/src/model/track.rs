@@ -135,6 +135,28 @@ pub(super) struct ExpiryScan {
 /// viewer.
 pub(crate) const IDLE_LINGER: Duration = Duration::from_secs(30);
 
+/// What a lookup reads of a track, which decides whether a track kept in its broadcast after
+/// its producer left answers it (see [`TrackWeak::answers`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Read<'a> {
+	/// A subscription with these ranges.
+	Subscribe(&'a Subscription),
+	/// One group.
+	Fetch(u64),
+	/// The track's info alone.
+	Info,
+}
+
+impl<'a> Read<'a> {
+	/// The subscription a subscribe registers.
+	pub(crate) fn subscription(self) -> Option<&'a Subscription> {
+		match self {
+			Self::Subscribe(subscription) => Some(subscription),
+			Self::Fetch(_) | Self::Info => None,
+		}
+	}
+}
+
 /// What a broadcast holds a track under: its name, and whether the entry is the metadata
 /// copy, each frame's header alone, kept apart from the payload copy so no payload reader
 /// is ever handed it.
@@ -537,6 +559,11 @@ enum Outcome {
 		/// Where production stopped when the open groups went; see
 		/// [`TrackState::resume_position`].
 		resume: Option<Position>,
+		/// One past every group the producer made or gave up, frozen as it dropped (see
+		/// [`TrackState::settled_edge`]): no group at or past it exists, while one below it
+		/// may still be filled. A read capped at or below it ends cleanly, and one reaching
+		/// past it ends with [`Error::Dropped`].
+		edge: u64,
 	},
 	/// Aborted, or refused before anyone published it.
 	Aborted {
@@ -551,6 +578,9 @@ enum Outcome {
 		/// so a relay refuses its own readers with the same interval rather than deriving one.
 		#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 		retry: Option<Duration>,
+		/// One past every group the track held or gave up when it aborted, as for
+		/// [`Self::Dropped`]: a read capped at or below it ends cleanly instead of with `err`.
+		edge: u64,
 	},
 }
 
@@ -636,6 +666,16 @@ impl Outcome {
 	fn cut_off(&self) -> Option<&Error> {
 		match self {
 			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(err),
+			_ => None,
+		}
+	}
+
+	/// Where a drop, or an abort before the declared end settled, cut the track off, and the
+	/// error a read reaching past it ends with.
+	fn cut(&self) -> Option<(u64, Error)> {
+		match self {
+			Self::Dropped { edge, .. } => Some((*edge, Error::Dropped)),
+			Self::Aborted { err, edge, .. } => self.cut_off().map(|_| (*edge, err.clone())),
 			_ => None,
 		}
 	}
@@ -836,6 +876,9 @@ pub(crate) struct CacheState {
 	// while read, found before the groups it left open went: `resume_position` never reports
 	// less, so a renewal refused or abandoned later still resumes there.
 	handoff: Option<Position>,
+	// How far this copy was written when a teardown took the groups it left open, with their
+	// committed frames: see [`TrackState::written`].
+	torn: Option<Position>,
 	// The renewal budget: a reader joining refills it to one renewal, and a renewal spends it.
 	// So a handler failing every time is asked again at most once per reader join, whatever
 	// the cache holds. Atomic so a join refills it under the read lock it already takes.

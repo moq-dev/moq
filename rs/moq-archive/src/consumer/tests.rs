@@ -215,6 +215,23 @@ fn not_found(result: moq_net::Result<Vec<String>>) {
 	);
 }
 
+/// Whether the archive serves no track `name`: with no handler, its lookup finds nothing.
+fn unserved(broadcast: &broadcast::Producer, name: &str) -> bool {
+	matches!(
+		broadcast.consume().track(name),
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+	)
+}
+
+/// The end of a read past a track that stopped without finishing: what it held, then the drop.
+async fn dropped(reader: &mut track::Ordered) {
+	let end = timeout(Duration::from_secs(10), reader.next_group())
+		.await
+		.expect("the read ends");
+	let end = end.map(|group| group.map(|group| group.start));
+	assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
+}
+
 /// Recorded through the real producer, served back with every group, frame, form, and
 /// property it had, byte for byte.
 #[tokio::test(start_paused = true)]
@@ -754,10 +771,7 @@ async fn a_growing_archive_is_followed() {
 	assert_eq!(sequence(&mut a).await, Some(1));
 	assert_eq!(next(&mut b).await.unwrap(), (51, expected(true, 51, 0..2)));
 
-	assert!(matches!(
-		broadcast.consume().track("c").unwrap().info().await,
-		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-	));
+	assert!(unserved(&broadcast, "c"));
 	archive.track("c", 0, false).await;
 	archive.object("c", 0, vec![frames(false, 0, 0..1)]).await;
 	sleep(2 * REFRESH).await;
@@ -969,13 +983,13 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
 
-	// A track that stopped without finishing replays every stored group, then ends cleanly just
-	// past the newest.
+	// A track that stopped without finishing replays every stored group, then reads as dropped
+	// just past the newest, while a read bounded below that ends cleanly.
 	let mut reader = subscribe(&broadcast, "dropped").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
-	assert!(next(&mut reader).await.is_none());
-	assert_eq!(reader.finished().await.unwrap(), Position::group(2));
+	dropped(&mut reader).await;
+	assert_eq!(read_range(&broadcast, "dropped", from(0).with_end(1)).await, [0, 1]);
 	assert_eq!(fetch(&broadcast, "dropped", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
@@ -987,6 +1001,37 @@ async fn a_completed_archive_ends_as_recorded() {
 	let mut reader = subscribe(&broadcast, "headless").await;
 	assert_eq!(reader.finished().await.unwrap(), Position::new(1, 4));
 	assert_eq!(fetch(&broadcast, "headless", 0).await.unwrap(), expected(true, 0, 0..1));
+}
+
+/// A completed archive's track that stopped without finishing stays listed while its replay
+/// serves it, so a late recorder re-exporting the broadcast still finds it.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_track_stays_listed() {
+	let archive = Archive::new();
+	for track in ["video", "dropped"] {
+		archive.track(track, 0, true).await;
+		archive.object(track, 0, vec![frames(true, 0, 0..1)]).await;
+	}
+	archive.end("video", End::Finish(At { group: 1, frame: 0 })).await;
+	archive.complete().await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut tracks = broadcast.consume().tracks().unwrap();
+	let mut listed = Vec::new();
+	loop {
+		match tracks.next().await.unwrap().unwrap() {
+			broadcast::TracksEvent::Added { name, .. } => listed.push(name.to_string()),
+			broadcast::TracksEvent::Synced => break,
+			_ => panic!("only additions before the listing syncs"),
+		}
+	}
+	listed.sort();
+	assert_eq!(listed, ["dropped", "video"]);
+	sleep(2 * REFRESH).await;
+	assert!(
+		tracks.next().now_or_never().is_none(),
+		"nothing leaves while replay serves it"
+	);
 }
 
 /// Markers written while the consumer follows end the tracks then.
@@ -1027,7 +1072,7 @@ async fn external_finish_opens_a_read_only_archive() {
 	for (seq, count) in [(0, 1), (1, 2)] {
 		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..count))));
 	}
-	assert!(next(&mut reader).await.is_none());
+	dropped(&mut reader).await;
 	assert_read_only(&mock);
 	sleep(2 * REFRESH).await;
 	assert!(mock.take().is_empty());
@@ -1065,12 +1110,12 @@ async fn external_finish_relists_after_an_in_flight_refresh() {
 	for seq in 1..=2 {
 		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..1))));
 	}
-	assert!(next(&mut reader).await.is_none());
+	dropped(&mut reader).await;
 	let mut late = subscribe(&broadcast, "video").await;
 	for seq in 0..=2 {
 		assert_eq!(next(&mut late).await, Some((seq, expected(false, seq, 0..1))));
 	}
-	assert!(next(&mut late).await.is_none());
+	dropped(&mut late).await;
 	assert_read_only(&mock);
 	sleep(21 * REFRESH).await;
 	assert!(mock.take().is_empty());
@@ -1915,13 +1960,7 @@ async fn a_track_without_its_info_is_skipped_until_it_returns() {
 	let mut video = subscribe(&broadcast, "video").await;
 	assert_eq!(sequence(&mut video).await, Some(0));
 	for track in ["early", "orphan"] {
-		assert!(
-			matches!(
-				broadcast.consume().track(track).unwrap().info().await,
-				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-			),
-			"{track}"
-		);
+		assert!(unserved(&broadcast, track), "{track}");
 	}
 
 	// Rechecked by GET alone; a track new to this refresh is confirmed by a listing.
@@ -2336,27 +2375,39 @@ async fn a_finished_replay_settles_past_a_dropped_newest_group() {
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
+	// The track that stopped without finishing reads as dropped past its newest stored group,
+	// whose head was pruned: a read bounded below that still ends cleanly.
 	for (track, end) in [
-		("finished", Position::group(4)),
-		("unfinished", Position::group(3)),
-		("offkey", Position::group(3)),
+		("finished", Some(Position::group(4))),
+		("unfinished", None),
+		("offkey", Some(Position::group(3))),
 	] {
 		let consumer = broadcast.consume().track(track).unwrap();
 		let subscription = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
 		let mut subscriber = consumer.subscribe(subscription).await.unwrap();
 		let mut arrived = Vec::new();
-		while let Some(group) = timeout(Duration::from_secs(10), subscriber.recv_group())
-			.await
-			.unwrap_or_else(|_| panic!("{track}: the arrivals end"))
-			.unwrap()
-		{
-			arrived.push(group.start);
-		}
+		let ended = loop {
+			match timeout(Duration::from_secs(10), subscriber.recv_group())
+				.await
+				.unwrap_or_else(|_| panic!("{track}: the arrivals end"))
+			{
+				Ok(Some(group)) => arrived.push(group.start),
+				Ok(None) => break Ok(()),
+				Err(err) => break Err(err),
+			}
+		};
 		assert_eq!(arrived, [0], "{track}: the history is filled");
+		assert_eq!(ended.is_ok(), end.is_some(), "{track}: {ended:?}");
 		let mut reader = subscribe(&broadcast, track).await;
 		assert_eq!(next(&mut reader).await, Some((0, expected(true, 0, 0..1))), "{track}");
-		assert!(next(&mut reader).await.is_none(), "{track}");
-		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
+		match end {
+			Some(end) => {
+				assert!(next(&mut reader).await.is_none(), "{track}");
+				assert_eq!(reader.finished().await.unwrap(), end, "{track}");
+			}
+			None => dropped(&mut reader).await,
+		}
+		assert_eq!(read_range(&broadcast, track, from(0).with_end(2)).await, [0], "{track}");
 		assert_eq!(
 			fetch(&broadcast, track, 0).await.unwrap(),
 			expected(true, 0, 0..1),
@@ -2688,7 +2739,7 @@ async fn rolling_retention_only_keeps_the_split_newest_group_from_an_old_object(
 	clock.advance(HOUR).unwrap();
 	not_found(fetch(&broadcast, "t", 0).await);
 	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0", "1/1"]);
-	assert_eq!(read_range(&broadcast, "t", from(0)).await, [1]);
+	assert_eq!(read_range(&broadcast, "t", from(0).with_end(1)).await, [1]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2774,7 +2825,7 @@ async fn rolling_retention_expires_the_head_during_a_time_seek() {
 	let key = layout::Start { group: 1000, frame: 1 }.name().unwrap();
 	let gate = mock.stall_gets(&key);
 	let mut run = Box::pin(consumer.run());
-	let mut read = std::pin::pin!(read_range(&broadcast, "t", from(1500)));
+	let mut read = std::pin::pin!(read_range(&broadcast, "t", from(1500).with_end(2000)));
 	assert!(futures::poll!(&mut read).is_pending());
 	assert!(futures::poll!(&mut run).is_pending());
 	assert!(mock.gets().last().unwrap().ends_with(&key));

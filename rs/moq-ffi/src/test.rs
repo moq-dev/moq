@@ -6102,28 +6102,64 @@ async fn closing_a_broadcast_ends_its_fill_handlers() {
 	closed.await.expect("the track stayed open");
 }
 
-/// A held fill handler keeps no track open: closing the producer unfinished ends the track for its
-/// readers, and `requested_fill` returns `None`, so a fill loop exits. A finished track lives on
-/// in its broadcast, whose close ends the handler (see above).
+/// A fill handler held when its track closes unfinished goes on serving the track's history, the
+/// groups below where it dropped: a reader past that edge ends `Dropped`, a fetch below it still
+/// reaches the handler, and the broadcast closing ends the fill loop with `None`.
 #[tokio::test(start_paused = true)]
-async fn a_held_fill_handler_keeps_no_track_open() {
+async fn a_held_fill_handler_serves_its_closed_track_until_the_broadcast_closes() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("filled".into(), Some(timed_info())).unwrap();
+	let track = broadcast
+		.publish_track("filled".into(), Some(unlimited_info()))
+		.unwrap();
 	let requests = track.requests().unwrap();
 	let reader = subscribe(&broadcast, "filled").await;
+	// Created through the handler, so the groups below it stay owed rather than skipped.
+	requests
+		.create_group(MoqFrame {
+			payload: b"live".to_vec(),
+			timestamp: us(10),
+		})
+		.unwrap()
+		.finish()
+		.unwrap();
+	track.close();
+	let err = ended(&reader, "filled").await;
+	assert!(matches!(err, MoqError::Dropped), "{err:?}");
+
+	let consumer = broadcast.consume().unwrap();
+	let fetch = tokio::spawn(async move { consumer.fetch_group("filled".into(), 5, None).await });
+	let fill = kio::clock::timeout(TIMEOUT, requests.requested_fill())
+		.await
+		.expect("the fill loop ended with its track")
+		.unwrap()
+		.expect("the requests ended");
+	assert_eq!(fill.start(), MoqPosition { group: 5, frame: 0 });
+	let group = fill.accept(5).unwrap();
+	group
+		.write_frame(MoqFrame {
+			payload: b"history".to_vec(),
+			timestamp: us(5),
+		})
+		.unwrap();
+	group.finish().unwrap();
+	let fetched = kio::clock::timeout(TIMEOUT, fetch)
+		.await
+		.expect("timed out waiting for the fetch")
+		.unwrap()
+		.unwrap();
+	let frame = fetched.read_frame().await.unwrap().expect("expected the fetched frame");
+	assert_eq!(frame.payload, b"history".to_vec());
+
 	let waiting = {
 		let requests = requests.clone();
 		tokio::spawn(async move { requests.requested_fill().await })
 	};
-	track.close();
+	broadcast.close().unwrap();
 	let loop_end = kio::clock::timeout(TIMEOUT, waiting)
 		.await
-		.expect("the fill loop outlived its track")
+		.expect("the fill loop outlived its broadcast")
 		.unwrap();
-	assert!(matches!(loop_end, Ok(None)), "the fill loop ends with its track");
-	let err = ended(&reader, "filled").await;
-	assert!(matches!(err, MoqError::Dropped), "{err:?}");
-	broadcast.close().unwrap();
+	assert!(matches!(loop_end, Ok(None)), "the fill loop ends with its broadcast");
 }
 
 /// A track handle released without a finish, as a garbage collector does, ends its track as

@@ -120,6 +120,13 @@ impl Slot {
 		self.copies().any(|copy| copy.is_settled() && !copy.back_cut())
 	}
 
+	/// Whether a copy holds the group whole, every frame from its first to its end still held,
+	/// as a read nothing can fill takes it.
+	pub(super) fn holds_whole(&self) -> bool {
+		self.copies()
+			.any(|copy| copy.finished_holding(group::Bounds::default()))
+	}
+
 	/// Every copy this slot holds, the live group first.
 	pub(super) fn copies(&self) -> impl Iterator<Item = &group::Handle> {
 		std::iter::once(&self.group).chain(self.head.as_deref())
