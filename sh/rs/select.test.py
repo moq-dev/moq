@@ -697,6 +697,11 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_shared_resume_regressions_select_net(self):
+        path = "vectors/resume-model/regressions.json"
+        self.assertRegex(path, dispatch_scope())
+        self.assertIn("moq-net", self.selected_crates(path))
+
     def test_shared_json_regressions_select_the_codec(self):
         for codec in ("snapshot", "window"):
             path = f"vectors/json/{codec}-regressions.json"
