@@ -61,7 +61,7 @@ Add a board hardware note to `doc/bin/cli.md` next to the capture build
 instructions: Raspberry Pi 5 has no video encoder and Jetson Orin Nano ships
 without NVENC; Pi 4, CM4, and Zero 2 W encode through kernel V4L2 M2M, while
 Jetson Orin NX and above require NVIDIA's userspace `libnvv4l2`/NVMM path
-(tracked in [v4l2-jetson-libnvv4l2](/quest/0.22.x/v4l2-jetson-libnvv4l2.md),
+(tracked in v4l2-jetson-libnvv4l2,
 since `/dev/v4l2-nvenc` is not reachable via raw kernel V4L2 ioctls). RK3588
 encodes through rkmpp in a vendor kernel, not V4L2, so it stays on the
 `moq-gst` route.
