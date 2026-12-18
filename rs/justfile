@@ -517,13 +517,29 @@ tsan suite="all":
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Needs `cargo install --locked
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
-# finishing in minutes is narrowed, never given a longer timeout.
-kani:
-    cargo kani -p kongest --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    cargo kani -p kuic --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    kani rs/moq-auth/verify/path.rs
-    cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    cargo kani -p kixel-net --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+# finishing in minutes is narrowed, never given a longer timeout. Pass a crate to prove only
+# it (Nightly runs one matrix job per crate); a new crate registers here and in suite-kani.yml.
+[positional-arguments]
+kani crate="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    crates=(kongest kuic moq-auth moq-net kixel-net)
+    target="${CARGO_TARGET_DIR:-target}/kani"
+    prove() {
+        case "$1" in
+            kongest) cargo kani -p kongest --target-dir "$target" ;;
+            kuic) cargo kani -p kuic --target-dir "$target" ;;
+            moq-auth) kani rs/moq-auth/verify/path.rs ;;
+            moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
+            kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
+            *) echo "unknown Kani crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
+        esac
+    }
+    if [ -n "${1:-}" ]; then
+        prove "$1"
+    else
+        for crate in "${crates[@]}"; do prove "$crate"; done
+    fi
 
 # Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:
