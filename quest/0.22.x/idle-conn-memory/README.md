@@ -26,9 +26,9 @@ allocation is filed under the leaf-most frame naming a layer:
 | Layer | KiB/conn | Largest sites | Owner |
 |---|---|---|---|
 | moq session tasks and state | 34.6 | `moq_relay::connection::Connection::start` future 7 KiB + task 3 KiB, `lite::session::Driver` 7 KiB, `lite::publisher::Shared` 1 KiB, bandwidth `Registry` 1.8 KiB | [session-futures](/quest/0.22.x/idle-conn-memory/session-futures.md) |
-| QUIC driver (`moq-tokio`) | 25.6 | `ConnectionInner` 10 KiB (holds kuic's `Connection`), the connection's event channel 12.6 KiB | [quic-state](/quest/0.22.x/idle-conn-memory/quic-state.md) |
-| QUIC connection (`kuic`, `kongest`) | 14.3 | sent-packet slot chunk 4.2 KiB, BBRv3 1.5 KiB, datagram schedule 1.4 KiB | [quic-state](/quest/0.22.x/idle-conn-memory/quic-state.md) |
-| TLS (rustls) | 13.5 | packet keys 5 KiB, handshake buffer 2.6 KiB, `TlsSession` 1.4 KiB | [quic-state](/quest/0.22.x/idle-conn-memory/quic-state.md) |
+| QUIC driver (`moq-tokio`) | 25.6 | `ConnectionInner` 10 KiB (holds kuic's `Connection`), the connection's event channel 12.6 KiB | `Connection` shrunk 1.6 KB inline by freeing the handshake spaces; the event channel has no owner yet; re-measure with the idle workload |
+| QUIC connection (`kuic`, `kongest`) | 14.3 | sent-packet slot chunk 4.2 KiB, BBRv3 1.5 KiB, datagram schedule 1.4 KiB | Slot chunks start at 4 slots ([moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)); re-measure with the idle workload |
+| TLS (rustls) | 13.5 | packet keys 5 KiB, handshake buffer 2.6 KiB, `TlsSession` 1.4 KiB | A confirmed server frees its rustls session ([moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)); re-measure with the idle workload |
 | Auth (`moq-net`, `moq-relay`, `moq-auth`) | 9.9 | one-entry `BTreeMap` leaves: `auth::State::links` 3.5 KiB, `Refresh::credentials` 3.1 KiB | [auth-state](/quest/0.22.x/idle-conn-memory/auth-state.md) |
 | WebTransport session (`moq-tokio`) | 6.6 | `web::Session` state and task 5.4 KiB | [session-futures](/quest/0.22.x/idle-conn-memory/session-futures.md) |
 
