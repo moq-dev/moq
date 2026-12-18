@@ -741,13 +741,17 @@ export interface EventTargetLike {
  * `addEventListener(type: string, listener)` overload, which inference picks as the last one. A string is
  * dropped, since only `onerror`'s legacy script-error form passes one.
  */
-export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
-	? Exclude<E, string>
-	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
-		? L extends (event: infer E) => unknown
-			? E
-			: never
-		: never;
+export type EventOf<T, K extends string> = T extends unknown
+	? K extends unknown
+		? (`on${K}` extends keyof T ? NonNullable<T[`on${K}`]> : unknown) extends (event: infer E) => unknown
+			? Exclude<E, string>
+			: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+				? L extends (event: infer E) => unknown
+					? E
+					: never
+				: never
+		: never
+	: never;
 
 // The animation frame API, present on browser and worker globals but not in Node or Bun's types.
 interface AnimationFrames {

@@ -1,7 +1,7 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, expectTypeOf, spyOn, test } from "bun:test";
 import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Computed, type Dispose, Effect, type GetPromise, Once, race, Signal } from "./index.ts";
+import { Computed, type Dispose, Effect, type EventOf, type GetPromise, Once, race, Signal } from "./index.ts";
 
 const NO_SUBSCRIPTION_WARNING = "Effect did not subscribe to any signals; it will never rerun.";
 
@@ -559,6 +559,20 @@ describe("Effect", () => {
 
 		parent.close();
 		expect(log.sort()).toEqual(["a", "b"]);
+	});
+
+	test("EventOf infers optional and required DOM handlers and falls back for unknown names", () => {
+		expectTypeOf<EventOf<HTMLCanvasElement, "touchstart">>().toEqualTypeOf<TouchEvent>();
+		expectTypeOf<EventOf<HTMLCanvasElement, "click">>().toEqualTypeOf<PointerEvent>();
+		expectTypeOf<EventOf<EventTarget, "pong">>().toEqualTypeOf<Event>();
+	});
+
+	test("EventOf keeps the possible events of union names and targets", () => {
+		expectTypeOf<EventOf<HTMLCanvasElement, "touchstart" | "mousedown">>().toEqualTypeOf<TouchEvent | MouseEvent>();
+		type Target<E> = EventTarget & { onping: ((event: E) => void) | null };
+		expectTypeOf<EventOf<Target<MouseEvent> | Target<KeyboardEvent>, "ping">>().toEqualTypeOf<
+			MouseEvent | KeyboardEvent
+		>();
 	});
 
 	test("event types the listener from the target's on<type> handler", async () => {
