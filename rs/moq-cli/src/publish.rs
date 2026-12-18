@@ -989,6 +989,7 @@ struct Identity {
 
 /// The input read so far, and the import's counters logged as they move.
 struct Reader<R> {
+	started: bool,
 	input: R,
 	buffer: bytes::BytesMut,
 	// Counters reported so far, so only the change is logged. A live feed is
@@ -1032,6 +1033,7 @@ async fn decode(
 		report,
 	};
 	let mut reader = Reader {
+		started: false,
 		input,
 		// An empty BytesMut grows to only 64 bytes and clearing it keeps that capacity.
 		// Stdin dispatches every read to a blocking thread, so those tiny reads can
@@ -1045,7 +1047,14 @@ async fn decode(
 	let result = loop {
 		let read = tokio::select! {
 			biased;
-			() = stop.cancelled() => break Ok(()),
+			() = stop.cancelled() => {
+				// Before the first byte there is no media to flush. An empty EOF would
+				// instead ask the decoder to validate a stream that never started.
+				if !reader.started {
+					return Ok(());
+				}
+				break Ok(());
+			}
 			read = identity.read(&mut reader) => read,
 		};
 		let republished = match read {
@@ -1083,6 +1092,7 @@ impl Identity {
 				if n == 0 {
 					return Ok(None); // EOF
 				}
+				reader.started = true;
 				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}
