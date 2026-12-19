@@ -3730,7 +3730,11 @@ impl WatchMedia {
 							None => None,
 						},
 					};
-					let next = self.resume_recovery.then_some(Step::Recover).unwrap_or(Step::Next);
+					let next = if self.resume_recovery {
+						Step::Recover
+					} else {
+						Step::Next
+					};
 					self.resume_recovery = false;
 					let Step::First(group) = std::mem::replace(&mut self.step, next) else {
 						unreachable!("reading the first frame");
@@ -4234,7 +4238,7 @@ impl Span {
 						budget: kio::coop::Budget::new(32),
 					};
 				}
-				Err(err) => return Poll::Ready(Err(err.into())),
+				Err(err) => return Poll::Ready(Err(err)),
 			}
 		}
 		let Self::Reading { ordered, budget } = self else {
