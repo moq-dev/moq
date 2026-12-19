@@ -188,10 +188,13 @@ impl TaskSet {
 				break;
 			}
 		}
-
-		match self.active.poll(waiter) {
-			Poll::Ready(()) if submissions_done => Poll::Ready(()),
-			_ => Poll::Pending,
+		// A submission wake only requires adopting the new child. Existing children
+		// run here only when their own set has a pending wake.
+		match self.active.is_woken().then(|| self.active.poll(waiter)) {
+			Some(Poll::Ready(())) if submissions_done => Poll::Ready(()),
+			Some(_) => Poll::Pending,
+			None if submissions_done && self.active.is_empty() => Poll::Ready(()),
+			None => Poll::Pending,
 		}
 	}
 
