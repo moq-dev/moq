@@ -43,8 +43,13 @@ if [[ $suite == relay || $suite == all ]]; then
     # TSan defers SIGUSR2 while the supervisor is parked in Rust's raw futex
     # wait, which only that signal would wake. Leave those two process tests
     # to normal nextest, keeping in-process handoff and shutdown under TSan.
+    # Relay loopback tests each start several runtimes and relays. Running four
+    # of them at once on the 4-vCPU Nightly runner oversubscribes TSan's worker
+    # and shadow-memory overhead, making healthy tests miss their own deadlines.
+    # Keep the tests and their deadlines unchanged while giving each process the
+    # whole constrained runner.
     "${nextest[@]}" "${common[@]}" -p moq-relay --features test-support \
-        --lib --test integration --test drills \
+        --lib --test integration --test drills --test-threads 1 \
         -E 'not ((binary(=integration) & test(/(^|[:_])uring([:_]|$)/))
             | test(/^uring::tests::worker::/)
             | test(=handoff::a_relay_no_successor_takes_over_from_drains)
