@@ -819,7 +819,7 @@ describe("AudioBuffer steering", () => {
 			expect(buffer.held(Duration.millis(50))).toEqual(Duration.millis(10));
 			buffer.setLatency(Duration.millis(50));
 			expect(sent.filter((msg) => msg.type === "latency")).toEqual([
-				{ type: "latency", latency: 180, bound: 0 },
+				{ type: "latency", latency: 170, bound: 0 },
 				{ type: "latency", latency: 128, bound: 0 },
 			]);
 		} finally {

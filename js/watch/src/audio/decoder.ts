@@ -166,6 +166,8 @@ type Attempt = {
 	playhead?: number;
 	resample?: { rate: number; channels: number; converter: Browser.Resampler };
 	frame?: Duration;
+	lastTimestamp?: number;
+	step?: number;
 
 	config: DecoderConfig;
 	failure: Signal<Error | undefined>;
@@ -454,11 +456,17 @@ export class Decoder {
 		const join = budget.maxDelay;
 		const floor = join.saturatingSub(delay).isZero() ? Duration.ZERO : join;
 		const readMax = holeWait(held, bound(budget)).max(floor);
-		const max = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
-		this.#delay.set({ min: join, max });
+		// Keep the wider observer subscription separate from the playback deadline. The consumer
+		// must not retain an open group for the estimator's two-second observation window.
+		const observeMax = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
+		// Warmup is part of a cold join only. Once a rendition is running, changing the
+		// target must not make every later hole wait through the codec's startup span.
+		const phase = effect.get(this.#phase);
+		const startup = phase.kind === "stopped" ? lead : Duration.ZERO;
+		this.#delay.set({ min: join, max: readMax });
 		this.#subscribeMinDelay.set(join.add(lead));
-		this.#subscribeMaxDelay.set(max.add(lead));
-		this.#readMaxDelay.set(readMax.add(lead));
+		this.#subscribeMaxDelay.set(observeMax.add(lead));
+		this.#readMaxDelay.set(readMax.add(startup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
@@ -966,13 +974,20 @@ export class Decoder {
 			await decoder.flush();
 			if (effect.abort.aborted) return false;
 		}
-		if (this.#onRead(attempt, read)) this.#reprime(attempt, decoder, config, order);
+		let reset = this.#onRead(attempt, read);
+		if (read.kind === "frame" && attempt.lastTimestamp !== undefined && attempt.step !== undefined) {
+			const delta = read.frame.timestamp.asMicros() - attempt.lastTimestamp;
+			if (delta > attempt.step + ADJACENT.asMicros()) reset = true;
+		}
+		if (reset) this.#reprime(attempt, decoder, config, order);
 		return true;
 	}
 
 	// A reset discards queued codec output, so release its accounting without clearing retained PCM.
 	#reprime(attempt: Attempt, decoder: AudioDecoder, config: AudioDecoderConfig, order: Order<FrameRead>): void {
 		decoder.reset();
+		attempt.lastTimestamp = undefined;
+		attempt.step = undefined;
 		attempt.resample = undefined;
 		if (attempt.active.peek()) this.#ring.peek()?.dropped();
 		decoder.configure(config);
@@ -990,6 +1005,26 @@ export class Decoder {
 		const { effect, terminal } = attempt;
 		const ring = await this.#ready(effect);
 		if (!ring) return false;
+
+		// A suspended context has no advancing playhead. Pause decode until it runs again so
+		// decoded ranges cannot grow without bound while the worklet is unable to consume them.
+		const context = this.#out.context.peek();
+		if (context) {
+			while (context.state !== "running") {
+				await effect.race([
+					new Promise<void>((resolve) => {
+						const wake = () => {
+							context.removeEventListener("statechange", wake);
+							effect.abort.removeEventListener("abort", wake);
+							resolve();
+						};
+						context.addEventListener("statechange", wake, { once: true });
+						effect.abort.addEventListener("abort", wake, { once: true });
+					}),
+				]);
+				if (effect.abort.aborted) return false;
+			}
+		}
 
 		// A deep target keeps the outgoing tail encoded. Let it reach the cut before
 		// submitting the replacement, but never wait for media that hasn't arrived.
@@ -1010,8 +1045,9 @@ export class Decoder {
 		// the target above the decoded floor, until enough media is queued behind it. A no-op for live
 		// playback whose whole target fits the floor.
 		if (attempt.active.peek()) await ring.wait(frame.timestamp.asMicros(), effect.abort);
-		else if (decoder.decodeQueueSize > 0) {
-			// Warm behind at most one queued packet without borrowing the playing decoder's credits.
+		if (decoder.decodeQueueSize > 0) {
+			// Do not submit another packet while WebCodecs still has output queued. This applies
+			// to both startup backlog and a running stream.
 			await new Promise<void>((resolve) => {
 				const done = () => {
 					decoder.removeEventListener("dequeue", done);
@@ -1038,6 +1074,13 @@ export class Decoder {
 				timestamp: frame.timestamp.asMicros(),
 			}),
 		);
+		// Opus packet durations are carried in the payload. The timestamp cadence below is
+		// the continuity signal, so a packet with no duration remains safe.
+		if (attempt.lastTimestamp !== undefined) {
+			const delta = frame.timestamp.asMicros() - attempt.lastTimestamp;
+			if (delta > 0) attempt.step = delta;
+		}
+		attempt.lastTimestamp = frame.timestamp.asMicros();
 		// WebCodecs can still be holding every sample when the window drains.
 		// Probing across a mute then could overwrite unplayed audio in the ring.
 		if (attempt.refill?.priming && terminal.playable(frame.timestamp, duration)) attempt.refill.priming = false;
@@ -1218,9 +1261,18 @@ export class Decoder {
 	// Trim the output and write it to the ring, returning where the PCM written ends.
 	// Microseconds, as the ring takes them.
 	#place(sample: AudioData, attempt: Attempt): number | undefined {
-		const { timestamp, frameOffset, frames } = attempt.terminal.span(sample);
+		let { timestamp, frameOffset, frames } = attempt.terminal.span(sample);
 		const ring = this.#ring.peek();
 		if (!frames || !ring) return;
+		// Codec preroll may briefly place a sample before media time zero. Clip it before
+		// constructing a Duration, whose invariant is non-negative and finite.
+		if (timestamp < 0) {
+			const trim = Math.min(frames, Math.ceil((-timestamp * sample.sampleRate) / 1_000_000));
+			frameOffset += trim;
+			frames -= trim;
+			timestamp += (trim * 1_000_000) / sample.sampleRate;
+		}
+		if (!Number.isFinite(timestamp) || frames <= 0 || frameOffset < 0) return;
 
 		// A joining decoder can see history behind the playing ring. Use it only to
 		// prime the codec, never to truncate audio that's still due.
@@ -1230,6 +1282,7 @@ export class Decoder {
 		// Firefox's Opus decoder sometimes outputs more channels than requested
 		// (e.g. 6 for stereo). Only the advertised planes carry source audio.
 		const channels = Math.min(sample.numberOfChannels, attempt.config.numberOfChannels);
+		if (channels <= 0) return;
 		const channelData: Float32Array[] = [];
 		for (let channel = 0; channel < channels; channel++) {
 			if (frameOffset === 0) {
