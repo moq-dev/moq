@@ -1224,6 +1224,11 @@ class Reader implements ResumeSource {
 		return widest(this.#ranges());
 	}
 
+	/** The current widest max age, used to rejudge the logical record's stale reports. */
+	budget(): number {
+		return this.#budget();
+	}
+
 	/** Whether the reader's window names `key`; see {@link #window}. */
 	#inWindow(key: bigint): boolean {
 		return this.#window().contains(key);

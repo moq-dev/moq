@@ -5154,6 +5154,9 @@ export class Subscriber {
 	// hands out. A debt fold raising #floor is no sign of it. Mirrors the Rust `Logical::dropping`.
 	#resumeDropping = false;
 	#reported = new Runs<Run>(() => true);
+	// Stale reports a resumed logical reader has not returned yet, with the max age that judged
+	// them. A wider logical budget reopens these reports without tracking state on each copy.
+	#withdrawable = new Runs<DropRun>(() => true);
 	// Everything below was settled for good and folded out of #reported: handed out, told, or
 	// passed, so nothing there is reported again. Mirrors the Rust `Record::floor`, which folds
 	// under pool pressure; a key-order read folds at where it is instead (see #fold).
@@ -8564,6 +8567,9 @@ export class Subscriber {
 		const [gap] = runGaps(this.#reported.overlapping(start, to), start, to);
 		if (!gap) return undefined;
 		this.#reported.set(gap.start, gap.end, { start: gap.start, end: gap.end });
+		if (this.#resume && hole.maxAge !== undefined) {
+			this.#withdrawable.set(gap.start, gap.end, { start: gap.start, end: gap.end, reason: hole.reason, maxAge: hole.maxAge });
+		}
 		const dropped: Recv & { kind: "drop" } = { kind: "drop", ...gap, reason: hole.reason, maxAge: hole.maxAge };
 		if (hole.failed) dropped.failed = true;
 		if (hole.refusal) dropped.refusal = hole.refusal;
@@ -8575,6 +8581,7 @@ export class Subscriber {
 	// one reports what its routes' copies gave up.
 	#tryDrop(drain = false): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
+			this.#rejudgeResumed();
 			this.#resumeDropping = true;
 			for (;;) {
 				// What any copy declared skipped, one the front served before too, goes first: a skip
@@ -9309,7 +9316,29 @@ export class Subscriber {
 	// Record `[start, end)` as settled: handed out, or told as a gap.
 	#settled(start: bigint, end: bigint): void {
 		start = max(start, this.#floor);
-		if (start < end) this.#reported.set(start, end, { start, end });
+		if (start < end) {
+			this.#withdrawable.clear([{ start, end }]);
+			this.#reported.set(start, end, { start, end });
+		}
+	}
+
+	// Reopen stale reports in the logical record after its resumed budget widens. Returned gaps
+	// were removed from `#withdrawable` by `#settled`, so they remain excluded across switches.
+	#rejudgeResumed(): void {
+		const resume = this.#resume;
+		if (!resume) return;
+		const budget = resume.budget();
+		const reopened = this.#withdrawable.all.filter((run) => run.maxAge !== undefined && budget > run.maxAge);
+		if (reopened.length === 0) return;
+		this.#withdrawable.clear(reopened);
+		for (const run of reopened) this.#reported.set(run.start, run.end);
+		let pending = [...this.#pending];
+		for (const run of reopened) {
+			pending = pending.flatMap((drop) =>
+				drop.maxAge === undefined ? [drop] : removeRun([drop], run.start, run.end),
+			);
+		}
+		this.#pending = new Queue(pending);
 	}
 
 	// Fold the record below `at`, where a key-order read is, into the floor, held below every run
@@ -9355,6 +9384,7 @@ export class Subscriber {
 		}
 		if (at <= this.#floor) return;
 		this.#floor = at;
+		this.#withdrawable.clear([{ start: 0n, end: at }]);
 		this.#reported.set(0n, at);
 		this.#retireRefused(0n, at);
 	}

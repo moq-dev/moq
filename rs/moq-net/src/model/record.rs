@@ -38,6 +38,9 @@ pub(crate) struct Record {
 	pub(super) pending: RangeMap<u64, Pending>,
 	/// Every key already reported, with how.
 	pub(super) reported: RangeMap<u64, Report>,
+	/// The judged max age for each withdrawable stale report. Kept beside `reported` so a
+	/// logical front record can rejudge its own reports after a budget widening.
+	withdrawable: RangeMap<u64, std::time::Duration>,
 	/// Everything below was settled for good and folded away, under pool pressure or past
 	/// [`FOLD_RUNS`]: handed out, or reported final, so none is handed out or reported again.
 	floor: u64,
@@ -100,6 +103,9 @@ impl Record {
 			false => Report::Final,
 		};
 		self.reported.insert(gap.clone(), report);
+		if let Some(max_age) = hole.stale_budget().filter(|_| withdrawable) {
+			self.withdrawable.insert(gap.clone(), max_age);
+		}
 		Some(gap)
 	}
 
@@ -151,6 +157,7 @@ impl Record {
 	pub fn tell(&mut self, range: Range<u64>, report: Report) {
 		let range = range.start.max(self.floor)..range.end;
 		if !range.is_empty() {
+			self.withdrawable.remove(range.clone());
 			self.reported.insert(range, report);
 		}
 	}
@@ -168,6 +175,37 @@ impl Record {
 	/// where delivery starts, which a later widening may still serve or report.
 	pub fn untell(&mut self, range: Range<u64>) {
 		if !range.is_empty() {
+			self.withdrawable.remove(range.clone());
+			self.reported.remove(range);
+		}
+	}
+
+	/// Reopen stale reports whose judged max age is narrower than the current budget. Final
+	/// reports, including returned gaps, stay told.
+	pub(super) fn rejudge(&mut self, budget: &super::subscription::Budget) {
+		let pending: Vec<_> = self
+			.pending
+			.iter()
+			.filter(|(range, pending)| {
+				!pending.received
+					&& pending
+						.hole
+						.stale_budget()
+						.is_some_and(|judged| budget.at(range.start) > judged)
+			})
+			.map(|(range, _)| range.clone())
+			.collect();
+		for range in pending {
+			self.pending.remove(range);
+		}
+		let reopened: Vec<_> = self
+			.withdrawable
+			.iter()
+			.filter(|(range, judged)| budget.at(range.start) > **judged)
+			.map(|(range, _)| range.clone())
+			.collect();
+		for range in reopened {
+			self.withdrawable.remove(range.clone());
 			self.reported.remove(range);
 		}
 	}
@@ -485,6 +523,7 @@ impl Record {
 			.collect();
 		for run in &forgot {
 			self.delivered.remove(run.clone());
+			self.withdrawable.remove(run.clone());
 			self.reported.remove(run.clone());
 		}
 		forgot
@@ -658,6 +697,7 @@ impl Record {
 		self.skipped.forget(0..floor);
 		self.written_off.remove(0..floor);
 		self.pending.remove(0..floor);
+		self.withdrawable.remove(0..floor);
 		self.reported.remove(0..floor);
 	}
 
@@ -666,6 +706,7 @@ impl Record {
 		self.delivered.insert_run(stretch.clone());
 		self.skipped.forget(stretch.clone());
 		self.written_off.remove(stretch.clone());
+		self.withdrawable.remove(stretch.clone());
 		self.reported.insert(stretch, Report::Final);
 	}
 

@@ -2055,6 +2055,7 @@ impl Subscriber {
 			// going out over what another's already settled.
 			Inner::Resume(resume, logical) => loop {
 				logical.dropping = true;
+				resume.rejudge(&mut logical.record);
 				// What any copy declared skipped, one the front served before too, goes first: a
 				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
 				// as the serving copy giving up a gap it never received, goes out over none of it.

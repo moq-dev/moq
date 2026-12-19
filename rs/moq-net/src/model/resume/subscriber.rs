@@ -21,6 +21,11 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	/// Rejudge the logical record's withdrawable stale reports against the current front budget.
+	pub(in super::super) fn rejudge(&mut self, record: &mut Record) {
+		record.rejudge(&self.reader().budget());
+	}
+
 	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
 		let mut reader = self.reader();
 		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
@@ -660,7 +665,10 @@ impl Subscriber {
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().poll_drop(record, key_order, probe, waiter)
+		let mut reader = self.reader();
+		let budget = reader.budget();
+		record.rejudge(&budget);
+		reader.poll_drop(record, key_order, probe, waiter)
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
