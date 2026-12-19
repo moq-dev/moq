@@ -21639,10 +21639,6 @@ rec {
             packageId = "kodecs-srt";
           }
           {
-            name = "kongest";
-            packageId = "kongest";
-          }
-          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21676,6 +21672,11 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
           }
@@ -21688,7 +21689,10 @@ rec {
             packageId = "workspace-hack";
           }
         ];
-
+        features = {
+          "_fuzz" = [ "moq-mux/_fuzz" ];
+        };
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-stats" = rec {
         crateName = "moq-stats";

@@ -207,15 +207,6 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
 }
 
-/// Record `socket`'s cumulative wire bytes on `wire`, from each statistics report until its
-/// connection ends.
-///
-/// The task holds only the report stream, which ends with the connection, so it outlives
-/// neither the socket nor the wait for the last report.
-fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(record(reports(socket.statistics()), wire))
-}
-
 /// Each report a connection's statistics take, ending with the connection's final one.
 fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = SocketStatistics> + Unpin {
 	Box::pin(futures::stream::unfold(statistics, |mut statistics| async move {
@@ -226,13 +217,10 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 	}))
 }
 
-/// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
-/// connection's last report, so an embedder that drops its stats guard once this returns
-/// has every report counted.
-async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
-	let result = serve.await;
-	// The task only copies counters, so it ends with the connection and cannot fail.
-	let _ = tracking.await;
+/// Run `serve`, which owns the socket and drops it, beside recording the socket's cumulative
+/// wire bytes from its `statistics` on `wire`, and return once both end.
+async fn settled<T>(statistics: watch::Receiver<SocketStatistics>, wire: Wire, serve: impl Future<Output = T>) -> T {
+	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire)).await;
 	result
 }
 
@@ -701,8 +689,7 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 	let path = import.broadcast.as_str();
 	let selection = import.selection()?;
 	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
-	let tracking = track(&socket, import.wire);
-	settled(tracking, async move {
+	settled(socket.statistics(), import.wire, async move {
 		while let Some((sent, bytes)) = socket.recv().await {
 			// Only semantic ingest anchors on the SRT send time. Passthrough follows PCR.
 			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
@@ -721,9 +708,14 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
 pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
 	let latency = socket.settings().send_tsbpd_latency;
-	let tracking = track(&socket, export.wire.clone());
+	let statistics = socket.statistics();
 	let (sender, closed) = socket.into_egress();
-	settled(tracking, forward(export, latency, sender, closed)).await
+	settled(
+		statistics,
+		export.wire.clone(),
+		forward(export, latency, sender, closed),
+	)
+	.await
 }
 
 async fn forward(
@@ -794,7 +786,7 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 
 /// A routed listener requires a resource and defaults to publish. Only a single-broadcast
 /// listener supplies a fallback path and direction.
-fn parse_stream_id(
+pub(crate) fn parse_stream_id(
 	stream_id: Option<&str>,
 	default: Option<(&str, ConnectionMode)>,
 ) -> Option<(String, ConnectionMode)> {
