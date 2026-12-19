@@ -1115,7 +1115,7 @@ impl Identity {
 					return Ok(None); // EOF
 				}
 				reader.started = true;
-				if let Some(republished) = feed(&mut decoder, pending, &reader.buffer)? {
+				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}
 
