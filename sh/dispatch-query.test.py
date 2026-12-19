@@ -391,14 +391,13 @@ class QueryTests(unittest.TestCase):
 
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
-            ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
-            ("demo/python/python.sh", {"carla check", "voice check"}),
-            ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
+            ("py/moq-rs/moq/__init__.py", {"carla check"}),
+            ("demo/python/python.sh", {"carla check"}),
             ("py/moq-ffi/README.md", set()),
         ):
             with self.subTest(path=path):
                 self.change(path)
-                self.assertEqual({call for call in self.run_ci() if call in ("carla check", "voice check")}, checked)
+                self.assertEqual({call for call in self.run_ci() if call in ("carla check",)}, checked)
                 (self.repo / path).unlink()
 
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):

@@ -215,11 +215,6 @@ relay action="default" *args:
 
 [no-cd]
 [positional-arguments]
-voice action="default" *args:
-    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo voice-"$action" "$@"
-
-[no-cd]
-[positional-arguments]
 web action="default" *args:
     action="$1"; shift; just --justfile {{ quote(justfile()) }} demo web-"$action" "$@"
 

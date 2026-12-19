@@ -235,9 +235,6 @@ module bench '^bench/' \
 # in-tree moq wrapper, so its changes run them too.
 module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
-# The self-hosted Voice AI demo worker and launchers.
-module voice '^(demo/python/|demo/justfile$|demo/voice/|py/moq-rs/)' \
-    tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
 # API changes compile it while other rs/ changes skip it.
