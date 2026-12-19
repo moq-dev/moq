@@ -7843,6 +7843,11 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
+		hooks.filled = (subscriber, key) => {
+			const producer = subscriber.#state.producer;
+			return producer !== undefined && filledAt(producer, key);
+		};
+		hooks.staleDrop = (subscriber, key) => subscriber.#state.drops.at(key)?.maxAge;
 		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
 			const held = drops.at(key);

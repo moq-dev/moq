@@ -42,4 +42,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes
-- [Recover group provenance across route switches](/quest/0.22.0/recover-group-provenance.md) - per-group delivery provenance on relay copies

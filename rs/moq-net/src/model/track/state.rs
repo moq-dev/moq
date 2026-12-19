@@ -5130,6 +5130,7 @@ impl TrackState {
 		match self.data.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
+				slot.filled = true;
 				// Joins the slot's standing: demoted already unless it is the live edge.
 				match protected {
 					true => group.handle().cache_promote(),

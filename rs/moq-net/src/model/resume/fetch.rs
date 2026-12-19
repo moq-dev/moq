@@ -201,7 +201,6 @@ impl kio::Task for Fetching {
 						judged: false,
 						priority: self.options.options.priority,
 						attempts: None,
-						excusing: false,
 						live: Arc::default(),
 						stale_under: None,
 					})))

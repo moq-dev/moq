@@ -8986,6 +8986,97 @@ test("a fetched group's stale reset stands", async () => {
 	a.close();
 });
 
+test("a fetched replacement from a non-OLD failure stands on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	hooks.judgeUnder(tb.producer, 0);
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Cancel));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const fill = defined(await requests.requestedFill());
+	const replacement = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
+		replacement.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fill.close();
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	hooks.abortGroup(replacement, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+	requests.close();
+});
+
+test("a live replacement from another route asks on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	front.serve(a.consume());
+	const sub = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ start: 0n, end: 1n }] }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	hooks.judgeUnder(tb.producer, 0);
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const replacement = tb.write(0n, 2, false);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	tb.write(1n);
+	hooks.abortGroup(replacement, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	const fill = defined(await requests.requestedFill());
+	const fetched = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1", "0.2"].slice(fill.frameStart(0n)))
+		fetched.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fetched.finish();
+	fill.close();
+	expect(dec.decode((await rest)?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
+	requests.close();
+});
+
 for (const fetched of [false, true]) {
 	test(`a verdict ends a ${fetched ? "fetched" : "read"} group once, never asking its own route again`, async () => {
 		const front = new Front();

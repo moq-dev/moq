@@ -1,193 +1,238 @@
 ---------------------------- MODULE StaleRecover ----------------------------
 (***************************************************************************)
-(* One group a relay reader reads from a copy whose upstream subscription  *)
-(* resets the group's stream, or drops the group, as too old (`OLD`), as   *)
-(* Recover (rs/moq-net/src/model/resume/recover.rs) and the               *)
-(* lite-07 subscriber that records the verdict                             *)
-(* (rs/moq-net/src/lite/subscriber.rs) run it.                             *)
-(*                                                                         *)
-(* The copy's subscription asks the upstream publisher for the group under *)
-(* a budget, how long a superseded group stays worth sending, which the    *)
-(* relay's demand may retune at any time: the publisher may still judge    *)
-(* under any budget asked so far, since an update may be in flight. Once a *)
-(* newer group supersedes it, the group ages, and the publisher may reset  *)
-(* the copy's stream once it is older than a budget asked. The subscriber  *)
-(* records the verdict under a budget (`Recorded`). A reader with its own  *)
-(* budget joins before or after the reset; a bounded reader, such as a     *)
-(* lite-07 fetch, reads no group past this one, so it never goes stale.    *)
-(* Once the copy's group fails, the relay either lets the verdict end the  *)
-(* read or asks the route for the group under the reader's own terms      *)
-(* (`Rule`). The reader's own budget may also end the read at any time.    *)
-(*                                                                         *)
-(* Scope: one group, one route, and a publisher that holds                 *)
-(* the group for every request. Ages are whole ticks.                      *)
+(* A reader recovers one group across two relay copies. The original        *)
+(* single-route reset, request, and credit-loss actions remain in the       *)
+(* model. The second route adds the delivery provenance that Recover uses   *)
+(* when it adopts a replacement.                                            *)
+(*                                                                           *)
+(* Resets record the narrowest budget asked by a copy. OLD drops carry the  *)
+(* Max Age that produced them. A fill is requested under the reader budget, *)
+(* but its provenance is kept separately from live subscription delivery.    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
-    Budgets,        \* the budgets the copy's subscription may ask
-    ReaderBudgets,  \* the reader's own budget; Inf for a bounded reader
-    MaxAge,         \* ticks the group ages once superseded
-    MaxRetunes,     \* how often the relay's demand retunes the copy's budget
-    Rule,           \* the relay on a failed copy: "stand", "ask", or "wider" (the code)
-    Recorded        \* the budget a verdict is recorded under: "narrowest" (the code) or "current"
+    Budgets,
+    ReaderBudgets,
+    MaxAge,
+    MaxRetunes,
+    Rule,
+    Recorded,
+    Provenance
 
-\* Past every age, so a bounded reader's group never goes stale.
+Routes == {0, 1}
 Inf == MaxAge + 1
-
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 
 VARIABLES
-    asked,     \* every budget the copy's subscription asked so far
-    cur,       \* the budget it asks now
-    retunes,   \* retunes so far
-    superseded, \* a newer group started upstream
-    age,       \* ticks since then
-    copy,      \* the copy's group: "arriving", "whole", or "stale"
-    judged,    \* the budget the publisher judged a stale copy under
-    recorded,  \* the budget the subscriber recorded the verdict under
-    rb,        \* the reader's budget
-    retry,      \* complete frames and requests on this route
-    rd         \* the reader: "idle", "reading", "asked", "done", or "old"
+    asked, cur, retunes, superseded, age, copy, recorded, staleMax,
+    reason, delivered, fillBudget, serving, cause, judged, rb, retry, requests, rd
 
-vars == <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry, rd>>
+vars == <<asked, cur, retunes, superseded, age, copy, recorded, staleMax,
+           reason, delivered, fillBudget, serving, cause, judged, rb, retry,
+           requests, rd>>
 
-\* Whether a request under budget `b` would be answered too old now.
-StaleUnder(b) == superseded /\ age > b
+StaleUnder(r, b) == superseded[r] /\ age[r] > b
 
 TypeOK ==
-    /\ asked \subseteq Budgets /\ cur \in asked
-    /\ retunes \in 0 .. MaxRetunes
-    /\ superseded \in BOOLEAN /\ age \in 0 .. MaxAge
-    /\ copy \in {"arriving", "whole", "stale", "reset"}
+    /\ asked \in [Routes -> SUBSET Budgets]
+    /\ cur \in [Routes -> Budgets]
+    /\ \A r \in Routes : cur[r] \in asked[r]
+    /\ retunes \in [Routes -> 0..MaxRetunes]
+    /\ superseded \in [Routes -> BOOLEAN]
+    /\ age \in [Routes -> 0..MaxAge]
+    /\ copy \in [Routes -> {"empty", "arriving", "whole", "stale", "reset"}]
+    /\ recorded \in [Routes -> Budgets]
+    /\ staleMax \in [Routes -> Budgets]
+    /\ reason \in [Routes -> {"none", "cancel", "old", "adopted", "reset", "drop"}]
+    /\ delivered \in [Routes -> {"none", "live", "fill"}]
+    /\ fillBudget \in [Routes -> ReaderBudgets]
+    /\ serving \in Routes
+    /\ cause \in {"none", "cancel", "old"}
+    /\ judged \in BOOLEAN
     /\ rb \in ReaderBudgets
+    /\ retry \in [offset : 0..2, requests : 0..2]
+    /\ requests \in 0..2
     /\ rd \in {"idle", "reading", "asked", "done", "old", "failed"}
 
 Init ==
-    /\ cur \in Budgets /\ asked = {cur}
-    /\ retunes = 0
-    /\ superseded = FALSE /\ age = 0
-    /\ copy = "arriving"
-    /\ judged = 0 /\ recorded = 0
+    /\ cur \in [Routes -> Budgets]
+    /\ asked = [r \in Routes |-> {cur[r]}]
+    /\ retunes = [r \in Routes |-> 0]
+    /\ superseded = [r \in Routes |-> FALSE]
+    /\ age = [r \in Routes |-> 0]
+    /\ copy = [r \in Routes |-> IF r = 0 THEN "arriving" ELSE "empty"]
+    /\ recorded = [r \in Routes |-> 0]
+    /\ staleMax = [r \in Routes |-> 0]
+    /\ reason = [r \in Routes |-> "none"]
+    /\ delivered = [r \in Routes |-> "none"]
+    /\ fillBudget = [r \in Routes |-> 0]
+    /\ serving = 0
+    /\ cause = "none"
+    /\ judged = FALSE
     /\ rb \in ReaderBudgets
-    /\ rd = "idle"
     /\ retry = [offset |-> 0, requests |-> 0]
+    /\ requests = 0
+    /\ rd = "idle"
 
-(***************************************************************************)
-(* The relay's demand and the upstream publisher.                          *)
-(***************************************************************************)
+Retune(r, b) ==
+    /\ r \in Routes /\ b \in Budgets
+    /\ retunes[r] < MaxRetunes /\ b # cur[r]
+    /\ cur' = [cur EXCEPT ![r] = b]
+    /\ asked' = [asked EXCEPT ![r] = @ \cup {b}]
+    /\ retunes' = [retunes EXCEPT ![r] = @ + 1]
+    /\ UNCHANGED <<superseded, age, copy, recorded, staleMax, reason,
+                   delivered, fillBudget, serving, cause, judged, rb, retry,
+                   requests, rd>>
 
-\* `SubStream::edit`: the copy's subscription asks another budget.
-Retune(b) ==
-    /\ retunes < MaxRetunes /\ b # cur
-    /\ cur' = b /\ asked' = asked \cup {b} /\ retunes' = retunes + 1
-    /\ UNCHANGED <<superseded, age, copy, judged, recorded, rb, retry, rd>>
+Supersede(r) ==
+    /\ r \in Routes /\ ~superseded[r]
+    /\ superseded' = [superseded EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<asked, cur, retunes, age, copy, recorded, staleMax,
+                   reason, delivered, fillBudget, serving, cause, judged, rb,
+                   retry, requests, rd>>
 
-Supersede ==
-    /\ ~superseded /\ superseded' = TRUE
-    /\ UNCHANGED <<asked, cur, retunes, age, copy, judged, recorded, rb, retry, rd>>
+Tick(r) ==
+    /\ r \in Routes /\ superseded[r] /\ age[r] < MaxAge
+    /\ age' = [age EXCEPT ![r] = @ + 1]
+    /\ UNCHANGED <<asked, cur, retunes, superseded, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause,
+                   judged, rb, retry, requests, rd>>
 
-Tick ==
-    /\ superseded /\ age < MaxAge /\ age' = age + 1
-    /\ UNCHANGED <<asked, cur, retunes, superseded, copy, judged, recorded, rb, retry, rd>>
-
-\* The copy's stream delivers the group whole.
-Deliver ==
-    /\ copy = "arriving" /\ copy' = "whole"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, judged, recorded, rb, retry, rd>>
-
-\* The publisher resets the copy's stream as too old under a budget it may
-\* still apply; `GroupRecv` aborts the group with the verdict, recorded under
-\* the narrowest budget asked (`narrowest`, `Producer::judge_under`).
-Reset(b) ==
-    /\ copy = "arriving" /\ b \in asked /\ StaleUnder(b)
-    /\ copy' = "stale" /\ judged' = b
-    /\ recorded' = IF Recorded = "narrowest" THEN Min(asked) ELSE cur
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, rb, retry, rd>>
-
-(***************************************************************************)
-(* The reader.                                                             *)
-(***************************************************************************)
+Deliver(r, kind) ==
+    /\ r \in Routes /\ kind \in {"live", "fill"}
+    /\ (r = 0 => kind = "live")
+    /\ (r = 1 => serving = 1)
+    /\ (kind = "fill" => r = 1 /\ rd = "reading")
+    /\ (kind = "fill" => requests = 0)
+    /\ copy[r] \in {"empty", "arriving"}
+    /\ copy' = [copy EXCEPT ![r] = "whole"]
+    /\ delivered' = [delivered EXCEPT ![r] = kind]
+    /\ fillBudget' = [fillBudget EXCEPT ![r] = IF kind = "fill" THEN rb ELSE @]
+    /\ asked' = [asked EXCEPT ![r] = @ \cup {IF kind = "fill" THEN rb ELSE cur[r]}]
+    /\ requests' = requests + IF kind = "fill" THEN 1 ELSE 0
+    /\ UNCHANGED <<cur, retunes, superseded, age, recorded, staleMax,
+                   reason, serving, cause, judged, rb, retry, rd>>
 
 Join ==
     /\ rd = "idle" /\ rd' = "reading"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry>>
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry, requests>>
 
-\* The copy delivers the group to the reader.
 Read ==
-    /\ rd = "reading" /\ copy = "whole" /\ rd' = "done"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry>>
+    /\ rd = "reading" /\ copy[serving] = "whole" /\ rd' = "done"
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry, requests>>
 
-\* The reader's own budget gives the group up, as its expiry does.
-Expire ==
-    /\ rd \in {"reading", "asked"} /\ StaleUnder(rb) /\ rd' = "old"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry>>
+FailFirst(c) ==
+    /\ rd = "reading" /\ serving = 0 /\ copy[0] = "whole"
+    /\ c = "cancel"
+    /\ copy' = [copy EXCEPT ![0] = "stale"]
+    /\ reason' = [reason EXCEPT ![0] = c]
+    /\ cause' = c
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, recorded,
+                   staleMax, delivered, fillBudget, serving, judged, rb, retry,
+                   requests, rd>>
 
-\* `Recover::undelivered` on the copy's failed stream, and `Recover::poll_serving`
-\* on the copy's recorded drop: the verdict stands, or the route is asked for
-\* the group (`Recover::poll_fetch`).
-Recover ==
-    /\ rd = "reading" /\ copy = "stale"
-    /\ LET ask == CASE Rule = "stand" -> FALSE
-                    [] Rule = "ask" -> TRUE
-                    [] Rule = "wider" -> rb > recorded
-       IN rd' = IF ask THEN "asked" ELSE "old"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry>>
-
-\* A subscription lost its delivery without an age verdict.
 Preempt ==
-    /\ copy = "arriving" /\ copy' = "reset"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, judged, recorded, rb, retry, rd>>
+    /\ rd = "reading" /\ serving = 0 /\ copy[0] = "arriving"
+    /\ copy' = [copy EXCEPT ![0] = "reset"]
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry, requests, rd>>
+
+Switch ==
+    /\ rd = "reading" /\ serving = 0 /\ copy[0] \in {"stale", "reset"}
+    /\ copy[1] \in {"empty", "arriving", "whole"}
+    /\ serving' = 1
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, cause, judged, rb,
+                   retry, requests, rd>>
+
+Adopt ==
+    /\ rd = "reading" /\ serving = 1 /\ copy[0] \in {"stale", "reset"}
+    /\ copy[1] = "whole"
+    /\ judged' = IF Provenance THEN (delivered[1] = "fill") ELSE (cause = "old")
+    /\ reason' = [reason EXCEPT ![0] = "adopted"]
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, delivered, fillBudget, serving, cause, rb, retry,
+                   requests, rd>>
+
+Old(r, kind, b) ==
+    /\ r = serving /\ rd = "reading" /\ copy[r] = "whole"
+    /\ (r = 0 \/ reason[0] = "adopted")
+    /\ kind \in {"reset", "drop"} /\ b \in asked[r] /\ StaleUnder(r, b)
+    /\ copy' = [copy EXCEPT ![r] = "stale"]
+    /\ reason' = [reason EXCEPT ![r] = kind]
+    /\ recorded' = [recorded EXCEPT ![r] = IF Recorded = "narrowest" THEN Min(asked[r]) ELSE cur[r]]
+    /\ staleMax' = [staleMax EXCEPT ![r] = IF kind = "drop" THEN b ELSE 0]
+    /\ cause' = IF r = 0 THEN "old" ELSE cause
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, delivered, fillBudget,
+                   serving, judged, rb, retry, requests, rd>>
+
+Recover ==
+    /\ rd = "reading" /\ copy[serving] = "stale"
+    /\ (serving = 1 \/ reason[serving] # "cancel")
+    /\ LET budget == IF reason[serving] = "drop" THEN staleMax[serving] ELSE recorded[serving]
+           ask == CASE Rule = "stand" -> FALSE
+                       [] Rule = "ask" -> TRUE
+                       [] Rule = "wider" -> ~judged /\ rb > budget
+       IN /\ rd' = IF ask THEN "asked" ELSE "old"
+          /\ requests' = requests + IF ask THEN 1 ELSE 0
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry>>
 
 Request ==
-    /\ rd = "reading" /\ copy = "reset"
+    /\ rd = "reading" /\ copy[serving] = "reset"
     /\ rd' = "asked" /\ retry' = [retry EXCEPT !.requests = 1]
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb>>
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, requests>>
 
-\* A recovery loses credit after delivering zero or more new complete frames.
-\* Model up to two frames of progress before the group end. A replayed prefix
-\* never advances the reader.
 LoseCredit ==
-    /\ rd = "asked" /\ copy = "reset"
+    /\ rd = "asked" /\ copy[serving] = "reset"
     /\ \E next \in retry.offset .. 2 :
         LET again == retry.requests < 2
         IN /\ rd' = IF again THEN "asked" ELSE "failed"
            /\ retry' = [retry EXCEPT !.offset = next, !.requests = @ + (IF again THEN 1 ELSE 0)]
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb>>
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, requests>>
 
-\* The publisher answers the reader's own request, which asks under its budget.
 Answer ==
-    /\ rd = "asked"
-    /\ rd' = IF StaleUnder(rb) THEN "old" ELSE "done"
-    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry>>
+    /\ rd = "asked" /\ rd' = IF StaleUnder(serving, rb) THEN "old" ELSE "done"
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry, requests>>
+
+Expire ==
+    /\ rd \in {"reading", "asked"} /\ StaleUnder(serving, rb) /\ rd' = "old"
+    /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, recorded,
+                   staleMax, reason, delivered, fillBudget, serving, cause, judged,
+                   rb, retry, requests>>
 
 Settled ==
     /\ rd \in {"done", "old", "failed"}
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E b \in Budgets : Retune(b) \/ Reset(b)
-    \/ Supersede \/ Tick \/ Deliver
-    \/ Join \/ Read \/ Expire \/ Recover \/ Answer
-    \/ Preempt \/ Request \/ LoseCredit
-    \/ Settled
+    \/ \E r \in Routes, b \in Budgets : Retune(r, b) \/ Old(r, "reset", b) \/ Old(r, "drop", b)
+    \/ \E r \in Routes : Supersede(r) \/ Tick(r)
+    \/ \E r \in Routes, kind \in {"live", "fill"} : Deliver(r, kind)
+    \/ Join \/ Read \/ FailFirst("cancel") \/ Switch \/ Adopt
+    \/ Recover \/ Preempt \/ Request \/ LoseCredit \/ Answer \/ Expire \/ Settled
 
 Spec == Init /\ [][Next]_vars
 
-(***************************************************************************)
-(* Rules.                                                                  *)
-(***************************************************************************)
+AnswersAsUpstream == rd = "old" => StaleUnder(serving, rb) \/ (judged /\ delivered[serving] = "fill")
 
-\* Caching never breaks stream correctness: the relay ends a read too old only when
-\* the reader's own request would be answered too old now.
-AnswersAsUpstream == rd = "old" => StaleUnder(rb)
+AsksOnlyWhenWider ==
+    rd = "asked" /\ copy[serving] = "stale" => requests <= 1 /\ rb > IF reason[serving] = "drop" THEN staleMax[serving]
+                                                     ELSE recorded[serving]
 
-\* A reader no wider than every budget the copy asked takes the verdict
-\* without a request of its own, so a live-edge reader costs the route nothing.
-AsksOnlyWhenWider == rd = "asked" /\ copy = "stale" => rb > Min(asked)
-
-\* Neither progress nor replay replenishes the allowance.
-BoundedRequests ==
-    retry.requests <= 2
+BoundedRequests == /\ retry.requests <= 2 /\ requests <= 1
 
 =============================================================================

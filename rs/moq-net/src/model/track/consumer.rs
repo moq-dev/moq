@@ -349,6 +349,31 @@ impl Consumer {
 		self.with_state(|state| state?.read().data.upstream.judging)
 	}
 
+	/// Whether the cached group was delivered by a fill request rather than the live feed.
+	pub(crate) fn filled(&self, key: u64) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.filled(key);
+		}
+		self.with_state(|state| state.map(|state| state.read().data.lookup.get(&key).is_some_and(|slot| slot.filled)))
+			.unwrap_or(false)
+	}
+
+	/// The max age carried by the copy's OLD drop for `key`, if it has one.
+	pub(crate) fn stale_drop(&self, key: u64) -> Option<Duration> {
+		if let Some(serving) = self.serving() {
+			return serving.stale_drop(key);
+		}
+		self.with_state(|state| {
+			state?
+				.read()
+				.data
+				.drops
+				.map
+				.get(&key)
+				.and_then(|hole| hole.stale_budget())
+		})
+	}
+
 	/// A legacy drop has no reason, even when we inferred a budget. It cannot overrule
 	/// a delivery loss on a stream already in the reader's hands.
 	pub(in super::super) fn superseded(&self, key: u64) -> bool {

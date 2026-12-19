@@ -43,9 +43,6 @@ pub(in super::super) struct Recover {
 	pub(super) priority: i8,
 	/// Charge at issue, even when a reset arrives before the first frame.
 	pub(super) attempts: Option<(u64, u8)>,
-	/// The recovery under way looks past a copy's too-old verdict, which the group it adopts
-	/// was then asked for.
-	pub(super) excusing: bool,
 	/// The index of the serving copy's live groups a pending recovery's expiry searches
 	/// within the reader's window, kept across polls so each costs the groups that arrived
 	/// since; see [`Self::window`].
@@ -80,7 +77,6 @@ impl Clone for Recover {
 			judged: self.judged,
 			priority: self.priority,
 			attempts: self.attempts,
-			excusing: false,
 			live: self.live.clone(),
 			stale_under: None,
 		}
@@ -185,14 +181,25 @@ impl Recover {
 			|| delivery_loss(err)
 			|| (StreamError::from(err) == StreamError::Old
 				&& !self.judged
-				&& (self.reader.is_none() || self.outgrows_judging(&self.copy)))
+				&& (self.reader.is_none() || self.excuses_old(&self.copy)))
 	}
 
-	/// Whether a too-old verdict from `copy` is no verdict on the reader: the reader is wider than
-	/// the budget `copy`'s upstream may have judged it under, and the group being read is no
-	/// answer to the reader's own request already.
+	/// Whether a reset's too-old verdict from `copy` is no verdict on the reader because the reader
+	/// is wider than the budget the copy's upstream may have judged it under.
 	pub(super) fn excuses(&self, copy: &track::Consumer) -> bool {
 		!self.judged && self.outgrows_judging(copy)
+	}
+
+	/// Whether an OLD drop carried a budget wider than this reader's terms. Drops name their own
+	/// budget, while a stream reset has no carried max age and uses the copy's judging instead.
+	fn excuses_drop(&self, copy: &track::Consumer) -> bool {
+		!self.judged && copy.stale_drop(self.key).is_some_and(|budget| self.outgrows(budget))
+	}
+
+	/// Whether an OLD verdict is too narrow for this reader. An OLD drop carries the budget that
+	/// produced it. A reset has no carried budget and uses the copy's narrowest judging instead.
+	fn excuses_old(&self, copy: &track::Consumer) -> bool {
+		self.excuses_drop(copy) || (copy.stale_drop(self.key).is_none() && self.excuses(copy))
 	}
 
 	/// Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a
@@ -203,6 +210,10 @@ impl Recover {
 		let Some(judged) = copy.judged_under() else {
 			return false;
 		};
+		self.outgrows(judged)
+	}
+
+	fn outgrows(&self, judged: Duration) -> bool {
 		let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) else {
 			return false;
 		};
@@ -245,8 +256,6 @@ impl Recover {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Replacement>> {
 		let failed = cause.error();
-		self.excusing =
-			failed.is_some_and(|err| StreamError::from(err) == StreamError::Old && self.excuses(&self.copy));
 		// The copy being read will deliver nothing more of the group.
 		let settled = !matches!(cause, Cause::Stalled);
 		// Subscribe the reader to a new route from its newest group, which is this one or
@@ -431,6 +440,7 @@ impl Recover {
 				generation: copy.generation,
 				copy: copy.track.clone(),
 				fetched: false,
+				judged: copy.track.filled(self.key),
 			})
 		})
 	}
@@ -459,6 +469,7 @@ impl Recover {
 						generation,
 						copy: serving.clone(),
 						fetched: false,
+						judged: serving.filled(self.key),
 					}));
 				}
 			}
@@ -469,17 +480,18 @@ impl Recover {
 			// that failed dropped its open groups with, or a failure of the route it came
 			// through.
 			Poll::Ready(Err(err))
-				if self.reader.is_some() && !err.retryable() && !copy_failed(serving) && !delivery_loss(&err) =>
+				if self.reader.is_some()
+					&& !err.retryable()
+					&& !copy_failed(serving)
+					&& !delivery_loss(&err)
+					&& (StreamError::from(&err) != StreamError::Old
+						|| !(self.excuses_old(serving)
+							|| (same
+								&& (matches!(cause, Cause::LegacyDrop)
+									|| cause.error().is_some_and(delivery_loss))
+								&& serving.superseded(self.key)))) =>
 			{
-				if StreamError::from(&err) != StreamError::Old
-					|| !(self.excuses(serving)
-						|| (same
-							&& (matches!(cause, Cause::LegacyDrop) || cause.error().is_some_and(delivery_loss))
-							&& serving.superseded(self.key)))
-				{
-					return Poll::Ready(Err(err));
-				}
-				self.excusing = true;
+				return Poll::Ready(Err(err));
 			}
 			_ => {}
 		}
@@ -579,6 +591,7 @@ impl Recover {
 								generation,
 								copy: serving.clone(),
 								fetched: true,
+								judged: true,
 							}));
 						}
 						*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
@@ -674,7 +687,7 @@ impl Recover {
 		if !replacement.fetched && self.news.is_some() {
 			self.news = Some(self.route.consumer().read().news);
 		}
-		self.judged = replacement.fetched || std::mem::take(&mut self.excusing);
+		self.judged = replacement.fetched || replacement.judged;
 		// The generation moved without `wants` seeing it ready, so it judges the new one.
 		self.route.reset();
 		self.copy = replacement.copy.clone();
@@ -749,6 +762,8 @@ pub(in super::super) struct Replacement {
 	pub(in super::super) group: group::Consumer,
 	pub(in super::super) copy: track::Consumer,
 	pub(super) generation: u64,
-	/// Whether the reader's own fetch delivered it.
+	/// Whether this replacement came from this recovery's own fill request.
 	pub(super) fetched: bool,
+	/// Whether the copy's recorded fill request delivered it.
+	pub(super) judged: bool,
 }

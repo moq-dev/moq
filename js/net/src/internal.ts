@@ -1820,6 +1820,10 @@ interface Hooks {
 	 * asked, undefined while none asked one. Mirrors the Rust `track::Consumer::judged_under`.
 	 */
 	judgedUnder: (subscriber: Subscriber) => number | undefined;
+	/** Whether the cached group was delivered by a fill request. */
+	filled: (subscriber: Subscriber, key: bigint) => boolean;
+	/** The max age carried by the copy's OLD drop for `key`, if any. */
+	staleDrop: (subscriber: Subscriber, key: bigint) => number | undefined;
 	/**
 	 * The parts of `[start, end)` the subscriber's track still holds as a received stale run: one
 	 * a new upstream subscription superseded is gone. Mirrors the Rust crate-private

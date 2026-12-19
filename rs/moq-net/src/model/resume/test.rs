@@ -7995,6 +7995,82 @@ fn a_group_fetched_from_another_route_stands_on_its_stale_reset() {
 	assert!(matches!(res, Some(Err(Error::Stream(StreamError::Old)))), "{res:?}");
 }
 
+/// A non-OLD failure can recover a group with a fetch from the serving copy. That fetched
+/// incarnation answers under the reader's terms, so a later OLD does not spend another request.
+#[test]
+#[cfg(feature = "async")]
+fn a_fetched_replacement_from_a_non_old_failure_stands_on_its_stale_reset() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	a.judge_under(Duration::ZERO);
+
+	let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+	arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut sub = subscribe(&logical, Duration::from_secs(10));
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+	let b = copy();
+	let dynamic = b.requests();
+	b.judge_under(Duration::ZERO);
+	routes.serve(b.consume());
+	let _next = b.create_empty(group::Info { start: 1 }).unwrap();
+	arriving.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+	assert!(reading.read_frame().now_or_never().is_none());
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	assert_eq!((request.key(), request.frame_start()), (0, 1));
+	let mut rest = request.accept(None).unwrap().expect("a fetched replacement");
+	rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+
+	rest.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+	let res = reading.read_frame().now_or_never();
+	assert!(matches!(res, Some(Err(Error::Stream(StreamError::Old)))), "{res:?}");
+	assert!(dynamic.requested_fill_group().now_or_never().is_none(), "asked again");
+}
+
+/// A live subscription on a replacement route is not a fetch. If it later resets the group OLD
+/// under its narrower budget, a wider reader asks that route once for the remaining frames.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_replacement_from_another_route_asks_on_its_stale_reset() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	a.judge_under(Duration::ZERO);
+
+	let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+	arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut sub = subscribe(&logical, Duration::from_secs(10));
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+	let b = copy();
+	let dynamic = b.requests();
+	b.judge_under(Duration::ZERO);
+	routes.serve(b.consume());
+	arriving.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+	assert!(reading.read_frame().now_or_never().is_none());
+	let mut replacement = b.create_empty(group::Info { start: 0 }).unwrap();
+	replacement.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	replacement.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+
+	let _next = b.create_empty(group::Info { start: 1 }).unwrap();
+	replacement.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+	assert!(reading.read_frame().now_or_never().is_none());
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	assert_eq!((request.key(), request.frame_start()), (0, 2));
+	let mut rest = request.accept(None).unwrap().expect("a fresh group");
+	rest.write_frame(Frame::new(ts(2), b"c".as_ref())).unwrap();
+	rest.finish().unwrap();
+	assert_eq!(read(&mut reading), Some(b"c".to_vec()));
+	assert_eq!(read(&mut reading), None);
+}
+
 /// Mirrors `routeFailed` in `js/net/src/resume.test.ts`: only these stream codes are a
 /// route failing to deliver; every other code judges the group.
 #[test]

@@ -1266,7 +1266,6 @@ impl Reader {
 			judged: false,
 			priority: self.mirrored.policy().priority,
 			attempts: None,
-			excusing: false,
 			live: Arc::default(),
 			stale_under: None,
 		})

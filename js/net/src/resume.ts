@@ -3705,8 +3705,6 @@ class Recover implements GroupRecover {
 	 */
 	#judged = false;
 	#attempts = new Attempts();
-	/** The recovery under way looks past a copy's too-old verdict. */
-	#excusing = false;
 
 	/**
 	 * Puts the group on the reader's list of those still read, so the other copies that hold it,
@@ -3776,18 +3774,15 @@ class Recover implements GroupRecover {
 	 * route is asked, which bounds a hostile route to one bad answer per route change.
 	 */
 	#undelivered(failed: Error, copy: Copy): boolean {
-		return deliveryLoss(failed) || routeFailed(failed) || copyFailed(copy) || this.#excuses(failed, copy);
+		return deliveryLoss(failed) || routeFailed(failed) || copyFailed(copy) || this.#excusesOld(failed, copy);
 	}
 
-	/**
-	 * Whether `err` is a too-old verdict from `copy` that is none on the reader: the reader outgrows
-	 * the budget it was judged under (see {@link #outgrowsJudging}), and the group being read is no
-	 * answer to the reader's own request already. Mirrors the Rust `Recover::excuses`.
-	 */
-	#excuses(err: Error, copy: Copy): boolean {
-		return (
-			err instanceof StreamError && err.code === StreamCode.Old && !this.#judged && this.#outgrowsJudging(copy)
-		);
+	/** Whether an OLD verdict is too narrow for this reader. Drops carry their own max age, while
+	 * resets have no carried budget and use the copy's narrowest judging instead. */
+	#excusesOld(err: Error, copy: Copy): boolean {
+		if (!(err instanceof StreamError) || err.code !== StreamCode.Old || this.#judged) return false;
+		const maxAge = hooks.staleDrop(copy.sub, this.key);
+		return maxAge === undefined ? this.#outgrowsJudging(copy) : this.#outgrows(maxAge);
 	}
 
 	/**
@@ -3800,6 +3795,10 @@ class Recover implements GroupRecover {
 	#outgrowsJudging(copy: Copy): boolean {
 		const judged = hooks.judgedUnder(copy.sub);
 		if (judged === undefined) return false;
+		return this.#outgrows(judged);
+	}
+
+	#outgrows(judged: number): boolean {
 		const run = { start: this.key, end: this.key + 1n, ...staleHole(judged) };
 		return !settles(run, this.#reader.within.budget(), this.#reader.coverage());
 	}
@@ -3831,8 +3830,6 @@ class Recover implements GroupRecover {
 		const closed = cause.kind === "closed";
 		// The copy being read delivers no more of the group.
 		const settled = cause.kind !== "stalled";
-		const reading = this.#copy;
-		this.#excusing = failed !== undefined && reading !== undefined && this.#excuses(failed, reading);
 		let fetch: Fetch | undefined;
 		for (;;) {
 			signal.throwIfAborted();
@@ -3897,8 +3894,7 @@ class Recover implements GroupRecover {
 				const recovering = serving === current && failed !== undefined && deliveryLoss(failed);
 				const given = hooks.givenUp(serving.sub, this.key, recovering);
 				if (given.error && !deliveryLoss(given.error) && !routeFailed(given.error) && !copyFailed(serving)) {
-					if (!this.#excuses(given.error, serving)) throw given.error;
-					this.#excusing = true;
+					if (!this.#excusesOld(given.error, serving)) throw given.error;
 				}
 				waits.push(...given.changed);
 				// A newer copy's track caches it: continue from there. On switch-back to the same
@@ -3980,8 +3976,7 @@ class Recover implements GroupRecover {
 				// Only a failure moves the read backwards onto a replaced copy's cache.
 				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
-				this.#judged = fetched || this.#excusing;
-				this.#excusing = false;
+				this.#judged = fetched || hooks.filled(copy.sub, this.key);
 			},
 			discard: () => group.close(),
 		};
