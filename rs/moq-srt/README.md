@@ -101,7 +101,8 @@ variable to keep the passphrase out of command arguments.
 log only sessions whose handshake succeeded, split it:
 
 ```rust
-match publish.handshake(Some(&moq_srt::Encryption::new(passphrase))).await {
+let encryption = passphrase.map(moq_srt::Encryption::new);
+match publish.handshake(encryption.as_ref()).await {
     // Connected: no media has been read yet.
     Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
     // Wrong or missing passphrase: no session started.
