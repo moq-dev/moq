@@ -2681,6 +2681,29 @@ fn a_returning_route_hands_out_a_group_its_capped_copy_retired() {
 	drop(held);
 }
 
+#[test]
+fn a_returning_route_backfills_groups_between_its_cap_and_new_boundary() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, HOUR);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	write(&a, 1);
+
+	let b = copy();
+	write(&b, 1);
+	routes.serve(b.consume());
+	assert_eq!(drain(&mut sub, false), [1]);
+	write(&a, 2);
+	write(&b, 3);
+	assert_eq!(drain(&mut sub, false), [3]);
+
+	routes.serve(a.consume());
+	assert_eq!(drain(&mut sub, false), [2]);
+}
+
 /// A reader takes the boundary group from the copy holding it, whatever the serving copy
 /// says of it.
 #[test]

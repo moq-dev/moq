@@ -34,10 +34,6 @@ Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification): ✅
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
-
 ## Closes
 
 - [#10493](https://github.com/moq-dev/moq/issues/10493)

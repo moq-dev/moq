@@ -680,11 +680,9 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 		"E went {gap:?} without a frame, past its budget {BUDGET:?}"
 	);
 	// The second stall starts after group 9: two before it, six through the first, two between.
-	// Every group from the first written after the move back is read whole. Group 11, still
-	// inside the budget, is lost too: the copy the track returns to was capped when it left, and
-	// resume does not backfill below a returning copy
-	// (https://github.com/moq-dev/moq/issues/10337).
-	for group in 12..10 + SPAN.as_secs() {
+	// Every group from the first written after the move back is read whole, including group 11
+	// which remains inside the reader's budget.
+	for group in 11..10 + SPAN.as_secs() {
 		for frame in 0..FRAMES {
 			assert!(
 				e.arrivals.contains_key(&(group, frame)),
