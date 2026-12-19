@@ -91,7 +91,7 @@ pub enum TracksEvent {
 	Synced,
 	/// The inventory is no longer complete. Keep the listed tracks and apply
 	/// changes until [`Self::Synced`] confirms the reconciled inventory.
-	/// Only reported by [`Tracks::poll_next_update`].
+	/// Only reported by `Tracks::poll_next_update`.
 	Incomplete,
 	/// A track is no longer listed, unfinished: its producer dropped or aborted before
 	/// declaring its end, or the route or handler that listed it withdrew. A handler may still
