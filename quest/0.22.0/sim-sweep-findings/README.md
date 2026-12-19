@@ -25,7 +25,6 @@ Fresh workspace sweep on 2026-12-18 (6,184 tests per pass, probe enabled):
 The fresh findings are split into three child quests before the epic can close:
 - `/quest/0.22.0/sim-sweep-findings/net-cross-identity-wakes.md`
 - `/quest/0.22.0/sim-sweep-findings/relay-wake-diagnostics.md`
-- `/quest/0.22.0/sim-sweep-findings/relay-concurrent-group-wake.md`
 
 Public API: none. Wire: none.
 

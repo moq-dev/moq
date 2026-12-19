@@ -190,3 +190,14 @@ pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 		.join()
 		.expect("test thread panicked");
 }
+
+/// Run `test` on a fixed simulator seed for a reproducible regression.
+#[cfg(feature = "test-support")]
+pub fn run_seeded<F: std::future::Future<Output = ()> + 'static>(seed: u64, test: fn() -> F) {
+	std::thread::Builder::new()
+		.stack_size(32 * 1024 * 1024)
+		.spawn(move || kio::clock::sim::run_seeded(seed, test()))
+		.expect("spawn test thread")
+		.join()
+		.expect("test thread panicked");
+}
