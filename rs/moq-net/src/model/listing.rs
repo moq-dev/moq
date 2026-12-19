@@ -615,7 +615,7 @@ impl Tracks {
 	/// [`TracksEvent::Incomplete`], wait for another [`TracksEvent::Synced`].
 	/// Only hops negotiating track resync can report a loss upstream of them.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
+	pub fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
 			false => Poll::Pending,

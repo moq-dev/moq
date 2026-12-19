@@ -33,7 +33,7 @@ async fn next(tracks: &mut moq_net::broadcast::Tracks) -> String {
 }
 
 async fn update(tracks: &mut moq_net::broadcast::Tracks) -> String {
-	describe(tracks.next()).await
+	describe(tracks.next_update()).await
 }
 
 async fn describe(read: impl Future<Output = Result<Option<TracksEvent>, moq_net::Error>>) -> String {
@@ -493,13 +493,13 @@ async fn parked_listing_recovers_across_two_hops() {
 	let _late = source.broadcast().create_track("late", None).unwrap();
 	settle().await;
 	for reader in &mut readers {
-		assert!(reader.poll_next(&kio::Waiter::noop()).is_pending());
+		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
 	}
 
 	source.set_cost(2).unwrap();
 	for reader in &mut readers {
 		assert_eq!(update(reader).await, "+late");
-		assert!(reader.poll_next(&kio::Waiter::noop()).is_pending());
+		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
 	}
 	lister.synced();
 	for reader in &mut readers {
