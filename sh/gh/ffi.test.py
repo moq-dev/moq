@@ -38,6 +38,7 @@ class Ffi(unittest.TestCase):
         )
         # The native case asserts that only a cross build sets this linker.
         self.env.pop("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", None)
+        self.env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", None)
 
     def tool(self, name, body):
         path = self.bin / name
@@ -189,20 +190,28 @@ print((root / "jobs").read_text())
         # library carrying its C++ runtime.
         ndk = self.root / "ndk/bin"
         ndk.mkdir(parents=True)
-        self.tool("gcc", "pass\n")
         for name in ["llvm-nm", "llvm-readelf"]:
             (ndk / name).write_text("#!/bin/sh\n")
             (ndk / name).chmod(0o755)
-        for host, target, configured in [
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False),
-            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
-            ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
-            ("x86_64-unknown-linux-gnu", "aarch64-linux-android", False),
-            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False),
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", True),
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wrong"),
+        for host, target, configured, mingw in [
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False, False),
+            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False, False),
+            ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False, False),
+            ("x86_64-unknown-linux-gnu", "aarch64-linux-android", False, False),
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False, True),
+            # A native gcc must not be accepted as a cross MinGW linker.
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False, "missing"),
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", True, False),
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wrong", False),
         ]:
             with self.subTest(host=host, target=target):
+                for compiler in ["x86_64-w64-mingw32-gcc", "gcc"]:
+                    for suffix in ["", ".cmd"]:
+                        (self.bin / f"{compiler}{suffix}").unlink(missing_ok=True)
+                if mingw is True:
+                    self.tool("x86_64-w64-mingw32-gcc", "pass\n")
+                elif mingw == "missing":
+                    self.tool("gcc", "pass\n")
                 payload = f"{host}:{target}".encode()
                 self.env["BUILD_ID"] = payload.decode()
                 self.env["CONFIGURED_TARGET"] = (
@@ -269,6 +278,10 @@ else: raise AssertionError(args)
                     str(self.root / "dist"),
                 ]
                 result = subprocess.run(args, env=self.env, cwd=self.root, capture_output=True, text=True)
+                if mingw == "missing":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("needs a MinGW gcc linker", result.stderr)
+                    continue
                 if configured == "wrong":
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("does not match the requested target", result.stderr)
@@ -282,7 +295,7 @@ else: raise AssertionError(args)
                 )
                 self.assertEqual(
                     built["windows_linker"],
-                    "gcc" if target == "x86_64-pc-windows-gnu" and target != host else None,
+                    "x86_64-w64-mingw32-gcc" if target == "x86_64-pc-windows-gnu" and target != host else None,
                 )
                 self.assertEqual(
                     built["args"][built["args"].index("--target-dir") + 1].replace("\\", "/"),

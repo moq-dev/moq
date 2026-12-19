@@ -157,7 +157,7 @@ build_target() {
         if [[ "$target" == "x86_64-pc-windows-gnu" && "$target" != "$HOST_TARGET" ]]; then
             if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
                 mingw_cc=x86_64-w64-mingw32-gcc
-            elif command -v gcc >/dev/null 2>&1; then
+            elif [[ "$HOST_TARGET" == *-windows-* ]] && command -v gcc >/dev/null 2>&1; then
                 mingw_cc=gcc
             else
                 echo "Error: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
