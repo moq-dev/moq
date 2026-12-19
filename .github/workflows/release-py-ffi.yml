@@ -116,14 +116,21 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import pathlib, tempfile, zipfile
+          import base64, hashlib, pathlib, tempfile, zipfile
 
           notice = pathlib.Path("THIRD-PARTY-NOTICES").read_bytes()
           for wheel in pathlib.Path("dist").glob("*.whl"):
               with zipfile.ZipFile(wheel) as source:
                   entries = {name: source.read(name) for name in source.namelist()}
               license_dir = next(name.rsplit("/", 1)[0] for name in entries if name.endswith(".dist-info/WHEEL"))
-              entries[f"{license_dir}/licenses/THIRD-PARTY-NOTICES"] = notice
+              notice_name = f"{license_dir}/licenses/THIRD-PARTY-NOTICES"
+              entries[notice_name] = notice
+              digest = base64.urlsafe_b64encode(hashlib.sha256(notice).digest()).rstrip(b"=").decode()
+              record_name = f"{license_dir}/RECORD"
+              record = entries[record_name].decode().splitlines()
+              record = [line for line in record if not line.startswith(f"{notice_name},")]
+              record.append(f"{notice_name},sha256={digest},{len(notice)}")
+              entries[record_name] = ("\n".join(record) + "\n").encode()
               with tempfile.NamedTemporaryFile(dir=wheel.parent, delete=False) as temp:
                   temporary = pathlib.Path(temp.name)
               with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as target:

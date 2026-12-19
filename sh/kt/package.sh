@@ -162,7 +162,13 @@ done
 # libs link: the JAR and the AAR each ship those of their own libraries, under a
 # path of their own so a fat JAR merging several META-INF directories keeps them.
 notices() {
-    local dir="$KT_DIR/moq-ffi/src/main/resources/META-INF/moq-ffi"
+    local source_set="$1"
+    local dir
+    if [[ "$source_set" == androidMain ]]; then
+        dir="$KT_DIR/moq-ffi/src/main/resources/META-INF/moq-ffi"
+    else
+        dir="$KT_DIR/moq-ffi/src/$source_set/resources/META-INF/moq-ffi"
+    fi
     shift
     mkdir -p "$dir"
     "$KT_DIR/../sh/notices.sh" collect --version "$VERSION" ${FROM_TAG[@]+"${FROM_TAG[@]}"} \
