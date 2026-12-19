@@ -33,67 +33,16 @@ conflicts. The re-land must also retain the Matroska fix that prevents a
 zero-duration cluster with an open cluster from being held until the next
 frame.
 
-### 1. Shared cue core and CLI sidecars
+Children
 
-Restore `moq_mux::container::text::Decoder` and its reader, cue conversion,
-format writers, and the `moq export vtt` and `moq export subrip` sidecars. The
-core owns the shared tests from #10828, including cue conversion for `vtt`,
-`ttml`, `utf8`, and `transcript`, final-segments-only transcript output, and
-CLI sidecar behavior. `moq export srt` remains the SRT transport, so the
-sidecar keeps the full `subrip` name.
 
-Before this child merges it also owns these verified regressions from
-[text-export-edge-cases](/quest/0.23/text-export-edge-cases.md):
+- [Restore shared text export core](/quest/0.23/text-export/core.md)
+- [Restore fMP4 and MP4 text export](/quest/0.23/text-export/fmp4.md)
+- [Restore Matroska text export](/quest/0.23/text-export/mkv.md)
+- [Restore HLS WebVTT text export](/quest/0.23/text-export/hls.md)
 
-- empty cue spans must not overlap another cue
-- held `utf8` cues must end at a known media boundary across a `Cut`, and must
-  be dropped when no strictly later boundary exists
+Final cross-format verification
 
-The decoder contract must never bridge a dropped group or invent a media-time
-end. Keep the CLI and decoder reviewable as one complete core child, with the
-original CLI, decoder, reader, transcript, and documentation tests restored
-alongside the implementation.
-
-### 2. fMP4 and MP4 child, requiring the core
-
-Restore the `wvtt` writer and fMP4/MP4 text-track integration from #10828.
-`ttml` remains excluded from `wvtt` and waits for the separate
-[TTML sample-entry quest](/quest/0.23/text-export-stpp.md), which writes IMSC1
-`stpp`. Include the original fMP4/MP4 tests before this child merges and keep
-MP4 readback behavior from #9598.
-
-This child owns the `wvtt` `FrameEnd` regression. A completed held cue must
-advance the writer's settled position and emit without waiting for another
-text frame. It also includes an fMP4 regression for a held cue ending at a
-`Cut` boundary supplied by the core contract.
-
-### 3. Matroska child, requiring the core
-
-Restore the `S_TEXT/WEBVTT` and `S_TEXT/UTF8` writers and Matroska integration
-from #10828, including the original Matroska tests. Preserve the new decode
-clock from #11476 and the zero-duration open-cluster fix while porting.
-
-Before this child merges it owns regressions for final open-cluster flush when
-media ends while text remains live, and for a timestamp gap greater than
-32,767 ms. It also adds the Matroska `Cut` boundary regression required by the
-core cue contract.
-
-### 4. HLS child, requiring the core
-
-Restore HLS WebVTT subtitle renditions, playlist/master declarations, and the
-CLI HLS recording integration from #10828. Include the original HLS tests
-before this child merges. HLS is the only child that changes the public
-`moq-hls` API. Its breaking PR uses `!` in the title and explains migration
-for `export::rendition::Kind::Text` and the additional `master::render`
-`subtitles` argument, including passing `&[]` for the previous output.
-
-This child owns horizon-jump discontinuity/reset and `set_generation` or
-`restart` text-watch index reset regressions. It also adds the HLS `Cut`
-boundary regression required by the core cue contract. Drop all DASH manifest
-and text changes when porting, whether [delete-hls-dash](/quest/0.23/delete-hls-dash.md)
-lands before or after this child.
-
-### 5. Final cross-format verification
 
 Keep [text-export-edge-cases](/quest/0.23/text-export-edge-cases.md) as the
 last child after the core, fMP4/MP4, Matroska, and HLS children. It verifies
@@ -102,7 +51,8 @@ owner and a focused regression, and alone closes #10965. It must also compare
 the review rounds and findings by format with #10828 and confirm that each
 format and the CLI can be reviewed independently after the core lands.
 
-### Dependencies and ownership
+Dependencies and ownership
+
 
 - [text-export-stpp](/quest/0.23/text-export-stpp.md) remains a separate TTML
   `stpp` sample-entry step after the fMP4/MP4 child and its mp4-atom dependency.
