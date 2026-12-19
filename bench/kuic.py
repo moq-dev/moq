@@ -678,6 +678,8 @@ class Timed:
     lower: float
     upper: float
     verdict: str  # swole's: unchanged, slower, or faster
+    reason: str | None = None
+    windows: dict = field(default_factory=dict)
 
     @property
     def miss(self):
@@ -706,6 +708,8 @@ def timed(report):
         change = (benchmark or {}).get("change")
         if change is None or "verdict" not in change:
             raise Refused(f"swole bench paired no change with a verdict for {name}")
+        if change["verdict"] not in {"unchanged", "slower", "faster", "unresolved"}:
+            raise Refused(f"swole bench returned an unknown verdict for {name}: {change['verdict']!r}")
         figures.append(
             Timed(
                 row_id(name),
@@ -715,6 +719,8 @@ def timed(report):
                 change["lower"],
                 change["upper"],
                 change["verdict"],
+                change.get("reason"),
+                benchmark.get("windows", []),
             )
         )
     return figures
@@ -871,7 +877,18 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             "|---|---:|---:|---:|---:|---|",
         ]
         for t in hardware["timed"]:
-            verdict = f"**{t.verdict}**" if t.miss else t.verdict
+            verdict = t.verdict
+            if t.reason:
+                verdict += f" ({t.reason})"
+            if t.windows:
+                summary = ", ".join(
+                    f"{side}: {window.get('window', 'unknown')}"
+                    + (f" ({', '.join(window.get('reasons', []))})" if window.get("reasons") else "")
+                    for side, window in t.windows.items()
+                )
+                verdict += f" [{summary}]"
+            if t.miss:
+                verdict = f"**{verdict}**"
             lines.append(
                 f"| {t.row} | {t.base:.4g} | {t.head:.4g} | {pct(t.change - 1)} | "
                 f"{pct(t.lower - 1)} to {pct(t.upper - 1)} | {verdict} |"
