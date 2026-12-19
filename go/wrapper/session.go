@@ -170,20 +170,29 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 // All ranges over the current grant and each change until the session ends, a call errors, or
 // the loop breaks.
 func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
-	return func(yield func(*Grant, error) bool) {
-		if !yield(grantFromFFI(g.inner.Read()), nil) {
+	return watchAll(ctx, g.inner.Cancel, func() *Grant { return grantFromFFI(g.inner.Read()) }, g.Changed)
+}
+
+func watchAll[T any](ctx context.Context, cancel func(), read func() T, changed func(context.Context) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		if err := ctx.Err(); err != nil {
+			cancel()
+			yield(*new(T), err)
+			return
+		}
+		if !yield(read(), nil) {
 			return
 		}
 		for {
-			grant, err := g.Changed(ctx)
+			value, err := changed(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
-					g.inner.Cancel()
+					cancel()
 				}
-				yield(nil, err)
+				yield(*new(T), err)
 				return
 			}
-			if !yield(grant, nil) {
+			if !yield(value, nil) {
 				return
 			}
 		}
@@ -350,14 +359,7 @@ func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
 // All ranges over the current status and each change until shutdown, a call errors, or the loop
 // breaks.
 func (w *TokenWatch) All(ctx context.Context) iter.Seq2[TokenStatus, error] {
-	first := true
-	return bridge.Seq(ctx, w.inner.Cancel, func(ctx context.Context) (TokenStatus, error) {
-		if first {
-			first = false
-			return tokenStatusFromFFI(w.inner.Read()), nil
-		}
-		return w.Changed(ctx)
-	})
+	return watchAll(ctx, w.inner.Cancel, func() TokenStatus { return tokenStatusFromFFI(w.inner.Read()) }, w.Changed)
 }
 
 // Cancel ends current and future waits without withdrawing the token.

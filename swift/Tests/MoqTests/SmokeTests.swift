@@ -327,6 +327,8 @@ final class SmokeTests: XCTestCase {
 
         let idle = try tokens.watch("idle")
         guard case .pending = idle.status().verdict else { return XCTFail("expected pending") }
+        var delayed = late.makeAsyncIterator()
+        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else { return XCTFail("expected refusal") }
         session.cancel(code: 0)
         do {
             _ = try await idle.changed()
@@ -334,10 +336,7 @@ final class SmokeTests: XCTestCase {
         } catch MoqError.Closed {}
         let end = try await updates.next()
         XCTAssertNil(end)
-        do {
-            _ = try await late.changed()
-            XCTFail("expected shutdown")
-        } catch MoqError.Closed {}
+        XCTAssertNil(try await delayed.next())
         peer.cancel(code: 0)
     }
 
