@@ -896,6 +896,7 @@ async fn egress(
 			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
+			encryption: None,
 		})
 		.await
 	});
@@ -1094,14 +1095,14 @@ async fn handshake(
 		_ => MediaDirection::Receive,
 	};
 	let addr = server.local_addr();
-	let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
+	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
 	let stream_id = format!("#!::r=encrypted,m={mode}");
 	let handshakes = async {
 		tokio::join!(
 			async {
 				match server.accept().await {
-					Some(Request::Publish(publish)) => publish.handshake(passphrase.as_ref()).await.map(|p| p.socket),
-					Some(Request::Play(play)) => play.handshake(passphrase.as_ref()).await.map(|p| p.socket),
+					Some(Request::Publish(publish)) => publish.handshake(encryption.as_ref()).await.map(|p| p.socket),
+					Some(Request::Play(play)) => play.handshake(encryption.as_ref()).await.map(|p| p.socket),
 					None => panic!("the listener stopped"),
 				}
 			},
@@ -1171,7 +1172,7 @@ async fn a_publish_handshake_reads_no_media() {
 				let Some(Request::Publish(publish)) = server.accept().await else {
 					panic!("m=publish must create a publish request");
 				};
-				publish.handshake(Some(&passphrase)).await
+				publish.handshake(Some(&Encryption::new(passphrase.clone()))).await
 			},
 			async {
 				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
@@ -1383,7 +1384,7 @@ async fn passthrough_over_srt_and_a_relay_is_verbatim() {
 		assert_eq!(publish.resource(), "live");
 		assert_eq!(publish.stream_id(), None);
 		let mut import = Import::new(&source, name.clone());
-		import.passthrough = true;
+		import.mode = ImportMode::Passthrough;
 		import.ingest.linger = Duration::from_secs(5);
 		publish.accept(import).await.unwrap();
 	};
@@ -1425,7 +1426,7 @@ async fn a_disconnect_interrupts_a_blocked_send() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	publisher.feed(Bytes::from_static(&CLIP[..48 * 188]), None).unwrap();
 	let consumer = origin.consume();
 	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
@@ -1454,7 +1455,7 @@ async fn passthrough_reanchors_at_the_pcr_break() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	let clip = Bytes::from_static(&CLIP[..48 * 188]);
 	publisher.feed(clip.clone(), None).unwrap();
 	let consumer = origin.consume();
@@ -1507,7 +1508,7 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	let publish = async move {
 		// This 400 kbit/s capture carries 25 TS packets per 94 ms.
 		for (i, chunk) in CLIP[..800 * 188].chunks(25 * 188).enumerate() {
@@ -1552,10 +1553,10 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 async fn passthrough_rejects_program_selection_before_dialing() {
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-	import.passthrough = true;
+	import.mode = ImportMode::Passthrough;
 	import.program = Some(Program::All);
 	let client = crate::Client::new("127.0.0.1:0".parse().unwrap(), "live", Config::default()).unwrap();
-	assert!(matches!(client.pull(import).await, Err(Error::ProgramWithPassthrough)));
+	assert!(matches!(client.pull(import).await, Err(Error::ProgramModeConflict)));
 }
 
 /// A refused caller cannot change the listener's direction for the next handshake.
@@ -1607,7 +1608,8 @@ async fn accept_libsrt_on(mut server: Server) {
 		else {
 			panic!("expected a publish")
 		};
-		let result = publish.handshake(local.as_ref()).await.map(|p| p.socket);
+		let encryption = local.map(Encryption::new);
+		let result = publish.handshake(encryption.as_ref()).await.map(|p| p.socket);
 		if let Some(reason) = rejection {
 			assert_eq!(refused(result), reason);
 			assert!(!peer.wait().await.unwrap().success());
@@ -1738,14 +1740,14 @@ async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 
 	let (ingest, mut caller, _) = publishing(
 		|import| {
-			import.passthrough = true;
+			import.mode = ImportMode::Passthrough;
 			import.program = Some(Program::All);
 		},
 		true,
 	)
 	.await;
 	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
-		Err(Error::ProgramWithPassthrough) => {}
+		Err(Error::ProgramModeConflict) => {}
 		other => panic!("not refused: {other:?}"),
 	}
 }

@@ -30,7 +30,7 @@ the direction and resource come from the SRT stream ID:
 - Otherwise the raw stream id (e.g. OBS-style `app/key`), always ingest.
 
 A request waits for its broadcast to be announced, so a player may connect
-before the publisher does. Set `Import::passthrough` and `Export::passthrough`
+before the publisher does. Set `Import::mode` and `Export::passthrough`
 to carry a complete multiplex verbatim, paced by PCR at the negotiated delay.
 In the default mode, a multi-program feed is refused unless
 `Import::program` picks one program (`Program::One(n)`) or every program
@@ -84,7 +84,7 @@ it applies to every session that shares it.
 
 ### Encryption
 
-Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with
+Set `Import::encryption` or `Export::encryption` to encrypt a connection with
 AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
 accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
