@@ -87,8 +87,9 @@ async fn main() -> anyhow::Result<()> {
 		.map(|port| port.parse())
 		.transpose()?
 		.unwrap_or(4444);
+	let http = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
 	let mut config = moq_tokio::server::Config::default();
-	config.listen.bind = Some(format!("127.0.0.1:{port}").parse()?);
+	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(http.local_addr()?));
 	config.listen.tls.generate = vec!["localhost".into()];
 	let listener = config.init()?.listen().await?;
 	let addr = listener.local_addr().context("missing WebTransport address")?;
@@ -98,7 +99,6 @@ async fn main() -> anyhow::Result<()> {
 		.into_iter()
 		.next()
 		.context("missing certificate")?;
-	let http = tokio::net::TcpListener::bind(addr).await?;
 	let app = axum::Router::new().route(
 		"/certificate.sha256",
 		axum::routing::get(move || async move { ([("access-control-allow-origin", "*")], fingerprint) }),

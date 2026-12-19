@@ -74,7 +74,7 @@ jobs:
         run: >-
           git clean -ffdx
           -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle
-          -e /demo/carla/bridge/target -e /target
+          -e /demo/carla/bridge/target -e /demo/relay-free/target -e /target
 
       # Uses the shared remote mbx cache the runner's unit exports
       # (kixel-ai/dotfiles' ci-slot/), without B2 credentials. The runner also

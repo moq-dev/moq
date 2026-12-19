@@ -540,6 +540,10 @@
     "typedoc@0.28.20": "patches/typedoc@0.28.20.patch",
   },
   "overrides": {
+    "chokidar@3": {
+      ".": "^4.0.3",
+    },
+    "glob": "^14.0.6",
     "minimatch": "^11.0.8",
     "postcss-selector-parser@6": {
       ".": "^7.1.7",

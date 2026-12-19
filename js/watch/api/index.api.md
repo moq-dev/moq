@@ -171,6 +171,7 @@ export type PlayerInput = {
 	video: {
 		backend: Signals.Getter<Video.Backend>;
 		canvas: Signals.Getter<Video.Canvas | undefined>;
+		measureTiming: Signals.Getter<boolean>;
 		priority: Signals.Getter<number>;
 		target: Signals.Getter<Video.Target | undefined>;
 		visible: Signals.Getter<Video.Visible>;
@@ -181,9 +182,7 @@ export type PlayerInput = {
 	};
 };
 
-export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> } & {
-	video?: Signals.Inputs<PlayerInput["video"]> & Pick<Video.DecoderProps, "measureTiming">;
-};
+export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Signals.Inputs<PlayerInput[K]> };
 
 export * as Signals from "@moq/signals";
 
@@ -263,6 +262,7 @@ export namespace Video {
 	}
 	export type DecoderInput = {
 		enabled: Signals.Getter<boolean>;
+		measureTiming: Signals.Getter<boolean>;
 		priority: Signals.Getter<number>;
 	};
 	export type DecoderOutput = {
@@ -279,7 +279,6 @@ export namespace Video {
 		timestamp: Signals.Getter<Clock.Duration | undefined>;
 	};
 	export type DecoderProps = Signals.Inputs<Video.DecoderInput> & {
-		measureTiming?: boolean;
 		source: Video.Source;
 		sync: Sync;
 	};
@@ -288,7 +287,7 @@ export namespace Video {
 		readonly decoded: Clock.Instant;
 		readonly ready: Clock.Instant;
 		readonly submitted: Clock.Instant;
-		readonly timestamp: number;
+		readonly timestamp: Clock.Duration;
 	}
 	export class Renderer {
 		constructor(props: Video.RendererProps);

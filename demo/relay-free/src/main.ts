@@ -73,7 +73,7 @@ async function main() {
 	});
 
 	const stopDecodeTiming = player.video.out.frameTiming.subscribe((sample) => {
-		if (sample) remember(decodeTiming, sample.timestamp, sample);
+		if (sample) remember(decodeTiming, sample.timestamp.asMicros(), sample);
 	});
 
 	let ready = false;
@@ -124,7 +124,8 @@ async function main() {
 			for (;;) {
 				const sample = await track.next();
 				if (timingTrack !== track) return;
-				if (!sample || !Array.isArray(sample.value?.frames)) {
+				if (!sample) return;
+				if (!Array.isArray(sample.value?.frames)) {
 					timingStatus.hidden = false;
 					return;
 				}

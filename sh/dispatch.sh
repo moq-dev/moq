@@ -237,9 +237,9 @@ module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-too
     tools='cargo jq' compiles='check fix' lane=rust fix memo
 # The relay-free producer and its transitive checkout dependencies.
 module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
-    tools='cargo clippy-driver jq' compiles='check fix' fix
+    tools='cargo clippy-driver jq' compiles='check fix' lane=rust fix memo
 # Keep the browser build alongside JS checks that recreate package dist directories.
-module relay_free_smoke '^(\.cargo/config\.toml$|Cargo\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/|sh/js/|js/|package\.json$|bun\.lock$|flake\.(nix|lock)$|rs/)' \
+module relay_free_smoke '^(\.cargo/config\.toml$|Cargo\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/|sh/js/|js/(net|json|watch|hang|signals|clock|common|libav|msf)/|package\.json$|bun\.lock$|flake\.(nix|lock)$|rs/)' \
     tools='cargo jq bun uv' lane=js_dist compiles=check
 # Standalone demo workspaces use only their own path dependencies and the
 # transitive non-dev path dependencies of those crates. Replace the trailing

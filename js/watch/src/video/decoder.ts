@@ -61,6 +61,8 @@ export type DecoderInput = {
 	 * `-128..=127` with higher sent first. Defaults to `Catalog.PRIORITY.video`.
 	 */
 	priority: Getter<number>;
+	/** Collect timing for pictures offered to the renderer. Defaults to false. */
+	measureTiming: Getter<boolean>;
 };
 
 /** Constructor properties for {@link Decoder}. */
@@ -69,13 +71,11 @@ export type DecoderProps = Inputs<DecoderInput> & {
 	source: Source;
 	/** Shared playback clock. */
 	sync: Sync;
-	/** Collect timing for pictures offered to the renderer. Defaults to false. */
-	measureTiming?: boolean;
 };
 
-/** Monotonic playback timestamps, keyed by the frame's presentation timestamp in microseconds. */
+/** Monotonic playback timestamps, keyed by the frame's presentation timestamp. */
 export interface FrameTiming {
-	readonly timestamp: number;
+	readonly timestamp: Duration;
 	readonly arrived: Instant;
 	readonly submitted: Instant;
 	readonly decoded: Instant;
@@ -164,7 +164,6 @@ export class Decoder {
 	readonly sync: Sync;
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
-	readonly #measureTiming: boolean;
 	// Publish timing from the same state as the frame it describes.
 	readonly #picture = new Signal<{ frame: VideoFrame; timing?: FrameTiming } | undefined>(undefined);
 
@@ -213,12 +212,12 @@ export class Decoder {
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
+			measureTiming: getter(props.measureTiming ?? false),
 			priority: getter(props?.priority ?? Catalog.PRIORITY.video),
 		};
 
 		this.source = props.source;
 		this.sync = props.sync;
-		this.#measureTiming = props.measureTiming ?? false;
 		// "auto" holds the arrival estimate plus the active rendition's catalog `delay`, floored at the
 		// catalog requirement. The estimate cancels any offset between tracks, so the delay is added
 		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
@@ -384,7 +383,7 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
-			measureTiming: this.#measureTiming,
+			measureTiming: this.in.measureTiming,
 		});
 		this.#selection.set({ kind: "selected", rendition });
 		// Whether the rendition is still waiting to replace the active one: neither promoted nor failed.
@@ -612,7 +611,7 @@ interface RenditionProps {
 	key: Key;
 	// The subscription's priority.
 	priority: Getter<number>;
-	measureTiming: boolean;
+	measureTiming: Getter<boolean>;
 }
 
 /** One rendition's playback through one WebCodecs decoder. */
@@ -701,7 +700,9 @@ class Rendition {
 		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
-		if (props.measureTiming) this.#decodeTiming = new Map();
+		this.#signals.run((effect) => {
+			this.#decodeTiming = effect.get(props.measureTiming) ? new Map() : undefined;
+		});
 
 		this.#signals.run(this.#run.bind(this));
 	}
@@ -767,9 +768,9 @@ class Rendition {
 					if (signal.aborted) return;
 					const timing = this.#decodeTiming?.get(frame.timestamp);
 					this.#decodeTiming?.delete(frame.timestamp);
-					const frameTiming = timing && { ...timing, timestamp: frame.timestamp, decoded: now() };
-					this.#count({ decoded: 1 });
 					const timestamp = Duration.micros(frame.timestamp);
+					const frameTiming = timing && { ...timing, timestamp, decoded: now() };
+					this.#count({ decoded: 1 });
 					const generation = this.#generation;
 					if (this.#late(timestamp)) {
 						// Late frame, don't render it.

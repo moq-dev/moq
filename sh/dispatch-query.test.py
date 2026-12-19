@@ -196,6 +196,7 @@ class QueryTests(unittest.TestCase):
             ("rs/moq-net/src/lib.rs", True),
             ("py/moq-rs/example.py", True),
             ("js/net/src/index.ts", True),  # The relay-free smoke builds its Rust producer.
+            ("js/publish/src/index.ts", False),
             ("kt/example.kt", True),
             ("infra/moq-sh/install.sh", False),
             (".github/workflows/queue.yml", False),
@@ -395,6 +396,7 @@ class QueryTests(unittest.TestCase):
             ("rs/deep/src/lib.rs", True, True),
             ("rs/other/src/lib.rs", False, False),
             ("js/watch/src/video/decoder.ts", False, True),
+            ("js/publish/src/index.ts", False, False),
         ):
             with self.subTest(path=path):
                 self.change(path)

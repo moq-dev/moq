@@ -520,7 +520,7 @@ it("keeps frame timing when WebCodecs truncates fractional microseconds", async 
 		] as const) {
 			feeds.push(0, sample(0n, input));
 			await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === output);
-			expect(playback.decoder.out.frameTiming.peek()?.timestamp).toBe(output);
+			expect(playback.decoder.out.frameTiming.peek()?.timestamp.asMicros()).toBe(output);
 		}
 	} finally {
 		playback.close();
