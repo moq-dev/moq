@@ -1101,7 +1101,7 @@ impl Identity {
 		&mut self,
 		reader: &mut Reader<R>,
 	) -> anyhow::Result<Option<ts::Republished>> {
-		let mut decoder = &mut self.decoder;
+		let decoder = &mut self.decoder;
 		let pending = &mut self.pending;
 		let report = &mut self.report;
 		let sections = report.as_ref().map(crate::report::Stats::sections);
