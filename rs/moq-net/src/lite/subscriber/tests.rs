@@ -6450,8 +6450,8 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 			"parked={parked}: the span's next start lost its proof"
 		);
 		assert!(
-			tail_read.lost(std::slice::from_ref(&(7..8))),
-			"parked={parked}: the unknown span remains unproven"
+			!tail_read.lost(std::slice::from_ref(&(7..8))),
+			"parked={parked}: proof above the evicted span remains pending"
 		);
 		drop(tail_read);
 		if let Some(accepted) = accepted {

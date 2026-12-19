@@ -1741,12 +1741,13 @@ impl GroupRecv {
 	/// Lite-07: a stream the transport evicted after its header but before its span was
 	/// accounted for discarded the GROUP_END that proved the starts inside the span, and the
 	/// publisher, which may have seen its FIN acknowledged, never names them again: the
-	/// subscription's tail stops vouching for them (see [`Tail::forget_span`]).
+	/// subscription's tail stops vouching for them until the control stream names them again
+	/// (see [`Tail::forget_span`]).
 	fn forget_span(&self) {
 		let Some((subscribe, key)) = self.unspanned else {
 			return;
 		};
-		if !self.reader.evicted() || !self.reader.fin() || !self.subscriber.version.has_group_span() {
+		if !self.reader.evicted() || !self.subscriber.version.has_group_span() {
 			return;
 		}
 		if let Some(entry) = self.subscriber.subscribes.lock().get(&subscribe)
