@@ -40,8 +40,8 @@ pub enum Error {
 	#[error("SRT passthrough cannot select a program")]
 	ProgramWithPassthrough,
 
-	/// A capped publisher sent MPEG-TS past its [`Import::rate`](crate::Import::rate) cap plus
-	/// burst, so the ingest closed the session. `cap` is the sustained rate it exceeded.
+	/// A capped publisher sent MPEG-TS past its configured cap plus burst, so the ingest closed the
+	/// session. `cap` is the sustained rate it exceeded.
 	#[error("MPEG-TS exceeded the {} bps cap plus burst", cap.as_bps())]
 	#[non_exhaustive]
 	RateLimited {
