@@ -123,6 +123,9 @@ impl Transcoder {
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
+		if config.linger > std::time::Duration::ZERO && config.sessions.is_set() {
+			return Err(Error::LingerWithSessions);
+		}
 		config.encoder.qp.validate()?;
 		for (index, target) in config.audio.iter().enumerate() {
 			if config.audio[..index].contains(target) {
@@ -410,6 +413,22 @@ mod tests {
 			matches!(err, Error::Video(moq_video::Error::UnsupportedConfig(_))),
 			"{err:?}"
 		);
+	}
+
+	#[test]
+	fn linger_and_sessions_are_refused_together() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let config = Config {
+			linger: std::time::Duration::from_secs(1),
+			sessions: Sessions::new(std::num::NonZeroUsize::MIN),
+			..Default::default()
+		};
+		let err = match Transcoder::new(source.consume(), output, config) {
+			Err(err) => err,
+			Ok(_) => panic!("accepted linger with sessions"),
+		};
+		assert!(matches!(err, Error::LingerWithSessions));
 	}
 
 	/// A live source broadcast, whose producers keep its tracks open.

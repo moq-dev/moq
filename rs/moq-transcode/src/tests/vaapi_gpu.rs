@@ -73,13 +73,15 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		rung.max_framerate = max.map(|fps| moq_video::FrameRate::new(fps, 1).unwrap());
 		rung
 	};
+	let ladder = Ladder::new([
+		rung(1080, 8_000_000, Some(H264), None),
+		rung(720, 2_500_000, None, Some(30)),
+		rung(720, 2_500_000, Some(H265), Some(30)),
+	])
+	.unwrap();
 	let config = Config {
-		ladder: Ladder::new([
-			rung(1080, 8_000_000, Some(H264), None),
-			rung(720, 2_500_000, None, Some(30)),
-			rung(720, 2_500_000, Some(H265), Some(30)),
-		])
-		.unwrap(),
+		ladder,
+		codec_fallback: true,
 		encoder: crate::Encoder {
 			backend: moq_video::encode::Backend::Named("vaapi".to_string()),
 			device: device.clone(),

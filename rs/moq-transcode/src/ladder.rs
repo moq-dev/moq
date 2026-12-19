@@ -16,14 +16,8 @@ pub struct Rung {
 	/// derivative catalog.
 	pub bitrate: moq_net::bandwidth::Rate,
 
-	/// The output codec, or `None` for the default, H.264.
-	///
-	/// Setting a codec on any rung makes the ladder codec-aware: every rung in a codec other
-	/// than the source's, `None` included for H.264, is a fallback for players that can't decode
-	/// the source, kept at the source's size and at any bitrate, and ranked one
-	/// [preference](hang::catalog::VideoConfig::preference) below the source. A ladder that
-	/// sets no codec, like the default, keeps every rung in the source's tier and under its
-	/// bitrate.
+	/// The output codec, or `None` for the default, H.264. Fallback eligibility is configured
+	/// explicitly on [`crate::Config::codec_fallback`].
 	pub codec: Option<moq_video::encode::Codec>,
 
 	/// The highest frame rate to encode, or `None` for the source's own.
@@ -224,10 +218,18 @@ impl Ladder {
 	/// `video`, so a capped rung that a transcode leaves out for groups too short to meet its
 	/// cap still appears here.
 	/// Smaller rungs must undercut any advertised source bitrate. At equal resolution a
-	/// rung must undercut a known bitrate or convert interlaced video to progressive. A
-	/// codec fallback (see [`Rung::codec`]) is exempt from both.
+	/// rung must undercut a known bitrate or convert interlaced video to progressive. The
+	/// fallback policy on [`crate::Config`] is disabled.
 	pub fn resolve<'a>(&self, video: &'a hang::catalog::Video) -> Option<Plan<'a>> {
-		let (name, rungs) = self.plan(video)?;
+		self.resolve_with(video, false)
+	}
+
+	/// Resolve the ladder with codec fallback enabled when requested.
+	///
+	/// Use the same value as [`crate::Config::codec_fallback`] to preview the
+	/// rungs a transcode will publish.
+	pub fn resolve_with<'a>(&self, video: &'a hang::catalog::Video, codec_fallback: bool) -> Option<Plan<'a>> {
+		let (name, rungs) = self.plan(video, codec_fallback)?;
 		Some(Plan {
 			source: name,
 			rungs: rungs
@@ -247,7 +249,12 @@ impl Ladder {
 	///
 	/// Empty when no source is usable or no rung fits.
 	pub fn yields(&self, video: &hang::catalog::Video) -> Vec<Rung> {
-		let Some((_, rungs)) = self.plan(video) else {
+		self.yields_with(video, false)
+	}
+
+	/// Return the configured rungs with codec fallback enabled when requested.
+	pub fn yields_with(&self, video: &hang::catalog::Video, codec_fallback: bool) -> Vec<Rung> {
+		let Some((_, rungs)) = self.plan(video, codec_fallback) else {
 			return Vec::new();
 		};
 		rungs.into_iter().map(|(rung, _)| *rung).collect()
@@ -255,9 +262,14 @@ impl Ladder {
 
 	/// The source a fresh transcode would pick, and each rung resolved against it beside the
 	/// configured rung it came from.
-	fn plan<'a>(&self, video: &'a hang::catalog::Video) -> Option<(&'a str, Vec<(&Rung, crate::catalog::Resolved)>)> {
+	fn plan<'a>(
+		&self,
+		video: &'a hang::catalog::Video,
+		codec_fallback: bool,
+	) -> Option<(&'a str, Vec<(&Rung, crate::catalog::Resolved)>)> {
 		let (name, source, _) = crate::catalog::candidates(video).next()?;
-		let rungs = crate::catalog::resolve_configured(self, crate::Deinterlace::Auto, name, source).ok()?;
+		let rungs =
+			crate::catalog::resolve_configured(self, crate::Deinterlace::Auto, codec_fallback, name, source).ok()?;
 		Some((name, rungs))
 	}
 }

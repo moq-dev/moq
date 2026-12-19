@@ -1031,7 +1031,7 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 		rung(720, 3_000_000, Some(H265), None),
 	])
 	.unwrap();
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
+	let resolved = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input).unwrap();
 	let rate = |fps| Some(moq_video::FrameRate::new(fps, 1).unwrap());
 	let shapes: Vec<_> = resolved
 		.iter()
@@ -1058,7 +1058,7 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 	// at its size is the fallback.
 	let mut input = source(1920, 1080, Some(6_000_000));
 	input.framerate = Some(60.0);
-	let names: Vec<_> = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input)
+	let names: Vec<_> = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input)
 		.unwrap()
 		.into_iter()
 		.map(|rung| rung.name)
@@ -1128,7 +1128,7 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 	])
 	.unwrap();
 	let publish = |input: &VideoConfig| -> Vec<Published> {
-		resolve_rungs(&ladder, Deinterlace::Auto, "video", input)
+		resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", input)
 			.unwrap()
 			.into_iter()
 			.map(|rung| Published {
@@ -1162,10 +1162,9 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 	assert!(published.iter().all(|rung| rung.entry.preference == -1));
 }
 
-/// A ladder that sets no codec, like the default, keeps every rung in the source's tier and
-/// under its bitrate whatever the source's codec, as before rungs had a codec: a player that
-/// decodes the source still steps down the H.264 rungs. Setting a codec on any rung makes the
-/// ladder codec-aware, and every rung outside the source's codec a fallback.
+/// A ladder with codec fallback disabled keeps every rung in the source's tier and under its
+/// bitrate whatever the source's codec. Enabling `codec_fallback` makes every rung outside the
+/// source's codec a fallback.
 #[test]
 fn an_implicit_ladder_is_never_a_fallback() {
 	let ladder = Ladder::new([rung(720, 2_500_000, None, None), rung(1080, 8_000_000, None, None)]).unwrap();
@@ -1197,7 +1196,7 @@ fn an_implicit_ladder_is_never_a_fallback() {
 		assert_eq!(published[0].entry.preference, 2, "{}", input.codec);
 	}
 
-	// An explicit H.264 rung opts the implicit ones in with it: the group shares one tier.
+	// Naming a codec does not enable fallback policy or exempt the rung from filtering.
 	let ladder = Ladder::new([
 		rung(720, 2_500_000, None, None),
 		rung(1080, 8_000_000, Some(moq_video::encode::Codec::H264), None),
@@ -1210,17 +1209,16 @@ fn an_implicit_ladder_is_never_a_fallback() {
 		.iter()
 		.map(|rung| (rung.name.as_str(), rung.fallback))
 		.collect();
-	assert_eq!(shapes, [("video/720p", true), ("video/1080p", true)]);
+	assert_eq!(shapes, [("video/720p", false)]);
 
-	// So does a codec set on any rung, even one in the source's: the ladder is codec-aware, and an
-	// H.264-only player still gets the 1080p rung it can decode.
+	// The explicit policy enables fallback behavior when requested.
 	let ladder = Ladder::new([
 		rung(720, 2_500_000, Some(moq_video::encode::Codec::H265), Some(30)),
 		rung(1080, 8_000_000, None, None),
 	])
 	.unwrap();
 	input.framerate = Some(60.0);
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
+	let resolved = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input).unwrap();
 	let shapes: Vec<_> = resolved
 		.iter()
 		.map(|rung| (rung.name.as_str(), rung.fallback))

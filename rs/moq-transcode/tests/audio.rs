@@ -297,7 +297,6 @@ async fn two_rungs_share_demand_outside_the_video_budget() {
 	let (input, _catalog, track) = source();
 	let mut config = config();
 	config.sessions = moq_transcode::Sessions::new(std::num::NonZeroUsize::MIN);
-	config.linger = std::time::Duration::from_secs(10);
 	let mut second = AudioRung::new(encode::Codec::Opus);
 	second.layout = Some(moq_audio::Layout::Stereo);
 	config.audio.push(second);

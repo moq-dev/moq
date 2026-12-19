@@ -10,6 +10,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::Ladder;
 
 /// An audio target offered for each language and label in the source catalog.
+/// AAC requires a platform encoder on macOS or Windows. Linux supports Opus and uncompressed
+/// PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioRung {
@@ -41,13 +43,18 @@ pub struct Config {
 	/// Candidate output renditions, lowest first. Never upscale. Rungs must
 	/// undercut the known source bitrate, and at equal size need a known bitrate
 	/// to undercut, except when converting fields to progressive video. A codec
-	/// fallback (see [`Rung::codec`](crate::Rung::codec)) is kept at the source's
+	/// fallback (see [`Self::codec_fallback`]) is kept at the source's
 	/// size and any bitrate.
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
 	/// takes the rungs in any order and refuses an ambiguous ladder.
 	pub ladder: Ladder,
+
+	/// Whether rungs whose codec differs from the source are fallbacks for players that cannot
+	/// decode the source. Fallbacks are kept at the source's size and any bitrate and ranked one
+	/// [preference](hang::catalog::VideoConfig::preference) below the source.
+	pub codec_fallback: bool,
 
 	/// Distinct audio targets, empty by default. With [`Self::source`], a source of the
 	/// same language, label and codec serves a target if it also meets any requested
@@ -85,7 +92,7 @@ pub struct Config {
 	/// open group, aborting it after eight seconds without a decoded frame.
 	/// Either way it releases the encoder and its share of the source decode.
 	/// [`crate::active::Rendition::frames`] includes video encoded while idle.
-	/// Defaults to zero and is ignored when [`Self::sessions`] sets a budget.
+	/// Defaults to zero. It cannot be combined with [`Self::sessions`].
 	pub linger: Duration,
 }
 
@@ -127,11 +134,7 @@ pub struct Encoder {
 
 impl Config {
 	pub(crate) fn effective_linger(&self) -> Duration {
-		if self.sessions.is_set() {
-			Duration::ZERO
-		} else {
-			self.linger
-		}
+		self.linger
 	}
 
 	/// The source decoder: the configured implementation and device,
@@ -190,7 +193,7 @@ impl Sessions {
 	}
 
 	/// Whether a budget is set.
-	fn is_set(&self) -> bool {
+	pub(crate) fn is_set(&self) -> bool {
 		self.0.is_some()
 	}
 

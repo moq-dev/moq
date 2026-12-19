@@ -381,35 +381,32 @@ feature (links libpipewire).
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
-moq ... transcode --rung 1080:8000000:h264 --rung 720:2500000::30
-moq ... transcode --no-video-rungs --audio-rung opus:32000:1
+moq ... transcode --rung size=1080,bitrate=8000000,codec=h264,fps=30 --codec-fallback
+moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=mono
 ```
 
-Use `--audio-rung opus` to make AAC stereo or mono available to Opus players,
-including on Linux and on audio-only broadcasts. Repeat the flag for more
-targets. Choose `mono` (1) or `stereo` (2), as in `opus:mono` or `opus:96000:stereo`.
+Use `--audio-rung codec=opus` to make Opus stereo or mono available on Linux and
+on audio-only broadcasts. Repeat the flag for more targets. Choose `mono` (1) or
+`stereo` (2), as in `layout=mono` or `bitrate=96000,layout=stereo`.
 Each language and label keeps its originals. A source with the requested codec
 and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
-reference the original video without opening video codecs on this host. AAC output requires macOS or Windows.
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows. Linux supports Opus and PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
 
 Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
 
-A rung is `size:bitrate[:codec[:fps]]`. The codec (`h264`, the default, or
-`h265`) and the frame rate cap, in whole frames per second, are optional. Naming
-a codec on any rung makes every rung in a codec other than the source's a
-fallback for players that can't decode the source, including rungs that name no
-codec when that is H.264. A fallback is kept at the source's size and any bitrate
-and ranked below the source, so `--rung 1080:8000000:h264` makes a 1080p60 HEVC source playable where
-only H.264 is. A ladder that names no codec keeps its rungs in the source's tier
-and under its bitrate. A faster source is divided down to the cap, keeping every other frame
+A rung keeps the released `size:bitrate` form, such as `720:2500000`, or uses
+comma-separated `key=value` pairs such as `size=1080,bitrate=8000000,codec=h264,fps=30`.
+The codec (`h264`, the default, or `h265`) and frame rate cap are optional. Add
+`--codec-fallback` to keep rungs whose codec differs from the source at any bitrate
+and rank them below the source for players that cannot decode it. Rungs still cannot
+exceed the source's size.
+Without that flag, codec selection does not alter filtering. A faster source is divided down to the cap, keeping every other frame
 for 60 to 30 or 50 to 25 fps, with each group opening on its keyframe in place
 of the frame due next; a source that advertises no frame rate leaves a capped
 rung out, as does one whose declared longest group (`sync.interval`) spans fewer
 frames than the cap divides by. Video groups shorter than that interval, such as
 ones cut to an interval the audio sets, still run above the cap while they last.
-Leave a field empty for its default, as in `720:2500000::30`.
-
 Publishes `cam.hang/transcode.hang` whose catalog references the source's
 rendition and adds rungs only encoded while someone watches them. Interlaced
 sources can get a progressive rung at the same size. The source is the

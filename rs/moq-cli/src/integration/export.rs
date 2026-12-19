@@ -1519,9 +1519,9 @@ async fn audio_only_transcode() {
 				"transcode",
 				"--no-video-rungs",
 				"--audio-rung",
-				"opus:96000:2",
+				"codec=opus,bitrate=96000,layout=stereo",
 				"--audio-rung",
-				"opus:mono",
+				"codec=opus,layout=mono",
 			],
 		)
 		.spawn()
