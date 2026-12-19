@@ -255,8 +255,9 @@ android *args:
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-android-test --all-targets "$@" -- -D warnings
 
 # Run rs/moq-android-test's MediaCodec tests on the Android device or emulator
-# adb reaches, as a shell process. Needs an NDK, like `android`, and adb, both
-# in `nix develop .#android-test`; `just kt android-test` runs them in an app.
+# adb reaches, as a shell process. Needs an NDK and adb (both in `nix develop
+# .#android` for a connected device, or `.#android-test` for an emulator);
+# `just kt android-test` runs them in an app.
 # android.yml's `emulator` job runs both on an x86_64 emulator.
 [positional-arguments]
 android-test *args:

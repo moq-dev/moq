@@ -607,7 +607,7 @@
           {
             android = mkDevShell {
               rust = true;
-              packages = rust;
+              packages = rust ++ [ pkgs.android-tools ];
               env.ANDROID_NDK_HOME = "${sdk.ndk-bundle}/libexec/android-sdk/ndk/${ndkVersion}";
             };
             android-test = mkDevShell {
@@ -692,7 +692,8 @@
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
           # Android backends locally, as android.yml does on its runner's NDK,
-          # fetching only the NDK. Here rather than in devShells so cache-warm
+          # fetching only the NDK (plus `adb` for `just rs android-test` against
+          # a connected device). Here rather than in devShells so cache-warm
           # never publishes the SDK to nix.moq.dev and `nix flake check` never
           # evaluates it, as for android-test.
           android = androidShells.android or { };
