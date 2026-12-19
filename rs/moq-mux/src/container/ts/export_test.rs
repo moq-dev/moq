@@ -11042,13 +11042,17 @@ async fn a_subscription_states_the_whole_delay() {
 			true => delay,
 			false => Duration::ZERO,
 		};
+		let order = match replay {
+			true => moq_net::track::Order::Ascending,
+			false => moq_net::track::Order::Descending,
+		};
 		assert_eq!(
 			subscription.ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(min),
 				max: Some(delay),
 			})
-			.with_order(moq_net::track::Order::Descending)],
+			.with_order(order)],
 			"replay: {replay}"
 		);
 		drop((live, catalog));
