@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode } from "./error.ts";
@@ -39,6 +41,55 @@ for (const release of [false, true]) {
 		}
 	});
 }
+
+test("dropping a createTrack ends held groups and the track reader", async () => {
+	for (const replace of [false, true]) {
+		const clock = new Manual();
+		const installed = clock.install();
+		const origin = new OriginProducer();
+		const route = origin.route(Path.from("room"));
+		const following = origin.follow(Path.from("room"));
+		let replacement: TrackProducer | undefined;
+		try {
+			const old = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+			await yieldNow();
+			const consumer = following.active.peek();
+			if (!consumer) throw new Error("expected followed broadcast");
+			const reader = consumer.track("video").subscribe().ordered();
+			await yieldNow();
+			old.appendGroup(textFrame("old", Timestamp.fromMillis(1000)));
+			const group = await reader.nextGroup();
+			if (!group) throw new Error("expected open group");
+			expect(await group.readFrame().then(frameText)).toBe("old");
+			const frame = group.readFrame().then(
+				() => undefined,
+				(error: unknown) => error as Error,
+			);
+			const next = reader.nextGroup().then(
+				() => undefined,
+				(error: unknown) => error as Error,
+			);
+			old.close();
+			await clock.advance(Duration.ZERO);
+			await yieldNow();
+			if (replace) {
+				replacement = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+				replacement.appendGroup(textFrame("new", Timestamp.fromMillis(2000))).finish();
+			}
+			const error = old.closed.peek();
+			if (!(error instanceof Error)) throw new Error("expected dropped track error");
+			expect(await frame).toBe(error);
+			expect(await next).toBe(error);
+			reader.close();
+		} finally {
+			following.close();
+			replacement?.close();
+			route.broadcast.close();
+			origin.close();
+			installed.close();
+		}
+	}
+});
 
 test("an unanswered track request is refused with the dropped producer's error", async () => {
 	const broadcast = new BroadcastProducer();

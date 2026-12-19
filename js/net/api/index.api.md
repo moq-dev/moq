@@ -366,6 +366,9 @@ export namespace Errors {
 		constructor(timeout: Duration);
 		readonly timeout: Duration;
 	}
+	export class Dropped extends Error {
+		constructor(message?: string);
+	}
 	export class FrameTooLarge extends Errors.Stream {
 		constructor(options?: {
 			cause?: unknown;

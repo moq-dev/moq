@@ -337,7 +337,7 @@ test("a failed window refresh releases the track and reports its cause", async (
 	} finally {
 		append.mockRestore();
 	}
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 	expect(() => producer.push({ n: 2 }, Time.Timestamp.fromMillis(30))).toThrow(failure);
 	expect(() => producer.pop(1, Time.Timestamp.fromMillis(30))).toThrow(failure);
 	expect(() => producer.finish()).toThrow(failure);

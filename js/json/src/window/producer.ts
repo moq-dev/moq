@@ -189,8 +189,9 @@ export class Producer<T> {
 	}
 
 	/**
-	 * Release the track without finishing it, so readers see it end short rather than a complete
-	 * window. Idempotent, and a no-op after {@link finish}: the window is already complete.
+	 * Release the track without finishing it. Readers see terminal {@link Moq.Errors.Dropped} rather
+	 * than a complete window. Idempotent, and a no-op after {@link finish}: the window is already
+	 * complete.
 	 */
 	close(): void {
 		this.#close(false);
@@ -205,8 +206,6 @@ export class Producer<T> {
 		if (finish) {
 			this.#group?.finish();
 			this.#track.finish();
-		} else {
-			this.#group?.abort();
 		}
 		this.#track.close();
 		this.#group = undefined;

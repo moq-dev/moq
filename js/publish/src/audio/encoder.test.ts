@@ -1471,7 +1471,7 @@ test("a failed audio encoder keeps its last catalog config disabled", async () =
 	const failure = new Error("audio encoder failed");
 	live.fail(failure);
 	for (let i = 0; i < 10; i++) await Promise.resolve();
-	expect(env.track.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+	expect(env.track.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 	expect(env.encoder.out.error.peek()).toBe(failure);
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ codec: "opus", enabled: false });
 	expect(env.encoder.out.active.peek()).toBe(false);
@@ -1534,7 +1534,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		const failure = new Error("audio codec failed");
 		live.fail(failure);
 		await settle();
-		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+		expect(subscriber.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect((await catalog.latest())?.value.audio?.renditions.audio?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
@@ -1802,7 +1802,7 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 		subscriber = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
 		expect(encoder.out.error.peek()).toBe(failure);
-		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+		expect(subscriber.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 	} finally {
 		subscriber?.close();
 		encoder.close();

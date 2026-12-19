@@ -5,7 +5,7 @@ import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Origin, Path, StreamCode, Time, Track } from "@moq/net";
+import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
@@ -1297,7 +1297,7 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
@@ -1319,7 +1319,7 @@ test("closing a rendition's track unfinished fails its slot", async () => {
 	await settle();
 	video.track.peek()?.close();
 	await settle();
-	expect(video.slot.peek()?.error.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(video.slot.peek()?.error.peek()).toBeInstanceOf(NetError.Dropped);
 
 	broadcast.close();
 });
