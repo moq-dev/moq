@@ -2055,7 +2055,6 @@ impl Subscriber {
 			// going out over what another's already settled.
 			Inner::Resume(resume, logical) => loop {
 				logical.dropping = true;
-				resume.rejudge(&mut logical.record);
 				// What any copy declared skipped, one the front served before too, goes first: a
 				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
 				// as the serving copy giving up a gap it never received, goes out over none of it.
@@ -2284,7 +2283,10 @@ impl Subscriber {
 			}
 			// The copies take the change now, not on the next read, so it reaches their
 			// sources even while nobody reads.
-			Inner::Resume(resume, _) => resume.mirror().sync(),
+			Inner::Resume(resume, logical) => {
+				resume.mirror().sync();
+				resume.rejudge(&mut logical.record);
+			}
 		}
 		// Retire the gaps the ranges left behind now, not on the next read.
 		self.settle_record(None);

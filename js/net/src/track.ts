@@ -8586,7 +8586,6 @@ export class Subscriber {
 	// one reports what its routes' copies gave up.
 	#tryDrop(drain = false): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
-			this.#rejudgeResumed();
 			this.#resumeDropping = true;
 			for (;;) {
 				// What any copy declared skipped, one the front served before too, goes first: a skip
@@ -9919,6 +9918,7 @@ export class Subscriber {
 		const subscription = subscriptionDefaults(options);
 		const order = this.#state.update.policy().order;
 		const replaced = this.#state.update.set(subscription, retune);
+		this.#rejudgeResumed();
 		const reordered = order !== this.#state.update.policy().order;
 		if (replaced === "replaced" || (replaced && this.#refusal)) this.#resolve();
 		else if (
