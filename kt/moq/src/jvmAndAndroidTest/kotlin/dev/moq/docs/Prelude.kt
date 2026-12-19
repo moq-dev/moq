@@ -13,3 +13,5 @@ val pts: dev.moq.Timestamp
     get() = TODO()
 val rgba: ByteArray
     get() = TODO()
+val viewerDone: kotlinx.coroutines.Deferred<Unit>
+    get() = TODO()

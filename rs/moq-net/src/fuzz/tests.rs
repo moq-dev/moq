@@ -119,3 +119,29 @@ fn regressions() {
 		}
 	}
 }
+
+/// Pin the complete JSON observation, including any projection the JS endpoint needs.
+#[test]
+fn shared_corpus() {
+	#[derive(serde::Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Case {
+		target: String,
+		selector: Vec<u8>,
+		observation: serde_json::Value,
+	}
+	let cases: Vec<Case> = serde_json::from_str(include_str!("../../fixtures/fuzz.json")).unwrap();
+	assert!(!cases.is_empty());
+	for case in cases {
+		let mut data = case.selector;
+		let hex = case.observation["hex"].as_str().unwrap();
+		assert!(hex.len().is_multiple_of(2));
+		data.extend(
+			(0..hex.len())
+				.step_by(2)
+				.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()),
+		);
+		let actual = serde_json::to_value(record(&case.target, &data)).unwrap();
+		assert_eq!(actual, case.observation, "{} {data:02x?}", case.target);
+	}
+}

@@ -1,5 +1,71 @@
 # Release performance comparison
 
+## lite-07 bounded reads (2026-12-13)
+
+Decided 2026-12-13 (maintainer, on
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571#issuecomment-7679452616)):
+the accepted cost of reading one held group per request in `fetch_range`
+is 548k to 1.12M instructions per group across relay topologies. The two
+historical lite-06 FETCH samples below cost 455k and 643k. The maintainer
+rejected specializing the shared cursor for one exact position and
+redesigning it.
+
+- **Protocol cost, accepted.** lite-07 has no FETCH: it asks for a held group
+  with a `SUBSCRIBE` bounded to it, so each hop opens a bidi stream for the
+  request and a uni stream for the group, four on a cold relay miss. lite-06's
+  FETCH carried the group inline on its one bidi stream. No cursor work removes
+  that floor, and lite-06 FETCH no longer exists to pair against.
+- **Amortized by spans.** `session_delivery_fetch_range` and
+  `session_delivery_fetch_frames` read one group per request, the shape lite-07
+  doesn't amortize. `session_delivery_fetch_span` reads the same bursts through
+  one bounded subscription each: at 16 groups a group costs 195k to 375k, below
+  lite-06 FETCH's per-group cost.
+- **Accidental cost, deferred.** The shared setup and lock-pass wins found
+  while measuring (coalescing `TrackRun::poll_track`'s passes, registering drop
+  and miss state lazily, and counting admission once at setup) belong to
+  [the track-lock quest](/quest/0.22.x/relay-track-lock.md), since every
+  subscription pays them.
+
+Swole sim instructions per group read (round total over viewers times burst),
+lite-07 relay backend at
+[06312c8703](https://github.com/moq-dev/moq/commit/06312c8703853ecac34633956180dc33d1ea3829)
+with the [session benchmark changes from moq-dev/moq#11625](https://github.com/moq-dev/moq/pull/11625)
+applied. The base revision alone has no span benchmark. The lite-06 column is
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571)'s historical
+sweep on
+[35e6841f4f](https://github.com/moq-dev/moq/commit/35e6841f4fdd52d025490d7e8a2d0af40609c7f2).
+
+| Shape (publishers / viewers / burst) | `fetch_range` | `fetch_span` | lite-06 FETCH |
+| --- | ---: | ---: | ---: |
+| 1 / 1 / burst 2 | 1,005,716 | 703,299 | |
+| 1 / 1 / burst 16 | 1,026,737 | 355,456 | |
+| 1 / 16 / burst 2 | 575,546 | 396,472 | |
+| 1 / 16 / burst 16 | 547,951 | 195,581 | |
+| 16 / 1 / burst 2 | 1,008,574 | 703,048 | |
+| 16 / 1 / burst 16 | 1,028,068 | 354,430 | |
+| 16 / 16 / burst 2 | 1,108,020 | 801,145 | 642,866 |
+| 16 / 16 / burst 16 | 1,115,044 | 374,500 | |
+
+| `fetch_frames` (publishers / viewers / frames) | lite-07 | lite-06 FETCH |
+| --- | ---: | ---: |
+| 1 / 1 / 4 | 1,007,113 | 454,553 |
+| 1 / 1 / 256 | 7,199,447 | |
+| 1 / 16 / 4 | 611,495 | |
+| 1 / 16 / 256 | 3,808,019 | |
+| 4 / 1 / 4 | 1,007,700 | |
+| 4 / 1 / 256 | 7,197,012 | |
+| 4 / 16 / 4 | 718,338 | |
+| 4 / 16 / 256 | 4,498,699 | |
+
+Rerun on an x86_64 Linux host (swole's simulator fingerprints only x86_64):
+
+```sh
+mkdir -p .tmp
+run_swole() { quest gate nix develop --command nix run --inputs-from . swole -- "$@" -- -p moq-relay --features test-support --bench session; }
+run_swole list | grep 'fetch_.*lite-07' >.tmp/rows
+run_swole sim --benchmarks .tmp/rows --report .tmp/sweep.json
+```
+
 ## Chat startup loss (2026-11-27)
 
 The groups `main` lost while `chat`'s 2,000 viewers joined were two things:
@@ -24,7 +90,7 @@ generator never counted.
   publisher opened their streams. The relay used less CPU in those rounds (1.9
   to 2.8 cores) than in clean ones (4.1 to 4.2), so it stops draining its one
   socket rather than running out of CPU.
-  [Relay receive backlog](/quest/0.22.x/relay-receive-backlog.md) owns the cause.
+  See the [dedicated I/O comparison](#dedicated-quic-io-2026-12-16) below.
 
 Read in key order, the backlog mostly shows as late groups and a lower
 delivered rate rather than as `loss_pct`. QUIC retransmits what the kernel
@@ -58,6 +124,40 @@ QUIC shards (`tokio-workers`, one socket each) neither relay queued more than
 separate the socket from the host. Per-group timings came from a scratch probe
 logging each publisher stream open, relay header decode, viewer arrival, and
 received drop; it did not land.
+
+### Dedicated QUIC I/O (2026-12-16)
+
+After [the track lock change](https://github.com/moq-dev/moq/pull/11546),
+[dedicated I/O](https://github.com/moq-dev/moq/pull/11540) kept the shared
+socket draining. Release overflowed in all ten rounds. The candidate and
+noq had zero kernel drops. All 2,000 viewers joined every round, and the
+candidate lost no groups. Its worst delivery exceeded noq's worst. Its
+worst lifetime p99, CPU and peak RSS stayed below release.
+
+| Metric | [Release](https://github.com/moq-dev/moq/commit/2942b7c20060b27a5e0f656adf91bffb8229f75e) | Candidate vs release | [noq](https://github.com/moq-dev/moq/commit/e3064ac47aabac97360a8242e369e78372e8a3d3) | Candidate vs noq |
+|---|---:|---:|---:|---:|
+| Total kernel UDP drops | 202,422 | 0 | 0 | 0 |
+| Peak queue, kB | 16,777 (16,619–16,777) | 592 (276–700) | 8,346 (3,098–12,905) | 413 (136–1,357) |
+| Frames/s | 14,855 (12,720–16,500) | 19,893 (19,588–20,262) | 19,462 (18,611–20,395) | 19,941 (19,764–20,090) |
+| Lifetime p99, ms | 2,520 (2,209–2,574) | 1,788 (1,729–1,806) | excluded | 1,781 (1,732–1,809) |
+| CPU cores | 0.935 (0.931–0.939) | 0.913 (0.903–0.928) | 0.921 (0.837–0.926) | 0.911 (0.886–0.927) |
+| CPU µs/frame | 62.8 (56.7–73.7) | 45.9 (45.2–46.8) | 47.2 (42.7–49.5) | 45.7 (44.3–46.9) |
+| Peak RSS, MiB | 591.2 (582.1–603.8) | 534.4 (519.4–540.3) | 607.1 (580.7–637.3) | 530.5 (513.4–545.1) |
+
+Median (range) for ten alternating pairs per baseline on aarch64 Linux.
+Interleave the two comparisons each round. Pin each release-profile relay
+to CPU 10 with `TOKIO_WORKER_THREADS=64`. Run the same unpinned
+[generator](https://github.com/moq-dev/moq/commit/0d960c539d95a2492be5aecf953afaa092db6292)
+against both baselines and the
+[candidate](https://github.com/moq-dev/moq/commit/efa4bd4921fa1e16244395676b6dab1b16f9c18e).
+Use `bench/relay.sh`'s `chat` cell with
+`--connect https://127.0.0.1:$port --connect-websocket-enabled=false`,
+2,001 connections, 2 s ramp, 10 Hz, 300 B, 500 ms samples for 10 s.
+Use `public = "**"` on noq. Read cumulative socket drops, peak queue and
+peak RSS over the whole host log, including the ramp. CPU and throughput
+cover the final five seconds. The kernel granted 16 MiB. The generator
+dropped no datagrams. Noq negotiated lite-06 and predates drop forwarding,
+so exclude its loss and p99. Release and candidate negotiated lite-07.
 
 ## Relay memory (2026-11-16)
 
@@ -125,6 +225,41 @@ result; [Relay CPU](#relay-cpu-2026-11-16) explains it. The run directories
 stayed in the measuring checkout's disposable `.tmp/bench`; the numbers above
 are the record.
 
+## Relay track contention (2026-12-13)
+
+[Track lock passes](https://github.com/moq-dev/moq/pull/11546) measured
+[the implementation](https://github.com/moq-dev/moq/commit/0cb3afa97f7b8f1d098e607dbab97253494e30f4)
+against [pinned main](https://github.com/moq-dev/moq/commit/66c787556e0236b95a304892c6ccc78f18f448ef)
+on the same 64-core aarch64 host. Each cell gives the median per delivered
+frame on main → implementation over five alternating QUIC pairs. The
+relay used CPUs 0–15 and the generator 16–31. The PR records the sampling
+method, ranges and reproduction commands.
+
+| Workload | Workers | Futex instructions (k) | Total instructions (k) | Relay CPU (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| chat | 2 | 0.87 → 0.95 | 158.55 → 158.07 | 58.23 → 57.63 |
+| chat | 8 | 14.86 → 12.02 | 204.44 → 198.48 | 97.20 → 90.40 |
+| chat | 16 | 36.30 → 28.34 | 253.68 → 243.08 | 182.41 → 148.28 |
+| fanout | 2 | 1.18 → 1.33 | 162.95 → 161.79 | 56.97 → 57.10 |
+| fanout | 8 | 13.50 → 10.48 | 217.08 → 211.03 | 111.32 → 89.99 |
+| fanout | 16 | 27.59 → 19.08 | 268.18 → 251.13 | 161.80 → 142.23 |
+
+The [maintainer decision](https://github.com/moq-dev/moq/pull/11546#issuecomment-7679693069)
+uses [release](https://github.com/moq-dev/moq/commit/f8e55106298772b88e8f2634a81054f53f9613a1)
+as the CPU ceiling. In direct two-worker pairs CPU fell from 75.65 to
+54.54 µs for chat and 78.11 to 59.27 µs for fanout. At 8 and 16 workers,
+the highest implementation result was below the lowest release result
+in the earlier sweep. These worker-specific comparisons use task-clock
+in the counter window. The shared-runtime November results below used
+different revisions and hardware.
+
+At two workers futex work rose in three of five pairs in each workload.
+At 16 it fell by 22% and 31% respectively by median. Single-thread
+`just bench-fanout` used about 5.8% fewer model instructions per group and
+1% fewer through the session at 64 and 512 subscribers. The
+[track-lock quest](/quest/0.22.x/relay-track-lock.md) keeps the two-worker
+target and the remaining setup and lock work.
+
 ## Relay CPU (2026-11-16)
 
 `main`'s extra relay CPU in `chat` and `fanout` is work under a track's
@@ -142,9 +277,10 @@ pinned CPUs, this one on 32.
 lock per drop poll, reading the revision that says whether a stale run
 received from upstream may be gone even when the reader held none;
 [moq-dev/moq#8979](https://github.com/moq-dev/moq/pull/8979) skips that read
-when nothing was received. The rest is accepted for the cut as the cost of drop
-forwarding and fills; [Track lock passes](/quest/0.22.x/relay-track-lock.md)
-plans cutting it.
+when nothing was received. The cut accepted the remaining cost of forwarding
+drops and filling gaps. [Track lock passes](https://github.com/moq-dev/moq/pull/11546)
+measures the remaining contention against a fixed revision of `main` after
+both features shipped.
 
 All runs on `fedora` (32 CPUs, shared: one-minute load 24 to 66), `release`
 at [ca3b801a6c](https://github.com/moq-dev/moq/commit/ca3b801a6c), `main`

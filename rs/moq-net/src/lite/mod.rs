@@ -24,6 +24,7 @@ mod compress;
 mod corpus;
 mod datagram;
 pub(crate) mod error;
+mod fetch;
 mod goaway;
 mod group;
 mod identity;
@@ -37,10 +38,10 @@ pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
 mod publisher;
-#[cfg(all(feature = "async", feature = "_fuzz"))]
-pub use publisher::RequestBench;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
+#[cfg(all(feature = "async", feature = "_fuzz"))]
+pub use publisher::{GrantBench, RequestBench};
 #[cfg(feature = "async")]
 pub(crate) mod replay;
 #[cfg(feature = "async")]
@@ -62,6 +63,7 @@ pub use announce::*;
 pub use auth::*;
 pub(crate) use compress::*;
 pub use datagram::*;
+pub use fetch::*;
 pub use goaway::*;
 pub use group::*;
 pub use info::*;
@@ -83,3 +85,6 @@ pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;
 pub use version::Version;
+
+#[cfg(all(test, feature = "async"))]
+pub(crate) use publisher::accounting_model::scheduled;

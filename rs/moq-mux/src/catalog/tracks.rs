@@ -127,6 +127,19 @@ impl Published for hang::catalog::BinaryConfig {}
 impl Published for hang::catalog::VideoConfig {}
 impl Published for hang::catalog::AudioConfig {}
 impl Published for hang::catalog::TextConfig {}
+impl Published for hang::catalog::ThumbnailConfig {}
+
+impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::ThumbnailConfig {
+	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
+		catalog.thumbnail.renditions.insert(name.to_string(), self);
+	}
+	fn get_mut<'a>(catalog: &'a mut Catalog<E>, name: &str) -> Option<&'a mut Self> {
+		catalog.thumbnail.renditions.get_mut(name)
+	}
+	fn remove(catalog: &mut Catalog<E>, name: &str) {
+		catalog.thumbnail.remove(name);
+	}
+}
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
@@ -329,7 +342,7 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 			.with_jitter(self.jitter)
 			.with_bitrate(self.bitrate)
 			.with_delay(self.delay)
-			.with_framerate(self.framerate)
+			.with_framerate(self.framerate.filter(|fps| *fps != 0.0))
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
@@ -362,7 +375,10 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
-		self.bitrate = estimate.bitrate;
+		// Gaps change measured throughput, but PCM bitrate is fixed by the sample format.
+		if self.codec != hang::catalog::AudioCodec::Pcm {
+			self.bitrate = estimate.bitrate;
+		}
 		self.delay = estimate.delay;
 	}
 }
@@ -432,6 +448,13 @@ fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name:
 	}
 	if let (Some(previous), Some(next)) = (previous.text.renditions.get(name), next.text.renditions.get(name))
 		&& !previous.same_identity(next)
+	{
+		return Err(crate::Error::IdentityChanged(name.to_string()));
+	}
+	if let (Some(previous), Some(next)) = (
+		previous.thumbnail.renditions.get(name),
+		next.thumbnail.renditions.get(name),
+	) && (previous.mime != next.mime || previous.width != next.width || previous.height != next.height)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}

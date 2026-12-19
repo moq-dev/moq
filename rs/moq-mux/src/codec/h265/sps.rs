@@ -17,6 +17,7 @@ type ReadResult<T> = std::result::Result<T, kodecs_h264::Error>;
 pub struct Sps {
 	/// The parsed SPS. Without its VUI when the VUI or what follows it was refused.
 	pub(crate) sps: kodecs_h265::Sps,
+	constraint_flags: [u8; 6],
 }
 
 /// The colour code points and range signalled by an H.265 VUI.
@@ -35,8 +36,8 @@ pub struct VideoSignal {
 impl Sps {
 	/// Parse a complete SPS NAL unit, including its header, refusing any invalid or truncated field.
 	pub fn parse(nal: &[u8]) -> Result<Self> {
-		let sps = kodecs_h265::Sps::parse(nal).map_err(|_| Error::SpsParse)?;
-		Ok(Self { sps })
+		let sps = kodecs_h265::Sps::parse(nal, usize::MAX).map_err(|_| Error::SpsParse)?;
+		Self::from_parsed(nal, sps)
 	}
 
 	/// Return the picture size inside its conformance window.
@@ -76,11 +77,11 @@ impl Sps {
 	/// Parse an SPS NAL unit, falling back to the fields before its VUI when the VUI's values are
 	/// refused. A truncated SPS is refused either way.
 	pub(crate) fn parse_or_head(nal: &[u8]) -> Result<Self> {
-		let sps = kodecs_h265::Sps::parse(nal)
+		let sps = kodecs_h265::Sps::parse(nal, usize::MAX)
 			.inspect_err(|err| tracing::warn!(?err, "H.265 SPS refused; using the fields before its VUI"))
-			.or_else(|_| kodecs_h265::Sps::parse_without_vui(nal))
+			.or_else(|_| kodecs_h265::Sps::parse_without_vui(nal, usize::MAX))
 			.map_err(|_| Error::SpsParse)?;
-		Ok(Self { sps })
+		Self::from_parsed(nal, sps)
 	}
 
 	/// The colour the VUI's video signal type carries.
@@ -150,18 +151,22 @@ impl Sps {
 		})
 	}
 
-	/// The general profile's progressive, interlaced, non-packed and frame-only flags in the first
-	/// byte's high bits, as the hvcC and codec string carry them.
+	fn from_parsed(nal: &[u8], sps: kodecs_h265::Sps) -> Result<Self> {
+		// kodecs-h265 exposes individual flags but skips reserved bits. The first 12 RBSP
+		// bytes need at most one emulation prevention byte per two payload bytes.
+		let payload = nal.get(2..).ok_or(Error::SpsParse)?;
+		let (rbsp, _) = kodecs_h264::unescape_prefix(&payload[..payload.len().min(18)]);
+		// One SPS header byte, then five profile, tier and compatibility bytes (7.3.3).
+		let constraint_flags = *rbsp
+			.get(6..)
+			.and_then(|bytes| bytes.first_chunk())
+			.ok_or(Error::SpsParse)?;
+		Ok(Self { sps, constraint_flags })
+	}
+
+	/// All 48 general_constraint_indicator_flags bits in bitstream order.
 	pub(crate) fn constraint_flags(&self) -> [u8; 6] {
-		let general = &self.sps.profile_tier_level.general;
-		let flags = [
-			general.progressive_source_flag,
-			general.interlaced_source_flag,
-			general.non_packed_constraint_flag,
-			general.frame_only_constraint_flag,
-		];
-		let first = flags.iter().fold(0, |byte, &flag| byte << 1 | u8::from(flag)) << 4;
-		[first, 0, 0, 0, 0, 0]
+		self.constraint_flags
 	}
 
 	/// The general profile's `general_profile_compatibility_flag`s, the first in the high bit.

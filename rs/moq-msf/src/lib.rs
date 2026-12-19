@@ -27,6 +27,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_with::DurationMilliSecondsWithFrac;
 
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
+
 /// The default track name for the MSF catalog.
 pub const DEFAULT_NAME: &str = "catalog";
 
@@ -228,6 +232,15 @@ pub struct Track {
 	/// rendition's `delay` from another's.
 	#[serde_as(as = "Option<DurationMilliSecondsWithFrac>")]
 	pub delay: Option<Duration>,
+
+	/// The longest any group of this track lasts (draft-ietf-moq-msf-02 §5.2.26).
+	///
+	/// A JSON number of milliseconds from 0 to 2^53 - 1, fractions allowed; `null` reads as absent,
+	/// as for [`jitter`](Self::jitter). Written as whole milliseconds rounded up, so the advertised
+	/// maximum never understates a group.
+	#[serde(rename = "maxGroupDuration")]
+	#[serde_as(as = "Option<MillisCeil>")]
+	pub max_group_duration: Option<Duration>,
 }
 
 impl Catalog<()> {
@@ -330,6 +343,39 @@ impl<'de> Deserialize<'de> for Unique {
 		}
 
 		deserializer.deserialize_any(Visitor)
+	}
+}
+
+/// The largest integer a JSON number carries exactly, and so the largest `maxGroupDuration`.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// A [`serde_with`] adapter for `maxGroupDuration`: milliseconds, read as any number from 0 to
+/// [`MAX_SAFE_INTEGER`] and written as whole milliseconds rounded up.
+struct MillisCeil;
+
+impl serde_with::SerializeAs<Duration> for MillisCeil {
+	fn serialize_as<S: serde::Serializer>(source: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = u64::try_from(source.as_nanos().div_ceil(1_000_000))
+			.ok()
+			.filter(|millis| *millis <= MAX_SAFE_INTEGER)
+			.ok_or_else(|| serde::ser::Error::custom("maxGroupDuration exceeds 2^53 - 1 milliseconds"))?;
+		serializer.serialize_u64(millis)
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, Duration> for MillisCeil {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		let millis = f64::deserialize(deserializer)?;
+		// `MAX_SAFE_INTEGER` converts to f64 exactly.
+		if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&millis) {
+			return Err(serde::de::Error::custom(format!(
+				"maxGroupDuration {millis} is outside 0 to 2^53 - 1 milliseconds"
+			)));
+		}
+		// Round a fraction up to the nanosecond, so the maximum is never understated.
+		let whole = millis.trunc();
+		let nanos = ((millis - whole) * 1_000_000.0).ceil() as u64;
+		Ok(Duration::from_millis(whole as u64) + Duration::from_nanos(nanos))
 	}
 }
 
@@ -636,6 +682,7 @@ impl Track {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 }
@@ -962,6 +1009,7 @@ mod test {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -995,6 +1043,7 @@ mod test {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -1028,6 +1077,7 @@ mod test {
 			max_obj_sap_starting_type: Some(2),
 			jitter: Some(Duration::from_millis(15)),
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -1223,6 +1273,72 @@ mod test {
 
 		let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 		assert_eq!(value["tracks"][0]["delay"].as_f64(), Some(200.0));
+	}
+
+	/// Parse a one-track catalog whose track carries `maxGroupDuration` as `value`.
+	fn parse_max_group_duration(value: &str) -> Result<Catalog, serde_json::Error> {
+		Catalog::from_str(&format!(
+			r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","codec":"avc1.640028","maxGroupDuration":{value}}}]}}"#
+		))
+	}
+
+	#[test]
+	fn max_group_duration_roundtrips() {
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_millis(2000));
+		let json = Catalog::new(vec![track]).to_json().unwrap();
+		let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2000));
+		let parsed = Catalog::<()>::from_str(&json).unwrap();
+		assert_eq!(parsed.tracks[0].max_group_duration, Some(Duration::from_millis(2000)));
+
+		// Absent stays absent.
+		let json = Catalog::new(vec![track_with_sap_and_jitter()]).to_json().unwrap();
+		assert!(!json.contains("maxGroupDuration"));
+	}
+
+	#[test]
+	fn max_group_duration_rounds_up() {
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_micros(2_000_001));
+		let value: serde_json::Value = serde_json::to_value(Catalog::new(vec![track])).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
+
+		// A fraction reads to the nanosecond above it, and writes back as the millisecond above it.
+		let catalog = parse_max_group_duration("2000.0000001").unwrap();
+		assert_eq!(
+			catalog.tracks[0].max_group_duration,
+			Some(Duration::from_millis(2000) + Duration::from_nanos(1))
+		);
+		let value: serde_json::Value = serde_json::to_value(&catalog).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
+	}
+
+	#[test]
+	fn max_group_duration_bounds() {
+		for (value, expected) in [
+			("0", Duration::ZERO),
+			("0.0", Duration::ZERO),
+			("1500", Duration::from_millis(1500)),
+			("9007199254740991", Duration::from_millis(MAX_SAFE_INTEGER)),
+		] {
+			let catalog = parse_max_group_duration(value).expect(value);
+			assert_eq!(catalog.tracks[0].max_group_duration, Some(expected), "{value}");
+		}
+
+		for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]"] {
+			parse_max_group_duration(value).expect_err(value);
+		}
+
+		// `null` is absent, as for `jitter`, and is written back as an omission.
+		let catalog = parse_max_group_duration("null").unwrap();
+		assert_eq!(catalog.tracks[0].max_group_duration, None);
+		assert!(!catalog.to_json().unwrap().contains("maxGroupDuration"));
+
+		// Writing refuses what a reader would refuse.
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1));
+		Catalog::new(vec![track]).to_json().expect_err("past 2^53 - 1 ms");
 	}
 
 	#[test]

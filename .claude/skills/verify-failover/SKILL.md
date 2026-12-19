@@ -28,7 +28,7 @@ quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-
 | `Deaths.cfg` | about 11.6M, 3 to 5 minutes |
 | `Standby.cfg` | about 466K, under a minute |
 | `Return.cfg` | about 7.4M, 3 to 5 minutes |
-| `EndedRead.cfg` | an open finding: deadlock at depth 42, after about 10M states |
+| `EndedRead.cfg` | about 10.3M, 7 to 9 minutes |
 | `Mesh.cfg` | samples per its `Simulate:` line, about 10 minutes |
 
 A passing `Mesh.cfg` sample is weak evidence: check a change at the middle hop by running it without `-simulate`.
@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/te
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log a943b71567.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -47,7 +47,7 @@ Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backf
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::resume_at`, `held_at`, `Resumed`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::lend_head`; `rs/moq-net/src/model/track/producer.rs` the loan taken in `create_group_at` | `Resume`, `Lend`, `HandOut` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track/state.rs` a recovery outliving the track's finish | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::let_go`; `rs/moq-net/src/model/resume/copy.rs` `Copy::retains`; `rs/moq-net/src/model/resume.rs` `Producer::park` | `LetGo`, `Park` |
-| `rs/moq-net/src/model/resume/recover.rs` `Recover::wants`, `poll`, `held`, `poll_serving` | `Recover`, `Holders`, `Exhausted`, `Abort` |
+| `rs/moq-net/src/model/resume/recover.rs` `Recover::wants`, `poll`, `held`, `poll_serving`, `stalls_ended`; `rs/moq-net/src/model/group.rs` `Consumer::poll_resumed`, `lapsed` | `Recover`, `Holders`, `Exhausted`, `Abort` |
 | `rs/moq-net/src/model/resume/recover.rs` `Recover::poll_fetch`; `rs/moq-net/src/model/resume/fetch.rs` `Fetching`; `rs/moq-net/src/model/track/consumer.rs` `fetch_group` | `Ask` |
 | `rs/moq-net/src/model/front.rs` `track_ended`, `Action::Finish`; `rs/moq-net/src/model/origin.rs` `TrackIo::end` | `FrontFinish`, `Whole` |
 | `rs/moq-net/src/model/front.rs` failover and its unroutable end, `Action::Reroute` | `Switch`, `FrontFail` |
@@ -59,4 +59,4 @@ Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backf
 
 ## Not covered
 
-No source refuses the track, so `Action::Conclude` and `Front::refuse_stranded` are left out (the front's unit tests and `claim_refused_exact_route.rs` cover the latter). No copy closes a group short unprompted (`resume_model.rs` and `resume.model.test.ts` own `Closed`). No cache evicts, so `backfill_gaps` refetching an evicted group (`Copy::drains`) is `verify-resume`'s `Evict.cfg`. Loans happen only at a switch and never run out of cache budget, so the query before a switch (`Action::Query`, `follow_demand`) is the unit test `a_query_resuming_a_new_copy_lends_it_the_head`. Compressed groups are left out. No copy's subscription widens after it subscribes, as `follow_demand` in `rs/moq-net/src/model/origin.rs` keeps it on its readers' demand, so the standby configs allow at most one early lag and no switch at will: a track that moves back to a route twice can find a relay there that forgot it and subscribed narrower meanwhile, and hang where `follow_demand` would widen it. A standby stops at its track's end, so a read draining an ended track is not recovered when the route it reads stalls (`EndedRead.cfg`, moq-dev/moq#10339). Standbys are checked without Mesh.
+No source refuses the track, so `Action::Conclude` and `Front::refuse_stranded` are left out (the front's unit tests and `claim_refused_exact_route.rs` cover the latter). No copy closes a group short unprompted (`resume_model.rs` and `resume.model.test.ts` own `Closed`). No cache evicts, so `backfill_gaps` refetching an evicted group (`Copy::drains`) is `verify-resume`'s `Evict.cfg`. Loans happen only at a switch and never run out of cache budget, so the query before a switch (`Action::Query`, `follow_demand`) is the unit test `a_query_resuming_a_new_copy_lends_it_the_head`. Compressed groups are left out. No copy's subscription widens after it subscribes, as `follow_demand` in `rs/moq-net/src/model/origin.rs` keeps it on its readers' demand, so the standby configs allow at most one early lag and no switch at will: a track that moves back to a route twice can find a relay there that forgot it and subscribed narrower meanwhile, and hang where `follow_demand` would widen it. Standbys are checked without Mesh. A read stalled on an ended track moves to another copy only once its group's own expiry fires, which needs a newer group: the track's last group, never superseded, has no budget to outlast. A copy the track left whose idle groups the cache already expired holds nothing to move to, and frame-level (chunked) reads keep their own expiry; neither is modeled.

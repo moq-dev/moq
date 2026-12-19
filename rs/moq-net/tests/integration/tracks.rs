@@ -1,8 +1,7 @@
 #![cfg(feature = "async")]
 
 //! A moq-lite-07 TRACKS listing over a session and through a relay: each hop lists the
-//! upstream's tracks as they arrive and syncs when the upstream does, so a track listed
-//! after the sync is new at the source.
+//! upstream's tracks as they arrive and follows its loss and recovery of sync.
 
 use crate::support;
 use support::AppendNext;
@@ -30,18 +29,24 @@ fn lite07() -> Version {
 /// The next event as `+name`, `-name`, `~name` (finished), `synced`, `end`, or `error: ..`, a
 /// datagram track's name prefixed `d:`.
 async fn next(tracks: &mut moq_net::broadcast::Tracks) -> String {
+	describe(tracks.next()).await
+}
+
+async fn update(tracks: &mut moq_net::broadcast::Tracks) -> String {
+	describe(tracks.next_update()).await
+}
+
+async fn describe(read: impl Future<Output = Result<Option<TracksEvent>, moq_net::Error>>) -> String {
 	let named = |kind: Kind, name: &str| match kind {
 		Kind::Track => name.to_string(),
 		Kind::Datagrams => format!("d:{name}"),
 		kind => panic!("unexpected kind {kind:?}"),
 	};
-	match kio::clock::timeout(TIMEOUT, tracks.next())
-		.await
-		.expect("listing stalled")
-	{
+	match kio::clock::timeout(TIMEOUT, read).await.expect("listing stalled") {
 		Ok(Some(TracksEvent::Added { name, info, .. })) => format!("+{}", named(info.kind(), &name)),
 		Ok(Some(TracksEvent::Removed { kind, name, .. })) => format!("-{}", named(kind, &name)),
 		Ok(Some(TracksEvent::Finished { kind, name, .. })) => format!("~{}", named(kind, &name)),
+		Ok(Some(TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(Some(TracksEvent::Synced)) => "synced".into(),
 		Ok(Some(event)) => panic!("unexpected event {event:?}"),
 		Ok(None) => "end".into(),
@@ -296,22 +301,22 @@ async fn lite06_cannot_list() {
 	);
 }
 
-/// Each listed track counts against the session's `announces` cap: past it, the listing
-/// is reset rather than held, and the session stays.
+/// Each listed track counts against the session's `tracks` cap: past it, the listing is
+/// reset rather than held, and the session stays.
 #[kio::test]
-async fn a_listing_past_the_announces_cap_is_reset() {
+async fn a_listing_past_the_tracks_cap_is_reset() {
 	let publisher = produce_origin(1);
 	let broadcast = publisher
 		.route("bcast", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
 	const CAP: usize = 10;
-	let _tracks: Vec<_> = (0..CAP)
+	let _tracks: Vec<_> = (0..=CAP)
 		.map(|i| broadcast.broadcast().create_track(format!("t{i}"), None).unwrap())
 		.collect();
 	broadcast.announce().unwrap();
 
 	let mut limits = Limits::default();
-	limits.announces = CAP;
+	limits.tracks = CAP;
 	let subscriber = produce_origin(2);
 	let mut options = MockConnectOptions::new(lite07());
 	options.client_publish = Some(publisher.consume());
@@ -321,7 +326,8 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 
 	let remote = resolve(&subscriber).await;
 	let mut listing = remote.tracks().unwrap();
-	// The announcement holds a slot too, so not every track fits, and the peer never syncs.
+	// One track more than fits, so the peer never syncs. The reset may withdraw adds not yet
+	// read, so only an upper bound holds.
 	let mut added = 0;
 	let end = loop {
 		match next(&mut listing).await {
@@ -329,7 +335,7 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 			event => break event,
 		}
 	};
-	assert!(added < CAP, "listed {added} tracks under a cap of {CAP}");
+	assert!(added <= CAP, "listed {added} tracks under a cap of {CAP}");
 	assert_eq!(end, format!("error: {}", moq_net::Error::TooManyRequests));
 
 	assert!(
@@ -338,6 +344,37 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 			.is_err(),
 		"the session closed"
 	);
+}
+
+/// Listed tracks draw on the session's `tracks` cap, not `announces`: a session whose one
+/// announce slot the broadcast takes still lists every track and syncs.
+#[kio::test]
+async fn a_listing_is_not_bounded_by_the_announces_cap() {
+	let publisher = produce_origin(1);
+	let broadcast = publisher
+		.route("bcast", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	const TRACKS: usize = 10;
+	let _tracks: Vec<_> = (0..TRACKS)
+		.map(|i| broadcast.broadcast().create_track(format!("t{i}"), None).unwrap())
+		.collect();
+	broadcast.announce().unwrap();
+
+	let mut limits = Limits::default();
+	limits.announces = 1;
+	let subscriber = produce_origin(2);
+	let mut options = MockConnectOptions::new(lite07());
+	options.client_publish = Some(publisher.consume());
+	options.server_subscribe = Some(subscriber.clone());
+	options.server_limits = Some(limits);
+	let _pair = connect_mock(options).await;
+
+	let mut listing = resolve(&subscriber).await.tracks().unwrap();
+	for _ in 0..TRACKS {
+		let event = next(&mut listing).await;
+		assert!(event.starts_with('+'), "expected a listed track, got {event}");
+	}
+	assert_eq!(next(&mut listing).await, "synced");
 }
 
 /// A relay's listing follows its broadcast onto another route of the same identity when
@@ -380,4 +417,94 @@ async fn a_listing_follows_its_broadcast_onto_another_route() {
 
 	let _b = broadcast.broadcast().create_track("b", None).unwrap();
 	assert_eq!(next(&mut listing).await, "+b");
+}
+
+/// The primary loses its listing before its session goes away. The downstream reader
+/// stays on the broadcast and learns the standby's inventory over the surviving link.
+#[kio::test]
+async fn a_listing_survives_an_unroutable_primary_then_link_loss() {
+	use crate::route_change::{link, priced_link, settle};
+
+	let primary = produce_origin(1);
+	let standby = produce_origin(2);
+	let relay = produce_origin(3);
+	let subscriber = produce_origin(4);
+	let identity = moq_net::Identity::random();
+	let options = moq_net::origin::RouteOptions::default().with_identity(identity, 0);
+	let first = primary.route("bcast", options.clone()).unwrap();
+	let second = standby.route("bcast", options).unwrap();
+	let lister = first.broadcast().requests().lister().unwrap();
+	lister.add("a", moq_net::track::Info::default()).unwrap();
+	lister.synced();
+	let _b = second.broadcast().create_track("b", None).unwrap();
+
+	let upstream = link(lite07(), &primary, &relay).await;
+	let _alternate = priced_link(lite07(), &standby, &relay, Some(1_000)).await;
+	let _downstream = link(lite07(), &relay, &subscriber).await;
+	settle().await;
+	let mut listing = resolve(&subscriber).await.tracks().unwrap();
+	assert_eq!(update(&mut listing).await, "+a");
+	assert_eq!(update(&mut listing).await, "synced");
+
+	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	settle().await;
+	assert_eq!(update(&mut listing).await, "incomplete");
+	upstream
+		.server
+		.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
+	assert_eq!(update(&mut listing).await, "+b");
+	assert_eq!(update(&mut listing).await, "-a");
+	assert_eq!(update(&mut listing).await, "synced");
+	let _c = second.broadcast().create_track("c", None).unwrap();
+	assert_eq!(update(&mut listing).await, "+c");
+}
+
+/// Losing a listing need not withdraw its route. The same readers must learn
+/// that even an empty inventory is incomplete until route news permits a retry.
+#[kio::test]
+async fn parked_listing_recovers_across_two_hops() {
+	use crate::route_change::settle;
+
+	let publisher = produce_origin(1);
+	let source = publisher
+		.route("bcast", moq_net::origin::RouteOptions::default())
+		.unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	lister.synced();
+	let (relay, _upstream) = connect(&publisher, 2, lite07()).await;
+	let (subscriber, _downstream) = connect(&relay, 3, lite07()).await;
+	let mut readers = [
+		resolve(&publisher).await.tracks().unwrap(),
+		resolve(&relay).await.tracks().unwrap(),
+		resolve(&subscriber).await.tracks().unwrap(),
+	];
+	for reader in &mut readers {
+		assert_eq!(update(reader).await, "synced");
+	}
+	let mut legacy = resolve(&subscriber).await.tracks().unwrap();
+	assert_eq!(next(&mut legacy).await, "synced");
+
+	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	settle().await;
+	for reader in &mut readers {
+		assert_eq!(update(reader).await, "incomplete");
+	}
+	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
+	let _late = source.broadcast().create_track("late", None).unwrap();
+	settle().await;
+	for reader in &mut readers {
+		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
+	}
+
+	source.set_cost(2).unwrap();
+	for reader in &mut readers {
+		assert_eq!(update(reader).await, "+late");
+		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
+	}
+	lister.synced();
+	for reader in &mut readers {
+		assert_eq!(update(reader).await, "synced");
+	}
+	assert_eq!(next(&mut legacy).await, "+late");
+	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
 }

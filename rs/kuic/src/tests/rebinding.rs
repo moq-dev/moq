@@ -90,7 +90,8 @@ fn rebind(pair: &mut Pair) -> SocketAddr {
 
 /// Have the client PING every 100 ms for `span` and send nothing else, stepping both ends through
 /// their timers
-fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, span: Duration) {
+fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle, span: Duration) {
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx.path_response;
 	let end = pair.time.saturating_add(span);
 	let mut ping = pair.time;
 	while pair.time < end {
@@ -100,6 +101,12 @@ fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, span: Duration) {
 		}
 		pair.drive_client();
 		pair.drive_server();
+		// A later PING can mask a fallback by migrating the server right back.
+		let rebound = pair.client.addr;
+		let server = pair.server_conn_mut(server_ch);
+		if server.stats().frame_rx.path_response > before {
+			assert_eq!(server.remote_address(), rebound);
+		}
 		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(ping, |next| next.min(ping));
 		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1))).min(end);
 	}
@@ -135,7 +142,7 @@ fn validates_past_a_collapsed_pacer(many: bool) {
 
 	// Long past the 3 PTOs validation takes before it gives up
 	let rebound = rebind(&mut pair);
-	ping_for(&mut pair, client_ch, Duration::from_secs(3));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(3));
 	assert!(
 		answered(&mut pair) > before,
 		"no PATH_CHALLENGE reached the rebound client"
@@ -143,7 +150,7 @@ fn validates_past_a_collapsed_pacer(many: bool) {
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), rebound);
 
 	held.store(false, Ordering::Relaxed);
-	ping_for(&mut pair, client_ch, Duration::from_secs(1));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(1));
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), rebound);
 	assert_eq!(client_reads(&mut pair, client_ch, s), LEN);
 }
@@ -162,8 +169,7 @@ fn rebinding_validates_past_a_collapsed_pacer_many() {
 /// there to spend the budget the client's PINGs gave: the first packet the client hears at its
 /// new address carries the challenge, and the server's data reaches it there. A cap this slow
 /// still holds the full-size challenge that follows a short validation past its timeout, so the
-/// server keeps falling back (`quest/0.22.0/kuic-short-validation-fallback.md`), and this checks
-/// no address.
+/// server must keep the validated address even when that timer fires.
 fn holds_acks_for_a_capped_challenge(many: bool) {
 	let _guard = subscribe();
 	// The handshake alone overdraws a cap this low, which then holds the server's sends for
@@ -171,14 +177,20 @@ fn holds_acks_for_a_capped_challenge(many: bool) {
 	const RATE: u64 = 200;
 	const LEN: usize = 600;
 	let mut server = server_config();
+	// A port change inherits the old MTU. Keep discovery from raising it after the timeout.
+	server.transport.initial_mtu = 1300;
+	server.transport.mtu_discovery = false;
+	let min_mtu = server.transport.min_mtu;
 	server.transport.limits.send_rate = Some(Rate::BytesPerSecond(NonZeroU64::new(RATE).unwrap()));
 	let (mut pair, client_ch, server_ch) = connected(many, server);
 	let s = server_writes(&mut pair, server_ch, LEN);
 
+	assert!(pair.server_conn_mut(server_ch).current_mtu() > min_mtu);
 	pair.client.capture_inbound_packets = true;
 	pair.client.captured_packets.clear();
 	rebind(&mut pair);
-	ping_for(&mut pair, client_ch, Duration::from_secs(60));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(60));
+	assert_eq!(pair.server_conn_mut(server_ch).current_mtu(), min_mtu);
 	let first = pair
 		.client
 		.captured_packets
@@ -202,4 +214,44 @@ fn rebinding_holds_acks_for_a_capped_challenge() {
 #[test]
 fn rebinding_holds_acks_for_a_capped_challenge_many() {
 	holds_acks_for_a_capped_challenge(true);
+}
+
+/// A rebound client keeps its IP, so the server's path to its new port keeps the RTT sample the
+/// old one gave (RFC 9000 section 9.4): with every PATH_CHALLENGE there lost, the server falls
+/// back within three of that path's probe timeouts, not three of RFC 9002's 999 ms initial ones
+fn known_rtt_falls_back_quickly(many: bool) {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(many, server_config());
+	let old = pair.client.addr;
+	let rebound = rebind(&mut pair);
+	pair.client_conn_mut(client_ch).ping();
+	let mut migrated = None;
+	let fell_back = loop {
+		pair.drive_client();
+		pair.server.drive(pair.time, pair.client.addr);
+		pair.server.outbound.retain(|(packet, _)| packet.remote != rebound);
+		pair.drive_server();
+		match pair.server_conn_mut(server_ch).remote_address() {
+			addr if addr == rebound => {
+				migrated.get_or_insert(pair.time);
+			}
+			addr if addr == old && migrated.is_some() => break pair.time,
+			_ => {}
+		}
+		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).expect("nothing scheduled");
+		pair.time = pair.time.max(next);
+	};
+	let waited = fell_back.saturating_duration_since(migrated.unwrap());
+	// The pair's 40 ms RTT gives a probe timeout far below RFC 9002's 999 ms
+	assert!(waited < Duration::from_secs(1), "waited {waited:?} to fall back");
+}
+
+#[test]
+fn rebinding_with_a_known_rtt_falls_back_quickly() {
+	known_rtt_falls_back_quickly(false);
+}
+
+#[test]
+fn rebinding_with_a_known_rtt_falls_back_quickly_many() {
+	known_rtt_falls_back_quickly(true);
 }

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod test;
+
 use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -715,7 +718,7 @@ impl Publish {
 					false => Ok(()),
 				}
 			}
-			// A failed finish already ended every track, with an error where it could not finish.
+			// A failed finish consumes the importer and can leave tracks unfinished.
 			Err(err) => {
 				children.forget(Child::Container(id));
 				driver.check()?;
@@ -740,10 +743,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.video.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.video.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.video.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.video.insert(name.to_string(), config);
 		Ok(())
 	}
 
@@ -761,10 +767,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.audio.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.audio.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.audio.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.audio.insert(name.to_string(), config);
 		Ok(())
 	}
 
@@ -807,11 +816,8 @@ impl Publish {
 
 	/// Insert or replace a top-level application catalog section by name.
 	///
-	/// `value` is any JSON document. Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`,
-	/// `json`, `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`,
-	/// `media`, and `timeline`) or an MSF root (`version`,
-	/// `generatedAt`, `isComplete`, `tracks`, or `initDataList`). The catalog is republished
-	/// automatically.
+	/// `value` is any JSON document. [`hang::catalog::Extra::set`] rejects reserved Hang
+	/// and MSF root names, including retired sections. Republishes the catalog automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
 		let mut guard = catalog.modify(None)?;
@@ -1932,64 +1938,7 @@ mod children_tests {
 }
 
 #[cfg(test)]
-mod supervision_tests {
-	use super::*;
-
-	#[tokio::test]
-	async fn a_container_importer_keeps_the_origin_failure_after_other_owners_are_released() {
-		let (origin, completion, trigger) = crate::ffi::panicking_origin();
-		let mut publish = Publish::default();
-		let route = origin
-			.route("retained", moq_net::origin::RouteOptions::hidden())
-			.unwrap();
-		let broadcast = publish.create((route.broadcast().clone(), completion.clone())).unwrap();
-		let container = publish
-			.container(
-				broadcast,
-				import::ContainerInit::new(import::ContainerFormat::Ts, bytes::Bytes::new()),
-				None,
-			)
-			.unwrap();
-		publish.broadcasts.remove(broadcast).unwrap();
-		drop(origin);
-		*trigger
-			.write()
-			.unwrap_or_else(|_| unreachable!("test keeps its panic trigger open")) = true;
-		assert!(matches!(completion.finished().await, Err(Error::Panic)));
-		drop(completion);
-		assert!(matches!(publish.container_cut(container), Err(Error::Panic)));
-		assert!(matches!(publish.container_finish(container), Err(Error::Panic)));
-	}
-
-	#[tokio::test]
-	async fn a_finish_after_a_driver_panic_reports_it_until_the_close() {
-		let (origin, completion, trigger) = crate::ffi::panicking_origin();
-		let mut state = State::new();
-		let route = origin
-			.route("retained", moq_net::origin::RouteOptions::hidden())
-			.unwrap();
-		let broadcast = state
-			.publish
-			.create((route.broadcast().clone(), completion.clone()))
-			.unwrap();
-		let producer = &state.publish.broadcast(broadcast).unwrap().producer;
-		// A dynamic handle outlives the consumed broadcast, so only an explicit close ends it.
-		let _dynamic = producer.requests();
-		let consumer = producer.consume();
-		*trigger
-			.write()
-			.unwrap_or_else(|_| unreachable!("test keeps its panic trigger open")) = true;
-		assert!(matches!(completion.finished().await, Err(Error::Panic)));
-		assert!(matches!(state.publish.catalog_finish(broadcast), Err(Error::Panic)));
-		// The handle stays the caller's to close, and the close still ends the broadcast.
-		assert!(!consumer.is_closed());
-		assert!(matches!(
-			state.publish_close(broadcast).unwrap().run(),
-			Err(Error::Panic)
-		));
-		assert!(consumer.is_closed());
-	}
-}
+mod supervision_tests;
 
 /// A datagram producer and the signal ending its demand watchers.
 struct Datagrams {

@@ -34,8 +34,11 @@
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
-//! The producer writes `.info` and objects create-only (`If-None-Match: *` on S3), so a write that
-//! collides with different stored content fails, with [`Error::Conflict`] or a property mismatch,
+//! Resuming needs read-after-write LIST consistency: before restarting a producer, ensure LIST
+//! sees the preceding run's writes, or use a fresh prefix when you cannot. In particular,
+//! finishing with media still invisible can seal the track before its last stored group.
+//! The producer writes `.info`, objects and inferred ends create-only (`If-None-Match: *` on S3).
+//! A collision with different stored content fails with [`Error::Conflict`] or a property mismatch,
 //! instead of replacing it. On a store without conditional create, a host that guarantees its
 //! producer is the prefix's only writer sets [`producer::Config::exclusive`] to write them with
 //! plain PUTs instead.

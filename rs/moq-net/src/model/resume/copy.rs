@@ -27,6 +27,7 @@ pub(super) fn route_lost(copy: &track::Consumer) -> bool {
 /// A route's copy, as one reader reads it.
 pub(super) struct Copy {
 	pub(super) generation: u64,
+	pub(super) harvest: Arc<Harvest>,
 	pub(super) track: track::Consumer,
 	pub(super) sub: Sub,
 	/// Where the subscription was asked to start, so demand updates never ask for less.
@@ -63,10 +64,9 @@ pub(super) struct Copy {
 	/// then, since one arriving later is still in flight below its end, which a read still
 	/// open takes.
 	pub(super) done: Option<Result<usize>>,
-	/// When a newer group superseded every group under the cap: once the serving copy holds a
-	/// group past it or drained, or for a backfill, when it was asked. What the reader still
-	/// lacks from it is waited for from here, for no longer than the reader's budget, so the
-	/// boundary group, the latest, is never past it.
+	/// When the budget for every group under the cap started where the serving copy holds no
+	/// newer group to judge it by: once that copy drained, or for a backfill, when it was asked.
+	/// Otherwise the serving copy's groups judge it; see [`Self::expired`].
 	pub(super) since: Option<Instant>,
 	/// Held by every group handed out from this copy, so a replaced copy stays subscribed
 	/// while one is still read from it.
@@ -108,6 +108,11 @@ pub(super) enum Below {
 }
 
 impl Copy {
+	/// Include late skips outside the cap, sharing the outgoing scan with every reader.
+	pub(super) fn keep_skips(&self, skips: &Skips) {
+		self.harvest.release(&self.track, skips);
+	}
+
 	/// The parts of `groups` under this copy's bound that its publisher declared skipped:
 	/// through its subscriber once ready, which for another front's track counts every route
 	/// that front holds.
@@ -163,8 +168,8 @@ impl Copy {
 		let mut pending = track.subscribe(wire);
 		pending.seat(audience);
 		// Keyed by position as subscribed: the reader's own keys from then on.
-		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
-			let _ = pending.preferences().rekey(reader.ranges.keys().copied());
+		if !reader.ranges().keys().copied().eq(0..reader.ranges().len() as u64) {
+			let _ = pending.preferences().rekey(reader.ranges().keys().copied());
 		}
 		// Each live join as the reader added it, so an answer the copy recorded since places
 		// it, even one recorded before this subscription.
@@ -196,7 +201,7 @@ impl Copy {
 				let added: Vec<u64> = edited
 					.iter()
 					.copied()
-					.filter(|key| reader.ranges.contains_key(key))
+					.filter(|key| reader.ranges().contains_key(key))
 					.collect();
 				for key in edited {
 					self.resolved.remove(key);
@@ -218,8 +223,8 @@ impl Copy {
 				// do, and the copy resolves them all again too.
 				self.resolved = match &mut self.sub {
 					Sub::Ready(sub) => keyed_resolution(
-						reader.ranges.keys().copied(),
-						sub.resolve_ranges(&reader.subscription(reader.ranges.keys().copied())),
+						reader.ranges().keys().copied(),
+						sub.resolve_ranges(&reader.subscription(reader.ranges().keys().copied())),
 					),
 					Sub::Pending(_) => BTreeMap::new(),
 				};
@@ -236,7 +241,7 @@ impl Copy {
 		// Each live join as the reader added it, keyed by position as replaced, noted before the
 		// copy's window places it: rekeying below carries it to the reader's own keys.
 		let since = (0..)
-			.zip(reader.ranges.keys())
+			.zip(reader.ranges().keys())
 			.filter_map(|(position, key)| match reader.joining.get(key)? {
 				Joining::Since(since) => Some((position, *since)),
 				Joining::At(_) => None,
@@ -255,9 +260,9 @@ impl Copy {
 			.read()
 			.ranges()
 			.map(|(key, _)| key)
-			.eq(reader.ranges.keys().copied());
+			.eq(reader.ranges().keys().copied());
 		if !keyed {
-			let _ = self.preferences().rekey(reader.ranges.keys().copied());
+			let _ = self.preferences().rekey(reader.ranges().keys().copied());
 		}
 	}
 
@@ -280,11 +285,11 @@ impl Copy {
 		self.until = Some(Some(until));
 		// Its own resolution, which capping its end must not move.
 		if let Sub::Ready(sub) = &mut self.sub {
-			let keys = reader.ranges.keys().copied();
-			self.resolved = keyed_resolution(reader.ranges.keys().copied(), sub.resolved_keys(keys));
+			let keys = reader.ranges().keys().copied();
+			self.resolved = keyed_resolution(reader.ranges().keys().copied(), sub.resolved_keys(keys));
 		}
 		match stop == self.cap {
-			true => self.send(reader, reader.ranges.keys().copied()),
+			true => self.send(reader, reader.ranges().keys().copied()),
 			// An edit carries no cap, so a new one is asked whole.
 			false => {
 				self.cap = stop;
@@ -387,14 +392,37 @@ impl Copy {
 		}
 	}
 
-	/// Whether `within` passed since this copy was superseded; see [`Self::since`]. Parks
-	/// `waiter` until it has, so a reader waiting on the copy looks again then.
-	pub(super) fn expired(&self, within: Duration, waiter: &kio::Waiter) -> bool {
+	/// Whether `within` passed since [`Self::since`] started this copy's budget. Parks `waiter`
+	/// until it has, so a reader waiting on the copy looks again then.
+	pub(super) fn lapsed(&self, within: Duration, waiter: &kio::Waiter) -> bool {
 		self.since.is_some_and(|since| {
 			since
 				.checked_add(within)
 				.is_some_and(|at| self.track.poll_wall(at, waiter).is_ready())
 		})
+	}
+
+	/// Whether group `key`, which this copy offers, fell `budget` behind on the serving copy,
+	/// once a switch replaced this one and it has no eligible successor under its cap: the
+	/// reader's next group past it is then the serving copy's, which this copy never gets, so
+	/// nothing here ages it out. One past it here is its successor, which this copy's own reads
+	/// judge it by, as one track's would. A backfill is judged by [`Self::lapsed`] alone: it fills
+	/// groups under the serving copy's resume point, which that copy's groups would judge stale
+	/// before they land. Parks `waiter` until it may have fallen behind.
+	pub(super) fn superseded(&self, key: u64, budget: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		self.replaced
+			&& !self.fills
+			&& !matches!(&self.sub, Sub::Ready(sub) if sub.has_successor(key, self.end()))
+			&& serving.stale(key, budget, waiter)
+	}
+
+	/// Whether the serving copy aged out the last possible group under this cap.
+	fn expired(&self, end: u64, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		self.replaced
+			&& !self.fills
+			&& end
+				.checked_sub(1)
+				.is_some_and(|last| serving.stale(last, within, waiter))
 	}
 
 	/// Whether this copy drains group `key` for a reader from the local floor `start` within
@@ -409,16 +437,33 @@ impl Copy {
 		taking: Option<&track::Taking<'_>>,
 		start: u64,
 		budget: Duration,
+		serving: &Serving<'_>,
 		waiter: &kio::Waiter,
 	) -> bool {
 		self.replaced
 			&& self.done.is_none()
-			&& !self.expired(budget, waiter)
+			&& !self.lapsed(budget, waiter)
 			&& self.start(start) <= key
 			&& self.end().is_some_and(|end| key < end)
 			&& taking.is_some_and(|taking| taking.may_take(key))
 			&& !copy_failed(&self.track)
 			&& self.track.peek_group(key).is_some_and(|group| group.first_frame() == 0)
+			&& !self.superseded(key, budget, serving, waiter)
+	}
+
+	/// The live feed may start above the whole backfill. Its placement answer is
+	/// still owed even when no group can land on that feed and the fold hid every gap.
+	pub(super) fn places_folded(&self, window: &Window, delivered: &Delivered, end: u64) -> bool {
+		self.backfill
+			&& !window.is_settled()
+			&& window
+				.unsettled()
+				.into_iter()
+				.filter_map(|key| window.range(key)?.time())
+				.any(|time| {
+					self.floor.is_some_and(|floor| floor <= time)
+						&& delivered.next_unjudged(time).is_some_and(|run| run.start < end)
+				})
 	}
 
 	/// How a reader still needs this copy, once replaced.
@@ -427,13 +472,6 @@ impl Copy {
 		if !reader.groups_read {
 			return Retains::No;
 		}
-		// Superseded once the serving copy has a group past the cap.
-		if self.since.is_none()
-			&& let Some(end) = self.end()
-			&& reader.edge.is_some_and(|edge| edge >= end)
-		{
-			self.since = Some(self.track.now());
-		}
 		// The copy is let go as a whole, so it waits out the widest budget any group gets. One
 		// whose wire names every start waits for it to, however long that takes.
 		let budget = reader.widest;
@@ -441,64 +479,78 @@ impl Copy {
 			true => Duration::MAX,
 			false => ledger::grace(budget),
 		};
-		// What is under the bound is past the reader's budget a full budget after a newer
-		// group superseded it, landed or not.
 		if self.done.is_none()
-			&& !self.expired(budget, reader.waiter)
 			&& let Some(end) = self.end()
+			&& !self.lapsed(budget, reader.waiter)
 		{
+			// A stale cap ends the wait for gaps. Late arrivals can still age one another.
+			let expired = self.expired(end, budget, &reader.serving, reader.waiter);
 			let start = reader.groups.0;
-			// From where it was asked to start, or else from what it first got. A backfill
-			// owes what the reader's window hands out below its floor too.
-			let floor = self.floor;
-			let from = self.start(start);
-			// A group still to land is waited for, as a gap is, but not one a copy declared
-			// skipped: its publisher never produced it, so no route will.
-			if reader
-				.window
-				.runs(from)
-				.take_while(|run| *run.start() < end)
-				.any(|run| {
-					let end = run.end().saturating_add(1).min(end);
-					reader
-						.skipped
-						.gaps(&(*run.start()..end))
-						.any(|open| self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter))
-				}) {
-				return Retains::Wait;
-			}
-			// A time start no copy placed at a group yet waits on the group holding its time,
-			// which starts at or before it and past any group held below it, and on the rest of
-			// its range under the cap. Below the copy's first arrival too: it was asked from there.
-			if reader.window.unplaced_times().any(|(time, last)| {
-				let held = (self.track.peek_before(time.saturating_add(1))).map_or(0, |group| group.start);
-				let end = last.map_or(end, |last| end.min(last.saturating_add(1)));
-				let groups = held.max(from)..end;
-				!groups.is_empty() && self.may_land(groups, true, grace, Some(reader.delivered), reader.waiter)
-			}) {
-				return Retains::Wait;
-			}
-			// A fill still owes what the reader owes under its bound and its own feed has not
-			// accounted for: unanswered, it may land.
-			if self.fills {
-				let lacking: Vec<std::ops::Range<u64>> = (reader.owed.overlapping(&(from..end)))
-					.map(|run| run.start.max(from)..run.end.min(end))
-					.collect();
-				let owes = !lacking.is_empty()
-					&& match self.poll_ready(reader.groups, &kio::Waiter::noop()) {
-						Poll::Pending => true,
-						Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, reader.waiter),
-						Poll::Ready(Err(_)) => false,
-					};
-				if owes {
+			if !expired {
+				// From where it was asked to start, or else from what it first got. A backfill
+				// owes what the reader's window hands out below its floor too.
+				let floor = self.floor;
+				let from = self.start(start);
+				// A group still to land is waited for, as a gap is, but not one a copy declared
+				// skipped: its publisher never produced it, so no route will.
+				if reader
+					.window
+					.runs(from)
+					.take_while(|run| *run.start() < end)
+					.any(|run| {
+						let end = run.end().saturating_add(1).min(end);
+						reader.skipped.gaps(&(*run.start()..end)).any(|open| {
+							self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter)
+						})
+					}) {
 					return Retains::Wait;
+				}
+				if self.places_folded(reader.window, reader.delivered, end)
+					&& self.track.poll_complete(reader.waiter).is_pending()
+				{
+					return Retains::Wait;
+				}
+				// A time start no copy placed at a group yet waits on the group holding its time,
+				// which starts at or before it and past any group held below it, and on the rest of
+				// its range under the cap. Below the copy's first arrival too: it was asked from there.
+				if reader.window.unplaced_times().any(|(time, last)| {
+					let held = (self.track.peek_before(time.saturating_add(1))).map_or(0, |group| group.start);
+					let end = last.map_or(end, |last| end.min(last.saturating_add(1)));
+					let groups = held.max(from)..end;
+					!groups.is_empty() && self.may_land(groups, true, grace, Some(reader.delivered), reader.waiter)
+				}) {
+					return Retains::Wait;
+				}
+				// A fill still owes what the reader owes under its bound and its own feed has not
+				// accounted for: unanswered, it may land.
+				if self.fills {
+					let lacking: Vec<std::ops::Range<u64>> = (reader.owed.overlapping(&(from..end)))
+						.map(|run| run.start.max(from)..run.end.min(end))
+						.collect();
+					let owes = !lacking.is_empty()
+						&& match self.poll_ready(reader.groups, &kio::Waiter::noop()) {
+							Poll::Pending => true,
+							Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, reader.waiter),
+							Poll::Ready(Err(_)) => false,
+						};
+					if owes {
+						if lacking.iter().any(|run| reader.fed.gaps(run).next().is_some()) {
+							return Retains::Wait;
+						}
+						// Keep a backup only for what this fill asked for. A time start
+						// can place lower, but does not ask for every key below it.
+						if lacking.iter().any(|run| run.end > floor.unwrap_or(from)) {
+							return Retains::Keep;
+						}
+					}
 				}
 			}
 			// Inspect without moving either cursor: a later group poll still chooses its
-			// order and applies the current bounds and drift budget. Ignore the local cap
+			// order and applies the current bounds and drift budget. Until expiry ignore the local cap
 			// here, since unread groups become eligible again when it rises.
 			if let Poll::Ready(Ok(sub)) = self.poll_ready(reader.groups, &kio::Waiter::noop())
 				&& sub.has_unread_group(&track::Unread {
+					after_expiry: expired.then_some(reader.waiter),
 					start,
 					end: Some(end),
 					delivered: reader.delivered,
@@ -508,7 +560,10 @@ impl Copy {
 		}
 		// A group still read from it, or that it holds or may yet get within the grace a late
 		// group is waited for: a failure of the copy that group is read from continues here.
-		let lands = !self.expired(grace, reader.waiter);
+		let lands = !self.lapsed(grace, reader.waiter)
+			&& !self
+				.end()
+				.is_some_and(|end| self.expired(end, grace, &reader.serving, reader.waiter));
 		let backs = |key: u64| {
 			// A group at or past where it was asked to start may land even before its first
 			// arrival; without a floor, only what follows its first arrival can.
@@ -530,18 +585,41 @@ pub(super) struct Retain<'a> {
 	/// The widest budget any of the reader's groups gets.
 	pub(super) widest: Duration,
 	pub(super) groups_read: bool,
-	/// The newest group the serving copy has.
-	pub(super) edge: Option<u64>,
+	pub(super) serving: Serving<'a>,
 	pub(super) delivered: &'a Delivered,
 	pub(super) out: &'a [(u64, Weak<()>)],
-	/// What the reader lacks under the serving copy's resume point that only a fill may still
-	/// deliver: no copy holds it, no other replaced copy still feeds it, and no copy declared
-	/// it skipped. Empty while no copy fills.
+	/// What the reader lacks under the serving copy's resume point that no copy holds or declared skipped.
 	pub(super) owed: &'a RangeSet<u64>,
+	/// What another replaced copy can still deliver. Keep the fill without waiting on it.
+	pub(super) fed: &'a RangeSet<u64>,
 	/// What the reader recorded skipped or a copy declared skipped, under the replaced copies'
 	/// caps: no copy waits for it.
 	pub(super) skipped: &'a RangeSet<u64>,
 	pub(super) waiter: &'a kio::Waiter,
+}
+
+/// The serving copy's track, which judges the groups a copy it replaced still holds: within the
+/// reader's window and local cap, as a group moved onto it is (see [`Recover::poll_old`]). Its
+/// newer groups outside them, held for other readers, supersede nothing of the reader's.
+pub(super) struct Serving<'a> {
+	pub(super) track: Option<&'a track::Consumer>,
+	/// The reader's window's groups, `None` while a live join waits on a first group.
+	pub(super) groups: Option<&'a Cover>,
+	/// The reader's local exclusive cap.
+	pub(super) cap: Option<u64>,
+	/// The reader's index of the serving copy's live groups, kept across polls.
+	pub(super) live: &'a Arc<track::Live>,
+}
+
+impl Serving<'_> {
+	/// Whether group `key` fell a full `budget` behind the serving copy's live edge, as a reader
+	/// would judge it there, whether that copy holds it or not. Parks `waiter` until it may.
+	pub(super) fn stale(&self, key: u64, budget: Duration, waiter: &kio::Waiter) -> bool {
+		self.track.is_some_and(|track| {
+			let within = Some((self.groups.cloned(), self.cap));
+			track.poll_stale(key, budget, within, self.live, waiter).is_ready()
+		})
+	}
 }
 
 /// How a reader still needs a replaced copy; see [`Copy::retains`].
@@ -560,7 +638,7 @@ impl Copy {
 	/// resolution its own.
 	pub(super) fn wire_all(&mut self, reader: &Mirrored) -> Subscription {
 		if let Sub::Ready(sub) = &mut self.sub {
-			let keys = reader.ranges.keys().copied();
+			let keys = reader.ranges().keys().copied();
 			self.resolved = keyed_resolution(keys.clone(), sub.resolved_keys(keys));
 		}
 		reader.wire(self.floor, self.end(), &self.resolved)

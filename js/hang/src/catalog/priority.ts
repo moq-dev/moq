@@ -4,8 +4,12 @@
  * unset default, so hang media outranks a track that never set a priority.
  */
 export const PRIORITY = {
+	/** The catalog, sent first so a viewer can start. */
 	catalog: 100,
+	/** Captions and other text tracks. */
 	text: 90,
+	/** Audio. */
 	audio: 80,
+	/** Video. */
 	video: 60,
 } as const;

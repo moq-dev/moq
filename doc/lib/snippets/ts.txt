@@ -1,0 +1,91 @@
+@@ doc/concept/compression.md#1
+declare const broadcast: import("@moq/net").Broadcast.Producer;
+@@ doc/concept/time-addressing.md#1
+declare const track: import("@moq/net").Track.Consumer;
+@@ doc/lib/js/hang.md#2
+import * as Catalog from "@moq/hang/catalog";
+declare const broadcast: import("@moq/net").Broadcast.Consumer;
+declare const frame: import("@moq/hang/container").Legacy.Frame;
+@@ doc/lib/js/json.md#1
+type Telemetry = { speed: number };
+declare const track: import("@moq/net").Track.Consumer;
+declare function schedule(value: Telemetry, at: import("@moq/net").Timed<Telemetry>["at"]): void;
+@@ doc/lib/js/net.md#1
+declare const token: string;
+@@ doc/lib/js/net.md#2
+import * as Moq from "@moq/net";
+declare const group: Moq.Group.Producer, consumer: Moq.Group.Consumer, file: File;
+declare function save(chunk: Uint8Array): void;
+@@ doc/lib/js/publish.md#1
+type Meta = { title: string };
+declare const current: Meta, signals: import("@moq/signals").Effect, broadcast: import("@moq/publish").Broadcast;
+@@ doc/lib/js/publish.md#2
+import * as Catalog from "@moq/hang/catalog";
+declare const broadcast: import("@moq/publish").Broadcast;
+@@ doc/lib/js/publish.md#4
+import * as Publish from "@moq/publish";
+declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTrack, spanishTrack: Publish.Audio.StreamTrack;
+@@ doc/lib/js/publish.md#5
+import * as Publish from "@moq/publish";
+declare const broadcast: Publish.Broadcast;
+@@ doc/lib/js/room.md#1
+declare const key: import("@moq/auth").Key;
+@@ doc/lib/js/watch.md#1
+declare const el: import("@moq/watch/element").default;
+declare function handler(): void;
+@@ doc/lib/js/watch.md#4
+declare const canvas: HTMLCanvasElement;
+@@ doc/lib/js/watch.md#5
+import * as Watch from "@moq/watch";
+declare const player: Watch.Player;
+@@ js/auth/README.md#2
+declare const keyString: string;
+@@ js/auth/README.md#3
+declare const key: import("@moq/auth").Key, token: string;
+@@ js/e2ee/README.md#1
+declare const context: Uint8Array, kid: number, secret: Uint8Array, frame: Uint8Array;
+declare const origin: import("@moq/net").Origin.Producer;
+@@ js/json/README.md#1
+declare const track: import("@moq/net").Track.Producer;
+@@ js/json/README.md#2
+declare const track: import("@moq/net").Track.Producer;
+@@ js/msf/README.md#1
+declare const track: import("@moq/net").Track.Ordered;
+@@ js/qmux/README.md#2
+declare namespace Deno {
+	function serve(handler: (req: Request) => Response | Promise<Response>): void;
+	function upgradeWebSocket(req: Request, options?: { protocol?: string }): { socket: WebSocket; response: Response };
+}
+declare function handle(session: import("@moq/qmux").Session): void;
+@@ js/qmux/README.md#3
+declare const transport: import("@moq/qmux").Session;
+@@ js/qmux/README.md#4
+declare const stream: import("@moq/qmux").BidirectionalStream;
+declare const reader: ReadableStreamDefaultReader<Uint8Array>;
+@@ js/room/README.md#1
+declare const key: import("@moq/auth").Key;
+@@ js/room/README.md#3
+declare const connection: import("@moq/net").Connection, identity: import("@moq/net").Path.Valid;
+@@ js/room/README.md#4
+declare const broadcast: import("@moq/publish").Broadcast;
+@@ js/room/README.md#5
+declare const broadcast: import("@moq/net").Broadcast.Producer;
+@@ js/signals/README.md#4
+import { Computed, Signal } from "@moq/signals";
+declare const a: Signal<number>, b: Signal<number>;
+@@ js/signals/README.md#5
+import { Effect, Signal } from "@moq/signals";
+declare const a: Signal<number>, b: Signal<number>;
+@@ js/signals/README.md#6
+import { Effect, Signal } from "@moq/signals";
+@@ js/signals/README.md#7
+import { Effect, Signal } from "@moq/signals";
+@@ js/signals/README.md#8
+import { Effect, Signal } from "@moq/signals";
+@@ js/video/README.md#1
+declare const decoded: VideoFrame;
+@@ js/watch/README.md#1
+declare const canvas: HTMLCanvasElement;
+@@ js/watch/README.md#2
+import * as Watch from "@moq/watch";
+declare const canvas: HTMLCanvasElement, connection: Watch.Net.Connection;

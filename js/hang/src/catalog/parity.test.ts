@@ -8,6 +8,7 @@ interface Case {
 	video?: string[];
 	audio?: string[];
 	text?: string[];
+	thumbnail?: string[];
 	json?: string[];
 	binary?: string[];
 	include?: string[];
@@ -35,6 +36,7 @@ for (const c of cases) {
 		expect(ids(root.video?.renditions)).toEqual(c.video ?? []);
 		expect(ids(root.audio?.renditions)).toEqual(c.audio ?? []);
 		expect(ids(root.text?.renditions)).toEqual(c.text ?? []);
+		expect(ids(root.thumbnail?.renditions)).toEqual(c.thumbnail ?? []);
 		expect(ids(root.json?.tracks)).toEqual(c.json ?? []);
 		expect(ids(root.binary?.tracks)).toEqual(c.binary ?? []);
 		expect(ids(root.include)).toEqual(c.include ?? []);

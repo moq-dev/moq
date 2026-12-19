@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::auth::{MoqCredential, MoqGrantConsumer};
+use crate::auth::{MoqCredential, MoqGrantConsumer, MoqTokenWatch};
 use crate::bandwidth::MoqAllocator;
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
@@ -244,7 +244,7 @@ pub struct MoqWebSocketConfig {
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 1s, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
+/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
 /// failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {
@@ -380,17 +380,16 @@ pub(crate) fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version
 		.collect()
 }
 
-fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
-	tokens
-		.into_iter()
-		.map(|token| {
-			token
-				.try_into()
-				.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
-					reason: err.to_string(),
-				})
+fn parse_token(token: String) -> Result<moq_net::auth::Token, MoqError> {
+	token
+		.try_into()
+		.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
+			reason: err.to_string(),
 		})
-		.collect()
+}
+
+fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
+	tokens.into_iter().map(parse_token).collect()
 }
 
 /// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
@@ -514,6 +513,16 @@ pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn binding_revision_ignores_address_reports() {
+		let mut observation =
+			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
+		let initial = MoqConnectionState::from(observation.clone());
+		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
+		observation.revision += 1;
+		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
+	}
 
 	#[test]
 	fn maps_native_auth_connect_errors() {
@@ -754,8 +763,17 @@ impl MoqTokens {
 		}
 	}
 
+	/// Follow one token without presenting it. An unconfigured token stays pending unless
+	/// it was dialed or its grant is still held. An empty token errors with `Config`.
+	pub fn watch(&self, token: String) -> Result<Arc<MoqTokenWatch>, MoqError> {
+		Ok(Arc::new(MoqTokenWatch::new(&self.inner, &parse_token(token)?)))
+	}
+
 	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly
 	/// presented: `Ok` once each is granted, in band or as a later dial's connection credential.
+	///
+	/// A moq-transport request can succeed under the previous grant, so a replacement may
+	/// wait until the next dial.
 	///
 	/// A token the set kept counts only once refused, and nothing is re-checked after the
 	/// answer. The peer's refusal is a [`MoqError::Protocol`] carrying its code,
@@ -870,7 +888,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.revision,
+			revision: state.lifecycle_revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -1132,7 +1150,7 @@ impl MoqSession {
 			match &*inner {
 				Inner::Connection(connection) => Ok(connection
 					.monitor()
-					.state_changed(after)
+					.lifecycle_changed(after)
 					.await
 					.map_err(map_closed_error)?
 					.into()),

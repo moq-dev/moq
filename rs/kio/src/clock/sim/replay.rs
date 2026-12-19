@@ -20,27 +20,29 @@ use std::{
 	fmt,
 	fs::File,
 	hash::BuildHasher,
-	io::{BufWriter, Write},
 	marker::PhantomData,
 	panic::Location,
 	path::{Path, PathBuf},
-	process::Command,
-	sync::{Arc, Mutex},
+	process::{Command, ExitStatus},
+	sync::Arc,
 };
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::schedule::Config;
+use super::{Trace, assertions::Hits, schedule::Config};
 
 /// Names the case file a process runs. Set, the process runs that one case and exits.
 const CASE: &str = "KIO_SIM_CASE";
-/// Names the directory a replica writes its trace and output to.
+/// Names the directory a replica writes its trace, output, and hits to.
 const REPLICA: &str = "KIO_SIM_REPLICA";
 /// The case's seed, as a plain run reads it.
 const SEED: &str = "KIO_SIM_SEED";
 
 /// The lines of a failed case's log its panic quotes.
 const LOG_TAIL: usize = 20;
+
+/// The file a replica writes its case's [`sim_sometimes!`](crate::sim_sometimes) hits to.
+const HITS: &str = "hits.json";
 
 /// The two replicas every case runs as.
 const REPLICAS: [&str; 2] = ["a", "b"];
@@ -122,26 +124,6 @@ fn first_hash() -> u64 {
 	std::hash::RandomState::new().hash_one(0u64)
 }
 
-/// A replica's schedule: each poll, wake, spawn, and time step, and the case's own notes.
-pub(super) struct Trace(Mutex<BufWriter<File>>);
-
-impl Trace {
-	fn create(path: &Path) -> Self {
-		let file = File::create(path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
-		Self(Mutex::new(BufWriter::new(file)))
-	}
-
-	pub(super) fn line(&self, line: fmt::Arguments<'_>) {
-		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		writeln!(out, "{line}").expect("write a kio::clock::sim replay trace");
-	}
-
-	pub(super) fn flush(&self) {
-		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		out.flush().expect("flush a kio::clock::sim replay trace");
-	}
-}
-
 /// Runs a test's cases each in fresh processes of the test binary, so a failing case
 /// replays exactly: poll for poll, std hash order and tokio's `select!` order included.
 ///
@@ -158,7 +140,9 @@ impl Trace {
 ///
 /// Requires Linux with glibc, a test binary that invokes
 /// [`replayable!`](crate::clock::sim::replayable), and the libtest harness.
-/// `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` carry over to each case.
+/// `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` carry over to each case, and a passing case's
+/// [`sim_sometimes!`](crate::sim_sometimes) hits count toward the
+/// [`Assertions`](super::Assertions) observing `run`.
 ///
 /// ```ignore
 /// kio::clock::sim::replayable!();
@@ -241,7 +225,8 @@ where
 	/// # Panics
 	///
 	/// When the case fails, printing a command that replays it, or when the two runs
-	/// differ, naming the first difference; either keeps the case's files. Also when a
+	/// differ, naming the first difference and each failed replica's status and log
+	/// ending; either keeps the case's files. Also when a
 	/// process cannot start or its files cannot be written or read.
 	pub fn run(&self, seed: u64, input: &I) -> O {
 		let config = Config::from_env();
@@ -297,7 +282,7 @@ where
 				(out, child)
 			})
 			.collect();
-		let replicas: Vec<(PathBuf, std::process::ExitStatus)> = replicas
+		let replicas: Vec<(PathBuf, ExitStatus)> = replicas
 			.into_iter()
 			.map(|(out, mut child)| {
 				let status = child.wait().expect("wait for a replica");
@@ -313,17 +298,17 @@ where
 		if let Some(difference) = diverge(a, b, [status.success(), other.success()]) {
 			panic!(
 				"kio::clock::sim::Replay: two fresh-process runs of one case diverged {difference}; its files are kept \
-				 in {}; replay one with\n{command}",
-				kept.display()
+				 in {}; replay one with\n{command}{}",
+				kept.display(),
+				failures(&replicas)
 			);
 		}
 		if !status.success() {
-			let text = std::fs::read_to_string(a.join("log")).unwrap_or_default();
 			panic!(
 				"kio::clock::sim::Replay: the case failed ({status}) the same way in both fresh-process runs; its \
 				 files are kept in {}; replay it with\n{command}\nreplica a's log ends:\n{}",
 				kept.display(),
-				ending(&text)
+				log_ending(a)
 			);
 		}
 		let output = a.join("output.json");
@@ -335,14 +320,9 @@ where
 			self.test,
 			kept.display()
 		);
-		let output = serde_json::from_slice(&read(&output)).unwrap_or_else(|err| {
-			panic!(
-				"kio::clock::sim::Replay: read the case's output from {}: {err}; its files are kept in {}; replay it \
-				 with\n{command}",
-				a.display(),
-				kept.display()
-			)
-		});
+		let output = read_result(&output, &kept, &command);
+		let hits: Hits = read_result(&a.join(HITS), &kept, &command);
+		super::assertions::merge(hits.iter().map(|(site, count)| (site.as_str(), *count)));
 		std::fs::remove_dir_all(&kept).unwrap_or_else(|err| panic!("remove {}: {err}", kept.display()));
 		output
 	}
@@ -354,8 +334,8 @@ impl<I, O> fmt::Debug for Replay<I, O> {
 	}
 }
 
-/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace
-/// and output to `KIO_SIM_REPLICA` when that is set.
+/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace,
+/// output, and hits to `KIO_SIM_REPLICA` when that is set.
 fn run_case<I, O, C, F>(path: &Path, at: &'static Location<'static>, case: C)
 where
 	C: FnOnce(I) -> F + Send + 'static,
@@ -407,10 +387,14 @@ where
 			);
 			let trace = replica.as_ref().map(|dir| Arc::new(Trace::create(&dir.join("trace"))));
 			// Called inside the run, so a timer the case makes up front is a simulated one.
-			let output = super::enter(seed, None, config, trace, async move { case(input).await });
+			let (output, hits) = super::assertions::collect(|| {
+				super::enter(seed, None, config, trace, async move { case(input).await })
+			});
 			if let Some(dir) = &replica {
 				let output = serde_json::to_vec(&output).expect("serialize a kio::clock::sim::Replay output");
 				write(&dir.join("output.json"), &output);
+				let hits = serde_json::to_vec(&hits).expect("serialize a kio::clock::sim::Replay case's hits");
+				write(&dir.join(HITS), &hits);
 			}
 		})
 		.expect("spawn a case thread")
@@ -428,6 +412,26 @@ fn ending(log: &str) -> String {
 	}
 	let lines: Vec<&str> = log.lines().collect();
 	lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n")
+}
+
+/// The end of the log in replica directory `dir`, as [`ending`] picks it.
+fn log_ending(dir: &Path) -> String {
+	match std::fs::read(dir.join("log")) {
+		Ok(log) => ending(&String::from_utf8_lossy(&log)),
+		Err(err) => format!("(unreadable: {err})"),
+	}
+}
+
+/// Each failed replica's status and log ending, which a divergence report appends: a
+/// replica that fails for a reason of its own, such as a full disk, diverges first, and
+/// only its log names the cause.
+fn failures(replicas: &[(PathBuf, ExitStatus)]) -> String {
+	REPLICAS
+		.iter()
+		.zip(replicas)
+		.filter(|(_, (_, status))| !status.success())
+		.map(|(name, (dir, status))| format!("\nreplica {name} failed ({status}); its log ends:\n{}", log_ending(dir)))
+		.collect()
 }
 
 /// A panic's message, when it has one.
@@ -499,9 +503,12 @@ fn diverge(a: &Path, b: &Path, outcomes: [bool; 2]) -> Option<String> {
 			outcome(outcomes[1])
 		));
 	}
-	let output = |dir: &Path| std::fs::read(dir.join("output.json")).ok();
-	if output(a) != output(b) {
+	let file = |dir: &Path, name: &str| std::fs::read(dir.join(name)).ok();
+	if file(a, "output.json") != file(b, "output.json") {
 		return Some("in the case's output".to_string());
+	}
+	if file(a, HITS) != file(b, HITS) {
+		return Some("in the case's sim_sometimes! hits".to_string());
 	}
 	None
 }
@@ -513,10 +520,101 @@ fn outcome(success: bool) -> &'static str {
 	}
 }
 
+fn read_result<T: DeserializeOwned>(path: &Path, kept: &Path, command: &str) -> T {
+	std::fs::read(path)
+		.and_then(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+		.unwrap_or_else(|err| {
+			panic!(
+				"kio::clock::sim::Replay: read {}: {err}; its files are kept in {}; replay it with\n{command}",
+				path.display(),
+				kept.display()
+			)
+		})
+}
+
 fn read(path: &Path) -> Vec<u8> {
 	std::fs::read(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
 }
 
 fn write(path: &Path, contents: &[u8]) {
 	std::fs::write(path, contents).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+}
+
+// The fixtures build exit statuses from raw wait statuses, as only Unix spells them.
+#[cfg(all(test, unix))]
+mod tests {
+	use std::os::unix::process::ExitStatusExt;
+
+	use super::*;
+
+	/// A replica directory holding `trace` and, when given, `log`.
+	fn replica(root: &Path, name: &str, trace: &str, log: Option<&str>) -> PathBuf {
+		let dir = root.join(name);
+		std::fs::create_dir(&dir).unwrap();
+		write(&dir.join("trace"), trace.as_bytes());
+		if let Some(log) = log {
+			write(&dir.join("log"), log.as_bytes());
+		}
+		dir
+	}
+
+	/// Replica a fails writing its trace: the panic's cleanup wakes a task where b goes on to
+	/// its next probe. The report names that first trace difference, then a's status and the
+	/// end of its log, which alone says why.
+	#[test]
+	fn a_divergence_carries_the_failed_replica_log() {
+		let root = tempfile::tempdir().unwrap();
+		let shared = "spawn 1 src/probe.rs:10:5\npoll 1\nprobe 1\nspawn 2 src/cleanup.rs:20:9\npoll 2\n";
+		let noise: String = (0..LOG_TAIL * 2).map(|line| format!("noise {line}\n")).collect();
+		let log = format!(
+			"{noise}kio::clock::sim::Replay: the case made at src/test.rs:1:1 panicked: write a kio::clock::sim \
+			 replay trace: No space left on device (os error 28)\n"
+		);
+		let a = replica(root.path(), "a", &format!("{shared}wake 2\nwake 2\n"), Some(&log));
+		let b = replica(root.path(), "b", &format!("{shared}poll 1\nprobe 1\n"), Some("noise\n"));
+		let replicas = [(a, ExitStatus::from_raw(101 << 8)), (b, ExitStatus::from_raw(0))];
+
+		let [(a, _), (b, _)] = &replicas;
+		assert_eq!(
+			diverge(a, b, [false, true]).as_deref(),
+			Some(
+				"at trace line 6: `wake 2` (the task spawned at src/cleanup.rs:20:9) against `poll 1` (the task \
+				 spawned at src/probe.rs:10:5)"
+			)
+		);
+		let failures = failures(&replicas);
+		assert!(
+			failures
+				.starts_with("\nreplica a failed (exit status: 101); its log ends:\nkio::clock::sim::Replay: the case"),
+			"{failures}"
+		);
+		assert!(failures.contains("No space left on device"), "{failures}");
+		assert!(!failures.contains("noise"), "{failures}");
+		assert!(!failures.contains("replica b"), "{failures}");
+	}
+
+	/// A replica killed before its closing report still shows its status and last lines,
+	/// and one whose log is gone says so.
+	#[test]
+	fn a_failure_without_a_report_shows_a_bounded_tail() {
+		let root = tempfile::tempdir().unwrap();
+		let log: String = (0..LOG_TAIL * 2).map(|line| format!("line {line}\n")).collect();
+		let a = replica(root.path(), "a", "", Some(&log));
+		let b = replica(root.path(), "b", "", None);
+		let failures = failures(&[(a, ExitStatus::from_raw(9)), (b, ExitStatus::from_raw(101 << 8))]);
+		let first = format!("line {LOG_TAIL}\n");
+		let tail: String = (LOG_TAIL..LOG_TAIL * 2).map(|line| format!("line {line}\n")).collect();
+		assert!(
+			failures.starts_with(&format!(
+				"\nreplica a failed (signal: 9 (SIGKILL)); its log ends:\n{first}"
+			)),
+			"{failures}"
+		);
+		assert!(failures.contains(tail.trim_end()), "{failures}");
+		assert!(!failures.contains(&format!("line {}\n", LOG_TAIL - 1)), "{failures}");
+		assert!(
+			failures.contains("\nreplica b failed (exit status: 101); its log ends:\n(unreadable: "),
+			"{failures}"
+		);
+	}
 }

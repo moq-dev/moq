@@ -1341,6 +1341,112 @@ async fn a_rewound_audio_block_closes_past_its_group() {
 	let _finished = importer.finish().unwrap();
 }
 
+/// Each group's start, frame timestamps, and declared end, replaying the track's whole history.
+async fn audio_groups(data: &[u8]) -> Vec<(u64, Vec<u128>, Option<u64>)> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(data).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let name = snapshot.audio.renditions.keys().next().unwrap();
+	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+		moq_net::track::Start::Live {
+			min: Some(std::time::Duration::from_secs(3600)),
+			max: Some(std::time::Duration::from_secs(3600)),
+		},
+	)
+	.with_order(moq_net::track::Order::Ascending)]);
+	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut groups = Vec::new();
+	while let Some(mut group) = track.recv_group().await.unwrap() {
+		let mut frames = Vec::new();
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			let frame = hang::container::Frame::decode(frame.payload).unwrap();
+			frames.push(frame.timestamp.as_micros().unwrap());
+		}
+		groups.push((group.start, frames, group.end()));
+	}
+	groups
+}
+
+/// Audio with no BlockDuration or DefaultDuration that jumps ahead starts a group at the jump,
+/// rather than taking the gap as its packet spacing and moving the block after it. A group ends
+/// at its spacing's estimate, or where the next starts when that estimate runs past it.
+#[tokio::test(start_paused = true)]
+async fn unsized_audio_after_a_gap_keeps_its_timestamps() {
+	// A 5 s gap, whose group before it ends a packet past its last, and a 70 ms jump whose
+	// spacing would estimate its group's end past the next block, so that group ends there.
+	for (blocks, starts, first_end) in [
+		(vec![0i16, 20, 5000, 5020], [0, 5_000_000], Some(40_000)),
+		(vec![0, 20, 90, 110, 130], [0, 110_000], Some(110_000)),
+	] {
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![track_entry_audio_opus(1, 48_000.0, 2)])
+			.cluster(0, || {
+				blocks
+					.iter()
+					.map(|at| simple_block(1, *at, true, b"\xf8\xff\xfe"))
+					.collect()
+			})
+			.segment_end()
+			.build();
+		let groups = audio_groups(&data).await;
+		let frames: Vec<u128> = groups.iter().flat_map(|(_, frames, _)| frames.clone()).collect();
+		let expected: Vec<u128> = blocks.iter().map(|at| *at as u128 * 1_000).collect();
+		assert_eq!(frames, expected, "{groups:?}");
+		for (index, (start, frames, end)) in groups.iter().enumerate() {
+			assert_eq!(u128::from(*start), frames[0], "{groups:?}");
+			if let (Some(end), Some((next, _, _))) = (end, groups.get(index + 1)) {
+				assert!(end <= next, "{groups:?}");
+			}
+		}
+		// The block a span past its group's start opens the next, so no group spans a gap.
+		let opened: Vec<u64> = groups.iter().map(|(start, _, _)| *start).collect();
+		assert_eq!(opened, starts, "{groups:?}");
+		assert_eq!(groups[0].2, first_end, "{groups:?}");
+	}
+}
+
+/// A gap closes an audio group at its last block's own BlockDuration, before or after the block,
+/// rather than the track default's estimate.
+#[tokio::test(start_paused = true)]
+async fn a_gap_ends_audio_at_its_block_duration() {
+	use MatroskaSpec::BlockDuration;
+	for before in [true, false] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.push(MatroskaSpec::DefaultDuration(20_000_000));
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.cluster(0, || {
+				let (front, back) = match before {
+					true => (vec![BlockDuration(5)], vec![]),
+					false => (vec![], vec![BlockDuration(5)]),
+				};
+				vec![
+					block_group(1, 0, b"\xf8\xff\xfe", front, back),
+					block_group(1, 100, b"\xf8\xff\xfe", vec![], vec![]),
+				]
+			})
+			.segment_end()
+			.build();
+		let groups = audio_groups(&data).await;
+		let summary: Vec<(u64, Option<u64>)> = groups.iter().map(|(start, _, end)| (*start, *end)).collect();
+		assert_eq!(summary[0], (0, Some(5_000)), "before {before}: {groups:?}");
+		assert_eq!(summary[1].0, 100_000, "before {before}: {groups:?}");
+	}
+}
+
 /// An unlaced block's duration follows its cadence, not an unparsed track default.
 #[tokio::test(start_paused = true)]
 async fn unlaced_block_duration_does_not_use_track_default() {
@@ -1388,8 +1494,9 @@ async fn unlaced_block_duration_does_not_use_track_default() {
 			let frame = hang::container::Frame::decode(frame.payload).unwrap();
 			last = Some((frame.timestamp.as_micros().unwrap(), frame.payload.len()));
 		}
+		assert_eq!(group.end(), Some(80_000));
 	}
-	assert_eq!(last, Some((80_000, 0)));
+	assert_eq!(last, Some((40_000, 5)));
 }
 
 /// The SPS outranks the Colour element, which still fills what the SPS leaves unsaid: here the

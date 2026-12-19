@@ -58,6 +58,18 @@ public final class Fill: Sendable {
         ffi.start()
     }
 
+    /// The oldest group the first group may start at: `start`'s group, unless that is a reader's
+    /// time start no cached group places. Then the first group is the one containing the time,
+    /// the newest starting at or before it, from the floor up. A handler with an index may
+    /// `accept` that group, or drop the start's key when none from the floor does; one knowing
+    /// groups only by key serves the start as any other. A drop starts the reader at the group
+    /// just below the floor, at its end once that group ended whole at or before the time, or
+    /// past the time when the floor is 0. Readers still want the start's key, not the group
+    /// answering it, so watch `isWanted` and `unwanted` on the start's key while serving it.
+    public var floor: UInt64 {
+        ffi.floor()
+    }
+
     /// The exclusive end group.
     public var end: UInt64 {
         ffi.end()
@@ -130,11 +142,11 @@ public final class TrackRequests: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// Wait for the next fill. Throws the abort once the track is aborted, and
-    /// `MoqError.Cancelled` or returns `nil` once its broadcast closes. Returns `nil` once the
-    /// track ends: when its producer closes unfinished, or for a finished track, which its
-    /// broadcast keeps for late readers, when the broadcast closes. This handler doesn't keep the
-    /// track open.
+    /// Wait for the next fill. Returns `nil` when the broadcast closes, or when a reader still
+    /// on the track renews it, whose next producer's own handler serves it.
+    /// Throws the track's error on abort and `MoqError.Cancelled` on explicit `cancel()`.
+    /// This handler doesn't keep the track live: once the track closes, finished or not, it
+    /// goes on serving the groups below where the track ended until then.
     public func requestedFill() async throws -> Fill? {
         try await ffi.requestedFill().map { Fill($0) }
     }

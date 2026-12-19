@@ -42,7 +42,10 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 
 // Create a video track with a catalog that describes it.
 // The catalog can contain multiple tracks, used by the viewer to choose the best track.
-fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<moq_net::track::Producer> {
+// Returns the finished catalog, which must be held to keep serving it, and the video track.
+fn create_track(
+	broadcast: &mut moq_net::broadcast::Producer,
+) -> anyhow::Result<(moq_net::track::Finished, moq_net::track::Producer)> {
 	// Basic information about the video track.
 	let video_track = "video";
 
@@ -72,6 +75,8 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 	// This catalog never changes, so its one group starts at zero, where the media's timeline does.
 	let group = catalog_track.append_group(Frame::new(moq_net::Timestamp::ZERO, catalog.to_json()?))?;
 	group.finish()?;
+	// It never changes either, so finish the track: readers know they have the whole catalog.
+	let catalog_track = catalog_track.finish()?;
 
 	// Actually create the media track now.
 	// track_info() pins the microsecond timescale that the legacy container encodes with, and
@@ -80,7 +85,7 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 		.create_track(video_track, hang::container::track_info(hang::catalog::PRIORITY.video))
 		.context("the track already exists")?;
 
-	Ok(track)
+	Ok((catalog_track, track))
 }
 
 // Produce a broadcast and publish it to the origin.
@@ -90,7 +95,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	let route = origin
 		.route("", moq_net::origin::RouteOptions::default())
 		.context("failed to announce broadcast")?;
-	let track = create_track(&mut route.broadcast().clone())?;
+	let (_catalog, track) = create_track(&mut route.broadcast().clone())?;
 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(
@@ -124,7 +129,10 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	.with_keyframe(true);
 	producer.write(frame)?;
 
-	// Sleep before exiting and closing the broadcast.
+	// The input ended: finish the track so readers see its end rather than an abort.
+	let _finished = producer.finish()?;
+
+	// Keep serving the finished broadcast for late readers, then drop the route to take it offline.
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
 	Ok(())

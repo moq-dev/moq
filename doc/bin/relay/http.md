@@ -13,7 +13,7 @@ operational ones that must stay private.
 | Endpoint | Returns |
 | --- | --- |
 | `GET /announced/<prefix>` | Broadcasts announced under the prefix, named relative to it. |
-| `GET /fetch/<broadcast>/<track>?group=N` | One group from the cache: the one that starts at `N` in the track's timescale, the latest by default, or `404` if the track has no such group. A track reaching the relay over moq-lite 05 or 06 serves only the latest. A group past the live edge of a track fed over `moq-lite-07` is waited for until it is produced, or `504` after 30 seconds. Useful for catch-up and debugging. |
+| `GET /fetch/<broadcast>/<track>?group=N` | The group starting at `N` in the track’s timescale, or the latest by default. The relay waits for initial announcements from its direct peers before choosing a route. It returns `404` if the broadcast is then unannounced or the group is missing. A track reaching the relay over moq-lite 05 or 06 serves only the latest. A group past the live edge of a track fed over `moq-lite-07` is waited for until it is produced, or `504` after 30 seconds. |
 | `GET /certificate.sha256` | The fingerprint of the first configured TLS certificate, for pinning a self-signed dev certificate. |
 | `GET /health` | `200 ok`, unauthenticated, for load balancers. |
 
@@ -25,9 +25,9 @@ curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
 `moq announced` and `moq fetch` answer the same questions over MoQ; see
 [Inspect a relay](/bin/inspect).
 
-With [stats](/concept/stats) enabled, `/fetch` and `/announced` count as requests
-on the token's tier and root. Fetched payload counts against its broadcast path;
-neither endpoint counts as a connected session. Both endpoints return private,
+[Aggregate mode](/bin/relay/config#stats) counts `/fetch` and `/announced` as
+requests in node totals. Full mode also attributes requests to the token's tier
+and root and fetched payload to its broadcast path. Neither opens a session. Both endpoints return private,
 non-cacheable responses. `/fetch` serves binary data, so save it to a file or
 parse it as the track's format.
 
@@ -50,20 +50,27 @@ rather than forward the caller's `Host`.
 
 ### GET /metrics
 
-OpenMetrics text, which Prometheus scrapes natively: payload bytes, frames,
+Prometheus scrapes OpenMetrics text with payload bytes, frames,
 groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
 sessions and requests, through the wire and control bytes below, counts only
-while [stats](/bin/relay/config#stats) are enabled. Host CPU and memory belong
-to a node exporter.
+when [stats](/bin/relay/config#stats) are collected, by default whenever the
+internal listener is set. Aggregate mode combines
+all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
+belong to a node exporter.
+
+`moq_relay_tokio_tx_oversized_total{worker}` counts data datagrams rejected as
+too large on the public Tokio QUIC listener. Each segment of a batched send
+counts separately. MTU probes and sends from a separate cluster listener are
+excluded. The shared runtime reports `worker="0"`.
 
 `moq_relay_inflated_bytes_total` counts the bytes the relay inflated from
 [compressed tracks](/concept/compression) for readers that cannot carry
 compression, once per group however many share the copy.
 
 `moq_relay_wire_tx_bytes_total` and `moq_relay_wire_rx_bytes_total` sum the
-per-session [transport counters](/concept/stats#sessions) by `tier`, including
+per-session [transport counters](/concept/stats#presence) by `tier`, including
 internal sessions and the stats feed. Compare them with payload to spot
 transport overhead and idle traffic. Transports that do not report them
 contribute zero.
@@ -194,8 +201,15 @@ Each live connection carries the `conn` ID its log lines use and its transport
 connected, kept across disconnects, failed attempts, and a redial for a new
 cost or token. It is null until the first successful connect, and the peer and
 its history go away once it is removed from the peer list.
+`reconnects` counts the peer's returns to service after that first connect,
+whether its session redialed, a failed attempt was retried, or a replaced dial
+took over once the old one had ended. A replacement that connected before the old
+session left is not one, even when seen after it. Returns between two reads of the connection count
+too, except while a credential renewal overlaps two sessions, when either may
+have been serving. `last_disconnected_seconds_ago` is the time since
+the peer's last session ended with none left, null until it first does.
 Peers that dialed this relay are not listed, since they declare no URL.
 
 ```json
-{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5 }] }
+{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
 ```

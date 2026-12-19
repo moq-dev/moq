@@ -128,8 +128,11 @@ fn a_replacement_retires_what_it_replaced_once_answered() {
 /// A dial built on a signed set, as [`dial`] is on the configured one.
 fn signed(set: &Tokens, names: &[&str]) -> Session {
 	let url = "moqt://relay.example.com/".parse().unwrap();
-	set.commit(&Tokens::preview_signed(&url, tokens(names)));
+	let dial = Tokens::preview_signed(&url, tokens(names));
+	set.drive();
+	set.commit(&dial);
 	let link = Link::attach(&set.handle, true, false).unwrap();
+	link.signed(&dial.extras().unwrap());
 	let credential = Some(link.present(Bytes::new(), true).unwrap());
 	set.connect(link.id(), credential.as_ref());
 	Session { link, credential }
@@ -141,7 +144,7 @@ fn a_signed_set_is_judged_apart_from_the_set_it_replaced() {
 	let set = Tokens::new(Vec::new());
 	let first = signed(&set, &["first", "extra-1"]);
 	first.grant_credential();
-	first.refuse(id(&set, "extra-1"), SessionError::Unauthorized);
+	first.refuse(open_extra(&first.link, "extra-1"), SessionError::Unauthorized);
 	refused(&set, SessionError::Unauthorized);
 	first.lost();
 
@@ -151,25 +154,57 @@ fn a_signed_set_is_judged_apart_from_the_set_it_replaced() {
 		"the replaced set's refusal answered the new one"
 	);
 	second.grant_credential();
-	second.link.grant(id(&set, "extra-2"), Grant::all());
+	second.link.granted(open_extra(&second.link, "extra-2"), Grant::all());
 	ok(&set);
 }
 
-/// A signed set replaces the tokens only as its dial commits, so a session still draining
-/// never takes the new connection credential in band, and its own was never held.
-#[test]
-fn a_signed_dial_replaces_the_tokens_as_it_commits() {
-	let set = Tokens::new(Vec::new());
-	let _draining = dial(&set, true, false);
-	let url = "moqt://relay.example.com/".parse().unwrap();
-	let signed = Tokens::preview_signed(&url, tokens(&["proof-2", "extra"]));
-	assert_eq!(signed.token.as_deref(), Some("proof-2"));
-	assert!(held(&set).is_empty(), "a preview changed the held tokens");
+fn open_extra(link: &Link, name: &str) -> u64 {
+	let Poll::Ready(Some((id, token))) = link.poll_opening(&kio::Waiter::noop()) else {
+		panic!("missing {name}");
+	};
+	assert_eq!(token.as_ref(), name.as_bytes());
+	id
+}
 
-	set.commit(&signed);
-	assert_eq!(held(&set), ["extra"], "the connection credential rode AUTH");
-	let state = set.handle.state.read();
-	assert_eq!(state.configured.as_ref().unwrap().tokens, tokens(&["proof-2", "extra"]));
+#[test]
+fn signed_extras_stay_on_their_session_across_failed_and_successful_handovers() {
+	let set = Tokens::new(Vec::new());
+	let first = signed(&set, &["first", "old"]);
+	first.grant_credential();
+	let old = open_extra(&first.link, "old");
+	first.link.granted(old, Grant::all());
+	ok(&set);
+	// A clone used by an unsigned reconnect must not replay either signed value.
+	let unsigned = set.preview(&"moqt://relay.example.com/".parse().unwrap());
+	assert!(unsigned.token.is_none());
+	let (goaway, _protocol) = crate::goaway::Handle::new(false);
+	goaway.send(crate::goaway::Goaway::new()).unwrap();
+	first.link.drain_with(std::sync::Arc::new(goaway));
+
+	let url = "moqt://relay.example.com/?jwt=relay".parse().unwrap();
+	let failed = Tokens::preview_signed(&url, tokens(&["failed"]));
+	set.commit(&failed);
+	set.refused(Error::Session(SessionError::Unauthorized));
+	assert!(first.link.poll_withdrawn(old, &kio::Waiter::noop()).is_pending());
+	assert!(first.link.poll_opening(&kio::Waiter::noop()).is_pending());
+
+	let next = Tokens::preview_signed(&url, tokens(&["one", "two", "two"]));
+	set.commit(&next);
+	let link = Link::attach(&set.handle, true, false).unwrap();
+	link.signed(&next.extras().unwrap());
+	set.connect(link.id(), None);
+	let watch = set.watch(&"two".parse().unwrap());
+	set.set(tokens(&["ignored"]));
+	link.granted(open_extra(&link, "one"), Grant::all());
+	assert!(answered(&set).is_pending());
+	assert!(watch.peek().verdict.is_none());
+	link.granted(open_extra(&link, "two"), Grant::all());
+	ok(&set);
+	assert!(matches!(watch.peek().verdict, Some(Ok(()))));
+	assert_eq!(watch.peek().grant, Some(Grant::all()));
+	assert!(link.poll_opening(&kio::Waiter::noop()).is_pending());
+	assert!(first.link.poll_withdrawn(old, &kio::Waiter::noop()).is_pending());
+	assert!(set.watch(&"old".parse().unwrap()).peek().grant.is_none());
 }
 
 /// Previewing a dial, as a probe does, leaves the live session's grant alone: a rotated
@@ -747,11 +782,14 @@ fn a_watch_follows_its_token_until_the_handle_ends() {
 	let set = Tokens::new(tokens(&["primary", "alpha", "beta"]));
 	let session = dial(&set, true, false);
 	let mut watch = set.watch(&token("alpha"));
+	let mut late = set.watch(&token("alpha"));
 	let waiter = kio::Waiter::noop();
 	assert!(watch.poll_changed(&waiter).is_pending());
 	session.link.grant(id(&set, "beta"), room("room"));
 	assert!(watch.poll_changed(&waiter).is_pending(), "woke on another token");
 	session.link.grant(id(&set, "alpha"), room("room"));
+	assert_eq!(late.read().grant, Some(room("room")));
+	assert!(late.poll_changed(&waiter).is_pending());
 	let changed = watch.poll_changed(&waiter);
 	assert!(
 		matches!(&changed, Poll::Ready(Ok(status)) if status.grant == Some(room("room"))),
@@ -840,4 +878,55 @@ fn a_session_without_request_tokens_carries_none() {
 	session.link.carry(Some(oob("first")), false);
 	set.set(tokens(&["second"]));
 	assert_eq!(carried(&session.link), None);
+}
+
+#[test]
+fn rotated_request_credential_waits_for_the_peers_verdict() {
+	for accepted in [true, false] {
+		let set = Tokens::new(tokens(&["old"]));
+		let first = dial(&set, false, true);
+		set.set(tokens(&["new"]));
+		let watch = set.watch(&"new".parse().unwrap());
+		assert_eq!(carried(&first.link), Some(b"new".to_vec()));
+		assert!(watch.peek().verdict.is_none());
+		assert!(answered(&set).is_pending());
+		first.lost();
+		set.set(tokens(&["new", "extra"]));
+		assert!(watch.peek().verdict.is_none());
+		assert!(answered(&set).is_pending());
+		set.set(tokens(&["new"]));
+		let next = dial_awaiting_setup(&set);
+		assert!(answered(&set).is_pending());
+		if accepted {
+			next.accepted();
+			ok(&set);
+			assert!(matches!(watch.peek().verdict, Some(Ok(()))));
+		} else {
+			next.close(Error::Session(SessionError::Unauthorized));
+			refused(&set, SessionError::Unauthorized);
+			assert!(matches!(
+				watch.peek().verdict,
+				Some(Err(Error::Session(SessionError::Unauthorized)))
+			));
+		}
+	}
+}
+
+#[test]
+fn a_request_refusal_only_answers_its_own_rotation() {
+	let set = Tokens::new(tokens(&["old"]));
+	let session = dial(&set, false, true);
+	set.set(tokens(&["second"]));
+	let mut revision = 0;
+	session.link.carried(&mut revision);
+	set.set(tokens(&["third"]));
+	session.link.refused_carried(revision, SessionError::Expired);
+	assert!(answered(&set).is_pending());
+	session.link.carried(&mut revision);
+	session.link.refused_carried(revision, SessionError::Expired);
+	refused(&set, SessionError::Expired);
+	assert!(matches!(
+		set.watch(&"third".parse().unwrap()).peek().verdict,
+		Some(Err(Error::Session(SessionError::Expired)))
+	));
 }

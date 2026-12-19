@@ -1,7 +1,7 @@
 //! The runtime backend: tokio's clock, paused tokio included. The only module, with
 //! the simulator, that reads a host clock.
 //!
-//! Without the `runtime` feature there are no timers, and reads fall back to std.
+//! Without the `runtime` feature there are no tokio timers, and reads fall back to std.
 #![expect(clippy::disallowed_methods, reason = "this backend is where the host clock is read")]
 
 #[cfg(feature = "runtime")]
@@ -57,55 +57,37 @@ pub(crate) fn wall() -> Wall {
 	Wall::UNIX_EPOCH + since
 }
 
-/// How long the host has spent suspended: how far a clock that counts sleep has run ahead of the
-/// monotonic clock std's `Instant` reads, which stops while the host sleeps.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The difference between a clock that counts sleep and the one std's `Instant` reads.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn suspended() -> std::time::Duration {
-	platform::gap(libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC)
+	use nix::{libc, time::ClockId};
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	let (sleeping, awake) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+	// mach_continuous_time and mach_absolute_time, respectively.
+	#[cfg(target_vendor = "apple")]
+	let (sleeping, awake) = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
+
+	let read = |id| std::time::Duration::from(ClockId::from_raw(id).now().expect("unsupported host clock"));
+	// A preemption between reads would count as sleep, and callers keep the largest gap.
+	// Bracket the sleeping clock and err short by at most the tightest bracket.
+	let sample = |_| {
+		let before = read(awake);
+		let ahead = read(sleeping);
+		let after = read(awake);
+		(after.saturating_sub(before), ahead.saturating_sub(after))
+	};
+	let (_, gap) = (0..3)
+		.map(sample)
+		.min_by_key(|&(bracket, _)| bracket)
+		.expect("three samples");
+	gap
 }
 
-/// How long the host has spent suspended: `mach_continuous_time` ahead of `mach_absolute_time`,
-/// which std's `Instant` reads.
-#[cfg(target_vendor = "apple")]
-pub(crate) fn suspended() -> std::time::Duration {
-	platform::gap(libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW)
-}
-
-/// Zero: std's `Instant` already counts sleep on Windows (`QueryPerformanceCounter`), and other
-/// hosts offer no clock that tells.
+/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(crate) fn suspended() -> std::time::Duration {
 	std::time::Duration::ZERO
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-mod platform {
-	/// How far `sleeping` reads ahead of `awake`.
-	///
-	/// A preemption between two reads would count as sleep, and callers keep the largest gap they
-	/// see, so it would stick. `sleeping` is read between two `awake` reads instead, and the gap
-	/// taken against the later one, so it errs short by at most that bracket, the tightest of a few.
-	pub(super) fn gap(sleeping: libc::clockid_t, awake: libc::clockid_t) -> std::time::Duration {
-		let sample = |_| {
-			let before = read(awake);
-			let ahead = read(sleeping);
-			let after = read(awake);
-			(after.saturating_sub(before), ahead.saturating_sub(after))
-		};
-		let (_, gap) = (0..3)
-			.map(sample)
-			.min_by_key(|&(bracket, _)| bracket)
-			.expect("three samples");
-		gap
-	}
-
-	fn read(clock: libc::clockid_t) -> std::time::Duration {
-		let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-		// SAFETY: `at` is a valid timespec for the call to write.
-		let status = unsafe { libc::clock_gettime(clock, &mut at) };
-		assert_eq!(status, 0, "clock {clock} is unsupported");
-		std::time::Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
-	}
 }
 
 /// The wall time on the current runtime's clock: the host's, moved by however far a paused
@@ -177,6 +159,19 @@ pub(crate) fn host_now() -> Instant {
 pub(crate) fn host_now() -> Instant {
 	now()
 }
+
+/// The host origin even when the surrounding runtime is paused.
+pub(super) fn host_anchor() -> (Instant, Wall) {
+	#[cfg(feature = "runtime")]
+	{
+		guard::host_wall_read(ORIGIN_READ);
+		*ANCHOR.get_or_init(|| (real_now(), wall()))
+	}
+	#[cfg(not(feature = "runtime"))]
+	anchor()
+}
+
+pub(super) use guard::live_fired;
 
 /// The std instant the runtime clock counts from, as [`read`] picks it.
 #[cfg(feature = "runtime")]
@@ -263,8 +258,8 @@ pub fn host_time() {
 /// Fails a test that waits on, or reads the wall time of, the host clock, each switched on by
 /// its own variable in the environment.
 ///
-/// Only the host backend waits in real time; paused tokio, the simulator, a
-/// [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
+/// Live deadlines always use host time, even on paused tokio. Paused tokio's own timers,
+/// the simulator, a [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
 /// queue all move only when told. A watchdog that its future beats never fires, so
 /// only waits that ran out count: a negative proof, a settle sleep, a real interval.
 /// A wall read counts whenever it reaches the host's wall clock, since it then moves with the
@@ -281,7 +276,6 @@ mod guard {
 	};
 
 	/// The variable that denies waits on the host clock, which the repository's test runner sets.
-	#[cfg(feature = "runtime")]
 	const TIMERS: &str = "KIO_DENY_HOST_TIMERS";
 	/// The variable that denies reads of the host's wall time.
 	const WALL: &str = "KIO_DENY_HOST_WALL";
@@ -325,11 +319,26 @@ mod guard {
 		denies(set(WALL, &DENIED))
 	}
 
+	fn timers_denied() -> bool {
+		static DENIED: OnceLock<bool> = OnceLock::new();
+		denies(set(TIMERS, &DENIED))
+	}
+
+	/// A live queue only stores future arms, even inside a paused runtime.
+	pub(in crate::clock) fn live_fired() {
+		if timers_denied() {
+			exit(
+				TIMERS,
+				"a live deadline fired on the host clock",
+				"or await the event it waits for",
+			);
+		}
+	}
+
 	/// A host timer that waited `waited` fired.
 	#[cfg(feature = "runtime")]
 	pub(super) fn fired(waited: std::time::Duration) {
-		static DENIED: OnceLock<bool> = OnceLock::new();
-		if denies(set(TIMERS, &DENIED)) && running() {
+		if timers_denied() && running() {
 			exit(
 				TIMERS,
 				&format!("a {waited:?} timer fired on the host clock"),
@@ -488,7 +497,7 @@ mod paused {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-mod tests {
+pub(super) mod tests {
 	use std::time::Duration;
 
 	/// Paused tokio time moves `now()` and nothing else does, so measurements
@@ -675,7 +684,7 @@ mod tests {
 	/// guard's variable exited it, if any. In that child, run `case` and return.
 	///
 	/// Call it from the test's own thread, which libtest names after the test.
-	fn guard(exits: Option<&str>, case: fn()) {
+	pub(in crate::clock) fn guard(exits: Option<&str>, case: fn()) {
 		if std::env::var_os(GUARD_CHILD).is_some() {
 			case();
 			return;

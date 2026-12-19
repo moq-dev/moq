@@ -262,6 +262,72 @@ async fn a_declared_zero_chain_is_not_advertised_back() {
 	announced.assert_next_wait();
 }
 
+#[kio::test]
+async fn revoking_a_counted_namespace_during_ok_flush_resets_the_request() {
+	check_counted_revocation(0).await;
+}
+
+#[kio::test]
+async fn revoking_a_counted_namespace_after_ok_resets_before_resuming() {
+	check_counted_revocation(1).await;
+}
+
+async fn check_counted_revocation(allowed_writes: usize) {
+	use crate::lite::test_transport::{Log, PendingRecv, SinkSend};
+	use crate::transport::boxed::{RecvStream, SendStream};
+
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let _cam = origin.announce("private-cam", crate::origin::RouteInfo::new()).unwrap();
+	settle().await;
+	let writes = kio::Producer::new(allowed_writes);
+	let log = Log::default();
+	let send = SinkSend::stepped(log.clone(), writes.consume());
+	let stream = Stream {
+		writer: crate::coding::Writer::new(SendStream::new(send), Version::Draft18),
+		reader: crate::coding::Reader::new(RecvStream::new(PendingRecv), Version::Draft18),
+	};
+	let setup = peer::PeerSetup::default();
+	setup.set(peer::Peer {
+		active_count: true,
+		..Default::default()
+	});
+	let auth = crate::auth::Link::new(false);
+	let handle = auth.handle();
+	handle.authorize(&crate::auth::Grant::all());
+	let transport = crate::driver::Transport::new(SinkSession::default());
+	let publisher = Publisher::new(
+		crate::clock::sim(),
+		transport,
+		origin.consume(),
+		Control::new(false),
+		crate::NodeId::TEST_PEER,
+		setup,
+		Version::Draft18,
+	)
+	.with_auth(auth.clone());
+	let msg = ietf::SubscribeNamespace {
+		authorization_token: None,
+		request_id: RequestId(1),
+		namespace: crate::Path::empty(),
+		hidden: false,
+	};
+	let mut run = std::pin::pin!(publisher.run_subscribe_namespace_stream(stream, msg));
+	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert_eq!(log.writes.lock().unwrap().is_empty(), allowed_writes == 0);
+	handle.authorize(&crate::auth::Grant::default());
+	*writes.write().ok().unwrap() = 3;
+	assert!(futures::poll!(run.as_mut()).is_ready());
+	assert_eq!(log.resets().len(), 1);
+	let bytes = log.writes.lock().unwrap();
+	let mut dec = crate::coding::Decoder::new(&bytes, Version::Draft18.into());
+	assert_eq!(dec.varint().unwrap(), ietf::RequestOk::ID);
+	assert_eq!(
+		ietf::RequestOk::decode(&mut dec, Version::Draft18).unwrap().active,
+		Some(1)
+	);
+	assert!(dec.is_empty(), "the revoked name must not follow the OK");
+}
+
 /// MoQ Active Count: the OK counts exactly the NAMESPACE messages that follow it,
 /// so a route this peer is never told about is not counted either. Counting one would
 /// leave the peer waiting on a message that never comes.
@@ -509,9 +575,9 @@ async fn a_grant_restored_inside_a_refusal_wait_still_comes_back() {
 	assert_waits(&offers, &[5]);
 }
 
-/// How late the retry sweep may make an offer past its wait: one sweep at the
-/// [`RETRY_MAX`] ceiling plus a step of [`reoffers`]' clock.
-const SWEEP_SLACK: Duration = Duration::from_secs(6);
+/// How late an offer may come past its wait: the sweep wakes for the wait itself, so only
+/// a step of [`reoffers`]' clock.
+const SWEEP_SLACK: Duration = Duration::from_millis(200);
 
 /// Assert the offers at `offers` came back after each of `waits` seconds, never sooner
 /// and no later than [`SWEEP_SLACK`] after.
@@ -2610,6 +2676,31 @@ async fn a_refused_fetch_does_not_reset_the_stream() {
 				resets.is_empty(),
 				"{version} {label}: stream reset, discarding the error"
 			);
+		}
+	}
+}
+
+#[test]
+fn fetch_payload_coalesces_its_length_and_flushes_empty_objects() {
+	use crate::lite::test_transport::{Log, SinkSend};
+	for data in [&b""[..], &b"abc"[..]] {
+		let log = Log::default();
+		let send = crate::transport::boxed::SendStream::new(SinkSend::new(log.clone()));
+		let mut writer = Writer::new(Ranked::new(send, None), Version::Draft22);
+		writer.buffer_raw(&[42]);
+		let mut object = FetchPayloadWrite::new(bytes::Bytes::from_static(data).into());
+		assert!(matches!(
+			object.poll(&kio::Waiter::noop(), &mut writer),
+			Poll::Ready(Ok(()))
+		));
+		assert!(writer.is_flushed());
+		assert_eq!(writer.written(), 2 + data.len() as u64);
+		assert_eq!(
+			*log.writes.lock().unwrap(),
+			[&[42, data.len() as u8][..], data].concat()
+		);
+		if !data.is_empty() {
+			assert_eq!(log.offers.lock().unwrap()[0], (5, false));
 		}
 	}
 }

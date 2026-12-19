@@ -5,10 +5,10 @@
 
 use std::task::{Poll, ready};
 
-/// The publisher identities serving a rendition's broadcast, as each comes online, takes over,
-/// and goes. Created by [`Source::follow`](crate::Source::follow).
+/// The publisher identities serving a broadcast as each comes online, takes over, and goes.
 ///
-/// A sibling broadcast is followed through [`Following`](moq_net::origin::Following); the
+/// [`Source::identities`](crate::Source::identities) follows the catalog path through the origin.
+/// [`Source::follow`](crate::Source::follow) follows sibling paths the same way, but the
 /// catalog's own broadcast is handed out once and its end never reported, since a reader
 /// follows its catalog's end itself.
 pub struct Identities(Feed);
@@ -163,8 +163,13 @@ mod tests {
 		let mut follow = source.follow(Some(&Relative::new("./pub").unwrap())).unwrap();
 		assert!(followed(&mut follow).await.unwrap().is_clone(&source.broadcast()));
 
-		let _new = origin.route("a/pub", Default::default()).unwrap();
+		let new = origin.route("a/pub", Default::default()).unwrap();
 		quiet(&mut follow).await;
+		// Even a takeover before the first poll is visible without moving the catalog pin.
+		let mut identities = source.identities().unwrap();
+		let current = followed(&mut identities).await.unwrap();
+		assert_eq!(current.info().identity.as_ref(), Some(&new.identity()));
+		assert!(!current.is_clone(&source.broadcast()));
 		// Its end is the catalog's, which the catalog's reader sees.
 		drop(old);
 		quiet(&mut follow).await;

@@ -99,6 +99,21 @@ test("a window lasts a group when the group is longer than a second", () => {
 	expect(video.estimate.delay).toBe(u53(100));
 });
 
+test("a burst catching up to a sibling after a page stall measures only the continuing skew", () => {
+	const order = new Order();
+	const audio = new Estimator();
+	const video = new Estimator();
+	// Video jumps to the live edge before the page processes four seconds of audio callbacks.
+	video.write(4_100_000, order, true);
+	for (let i = 0; i < 200; i++) audio.write(i * 20_000, order, true);
+	expect(audio.estimate.delay).toBeUndefined();
+	for (let i = 200; i < 260; i++) {
+		video.write(i * 20_000 + 100_000, order, true);
+		audio.write(i * 20_000, order, true);
+	}
+	expect(audio.estimate.delay).toBe(u53(100));
+});
+
 test("a lone rendition never measures a delay", () => {
 	const order = new Order();
 	const video = new Estimator();

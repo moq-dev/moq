@@ -19,9 +19,12 @@ export class ComfortNoise {
 	// The RMS of the noise for the current silence.
 	#level = 0;
 	#filling = false;
+	readonly #random: () => number;
 
-	constructor(rate: number) {
+	/** `random` draws the noise, uniform on [0, 1): `Math.random` unless a replay needs it repeatable. */
+	constructor(rate: number, random: () => number = Math.random) {
 		this.#block = Math.max(1, Math.round(rate / 50));
+		this.#random = random;
 	}
 
 	/** The RMS of the noise the current or last silence was filled with. */
@@ -58,7 +61,7 @@ export class ComfortNoise {
 		// Uniform noise on [-a, a] has an RMS of a / sqrt(3).
 		const amplitude = this.#level * Math.sqrt(3);
 		for (const channel of output) {
-			for (let i = from; i < to; i++) channel[i] = (Math.random() * 2 - 1) * amplitude;
+			for (let i = from; i < to; i++) channel[i] = (this.#random() * 2 - 1) * amplitude;
 		}
 	}
 }

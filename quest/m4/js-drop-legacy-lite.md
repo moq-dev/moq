@@ -11,7 +11,7 @@ Non-goals: dropping any version from `rs/moq-net` or `moq-relay`; dropping IETF 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
 - Wire versions: ✅ drop `Lite01..04` in `js/net` only while keeping `Lite05/06/07` and IETF `18+` in `js/net`, and leaving `rs/moq-net` unconditional for all 11 versions so relays stay fully backwards-compatible (rejected: dropping IETF `Draft18/20` or all IETF in JS/Rust; gating legacy versions behind a Cargo feature in `rs/moq-net`; dropping `Lite05` in `js/net`; keeping `Lite01..04` in `js/net`).
-- Maintenance-burden check (verified 2026-11-28 before creating this quest, per the maintainer's condition "only delete these old lite versions if they're a maintenance burden"): `DRAFT_01`..`04` span 20+ files in `js/net/src` (320 direct enum hits: `DRAFT_01` 75, `DRAFT_02` 87, `DRAFT_03` 71, `DRAFT_04` 87) plus four version predicates that exist only to distinguish `<= 04` from `>= 05` (`hasTrackStream` 24, `hasDatagrams` 17, `hasProbeRtt` 10, `hasSetupStream` 9), and inflate the shipped `@moq/net` bundle size (which grew +21% and is tracked in [audit-cost](/quest/0.22.x/audit-cost.md)).
+- Maintenance-burden check (verified 2026-11-28 before creating this quest, per the maintainer's condition "only delete these old lite versions if they're a maintenance burden"): `DRAFT_01`..`04` span 20+ files in `js/net/src` (320 direct enum hits: `DRAFT_01` 75, `DRAFT_02` 87, `DRAFT_03` 71, `DRAFT_04` 87) plus four version predicates that exist only to distinguish `<= 04` from `>= 05` (`hasTrackStream` 24, `hasDatagrams` 17, `hasProbeRtt` 10, `hasSetupStream` 9), and inflate the shipped `@moq/net` bundle size (which grew +21% and is tracked in [audit-cost](/quest/0.24/audit-cost.md)).
 
 Scope and guidance:
 
@@ -28,5 +28,4 @@ Public API / Wire: breaking wire-compat removal of `moq-lite-01` through `moq-li
 
 ## Related
 
-- [Audit build and CI cost](/quest/0.22.x/audit-cost.md) - tracks `@moq/net` shipping bundle size growth
-- [@moq/net runs the Rust model in the browser](/quest/parked/rs2ts-js.md) - longer-term replacement of hand-written `@moq/net`
+- [Retire the JS protocol port on rust2-wasm](/quest/0.23/rust2-wasm/README.md) - longer-term replacement of hand-written `@moq/net`

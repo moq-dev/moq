@@ -12,11 +12,12 @@ use moq_audio::playout::Tail;
 use moq_mux::catalog::{self, Stream};
 
 use super::args::Args;
+use super::output::Event;
 use super::output::{Output, Sink};
 use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
-use super::video::Video;
-use super::window::Event;
+use super::video::{Picture, Video};
+use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
@@ -31,7 +32,7 @@ pub(super) struct Media<O: Output> {
 	pub(super) origin: moq_net::origin::Consumer,
 	pub(super) broadcast: String,
 	pub(super) args: Args,
-	pub(super) video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
+	pub(super) video: Arc<Mutex<VecDeque<Picture>>>,
 	pub(super) presentation: Presentation,
 	/// What the speaker is sounding, for `--metrics`.
 	pub(super) playhead: Playhead,
@@ -78,7 +79,7 @@ impl<O: Output> Media<O> {
 
 					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
-					self.presentation = self.presentation.reset(self.args.video_delay());
+					self.presentation = self.presentation.reset(self.args.fixed_delay().unwrap_or_default());
 					self.playhead = self.playhead.clone().reset();
 					self.video.lock().unwrap().clear();
 					self.drained.notify_one();
@@ -136,6 +137,8 @@ impl<O: Output> Media<O> {
 		// replaced lets go: the presentation clock keeps one track per kind, and the old one's
 		// release would clear the new one's.
 		let video_clock = Arc::new(tokio::sync::Mutex::new(()));
+		// Keep only the last promoted rendition, even if it ends before its successor opens.
+		let mut previous_video = None;
 		// Shared by an audio rendition and the retired tails still playing beside
 		// it, so their sinks mix on one stream: a second stream on an exclusive
 		// device would fail to open. Released once none of them is left; the
@@ -272,8 +275,8 @@ impl<O: Output> Media<O> {
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.args.video_delay(),
-									min_delay: self.args.video_delay(),
+									max_delay: self.args.fixed_delay().unwrap_or_default(),
+									min_delay: self.args.fixed_delay().unwrap_or_default(),
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -289,6 +292,8 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let (first, track, decoder) = (ready.first, ready.track, ready.decoder);
 								let clock = video_clock.clone();
+								let target = kio::Lock::new(ready.target);
+								previous_video = Some((ready.reference.clone(), target.clone()));
 								tasks.spawn(async move {
 									// The task it replaces is stopped as this starts, so this waits only
 									// for that task to let go of the video clock.
@@ -296,7 +301,7 @@ impl<O: Output> Media<O> {
 										clock = clock.lock_owned() => clock,
 										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
 									};
-									let result = until_stopped(player.resume(Some(first), track, decoder), stopped).await;
+									let result = until_stopped(player.resume(Some(first), track, decoder, target), stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
@@ -355,7 +360,15 @@ impl<O: Output> Media<O> {
 							Some(ready) => {
 								tracing::info!(track = ready.name, decoder = ready.consumer.name(), "playing audio rendition");
 								if speaker.is_none() {
-									speaker = Some(device.get_or_try_init(|| self.output.speaker()).await?.clone());
+									// The device belongs to the player. Another broadcast
+									// identity cannot fix a failed local speaker.
+									let opened = device.get_or_try_init(|| self.output.speaker()).await
+										.with_context(|| Unplayable(match self.args.select.video {
+											// Audio-only playback has no video to fall back on.
+											Some(crate::subscribe::Mode::Off) => "cannot open the speaker".into(),
+											_ => "cannot open the speaker (use --audio off for video only)".into(),
+										}))?;
+									speaker = Some(opened.clone());
 								}
 								spawned += 1;
 								let task = spawned;
@@ -617,8 +630,14 @@ impl<O: Output> Media<O> {
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
 						let candidates = Arc::new(Mutex::new(candidates));
-						let future =
-							self.open_video(&source, snapshot.video.clone(), available, turning, candidates.clone());
+						let future = self.open_video(
+							&source,
+							snapshot.video.clone(),
+							available,
+							turning,
+							candidates.clone(),
+							previous_video.clone(),
+						);
 						video.open(Opening {
 							candidates,
 							future: Box::pin(future),
@@ -676,12 +695,14 @@ impl<O: Output> Media<O> {
 		available: Vec<VideoCandidate>,
 		turning: bool,
 		order: Order<hang::catalog::VideoConfig>,
+		previous: Option<(Track, kio::Lock<Target>)>,
 	) -> Opened<VideoReady> {
 		let render = self.output.render().await;
 		let orientation = *self.viewport.borrow();
 		let arranged = arrange(&video, available, orientation, turning);
 		order.lock().unwrap().clone_from(&arranged);
 		let video = &video;
+		let previous = previous.as_ref();
 		open_first(
 			source,
 			"video",
@@ -696,9 +717,17 @@ impl<O: Output> Media<O> {
 				let decoder = moq_video::decode::Sink::open(&config, &decode).await?;
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
+				let fixed = self.args.fixed_delay();
+				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
+				if let Some((path, outgoing)) = previous
+					&& path.same_broadcast(&reference)
+				{
+					target.continue_from(&outgoing.lock());
+				}
+				let initial = target.playout(config.delay);
 				let delay = moq_mux::container::Delay {
-					min: Some(self.args.video_delay()),
-					max: Some(self.args.video_delay()),
+					min: Some(initial),
+					max: Some(initial),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
@@ -726,6 +755,7 @@ impl<O: Output> Media<O> {
 				let mut stopped = None;
 				let first = loop {
 					let read = track.read().await?.context("the track ended before its first frame")?;
+					target.read(&track, &read);
 					match &read {
 						moq_mux::container::Read::Frame { group, .. } if stopped != Some(*group) => break read,
 						moq_mux::container::Read::End { group, .. } => stopped = Some(*group),
@@ -733,6 +763,7 @@ impl<O: Output> Media<O> {
 					}
 				};
 				Ok(VideoReady {
+					target,
 					shape: video.orientation(&config),
 					name,
 					reference,
@@ -974,6 +1005,7 @@ struct Opened<T> {
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
 struct VideoReady {
+	target: Target,
 	name: String,
 	/// How it is shown.
 	shape: Option<Orientation>,
@@ -1360,11 +1392,20 @@ mod tests {
 		quick_resumes(true, true, Duration::from_millis(80)).await;
 	}
 
-	/// Audio stalls by congestion, then its backlog lands late and too far ahead
-	/// to fill, so it starts a fresh sink. Video keeps its own schedule throughout:
-	/// a stalled speaker never holds the picture.
+	/// With no stretch the late burst ages out. The gap exceeds the sink's
+	/// capacity to fill it, so audio resumes on a fresh sink while video plays on.
 	#[tokio::test]
 	async fn stalled_audio_no_longer_holds_video() {
+		assert_eq!(stalled_audio(Duration::ZERO).await, 2);
+	}
+
+	/// An explicit longer budget lets the burst continue on the original sink.
+	#[tokio::test]
+	async fn a_wider_audio_budget_keeps_the_late_burst() {
+		assert_eq!(stalled_audio(Duration::from_secs(2)).await, 1);
+	}
+
+	async fn stalled_audio(extra: Duration) -> usize {
 		struct Passthrough(Option<moq_video::Frame>);
 		impl super::super::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
@@ -1411,7 +1452,7 @@ mod tests {
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
-			max: Some(delay),
+			max: Some(delay + extra),
 		};
 		options.estimate = false;
 		options.output.format = moq_audio::Format::F32;
@@ -1489,9 +1530,6 @@ mod tests {
 			recorder.played().iter().any(|part| part.sample == 0.5),
 			"audio never resumed"
 		);
-		// The burst lands within the reach, so it continues the sink rather than
-		// aging out into a hole; the real ring skips it onto the clock.
-		assert_eq!(recorder.latencies().len(), 1, "the late burst replaced the sink");
 		assert!(shown.len() > 50, "video stalled: {} pictures", shown.len());
 		for (timestamp, at) in shown {
 			let due = start
@@ -1503,6 +1541,7 @@ mod tests {
 				"picture {timestamp:?} shown at {at:?}, due {due:?}"
 			);
 		}
+		recorder.latencies().len()
 	}
 
 	async fn quick_resumes(audio_end: bool, video_end: bool, audio_latency: Duration) {
@@ -1848,6 +1887,7 @@ mod tests {
 				echo: None,
 				catalog_format: None,
 				metrics: None,
+				render: Default::default(),
 				vaapi_device: None,
 				v4l2_decoder: None,
 				delay: Delay::Fixed(delay),
@@ -2490,18 +2530,7 @@ mod tests {
 		assert!(finished, "a track that ended was reported as stopped");
 	}
 
-	/// Equivalent `broadcast` references name one track, so a snapshot that only
-	/// respells the reference does not make a finished track look new.
-	#[tokio::test]
-	async fn equivalent_references_name_one_track() {
-		let origin = moq_tokio::origin::spawn();
-		let (broadcast, _catalog, _audio) = publish(&origin);
-		let source = moq_mux::Source::new(origin.consume(), broadcast.broadcast().consume());
-		let mut config = AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1);
-		let absent = Track::of(&source, &config, "audio");
-		config.broadcast = Some(moq_net::path::Relative::new("").unwrap());
-		assert_eq!(Track::of(&source, &config, "audio"), absent);
-	}
+	mod reference;
 
 	/// A covering route that arrives as the exact route goes, both before the player
 	/// looks, is the path served again after a gap. A player with
@@ -2664,6 +2693,9 @@ mod tests {
 		config.backend = moq_video::encode::Backend::Software;
 		config.join = Duration::from_secs(4);
 		let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
+		// All pictures land together. Opening the decoder can advance paused
+		// time, but the schedule is anchored to the cache arrival.
+		let landed = Instant::now();
 		for index in 0..=60 {
 			let surface = moq_video::Surface::rgba(&vec![128; 64 * 64 * 4], moq_video::Size::new(64, 64)).unwrap();
 			let frame = moq_video::Frame::new(moq_net::Timestamp::from_millis(index * 33).unwrap(), surface);
@@ -2703,9 +2735,9 @@ mod tests {
 		let track = moq_mux::container::Consumer::new(subscriber, Wire::try_from(&catalog).unwrap());
 		let recorder = Recorder::default();
 		let media = media(&origin, delay, recorder.clone());
-		let now = Instant::now();
+		let clock = media.presentation.consume();
 		let last = moq_net::Timestamp::from_millis(60 * 33).unwrap();
-		let task = tokio::spawn(
+		let mut task = tokio::spawn(
 			Video {
 				report: None,
 				presentation: media.presentation.clone(),
@@ -2718,22 +2750,47 @@ mod tests {
 			}
 			.run(track, decoder),
 		);
-		loop {
-			tokio::task::yield_now().await;
-			if media.video.lock().unwrap().len() == 30
-				|| media.presentation.due(last) == Some(now.saturating_add(delay))
-			{
-				break;
-			}
+		let mut schedule = clock.schedule();
+		while schedule.due(last) != Some(landed.saturating_add(delay)) {
+			schedule = clock.changed(schedule).await;
 		}
-		let due = media.presentation.due(last);
-		task.abort();
-		let _ = task.await;
+		let due = schedule.due(last);
 		assert_eq!(
 			due,
-			Some(now.saturating_add(delay)),
+			Some(landed.saturating_add(delay)),
 			"the decoder did not observe the live edge"
 		);
-		assert!(recorder.present(&media).is_none(), "nothing is due before its delay");
+		// The decoder runs off the paused clock, so waiting for a picture can
+		// auto-advance time past its deadline. Present at fixed instants instead.
+		while media.video.lock().unwrap().is_empty() {
+			tokio::select! {
+				() = recorder.woken() => {}
+				ended = &mut task => panic!("playback ended before a picture: {ended:?}"),
+			}
+		}
+		task.abort();
+		let _ = task.await;
+		let front = media.video.lock().unwrap().front().unwrap().timestamp();
+		// Frame 0, the earliest, is due 20 ms after the burst landed.
+		assert!(
+			recorder.present_at(&media, landed).is_none(),
+			"nothing is due before its delay"
+		);
+		let deadline = media
+			.presentation
+			.consume()
+			.due(front)
+			.expect("a queued picture is scheduled");
+		assert!(
+			recorder
+				.present_at(&media, deadline.checked_sub(Duration::from_millis(1)).unwrap())
+				.is_none(),
+			"a picture is shown early"
+		);
+		assert_eq!(
+			recorder.present_at(&media, deadline),
+			Some(front),
+			"a picture is due at its delay"
+		);
 	}
 }

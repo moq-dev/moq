@@ -269,11 +269,13 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	let active = a.admit(&Budget::new(0)).unwrap();
 	a.append(b"abcd").unwrap();
 	assert_eq!(pool.used(), baseline, "the content has not attached its account yet");
+	// The storage the first bytes allocated, besides the bytes themselves.
+	let storage = a.content.storage_heap() as u64;
 	a.bill_content(charge.extra());
 	a.bill_view(charge.extra());
 	assert_eq!(
 		pool.used(),
-		baseline + FrameBuf::CONTENT_HEAP as u64 + 4,
+		baseline + FrameBuf::CONTENT_HEAP as u64 + storage + 4,
 		"the creating delivery's progress is billed with its content"
 	);
 	let b = a.fork();
@@ -281,7 +283,7 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	b.bill_view(charge.extra());
 	let reader = b.clone();
 	reader.bill_view(charge.extra());
-	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64;
+	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64 + storage;
 	assert_eq!(
 		pool.used(),
 		baseline + metadata + 4,
@@ -294,6 +296,8 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 		"overlap contributes only two new bytes"
 	);
 	a.append(b"efgh").unwrap();
+	// Completing a chained frame seals its segment into a list.
+	let metadata = metadata + a.content.storage_heap() as u64 - storage;
 	assert_eq!(pool.used(), baseline + metadata + 8);
 	a.release(active);
 	drop(a);
@@ -407,6 +411,7 @@ fn growing_buffer_reads_across_threads() {
 }
 
 /// The segment a buffer is writing into, wherever its storage keeps it.
+#[cfg(feature = "unsafe")]
 fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 	let segment = match buf.content.storage.get() {
 		Some(FrameStorage::Fixed { segment, .. }) => segment.clone(),
@@ -420,6 +425,7 @@ fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 /// Readers reading up to the same published length share one owner of its segment, so
 /// a read allocates per publication rather than per reader. Growth drops that owner,
 /// so the old segment lives only as long as the slices already cut from it.
+#[cfg(feature = "unsafe")]
 #[test]
 fn readers_share_one_owner_per_publication() {
 	for (size, grow) in [(16, false), (16, true), (SEGMENT + 16, false), (SEGMENT + 16, true)] {
@@ -527,4 +533,96 @@ fn budget_returns_reservations() {
 	drop(a);
 	drop(b);
 	assert!(budget.reserve(100).is_some());
+}
+
+/// The native feature matrix compares this trace with and without `unsafe`.
+/// Charges vary by layout, so compare admission and release, not byte counts.
+#[test]
+fn storage_trace() {
+	use std::task::{Wake, Waker};
+
+	#[derive(Default)]
+	struct Woken(AtomicBool);
+
+	impl Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::Relaxed);
+		}
+	}
+
+	let a = FrameBuf::growing(8);
+	let b = a.fork();
+	a.append(b"abc").unwrap();
+	let prefix = a.slice(1, 3);
+	let mut capacities = vec![a.allocated()];
+	let conflict = b.append(b"abXd").unwrap_err();
+	assert!(matches!(conflict, Error::ProtocolViolation));
+	assert_eq!(b.written(Ordering::Acquire), 0);
+	b.append(b"abcde").unwrap();
+	capacities.push(b.allocated());
+	a.append(b"defgh").unwrap();
+	capacities.push(a.allocated());
+	assert_eq!(capacities, [3, 6, 8]);
+	let sealed = a.freeze().contiguous(0);
+	b.append(b"fgh").unwrap();
+	assert_eq!(sealed, b.freeze().contiguous(0));
+	assert_eq!(sealed, &b"abcdefgh"[..]);
+	assert_eq!(prefix, &b"bc"[..]);
+
+	let pool = cache::Pool::unbounded();
+	let cache = cache::Track::new(pool.clone(), Budget::new(0), Default::default(), kio::Weak::new());
+	let group = group::Producer::new(group::Info { start: 0 }, crate::track::Info::timed(), cache);
+	let mut early = group.consume();
+	let mut late = group.consume();
+	let before = pool.used();
+	let mut frame = group
+		.create_frame(Info {
+			size: 5,
+			timestamp: Timestamp::ZERO,
+		})
+		.unwrap();
+	assert_eq!(pool.used(), before);
+	let woken = Arc::new(Woken::default());
+	let waiter = kio::Waiter::new(Waker::from(woken.clone()));
+	let Poll::Ready(Ok(Some(mut reader))) = early.poll_next_frame(&waiter) else {
+		panic!("missing partial frame");
+	};
+	let mut chunks = Vec::new();
+	let mut charged = before;
+	for data in [b"ab".as_slice(), b"cde"] {
+		assert!(reader.poll_read_chunk(&waiter).is_pending());
+		woken.0.store(false, Ordering::Relaxed);
+		frame.write(data).unwrap();
+		assert!(woken.0.load(Ordering::Relaxed));
+		assert!(pool.used() > charged);
+		charged = pool.used();
+		let Poll::Ready(Ok(Some(chunk))) = reader.poll_read_chunk(&waiter) else {
+			panic!("reader did not receive published bytes");
+		};
+		chunks.push(chunk);
+	}
+	let overflow = frame.write(b"!".as_slice()).unwrap_err();
+	assert!(matches!(overflow, Error::WrongSize));
+	let finished = frame.finish().unwrap().finish().unwrap();
+	assert!(matches!(reader.poll_read_chunk(&waiter), Poll::Ready(Ok(None))));
+	assert_eq!(chunks.concat(), b"abcde");
+	// This standalone group has no track to evict it by key.
+	let _ = finished.handle().close_aborted(group::Abort::Evicted);
+	drop(finished);
+	assert!(pool.used() <= before);
+	let Poll::Ready(Err(evicted)) = late.poll_read_frame(&waiter) else {
+		panic!("late reader must see eviction");
+	};
+	assert!(matches!(evicted, Error::Stream(crate::StreamError::Evicted)));
+
+	let path = crate::Path::new("é")
+		.unwrap()
+		.join(&crate::Path::new("映").unwrap())
+		.unwrap();
+	assert_eq!(path.as_str(), "é/映");
+	if let Some(dir) = std::env::var_os("STORAGE_TRACE_DIR") {
+		let trace =
+			format!("{capacities:?} {prefix:?} {conflict:?} {sealed:?} {chunks:?} {overflow:?} {evicted:?} {path}\n");
+		std::fs::write(std::path::PathBuf::from(dir).join("model"), trace).unwrap();
+	}
 }

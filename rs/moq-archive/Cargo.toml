@@ -20,10 +20,10 @@ _fuzz = []
 bytes = { workspace = true }
 futures = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
-moq-net = { workspace = true, features = ["async"] }
+moq-net = { workspace = true, features = ["_archive", "async"] }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
-quick_cache = "0.7"
+quick_cache = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -33,7 +33,9 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 kio = { path = "../kio", features = ["manual"] }
+kla = { workspace = true }
 moq-crypto = { path = "../moq-crypto", default-features = false, features = ["provider"] }
+moq-tokio = { path = "../moq-tokio", default-features = false }
 object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }
 s3s = "0.17"
 s3s-fs = "0.17"
@@ -51,6 +53,10 @@ required-features = ["_fuzz"]
 
 [[bench]]
 name = "producer"
+harness = false
+
+[[bench]]
+name = "archive_consumer"
 harness = false
 
 [lints]

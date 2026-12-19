@@ -4,12 +4,12 @@ import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { Connection } from "./lite/connection.ts";
-import { StreamId } from "./lite/stream.ts";
+import { DataType } from "./lite/stream.ts";
 import { ALPN_06, Version } from "./lite/version.ts";
 import { createMockTransportPair, frameText, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { Stream } from "./stream.ts";
+import { Writer } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -75,8 +75,8 @@ test("a lite protocol violation reaches the subscribed track and its open group"
 	const group = await track.recvGroup();
 	try {
 		expect(await group?.readFrame().then(frameText)).toBe("prefix");
-		const duplicate = await Stream.open(pair.server, { version: Version.DRAFT_06 });
-		await duplicate.writer.u53(StreamId.Session);
+		const duplicate = await Writer.open(pair.server, { version: Version.DRAFT_06 });
+		await duplicate.u53(DataType.Setup);
 		expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
 		expect(await track.closed).toBeInstanceOf(ProtocolViolation);
 		await expect(group?.readFrame()).rejects.toBeInstanceOf(ProtocolViolation);

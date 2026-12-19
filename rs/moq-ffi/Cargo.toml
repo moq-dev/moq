@@ -25,7 +25,7 @@ crate-type = ["staticlib", "cdylib"]
 openh264 = ["moq-video/openh264"]
 # Test-only hooks for the host suites: control of the runtime clock (`just py test`).
 # Released builds leave it off, so they never carry the `moq_ffi_test_*` symbols.
-testing = ["kio/manual"]
+testing = ["kio/manual", "moq-tokio/_manual"]
 
 [dependencies]
 bytes = { workspace = true }

@@ -54,7 +54,15 @@ impl Default for Config {
 
 impl Config {
 	/// The config `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` name: FIFO without probing when unset.
+	///
+	/// Read once per process, since the environment never changes under a run, so a
+	/// benchmark timing whole runs counts no environment lookup beyond its first.
 	pub fn from_env() -> Self {
+		static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+		CONFIG.get_or_init(Self::read_env).clone()
+	}
+
+	fn read_env() -> Self {
 		let policy = match std::env::var("KIO_SIM_SCHEDULE") {
 			Ok(policy) => Policy::parse(&policy).unwrap_or_else(|| {
 				panic!("KIO_SIM_SCHEDULE must be fifo, random, or pct[:<depth>[:<steps>]], not {policy:?}")

@@ -87,12 +87,13 @@ class DecoderOutput:
 
     ``delay.min`` is the jitter buffer to hold ahead of the playhead, and where a
     cold join starts; with ``estimate`` (the default) it floors the delay measured
-    from arrival timing instead. ``delay.max`` only bounds how stale a group may
+    from arrival timing instead. ``delay.max`` bounds how stale a group may
     get before it is skipped, and adds no buffering. ``min`` defaults to unstated, which the
     decoder starts as zero, or with ``estimate`` at the estimator's cold start, and ``max``
     to zero.
-    ``start`` picks where to begin on a track that already holds groups, ``None``
-    for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    ``start=None`` selects ``DecodeStart.OLDEST``, reaching back by ``delay.max`` plus audio warmup.
+    To decode every cached group, pass ``delay=Delay(min=None, max=None)``.
+    A live player passes ``DecodeStart.LATEST``, which skips the
     cached backlog but reaches back by the playout delay plus the warmup, as far as the
     max delay and the track's max age keep groups, so a player switching renditions trims
     at the last media it played.
@@ -201,9 +202,10 @@ class Consumer(_Stream[Read]):
     """Async iterator of decoded PCM :class:`Frame` reads, and the :class:`Gap` and
     :class:`End` breaks between them. Construct with :meth:`subscribe`.
 
-    The layout is fixed by the :class:`DecoderOutput` passed at subscribe time;
-    each frame's ``data`` is raw bytes in that format. Restart playback after a
-    gap or an end, since what follows does not continue what came before.
+    Each frame's ``data`` uses the requested :attr:`DecoderOutput.format` at the
+    resolved :attr:`sample_rate` and :attr:`channels`. The channel count alone
+    cannot identify native speaker positions. Restart playback after a gap
+    or an end, since what follows does not continue what came before.
     """
 
     @classmethod
@@ -230,6 +232,16 @@ class Consumer(_Stream[Read]):
         if isinstance(value, MoqAudioRead.UNKNOWN):
             return Unknown()
         raise TypeError(f"unknown audio read: {value!r}")
+
+    @property
+    def sample_rate(self) -> int:
+        """Delivered PCM sample rate in Hz after resampling."""
+        return self._inner.sample_rate()
+
+    @property
+    def channels(self) -> int:
+        """Delivered PCM channel count after remixing."""
+        return self._inner.channels()
 
     @property
     def delay(self) -> timedelta:

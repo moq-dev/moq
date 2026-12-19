@@ -123,7 +123,7 @@ fn missed() -> (track::Producer, track::Requests, track::Ordered, track::FillGro
 	// From group 0, which a time start names whatever is held, so the reader asks the
 	// missing groups straight away rather than looking up where its start falls.
 	for key in 0..3 {
-		producer.evict(key);
+		producer.evict_expired_group(key);
 	}
 	let (reader, fill) = ask(&producer, &requests);
 	(producer, requests, reader, fill)

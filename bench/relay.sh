@@ -7,14 +7,20 @@
 PROFILE=
 # The transport each workload dials: quic, or qmux over ws, wss, tcp, or tls.
 TRANSPORT=quic
+# The relay binds and the generator dials this literal address: dialing a name would cost the
+# generator a blocking resolver thread per connection, skewing its thread and CPU samples.
+RELAY_HOST=127.0.0.1
 
+# The generator's --connect URL, then its other dial flags, one per line.
 # The stream listener for wss, tcp, and tls takes the relay's port + 2; heap profiling owns port + 1.
-relay_url() {
+relay_dial() {
     local port=$1
     case $TRANSPORT in
-        quic) printf 'https://localhost:%d' "$port" ;;
-        ws) printf 'ws://localhost:%d' "$port" ;;
-        wss | tcp | tls) printf '%s://localhost:%d' "$TRANSPORT" "$((port + 2))" ;;
+        # QUIC alone, so a slow handshake never races a WebSocket fallback onto another transport.
+        quic) printf '%s\n' "https://$RELAY_HOST:$port" --connect-tls-insecure --connect-websocket-enabled=false ;;
+        ws) printf '%s\n' "ws://$RELAY_HOST:$port" ;;
+        tcp) printf '%s\n' "tcp://$RELAY_HOST:$((port + 2))" ;;
+        wss | tls) printf '%s\n' "$TRANSPORT://$RELAY_HOST:$((port + 2))" --connect-tls-insecure ;;
         *)
             printf 'unknown relay transport: %s\n' "$TRANSPORT" >&2
             return 1
@@ -63,7 +69,7 @@ relay_config() {
             stream_config=(
                 ''
                 '[listen.tcp]'
-                "bind = \"127.0.0.1:$((port + 2))\""
+                "bind = \"$RELAY_HOST:$((port + 2))\""
             )
             if [[ $TRANSPORT == tls ]]; then stream_config+=('tls = true'); fi
             ;;
@@ -71,7 +77,7 @@ relay_config() {
             stream_config=(
                 ''
                 '[web.https]'
-                "listen = \"127.0.0.1:$((port + 2))\""
+                "listen = \"$RELAY_HOST:$((port + 2))\""
                 "cert = [\"$RUN/localhost.crt\"]"
                 "key = [\"$RUN/localhost.key\"]"
             )
@@ -87,12 +93,12 @@ relay_config() {
         'level = "warn"' \
         '' \
         '[listen]' \
-        "bind = \"127.0.0.1:$port\"" \
+        "bind = \"$RELAY_HOST:$port\"" \
         "tls.cert = [\"$RUN/localhost.crt\"]" \
         "tls.key = [\"$RUN/localhost.key\"]" \
         '' \
         '[web.http]' \
-        "listen = \"127.0.0.1:$port\"" \
+        "listen = \"$RELAY_HOST:$port\"" \
         "${stream_config[@]}" \
         '' \
         '[auth]' \
@@ -100,7 +106,7 @@ relay_config() {
         "${runtime_config[@]}" >"$path"
     if [[ $PROFILE == heap ]]; then
         # Its /sessions list shows when the relay has dropped every session after the load.
-        printf '%s\n' '' '[internal]' "listen = \"127.0.0.1:$((port + 1))\"" >>"$path"
+        printf '%s\n' '' '[internal]' "listen = \"$RELAY_HOST:$((port + 1))\"" >>"$path"
     fi
 }
 
@@ -167,7 +173,7 @@ start_relay() {
                 RELAY_PID=
                 break
             fi
-            if (: <>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && relay_owns_port "$RELAY_PID" "$port"; then
+            if (: <>"/dev/tcp/$RELAY_HOST/$port") 2>/dev/null && relay_owns_port "$RELAY_PID" "$port"; then
                 # Sockets bind before workers spawn. Use the same readiness window
                 # to verify the backend and count rather than accepting a fallback.
                 if [[ $runtime != tokio-workers && $runtime != io-uring-workers ]] ||
@@ -219,8 +225,11 @@ summarize_load() {
     local output=$2
     local workload=$3
 
-    # Loss is lifetime: the groups the ordered reads skipped or lost, over those they reached.
-    jq -s --arg workload "$workload" --arg transport "$TRANSPORT" '
+    # Split confirmed loss at the throughput boundary, keeping lifetime loss for comparison.
+    jq --binary -s --arg workload "$workload" --arg transport "$TRANSPORT" '
+		def loss($lost; $expected):
+			{groups_lost: $lost, groups_expected: $expected,
+			 loss_pct: (if $expected == 0 then 0 else $lost * 100 / $expected end)};
 		if length < 2 then error("load benchmark produced fewer than two samples") else . end
 		| .[-1] as $last
 		| ($last.timestamp_ms - 5000) as $floor
@@ -241,6 +250,10 @@ summarize_load() {
 			throughput_window_start_ms: $first.timestamp_ms,
 			throughput_window_end_ms: $last.timestamp_ms,
 			latency_scope: "cumulative lifetime",
+			groups_recovered: ($last.groups_recovered // 0),
+			messages: ($last.messages // 0),
+			ramp: loss($first.groups_lost; $first.groups_expected),
+			steady: loss($last.groups_lost - $first.groups_lost; $last.groups_expected - $first.groups_expected),
 			loss_scope: "cumulative lifetime",
 			send_mbps: (($last.bytes_sent - $first.bytes_sent) * 8 / $seconds / 1000000),
 			recv_mbps: (($last.bytes_recv - $first.bytes_recv) * 8 / $seconds / 1000000),
@@ -265,6 +278,17 @@ add_host_summary() {
 
 }
 
+# Provenance only: shows whether paired base and current generators dialed alike.
+record_dial() {
+    local summary=$1 flags
+    # One argument, since jq would parse the dashed flags as its own options.
+    flags=$(printf '%s\n' "${@:2}")
+    jq --binary --arg host "$RELAY_HOST" --arg flags "$flags" \
+        '.dial = {host: $host, flags: ($flags | split("\n") | map(select(. != "")))}' \
+        "$summary" >"$summary.tmp"
+    mv "$summary.tmp" "$summary"
+}
+
 run_workload() {
     local label=$1
     local relay=$2
@@ -278,6 +302,11 @@ run_workload() {
     local summary=$directory/summary.json
     local config=$ROOT/bench/workloads/$workload.toml
 
+    if [[ $workload =~ ^churn-([0-9]+)-([0-9]+)$ ]]; then
+        local publishers=${BASH_REMATCH[1]} subscribers=${BASH_REMATCH[2]}
+        config=$ROOT/bench/workloads/churn.toml
+        overrides+=(--publishers "$publishers" --connections "$((publishers + subscribers))")
+    fi
     if [[ ! -f $config ]]; then
         printf 'unknown relay workload: %s\n' "$workload" >&2
         return 1
@@ -288,13 +317,15 @@ run_workload() {
 
     local relay_pid=$RELAY_PID generator_pid='' finished url
     local profile=$directory/$PROFILE
-    url=$(relay_url "$RELAY_PORT")
+    local -a dial
+    # Captured first: a failed process substitution would not stop the workload.
+    url=$(relay_dial "$RELAY_PORT") || return
+    mapfile -t dial <<<"$url"
+    url=${dial[0]}
+    dial=("${dial[@]:1}")
     local -a load=("$LOAD_BIN" --file "$config"
-        --connect "$url" --name "bench-$label-$workload" --startup 2s --report 500ms
+        --connect "$url" "${dial[@]}" --name "bench-$label-$workload" --startup 2s --report 500ms
         --output "$stats" "${overrides[@]}")
-    case $TRANSPORT in
-        quic | wss | tls) load+=(--connect-tls-insecure) ;;
-    esac
 
     if [[ $PROFILE == heap ]]; then
         python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" before
@@ -362,7 +393,7 @@ run_workload() {
     fi
     if [[ $PROFILE == heap ]]; then
         python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" teardown \
-            --settled "http://127.0.0.1:$((RELAY_PORT + 1))/sessions"
+            --settled "http://$RELAY_HOST:$((RELAY_PORT + 1))/sessions"
     fi
     stop_relay
     if [[ $PROFILE == instructions ]]; then
@@ -379,6 +410,7 @@ run_workload() {
     else
         summarize_load "$stats" "$summary" "$workload"
     fi
+    record_dial "$summary" "${dial[@]}"
 
 }
 

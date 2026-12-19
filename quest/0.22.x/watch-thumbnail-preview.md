@@ -2,24 +2,25 @@
 
 ## Goal
 
-Viewers in Rust (`hang`) and JS (`@moq/hang`, `@moq/watch`) can discover and fetch the latest still from a broadcast's `thumbnail` catalog section without subscribing to full video (leaving broadcasts with no thumbnails, including data-only broadcasts, untouched), and `demo/web` demonstrates visible-only thumbnail previews with muted video playback on hover or keyboard focus that releases playback and restores the still on leave.
+JS viewers (`@moq/hang`, `@moq/watch`) can discover and fetch stills from a broadcast's `thumbnail` catalog section without subscribing to full video (supporting both idle live previews and time-ranged reads for DVR skimming, leaving broadcasts without thumbnails untouched), and `demo/web` demonstrates visible-only thumbnail previews with muted video playback on hover or keyboard focus that releases playback and restores the still on leave.
 
 ## Plan
 
-Settled 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11384](https://github.com/moq-dev/moq/issues/11384)):
-- ✅ Keep the settled `thumbnail` catalog section from [Hang thumbnails](/quest/0.22.x/hang-thumbnail.md) (promoted to `0.22.x`, replacing the stale `binary.tracks.thumbnail` example in `doc/concept/hang.md`) and build viewer snapshot reads plus the web viewer hover/focus preview demo as this follow-up quest (rejected: revising `hang-thumbnail` to use `binary` snapshot tracks; closing `#11384` as a duplicate and deferring viewer/demo work).
+Restored 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ keep `hang::catalog::Thumbnail`, `hang::thumbnail::Consumer`, and `moq_video::thumbnail` on `main` for `kixel.ai`, and revert the half-baked JS preview surface from [moq-dev/moq#12268](https://github.com/moq-dev/moq/pull/12268) back here to land alongside stock thumbnail publishers with a cleaner API (rejected: keeping `#12268`'s JS surface before publishers exist; reverting Rust catalog/video thumbnails too).
 
-Implementation guidance:
-- **Snapshot discovery and reader parity (`rs/hang`, `js/hang`, `js/watch`)**: add an additive reader helper/consumer in Rust (`hang`) and JS (`@moq/hang`, `@moq/watch`) that selects a rendition from the catalog's `thumbnail` section and fetches/reads the latest still group on demand without subscribing to full video or audio tracks. Leave broadcasts with no `thumbnail` section or renditions (including data-only broadcasts) alone without opening media subscriptions.
-- **Web viewer demo (`demo/web/src/watch.html`, `demo/web/src/index.ts`)**: use visibility tracking (`IntersectionObserver` or `@moq/watch`'s visibility signals) so offscreen tiles hold no thumbnail or media subscriptions; visible idle tiles display the latest thumbnail still (falling back cleanly when a broadcast advertises none); hovering or keyboard-focusing a tile starts muted video playback, and moving hover/focus away releases playback and restores the still while preserving click-to-activate audio.
-- **Verification**: verify Rust and JS agree on catalog thumbnail discovery and reading the latest snapshot bytes (including when a preview is absent), plus tests covering visible-only fetching and hover/focus playback start and release in the web viewer.
+Design requirements when re-landing (fixing the flaws caught in `#12268`):
+- **`@moq/watch` `Thumbnail.Source` follows `@moq/watch`'s `Source` contract**: separate pure catalog selection (`out: { available, catalog, config, track, error? }`, matching `Audio.Source`, `Video.Source`, and `Text.Source`) from network subscription and `Blob` decoding, surface read errors via an `error` signal instead of swallowing them with `console.warn`, and expose named `{ track, config }` instead of a raw `[string, ThumbnailConfig]` tuple.
+- **`@moq/hang` `Thumbnail.Consumer` supports both live latest stills and DVR time-ranged reads** (as noted in `/quest/0.22.x/watch-playback-speed.md`), rather than only a live-only `latest()` wrapper.
+- **Web viewer demo (`demo/web/src/watch.html`, `demo/web/src/index.ts`)**: keep `#12268`'s visible-only fetching (`IntersectionObserver`), muted hover/focus playback, and still refresh on leave.
+- **Verification**: verify Rust and JS agree on catalog thumbnail discovery and snapshot reads (including absent previews and DVR time ranges), plus tests for visible-only fetching and hover/focus playback start and release.
 
-Public API: additive thumbnail reader/preview support in `hang`, `@moq/hang`, and `@moq/watch`. Wire: none (uses the `thumbnail` catalog section from [Hang thumbnails](/quest/0.22.x/hang-thumbnail.md)).
+Public API: additive thumbnail reader/preview support in `@moq/hang` and `@moq/watch`. Wire: none (uses the `thumbnail` catalog section).
 
 ## Required
 
-- [Hang thumbnails](/quest/0.22.x/hang-thumbnail.md) - defines the `thumbnail` catalog section and publisher
+- [Fix thumbnail refresh thread spawn and revert half-baked JS thumbnail preview](/quest/0.22.0/cleanup-thumbnails.md) - reverts `#12268`'s JS surface ahead of the next patch cut
+- [Publish thumbnails from @moq/publish and moq CLI](/quest/0.22.x/publish-thumbnails.md) - stock publishers emit catalog `thumbnail` renditions so previews work out of the box
 
-## Closes
+## Related
 
-- [#11384](https://github.com/moq-dev/moq/issues/11384)
+- [Try and promote watch demo thumbnail previews](/quest/0.22.x/try-watch-thumbnails.md) - end-to-end trial once publishers and previews land

@@ -23,7 +23,7 @@ and the lease is released per segment
 (`rs/kuic/src/connection/streams/lease.rs`), so crediting earlier means
 either the budget charges a segment as it fills or the transport holds
 credit for bytes the model already counts. It is a design change of its own,
-as [unbounded groups](/quest/m3/unbounded-groups/README.md) made the release
+as [unbounded groups](/quest/0.22.x/unbounded-groups/README.md) made the release
 per segment.
 
 Reproduce with `quic_sim::many_groups_carry_their_highest_priorities_losslessly`
@@ -36,9 +36,7 @@ the budget sheds nothing, so an eviction is the credit limit, not priority
 shedding. The fix raises `MANY` until a frame's worth of credit per stream no
 longer bounds it, or says what bounds it instead.
 
-Whatever lands updates the credit model. Use the
-[`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) while it exists,
-then the [Rust credit model](/quest/0.22.0/formal-invariants/quic-and-congestion.md).
+Update the [Rust credit model](/rs/kuic/src/connection/streams/lease/model.rs).
 Early return changes when credit comes back, and credit held together must
 still stay within the window.
 
@@ -46,5 +44,5 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) - models the credit this changes
-- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - decided the per-segment release
+- [Stream credit checks](/rs/moq-net/verify/README.md#stream-credit) - model the credit this changes
+- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - decided the per-segment release

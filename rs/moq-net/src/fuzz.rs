@@ -11,6 +11,84 @@
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
+macro_rules! lite_message {
+	($kind:expr, $version:expr, $visit:ident) => {
+		match $kind {
+			0 => $visit!(lite::Setup, "Setup", $version),
+			1 => $visit!(lite::SessionInfo, "SessionInfo", $version),
+			2 => $visit!(lite::AnnounceInit, "AnnounceInit", $version),
+			3 => $visit!(lite::AnnounceRequest, "AnnounceRequest", $version),
+			4 => $visit!(lite::AnnounceOk, "AnnounceOk", $version),
+			5 => $visit!(lite::AnnounceBroadcast, "AnnounceBroadcast", $version),
+			6 => $visit!(lite::Subscribe<'_>, "Subscribe", $version),
+			7 => $visit!(lite::SubscribeOk, "SubscribeOk", $version),
+			8 => $visit!(lite::SubscribeStart, "SubscribeStart", $version),
+			9 => $visit!(lite::SubscribeEnd, "SubscribeEnd", $version),
+			10 => $visit!(lite::SubscribeUpdate, "SubscribeUpdate", $version),
+			11 => $visit!(lite::SubscribeDrop, "SubscribeDrop", $version),
+			12 => $visit!(lite::SubscribeResponse, "SubscribeResponse", $version),
+			13 => $visit!(lite::Group, "Group", $version),
+			14 => $visit!(lite::Goaway<'_>, "Goaway", $version),
+			15 => $visit!(lite::Track<'_>, "Track", $version),
+			16 => $visit!(lite::TrackInfo, "TrackInfo", $version),
+			17 => $visit!(lite::Probe, "Probe", $version),
+			18 => $visit!(datagram),
+			19 => $visit!(lite::Parameters, "Parameters", $version),
+			20 => $visit!(lite::ietf::TrackProperties, "TrackProperties", $version),
+			21 => $visit!(lite::Tracks, "Tracks", $version),
+			22 => $visit!(lite::TracksEvent<'_>, "TracksEvent", $version),
+			23 => $visit!(lite::Auth, "Auth", $version),
+			24 => $visit!(lite::AuthOk, "AuthOk", $version),
+			25 => $visit!(lite::AuthError, "AuthError", $version),
+			26 => $visit!(lite::AuthReply, "AuthReply", $version),
+			27 => $visit!(crate::setup::Client, "ClientSetup", crate::Version::lite($version)),
+			28 => $visit!(crate::setup::Server, "ServerSetup", crate::Version::lite($version)),
+			29 => $visit!(lite::Datagrams<'_>, "Datagrams", $version),
+			30 => $visit!(lite::DatagramsUpdate, "DatagramsUpdate", $version),
+			31 => $visit!(lite::DatagramsInfo, "DatagramsInfo", $version),
+			32 => $visit!(lite::Fetch<'_>, "Fetch", $version),
+			_ => unreachable!("kind is taken modulo LITE_KINDS"),
+		}
+	};
+}
+
+macro_rules! ietf_message {
+	($kind:expr, $version:expr, $visit:ident) => {
+		match $kind {
+			0 => $visit!(ietf::GoAway<'_>, "GoAway", $version),
+			1 => $visit!(ietf::Fetch<'_>, "Fetch", $version),
+			2 => $visit!(ietf::FetchOk, "FetchOk", $version),
+			3 => $visit!(ietf::FetchHeader, "FetchHeader", $version),
+			4 => $visit!(ietf::FetchType<'_>, "FetchType", $version),
+			5 => $visit!(ietf::PublishNamespace, "PublishNamespace", $version),
+			6 => $visit!(ietf::TrackStatus<'_>, "TrackStatus", $version),
+			7 => $visit!(ietf::Publish<'_>, "Publish", $version),
+			8 => $visit!(ietf::PublishOk, "PublishOk", $version),
+			9 => $visit!(ietf::PublishDone<'_>, "PublishDone", $version),
+			10 => $visit!(ietf::PublishSkipped<'_>, "PublishSkipped", $version),
+			11 => $visit!(ietf::Subscribe<'_>, "Subscribe", $version),
+			12 => $visit!(ietf::SubscribeOk, "SubscribeOk", $version),
+			13 => $visit!(ietf::SubscribeUpdate, "SubscribeUpdate", $version),
+			14 => $visit!(ietf::SubscribeNamespace, "SubscribeNamespace", $version),
+			15 => $visit!(ietf::Namespace, "Namespace", $version),
+			16 => $visit!(ietf::NamespaceDone, "NamespaceDone", $version),
+			17 => $visit!(ietf::RequestOk, "RequestOk", $version),
+			18 => $visit!(ietf::RequestError<'_>, "RequestError", $version),
+			19 => $visit!(ietf::GroupHeader, "GroupHeader", $version),
+			20 => $visit!(ietf::Parameters, "Parameters", $version),
+			21 => $visit!(ietf::Location, "Location", $version),
+			22 => $visit!(ietf::FetchObject, "FetchObject", $version),
+			23 => $visit!(ietf::PublishNamespaceUpdate, "PublishNamespaceUpdate", $version),
+			24 => $visit!(ietf::ObjectDatagram, "ObjectDatagram", $version),
+			25 => $visit!(ietf::SubscribeTracks, "SubscribeTracks", $version),
+			IETF_SETUP_KIND => $visit!(setup),
+			_ => unreachable!("kind is taken modulo IETF_KINDS"),
+		}
+	};
+}
+
+mod corpus;
+pub use corpus::record;
 mod ingest;
 mod mesh;
 mod request;
@@ -21,11 +99,16 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
-/// Lite-07 claims and request edits for the claims bench.
+/// A session combining many tokens' grants, for the claims bench.
 #[cfg(feature = "_fuzz")]
-pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
+pub use crate::auth::TokenBench;
+/// Lite-07 claims, request edits, and grant changes for the claims bench.
+#[cfg(feature = "_fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
+#[cfg(feature = "_fuzz")]
+pub use crate::model::SkipSwitch;
 
 use bytes::Bytes;
 
@@ -136,7 +219,7 @@ pub fn object_group(frames: usize, properties: bool) -> (broadcast::Producer, tr
 		}),
 		..Default::default()
 	};
-	let track = broadcast.create_track("objects", info).unwrap();
+	let track = broadcast.received_track("objects", info).unwrap();
 	let mut group = track.append_next().unwrap();
 	let payload = Bytes::from_static(&[0; 64]);
 	for id in 0..frames {
@@ -233,6 +316,11 @@ impl CanonicalStorage {
 		Self(crate::model::group::StorageBench::new(frames, views))
 	}
 
+	/// A group of `frames` 64-byte frames, each streamed in two chunks.
+	pub fn chunked(frames: usize) -> Self {
+		Self(crate::model::group::StorageBench::chunked(frames))
+	}
+
 	/// The group's stored bytes.
 	pub fn size(&self) -> u64 {
 		self.0.size()
@@ -254,6 +342,51 @@ impl LiveEdges {
 	}
 }
 
+/// A ranked read draining a backlog stale for its live join, for the publisher bench.
+pub struct RankedDrain(crate::model::track::RankedBench);
+
+impl RankedDrain {
+	/// A backlog of `backlog` groups, all but the newest two stale for the live join.
+	pub fn new(backlog: u64) -> Self {
+		Self(crate::model::track::RankedBench::new(backlog))
+	}
+
+	/// One group ready among `count` ranges at two priorities.
+	pub fn ranges(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::ranges(count, false))
+	}
+
+	/// Only the lower priority has groups, in every gap of the higher priority.
+	pub fn gaps(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::ranges(count, true))
+	}
+
+	/// A descending backlog after adding empty ranges above it.
+	pub fn edited(count: u64) -> Self {
+		Self(crate::model::track::RankedBench::edited(count))
+	}
+
+	/// Hand out every stale group by rank.
+	pub fn drain(&mut self) {
+		self.0.drain()
+	}
+}
+
+/// A track whose live join judges a run of empty groups, for the track bench.
+pub struct EmptyJoin(crate::model::track::JoinBench);
+
+impl EmptyJoin {
+	/// `empty` empty groups beneath a stamped edge whose span outruns the join's budget.
+	pub fn new(empty: u64) -> Self {
+		Self(crate::model::track::JoinBench::new(empty))
+	}
+
+	/// Place a live join at the oldest group, returning where it starts.
+	pub fn join(&self) -> u64 {
+		self.0.join()
+	}
+}
+
 /// A front with standbys on, for the standby bench.
 pub struct Standbys(crate::model::StandbyBench);
 
@@ -264,6 +397,41 @@ impl Standbys {
 	}
 
 	/// A reader arriving on one more track and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+}
+
+/// A judge's path stacked with other identities, for the rivals bench.
+pub struct Rivals(crate::model::RivalBench);
+
+impl Rivals {
+	/// The judged identity winning a path with `identities` others announced behind it.
+	pub fn new(identities: usize) -> Self {
+		Self(crate::model::RivalBench::new(identities))
+	}
+
+	/// One more identity announcing at the path and leaving it, the judge looking again after each.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+
+	/// A pass beginning, walking the path's ranking once for its members.
+	pub fn pass(&self) -> usize {
+		self.0.pass()
+	}
+}
+
+/// An origin holding a verdict at each of many paths, for the rivals bench.
+pub struct Verdicts(crate::model::VerdictBench);
+
+impl Verdicts {
+	/// `verdicts` paths, each with a silent identity demoted for a live one.
+	pub fn new(verdicts: usize) -> Self {
+		Self(crate::model::VerdictBench::new(verdicts))
+	}
+
+	/// A route announcing at a path no verdict holds at, and leaving it.
 	pub fn churn(&mut self) {
 		self.0.churn()
 	}
@@ -315,7 +483,7 @@ fn ietf_versions() -> impl Iterator<Item = (u8, ietf::Version)> {
 }
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 32;
+const LITE_KINDS: u8 = 33;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
@@ -451,41 +619,15 @@ pub fn lite_wire(data: &[u8]) -> bool {
 	let kind = kind % LITE_KINDS;
 	lite_path(rest, version);
 
-	match kind {
-		0 => roundtrip::<lite::Setup, _>(rest, &mut Vec::new(), version),
-		1 => roundtrip::<lite::SessionInfo, _>(rest, &mut Vec::new(), version),
-		2 => roundtrip::<lite::AnnounceInit, _>(rest, &mut Vec::new(), version),
-		3 => roundtrip::<lite::AnnounceRequest, _>(rest, &mut Vec::new(), version),
-		4 => roundtrip::<lite::AnnounceOk, _>(rest, &mut Vec::new(), version),
-		5 => roundtrip::<lite::AnnounceBroadcast, _>(rest, &mut Vec::new(), version),
-		6 => roundtrip::<lite::Subscribe<'_>, _>(rest, &mut Vec::new(), version),
-		7 => roundtrip::<lite::SubscribeOk, _>(rest, &mut Vec::new(), version),
-		8 => roundtrip::<lite::SubscribeStart, _>(rest, &mut Vec::new(), version),
-		9 => roundtrip::<lite::SubscribeEnd, _>(rest, &mut Vec::new(), version),
-		10 => roundtrip::<lite::SubscribeUpdate, _>(rest, &mut Vec::new(), version),
-		11 => roundtrip::<lite::SubscribeDrop, _>(rest, &mut Vec::new(), version),
-		12 => roundtrip::<lite::SubscribeResponse, _>(rest, &mut Vec::new(), version),
-		13 => roundtrip::<lite::Group, _>(rest, &mut Vec::new(), version),
-		14 => roundtrip::<lite::Goaway<'_>, _>(rest, &mut Vec::new(), version),
-		15 => roundtrip::<lite::Track<'_>, _>(rest, &mut Vec::new(), version),
-		16 => roundtrip::<lite::TrackInfo, _>(rest, &mut Vec::new(), version),
-		17 => roundtrip::<lite::Probe, _>(rest, &mut Vec::new(), version),
-		18 => datagram(rest, version),
-		19 => roundtrip::<lite::Parameters, _>(rest, &mut Vec::new(), version),
-		20 => roundtrip::<lite::ietf::TrackProperties, _>(rest, &mut Vec::new(), version),
-		21 => roundtrip::<lite::Tracks, _>(rest, &mut Vec::new(), version),
-		22 => roundtrip::<lite::TracksEvent<'_>, _>(rest, &mut Vec::new(), version),
-		23 => roundtrip::<lite::Auth, _>(rest, &mut Vec::new(), version),
-		24 => roundtrip::<lite::AuthOk, _>(rest, &mut Vec::new(), version),
-		25 => roundtrip::<lite::AuthError, _>(rest, &mut Vec::new(), version),
-		26 => roundtrip::<lite::AuthReply, _>(rest, &mut Vec::new(), version),
-		27 => roundtrip::<crate::setup::Client, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		28 => roundtrip::<crate::setup::Server, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		29 => roundtrip::<lite::Datagrams<'_>, _>(rest, &mut Vec::new(), version),
-		30 => roundtrip::<lite::DatagramsUpdate, _>(rest, &mut Vec::new(), version),
-		31 => roundtrip::<lite::DatagramsInfo, _>(rest, &mut Vec::new(), version),
-		_ => unreachable!("kind is taken modulo LITE_KINDS"),
+	macro_rules! check {
+		(datagram) => {
+			datagram(rest, version)
+		};
+		($ty:ty, $name:literal, $v:expr) => {
+			roundtrip::<$ty, _>(rest, &mut Vec::new(), $v)
+		};
 	}
+	lite_message!(kind, version, check)
 }
 
 /// The hop chain a session would decode from `ids`; panics on one it would refuse.
@@ -514,7 +656,7 @@ fn announce_claim(chain: &[u64]) -> crate::route::node::Claim {
 		priority: i8::MAX,
 		draining: false,
 		unavailable: false,
-		chain: chain.to_vec(),
+		chain: chain.iter().map(|&id| crate::NodeId::new(id).unwrap()).collect(),
 		marked: false,
 	}
 }
@@ -688,7 +830,7 @@ fn route_clock() -> kio::clock::Deadlines {
 
 /// The forwarding node of the relay `relay`.
 fn route_id(relay: u64) -> crate::route::NodeName {
-	crate::route::NodeName { relay, marked: false }
+	crate::route::NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 /// A link to a neighbour in `role`.
@@ -1177,10 +1319,19 @@ pub fn encode_announces(announced: &[Announced], compress: bool) -> Vec<u8> {
 /// session, or that it refuses.
 pub fn decode_announces(data: &[u8], compress: bool) -> Vec<Announced> {
 	let version = announce_version(compress);
-	let mut data = Decoder::new(data, version.into());
+	resolve_announces(data, version, false).0
+}
+
+fn resolve_announces(input: &[u8], version: lite::Version, endpoint: bool) -> (Vec<Announced>, usize) {
+	let mut data = Decoder::new(input, version.into());
+	let mut consumed = 0;
 	let mut decoder = lite::AnnounceDecoder::default();
 	let mut resolved = Vec::new();
 	while let Ok(msg) = lite::AnnounceBroadcast::decode(&mut data, version) {
+		let next = input.len() - data.remaining();
+		if endpoint && lite::AnnounceBroadcast::routing(&input[consumed..], version) {
+			break;
+		}
 		let announced = match msg {
 			lite::AnnounceBroadcast::Active { suffix, hops, .. } => decoder
 				.start(Some(suffix))
@@ -1189,23 +1340,27 @@ pub fn decode_announces(data: &[u8], compress: bool) -> Vec<Announced> {
 			lite::AnnounceBroadcast::Start { suffix, claim, .. } => decoder
 				.start(Some(suffix))
 				.and_then(|suffix| suffix.ok_or(crate::Error::ProtocolViolation))
-				.map(|suffix| Announced::Start(suffix, claim.chain)),
-			lite::AnnounceBroadcast::Change { id, claim } => {
-				decoder.get(id).map(|_| Announced::Update(id, claim.chain))
-			}
+				.map(|suffix| Announced::Start(suffix, claim.chain.into_iter().map(crate::NodeId::get).collect())),
+			lite::AnnounceBroadcast::Change { id, claim } => decoder
+				.get(id)
+				.map(|_| Announced::Update(id, claim.chain.into_iter().map(crate::NodeId::get).collect())),
 			lite::AnnounceBroadcast::End { id, .. } => decoder.end(id).map(|_| Announced::End(id)),
 			lite::AnnounceBroadcast::Update { id, hops, .. } => {
 				decoder.get(id).map(|_| Announced::Update(id, hops.into_ids()))
 			}
 			lite::AnnounceBroadcast::EndedId { id } => decoder.end(id).map(|_| Announced::End(id)),
-			_ => continue,
+			_ => {
+				consumed = next;
+				continue;
+			}
 		};
 		let Ok(announced) = announced else {
 			break;
 		};
+		consumed = next;
 		resolved.push(announced);
 	}
-	resolved
+	(resolved, consumed)
 }
 
 /// Encode a moq-transport NAMESPACE message for each of `paths`.
@@ -1391,36 +1546,15 @@ pub fn ietf_wire(data: &[u8]) -> bool {
 	let kind = kind % IETF_KINDS;
 	ietf_paths(rest, version);
 
-	match kind {
-		0 => roundtrip::<ietf::GoAway<'_>, _>(rest, &mut Vec::new(), version),
-		1 => roundtrip::<ietf::Fetch<'_>, _>(rest, &mut Vec::new(), version),
-		2 => roundtrip::<ietf::FetchOk, _>(rest, &mut Vec::new(), version),
-		3 => roundtrip::<ietf::FetchHeader, _>(rest, &mut Vec::new(), version),
-		4 => roundtrip::<ietf::FetchType<'_>, _>(rest, &mut Vec::new(), version),
-		5 => roundtrip::<ietf::PublishNamespace, _>(rest, &mut Vec::new(), version),
-		6 => roundtrip::<ietf::TrackStatus<'_>, _>(rest, &mut Vec::new(), version),
-		7 => roundtrip::<ietf::Publish<'_>, _>(rest, &mut Vec::new(), version),
-		8 => roundtrip::<ietf::PublishOk, _>(rest, &mut Vec::new(), version),
-		9 => roundtrip::<ietf::PublishDone<'_>, _>(rest, &mut Vec::new(), version),
-		10 => roundtrip::<ietf::PublishSkipped<'_>, _>(rest, &mut Vec::new(), version),
-		11 => roundtrip::<ietf::Subscribe<'_>, _>(rest, &mut Vec::new(), version),
-		12 => roundtrip::<ietf::SubscribeOk, _>(rest, &mut Vec::new(), version),
-		13 => roundtrip::<ietf::SubscribeUpdate, _>(rest, &mut Vec::new(), version),
-		14 => roundtrip::<ietf::SubscribeNamespace, _>(rest, &mut Vec::new(), version),
-		15 => roundtrip::<ietf::Namespace, _>(rest, &mut Vec::new(), version),
-		16 => roundtrip::<ietf::NamespaceDone, _>(rest, &mut Vec::new(), version),
-		17 => roundtrip::<ietf::RequestOk, _>(rest, &mut Vec::new(), version),
-		18 => roundtrip::<ietf::RequestError<'_>, _>(rest, &mut Vec::new(), version),
-		19 => roundtrip::<ietf::GroupHeader, _>(rest, &mut Vec::new(), version),
-		20 => roundtrip::<ietf::Parameters, _>(rest, &mut Vec::new(), version),
-		21 => roundtrip::<ietf::Location, _>(rest, &mut Vec::new(), version),
-		22 => roundtrip::<ietf::FetchObject, _>(rest, &mut Vec::new(), version),
-		23 => roundtrip::<ietf::PublishNamespaceUpdate, _>(rest, &mut Vec::new(), version),
-		24 => roundtrip::<ietf::ObjectDatagram, _>(rest, &mut Vec::new(), version),
-		25 => roundtrip::<ietf::SubscribeTracks, _>(rest, &mut Vec::new(), version),
-		IETF_SETUP_KIND => setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters),
-		_ => unreachable!("kind is taken modulo IETF_KINDS"),
+	macro_rules! check {
+		(setup) => {
+			setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters)
+		};
+		($ty:ty, $name:literal, $v:expr) => {
+			roundtrip::<$ty, _>(rest, &mut Vec::new(), $v)
+		};
 	}
+	ietf_message!(kind, version, check)
 }
 
 /// [`roundtrip`] for a SETUP envelope, plus the Setup Options inside it read the way a
@@ -1459,10 +1593,7 @@ pub fn varint(data: &[u8]) -> bool {
 	};
 
 	// Half the space to each family, so both codecs get exercised.
-	let version: crate::Version = match selector % 2 {
-		0 => LITE_VERSIONS[(selector as usize / 2) % LITE_VERSIONS.len()].into(),
-		_ => ietf_version(selector / 2).into(),
-	};
+	let version = varint_version(selector);
 
 	let Ok(value) = Decoder::new(rest, version.into()).varint() else {
 		return false;
@@ -1482,6 +1613,13 @@ pub fn varint(data: &[u8]) -> bool {
 	assert_eq!(value, again, "varint did not survive a round trip");
 
 	true
+}
+
+fn varint_version(selector: u8) -> crate::Version {
+	match selector % 2 {
+		0 => LITE_VERSIONS[(selector as usize / 2) % LITE_VERSIONS.len()].into(),
+		_ => ietf_version(selector / 2).into(),
+	}
 }
 
 /// A fixed mix of control and data-stream messages, for the codec benchmark.

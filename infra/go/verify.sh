@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Download versions of moq.dev/moq-ffi through a module proxy from a clean
-# module cache, so the go command checks each against sum.golang.org, and print
-# their go.sum lines.
+# Download versions of moq.dev/moq-ffi, and the lib/<goos>_<goarch> modules
+# each requires, through a module proxy from a clean module cache, so the go
+# command checks each against sum.golang.org, and print their go.sum lines.
 #
 # Usage: infra/go/verify.sh [--proxy URL] [VERSION...]
 #
@@ -43,7 +43,7 @@ export GOMODCACHE="$WORK/mod" GOFLAGS=-modcacherw GOWORK=off
 export GOPROXY="$PROXY" GOSUMDB=sum.golang.org GONOSUMDB='' GONOPROXY='' GOPRIVATE='' GOINSECURE=''
 
 if [[ "${#VERSIONS[@]}" -eq 0 ]]; then
-    served=$(go list -m -versions -json "$MODULE" | jq -r '.Versions[]?')
+    served=$(go list -m -versions -json "$MODULE" | jq --binary -r '.Versions[]?')
     expected=$(curl -fsSL "https://proxy.golang.org/$MODULE/@v/list")
     missing=$(grep -vxF -f <(printf '%s\n' "$served") <<<"$expected" || true)
     if [[ -n "$missing" ]]; then
@@ -56,8 +56,13 @@ if [[ "${#VERSIONS[@]}" -eq 0 ]]; then
 fi
 
 for v in "${VERSIONS[@]}"; do
-    sum=$(go mod download -json "$MODULE@$v" | jq -r .Sum)
-    echo "$MODULE $v $sum"
+    gomod=$(go mod download -json "$MODULE@$v" | tee "$WORK/download.json" | jq --binary -r .GoMod)
+    # Versions before the split into per-platform modules require none.
+    libs=$(go mod edit -json "$gomod" | jq --binary -r --arg prefix "$MODULE/lib/" \
+        '.Require[]? | select(.Path | startswith($prefix)) | "\(.Path)@\(.Version)"')
+    # shellcheck disable=SC2086 # one argument per lib module
+    [[ -z "$libs" ]] || go mod download -json $libs >>"$WORK/download.json"
+    jq --binary -r '"\(.Path) \(.Version) \(.Sum)"' "$WORK/download.json"
     chmod -R u+w "$GOMODCACHE"
-    rm -rf "${GOMODCACHE:?}/$MODULE@$v" "$GOMODCACHE/cache/download/$MODULE"
+    rm -rf "${GOMODCACHE:?}/$MODULE@$v" "${GOMODCACHE:?}/$MODULE/lib" "$GOMODCACHE/cache/download/$MODULE"
 done

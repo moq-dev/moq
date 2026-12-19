@@ -62,13 +62,31 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 
 // room.out.remotes is a ReadonlyMap<identity, Remote>. Each Remote has out.camera and
 // out.screen Members; call member.canvas.set(canvas) to display video and
-// member.muted.set(false) to play audio. member.player is the Watch.Player, reporting
+// member.muted.set(true) to silence them. member.player is the Watch.Player, reporting
 // the playing timestamps and receive stats.
 ```
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
 
-hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks (`Metadata`). `Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
+If you render your own media, use `Roster` in place of `Room`. It watches announcements without opening players or subscribing to metadata. Observe `participants` for joins and leaves and each participant's `camera` and `screen` signals for path changes. A participant listed before the connection dropped, whose broadcast stays live, is kept across the reconnect on protocol versions that report an initial set. On others it may leave and rejoin.
+
+```ts
+import { Roster } from "@moq/room";
+import { Effect } from "@moq/signals";
+
+const roster = new Roster({ origin: connection.origin, identity });
+const view = new Effect((effect) => {
+	for (const [id, paths] of effect.get(roster.out.participants)) {
+		console.log(id, effect.get(paths.camera), effect.get(paths.screen));
+	}
+});
+
+// When leaving:
+view.close();
+roster.close();
+```
+
+`Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
 
 ```ts
 import { Metadata } from "@moq/room";
@@ -100,4 +118,4 @@ const event = await consumer.next(); // { value: push, pop, or skip, at: when it
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).
 
-Room members start muted; call `member.muted.set(false)` to play audio. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.
+Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.

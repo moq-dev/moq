@@ -1171,7 +1171,7 @@ async fn a_subscription_ended_copy_does_not_linger() {
 	assert!(end.is_err(), "{version}: the copy ended cleanly: {end:?}");
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FetchStage {
 	Credit,
 	CreditRetired,
@@ -1384,8 +1384,14 @@ async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 		}
 	}
 
+	// A complete fetch finishes its request rather than resetting it, and stops reading
+	// the publisher's side as a cancel while that is still open.
 	if complete {
-		assert!(session.log.stops().is_empty());
+		let stops: &[u32] = match stage {
+			FetchStage::CompleteReset => &[],
+			_ => &[crate::ietf::error::CANCELLED],
+		};
+		assert_eq!(session.log.stops(), stops, "{stage:?}");
 		assert!(session.log.resets().is_empty());
 		return;
 	}
@@ -1858,5 +1864,90 @@ async fn group_fetch_from_frame(version: Version, legacy: bool, ended: bool) {
 			);
 		}
 		other => panic!("{version}: unexpected group fetch: {other:?}"),
+	}
+}
+
+#[kio::test]
+async fn a_forwarded_fetch_refusal_never_answers_the_credential() {
+	use crate::transport::poll::Session as _;
+	let version = Version::Draft22;
+	for code in [0x1, 0x4, 0x5] {
+		let set = crate::auth::Tokens::new(vec!["old".parse().unwrap()]);
+		set.commit(&set.preview(&"moqt://relay.example.com/".parse().unwrap()));
+		let auth = crate::auth::Link::attach(&set.handle(), false, true).unwrap();
+		let replacement = "new".parse().unwrap();
+		let watch = set.watch(&replacement);
+		set.set(vec![replacement]);
+		let session = ScriptedSession::eof(message_bytes(
+			ietf::RequestError::ID,
+			&ietf::RequestError {
+				error_code: code,
+				reason_phrase: "refused".into(),
+				retry_interval: 0,
+			},
+			version,
+		));
+		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+		let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
+		let (subscriber, _, _tasks) = pending_join(Transport::new(session), version);
+		let subscriber = subscriber.with_auth(auth);
+		let mut messages = super::super::request_stream::Messages::new(subscriber.session.clone());
+		assert!(subscriber.credential().0.is_some());
+		assert!(watch.peek().verdict.is_none());
+		let response =
+			kio::wait(|waiter| subscriber.poll_read_fetch_response(&mut reader, &mut messages, waiter)).await;
+		let error = response.unwrap_err();
+		if code == 0x5 {
+			assert_eq!(SessionError::from(&error), SessionError::Expired);
+		}
+		assert!(watch.peek().verdict.is_none(), "forwarded code {code}");
+	}
+}
+
+#[kio::test]
+async fn a_namespace_renewal_refusal_answers_the_replacement() {
+	let version = Version::Draft22;
+	for (code, expected) in [(0x4, SessionError::MalformedAuthToken), (0x5, SessionError::Expired)] {
+		let set = crate::auth::Tokens::new(vec!["old".parse().unwrap()]);
+		set.commit(&set.preview(&"moqt://relay.example.com/".parse().unwrap()));
+		let auth = crate::auth::Link::attach(&set.handle(), false, true).unwrap();
+		set.set(vec!["first".parse().unwrap()]);
+		let session = ScriptedSession::new(message_bytes(
+			ietf::RequestOk::ID,
+			&ietf::RequestOk {
+				largest: None,
+				active: None,
+			},
+			version,
+		));
+		let transport = Transport::new(session.clone());
+		let stream = Stream::open(&transport, version).await.unwrap();
+		let (subscriber, _, _tasks) = pending_join(transport, version);
+		let mut subscriber = subscriber.with_auth(auth);
+		subscriber.peer_setup.set(peer::Peer::default());
+		let live = kio::Producer::new(());
+		let mut run = std::pin::pin!(subscriber.run_subscribe_namespace(
+			stream,
+			Path::from_static("room"),
+			crate::model::Snapshot::landed(),
+			live.consume()
+		));
+		assert!(futures::poll!(run.as_mut()).is_pending());
+		let replacement = "new".parse().unwrap();
+		let watch = set.watch(&replacement);
+		set.set(vec![replacement]);
+		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(watch.peek().verdict.is_none());
+		session.push(&message_bytes(
+			ietf::RequestError::ID,
+			&ietf::RequestError {
+				error_code: code,
+				reason_phrase: "refused".into(),
+				retry_interval: 0,
+			},
+			version,
+		));
+		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert_eq!(watch.peek().verdict.unwrap().unwrap_err().session(), Some(&expected));
 	}
 }

@@ -48,6 +48,12 @@ runner-userns:
 runner-vm:
     bash sh/local.sh nix build --no-link .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-image .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-config --print-build-logs
 
+# Check that bash steps can find just after the composite action.
+action-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --version
+
 # Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
     sh/xtask jobs check
@@ -67,6 +73,11 @@ release *args:
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"
+
+# Validate a WinGet dry run's installer, or fast-forward the WinGet token owner's winget-pkgs fork.
+[positional-arguments]
+winget *args:
+    bash sh/gh/winget.sh "$@"
 
 # Render a Homebrew formula template for a release.
 [positional-arguments]

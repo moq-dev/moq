@@ -8,8 +8,7 @@ media payload bytes from object storage; and `moq-hls` renders VOD
 (`#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST` on finished tracks) and
 `[start, end)` range playlists by lazily indexing only the requested rendition
 over a metadata-only subscription (with targeted payload probing only on
-inline-parameter-set video renditions that can resize without a catalog
-update), computing `EXT-X-TARGETDURATION` as `ceil(max(EXTINF))` of the actual
+video renditions that can resize without a catalog update), computing `EXT-X-TARGETDURATION` as `ceil(max(EXTINF))` of the actual
 playlist instead of `2 * segment_length`.
 
 ## Plan
@@ -19,7 +18,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit):
 - ✅ Gate archive/VOD indexing in `moq-hls` on metadata-only subscriptions
   ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) backed by header-only
   archive reads so playlist rendering never downloads media payloads for
-  catalog-described renditions (rejected: lazy per-rendition full-object scan
+  audio and fixed-geometry avc1/hvc1 renditions (rejected: lazy per-rendition full-object scan
   before metadata-only; synthetic fixed-grid VOD playlist without scanning
   groups; deferring archive/VOD planning).
 - ✅ Compute VOD `EXT-X-TARGETDURATION` from the scanned metadata as
@@ -74,7 +73,7 @@ Scope:
      placement depends on a successor past the rounded boundary.
    - Pauses and group extents come from wire `GROUP_END` and
      `SUBSCRIBE_SKIP`, plus tiny-size candidate marker probing when
-     ambiguous, matching `hls-metadata-indexing.md` and accounting for LOC
+     ambiguous, matching live HLS indexing and accounting for LOC
      variable-length headers. A probe over moq-net fetches the whole group
      (`fetch_group` has no end; `group::Consumer::with_range` moves only the
      local cursor), so a probe may read small real frames when sizes collide,
@@ -87,12 +86,11 @@ Scope:
      at the range start, replay each later timed update through the range,
      and emit a new `EXT-X-MAP` plus `EXT-X-DISCONTINUITY` at each
      configuration change. HLS reads the catalog latest-only today
-     (`rs/moq-hls/src/export/mod.rs`). Retain targeted keyframe probing in
-     `moq-hls` only for renditions that can resize in band, as
-     `hls-metadata-indexing.md` decides by codec and sample entry. Media
-     payload bytes for catalog-described renditions are fetched only when an
-     HTTP client requests a segment, except for the ambiguous-marker probe
-     above, whose reads are counted apart.
+     (`rs/moq-hls/src/export/mod.rs`). The live index reads payloads for avc3,
+     hev1, Annex-B, VP8, VP9 and AV1 to detect in-band resizes before
+     listing a segment. For archives, probe each such keyframe in the
+     requested range and count those reads and ambiguous-marker probes
+     apart from requested segments.
 4. **Storage-traffic tests (`rs/moq-hls/src/export/archive_tests.rs`):**
    - Tighten `archive_tests.rs` on multi-rendition catalog-described recordings
      to record every GET range from a cold `Consumer::open`, counting catalog

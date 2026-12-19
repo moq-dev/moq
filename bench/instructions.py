@@ -7,6 +7,7 @@ import json
 import math
 import os
 import profile as profiles
+import resource
 import signal
 import struct
 import subprocess
@@ -48,6 +49,86 @@ def settings(workers):
 def events():
     prefix = "cpu_core/" if Path("/sys/devices/cpu_core").exists() else ""
     return [f"{prefix}{name}{'/' if prefix else ''}" for name in ("instructions", "cycles")]
+
+
+def mmap_pages(mlock_kb, memlock, cpus, page_size):
+    # perf record -p shares a ring per online CPU across the target threads.
+    # Each needs a metadata page plus a power of two data pages.
+    if memlock == resource.RLIM_INFINITY:
+        return 64
+    # The kernel rounds each allowance to pages before applying the CPU share.
+    mlock_pages = mlock_kb * 1024 // page_size
+    memlock_pages = memlock // page_size // cpus
+    available = mlock_pages + memlock_pages - 1
+    if available < 1:
+        raise ValueError("insufficient locked memory for perf buffers; raise ulimit -l or perf_event_mlock_kb")
+    return min(64, 1 << (available.bit_length() - 1))
+
+
+def commands(config, counters):
+    pages = mmap_pages(
+        int(Path("/proc/sys/kernel/perf_event_mlock_kb").read_text()),
+        resource.getrlimit(resource.RLIMIT_MEMLOCK)[0],
+        os.sysconf("SC_NPROCESSORS_ONLN"),
+        os.sysconf("SC_PAGE_SIZE"),
+    )
+    stat = ["perf", "stat", "-j", "-e", ",".join([*counters, "task-clock"])]
+    record = [
+        "perf",
+        "record",
+        "--quiet",
+        "--no-buildid-cache",
+        "-m",
+        str(pages),
+        "-e",
+        counters[0],
+        "-c",
+        str(config["period"]),
+        "--call-graph",
+        "fp",
+        "-k",
+        "monotonic",
+    ]
+    return stat, record
+
+
+def counter_values(stats, events):
+    counts = {}
+    for event in [*events, "task-clock"]:
+        matches = [row for row in stats if row["event"] == event]
+        if len(matches) != 1:
+            raise ValueError(f"missing or duplicate perf counter: {event}")
+        row = matches[0]
+        try:
+            value = float(row["counter-value"])
+        except ValueError as error:
+            raise ValueError(f"perf cannot count {event}: {row['counter-value']}") from error
+        if not math.isfinite(value) or value <= 0 or float(row["pcnt-running"]) != 100:
+            raise ValueError(f"invalid or multiplexed perf counter: {event}")
+        counts[event] = value
+    return counts
+
+
+def stat_rows(text):
+    return [json.loads(line.rstrip(",")) for line in text.splitlines() if line.strip().startswith("{")]
+
+
+def probe(workers):
+    config = settings(workers)
+    counters = events()
+    stat, record = commands(config, counters)
+    # Exercise the same per-process mmap layout as the relay without waiting for samples.
+    try:
+        result = subprocess.run(
+            [*stat, "--", "true"], check=True, stderr=subprocess.PIPE, text=True, env=dict(os.environ, LC_ALL="C")
+        )
+        counter_values(stat_rows(result.stderr), counters)
+        subprocess.run([*record, "-p", str(os.getpid()), "-o", os.devnull, "--", "true"], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"perf {error.cmd[1]} probe failed; check kernel event access, hardware counters and ulimit -l. "
+            f"{error.stderr or ''}"
+        ) from error
 
 
 class Controlled:
@@ -115,42 +196,10 @@ def capture(pid, directory, delay, duration):
     running = []
     try:
         with (directory / "perf.log").open("w") as log:
-            stat = Controlled(
-                [
-                    "perf",
-                    "stat",
-                    "-j",
-                    "-o",
-                    str(directory / "stat.json"),
-                    "-p",
-                    str(pid),
-                    "-e",
-                    ",".join([*counters, "task-clock"]),
-                ],
-                log,
-            )
+            stat_args, record_args = commands(config, counters)
+            stat = Controlled([*stat_args, "-p", str(pid), "-o", str(directory / "stat.json")], log)
             running.append(stat)
-            record = Controlled(
-                [
-                    "perf",
-                    "record",
-                    "--quiet",
-                    "--no-buildid-cache",
-                    "-p",
-                    str(pid),
-                    "-e",
-                    counters[0],
-                    "-c",
-                    str(config["period"]),
-                    "--call-graph",
-                    "fp",
-                    "-k",
-                    "monotonic",
-                    "-o",
-                    str(directory / "perf.data"),
-                ],
-                log,
-            )
+            record = Controlled([*record_args, "-p", str(pid), "-o", str(directory / "perf.data")], log)
             running.append(record)
             # These also prove both processes have attached before the warmup starts.
             stat.command("disable")
@@ -230,16 +279,7 @@ def reduce(window, stats, rows):
     frames = delivered(rows, end) - delivered(rows, start)
     if frames <= 0:
         raise ValueError("no frames delivered in the counter window")
-    counts = {}
-    for event in [*window["events"], "task-clock"]:
-        matches = [row for row in stats if row["event"] == event]
-        if len(matches) != 1:
-            raise ValueError(f"missing or duplicate perf counter: {event}")
-        row = matches[0]
-        value = float(row["counter-value"])
-        if not math.isfinite(value) or value <= 0 or float(row["pcnt-running"]) != 100:
-            raise ValueError(f"invalid or multiplexed perf counter: {event}")
-        counts[event] = value
+    counts = counter_values(stats, window["events"])
     return dict(
         version=1,
         **window,
@@ -255,16 +295,12 @@ def reduce(window, stats, rows):
     )
 
 
-def report(directory, load):
+def report(directory, load, inline=False):
     validate_data(directory / "perf.data")
     window = json.loads((directory / "window.json").read_text())
-    stats = [
-        json.loads(line.rstrip(","))
-        for line in (directory / "stat.json").read_text().splitlines()
-        if line.strip().startswith("{")
-    ]
+    stats = stat_rows((directory / "stat.json").read_text())
     result = reduce(window, stats, [json.loads(line) for line in load.read_text().splitlines()])
-    records = profiles.parse(profiles.perf_script(directory / "perf.data"), kernel=True)
+    records = profiles.parse(profiles.perf_script(directory / "perf.data", inline=inline), kernel=True)
     records = [row for row in records if row[2].startswith(window["events"][0])]
     if not records or not any(profiles.RESOLVED.search(frame) for _, _, _, frames in records for frame in frames):
         raise ValueError("no instruction samples have resolved MoQ frames")
@@ -376,19 +412,20 @@ def main():
     report_args = sub.add_parser("report")
     report_args.add_argument("directory", type=Path)
     report_args.add_argument("load", type=Path)
+    report_args.add_argument("--inline", action="store_true", help="expand inline frames in the folded stacks")
     summarize_args = sub.add_parser("summarize")
     summarize_args.add_argument("run", type=Path)
     summarize_args.add_argument("labels", nargs="+")
     args = parser.parse_args()
     try:
         if args.command == "check":
-            settings(args.workers)
+            probe(args.workers)
         elif args.command == "capture":
             capture(args.pid, args.directory, args.delay, args.duration)
         elif args.command == "summarize":
             summarize(args.run, args.labels)
         else:
-            report(args.directory, args.load)
+            report(args.directory, args.load, args.inline)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"instructions: {error}\n")
 

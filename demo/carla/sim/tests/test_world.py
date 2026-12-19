@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from moq_carla_sim import world as world_module
-from moq_carla_sim.drive import Accepted, DriveState, Gear
+from moq_carla_sim.drive import DriveState, Gear
 from moq_carla_sim.publish import Collision, Motion, Pose
 from moq_carla_sim.watchdog import Heartbeat
 from moq_carla_sim.world import (
@@ -338,7 +338,7 @@ def test_convoy_anchor_points_exclude_junction_crossings() -> None:
     assert convoy_anchor_points(road_map, [junction, safe], followers=1) == [safe]
 
 
-def test_resting_claim_preserves_autonomy_until_driver_input() -> None:
+def test_full_stop_is_immediate_driver_input() -> None:
     autopilot = []
     controls = []
     vehicle = fake_vehicle(
@@ -348,14 +348,14 @@ def test_resting_claim_preserves_autonomy_until_driver_input() -> None:
     camera = fake_sensor()
     truck = Truck("truck1", vehicle, [camera, camera], fake_sensor(), 8000, road_map=SimpleNamespace())
 
-    truck.actuate(Accepted(state=DriveState.stopped()), has_driver=True)
+    truck.actuate(DriveState.stopped(), has_driver=True)
 
-    assert truck.autonomous
-    assert autopilot == [(True, 8000)]
-    assert controls == []
+    assert not truck.autonomous
+    assert autopilot == [(True, 8000), (False, 8000)]
+    assert controls[-1].brake == 1.0
 
     truck.actuate(
-        Accepted(state=DriveState(throttle=0.2, brake=0.0, gear=Gear.FORWARD)),
+        DriveState(throttle=0.2, brake=0.0, gear=Gear.FORWARD),
         has_driver=True,
     )
 
@@ -365,7 +365,7 @@ def test_resting_claim_preserves_autonomy_until_driver_input() -> None:
 
 
 @pytest.mark.parametrize("gear", [Gear.FORWARD, Gear.REVERSE])
-def test_braking_takeover_disengages_autonomy_with_steering_and_gear_intact(gear: Gear) -> None:
+def test_first_input_disengages_autonomy_with_steering_pedals_and_gear_intact(gear: Gear) -> None:
     autopilot = []
     controls = []
     vehicle = fake_vehicle(
@@ -374,12 +374,12 @@ def test_braking_takeover_disengages_autonomy_with_steering_and_gear_intact(gear
     )
     truck = Truck("truck1", vehicle, [], fake_sensor(), 8000, road_map=SimpleNamespace())
 
-    truck.actuate(Accepted(state=DriveState(steering=-0.3, gear=gear)), has_driver=True)
+    truck.actuate(DriveState(steering=-0.3, throttle=0.6, brake=0.1, gear=gear), has_driver=True)
 
     assert not truck.autonomous
     assert autopilot == [(True, 8000), (False, 8000)]
     assert len(controls) == 1
-    assert (controls[0].steer, controls[0].throttle, controls[0].brake) == (-0.3, 0.0, 1.0)
+    assert (controls[0].steer, controls[0].throttle, controls[0].brake) == (-0.3, 0.6, 0.1)
     assert controls[0].reverse == (gear is Gear.REVERSE)
 
 
@@ -420,12 +420,12 @@ def test_released_truck_merges_onto_its_lane_before_autonomy_resumes() -> None:
     camera = fake_sensor()
     road_map = SimpleNamespace(get_waypoint=lambda _location, **_kwargs: lane)
     truck = Truck("truck1", vehicle, [camera, camera], fake_sensor(), 8000, road_map=road_map)
-    truck.actuate(Accepted(state=DriveState(throttle=0.6, steering=0.4, gear=Gear.FORWARD)), has_driver=True)
+    truck.actuate(DriveState(throttle=0.6, steering=0.4, gear=Gear.FORWARD), has_driver=True)
     assert not truck.autonomous
 
     # Letting go off the lane coasts toward it rather than handing Traffic
     # Manager a truck it would swerve.
-    truck.actuate(Accepted(state=DriveState.stopped()), has_driver=False)
+    truck.actuate(DriveState.stopped(), has_driver=False)
 
     assert not truck.autonomous
     assert autopilot == [(True, 8000), (False, 8000)]
@@ -935,7 +935,7 @@ def test_holds_do_not_release_on_each_others_behalf() -> None:
     clock.hold(world_module.drive_hold("truck1"))
     clock.release(world_module.RENDER_HOLD)
 
-    # Nobody is watching, but a driver still holds the lease: freezing here
+    # Nobody is watching, but a driver is still active: freezing here
     # would accept the driver's commands and move nothing.
     assert clock.running
 

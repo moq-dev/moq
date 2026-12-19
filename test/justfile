@@ -13,8 +13,8 @@
 set fallback
 set working-directory := '.'
 
-# Where cargo puts the in-tree qmux interop examples `just test qmux` runs.
-qmux_examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
+# Where cargo puts the examples used by the interop tests.
+examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
 
 harness_browser_tests := '''
     ./audio-unsupported.browser.ts
@@ -51,6 +51,7 @@ harness:
     ./lib/harness.test.sh
     python3 lib/pulse.test.py
     python3 lib/growth.test.py
+    python3 steady/revise.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
     python3 ../rs/moq-gst/smoke.test.py
@@ -62,10 +63,15 @@ harness:
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
 
+# macOS platform audio encoders and installed Firefox. Enable Safari remote automation before running locally.
+priming-macos:
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && PRIMING_ENGINES=chrome,safari,moz-firefox bun test ./priming.browser.ts
+
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
 # sanity check). `interop --all` runs the full matrix: rust + python + go +
-# browser + C++ publish; everyone subscribes (incl. native node/bun JS, the
+# Kotlin + Swift + browser + C++ publish. Everyone subscribes (incl. native node/bun JS, the
 # libmoq C client, and the GStreamer moqsrc plugin). Other flags pass through, e.g.
 # `just test interop --publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
@@ -129,7 +135,7 @@ interop-negative *args:
 # Browser-to-browser media QA against a deterministic fixture: presented frame progress, audible
 # tone, audio/video skew, and the publication lifecycle (cold start, pause, rejoin, detach,
 # republish, late join), audio format changes, rendition switches, mute and volume at the
-# speakers, AAC, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
+# speakers, AAC, viewer feedback read back by `moq export echo`, and the same pattern from a native (ffmpeg + Rust CLI) publisher. Ends with
 # negative controls that inject a frozen picture, silence, a shifted tone, a leaked session, and
 # delayed native audio; each must fail the assertion it names. --timeout 30 gives
 
@@ -139,9 +145,14 @@ interop-negative *args:
 media *args:
     ./interop/interop.sh --media --timeout 30 "$@"
 
+# Round-trip fake camera video through the WebRTC gateways in Chromium and Firefox.
+whip-whep:
+    bash ../sh/local.sh bash whip-whep.sh
+
 # Disrupts a real relay over real QUIC three ways: cancel a stalled reader, kill
 # the relay mid-group, and republish an interrupted publisher's name. Ordinary
-# tests, so `just check` runs the loopback lane whenever moq-relay is selected;
+# tests, so `just check` runs the loopback lane (the cluster drills' simulated
+# one) whenever moq-relay is selected;
 # the impaired lane is ignored there and runs nightly as `just test drill impaired`.
 # This is the focused loop, both lanes. Takes a filter, e.g.
 # `just test drill relay_killed`. Includes the no-publisher negative control. See
@@ -150,7 +161,7 @@ media *args:
 # Transport and lifecycle failure drills.
 [positional-arguments]
 drill *args:
-    just rs test -p moq-relay --test drills --run-ignored all "$@"
+    just rs test -p moq-relay --features test-support --test drills --run-ignored all "$@"
 
 # Play through a private Linux null device using the shipped headless binary.
 native-play:
@@ -162,6 +173,7 @@ native-play:
 # --enforce. Narrow it with `--profiles mild --codecs opus --runtimes chromium --duration 20`;
 # `--runtimes native` is the native player alone.
 # `--replays` grades only the recorded traces, in seconds, as `just ci` does on a diff touching the player.
+# `--listen --out DIR` records real speech and music through both players for a blinded A/B page.
 # See audio-quality/README.md.
 
 # Grade browser and native audio playout over an impaired path.
@@ -225,23 +237,18 @@ mesh-replay *args:
 # Check the subscriber's MPEG-TS output for IRD compliance.
 [positional-arguments]
 ts *args:
-    python3 ./ts/fragment_pes.test.py
-    python3 ./ts/drop_nulls.test.py
-    python3 ./ts/compliance.test.py
-    python3 ./ts/pcr-timing.test.py
-    python3 ./ts/open-gop.test.py
-    python3 ./ts/holes.test.py
-    python3 ./ts/passthrough.test.py
-    python3 ./ts/klv.test.py
-    python3 ./ts/revision.test.py
-    python3 ./ts/clockless.test.py
-    python3 ./ts/splice.test.py
     ./ts/run.sh "$@"
 
 # Carry a hardware encoder's capture, which the T-STD model passes, whole through the round-trip.
 [positional-arguments]
 ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
+
+# Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
+# TSDuck grade each round-trip.
+ts-captures:
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:
@@ -259,9 +266,24 @@ ts-eit *args:
 ts-tstd:
     bash ./ts/tstd-controls.sh
 
-# Prove FFmpeg decode/content and TSDuck structure/PCR assertions reject damaged TS.
+# Unit-test the graders and generators, and prove FFmpeg decode/content and TSDuck
+# structure/PCR assertions reject damaged TS.
 ts-controls:
+    python3 ./ts/fragment_pes.test.py
+    python3 ./ts/drop_nulls.test.py
+    python3 ./ts/compliance.test.py
+    python3 ./ts/pcr-timing.test.py
+    python3 ./ts/open-gop.test.py
+    python3 ./ts/holes.test.py
+    python3 ./ts/passthrough.test.py
+    python3 ./ts/klv.test.py
+    python3 ./ts/revision.test.py
+    python3 ./ts/clockless.test.py
+    python3 ./ts/splice.test.py
     python3 ./ts/decode.test.py
+    python3 ./ts/wrap.test.py
+    python3 ./ts/gst.test.py
+    python3 ./ts/recovery.test.py
     bash ./ts/controls.sh
 
 # A JS viewer watching a live track through a relay that drains (SIGTERM, after
@@ -272,13 +294,26 @@ ts-controls:
 drain *args:
     ./drain/run.sh {{ args }}
 
+# Linux relay growth under churn, on tokio and io_uring.
+soak backend="both":
+    bash ./soak/run.sh {{ quote(backend) }}
+
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
+# warm-up. Runs lite-07, then lite-06; `--version` picks one. `--semantic` demultiplexes instead,
+# its PMT and SDT revised every 10 s, on jemalloc then the system allocator. See steady/README.md.
 
 # Memory growth on one steady broadcast.
 steady *args:
     ./steady/run.sh {{ args }}
+
+# Bulk 1:1 tracks beside a 4K live fanout through an origin and an edge relay, with an ample
+# and then a tight edge cache pool, reporting live join and stall figures, bulk throughput, pool
+# usage, and the edge's flights. See mixed-cache/README.md.
+
+# Live and bulk traffic sharing a relay chain's cache pool.
+mixed-cache *args:
+    ./mixed-cache/run.sh {{ args }}
 
 # A browser tab reads 300 live tracks of mixed priority through a Rust relay over WebTransport,
 # past its ~100-stream cap: the top priority gets every group and nothing hangs. Runs lite-07 and
@@ -287,6 +322,11 @@ steady *args:
 # Stream credit by priority in the browser, end to end.
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
+
+# Play the live HLS conformance ladder in Chrome over a rate-limited link.
+hls-player:
+    uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-hls --test integration --run-ignored only -E 'test(=player::playback)'
 
 # The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:
@@ -298,6 +338,7 @@ video:
 # limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
 js-peers:
     uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-archive --lib dvr_interop --run-ignored only
     bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
         -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
 
@@ -306,19 +347,28 @@ bare-fin:
     uv run --no-project python ../sh/js/install.py frozen
     just rs test -p moq-net --features async --lib bare_fin_interop owed_tail_death_interop --run-ignored all
 
-# Explore JSON snapshot codec sequences with a fresh replayable seed.
-json-properties:
+# Compare the native and browser jitter estimator, ring and time stretch.
+audio-properties:
+    uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-audio --lib audio_properties --run-ignored only
+
+# Exercise both receivers, then explore JSON and signals with a fresh replayable seed.
+json-properties: audio-properties
     bash ../sh/local.sh bash json-properties.sh
 
 # Check resume against its model of one logical track from a fresh replayable seed.
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
 
+# Fuzz js/hang's binary parsers from a fresh replayable seed.
+hang-fuzz:
+    bash ../sh/local.sh bash hang-fuzz.sh
+
 # Model-check every TLA+ config under the given paths (default: all): open findings must still break.
 tla *paths:
     bash ../sh/tla.sh {{ paths }}
 
-# Type-check the route rule's convergence proof (rs/moq-net/verify/route-algebra) with its own pinned Agda.
+# Type-check the route rule's convergence proof (rs/kixel-net/verify/route-algebra) with its own pinned Agda.
 route-proof:
     nix build ..#route-proof --no-link --print-build-logs
 
@@ -342,4 +392,10 @@ route-race:
 qmux:
     cargo build --locked --quiet --manifest-path ../rs/qmux/Cargo.toml --example interop-server --example interop-client
     uv run --no-project python ../sh/js/install.py frozen
-    cd .. && QMUX_INTEROP_BIN={{ quote(qmux_examples) }} bun test ./test/qmux/interop.test.ts
+    cd .. && QMUX_INTEROP_BIN={{ quote(examples) }} bun test ./test/qmux/interop.test.ts
+
+# Play an unlisted local broadcast from an embedded relay in Chromium.
+unlisted:
+    cargo build --locked -p moq-relay --example unlisted
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && UNLISTED_RELAY={{ quote(examples / "unlisted") }} bun test ./unlisted.browser.ts

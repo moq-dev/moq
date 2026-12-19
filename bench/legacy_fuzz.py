@@ -10,7 +10,6 @@ features it declares but fails one neither side does, so `fuzz` is added only wh
 
 import subprocess
 import sys
-
 import tomllib
 
 

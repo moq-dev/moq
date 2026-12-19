@@ -33,7 +33,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan` and `/quest-advice` revision):
   the segment URL, and the preload hint names an open-ended `BYTERANGE-START`.
   Condition for the edge: `moq.pro`'s Worker fills each segment once per PoP
   with a plain streaming GET (extending its `fanOut` fill) and slices `Range`
-  responses itself, so `parts.md` streams plain GETs of an unfinished segment
+  responses itself, so export streams plain GETs of an unfinished segment
   part by part as well as `Range` requests. Because RFC 8673 does not fit
   growing `bytes=a-` preload hints, the exact HTTP status and `Content-Range`
   Safari (AVPlayer) and hls.js accept on an unfinished segment is tested

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
@@ -37,7 +39,14 @@ function config(codec: string, fields: Record<string, unknown> = {}): Catalog.Au
 
 function broadcast(renditions: Record<string, Catalog.AudioConfig>) {
 	const catalog = new Signal<Catalog.Root>({ audio: { renditions } });
-	return { catalog, broadcast: { out: { catalog } } as unknown as Broadcast };
+	return {
+		catalog,
+		broadcast: {
+			out: { catalog },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
+		} as unknown as Broadcast,
+	};
 }
 
 // Wait for the stubbed decoder to be asked. `pending` turns true before that: the probe first
@@ -350,5 +359,88 @@ test("a disable and re-enable reuse the decoder support verdict and publish the 
 		expect(probes).toBe(2);
 	} finally {
 		source.close();
+	}
+});
+
+test("probes the requested language first and starts audio without waiting for alternatives", async () => {
+	const backup = Promise.withResolvers<boolean>();
+	const probes: string[] = [];
+	answer = ({ codec }) => {
+		probes.push(codec);
+		return codec === "opus" || backup.promise;
+	};
+	const state = broadcast({ english: config("mp4a.40.2", { lang: "en" }), spanish: config("opus", { lang: "es" }) });
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	try {
+		await waitFor(source.out.track, (track) => track === "spanish");
+		expect(source.pending.peek()).toBe(false);
+		backup.resolve(true);
+		await waitFor(source.out.available, (value) => Object.hasOwn(value, "english"));
+		expect(probes).toEqual(["opus", "mp4a.40.2"]);
+		expect(source.out.track.peek()).toBe("spanish");
+	} finally {
+		source.close();
+	}
+});
+
+test("a channel change stays on the selected language even when its first choice is unsupported", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	answer = ({ codec }) => codec !== "unsupported";
+	const other = config("mp4a.40.2", { lang: "en" });
+	const preferred = config("unsupported", { lang: "es" });
+	const state = broadcast({ preferred, other, main: config("opus", { lang: "es" }) });
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+	try {
+		await waitFor(source.out.available, (available) => Object.keys(available).length === 2);
+		await waitFor(source.out.track, (track) => track === "main");
+		await clock.advance(Duration.millis(301));
+		state.catalog.set({
+			audio: { renditions: { preferred, other, main: config("opus", { lang: "es", numberOfChannels: 1 }) } },
+		});
+		await waitFor(source.out.config, (value) => value?.numberOfChannels === 1);
+		expect(tracks).toEqual(["main"]);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
+	}
+});
+
+test("an unsupported Spanish AAC track gives way directly to Spanish Opus", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const opus = Promise.withResolvers<boolean>();
+	const calls: string[] = [];
+	answer = ({ codec }) => {
+		calls.push(codec);
+		if (codec === "opus") return opus.promise;
+		return codec !== "mp4a.40.2";
+	};
+	const state = broadcast({
+		english: config("flac", { lang: "en" }),
+		"es-aac": config("mp4a.40.2", { lang: "es" }),
+		"es-opus": config("opus", { lang: "es" }),
+	});
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+	try {
+		await waitFor(
+			() => calls.length,
+			(count) => count === 3,
+		);
+		await clock.advance(Duration.millis(100));
+		expect(tracks).toEqual([]);
+		expect(calls).toEqual(["mp4a.40.2", "opus", "flac"]);
+		opus.resolve(true);
+		await clock.advance(Duration.ZERO);
+		expect(tracks).toEqual(["es-opus"]);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
 	}
 });

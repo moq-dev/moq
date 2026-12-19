@@ -19,6 +19,7 @@
 //! native runtime.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 
 pub mod auth;
 pub mod clock;

@@ -48,6 +48,7 @@ mod clock;
 pub mod codec;
 pub mod container;
 mod error;
+pub mod estimate;
 pub mod follow;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
@@ -57,6 +58,7 @@ mod jitter;
 pub mod json;
 mod linger;
 mod pace;
+pub mod preflight;
 pub mod rate;
 pub mod report;
 pub mod select;

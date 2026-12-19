@@ -115,7 +115,7 @@ function serveHistory(track: Moq.Track.Producer) {
 			for (let sequence = fill.wanted(); sequence !== undefined; sequence = fill.wanted()) {
 				const group = fill.accept(sequence);
 				if (!group) throw new Error("the group was already answered");
-				for (const payload of frames(Number(sequence)))
+				for (const payload of frames(Number(sequence)).slice(fill.frameStart(sequence)))
 					group.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(group.start) });
 				group.finish();
 				console.error(`history served ${sequence}`);

@@ -157,5 +157,8 @@ export class Consumer<T> {
 /** Types for {@link Consumer}. */
 export namespace Consumer {
 	/** Window consumer options, including the source track. */
-	export type Config<T = unknown> = Decoder.Config<T> & { track: Moq.Track.Subscriber };
+	export type Config<T = unknown> = Decoder.Config<T> & {
+		/** The track to read from. */
+		track: Moq.Track.Subscriber;
+	};
 }

@@ -2,6 +2,12 @@ use super::*;
 use crate::frame::Frame;
 
 #[test]
+fn consumer_is_unwind_safe() {
+	fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	assert_unwind_safe::<Consumer>();
+}
+
+#[test]
 fn max_hops_caps_at_the_wire_bound() {
 	assert_eq!(Config::default().max_hops.get(), MAX_HOPS);
 	for (max, effective) in [(1, 1), (6, 6), (32, 32), (33, 32), (usize::MAX, 32)] {
@@ -72,7 +78,7 @@ fn route_changes(stream: &crate::route::node::Stream) -> Vec<(Path, bool)> {
 
 /// The forwarding node of the relay `relay`.
 fn node_id(relay: u64) -> crate::route::NodeName {
-	crate::route::NodeName { relay, marked: false }
+	crate::route::NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 fn hops(ids: &[u64]) -> Hops {
@@ -160,10 +166,10 @@ async fn a_finished_logical_track_does_not_warn() {
 
 		let routes = crate::model::resume::Producer::new();
 		routes.serve(source.consume());
-		let request = track::Request::new(broadcast, "catalog.json");
+		let request = track::RouteRequest::new(broadcast, "catalog.json", routes.consume());
 		let consumer = request.consume();
 		let weak = request.weak();
-		let accepted = request.routes(routes.consume()).accept(None);
+		let accepted = request.accept(track::Info::default());
 		let mut io = TrackIo {
 			ready: crate::util::QueueWake::new("catalog.json".into(), kio::Queue::new()),
 			park: Default::default(),
@@ -174,12 +180,14 @@ async fn a_finished_logical_track_does_not_warn() {
 			query: None,
 			staged: None,
 			copy: None,
+			reached: None,
 			held: None,
 			wanted: true,
 			watch: None,
+			sweep: Sweeping::new(&crate::clock::sim()),
 		};
 		let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
-		io.end(Ok(()), None);
+		io.end(Ok(()));
 
 		let mut group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 		assert_eq!(group.start, 7);
@@ -1537,6 +1545,25 @@ async fn an_auth_swap_is_an_update() {
 	}
 }
 
+/// An unread update keeps no replaced credential presented: once the route lets go of
+/// it, the token withdraws, though the consumer has yet to read the update replacing it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_unread_update_keeps_no_replaced_credential() {
+	let handle = crate::auth::Link::ietf();
+	let first = handle.present(bytes::Bytes::from_static(b"first"), false).unwrap();
+	let second = handle.present(bytes::Bytes::from_static(b"second"), false).unwrap();
+	let presented = first.downgrade();
+	let producer = origin(1).produce();
+	let mut announced = producer.consume().routes();
+	let route = producer.forward("room", RouteInfo::new().with_auth(first)).unwrap();
+	drop(announced.expect_next_active("room").await);
+
+	route.update(RouteInfo::new().with_auth(second.clone())).unwrap();
+	assert!(!presented.presented(), "the queued update kept the replaced credential");
+	assert_eq!(announced.expect_next_active("room").await.auth, Some(second));
+}
+
 /// A change to a closed route fails and keeps nothing, so the route holds no
 /// credential it was refused.
 #[kio::test]
@@ -2329,6 +2356,137 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 	assert_eq!(resolved.info().identity, Some(pinned));
 }
 
+/// Drive `pending` while `claim` hears its path and serves it, returning what it resolves.
+#[cfg(feature = "async")]
+async fn serve_through(
+	claim: &Claim,
+	path: &str,
+	pending: impl std::future::Future<Output = Result<broadcast::Consumer, Error>>,
+) -> broadcast::Consumer {
+	let answer = async {
+		let request = claim.requested().await.expect("the claim closed");
+		assert_eq!(request.path().as_str(), path);
+		let source = broadcast::Info::new().produce();
+		request.serve(&source);
+		source
+	};
+	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	result.expect("the request never resolved").expect("resolves")
+}
+
+/// A pin can use its own route even while a peer is still announcing alternatives.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_pinned_request_resolves_before_its_peers_sync() {
+	let producer = origin(1).produce();
+	let _snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+	let identity = claim.route().unwrap().identity.unwrap();
+	let pending = producer.consume().request("pipe/u/job", identity.clone());
+	let resolved = serve_through(&claim, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, Some(identity));
+}
+
+/// With no session still delivering its initial set, a request asks the claim covering it from
+/// creation, before anything polls it: on an origin with no session, and once a session synced.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_synced_request_asks_at_creation() {
+	for session in [false, true] {
+		let producer = origin(1).produce();
+		if session {
+			drop(producer.clone().with_link(Link::Peer).snapshot("pipe"));
+		}
+		let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+		// Never polled: the claim hears it from creation alone.
+		let _pending = producer.consume().request("pipe/u/job", None);
+		let request = claim.requested().await;
+		let request = request.unwrap_or_else(|| panic!("the claim was not asked at creation (session: {session})"));
+		assert_eq!(request.path().as_str(), "pipe/u/job");
+	}
+}
+
+/// A request whose only route is a local claim waits out a covering session's initial set,
+/// then asks that claim and resolves through it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_local_only_request_resolves_once_its_peers_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+	let mut pending = Box::pin(producer.consume().request("pipe/u/job", None));
+	assert!((&mut pending).now_or_never().is_none());
+	drop(snapshot);
+
+	let resolved = serve_through(&claim, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, claim.route().unwrap().identity);
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_ranks_claims_after_sync() {
+	for cheaper in [false, true] {
+		let producer = origin(1).produce();
+		let peer = producer.clone().with_link(Link::Peer);
+		let snapshot = peer.snapshot("pipe");
+		let local = producer
+			.claim("pipe/u", RouteOptions::default().with_cost(1000))
+			.unwrap();
+		let mut following = producer.consume().follow("pipe/u/job", None).unwrap();
+		let waiter = kio::Waiter::noop();
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(local.poll_requested(&waiter).is_pending());
+
+		let remote = cheaper.then(|| {
+			peer.forward("pipe/u", claim_route(&crate::Identity::random(), 2, 0, 1))
+				.unwrap()
+		});
+		let winner = remote.as_ref().unwrap_or(&local);
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(winner.poll_requested(&waiter).is_pending());
+		drop(snapshot);
+		// Sync can arrive between a fetch polling availability and checking for a miss.
+		assert!(following.poll_synced(&waiter).is_pending());
+		let resolved = serve_through(winner, "pipe/u/job", async {
+			Ok(following.available().await?.unwrap())
+		})
+		.await;
+		assert_eq!(resolved.info().identity, winner.route().unwrap().identity);
+		assert!(local.poll_requested(&waiter).is_pending());
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_only_waits_for_initial_unpinned_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let route = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+	let mut pinned = consumer.follow("pipe/job", route.identity()).unwrap();
+	assert!(pinned.available().await.unwrap().is_some());
+	drop(snapshot);
+	let mut synced = consumer.follow("pipe/job", None).unwrap();
+	let first = synced.available().await.unwrap().unwrap();
+	let _later = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	drop(route);
+	assert!(synced.available().await.unwrap().is_none());
+	let next = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	assert_ne!(first.info().identity, Some(next.identity()));
+	assert_eq!(
+		synced.available().await.unwrap().unwrap().info().identity,
+		Some(next.identity())
+	);
+}
+
 /// An escaped `/` belongs to its segment, so a claim filed beneath a scope's escaped prefix
 /// sits one segment below its own prefix, not two, and keeps that prefix's tier.
 #[test]
@@ -2340,6 +2498,39 @@ fn a_filing_counts_an_escaped_slash_as_part_of_its_segment() {
 		filed(&scope, &requested, |_| true),
 		[(Path::new(r"src/a\/b").unwrap(), 1)]
 	);
+}
+
+/// Filing reads only the scope's members beneath the requested path, and finds the same ones a
+/// scan of every member does, over every pair drawn from one small tree with escapes and
+/// near-sibling names that sort between a path and its children byte-wise.
+#[test]
+fn a_filing_finds_the_members_a_full_scan_does() {
+	const PATHS: [&str; 10] = ["", "a", "a/b", r"a/b\/c", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"];
+	for requested in PATHS {
+		let requested = Path::new(requested).unwrap();
+		for picks in 0u32..1 << PATHS.len() {
+			let scope: Prefixes = (PATHS.iter().enumerate())
+				.filter(|(i, _)| picks & (1 << i) != 0)
+				.map(|(_, prefix)| prefix.parse().unwrap())
+				.collect();
+			let scanned: Vec<(Path, u8)> = match scope.matches(requested.as_str()) {
+				true => vec![(requested.clone(), 0)],
+				false => (scope.iter())
+					.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+					.filter(|prefix| prefix.has_prefix(&requested))
+					.map(|prefix| {
+						let below = (prefix.parts().count() - requested.parts().count()) as u8;
+						(prefix, below)
+					})
+					.collect(),
+			};
+			assert_eq!(
+				filed(&scope, &requested, |_| true),
+				scanned,
+				"{requested} under {scope:?}"
+			);
+		}
+	}
 }
 
 /// Claims of one tier filed at different depths that tie through every rank hash on the path
@@ -3101,6 +3292,7 @@ async fn listed(tracks: &mut broadcast::Tracks) -> String {
 		Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => format!("-{}", named(kind, name)),
 		Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => format!("~{}", named(kind, name)),
 		Ok(Some(broadcast::TracksEvent::Synced)) => "synced".into(),
+		Ok(Some(broadcast::TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(None) => "end".into(),
 		Err(err) => format!("error: {err}"),
 	}
@@ -3169,6 +3361,13 @@ async fn a_front_forwards_the_finishes_before_its_source_closed() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_ends_its_listing_with_its_sources() {
+	for failure in [None, Some(Error::Stream(crate::StreamError::Unroutable))] {
+		listing_withdrawal(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_withdrawal(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3181,7 +3380,10 @@ async fn a_front_ends_its_listing_with_its_sources() {
 	assert_eq!(listed(&mut tracks).await, "+video");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	lister.end();
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
 	assert!(
 		tracks.poll_next(&kio::Waiter::noop()).is_pending(),
@@ -3198,6 +3400,17 @@ async fn a_front_ends_its_listing_with_its_sources() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
+	for failure in [
+		None,
+		Some(Error::Stream(crate::StreamError::Unroutable)),
+		Some(Error::Session(crate::SessionError::Cancel)),
+	] {
+		listing_failover(failure).await;
+	}
+}
+
+#[cfg(feature = "async")]
+async fn listing_failover(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
 	let serving = producer
@@ -3226,19 +3439,118 @@ async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
 	assert_eq!(listed(&mut tracks).await, "+b");
 	assert_eq!(listed(&mut tracks).await, "synced");
 
-	// The front takes the end in while its source is still live.
-	lister.end();
+	// Consume the listing failure before the route changes.
+	match failure {
+		Some(err) => lister.abort(err),
+		None => lister.end(),
+	}
 	kio::clock::sim::yield_now().await;
-	drop(lister);
+	assert!(tracks.next().now_or_never().is_none());
 	drop(serving);
 	let upstream = broadcast::Info::new().produce();
-	let _b = upstream.create_track("b", None).unwrap();
-	let _c = upstream.create_track("c", None).unwrap();
+	let answer = upstream.requests().lister().unwrap();
+	answer.add("b", crate::track::Info::default()).unwrap();
+	answer.add("c", crate::track::Info::default()).unwrap();
 	queued(&standby).await.serve(&upstream);
 
 	assert_eq!(listed(&mut tracks).await, "+c");
+	assert!(tracks.next().now_or_never().is_none(), "a stays until sync");
+	let mut joining = front.tracks().unwrap();
+	for event in ["+a", "+b", "+c"] {
+		assert_eq!(listed(&mut joining).await, event);
+	}
+	assert!(joining.next().now_or_never().is_none(), "partial inventory");
+
+	answer.synced();
 	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+	assert!(tracks.next().now_or_never().is_none(), "only one sync");
 	assert!(!front.is_closed());
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_forwards_terminal_listing_errors() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	for code in [crate::StreamError::NotSupported, crate::StreamError::Unauthorized] {
+		let mut tracks = front.tracks().unwrap();
+		lister.synced();
+		assert_eq!(listed(&mut tracks).await, "synced");
+		let err = Error::Stream(code);
+		lister.abort(err.clone());
+		assert_eq!(listed(&mut tracks).await, format!("error: {err}"));
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_retries_a_listing_when_the_same_route_still_wins() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	assert_eq!(listed(&mut tracks).await, "synced");
+	lister.abort(Error::Session(crate::SessionError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(tracks.next().now_or_never().is_none());
+
+	// Each abandoned inventory adds a different name. Only the last complete
+	// inventory survives, even if the partial answer also listed one of its names.
+	for (cost, name) in [(2, "b"), (3, "c")] {
+		source.set_cost(cost).unwrap();
+		lister.add("a", crate::track::Info::default()).unwrap();
+		lister.add(name, crate::track::Info::default()).unwrap();
+		assert_eq!(listed(&mut tracks).await, format!("+{name}"));
+		lister.abort(Error::Stream(crate::StreamError::Unroutable));
+		kio::clock::sim::yield_now().await;
+		assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("-{name}")));
+	}
+	let mut joining = front.tracks().unwrap();
+	assert_eq!(listed(&mut joining).await, "+a");
+	assert!(joining.next().now_or_never().is_none());
+	source.set_cost(4).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "-a");
+	assert_eq!(listed(&mut joining).await, "-a");
+	assert_eq!(listed(&mut joining).await, "synced");
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_stream_reset_retries_once_even_before_listing_sync() {
+	let producer = origin(1).produce();
+	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	let front = producer.consume().request("room/alice", None).await.unwrap();
+	let mut tracks = front.tracks().unwrap();
+	lister.add("a", crate::track::Info::default()).unwrap();
+	assert_eq!(listed(&mut tracks).await, "+a");
+	lister.abort(Error::Stream(crate::StreamError::Cancel));
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	assert_eq!(listed(&mut tracks).await, "-a");
+	lister.add("b", crate::track::Info::default()).unwrap();
+	lister.synced();
+	assert_eq!(listed(&mut tracks).await, "+b");
+	assert_eq!(listed(&mut tracks).await, "synced");
+
+	// Sync restores the retry. A second reset without progress must surface.
+	let reset = Error::Stream(crate::StreamError::Internal);
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert!(lister.poll_wanted(&kio::Waiter::noop()).is_ready());
+	lister.abort(reset.clone());
+	kio::clock::sim::yield_now().await;
+	assert_eq!(listed(&mut tracks).now_or_never(), Some(format!("error: {reset}")));
+	assert!(lister.poll_unwanted(&kio::Waiter::noop()).is_ready());
 }
 
 /// A same-identity route taking the front over lists the same tracks: readers see
@@ -3357,8 +3669,8 @@ async fn announce_stats_follow_the_advertisement() {
 
 /// Ingress timeliness samples a live timed track's complete frames: their bytes by
 /// drift, one stall per pause of the publisher's broadcast however many tracks resume,
-/// and a group starting below the newest timestamp of the group before it. An untimed
-/// track is left out.
+/// and a group starting below the newest timestamp of the group before it, which the track
+/// refuses. An untimed track is left out.
 #[kio::test]
 async fn ingress_timeliness_samples_live_timed_frames() {
 	let registry = stats::Registry::new(stats::Config::new());
@@ -3411,11 +3723,7 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 		.finish()
 		.unwrap();
 	// A group starting below the newest timestamp of the group before it.
-	video
-		.append_group(Frame::new(at(1200), b"rew".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	assert!(video.append_group(Frame::new(at(1200), b"rew".as_ref())).is_err());
 	// An untimed track samples nothing.
 	let mut untimed = data
 		.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref()))
@@ -3427,13 +3735,13 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 
 	let traffic = ingress();
 	assert_eq!(traffic.drift.buckets()[0], 8 + 2);
-	assert_eq!(traffic.drift.buckets()[5], 4 + 3 + 2, "1 s to 2 s late");
-	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3 + 2 + 2);
+	assert_eq!(traffic.drift.buckets()[5], 4 + 2, "1 s to 2 s late");
+	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 2 + 2);
 	assert_eq!(traffic.stalls, 1, "one pause of the broadcast");
 	assert_eq!(traffic.timestamp_regressions, 1);
 	assert_eq!(
 		traffic.bytes,
-		3 + 5 + 4 + 5 + 3 + 2 + 2 + 4 + 4,
+		3 + 5 + 4 + 5 + 2 + 2 + 4 + 4,
 		"the untimed track still counts its bytes"
 	);
 }
@@ -4378,12 +4686,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 			.unwrap()
 			.identity
 			.clone();
-		let request = kio::Producer::new(PendingFront {
-			resolved: None,
-			epoch: 0,
-			selected,
-			refused: false,
-		});
+		let request = kio::Producer::new(PendingFront::Selected(Incarnation(selected, 0)));
 		state.fronts.insert(
 			key,
 			RemoteFront {
@@ -4394,16 +4697,19 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 		let watch = state.watch(&consumer.shared, &path);
 		(request, watch)
 	};
-	let mut front = FrontServe::new(FrontTask {
-		shared: consumer.shared.clone(),
-		broadcast,
-		path,
-		horizon: Horizon::default(),
-		pin: None,
-		watch,
-		request,
-		timers: consumer.timers.clone(),
-	});
+	let mut front = FrontServe::new(
+		FrontTask {
+			shared: consumer.shared.clone(),
+			broadcast,
+			path,
+			horizon: Horizon::default(),
+			pin: None,
+			watch,
+			request,
+			timers: consumer.timers.clone(),
+		},
+		consumer.tasks.clone(),
+	);
 	let waiter = kio::Waiter::noop();
 	assert!(kio::Task::poll(&mut front, &waiter).is_pending());
 	let Poll::Ready(Ok(first)) = consumer
@@ -5308,9 +5614,9 @@ async fn withdrawn_peer_hides_routes_through_it() {
 }
 
 /// The route layer letting go of one copy of a lite-07 claim takes every copy of the
-/// same node, identity and showing with it, a copy still at an older epoch too: a
-/// cursor sees the claim end or go offline, never a move onto another copy first.
-/// Another node's claim of the identity stays.
+/// same identity and showing with it, a copy still at an older epoch, or one another
+/// node announced again across a scoped grant, too: a cursor sees the claim end or go
+/// offline, never a move onto another copy first. A later showing's copy stays.
 #[kio::test]
 async fn retiring_a_claim_retires_every_copy() {
 	for ended in [true, false] {
@@ -5348,8 +5654,25 @@ async fn retiring_a_claim_retires_every_copy() {
 		}
 		announced.assert_next_wait();
 
+		// Two domains' adopters claim it, one showing: the route layer lets both go.
 		let near = peer.forward("room", copy(7, 1)).unwrap();
-		let _other = peer.forward("room", copy(8, 3)).unwrap();
+		let _adopted = peer.forward("room", copy(8, 3)).unwrap();
+		announced.expect_next_active("room").await;
+		announced.assert_next_wait();
+		near.retire(ended);
+		match ended {
+			true => announced.expect_next_ended("room").await,
+			false => announced.expect_next_offline("room").await,
+		}
+		announced.assert_next_wait();
+
+		// Another node's claim in a later showing stays.
+		let later = Lane {
+			lifecycle: 1,
+			..Lane::default()
+		};
+		let near = peer.forward("room", copy(7, 1)).unwrap();
+		let _other = peer.forward("room", copy(8, 3).with_lane(later)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
 		near.retire(ended);
@@ -5358,33 +5681,61 @@ async fn retiring_a_claim_retires_every_copy() {
 	}
 }
 
+/// A route that moves and moves back before its cursor is read says nothing: the update
+/// it queued would repeat what the consumer already holds. A move that stays is delivered.
+#[kio::test]
+async fn a_move_back_before_delivery_says_nothing() {
+	let producer = origin(1).produce();
+	let peer = producer.clone().with_link(Link::Peer);
+	let mut announced = producer.consume().routes();
+	let route = |cost: u64| {
+		RouteInfo::new()
+			.with_identity(identity(), 0)
+			.with_hops(hops(&[9]))
+			.with_cost(cost)
+			.with_node(Some(node_id(9)))
+	};
+	let _far = peer.forward("room", route(2)).unwrap();
+	announced.expect_next_active("room").await;
+	announced.assert_next_wait();
+
+	let near = peer.forward("room", route(1)).unwrap();
+	drop(near);
+	announced.assert_next_wait();
+
+	let _near = peer.forward("room", route(1)).unwrap();
+	let moved = announced.expect_next_active("room").await;
+	assert_eq!(moved.cost, Cost::from(1));
+	announced.assert_next_wait();
+}
+
 /// A copy whose session releases it only after the route layer showed the claim again
 /// through another session retires its own showing, not the new one, even when the new
-/// one's chain passes through the old one's last hop.
+/// one's chain passes through the old one's last hop, whichever claimant the new one is.
 #[kio::test]
 async fn a_late_retirement_spares_a_later_showing() {
-	for ended in [true, false] {
+	for (ended, claimant) in [(true, 7), (false, 7), (true, 8), (false, 8)] {
 		let producer = origin(1).produce();
 		let peer = producer.clone().with_link(Link::Peer);
 		let mut announced = producer.consume().routes();
-		let copy = |chain: &[u64], cost: u64, lifecycle: u64| {
+		let copy = |chain: &[u64], node: u64, cost: u64, lifecycle: u64| {
 			RouteInfo::new()
 				.with_identity(identity(), 0)
 				.with_hops(hops(chain))
 				.with_cost(cost)
-				.with_node(Some(node_id(7)))
+				.with_node(Some(node_id(node)))
 				.with_lane(Lane {
 					lifecycle,
 					..Lane::default()
 				})
 		};
-		let old = peer.forward("room", copy(&[7], 1, 1)).unwrap();
+		let old = peer.forward("room", copy(&[7], 7, 1, 1)).unwrap();
 		announced.expect_next_active("room").await;
 		announced.assert_next_wait();
-		let _new = peer.forward("room", copy(&[7, 9], 2, 2)).unwrap();
+		let _new = peer.forward("room", copy(&[7, 9], claimant, 2, 2)).unwrap();
 		old.retire(ended);
 		let new = announced.expect_next_active("room").await;
-		assert_eq!(new.cost, Cost::from(2), "ended: {ended}");
+		assert_eq!(new.cost, Cost::from(2), "ended: {ended}, claimant {claimant}");
 		announced.assert_next_wait();
 	}
 }
@@ -6754,6 +7105,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 		panic!("front requested its route");
 	};
 	drop(driver);
+	let request = request.0;
 	assert!(matches!(request.producer.read().resolved, Some(Err(Error::Closed))));
 }
 
@@ -6761,7 +7113,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 #[test]
 fn refusing_route_requests_wakes_after_unlocking() {
 	struct Reenter {
-		table: SendCell<kio::Shared<OriginState>>,
+		table: kio::Shared<SendCell<OriginState>>,
 		server: kio::Shared<ServeState>,
 		woken: AtomicBool,
 	}
@@ -7009,6 +7361,45 @@ async fn a_superseded_epoch_never_answers_a_fresh_request() {
 		result.unwrap(),
 		Err(Error::Stream(crate::StreamError::Unroutable))
 	));
+}
+
+/// The closed source's claim still wins for a newcomer. Only the held front has
+/// ruled it out and asked the older epoch to take over.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_between_epochs_never_admits_a_fresh_request() {
+	let producer = Config {
+		update_hold: Duration::ZERO,
+		..Config::from(origin(1))
+	}
+	.produce();
+	let consumer = producer.consume();
+	let older = producer.forward("src", epoch_claim(1, 10, 0)).unwrap();
+	let newer = producer.forward("src", epoch_claim(2, 11, 0)).unwrap();
+	let pending = consumer.request("src/a", None);
+	let source = broadcast::Info::new().produce();
+	queued(&newer).await.serve(&source);
+	let held = pending.await.unwrap();
+
+	// Join before the source leaves, but collect its answer between sources.
+	let joined = consumer.request("src/a", None);
+	source.close();
+	let fallback = queued(&older).await;
+	assert_eq!(
+		joined.await.unwrap().incarnation().unwrap(),
+		held.incarnation().unwrap()
+	);
+	let mut fresh = Box::pin(consumer.request("src/a", None));
+	assert!((&mut fresh).now_or_never().is_none(), "joined a detached front");
+	let asked = queued(&newer).await;
+	let replacement = broadcast::Info::new().produce();
+	fallback.serve(&replacement);
+	asked.reject(Error::Stream(crate::StreamError::Unroutable));
+	assert!(matches!(
+		fresh.await,
+		Err(Error::Stream(crate::StreamError::Unroutable))
+	));
+	assert!(!held.is_closed());
 }
 
 /// An older epoch's answer to a request in flight when the newer epoch won never
@@ -7560,6 +7951,38 @@ async fn the_newest_epoch_is_announced_in_place() {
 	drop(new);
 	let back = announced.expect_next_active("room/alice").await;
 	assert_eq!((back.identity, back.epoch), (Some(identity), 1));
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_resolution_matches_its_route_incarnation() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let mut routes = consumer.routes();
+	let standalone = broadcast::Info::new().produce();
+	assert_eq!(standalone.consume().incarnation(), None);
+	let mut held = Vec::new();
+	let mut tokens = std::collections::HashSet::new();
+	for (name, epoch, cost, kind) in [
+		("a", 1, 3, RouteKind::Start),
+		("a", 2, 2, RouteKind::Update),
+		("b", 2, 1, RouteKind::Restart),
+	] {
+		let options = RouteOptions::default()
+			.with_identity(name.parse().unwrap(), epoch)
+			.with_cost(cost);
+		let route = producer.route("live", options).unwrap();
+		let event = routes.expect_next().await;
+		assert_eq!(event.kind, kind);
+		let token = event.announce.route.incarnation();
+		assert!(tokens.insert(token.clone()));
+		let resolved = consumer.request("live", None).await.unwrap();
+		assert_eq!(resolved.incarnation(), Some(token.clone()));
+		held.push((route, resolved, token));
+	}
+	for (_, resolved, token) in held {
+		assert_eq!(resolved.clone().incarnation(), Some(token));
+	}
 }
 
 /// A peer naming one publisher identity is never handed another.
@@ -9996,7 +10419,7 @@ async fn stalled_publisher_open_group_is_reclaimed() {
 	// is simulated, so the wait costs nothing.
 	let reclaimed = kio::clock::timeout(Duration::from_secs(60), reading.read_frame()).await;
 	assert!(
-		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Old)))),
+		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Evicted)))),
 		"the sweep must reclaim an idle open group and surface the gap, got {reclaimed:?}"
 	);
 }
@@ -10053,11 +10476,13 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		priority: Priority::new(0),
 		via: Hop::UNKNOWN,
 		peer_node: None,
+		#[cfg(feature = "_relay")]
+		registration: None,
 		local: false,
 		link: Link::Peer,
 		marked: false,
 		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
-			relay: u64::from(seed[3] % 2),
+			relay: crate::NodeId::new(1 + u64::from(seed[3] % 2)).unwrap(),
 			marked: false,
 		}),
 		lane: Lane {
@@ -10131,8 +10556,14 @@ proptest::proptest! {
 			// The indexes hold exactly what the routes do.
 			let live = entries.iter().filter(|entry| entry.live()).count();
 			proptest::prop_assert_eq!(entries.ranked.len(), live);
-			let identified: usize = entries.identities.values().map(BTreeSet::len).sum();
+			let identified: usize = entries.identities.values().map(|identified| identified.ids.len()).sum();
 			proptest::prop_assert_eq!(identified, entries.iter().count());
+			for (identity, identified) in &entries.identities {
+				let newest = entries.of(identity).map(|entry| entry.epoch).max();
+				proptest::prop_assert_eq!(Some(identified.newest), newest);
+				let at_newest = entries.of(identity).filter(|entry| Some(entry.epoch) == newest).count();
+				proptest::prop_assert_eq!(identified.at_newest, at_newest);
+			}
 			let legacy_peer = entries
 				.iter()
 				.filter(|entry| entry.node.is_none() && entry.link != Link::Local && entry.link != Link::Upstream)
@@ -10181,7 +10612,7 @@ proptest::proptest! {
 				_ => Link::Upstream,
 			};
 			let node = seed[2].is_multiple_of(2).then_some(crate::route::NodeName {
-				relay: u64::from(seed[2] / 2 % 3) + 10,
+				relay: crate::NodeId::new(u64::from(seed[2] / 2 % 3) + 10).unwrap(),
 				marked: seed[1].is_multiple_of(2),
 			});
 			let mut chain = Vec::new();
@@ -10192,7 +10623,7 @@ proptest::proptest! {
 				chain.push(Hop::new(u64::from(seed[4] % 3) + 1 + u64::from(k)).unwrap());
 			}
 			if let Some(n) = node {
-				chain.push(Hop::new(n.relay).unwrap());
+				chain.push(Hop::from(n.relay));
 			}
 			let mut hops = Hops::new();
 			for hop in chain {
@@ -10221,6 +10652,8 @@ proptest::proptest! {
 				priority: Priority::new((seed[6] % 5) as i8 - 2),
 				via: Hop::UNKNOWN,
 				peer_node: None,
+				#[cfg(feature = "_relay")]
+				registration: None,
 				local: link == Link::Local,
 				link,
 				marked: (seed[6] / 5).is_multiple_of(2),
@@ -10628,12 +11061,12 @@ async fn own_cursor_dominance_counts_only_the_exported_way() {
 	));
 }
 
-/// Only the closest claimant's exported way dominates a peer-learned lite-06 transit route:
-/// a scoped upstream is told only that claimant's claim (`Router::stands`), so another
-/// claimant's unmarked way never reaches it, and suppressing the minted claim would hide
-/// the path from it.
+/// Every claimant's unmarked exported way dominates a peer-learned lite-06 transit route:
+/// a scoped upstream is told the closest claim it may be told (`Router::stands`), so a
+/// non-closest claimant's unmarked way reaches it while the closest is marked. A way
+/// whose chain an upstream could not take once stamped twice never does.
 #[kio::test]
-async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes() {
+async fn own_cursor_dominance_counts_every_claimants_unmarked_way_for_peer_routes() {
 	let producer = origin(99).produce();
 	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
 	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
@@ -10652,32 +11085,30 @@ async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes()
 	own.expect_next_active("room").await;
 
 	let claim = Identity::random();
-	let way = |relay: u64, primary: bool, exported: bool, marked: bool, cost: u64| {
+	let way = |relay: u64, primary: bool, exported: bool, marked: bool, chain: &[u64]| {
 		RouteInfo::new()
 			.with_identity(claim.clone(), 0)
 			.with_node(Some(node_id(relay)))
+			.with_hops(hops(chain))
 			.with_lane(Lane {
 				primary,
 				exported,
 				..Lane::default()
 			})
 			.with_marked(marked)
-			.with_cost(cost)
+			.with_cost(2)
 	};
+	let long: Vec<u64> = (100..100 + crate::route::MAX_HOPS as u64 - 2).collect();
 	// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
-	// too, with an unmarked standby behind it.
-	let closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
-	let best = lite07.announce("room", way(3, false, true, true, 2)).unwrap();
-	let _standby = lite07.announce("room", way(3, false, false, false, 3)).unwrap();
+	// too, with an unmarked standby behind it; relay 4's is unmarked, but too long to export.
+	let _closest = lite07.announce("room", way(2, true, true, true, &[2])).unwrap();
+	let best = lite07.announce("room", way(3, false, true, true, &[3])).unwrap();
+	let _standby = lite07.announce("room", way(3, false, false, false, &[3])).unwrap();
+	let _long = lite07.announce("room", way(4, false, true, false, &long)).unwrap();
 	own.assert_next_wait();
 
-	// Relay 3's exported way loses its mark, but a scoped upstream still hears only relay
-	// 2's claim, so the minted claim stays.
-	best.update(way(3, false, true, false, 2)).unwrap();
-	own.assert_next_wait();
-
-	// Relay 2's way loses its mark, so the upstream hears the closest claim.
-	closest.update(way(2, true, true, false, 1)).unwrap();
+	// Relay 3's exported way loses its mark, so a scoped upstream hears relay 3's claim.
+	best.update(way(3, false, true, false, &[3])).unwrap();
 	assert!(matches!(
 		own.expect_next().await,
 		RouteEvent {
@@ -10762,7 +11193,7 @@ async fn own_claims_preserves_explicit_end_when_minted_publisher_has_backup() {
 				local: false,
 				view_local: false,
 				role: Role::Routing(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}),
 			},
@@ -10856,7 +11287,7 @@ async fn rooted_own_cursor_receives_covering_claims() {
 			RouteInfo::new()
 				.with_identity("real-room".parse().unwrap(), 0)
 				.with_node(Some(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}))
 				.with_cost(1),
@@ -10903,7 +11334,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 				RouteInfo::new()
 					.with_identity(format!("marked-{i}").parse().unwrap(), 0)
 					.with_node(Some(crate::route::NodeName {
-						relay: 2 + i,
+						relay: crate::NodeId::new(2 + i).unwrap(),
 						marked: true,
 					}))
 					.with_marked(true)
@@ -10925,7 +11356,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 					.with_identity(crate::identity::minted(), 0)
 					.with_hops(hops(&[99, 200 + i]))
 					.with_node(Some(crate::route::NodeName {
-						relay: 200 + i,
+						relay: crate::NodeId::new(200 + i).unwrap(),
 						marked: false,
 					}))
 					.with_cost(10 + i),
@@ -10971,6 +11402,37 @@ fn scanned_best_at_root(
 		.map(|entry| entry.id)
 }
 
+/// One higher epoch filed last supersedes every cheaper copy, including a whole root front.
+/// More stale copies must not make us check the winner's visibility once per copy.
+#[test]
+fn root_superseded_copies() {
+	let prefix = Path::from_static("room");
+	let root = Path::from_static("room/job");
+	let checks = |copies: u64, registered: bool| {
+		let mut table = RouteTable::default();
+		for id in 0..=copies {
+			let epoch = u8::from(id == copies);
+			table.insert(ranked_entry(&prefix, id, [0, epoch, 1 + epoch, 0, 0, 0, 1, 1]));
+		}
+		if registered {
+			table.add_root(&root);
+		}
+		let checks = std::cell::Cell::new(0);
+		let winner = table.best_at_root(&root, false, |_, entry| {
+			if entry.epoch == 1 {
+				checks.set(checks.get() + 1);
+			}
+			entry.live()
+		});
+		assert_eq!(winner.map(|entry| entry.id), Some(copies));
+		checks.get()
+	};
+	for registered in [false, true] {
+		let front = Rooted::DEPTH as u64;
+		assert_eq!(checks(front * 2, registered), checks(front * 4, registered));
+	}
+}
+
 /// A route for [`rooted_ranking_matches_a_full_scan`]: [`ranked_entry`] at one of the prefixes
 /// covering `a/b` (or beneath it), some serving, some lite-06 transit or local, some excluding
 /// the root.
@@ -10998,38 +11460,82 @@ fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
 }
 
 proptest::proptest! {
-	/// What a cursor presents at its own root, walking the root's ranking index, matches a scan
-	/// of every route covering the root, with claims stacked at the root and above it, shown
-	/// above where they are filed, superseded across filings, and standing by across them.
+	/// What a cursor presents at its own root, walking the front of the root's ranking, matches
+	/// a scan of every route covering the root, with claims stacked at the root and above it,
+	/// shown above where they are filed, superseded across filings, and standing by across them.
+	/// More routes are stacked above than a front holds, so departures drain it and cursors that
+	/// see few of them rank past it; a root no cursor registered scans.
 	#[test]
 	fn rooted_ranking_matches_a_full_scan(
-		seeds in proptest::collection::vec((proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 1..32),
-		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 0..24),
-		hide in 0u64..4,
+		seeds in proptest::collection::vec((proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 1..64),
+		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 0..64),
+		hide in 0u64..5,
+		early in proptest::prelude::any::<bool>(),
 	) {
-		let root = Path::from_static("a/b");
+		// Nested, so a route filed at the shallower root ranks at the deeper one.
+		let roots = [Path::from_static("a/b"), Path::from_static("a/b/c")];
 		let mut table = RouteTable::default();
+		// A root registered before the routes arrive ranks each as it does; one registered after
+		// ranks them all at once.
+		if early {
+			roots.iter().for_each(|root| table.add_root(root));
+		}
 		let mut next = 0;
 		for (seed, place) in seeds {
 			table.insert(rooted_entry(next, seed, place));
 			next += 1;
 		}
+		if !early {
+			roots.iter().for_each(|root| table.add_root(root));
+		}
+		let unregistered = Path::from_static("a");
 		let check = |table: &RouteTable| {
-			for own in [false, true] {
-				let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide) && (!own || entry.node.is_none());
-				let indexed = table.best_at_root(&root, own, |entries, entry| {
-					visible(entry) && entry.authorizes(&root) && !(own && entries.has_legacy_transit() && entries.dominated(entry))
+			for (root, own) in roots.iter().chain([&unregistered]).flat_map(|root| [(root, false), (root, true)]) {
+				// Hiding most routes leaves the front without a visible winner.
+				let shown = |entry: &RouteEntry| match hide {
+					0 => true,
+					4 => entry.id.is_multiple_of(4),
+					hide => entry.id % 4 != hide,
+				};
+				let visible = |entry: &RouteEntry| entry.live() && shown(entry) && (!own || entry.node.is_none());
+				let indexed = table.best_at_root(root, own, |entries, entry| {
+					visible(entry) && entry.authorizes(root) && !(own && entries.has_legacy_transit() && entries.dominated(entry))
 				});
-				proptest::prop_assert_eq!(indexed.map(|entry| entry.id), scanned_best_at_root(table, &root, own, visible));
+				proptest::prop_assert_eq!(indexed.map(|entry| entry.id), scanned_best_at_root(table, root, own, visible));
+			}
+			for root in &roots {
+				// The root's front is the best of the live routes above it, bounded, never empty
+				// while routes are left out, and counts the rest.
+				let rooted = table.root.find(root.parts()).and_then(|node| node.rooted.as_ref());
+				let rooted = rooted.expect("registered");
+				let mut live: Vec<_> = (table.ancestors(root).enumerate())
+					.flat_map(|(depth, entries)| entries.iter().map(move |entry| (depth, entry)))
+					.filter(|(_, entry)| entry.live())
+					.map(|(depth, entry)| (Rooted::key(root, entry), depth))
+					.collect();
+				live.sort();
+				proptest::prop_assert!(rooted.ranked.len() <= Rooted::DEPTH);
+				proptest::prop_assert!(!rooted.drained());
+				proptest::prop_assert_eq!(rooted.ranked.len() + rooted.unranked, live.len());
+				proptest::prop_assert!(rooted.ranked.iter().eq(&live[..rooted.ranked.len()]));
 			}
 			Ok(())
 		};
 		check(&table)?;
 		for (pick, seed, place) in edits {
-			let routes: Vec<(Path, u64)> = table.entries().map(|entry| (entry.prefix.clone(), entry.id)).collect();
+			let mut routes: Vec<(Path, u64)> = table.entries().map(|entry| (entry.prefix.clone(), entry.id)).collect();
+			let mut pick = pick;
+			// Take or change a root's leader, so departures drain its front.
+			if pick % 4 == 3 {
+				let root = &roots[usize::from(pick / 4 % 2)];
+				let front = table.root.find(root.parts()).and_then(|node| node.rooted.as_ref());
+				let leader = front.and_then(|rooted| rooted.ranked.first()).map(|((_, _, (_, _, Reverse(id))), _)| *id);
+				routes.retain(|(_, id)| Some(*id) == leader);
+				pick = if seed[0] % 2 == 0 { 0 } else { 1 };
+			}
 			match (pick % 4, routes.get(usize::from(pick) % routes.len().max(1))) {
 				(0, Some((prefix, id))) => {
-					table.node_mut(prefix).expect("the route's node").remove(*id);
+					table.remove(prefix, *id);
 				}
 				(1, Some((prefix, id))) => {
 					let prefix = prefix.clone();
@@ -11047,4 +11553,600 @@ proptest::proptest! {
 			check(&table)?;
 		}
 	}
+}
+
+impl RouteTable {
+	/// [`Self::best_route`] as a scan of every claim covering `path`, the reference the indexed
+	/// ranking must agree with.
+	fn best_route_scan(
+		&self,
+		path: &Path,
+		horizon: Horizon,
+		excluded: &HashSet<u64>,
+		only: impl Fn(&RouteEntry) -> bool,
+	) -> Option<&RouteEntry> {
+		let (above, at) = self.split(path);
+		let candidates = (above.iter().copied().chain(at).enumerate())
+			.flat_map(|(depth, node)| {
+				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+			})
+			.filter(|(_, entry)| entry.live())
+			.filter(|(_, entry)| entry.authorizes(path))
+			.filter(|(_, entry)| horizon.admits(entry))
+			.filter(|(_, entry)| !excluded.contains(&entry.id))
+			.filter(|(_, entry)| only(entry));
+		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
+		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
+		let epochs = Epochs::of(tier.clone());
+		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
+			.min_by_key(|entry| route_order(path, entry))
+	}
+}
+
+/// A request resolves through the per-prefix ranking to what a scan of every claim covering
+/// its path picks, over seeded tables of stacked, nested, superseded, standby, unavailable,
+/// draining, and broadcast routes, through every horizon a node filter makes. Each identity's
+/// lite-07 ways claim one prefix, as the ways of a showing do, wherever each is filed.
+#[test]
+fn a_request_resolves_as_a_scan_of_every_claim_would() {
+	const PATHS: [&str; 4] = ["", "src", "src/a", "src/a/b"];
+	let mut seed: u64 = 0xbe57_9a7e;
+	let mut next = move |below: u64| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed % below
+	};
+	let identities: Vec<crate::Identity> = (0..3).map(|i| format!("id{i}").parse().unwrap()).collect();
+	let hop = |id: u64| Hop::from(NonZeroU64::new(id).unwrap());
+	// The sessions routes are announced through, and the peers a split horizon may exclude.
+	let vias = [Hop::UNKNOWN, hop(10), hop(20)];
+	let peers = [Hop::UNKNOWN, hop(10), hop(11), hop(20), hop(99)];
+	for run in 0..1024 {
+		let producer = Config {
+			update_hold: Duration::ZERO,
+			..Config::from(origin(1))
+		}
+		.produce();
+		let mut held = Vec::new();
+		let mut broadcasts = Vec::new();
+		let claimed: Vec<u64> = identities.iter().map(|_| next(PATHS.len() as u64)).collect();
+		for _ in 0..1 + next(12) {
+			let which = next(3) as usize;
+			let identity = identities[which].clone();
+			let above = next(PATHS.len() as u64 - claimed[which]);
+			let mut at = next(PATHS.len() as u64) as usize;
+			if next(6) == 0 {
+				let options = RouteOptions::default().with_identity(identity, next(3));
+				if let Ok(route) = producer.route(PATHS[at], options) {
+					broadcasts.push(route);
+				}
+				continue;
+			}
+			let relay = 10 + next(3);
+			let lane = Lane {
+				above: above as u8,
+				primary: next(2) == 0,
+				exported: next(2) == 0,
+				lifecycle: next(2),
+				priority: None,
+			};
+			let mut route = RouteInfo::new()
+				.with_identity(identity, next(3))
+				.with_hops(hops(&[relay]))
+				.with_cost(next(3))
+				.with_available(next(4) != 0)
+				.with_draining(next(4) == 0)
+				.with_via(vias[next(vias.len() as u64) as usize]);
+			route = match next(3) {
+				0 => route,
+				_ => {
+					at = (claimed[which] + above) as usize;
+					route.with_node(Some(node_id(relay))).with_lane(lane)
+				}
+			};
+			let handle = producer
+				.clone()
+				.with_link([Link::Peer, Link::Local, Link::Upstream][next(3) as usize]);
+			if let Ok(forwarded) = handle.forward(PATHS[at], route) {
+				held.push(forwarded);
+			}
+		}
+		let table = producer.shared.read();
+		for path in PATHS {
+			let path = Path::new(path).unwrap();
+			for node in [
+				NodeFilter::Any,
+				NodeFilter::Own,
+				NodeFilter::Route { node: node_id(10) },
+			] {
+				let horizon = Horizon {
+					node,
+					..Horizon::default()
+				};
+				for only in [None, Some(&identities[0])] {
+					let filter = |entry: &RouteEntry| only.is_none_or(|identity| entry.identity == *identity);
+					let indexed = table
+						.routes
+						.best_route(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
+					let scanned = table
+						.routes
+						.best_route_scan(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
+					assert_eq!(indexed, scanned, "run {run}, {path:?} through {node:?}, only {only:?}");
+				}
+				// A request pinned to an identity, or a front sticking to it, reads its routes alone.
+				for identity in &identities {
+					let indexed = (table.routes)
+						.best_of(&path, horizon, &HashSet::new(), identity)
+						.map(|entry| entry.id);
+					let scanned = (table.routes)
+						.best_route_scan(&path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
+						.map(|entry| entry.id);
+					assert_eq!(
+						indexed, scanned,
+						"run {run}, {path:?} through {node:?}, pinned to {identity:?}"
+					);
+				}
+			}
+			// A split horizon excludes a peer only where some route covering the path passes
+			// through it or came from it.
+			for peer in peers {
+				let horizon = Horizon {
+					exclude: Some(peer),
+					..Horizon::default()
+				};
+				let hides = (table.routes.covering(&path)).any(|entry| !entry.visible_to(Some(peer)));
+				let excluded = horizon.effective(&table.routes, &path).exclude;
+				assert_eq!(
+					excluded,
+					hides.then_some(peer),
+					"run {run}, {path:?} excluding {peer:?}"
+				);
+			}
+		}
+		drop(table);
+		drop((held, broadcasts));
+	}
+}
+
+/// A fetched group with no subscription on its track resets `Unroutable` after the table moved
+/// while the same route still wins: that move is the news it waits for, so it asks the route
+/// again at once, and one reset before a move asks once the table moves. Its track has no
+/// subscription whose own loss would re-splice the copy.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetched_group_lost_after_the_table_moved_asks_its_route_again() {
+	for after in [true, false] {
+		let producer = origin(1).produce();
+		let server = producer
+			.forward(
+				"room",
+				RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10])),
+			)
+			.unwrap();
+		let pending = producer.consume().request("room/alice", None);
+		let upstream = broadcast::Info::new().produce();
+		let old = upstream.create_track("video", crate::track::Info::timed()).unwrap();
+		let fills = old.requests();
+		queued(&server).await.serve(&upstream);
+		let resolved = pending.await.expect("resolves");
+		let video = resolved.track("video").unwrap();
+		let mut open = old.append_next().unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"a".as_ref())).unwrap();
+		let mut fetched = video.fetch_group(0, None).await.unwrap();
+		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
+
+		// A worse route for the path: the table moves, and the same route still wins.
+		let mut worse = None;
+		let mut move_table = || {
+			worse = Some(
+				producer
+					.forward(
+						"room",
+						RouteInfo::new()
+							.with_identity(identity(), 0)
+							.with_hops(hops(&[10]))
+							.with_cost(5),
+					)
+					.unwrap(),
+			);
+		};
+		if after {
+			move_table();
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+		}
+		open.handle()
+			.abort(Error::Stream(crate::StreamError::Unroutable))
+			.unwrap();
+		// A pending read drives the group's recovery, polled again as its waker fires.
+		let mut read = std::pin::pin!(fetched.read_frame());
+		assert!((&mut read).now_or_never().is_none());
+		if !after {
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			assert!((&mut read).now_or_never().is_none(), "no news since the ask");
+			assert!(fills.requested_fill_group().now_or_never().is_none(), "nothing asked");
+			move_table();
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			assert!((&mut read).now_or_never().is_none());
+		}
+		let request = kio::clock::timeout(Duration::from_secs(1), fills.requested_fill_group())
+			.await
+			.unwrap_or_else(|_| panic!("after={after}: the fetch asked its route again"))
+			.expect("request");
+		assert_eq!((request.key(), request.frame_start()), (0, 1));
+		// The table moves again while that ask is in flight, which then withdraws too: the
+		// move came after the ask, so it asks once more.
+		let _worst = producer
+			.forward(
+				"room",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(6),
+			)
+			.unwrap();
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		let request = fills
+			.requested_fill_group()
+			.now_or_never()
+			.unwrap_or_else(|| panic!("after={after}: asked again on news during the ask"))
+			.expect("request");
+		let mut rest = request.accept(None).unwrap().expect("a fresh group");
+		rest.write_frame(Frame::new(rest.key_time(), b"b".as_ref())).unwrap();
+		rest.finish().unwrap();
+		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"b");
+		drop((worse, server));
+	}
+}
+
+/// A fetch its route refuses as `Unroutable` after the table moved while the same route still
+/// wins asks that route again at once, as a fetched group it withdrew does; its track has no
+/// subscription whose loss would re-splice the copy.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
+	let producer = origin(1).produce();
+	let server = producer
+		.forward(
+			"room",
+			RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10])),
+		)
+		.unwrap();
+	let pending = producer.consume().request("room/alice", None);
+	let upstream = broadcast::Info::new().produce();
+	let old = upstream.create_track("video", crate::track::Info::timed()).unwrap();
+	let fills = old.requests();
+	queued(&server).await.serve(&upstream);
+	let resolved = pending.await.expect("resolves");
+	let mut fetching = std::pin::pin!(resolved.track("video").unwrap().fetch_group(0, None));
+	for _ in 0..10 {
+		assert!((&mut fetching).now_or_never().is_none());
+		kio::clock::sim::yield_now().await;
+	}
+	let first = fills
+		.requested_fill_group()
+		.now_or_never()
+		.expect("the fetch asked the route")
+		.expect("request");
+
+	// A worse route for the path: the table moves, and the same route still wins.
+	let _worse = producer
+		.forward(
+			"room",
+			RouteInfo::new()
+				.with_identity(identity(), 0)
+				.with_hops(hops(&[10]))
+				.with_cost(5),
+		)
+		.unwrap();
+	for _ in 0..10 {
+		kio::clock::sim::yield_now().await;
+	}
+	first.reject(Error::Stream(crate::StreamError::Unroutable));
+	for _ in 0..10 {
+		kio::clock::sim::yield_now().await;
+	}
+	assert!((&mut fetching).now_or_never().is_none());
+	let again = fills
+		.requested_fill_group()
+		.now_or_never()
+		.expect("the fetch asked its route again")
+		.expect("request");
+	let mut group = again.accept(None).unwrap().expect("a fresh group");
+	group.write_frame(Frame::new(group.key_time(), b"a".as_ref())).unwrap();
+	group.finish().unwrap();
+	let mut fetched = fetching.await.unwrap();
+	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
+}
+
+#[cfg(feature = "async")]
+#[kio::test]
+async fn unlisted_selections_keep_their_identity_source_and_bill() {
+	let producer = origin(1).produce();
+	let source = Path::from_static("tenant/camera");
+	let alias = Path::from_static("tenant/replay");
+	let path = Path::from_static("replay");
+	let first = broadcast::Info::new().produce();
+	let second = broadcast::Info::new().produce();
+	let _track = first.create_track("video", track::Info::timed()).unwrap();
+	let original = Unlisted::new(source.clone(), &first);
+	let current = Arc::new(std::sync::Mutex::new(original.clone()));
+	let index = current.clone();
+	let handler = move |miss: Request<UnlistedClaim>| {
+		assert_eq!(miss.path().as_str(), "tenant/replay");
+		let entry = index.lock().unwrap();
+		assert!(miss.requester().permits(&entry.source));
+		assert!(!miss.requester().permits(&Path::from_static("other/camera")));
+		miss.serve_unlisted(entry.clone());
+	};
+	let stats = stats::Registry::new(stats::Config::new().with_tracks(true));
+	let session = stats
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()));
+	let consumer = producer
+		.scope("tenant", &Prefixes::all())
+		.unwrap()
+		.consume()
+		.with_stats(session.clone())
+		.with_unlisted(handler);
+	let auth = crate::auth::Link::new(true);
+	let mut grant = crate::auth::Grant::default();
+	grant.subscribe = scopes(&["camera"]);
+	auth.handle().authorize(&crate::auth::Grant::default());
+	let mut old = consumer.request_gate(&auth, &path, Some(original.identity()));
+	// A request token can provide the first source grant after dispatch.
+	auth.handle().authorize(&grant);
+	let waiter = &kio::Waiter::noop();
+	assert!(matches!(old.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(old.auth.poll_denied(&kio::Waiter::noop()).is_pending());
+	let held = old.selected().unwrap();
+	assert_eq!(held.info().path, path);
+	let _sub = held.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(session.track(&alias, "video").unwrap().egress.subscriptions, 1);
+	assert!(session.track(&source, "video").is_none());
+	*current.lock().unwrap() = Unlisted::new(source, &second);
+	let mut same = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(same.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_eq!(same.selected().unwrap().info().identity, held.info().identity);
+	let another = crate::auth::Link::new(true);
+	another.handle().authorize(&grant);
+	let mut fresh = consumer.request_gate(&another, &path, None);
+	assert!(matches!(fresh.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_ne!(fresh.selected().unwrap().info().identity, held.info().identity);
+	assert_eq!(held.info().identity.as_ref(), Some(original.identity()));
+	let mut stale = consumer.request_gate(&another, &path, Some(original.identity()));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	auth.handle().authorize(&crate::auth::Grant::default());
+	assert!(old.auth.poll_denied(waiter).is_ready());
+	assert!(fresh.auth.poll_denied(waiter).is_pending());
+	let mut narrowed = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(narrowed.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(narrowed.auth.poll_denied(waiter).is_ready());
+
+	auth.handle().authorize(&grant);
+	let _explicit = producer.route(alias, RouteOptions::default()).unwrap();
+	let explicit = consumer.request_gate(&auth, &path, None);
+	assert!(!explicit.pending());
+	assert!(!explicit.auth.allows());
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_waiters_share_one_claim_until_cancelled_or_closed() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let request = || consumer.request_gate(&auth, &path, None);
+	let waiter = &kio::Waiter::noop();
+	let mut first = request();
+	let mut second = request();
+	assert!(first.poll_select(waiter).is_pending());
+	assert!(second.poll_select(waiter).is_pending());
+	let take = || claim.lock().unwrap().take().unwrap();
+	let pending = take();
+	drop(first);
+	assert!(pending.poll_unwanted(waiter).is_pending());
+	drop(second);
+	assert!(pending.poll_unwanted(waiter).is_ready());
+
+	let mut active = request();
+	assert!(active.poll_select(waiter).is_pending());
+	let a = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &a));
+	assert!(matches!(active.poll_select(waiter), Poll::Ready(Ok(()))));
+	// Dispatch precedes token verification. A broadcast closed during
+	// verification must not be selected when that request is admitted.
+	let mut replacement = request();
+	a.close();
+	assert!(replacement.poll_select(waiter).is_pending());
+	drop(active);
+	let b = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &b));
+	assert!(matches!(replacement.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut joined = request();
+	assert!(matches!(joined.poll_select(waiter), Poll::Ready(Ok(()))));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let pin = Identity::random();
+	let waiter = &kio::Waiter::noop();
+	let take = || claim.lock().unwrap().take().unwrap();
+	let mut pinned = consumer.request_gate(&auth, &path, Some(&pin));
+	let mut current = consumer.request_gate(&auth, &path, None);
+	assert!(pinned.poll_select(waiter).is_pending());
+	assert!(current.poll_select(waiter).is_pending());
+	let old = take();
+	assert_eq!(old.requester().identity(), Some(&pin));
+	drop(old);
+	assert!(current.poll_select(waiter).is_pending());
+	assert!(matches!(pinned.poll_select(waiter), Poll::Ready(Err(_))));
+	let fresh = take();
+	assert!(fresh.requester().identity().is_none());
+	let broadcast = broadcast::Info::new().produce();
+	fresh.serve_unlisted(Unlisted::new(path.clone(), &broadcast));
+	assert!(matches!(current.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut stale = consumer.request_gate(&auth, &path, Some(&pin));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	assert!(claim.lock().unwrap().is_none());
+}
+
+/// A demotion replaces the silent identity with the one proven live at its path for unpinned
+/// requests and every announce cursor but those feeding this node's own claims, which the route
+/// layer forwards unchanged; a request pinned to the identity still resolves it. It holds only
+/// while the identity proven live has an available route there, and lifts once either leaves the
+/// path.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_demotion_replaces_the_silent_identity() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (silent, live): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(silent.clone(), 0))).unwrap();
+	let b = (producer.forward("live", RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))).unwrap();
+	let mut any = producer.consume().routes();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let mut lookup = producer.consume().path_routes("live").unwrap();
+	for cursor in [&mut any, &mut own] {
+		assert_eq!(cursor.expect_next_active("live").await.identity(), &silent);
+	}
+	let started = lookup.next().await.unwrap();
+	assert_eq!(
+		(started.kind, started.announce.route.identity),
+		(RouteKind::Start, Some(silent.clone()))
+	);
+	let winner = |node: NodeFilter| {
+		let table = producer.shared.read();
+		let horizon = Horizon {
+			node,
+			..Horizon::default()
+		};
+		(table.best_route(&path, horizon, &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+
+	producer.shared.lock().demote(&path, silent.clone(), live.clone());
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+	assert_eq!(
+		winner(NodeFilter::Own),
+		Some(silent.clone()),
+		"own claims rank as before"
+	);
+	assert!(
+		(producer.shared.read().routes)
+			.best_of(&path, Horizon::default(), &HashSet::new(), &silent)
+			.is_some(),
+		"a pin still resolves the silent identity"
+	);
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &live);
+	let restarted = lookup.next().await.unwrap();
+	assert_eq!(
+		(restarted.kind, restarted.announce.route.identity),
+		(RouteKind::Restart, Some(live.clone()))
+	);
+	own.assert_next_wait();
+
+	// The live identity's route going unavailable leaves nothing better: the silent one serves.
+	b.update(
+		RouteInfo::new()
+			.with_identity(live.clone(), 0)
+			.with_cost(5)
+			.with_available(false),
+	)
+	.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	b.update(RouteInfo::new().with_identity(live.clone(), 0).with_cost(5))
+		.unwrap();
+	assert_eq!(winner(NodeFilter::Any), Some(live.clone()));
+
+	// The live identity leaving lifts the demotion for good.
+	drop(b);
+	assert_eq!(winner(NodeFilter::Any), Some(silent.clone()));
+	assert!(producer.shared.read().routes.demoted.is_empty());
+}
+
+/// A chain of verdicts, `A` for `B` and `B` for `C`, holds `C` while `B` cannot reach the path:
+/// each applies through the furthest replacement down the chain in reach. `B` returning changes
+/// nothing, and `B` leaving collapses the chain to `A` for `C`.
+#[cfg(feature = "async")]
+#[kio::test]
+async fn a_chain_of_verdicts_holds_past_an_unreachable_replacement() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let [a, b, c]: [Identity; 3] = ["a", "b", "c"].map(|id| id.parse().unwrap());
+	let _a = (producer.forward("live", RouteInfo::new().with_identity(a.clone(), 0))).unwrap();
+	let route = |available| (RouteInfo::new().with_identity(b.clone(), 0).with_cost(5)).with_available(available);
+	let routed = producer.forward("live", route(true)).unwrap();
+	let _c = (producer.forward("live", RouteInfo::new().with_identity(c.clone(), 0).with_cost(9))).unwrap();
+	let mut any = producer.consume().routes();
+	assert_eq!(any.expect_next_active("live").await.identity(), &a);
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	producer.shared.lock().demote(&path, b.clone(), c.clone());
+	assert_eq!(winner(), Some(c.clone()));
+	assert_eq!(any.expect_next_restarted("live").await.identity(), &c);
+
+	routed.update(route(false)).unwrap();
+	assert_eq!(winner(), Some(c.clone()), "B out of reach keeps C");
+	routed.update(route(true)).unwrap();
+	assert_eq!(winner(), Some(c.clone()));
+	drop(routed);
+	assert_eq!(winner(), Some(c.clone()), "B leaving keeps C");
+	any.assert_next_wait();
+}
+
+/// A demotion of an identity proven live in turn lifts it: the two swap.
+#[kio::test]
+async fn a_demotion_for_a_demoted_identity_lifts_it() {
+	let producer = origin(1).produce();
+	let path = Path::new("live").unwrap();
+	let (a, b): (Identity, Identity) = ("a".parse().unwrap(), "b".parse().unwrap());
+	let _a = producer
+		.forward("live", RouteInfo::new().with_identity(a.clone(), 0))
+		.unwrap();
+	let _b = (producer.forward("live", RouteInfo::new().with_identity(b.clone(), 0).with_cost(5))).unwrap();
+	let winner = || {
+		let table = producer.shared.read();
+		(table.best_route(&path, Horizon::default(), &HashSet::new(), |_| true)).map(|entry| entry.identity.clone())
+	};
+	producer.shared.lock().demote(&path, a.clone(), b.clone());
+	assert_eq!(winner(), Some(b.clone()));
+	producer.shared.lock().demote(&path, b.clone(), a.clone());
+	assert_eq!(winner(), Some(a.clone()));
+	assert_eq!(producer.shared.read().routes.demoted[&path].len(), 1);
 }

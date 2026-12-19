@@ -331,11 +331,11 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill, failing with the track's cause once it is aborted, and
-// as cancelled or (nil, nil), whichever comes first, once its broadcast closes. It returns
-// (nil, nil) once the track ends: when its producer closes unfinished, or for a finished track,
-// which its broadcast keeps for late readers, when the broadcast closes. This handler doesn't
-// keep the track open, so a fill loop ends with it. Cancel it to stop serving sooner.
+// RequestedFill waits for the next fill. It returns (nil, nil) when the broadcast closes, or
+// when a reader still on the track renews it, whose next producer's own handler serves it,
+// the track's error on abort, and ErrCancelled on explicit Cancel. The handler doesn't keep
+// the track live: once the track closes, finished or not, it goes on serving the groups
+// below where the track ended until then.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {
@@ -344,7 +344,8 @@ func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	return &Fill{inner: *inner}, nil
 }
 
-// All ranges over fills until the track ends, a call errors, or the loop breaks.
+// All ranges over fills until RequestedFill returns (nil, nil), a call errors, or the loop
+// breaks.
 func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
 }
@@ -401,6 +402,20 @@ type Fill struct {
 // Start is the first group to fill, and the frame within it to start from.
 func (f *Fill) Start() Position {
 	return f.inner.Start()
+}
+
+// Floor is the oldest group the first group may start at: Start's group, unless
+// that is a reader's time start no cached group places. Then the first group is
+// the one containing the time, the newest starting at or before it, from the
+// floor up. A handler with an index may Accept that group, or drop the start's
+// key when none from the floor does; one knowing groups only by key serves the
+// start as any other. A drop starts the reader at the group just below the
+// floor, at its end once that group ended whole at or before the time, or past
+// the time when the floor is 0. Readers still want the start's key, not the
+// group answering it, so watch IsWanted and Unwanted on the start's key while
+// serving that group.
+func (f *Fill) Floor() uint64 {
+	return f.inner.Floor()
 }
 
 // End is the exclusive end group.

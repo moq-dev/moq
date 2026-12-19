@@ -632,6 +632,30 @@ impl TestEndpoint {
 		}
 	}
 
+	/// [`Self::receive_only`], then let the endpoint answer what the connections ask of it, such
+	/// as connection IDs, still without letting them transmit
+	pub(super) fn receive_without_sending(&mut self, now: Instant, remote: SocketAddr) {
+		self.receive_only(now, remote);
+		loop {
+			let mut events = Vec::new();
+			for (&ch, conn) in self.connections.iter_mut() {
+				while let Some(event) = conn.poll_endpoint_events() {
+					events.push((ch, event));
+				}
+			}
+			if events.is_empty() {
+				break;
+			}
+			for (ch, event) in events {
+				if let Some(event) = self.handle_event(ch, event)
+					&& let Some(conn) = self.connections.get_mut(&ch)
+				{
+					conn.handle_event(event);
+				}
+			}
+		}
+	}
+
 	pub(super) fn drive_outgoing(&mut self, now: Instant) {
 		let _clock = self.clock.enter(now);
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
@@ -1067,7 +1091,7 @@ pub(super) fn client_config_with_deterministic_pns() -> client::Config {
 	cfg
 }
 
-/// Cubic instead of the production BBR3, for a test that scripts Cubic's packet schedule
+/// Cubic instead of the default KBR, for a test that scripts Cubic's packet schedule
 ///
 /// At zero RTT the window-derived pacer stops pacing, so a lockstep script sees whole windows
 /// leave at once, while BBR3 paces from its own rate and releases a burst nanoseconds later.

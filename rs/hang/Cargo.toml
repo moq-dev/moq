@@ -19,6 +19,8 @@ features = ["async"]
 default = []
 # Generated async wrappers for the poll methods, and `Catalog::subscribe`. Enable where you `.await` them.
 async = ["kio/async"]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = []
 
 [dependencies]
 bytes = { workspace = true }
@@ -46,6 +48,13 @@ tokio = { workspace = true, features = ["macros", "fs"] }
 tracing = { workspace = true }
 url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

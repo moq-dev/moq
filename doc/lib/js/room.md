@@ -48,7 +48,12 @@ so a member who arrives late can fetch the last few seconds. While
 `microphone.enabled` is on, the microphone keeps raw audio and encodes it once
 someone listens. Turn either off to stop that capture. Turning the microphone
 off mutes it rather than removing it, so listeners stay subscribed and hear
-the next word at once.
+the next word at once. `Local` also takes `stats`, `probe`, `sample`, and
+`echoPath`, which it passes to both broadcasts (`local.camera.broadcast` and
+`local.screen.broadcast`). A path such as `viewers` resolves to the same
+`{identity}/viewers` prefix for both, so a viewer watching both gives each player
+its own echo name. The empty reference `""` keeps each broadcast's feedback under
+its own path instead. Either way, viewers need tokens that let them publish there.
 
 On a public prefix, skip the token and dial that path directly. The conferencing
 demo at [`demo/web`](https://github.com/moq-dev/moq/tree/main/demo/web) (`meet.html`)
@@ -56,8 +61,8 @@ does that under `anon/meet/{room}`.
 
 `room.out.remotes` maps each identity to a `Remote`, whose `out.camera` and
 `out.screen` are its live members. Each member exposes its `Watch.Player` as
-`member.player` and starts muted. Display video with
-`member.canvas.set(canvas)` and unmute with `member.muted.set(false)`;
+`member.player` and starts unmuted. Display video with
+`member.canvas.set(canvas)` and silence it with `member.muted.set(true)`;
 `member.player` reports the playing timestamps and receive stats. `Chat` adds a text chat track with a
 short retained history.
 

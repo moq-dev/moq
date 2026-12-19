@@ -446,3 +446,144 @@ fn a_queue_wall_wins_over_the_ambient_clock() {
 		assert_eq!(crate::clock::wall(), wall);
 	});
 }
+
+#[test]
+fn live_entry_bypasses_other_clocks_and_restores_them() {
+	use crate::clock::{self, Clock};
+	let outer = Deadlines::with_wall(Instant::ZERO, Manual::WALL_START);
+	let _outer = outer.enter();
+	let live = LiveDeadlines::new();
+	let entered = live.enter();
+	let before = clock::runtime::host_now();
+	let now = clock::now();
+	assert!(before <= now && now <= clock::runtime::host_now());
+	let captured = Clock::current();
+	{
+		let _inner = outer.enter();
+		assert_eq!(clock::now(), Instant::ZERO);
+		assert!(captured.now() >= now);
+	}
+	assert!(clock::now() >= now);
+	let inner = outer.enter();
+	assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entered))).is_err());
+	drop(inner);
+	assert_eq!(clock::now(), Instant::ZERO);
+	assert_eq!(clock::wall(), Manual::WALL_START);
+}
+
+#[test]
+fn live_arms_coalesce_until_reparked() {
+	use crate::clock::{self, sleep, sleep_until};
+	let live = LiveDeadlines::new();
+	let _entered = live.enter();
+	let (wakes, owner) = counter();
+	assert_eq!(live.park(&owner), None);
+	let late = sleep(Duration::from_secs(3600));
+	let at = late.deadline().saturating_sub(Duration::from_secs(60));
+	let mut early = sleep_until(at);
+	assert_eq!(live.next(), Some(at));
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 1);
+	assert_eq!(live.park(&owner), Some(at));
+	let equal = sleep_until(at);
+	let later = sleep(Duration::from_secs(7200));
+	drop(equal);
+	early.reset(later.deadline());
+	assert_eq!(live.next(), Some(late.deadline()));
+	drop(late);
+	assert_eq!(live.next(), Some(later.deadline()));
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 1);
+	early.reset(at);
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 2);
+	drop((early, later));
+	let _never = sleep(Duration::MAX);
+	assert_eq!(live.park(&owner), None);
+	let mut elapsed = sleep_until(clock::now());
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 3);
+	assert!(
+		std::pin::Pin::new(&mut elapsed)
+			.poll(&mut Context::from_waker(owner.waker()))
+			.is_ready()
+	);
+	assert_eq!(live.next(), None);
+	live.fire();
+}
+
+thread_local! {
+	static READING: Cell<Instant> = const { Cell::new(Instant::ZERO) };
+}
+
+fn mock_live() -> LiveDeadlines {
+	LiveDeadlines {
+		queue: Deadlines::from_source(Instant::ZERO, Source::Live(|| READING.get())),
+	}
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process")]
+fn live_fire_drains_only_due_timers() {
+	use crate::clock::{now, sleep, sleep_until};
+	if !test_env::Env::without(&["KIO_DENY_HOST_TIMERS"]).isolate() {
+		return;
+	}
+	let live = mock_live();
+	let _entered = live.enter();
+	let mut first = sleep(Duration::from_secs(1));
+	let mut second = sleep_until(first.deadline());
+	let later = sleep(Duration::from_secs(2));
+	let (wakes, waiter) = counter();
+	let mut cx = Context::from_waker(waiter.waker());
+	for timer in [&mut first, &mut second] {
+		assert!(std::pin::Pin::new(timer).poll(&mut cx).is_pending());
+	}
+	live.fire();
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 0);
+	READING.set(first.deadline());
+	assert_eq!(now(), first.deadline());
+	live.fire();
+	live.fire();
+	assert_eq!(wakes.count.load(Ordering::SeqCst), 2);
+	assert_eq!(live.next(), Some(later.deadline()));
+	for timer in [&mut first, &mut second] {
+		assert!(std::pin::Pin::new(timer).poll(&mut cx).is_ready());
+	}
+	first.reset(later.deadline());
+	drop(later);
+	READING.set(first.deadline());
+	assert!(std::pin::Pin::new(&mut first).poll(&mut cx).is_ready());
+	assert_eq!(live.next(), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process")]
+fn live_fire_denies_host_waits() {
+	crate::clock::runtime::tests::guard(Some("KIO_DENY_HOST_TIMERS"), || {
+		let live = mock_live();
+		let _entered = live.enter();
+		let sleep = crate::clock::sleep(Duration::from_secs(1));
+		READING.set(sleep.deadline());
+		live.fire();
+	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process")]
+fn live_poll_denies_host_waits_before_fire() {
+	crate::clock::runtime::tests::guard(Some("KIO_DENY_HOST_TIMERS"), || {
+		let live = mock_live();
+		let _entered = live.enter();
+		let mut sleep = crate::clock::sleep(Duration::from_secs(1));
+		READING.set(sleep.deadline());
+		let _ = std::pin::Pin::new(&mut sleep).poll(&mut Context::from_waker(std::task::Waker::noop()));
+	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process")]
+fn live_origin_denies_host_wall_even_in_a_simulation() {
+	crate::clock::runtime::tests::guard(Some("KIO_DENY_HOST_WALL"), || {
+		crate::clock::sim::run(async {
+			let _entered = LiveDeadlines::new().enter();
+			let _ = crate::clock::origin();
+		});
+	});
+}

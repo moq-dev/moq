@@ -27,10 +27,12 @@ pub enum Address {
 /// Clones share the counters, so stats read them without polling the session or keeping the
 /// connection alive, and the final totals stay readable after it closes. Each counter is
 /// independent: a transport records the ones it tracks, and the rest stay zero.
+/// Use [`Wire::without_bytes`] when the transport cannot measure byte totals so stats
+/// exclude its payload from wire overhead calculations.
 ///
 /// A transport whose counts live outside it, such as a TCP socket's in the kernel, builds its
 /// counters with [`Wire::from_source`] instead of pushing them as it carries traffic.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Wire(std::sync::Arc<WireCounters>);
 
 /// Reads a connection's counters on demand, for a transport that cannot cheaply push them as
@@ -48,12 +50,11 @@ pub trait WireSource: Send + Sync + 'static {
 
 #[derive(Default)]
 struct WireCounters {
+	bytes: Option<ByteCounters>,
 	/// Dropped with the last clone of the counters, so a source must not hold its connection
 	/// open past the connection's own end. Locked across each refresh: a source's setters are
 	/// plain stores, so two overlapping refreshes could leave an older reading over a newer one.
 	source: Option<std::sync::Mutex<Box<dyn WireSource>>>,
-	sent_bytes: std::sync::atomic::AtomicU64,
-	received_bytes: std::sync::atomic::AtomicU64,
 	credit_stalls: std::sync::atomic::AtomicU64,
 	credit_stalled_us: std::sync::atomic::AtomicU64,
 	credit_held_readers_us: std::sync::atomic::AtomicU64,
@@ -61,6 +62,12 @@ struct WireCounters {
 	lost_bytes: std::sync::atomic::AtomicU64,
 	cwnd_blocked_us: std::sync::atomic::AtomicU64,
 	pacing_blocked_us: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct ByteCounters {
+	sent: std::sync::atomic::AtomicU64,
+	received: std::sync::atomic::AtomicU64,
 }
 
 /// A duration in whole microseconds, saturating.
@@ -72,21 +79,41 @@ impl std::fmt::Debug for WireCounters {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("WireCounters")
 			.field("sourced", &self.source.is_some())
-			.field("sent_bytes", &self.sent_bytes)
-			.field("received_bytes", &self.received_bytes)
+			.field("bytes", &self.bytes)
 			.finish_non_exhaustive()
+	}
+}
+
+impl Default for Wire {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
 impl Wire {
 	/// Create counters that start at zero.
 	pub fn new() -> Self {
-		Self::default()
+		Self(std::sync::Arc::new(WireCounters {
+			bytes: Some(ByteCounters::default()),
+			..Default::default()
+		}))
+	}
+
+	/// Create counters for a transport that tracks credit or congestion but has no byte totals.
+	/// Its zero byte readings must be excluded from wire overhead calculations.
+	pub fn without_bytes() -> Self {
+		Self(Default::default())
+	}
+
+	/// Whether the sent and received byte totals are measured, even when both are zero.
+	pub fn counts_bytes(&self) -> bool {
+		self.0.bytes.is_some()
 	}
 
 	/// Create counters that start at zero and that `source` refreshes whenever stats read them.
 	pub fn from_source(source: impl WireSource) -> Self {
 		Self(std::sync::Arc::new(WireCounters {
+			bytes: Some(ByteCounters::default()),
 			source: Some(std::sync::Mutex::new(Box::new(source))),
 			..Default::default()
 		}))
@@ -105,22 +132,32 @@ impl Wire {
 
 	/// The bytes sent so far, including transport framing and retransmissions.
 	pub fn sent_bytes(&self) -> u64 {
-		self.0.sent_bytes.load(std::sync::atomic::Ordering::Relaxed)
+		self.0
+			.bytes
+			.as_ref()
+			.map_or(0, |bytes| bytes.sent.load(std::sync::atomic::Ordering::Relaxed))
 	}
 
 	/// The bytes received so far, including transport framing.
 	pub fn received_bytes(&self) -> u64 {
-		self.0.received_bytes.load(std::sync::atomic::Ordering::Relaxed)
+		self.0
+			.bytes
+			.as_ref()
+			.map_or(0, |bytes| bytes.received.load(std::sync::atomic::Ordering::Relaxed))
 	}
 
-	/// Record the cumulative bytes sent so far.
+	/// Record the cumulative bytes sent so far. Ignored for [`Self::without_bytes`].
 	pub fn set_sent_bytes(&self, total: u64) {
-		self.0.sent_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+		if let Some(bytes) = &self.0.bytes {
+			bytes.sent.store(total, std::sync::atomic::Ordering::Relaxed);
+		}
 	}
 
-	/// Record the cumulative bytes received so far.
+	/// Record the cumulative bytes received so far. Ignored for [`Self::without_bytes`].
 	pub fn set_received_bytes(&self, total: u64) {
-		self.0.received_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+		if let Some(bytes) = &self.0.bytes {
+			bytes.received.store(total, std::sync::atomic::Ordering::Relaxed);
+		}
 	}
 
 	/// The sent bytes declared lost so far, part of [`Self::sent_bytes`].
@@ -322,7 +359,7 @@ pub enum LimitsError {
 /// Whether a session heard from its peer lately, on a transport that probes a quiet peer.
 ///
 /// The transport probes once the peer has been unheard for its PING interval, the configured
-/// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC up to an eighth
+/// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC and QMux up to an eighth
 /// early, so idle sessions don't probe in lockstep), and reports the peer
 /// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
 /// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
@@ -513,6 +550,12 @@ pub mod poll {
 			None
 		}
 
+		/// Whether [`SendStream::poll_acked`] observes the peer's acknowledgments.
+		/// Leave false when it observes only handoff to a reliable link or local buffering.
+		fn peer_acks(&self) -> bool {
+			false
+		}
+
 		/// Whether [`SendStream::reset_at`] still delivers its prefix to the peer's reader, such as
 		/// over raw QUIC with RESET_STREAM_AT negotiated, but never over WebTransport, whose browser
 		/// API may discard it anyway. A plain RESET_STREAM lets the peer discard bytes it has not
@@ -620,7 +663,7 @@ pub mod poll {
 
 				fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 					let this = &mut *self;
-					this.inner.$poll(this.park.hold(cx))
+					this.park.poll(cx, |waiter| this.inner.$poll(waiter))
 				}
 			}
 		};
@@ -647,7 +690,7 @@ pub mod poll {
 
 				fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 					let this = self.get_mut();
-					this.session.$poll(this.park.hold(cx), this.options)
+					this.park.poll(cx, |waiter| this.session.$poll(waiter, this.options))
 				}
 			}
 		};
@@ -750,6 +793,10 @@ pub mod poll {
 
 		fn receive_window(&self) -> Option<super::ReceiveWindow> {
 			(**self).receive_window()
+		}
+
+		fn peer_acks(&self) -> bool {
+			(**self).peer_acks()
 		}
 
 		fn reliable_reset(&self) -> bool {
@@ -923,6 +970,24 @@ pub mod poll {
 			Poll::Ready(Ok(size))
 		}
 
+		/// Write like [`Self::poll_write_buf`], finishing as soon as the buffer drains.
+		/// An empty buffer sends FIN immediately. Retry partial writes with the remainder.
+		fn poll_write_buf_fin<B: Buf>(
+			&mut self,
+			waiter: &kio::Waiter,
+			buf: &mut B,
+		) -> Poll<Result<usize, Self::Error>> {
+			let n = if buf.has_remaining() {
+				ready!(self.poll_write_buf(waiter, buf))?
+			} else {
+				0
+			};
+			if !buf.has_remaining() {
+				self.finish()?;
+			}
+			Poll::Ready(Ok(n))
+		}
+
 		/// Set the priority within the stream's send group, or session-wide when ungrouped.
 		///
 		/// Streams with higher values will be sent first, but are not guaranteed to
@@ -956,13 +1021,11 @@ pub mod poll {
 		/// for exactly that reason.
 		fn reset(&mut self, code: u32);
 
-		/// Like [`reset`](Self::reset), but still deliver every byte before `offset`.
+		/// Reset the stream, preserving the bytes before `offset` when
+		/// [`Session::reliable_reset`] is true and the peer has not stopped the stream.
 		///
-		/// The peer reads those bytes before the reset's error only where the session's
-		/// [`reliable_reset`](Session::reliable_reset) says so; otherwise the transport may send a
-		/// plain reset once it delivered them, which lets the peer discard any it has not read. A
-		/// peer that stopped the stream gets the reset without them. Takes `&mut self` for the
-		/// same reasons as [`reset`](Self::reset).
+		/// Otherwise the transport may reset immediately and discard the entire prefix.
+		/// Takes `&mut self` for the same reasons as [`reset`](Self::reset).
 		fn reset_at(&mut self, offset: &Self::Offset, code: u32);
 
 		/// Poll until the stream is closed by either side.
@@ -1021,7 +1084,7 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_write(this.park.hold(cx), this.buf)
+			this.park.poll(cx, |waiter| this.stream.poll_write(waiter, this.buf))
 		}
 	}
 
@@ -1037,7 +1100,8 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_write_buf(this.park.hold(cx), this.buf)
+			this.park
+				.poll(cx, |waiter| this.stream.poll_write_buf(waiter, this.buf))
 		}
 	}
 
@@ -1053,11 +1117,12 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			let waiter = this.park.hold(cx);
-			while !this.chunk.is_empty() {
-				ready!(this.stream.poll_write_buf(waiter, &mut this.chunk))?;
-			}
-			Poll::Ready(Ok(()))
+			this.park.poll(cx, |waiter| {
+				while !this.chunk.is_empty() {
+					ready!(this.stream.poll_write_buf(waiter, &mut this.chunk))?;
+				}
+				Poll::Ready(Ok(()))
+			})
 		}
 	}
 
@@ -1203,7 +1268,8 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_read_chunk(this.park.hold(cx), this.max)
+			this.park
+				.poll(cx, |waiter| this.stream.poll_read_chunk(waiter, this.max))
 		}
 	}
 

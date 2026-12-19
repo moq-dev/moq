@@ -1,6 +1,6 @@
 ---
 name: verify-warm
-description: Model-check warm-pull routing convergence (`rs/moq-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/moq-net`.
+description: Model-check warm-pull routing convergence (`rs/kixel-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/kixel-net`.
 paths:
   - "rs/kixel-net/**"
   - "rs/moq-net/**"
@@ -8,12 +8,12 @@ paths:
 
 # Verify warm pulls settle
 
-`rs/moq-net/verify/warm/WarmSettle.tla` checks that relays choosing between their route and a neighbour's warm copy stop moving their pulls and feed every reader once outside events stop. Its header states the model, each `Rule`, and the scope; each rule and `.cfg` carries its own comment.
+`rs/kixel-net/verify/warm/WarmSettle.tla` checks that relays choosing between their route and a neighbour's warm copy stop moving their pulls and feed every reader once outside events stop. Its header states the model, each `Rule`, and the scope; each rule and `.cfg` carries its own comment.
 
 ## Run
 
 ```sh
-quest gate just rs tla moq-net/verify/warm/WarmSettle.tla -config rs/moq-net/verify/warm/Drones.cfg
+quest gate just rs tla kixel-net/verify/warm/WarmSettle.tla -config rs/kixel-net/verify/warm/Drones.cfg
 ```
 
 | Config | States, time at four workers |
@@ -31,7 +31,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/wa
 
 ## Coverage
 
-Sync commit: `1d8fe485dc21cd012bc3bd096cd8b0d2e086aab7`. Run `git log 1d8fe485dc.. -- rs/kixel-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
+Sync commit: `1d8fe485dc21cd012bc3bd096cd8b0d2e086aab7`. Run `git log 1d8fe485dc.. -- rs/kixel-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/0.23/cache-routing/select.md`) moves this table with it.
 
 | Code | Model |
 | --- | --- |

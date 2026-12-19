@@ -113,8 +113,12 @@ export const ENGINES = ["chromium", "firefox", "webkit"] as const;
 /** One of the pinned Playwright engines. */
 export type Engine = (typeof ENGINES)[number];
 
-/** Launch an engine with its normal gesture gate and caller-supplied Chromium arguments. */
-export function launch(args: string[] = [], engine: Engine = "chromium"): Promise<Browser> {
+/** Launch an engine with its normal gesture gate and caller-supplied Chromium arguments or Firefox preferences. */
+export function launch(
+	args: string[] = [],
+	engine: Engine = "chromium",
+	firefoxUserPrefs?: Record<string, string | number | boolean>,
+): Promise<Browser> {
 	// Playwright closes the browser on SIGTERM by default, which ends its sessions without a
 	// close. The drivers close it themselves; the harness reaps whatever a signal leaves behind.
 	// Full Chromium includes WebTransport and WebCodecs; the headless shell does not.
@@ -135,6 +139,7 @@ export function launch(args: string[] = [], engine: Engine = "chromium"): Promis
 			handleSIGTERM: false,
 			env,
 			firefoxUserPrefs: {
+				...firefoxUserPrefs,
 				"media.autoplay.default": 1,
 				"media.autoplay.block-webaudio": true,
 				// Firefox records an async stack at every await and promise reaction only in a page a

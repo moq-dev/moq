@@ -43,7 +43,9 @@ export const ScopeWireSchema = z.strictObject({
 	publish: z.optional(WirePrefixListSchema),
 	/** Prefixes this key may grant to subscribers, relative to `root`. */
 	subscribe: z.optional(WirePrefixListSchema),
+	/** Legacy spelling of `publish`, read as the same prefixes. */
 	put: z.optional(z.array(z.string())),
+	/** Legacy spelling of `subscribe`, read as the same prefixes. */
 	get: z.optional(z.array(z.string())),
 });
 
@@ -125,13 +127,18 @@ export const ClaimsFieldsSchema = z
 export type Claims = z.output<typeof ClaimsSchema>;
 
 /** {@link Claims} as {@link Key.sign} takes them: `root` may be omitted, meaning the empty root. */
-export type ClaimsInput = Omit<Claims, "root"> & { root?: string };
+export type ClaimsInput = Omit<Claims, "root"> & {
+	/** The root the roles are relative to; omitted means the empty root. */
+	root?: string;
+};
 
 // Registered claims that narrow nothing: an issuer's bookkeeping, read and dropped.
 // Every other claim is refused, since an unknown one may narrow the grant, and a
 // misspelled `root` would otherwise widen it to everything.
 const IgnoredFields = {
+	/** The issuer, read and ignored. */
 	iss: z.optional(z.unknown()),
+	/** The subject, read and ignored. */
 	sub: z.optional(z.unknown()),
 };
 
@@ -145,15 +152,24 @@ const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
  * @internal
  */
 export const ClaimsWireSchema = z.strictObject({
+	/** The root `publish` and `subscribe` are relative to; absent means the empty root. */
 	root: z.optional(z.string()),
+	/** What the token may publish, relative to `root`. */
 	publish: z.optional(WireAccessSchema),
+	/** What the token may subscribe to, relative to `root`. */
 	subscribe: z.optional(WireAccessSchema),
+	/** When the token expires, in Unix seconds. */
 	exp: z.optional(UnixSecondsSchema),
+	/** When the token was issued, in Unix seconds. */
 	iat: z.optional(UnixSecondsSchema),
+	/** When the token becomes valid, in Unix seconds. */
 	nbf: z.optional(UnixSecondsSchema),
+	/** The token ID. */
 	jti: z.optional(TokenIdSchema),
 	...IgnoredFields,
+	/** Legacy spelling of `publish`: one prefix or a list. */
 	put: z.optional(LegacyPrefixListSchema),
+	/** Legacy spelling of `subscribe`: one prefix or a list. */
 	get: z.optional(LegacyPrefixListSchema),
 });
 

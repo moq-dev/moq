@@ -471,3 +471,56 @@ fn a_peers_stop_resets_a_quiesced_stream() {
 		Err(send::Error::Stopped(VarInt(1)))
 	);
 }
+
+/// A quiesced stream whose bytes the connection's loss leaves unacknowledged reports its stop,
+/// as its writes do.
+#[test]
+fn acked_after_loss_reports_the_quiesce() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (_, server_ch) = pair.connect();
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &b"unacked"[..]).unwrap();
+	let offset = pair.server_send(server_ch, s).offset();
+
+	let waiter = Counter::new();
+	assert!(quiesce(&mut pair, server_ch, &waiter, &[]).is_pending());
+	assert_eq!(pair.server_send(server_ch, s).stopped(), Ok(Some(CODE)));
+	pair.server.drive(pair.time, pair.client.addr);
+	pair.server.outbound.clear();
+
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).close(now, VarInt(0), String::new());
+	assert_eq!(
+		pair.server_send(server_ch, s).poll_acked(&kio::Waiter::noop(), offset),
+		Poll::Ready(Err(send::Error::Stopped(CODE)))
+	);
+}
+
+/// A stream opened once the quiesce began, after the poll that ends the streams it can see, still
+/// opens, but its writer sees it stopped with the quiesce's code and the peer sees only a reset
+/// with it, never data, so nothing escapes the quiesce unended.
+#[test]
+fn a_stream_opened_during_the_quiesce_opens_reset() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+
+	let waiter = Counter::new();
+	assert_eq!(quiesce(&mut pair, server_ch, &waiter, &[]), Poll::Ready(Ok(())));
+	let late = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	assert_eq!(pair.server_send(server_ch, late).stopped(), Ok(Some(CODE)));
+	assert_eq!(
+		pair.server_send(server_ch, late).write(&mut &b"escaped"[..]),
+		Err(send::Error::Stopped(CODE))
+	);
+	pair.drive();
+	assert_eq!(reset_seen(&mut pair, client_ch, late), (Vec::new(), Some(CODE)));
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.stream, 0);
+}

@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Identity, Origin, Path, Time, type Track } from "@moq/net";
@@ -8,6 +8,9 @@ import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { subscribeMedia } from "./media.ts";
+import { Sync } from "./sync.ts";
+import * as Text from "./text/index.ts";
 import { Source } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
@@ -555,5 +558,265 @@ it("takes a missing section's display settings from the include whose renditions
 		first.close();
 		second.close();
 		origin.close();
+	}
+});
+
+const caption = Catalog.TextConfigSchema.parse({ format: "vtt", container: { kind: "raw" } });
+
+it("keeps root text IDs and lists each included caption track once", async () => {
+	const origin = new Origin.Producer();
+	publish(origin, "room/main.hang");
+	const extra = publish(origin, "room/extra.hang");
+	new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(extra.createTrack(Catalog.TRACK)),
+		deltas: false,
+	}).update(
+		Catalog.RootSchema.parse({
+			text: { renditions: { en: caption, fr: caption, es: caption, alias: { ...caption, track: "es" } } },
+		}),
+		key(),
+	);
+	const root = Catalog.RootSchema.parse({
+		// A video ID doesn't reserve the same name in the captions picker.
+		video: { renditions: { "extra/es": video("vp8") } },
+		text: {
+			renditions: {
+				"extra/en": { ...caption, track: "own" },
+				french: { ...caption, broadcast: "./extra.hang", track: "fr" },
+			},
+		},
+		include: { extra: { broadcast: "./extra.hang" } },
+	});
+	const parent = new Broadcast({ origin, name: Path.from("room/main.hang"), catalogFormat: "manual", catalog: root });
+	try {
+		const catalog = await waitFor(parent.out.catalog, (value) => !!value?.text?.renditions["extra/es"]);
+		expect(catalog?.text?.renditions).toEqual({
+			...root.text?.renditions,
+			"extra/es": { ...caption, broadcast: "extra.hang" as Path.Relative, track: "es" },
+		});
+	} finally {
+		parent.close();
+		extra.close();
+		origin.close();
+	}
+});
+
+function stubTranscriptDom() {
+	const nodes: { data: string }[] = [];
+	const element = () => ({ style: {}, append: () => {}, appendChild: () => {}, remove: () => {} });
+	let paint: FrameRequestCallback | undefined;
+	const globals = ["document", "requestAnimationFrame", "cancelAnimationFrame"].map(
+		(name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+	);
+	Object.assign(globalThis, {
+		document: {
+			createElement: element,
+			createTextNode: (data: string) => {
+				const node = { data };
+				nodes.push(node);
+				return node;
+			},
+		},
+		requestAnimationFrame: (callback: FrameRequestCallback) => {
+			paint = callback;
+			return 1;
+		},
+		cancelAnimationFrame: () => {
+			paint = undefined;
+		},
+	});
+	return {
+		container: element() as unknown as HTMLElement,
+		nodes,
+		paint: () => defined(paint)(0),
+		restore: () => {
+			for (const [name, descriptor] of globals) {
+				if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+				else Reflect.deleteProperty(globalThis, name);
+			}
+		},
+	};
+}
+
+it("renders late transcript revisions from an include without raising automatic A/V delay", async () => {
+	const origin = new Origin.Producer();
+	publish(origin, "room/main.hang");
+	const extra = publish(origin, "room/extra.hang");
+	const speech = defined(extra.createTrack("speech", { timescale: Time.Timescale.MILLI }));
+	const catalog = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(extra.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	const en = { ...caption, format: "transcript", track: "speech" };
+	catalog.update(Catalog.RootSchema.parse({ text: { renditions: { en } } }), key());
+	const broadcast = new Broadcast({
+		origin,
+		name: Path.from("room/main.hang"),
+		catalogFormat: "manual",
+		catalog: Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }),
+	});
+	const target = new Signal<string | undefined>(undefined);
+	const source = new Text.Source({ broadcast, target });
+	const sync = new Sync();
+	const targetDelay = Duration.millis(42);
+	const audio = sync.track({ target: new Signal(targetDelay) });
+	await waitFor(sync.out.maxDelay, (value) => value.eq(targetDelay));
+	sync.now = () => Duration.millis(500);
+
+	// Supply only the DOM operations the transcript overlay uses and drive one animation frame.
+	const dom = stubTranscriptDom();
+	const renderer = new Text.Renderer({ source, sync, container: dom.container });
+	try {
+		await waitFor(source.out.available, (value) => !!value["extra/en"]);
+		expect(speech.demand().wanted.peek()).toBe(false);
+		target.set("extra/en");
+		await waitFor(speech.demand().wanted, Boolean);
+		// A recognition result arrives 400 ms after the words ended.
+		speech.writeFrame({
+			timestamp: Time.Timestamp.fromMillis(0),
+			payload: new TextEncoder().encode(
+				JSON.stringify({ id: 0, start: 0, end: 0.1, text: "Hello", final: true }),
+			),
+		});
+		await yieldNow();
+		dom.paint();
+		expect(dom.nodes.map((node) => node.data).join("")).toBe("Hello");
+		expect(sync.out.delay.peek()).toEqual(targetDelay);
+		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
+			live: { min: targetDelay, max: Duration.secs(3) },
+		});
+
+		// Retune the open subscription, clamping a shorter allowance to the live join.
+		catalog.update(Catalog.RootSchema.parse({ text: { renditions: { en: { ...en, delay: 10 } } } }), key());
+		await waitFor(source.out.config, (config) => config?.delay === 10);
+		await yieldNow();
+		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
+			live: { min: targetDelay, max: targetDelay },
+		});
+	} finally {
+		renderer.close();
+		audio.close();
+		dom.restore();
+		source.close();
+		sync.close();
+		broadcast.close();
+		extra.close();
+		origin.close();
+	}
+});
+
+it("selects and renders a transcript when the include arrives after the first catalog", async () => {
+	const origin = new Origin.Producer();
+	const main = publish(origin, "room/main.hang");
+	const mainCatalog = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(main.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	mainCatalog.update(Catalog.RootSchema.parse({}), key());
+
+	const broadcast = new Broadcast({ origin, name: Path.from("room/main.hang") });
+	const target = new Signal<string | undefined>(undefined);
+	const source = new Text.Source({ broadcast, target });
+	const sync = new Sync();
+	sync.now = () => Duration.millis(500);
+
+	const dom = stubTranscriptDom();
+	const renderer = new Text.Renderer({ source, sync, container: dom.container });
+	const picker = new Effect();
+	picker.run((effect) => {
+		if (target.peek()) return;
+		const available = effect.get(source.out.available);
+		const [id] = Object.entries(available).find(([, config]) => config.format === "transcript") ?? [];
+		if (id) target.set(id);
+	});
+	let extra: ReturnType<typeof publish> | undefined;
+	try {
+		await waitFor(broadcast.out.catalog, Boolean);
+		expect(source.out.available.peek()).toEqual({});
+		expect(target.peek()).toBeUndefined();
+
+		extra = publish(origin, "room/extra.hang");
+		const speech = defined(extra.createTrack("speech", { timescale: Time.Timescale.MILLI }));
+		new Json.Snapshot.Producer<Catalog.Root>({
+			track: defined(extra.createTrack(Catalog.TRACK)),
+			deltas: false,
+		}).update(
+			Catalog.RootSchema.parse({
+				text: { renditions: { en: { ...caption, format: "transcript", track: "speech" } } },
+			}),
+			key(),
+		);
+		mainCatalog.update(Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }), key());
+
+		await waitFor(target, (value) => value === "extra/en");
+		await waitFor(speech.demand().wanted, Boolean);
+		speech.writeFrame({
+			timestamp: Time.Timestamp.fromMillis(0),
+			payload: new TextEncoder().encode(
+				JSON.stringify({ id: 0, start: 0, end: 1, text: "Late captions", final: true }),
+			),
+		});
+		await yieldNow();
+		dom.paint();
+		expect(dom.nodes.map((node) => node.data).join("")).toBe("Late captions");
+	} finally {
+		picker.close();
+		renderer.close();
+		dom.restore();
+		source.close();
+		sync.close();
+		broadcast.close();
+		extra?.close();
+		main.close();
+		origin.close();
+	}
+});
+
+it("retries a refused direct include when its consumer is replaced", async () => {
+	const owner = new Origin.Producer();
+	const root = publish(owner, "room/main.hang");
+	const first = publish(owner, "room/first.hang");
+	const next = publish(owner, "room/next.hang");
+	const catalog = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(next.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	let selected = first;
+	const parent = new Broadcast({
+		name: Path.from("room/main.hang"),
+		catalogFormat: "manual",
+		catalog: Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }),
+		direct: {
+			status: new Signal("connected" as const),
+			consumeBroadcast: (path) => (path === "room/extra.hang" ? selected : root).consume(),
+		},
+	});
+	const selection = new Effect();
+	try {
+		const child = parent.include(selection, "extra");
+		await waitFor(child.out.status, (value) => value === "error");
+		catalog.update({ video: { renditions: { missing: video("vp8") } } }, key());
+		selected = next;
+		first.close();
+		await waitFor(child.out.status, (value) => value === "live");
+		expect(child.out.error.peek()).toBeUndefined();
+		await waitFor(parent.out.catalog, (value) => !!value?.video?.renditions["extra/missing"]);
+		await defined(
+			subscribeMedia(selection, {
+				broadcast: defined(child.out.active.peek()),
+				track: "missing",
+				priority: 0,
+				delay: new Signal({}),
+			}),
+		).closed;
+		await yieldNow();
+		expect(child.out.status.peek()).toBe("error");
+		expect(child.out.catalog.peek()?.video?.renditions.missing).toBeUndefined();
+		expect(parent.out.catalog.peek()?.video?.renditions["extra/missing"]).toBeUndefined();
+	} finally {
+		selection.close();
+		parent.close();
+		catalog.close();
+		owner.close();
 	}
 });

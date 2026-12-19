@@ -18,6 +18,8 @@ Post-publication proofs whose artifacts wait on the next breaking cut (such as
 successor fixes milestone's `release/`) once it publishes them.
 
 Verify artifacts from their registries before downstream pin migrations.
+Before each bump, check the [0.22 downstream consumer audit](https://github.com/moq-dev/moq/blob/bac4c7479648f7e127071a1fc8df3b2133f661dd/BREAKING.md#2-downstream-consumer-audit)
+for repository-specific changes beyond the package migration guides.
 Downstream staging, mixed-version upgrade and rollback, canaries, and broad
 rollout follow publication and require their own operator authorization. Do
 not mark production stability proven merely because upstream artifacts

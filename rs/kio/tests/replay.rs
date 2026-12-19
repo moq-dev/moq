@@ -1,7 +1,7 @@
 //! `kio::clock::sim::Replay` keeps schedules that follow std hash order and tokio's
 //! `select!` order, and catches the same code when its randomness comes from an unseeded
 //! thread instead.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(all(feature = "unsafe", target_os = "linux", target_env = "gnu"))]
 
 use std::{
 	cell::RefCell,
@@ -187,9 +187,92 @@ fn a_failing_case_replays_from_its_printed_command() {
 	);
 }
 
+/// A replica failing for a reason of its own, such as a full disk, diverges at the first
+/// trace difference, and the report carries its status and the end of its log, which
+/// alone name the cause.
+#[test]
+fn a_divergence_reports_the_failed_replica() {
+	let replay = Replay::new(|()| async {
+		sim::spawn(async {}).await.unwrap();
+		let replica = std::env::var_os("KIO_SIM_REPLICA").expect("a replica directory");
+		if PathBuf::from(replica).ends_with("a") {
+			panic!("replica a's own failure");
+		}
+		sim::spawn(async {}).await.unwrap();
+	});
+	let (failure, kept) = failure(|| replay.run(0, &()));
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(failure.contains("diverged at trace line"), "{failure}");
+	let report = failure
+		.split_once("\nreplica a failed (exit status: 101); its log ends:\n")
+		.map(|(_, report)| report)
+		.unwrap_or_else(|| panic!("the report names replica a's status: {failure}"));
+	assert!(report.contains("panicked: replica a's own failure"), "{failure}");
+	assert!(!failure.contains("replica b failed"), "{failure}");
+}
+
 /// rand's thread generator seeds itself through the `getrandom` crate.
 #[test]
 fn rand_draws_replay() {
 	let replay = Replay::new(|()| async { rand::random::<u64>() });
 	replay.run(0, &());
+}
+
+/// Each passing case's `sim_sometimes!` hits count toward the `Assertions` observing the
+/// sweep, and a site no case hit fails it.
+#[test]
+fn case_hits_count_toward_assertions() {
+	let replay = Replay::new(|seed: u64| async move {
+		kio::sim_sometimes!(seed.is_multiple_of(2), "even");
+		kio::sim_sometimes!(!seed.is_multiple_of(2), "odd");
+	});
+	let mut sites = sim::Assertions::new(["even", "odd", "never"]);
+	sites.observe(|| {
+		for seed in 0..3 {
+			replay.run(seed, &seed);
+		}
+	});
+	assert_eq!((sites.hits("even"), sites.hits("odd")), (2, 1));
+	let failure = std::panic::catch_unwind(|| sites.verify()).expect_err("never is unhit");
+	let failure = failure.downcast_ref::<String>().expect("a formatted panic");
+	assert!(failure.contains(r#"["never"]"#), "{failure}");
+}
+
+/// Replicas whose hits differ diverge, though their schedules and outputs agree.
+#[test]
+fn hits_from_an_unseeded_thread_diverge() {
+	let replay = Replay::new(|()| async {
+		let site = format!("site-{}", unseeded(rand::random::<u64>));
+		kio::sim_sometimes!(Box::leak(site.into_boxed_str()));
+	});
+	let (failure, kept) = failure(|| {
+		replay.run(0, &());
+	});
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(
+		failure.contains("diverged in the case's sim_sometimes! hits"),
+		"{failure}"
+	);
+}
+
+/// Even a task that catches the panic fails its case, naming the site and the replay seed.
+#[test]
+fn a_broken_always_fails_its_case() {
+	let replay = Replay::new(|seed: u64| async move {
+		sim::spawn(async move {
+			let _ = std::panic::catch_unwind(|| kio::sim_always!(seed != 3, "not-three"));
+		})
+		.await
+		.unwrap();
+	});
+	replay.run(2, &2);
+	let (failure, kept) = failure(|| {
+		replay.run(3, &3);
+	});
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(
+		failure.contains(r#"kio::sim_always!("not-three") failed: seed != 3"#),
+		"{failure}"
+	);
+	assert!(failure.contains("KIO_SIM_SEED=3"), "{failure}");
 }

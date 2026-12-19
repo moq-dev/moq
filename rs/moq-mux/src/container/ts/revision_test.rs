@@ -1414,7 +1414,7 @@ async fn a_catalog_dropping_the_pmt_pid_cancels_a_waiting_move() {
 	remove(&mut catalog, &name);
 	catalog.modify(None).unwrap().ext.mpegts.program = Some(program(OTHER_AUDIO_PID));
 	live(&mut export, &mut frames, start, &mut tracks, 3_000, 3_500).await;
-	catalog.modify(None).unwrap().ext.mpegts.program = Some(program(0));
+	catalog.modify(None).unwrap().ext.mpegts.program = None;
 	live(&mut export, &mut frames, start, &mut tracks, 3_500, 4_000).await;
 	let _finished = leaving.finish().unwrap();
 	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x21)], 4_000, 6_000).await;
@@ -2413,4 +2413,173 @@ async fn a_stream_waiting_for_a_pid_leaves_its_buffer_through_a_rate_change() {
 		!marks(&frames, DATA_PID, &[0x22]).is_empty(),
 		"the AAC after it went out"
 	);
+}
+
+/// The empty PMT leaves room for a matching track to join the same program, whether
+/// the last match retired or its PID stopped matching while the source stayed live.
+#[tokio::test(start_paused = true)]
+async fn selection_waits_through_an_empty_program() {
+	for padding in [None, Some(rate(12))] {
+		selection_gap(padding).await;
+	}
+}
+
+async fn selection_gap(padding: Option<u64>) {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	let (name, mut first) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let (_, mut ignored) = aac_track(&mut broadcast, &mut catalog, Some(DATA_PID));
+	let mut export = export_of(&consumer).await.with_tracks([
+		super::TrackFilter::Pid(AUDIO_PID),
+		super::TrackFilter::Pid(OTHER_AUDIO_PID),
+	]);
+	if let Some(rate) = padding {
+		export = export.with_mux_rate(rate).unwrap();
+	}
+	let mut frames = Vec::new();
+	let start = kio::clock::now();
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut first, 0x21), (&mut ignored, 0x22)],
+		0,
+		3_000,
+	)
+	.await;
+	let demand = first.demand();
+	assert!(demand.wanted());
+	assert!(!ignored.demand().wanted());
+	let _retired = if padding.is_some() {
+		remove(&mut catalog, &name);
+		Some(first.finish().unwrap())
+	} else {
+		catalog.modify(None).unwrap().ext.mpegts.tracks.remove(&name);
+		None
+	};
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut ignored, 0x22)],
+		3_000,
+		6_000,
+	)
+	.await;
+	assert!(!demand.wanted());
+	assert!(export.stats().streams.is_empty());
+	let empty = tables(&frames, OWN_PMT_PID).pop().unwrap();
+	assert!(empty.streams.is_empty());
+	assert!(packets(&frames).any(|packet| pid(packet) == empty.pcr_pid && packet[5] & 0x10 != 0));
+	let (_, mut second) = aac_track(&mut broadcast, &mut catalog, Some(OTHER_AUDIO_PID));
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut second, 0x23)],
+		6_000,
+		9_000,
+	)
+	.await;
+	let _end = second.finish().unwrap();
+	catalog.finish().unwrap();
+	drain(&mut export, &mut frames).await;
+	let pmts = tables(&frames, OWN_PMT_PID);
+	assert_eq!(
+		layouts(&pmts),
+		[
+			(0, vec![(AUDIO, AUDIO_PID)]),
+			(1, vec![]),
+			(2, vec![(AUDIO, OTHER_AUDIO_PID)])
+		]
+	);
+	assert_eq!(pmts[0].pcr_pid, AUDIO_PID);
+	assert_ne!(pmts[1].pcr_pid, 0x1fff);
+	assert_eq!(pmts[2].pcr_pid, OTHER_AUDIO_PID);
+	assert!(!marks(&frames, OTHER_AUDIO_PID, &[0x23]).is_empty());
+	assert!(packets(&frames).all(|packet| pid(packet) != DATA_PID));
+}
+
+/// The last stream can leave just as the catalog closes, with no later media to carry the PMT.
+#[tokio::test(start_paused = true)]
+async fn selection_drains_the_last_revision() {
+	for delay in [Duration::ZERO, DELAY] {
+		let (mut broadcast, consumer, mut catalog) = broadcast();
+		let (name, mut audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+		let source = crate::source::announced(&consumer).await;
+		let mut export = super::export_test::open_ts(source, crate::catalog::CatalogFormat::Hang, delay)
+			.await
+			.unwrap()
+			.with_replay()
+			.with_tracks([super::TrackFilter::Pid(AUDIO_PID)]);
+		let mut frames = Vec::new();
+		live(
+			&mut export,
+			&mut frames,
+			kio::clock::now(),
+			&mut [(&mut audio, 0x21)],
+			0,
+			3_000,
+		)
+		.await;
+		assert!(!frames.is_empty());
+		remove(&mut catalog, &name);
+		// The catalog and the last group can arrive on different streams in either order.
+		settle(&mut export, &mut frames).await;
+		write_marked(&mut audio, 3_000, 0x31);
+		let _end = audio.finish().unwrap();
+		catalog.finish().unwrap();
+		drain(&mut export, &mut frames).await;
+		assert_eq!(marks(&frames, AUDIO_PID, &[0x31]), [0x31]);
+		assert_eq!(
+			layouts(&tables(&frames, OWN_PMT_PID)),
+			[(0, vec![(AUDIO, AUDIO_PID)]), (1, vec![])],
+			"delay {delay:?}"
+		);
+	}
+}
+
+/// Take only the cue, ignoring the recorded rate and the audio stream which provided the PCR.
+#[tokio::test(start_paused = true)]
+async fn selection_can_export_only_sections() {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	let (_, audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let cue = broadcast.unique_track(".scte35", hang::container::track_info(hang::catalog::PRIORITY.text));
+	let mut entry = super::Track::new(DATA_PID);
+	entry.verbatim = Some(super::Verbatim::new(0x86, super::Framing::Section));
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.ext.mpegts.mux_rate = Some(rate(20));
+		snapshot.ext.mpegts.tracks.insert(cue.name().into(), entry);
+	}
+	let mut cue = Writer::new(cue, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	for ms in [1000, 1100] {
+		cue.write(crate::container::test_util::raw_frame(
+			ms * 1000,
+			super::export_test::CUE,
+			true,
+		))
+		.unwrap();
+	}
+	let _end = cue.finish().unwrap();
+	catalog.finish().unwrap();
+	for (before, after) in [(false, false), (true, false), (false, true)] {
+		let mut export = export_of(&consumer).await;
+		if before {
+			export = export.with_mux_rate(rate(10)).unwrap();
+		}
+		export = export.with_tracks([super::TrackFilter::Kind(super::TrackKind::Scte35)]);
+		if after {
+			export = export.with_mux_rate(rate(10)).unwrap();
+		}
+		let mut frames = Vec::new();
+		drain(&mut export, &mut frames).await;
+		let pmts = tables(&frames, OWN_PMT_PID);
+		assert_eq!(layouts(&pmts), [(0, vec![(0x86, DATA_PID)])]);
+		let clock = pmts[0].pcr_pid;
+		assert!(![DATA_PID, 0x1fff].contains(&clock));
+		assert!(packets(&frames).any(|packet| pid(packet) == clock && packet[5] & 0x10 != 0));
+		assert!(packets(&frames).any(|packet| pid(packet) == DATA_PID));
+		assert_eq!(packets(&frames).any(|packet| pid(packet) == 0x1fff), before || after);
+		assert!(!audio.demand().wanted());
+	}
 }

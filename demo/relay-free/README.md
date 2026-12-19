@@ -12,6 +12,11 @@ on loopback and generates a certificate whose
 fingerprint the browser pins. Use a Chromium build with WebTransport and H.264
 WebCodecs support.
 
+The producer accepts up to four simultaneous viewers. Each gets a separate
+scene and software encoder. Close a viewer to free a slot. Movement follows
+elapsed time between frames, capped at 250 ms so a pause cannot cause a large
+jump. The producer continues reading controls while rendering.
+
 Each browser connects directly to the Rust producer over WebTransport. The browser
 publishes JSON snapshots on the `control` track under `viewer/relay-free` and
 subscribes to `world.hang` for video. Both flow over the same MoQ session. A snapshot

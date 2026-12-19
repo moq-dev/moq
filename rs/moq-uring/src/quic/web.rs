@@ -27,7 +27,7 @@ use web_transport_proto as proto;
 /// The HTTP/3 ALPN used by WebTransport.
 pub const ALPN: &str = "h3";
 
-use super::{Connection, VarInt, recv as driver_recv, send as driver_send};
+use super::{Connecting, Connection, VarInt, recv as driver_recv, send as driver_send};
 
 /// Incoming WebTransport streams and their errors.
 pub mod recv;
@@ -143,11 +143,17 @@ impl Request {
 	/// future, which closes the connection with an HTTP/3 error, even if it
 	/// was never polled.
 	pub fn accept(conn: Connection) -> impl Future<Output = Result<Self, Error>> {
+		Self::accept_connecting(Connecting(conn))
+	}
+
+	/// Send SETTINGS as soon as ALPN is known, then wait for TLS before
+	/// reading the peer's HTTP/3 streams. Cancellation closes the connection.
+	pub fn accept_connecting(conn: Connecting) -> impl Future<Output = Result<Self, Error>> {
 		// The endpoint and driver retain this connection after the future is
 		// dropped. Own its close before returning, not at the first poll, so a
 		// deadline that has already passed cannot drop the future unguarded.
 		// The returned Request takes over that duty once the handshake succeeds.
-		let mut guard = Guard::new(conn.clone());
+		let mut guard = Guard::new(conn.0.clone());
 		async move {
 			match Self::handshake(conn).await {
 				Ok(request) => {
@@ -162,14 +168,15 @@ impl Request {
 		}
 	}
 
-	async fn handshake(conn: Connection) -> Result<Self, Error> {
+	async fn handshake(conn: Connecting) -> Result<Self, Error> {
 		// Our control stream: the SETTINGS advertising WebTransport support.
-		let mut control = conn.open_uni(Default::default()).await?;
+		let mut control = conn.0.open_uni(Default::default()).await?;
 		let mut settings = proto::Settings::default();
 		settings.enable_webtransport(1);
 		let mut buf = Vec::new();
 		settings.encode(&mut buf);
 		write_all(&mut control, &buf).await?;
+		let conn = conn.establish().await?;
 
 		// The peer's control stream carries its SETTINGS, but its QPACK
 		// streams race it, and an eager client's WebTransport streams can
@@ -293,8 +300,7 @@ impl Request {
 		}
 		let mut buf = Vec::new();
 		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
-		write_all(&mut self.send, &buf).await?;
-		let send = self.send.finish();
+		let send = self.send.finish_with(&buf[..]).await?;
 
 		// The guard stays armed across the wait below. Cancelling this future
 		// mid-grace would otherwise skip the deliberate close and leak the
@@ -537,7 +543,7 @@ impl Session {
 					return Poll::Ready(Ok(RecvStream::new(recv, &self.handles)));
 				}
 				let ended = loop {
-					match self.conn.poll_accept_uni(state.uni_park.hold(cx)) {
+					match state.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter)) {
 						Poll::Ready(Ok(recv)) => state.pending_uni.push(PendingUni::new(recv)),
 						Poll::Ready(Err(err)) => break Some(err),
 						Poll::Pending => break None,
@@ -579,7 +585,7 @@ impl Session {
 					)));
 				}
 				let ended = loop {
-					match self.conn.poll_accept_bi(state.bi_park.hold(cx)) {
+					match state.bi_park.poll(cx, |waiter| self.conn.poll_accept_bi(waiter)) {
 						Poll::Ready(Ok((send, recv))) => state.pending_bi.push(PendingBi::new(send, recv)),
 						Poll::Ready(Err(err)) => break Some(err),
 						Poll::Pending => break None,
@@ -784,6 +790,9 @@ impl moq_net::transport::poll::Session for Session {
 	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
 		Some(Self::receive_window(self))
 	}
+	fn peer_acks(&self) -> bool {
+		true
+	}
 	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
 	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
@@ -894,7 +903,7 @@ fn close(conn: &Connection, web: Option<&Rc<Web>>, code: u32, reason: &str) {
 			}
 			if let Some(Closing::Writing(stream)) = &mut closing {
 				while frame.has_remaining() {
-					match stream.poll_write_buf(waiter, &mut frame) {
+					match stream.poll_write_fin(waiter, &mut frame) {
 						Poll::Ready(Ok(_)) => {}
 						// The stream is unusable, so the connection close below
 						// is all the peer is going to get.
@@ -959,10 +968,10 @@ impl Closing {
 /// under the capsule.
 fn quiesce(conn: &Connection, web: &Web, connect: super::stream::Id, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 	web.state.poll(waiter, |state, cx| {
-		while let Poll::Ready(Ok(recv)) = conn.poll_accept_uni(state.uni_park.hold(cx)) {
+		while let Poll::Ready(Ok(recv)) = state.uni_park.poll(cx, |waiter| conn.poll_accept_uni(waiter)) {
 			state.pending_uni.push(PendingUni::new(recv));
 		}
-		while let Poll::Ready(Ok((send, recv))) = conn.poll_accept_bi(state.bi_park.hold(cx)) {
+		while let Poll::Ready(Ok((send, recv))) = state.bi_park.poll(cx, |waiter| conn.poll_accept_bi(waiter)) {
 			state.pending_bi.push(PendingBi::new(send, recv));
 		}
 		classify_uni(web.session_id, state, cx);
@@ -1096,7 +1105,9 @@ impl VarRead {
 				}
 				return Poll::Ready(VarPoll::Value(value));
 			}
-			match ready!(recv.poll_read_buf(self.park.hold(cx), &mut &mut self.buf[self.have..need])) {
+			match ready!(self.park.poll(cx, |waiter| {
+				recv.poll_read_buf(waiter, &mut &mut self.buf[self.have..need])
+			})) {
 				Ok(Some(n)) => self.have += n,
 				Ok(None) | Err(_) => return Poll::Ready(VarPoll::End),
 			}

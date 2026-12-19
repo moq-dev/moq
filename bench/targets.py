@@ -14,9 +14,8 @@ The features are both sides' required ones: swole passes each side only those it
 import fnmatch
 import subprocess
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 

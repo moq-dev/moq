@@ -137,7 +137,6 @@ pub struct Served {
 
 /// A change to what a session serves into the origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
@@ -168,7 +167,6 @@ pub enum Output {
 
 /// Why a session stops serving a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Gone {
 	/// Another session serves it now.
 	Moved,
@@ -191,7 +189,6 @@ pub trait Orphan: Send {
 
 /// Where a request a peer sent goes; see [`Node::poll_forward`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Via {
 	/// The origin serves it itself.
 	Here,
@@ -365,7 +362,6 @@ impl Node {
 	/// A node naming itself `me`, dating what it hears by `clock`, that carries claims
 	/// between its peers when it `forwards`, as a relay does.
 	pub fn new(me: NodeName, forwards: bool, clock: Deadlines) -> Self {
-		debug_assert!(me.relay != 0, "a node names a relay");
 		let mut router = Router::new(me, relay::debounce(relay::HOP));
 		if !forwards {
 			router.endpoint();
@@ -417,8 +413,8 @@ impl Node {
 	}
 
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
-	pub fn origin(relay: std::num::NonZeroU64, forwards: bool, clock: Deadlines) -> Self {
-		Self::new(NodeName::new(relay.get()), forwards, clock)
+	pub fn origin(relay: Id, forwards: bool, clock: Deadlines) -> Self {
+		Self::new(NodeName::new(relay), forwards, clock)
 	}
 
 	/// Whether `other` is this node, rather than another origin's.
@@ -551,6 +547,28 @@ impl Node {
 				false => Poll::Pending,
 			}));
 		}
+	}
+
+	/// Whether the node refuses every request for `broadcast` naming no node: it knows the
+	/// claims of its tier, and none of them is available, as when a newer epoch no route
+	/// reaches outranks an older one it still holds a way to.
+	///
+	/// A scoped reader that never saw the newer epoch may also miss its withdrawal.
+	/// After a refusal it waits for a change to its covering routes, so it may need a
+	/// fresh request once the tier clears.
+	pub fn blocks(&self, broadcast: &Broadcast) -> bool {
+		self.lock().router.blocks(broadcast)
+	}
+
+	/// Whether the known tier has no available way for the session `tag` to request
+	/// `broadcast` without naming a node. Unlike [`Self::blocks`], this excludes ways
+	/// back through that session or outside its view.
+	pub fn blocks_for(&self, tag: u64, broadcast: &Broadcast) -> bool {
+		let state = self.lock();
+		let Some(keys) = state.tags.get(&tag) else {
+			return state.router.blocks(broadcast);
+		};
+		state.router.blocks_for(broadcast, keys)
 	}
 
 	/// Let go of everything closed sessions left behind, which nothing serves again once
@@ -731,9 +749,30 @@ impl Stream {
 		result
 	}
 
+	/// Edit in place what the peer asks for, as the session reading for it does when what it
+	/// may be shown changes: nothing goes to the peer to ask for it, and what the old and new
+	/// prefixes both show stays told ([`relay::Router::reshape`]). The queue then holds an
+	/// `Edited` where it takes effect, behind everything queued before, what changed, and
+	/// `Synced` for each added prefix, ahead of anything a later edit queues. What it changes
+	/// reaches the other sessions at the next [`Self::flush`].
+	pub fn reshape(&self, edit: relay::Edit) -> Result<(), Error> {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		let result = state.router.reshape(self.key, edit);
+		state.note(Some(self.key));
+		result
+	}
+
 	/// Tell the other sessions what the messages taken in changed.
 	pub fn flush(&self) {
 		self.node.lock().flush(&self.node);
+	}
+
+	/// Price the session's link at `cost` before the peer answers anything: see
+	/// [`relay::Router::price`].
+	pub fn price(&self, cost: Metric) -> Result<(), Error> {
+		self.node.lock().router.price(self.key, cost)
 	}
 
 	/// Edit what this node asks the peer for, which never forwards for it.
@@ -1134,7 +1173,7 @@ impl State {
 		// no named routes and must never forward back over any sibling.
 		let keys = self.tags.get(&tag);
 		let from = keys.and_then(BTreeSet::first).copied();
-		let Some(origin) = named.or_else(|| self.router.pick(broadcast)) else {
+		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
 			return Some(None);
 		};
 		let Some(next) = self.router.step(origin, broadcast, from) else {

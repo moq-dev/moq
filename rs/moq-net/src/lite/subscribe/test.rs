@@ -280,13 +280,13 @@ fn encode(msg: &Subscribe<'_>, version: Version) -> Result<Vec<u8>, EncodeError>
 fn node_roundtrips_only_on_lite07() {
 	let mut msg = subscribe_sample();
 	msg.node = Some(crate::route::NodeName {
-		relay: 0x7a3f,
+		relay: crate::NodeId::new(0x7a3f).unwrap(),
 		marked: false,
 	});
 	assert_eq!(
 		roundtrip(&msg, Version::Lite07).node,
 		Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		})
 	);
@@ -1239,5 +1239,69 @@ fn group_order_falls_back_before_lite07() {
 
 		let got = crate::coding::decode_from(&mut ascending.as_slice(), version, Subscribe::decode_msg).unwrap();
 		assert_eq!(got.order, Order::Descending, "{version}");
+	}
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn live_max_age_boundaries() {
+	use crate::{ledger, track};
+	use std::time::Duration;
+
+	let ages: Vec<Option<u64>> = serde_json::from_str(include_str!("../../../fixtures/live-max-age.json")).unwrap();
+	let version = Version::Lite07;
+	let mut sent = LiveRanges::new(version, &[]);
+	let mut received = LiveRanges::new(version, &[]);
+	for millis in ages {
+		let max = millis.map(Duration::from_millis);
+		let budget = track::budget(max);
+		assert_eq!(track::max_of(budget), max);
+		assert_eq!(
+			ledger::grace(budget),
+			max.filter(|d| !d.is_zero()).unwrap_or(ledger::GRACE)
+		);
+		let verdict = SubscribeResponse::given_up(1..2, &track::Hole::stale(budget), None, version);
+		match verdict {
+			SubscribeResponse::Old(old) => assert_eq!(Some(old.max_age), max),
+			SubscribeResponse::Drop(_) => assert_eq!(max, None),
+			other => panic!("unexpected verdict {other:?}"),
+		}
+
+		let mut msg = subscribe_sample();
+		msg.max_delay = max;
+		for legacy in [Version::Lite03, Version::Lite04, Version::Lite05, Version::Lite06] {
+			assert_eq!(
+				roundtrip(&msg, legacy).max_delay,
+				max.filter(|_| millis != Some(MAX_SAFE_DELAY_MS))
+			);
+		}
+		msg.ranges = [
+			Anchor::Live {
+				min: Some(Duration::ZERO),
+				max,
+			},
+			Anchor::Joined {
+				at: Position::group(5),
+				max,
+			},
+		]
+		.map(|start| Range {
+			start: Some(start),
+			..Range::OPEN
+		})
+		.into();
+		let got = roundtrip(&msg, version);
+		assert_eq!(got.ranges, msg.ranges);
+		let update = SubscribeUpdate {
+			wanted_group: None,
+			priority: 0,
+			max_delay: None,
+			ranges: sent.edit(&got.ranges).unwrap(),
+			order: track::Order::Descending,
+		};
+		let buf = update.encode_bytes(version).unwrap();
+		let got = crate::coding::decode_buf(&mut buf.as_ref(), version, |r, v| SubscribeUpdate::decode(r, v)).unwrap();
+		received.apply(got.ranges).unwrap();
+		assert_eq!(received.numbered(), [(0, msg.ranges[0]), (1, msg.ranges[1])]);
 	}
 }

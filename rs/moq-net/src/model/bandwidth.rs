@@ -35,8 +35,8 @@ pub use kixel_net::Rate;
 
 /// A rate cap: the sustained rate media may arrive or leave at, and the burst above it.
 ///
-/// What it counts is up to whoever enforces it: a WebRTC ingest counts depacketized media
-/// payload, leaving RTP, SRTP, and UDP overhead outside it.
+/// What it counts is up to whoever enforces it: WebRTC counts RTP media payload,
+/// leaving RTP headers, padding, SRTP, and UDP overhead outside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Cap {
@@ -447,7 +447,7 @@ impl Divider {
 			registry.generation += 1;
 			registry.reserved += u128::from(max.as_bps());
 			registry.entries.insert(id, Entry { demand, priority, max });
-			(id, registry.grants.clone())
+			(id, registry.grants.get_or_insert_default().clone())
 		};
 
 		Ok(Claim {
@@ -1014,8 +1014,9 @@ struct Registry {
 	/// Bumped whenever an entry is added, moved or removed, so a [`Plan`] knows the
 	/// entries it divided are still the registry's.
 	generation: u64,
-	/// The division every share of this registry reads.
-	grants: Arc<Grants>,
+	/// The division every share of this registry reads, made by the first claim: a
+	/// session's registries mostly never see one.
+	grants: Option<Arc<Grants>>,
 }
 
 impl Registry {

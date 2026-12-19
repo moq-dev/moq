@@ -240,6 +240,14 @@ impl Stream {
 		self.reader.poll_received_reset(waiter)
 	}
 
+	/// The code of the peer's reset once a read reached it, else `None`.
+	pub(crate) fn reset_code(&self) -> Option<VarInt> {
+		match self.reader.end {
+			End::Reset(code) => Some(code),
+			End::Reading | End::Finished => None,
+		}
+	}
+
 	/// Resolves once every byte up to the stream's end was read: `None` at a finish, including
 	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
 	///
@@ -299,14 +307,13 @@ impl Reader {
 		Poll::Ready(Err(match err {
 			kuic::recv::Error::Evicted => Error::Evicted,
 			kuic::recv::Error::TooLarge => Error::TooLarge,
+			// The read reached the reset, which freed the stream.
 			kuic::recv::Error::Reset(code) => {
-				// A read with nothing left before the reset freed the stream, while one wanting
-				// more than is left keeps it for a smaller read.
-				if conn.inner.recv_stream(self.id).received_reset().is_err() {
-					self.end = End::Reset(code);
-				}
+				self.end = End::Reset(code);
 				Error::Reset(code)
 			}
+			// A smaller read still takes the bytes left before the reset.
+			kuic::recv::Error::Truncated(code) => Error::Reset(code),
 			err => lost(conn, err),
 		}))
 	}
@@ -439,9 +446,11 @@ impl Drop for Lease<'_> {
 impl tokio::io::AsyncRead for Stream {
 	fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx);
 		let mut unfilled = buf.initialize_unfilled();
-		let read = ready!(this.reader.poll_read_buf(waiter, &mut unfilled))?;
+		let read = ready!(
+			this.park
+				.poll(cx, |waiter| this.reader.poll_read_buf(waiter, &mut unfilled))
+		)?;
 		buf.advance(read.unwrap_or(0));
 		Poll::Ready(Ok(()))
 	}
@@ -468,7 +477,7 @@ impl Drop for Stream {
 pub enum Error {
 	/// The peer abandoned transmitting data on this stream
 	///
-	/// Carries an application-defined error code.
+	/// Carries an application-defined error code. A lease that wanted more than the bytes left before the reset fails with this too, and a smaller one still takes them.
 	#[error("stream reset by peer: error {0}")]
 	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it

@@ -9,14 +9,11 @@ use super::*;
 ///
 /// # Age and skipping
 ///
-/// A live join's `max` applies as this cursor reads, exactly as it does on the
-/// arrival cursor: a group is skipped once its *reach*, where its immediate successor
-/// begins, is that far behind the newest frame on the track. Nothing weaker convicts it,
-/// because the reach is the only proof that *every* frame it could still hold is past the
-/// budget: a group's own timestamps say where it starts presenting, not where it stops,
-/// and an unstamped successor leaves it unbounded and therefore kept. A backlog inside
-/// the budget is still delivered whole, as a burst in order, which is what a decoder
-/// reading a gap-free key needs.
+/// A live join applies the same [budget](Start::Live) as the arrival cursor.
+/// The wall clock starts at the next arrival. Media time measures from a whole
+/// group's end or the lowest known timestamp in any higher group, even across holes.
+/// A backlog inside the budget is still delivered whole, in order.
+///
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
 /// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.
@@ -216,6 +213,11 @@ pub enum Item {
 }
 
 impl Ordered {
+	/// The lowest resolved start of the ranges as of the last read. See [`Subscriber::floor`].
+	pub fn floor(&self) -> Option<u64> {
+		self.inner.floor()
+	}
+
 	/// The track's [`Info`], resolved when the subscription was established.
 	pub fn info(&self) -> &Info {
 		self.inner.info()
@@ -269,20 +271,19 @@ impl Ordered {
 			return Poll::Ready(Ok(None));
 		}
 		let mut idle = idle::Idle::start(&mut self.idle, waiter);
-		// Taken once for the whole read: taking it again may retire it for a fresh one,
-		// dropping what the read registered on so far.
-		let parked = idle.waiter();
-		let polled = self.poll_item(parked);
-		let rest = match &polled {
-			Poll::Pending => Some(Rest::Pending),
-			Poll::Ready(Ok(None)) => {
-				// The ranges are what can move past an end, as a widening update does through
-				// a [`Control`], whose write wakes this registration.
-				let _ = self.inner.preferences().poll_ref(parked, |_| Poll::<()>::Pending);
-				Some(Rest::End)
-			}
-			Poll::Ready(_) => None,
-		};
+		let (polled, rest) = idle.with_waiter(|parked| {
+			let polled = self.poll_item(parked);
+			let rest = match &polled {
+				Poll::Pending => Some(Rest::Pending),
+				Poll::Ready(Ok(None)) => {
+					// A widening update can reopen an end. Stay parked on the ranges until then.
+					let _ = self.inner.preferences().poll_ref(parked, |_| Poll::<()>::Pending);
+					Some(Rest::End)
+				}
+				Poll::Ready(_) => None,
+			};
+			(polled, rest)
+		});
 		idle.finish(&mut self.idle, rest.unwrap_or(Rest::Pending), rest.is_some());
 		polled
 	}
@@ -293,7 +294,11 @@ impl Ordered {
 			self.started = true;
 			self.find_gap(true, waiter);
 		}
-		let read = self.read(waiter);
+		let mut scan = Scan::next(true);
+		let read = self.read(&mut scan, waiter);
+		if matches!(scan, Scan::Yielded) {
+			return Poll::Pending;
+		}
 		// After the read, which judged what it walked past: a group it handed out leaves only
 		// what that queued, and anything else judges the live edge for the gaps it parks on.
 		self.find_gap(!matches!(read, Poll::Ready(Ok(Some(_)))), waiter);
@@ -319,6 +324,9 @@ impl Ordered {
 						};
 						let below = span.start..span.end.min(key);
 						let item = self.take_gap(at, below, resume);
+						// The cursor hands out nothing below a group it handed out in key order, so
+						// any group read while one is held lies below it and goes out first.
+						debug_assert!(self.held.is_none(), "a group is held past {key}");
 						self.held = Some(Box::new(group));
 						Poll::Ready(Ok(Some(item)))
 					}
@@ -352,7 +360,7 @@ impl Ordered {
 	}
 
 	/// The next group in key order: the one held behind a gap, if the ranges still cover it.
-	pub(super) fn read(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
+	pub(super) fn read(&mut self, scan: &mut Scan, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
 		if let Some(group) = self.held.take() {
 			let key = group.start;
 			// One step: the cursor runs first, refusing every group past this one, then the group
@@ -361,13 +369,17 @@ impl Ordered {
 			// finishing, whose end may rule a range out, so whatever changes after the judgment
 			// wakes it. A closed track skips the run, draining what it holds before its abort.
 			let mut failed = None;
+			// What the run came to short of a group: it parked, or the read ended.
+			let mut run = None;
 			if !self.inner.is_closed() {
 				let _ = group.poll_closed(waiter);
-				match self
-					.inner
-					.poll_group_in(true, Pick::Next, |_, lower| lower.key() < key, waiter)
-				{
-					Poll::Pending | Poll::Ready(Ok(None)) => {}
+				match self.inner.poll_group_in(scan, |_, lower| lower.key() < key, waiter) {
+					Poll::Pending if matches!(scan, Scan::Yielded) => {
+						self.held = Some(group);
+						return Poll::Pending;
+					}
+					Poll::Pending => run = Some(Poll::Pending),
+					Poll::Ready(Ok(None)) => run = Some(Poll::Ready(Ok(None))),
 					Poll::Ready(Ok(Some(lower))) => {
 						self.held = Some(group);
 						self.inner.settle(lower.start);
@@ -377,6 +389,11 @@ impl Ordered {
 					// cover goes out first, and the next read runs into the failure again.
 					Poll::Ready(Err(err)) => failed = Some(err),
 				}
+			}
+			// Registered before the judgment: a closed track's read may end waiting for the ranges
+			// to widen, and nothing else wakes it.
+			if self.inner.is_closed() {
+				let _ = self.inner.preferences().poll_ref(waiter, |_| Poll::<()>::Pending);
 			}
 			match self.inner.held(key, group.end()) {
 				Held::Keep => return Poll::Ready(Ok(Some(*group))),
@@ -388,8 +405,36 @@ impl Ordered {
 					return failed.map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 				}
 				// A range moved off it with nothing in range above waits for the range to widen
-				// again, and the read waits or ends as it does for capped ranges.
-				Held::Wait => self.held = Some(group),
+				// again, and the read waits or ends as it does for capped ranges, taking no group past
+				// it: the run, capped at it, saw the read park or end. A closed track skipped the run,
+				// so it runs capped now: a group below goes first, and a group past it, refused, stays
+				// unread while the read ends as the track did, keeping this one for a widening.
+				Held::Wait => {
+					self.held = Some(group);
+					if let Some(err) = failed {
+						return Poll::Ready(Err(err));
+					}
+					if let Some(run) = run {
+						return run;
+					}
+					let mut refused = false;
+					let read = self.inner.poll_group_in(
+						scan,
+						|_, lower| {
+							refused = lower.key() >= key;
+							!refused
+						},
+						waiter,
+					);
+					return match read {
+						Poll::Ready(Ok(Some(lower))) => {
+							self.inner.settle(lower.start);
+							Poll::Ready(Ok(Some(lower)))
+						}
+						Poll::Pending if refused => self.inner.poll_closed_end(),
+						read => read,
+					};
+				}
 				Held::Pass => {}
 				// Kept, so the ranges changing again judges it afresh.
 				Held::Refused(err) => {
@@ -401,7 +446,7 @@ impl Ordered {
 				return Poll::Ready(Err(err));
 			}
 		}
-		let read = self.inner.poll_next_group(waiter);
+		let read = self.inner.poll_group_in(scan, |_, _| true, waiter);
 		if let Poll::Ready(Ok(Some(group))) = &read {
 			// Handed out, so no later cut or drop of it is a gap.
 			self.inner.settle(group.start);
@@ -481,7 +526,8 @@ impl Ordered {
 					self.gaps.insert(range.start, (range.end, hole));
 				}
 				// A skip was never a group: nothing was given up, and it replaces a drop
-				// still waiting.
+				// still waiting. That is all a skip does here, so a fresh reader's first drop scan
+				// may leave out every skip outside what it may miss (see `Cursor::fresh_order`).
 				Hole::Skip => self.forget_gaps(range),
 			}
 		}

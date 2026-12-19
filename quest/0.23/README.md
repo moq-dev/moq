@@ -4,9 +4,8 @@
 
 All semver-breaking changes for `0.23`: breaking public API, CLI flag, config
 key, environment variable, and binding changes together with wire-changing and
-combined API+wire work (`kixel-01-wip`, `moq-lite-08-wip`, catalog or container
-format breaks, unbounded-group wire changes, and in-place MPEG-TS descriptor
-updates).
+combined API+wire work (`kixel-00-wip`, `moq-lite-08-wip`, catalog or container
+format breaks, cache-aware routing, and in-place MPEG-TS descriptor updates).
 
 ## Plan
 
@@ -21,8 +20,7 @@ moves to [0.24](/quest/0.24/README.md) / [parked](/quest/parked/README.md)) by
 removing the phase item under `## Waiting` and `## Required` below. Keeping `0.22.0` and
 `0.22.x` alive until `0.23` publishes leaves `0.22.0` open for `release`
 backport ports, velocity/signal-only flakes, and the recurring on-demand
-`release/cut.md`, and leaves `0.22.x` open for `audit-perf.md` and
-`vendor-sync/` without re-blocking `0.23`; both still sort ahead of `0.23` in
+`release/cut.md`, and leaves `0.22.x` open for `audit-perf.md` without re-blocking `0.23`; both still sort ahead of `0.23` in
 `comparePaths`.
 
 Retire this milestone with `quest rm` once empty after `0.23` publishes.

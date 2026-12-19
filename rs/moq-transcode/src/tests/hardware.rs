@@ -71,6 +71,7 @@ fn hardware_available() -> bool {
 )]
 #[tokio::test]
 async fn end_to_end_hardware() {
+	kio::clock::host_time(); // Real hardware decoder and encoder.
 	#[cfg(not(target_os = "linux"))]
 	if !hardware_available() {
 		eprintln!("skipping: no hardware decoder + encoder available");
@@ -107,4 +108,39 @@ async fn end_to_end_hardware() {
 	assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
 
 	transcoder.abort();
+}
+
+/// A progressive SPS leaves no hardware field hint for forced filtering.
+#[cfg_attr(target_os = "linux", ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia")]
+#[cfg_attr(target_os = "windows", ignore = "requires DXVA decode")]
+#[tokio::test(start_paused = true)]
+async fn deinterlace_mislabelled_hardware() {
+	#[cfg(not(target_os = "linux"))]
+	if !hardware_available() {
+		return;
+	}
+	deinterlace::mislabelled(hardware_config()).await;
+}
+
+/// 1080i MBAFF, IDR + P. The stream reports bottom field first. Either
+/// field is a valid single-rate reference. Generated with libx264 using
+/// `-f lavfi -i "nullsrc=s=1920x1080:r=30,geq=lum='if(lt(X,960),if(mod(Y,2),210,40),170)':cb=128:cr=128"`
+/// and `-frames:v 2 -c:v libx264 -x264-params interlaced=1:tff=1:bframes=0:aud=1 -crf 14 -f h264`.
+#[cfg_attr(target_os = "linux", ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia")]
+#[cfg_attr(target_os = "windows", ignore = "requires interlaced DXVA decode")]
+#[tokio::test(start_paused = true)]
+async fn deinterlace_1080i_before_scaling() {
+	#[cfg(not(target_os = "linux"))]
+	if !hardware_available() {
+		return;
+	}
+	let sample = bytes::Bytes::from_static(include_bytes!("../../../moq-video/src/decode/test_data/1080i.h264"));
+	let second = sample.windows(5).rposition(|nal| nal == [0, 0, 0, 1, 9]).unwrap();
+	deinterlace::verify(
+		hardware_config(),
+		true,
+		[sample.slice(..second), sample.slice(second..)],
+		720,
+	)
+	.await;
 }

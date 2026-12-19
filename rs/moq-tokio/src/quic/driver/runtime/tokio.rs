@@ -7,15 +7,11 @@ use tokio::io::Interest;
 
 use super::AsyncUdpSocket;
 
-/// Register `sock` with the current tokio runtime, else the fallback.
+/// Register `sock` with the QUIC reactor.
 pub(crate) fn wrap_udp_socket(sock: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
-	// QUIC on a real socket races the network on the host clock: pacing, acks, and loss
-	// detection fire whenever the scheduler lets them.
-	kio::clock::host_time();
-	let _runtime = crate::runtime::enter();
 	Ok(Box::new(UdpSocket {
 		inner: kuic_sock::udp::UdpSocketState::new((&sock).into())?,
-		io: tokio::net::UdpSocket::from_std(sock)?,
+		io: crate::runtime::udp_socket(sock)?,
 	}))
 }
 
@@ -105,7 +101,7 @@ mod tests {
 			segment_size: None,
 			src_ip: None,
 		};
-		let result = std::future::poll_fn(|cx| slot.poll_send(&transmit, cx)).await;
+		let result = std::future::poll_fn(|cx| slot.poll_send(&transmit, crate::quic::driver::Payload::Data, cx)).await;
 
 		let err = result.expect_err("an unroutable send must reach the connection");
 		assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);

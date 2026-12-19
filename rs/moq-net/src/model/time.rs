@@ -484,12 +484,6 @@ impl Timestamp {
 	pub(crate) fn later(self, other: Self) -> Self {
 		if other > self { other } else { self }
 	}
-
-	/// The earlier of two timestamps of one track, which share a scale; `self` when they
-	/// don't compare.
-	pub(crate) fn earlier(self, other: Self) -> Self {
-		if other < self { other } else { self }
-	}
 }
 
 impl TryFrom<std::time::Duration> for Timestamp {

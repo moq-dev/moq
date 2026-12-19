@@ -314,6 +314,20 @@ impl RangeFills {
 		Some((groups.clone(), Refusal::Passing(StreamError::NotFound)))
 	}
 
+	/// Refuse only this demand. The track may forget a debt eviction before the
+	/// fill answers it, so also use the evidence kept by the fill itself.
+	fn refuse_unholdable(&mut self, serving: &track::Producer, groups: Range<u64>, unfit: &RangeSet<u64>) {
+		let mut unholdable = serving.unholdable(groups.clone());
+		unholdable.extend(
+			unfit
+				.overlapping(&groups)
+				.map(|run| run.start.max(groups.start)..run.end.min(groups.end)),
+		);
+		for run in unholdable {
+			self.refused.insert(run, Refusal::Passing(StreamError::Evicted));
+		}
+	}
+
 	/// Settle each held fill against what the subscription refused, open a [`Recovery`] for
 	/// each run it will not deliver, and recompute what to ask. `accounted` is the tail of
 	/// the subscription the fills ride, if one is open, and `read` whether anyone still reads
@@ -349,6 +363,14 @@ impl RangeFills {
 				self.refused.insert(gap, Refusal::Skipped);
 			}
 		}
+		let mut asked = RangeSet::new();
+		let mut unfit = RangeSet::new();
+		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
+			if let Some(run) = fill.next_run() {
+				asked.insert(run);
+			}
+			unfit.extend(fill.unfit());
+		}
 		// The groups the subscription already spent (accounted for, or forgot whether it did),
 		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
@@ -359,33 +381,13 @@ impl RangeFills {
 		// nothing more.
 		if let Some(accounted) = accounted {
 			let tail = accounted.read();
-			let mut asked = RangeSet::new();
-			// A recovery a fill held that a debt evicted before the fill answered it, too big
-			// to hold again: as `unholdable` says of the groups whose eviction the track still
-			// records, kept with the fill so neither a grace nor a debt forgets it.
-			let mut unfit = RangeSet::new();
-			for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
-				if let Some(run) = fill.next_run() {
-					asked.insert(run);
-				}
-				unfit.extend(fill.unfit());
-			}
 			for run in asked.iter() {
 				for gone in tail.spent(run.clone()) {
 					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
 						for owed in self.unrefused(gap) {
 							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
 								let once = once.start.max(owed.start)..once.end.min(owed.end);
-								let mut unholdable = serving.unholdable(once.clone());
-								unholdable.extend(
-									unfit
-										.overlapping(&once)
-										.map(|run| run.start.max(once.start)..run.end.min(once.end)),
-								);
-								for unholdable in unholdable.iter() {
-									self.refused
-										.insert(unholdable.clone(), Refusal::Passing(StreamError::NotFound));
-								}
+								self.refuse_unholdable(serving, once, &unfit);
 							}
 							for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
 								self.recover.insert(fresh);
@@ -413,7 +415,7 @@ impl RangeFills {
 		let mut violation = None;
 		self.recoveries.retain_mut(|recovery| match recovery.poll(waiter) {
 			Poll::Ready(Ok(refused)) => {
-				done.push(refused);
+				done.push((recovery.groups.clone(), refused));
 				false
 			}
 			Poll::Ready(Err(err)) => {
@@ -425,7 +427,7 @@ impl RangeFills {
 		if let Some(err) = violation {
 			return Err(err);
 		}
-		for refused in done {
+		for (_, refused) in &done {
 			for (groups, refusal) in refused.iter() {
 				self.refused.insert(groups.clone(), refusal.clone());
 			}
@@ -440,9 +442,19 @@ impl RangeFills {
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		self.cover();
-		// A run's own subscription answers only below its start, so what lies past it is asked
-		// again rather than counted recovered.
 		if self.per_run {
+			// A legacy recovery caps at the first group it gets. Only its final
+			// range has been tried, and explicit upstream verdicts still stand.
+			for (groups, _) in done {
+				for gap in self.recovering.gaps(&groups).collect::<Vec<_>>() {
+					for owed in self.unrefused(gap) {
+						for run in asked.overlapping(&owed) {
+							let still = run.start.max(owed.start)..run.end.min(owed.end);
+							self.refuse_unholdable(serving, still, &unfit);
+						}
+					}
+				}
+			}
 			self.recovered = self.recovering.clone();
 		}
 
@@ -759,6 +771,7 @@ impl Recovery {
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
+			recovery: true,
 			producer: serving.clone(),
 			framing: lite::Framing::new(serving.info(), serve.subscriber.version),
 		};
@@ -973,13 +986,13 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Start(start))
 							if active.started.is_none() && start.id == 0 =>
 						{
-							// Below its start the publisher delivers nothing.
 							let from = start.start.unwrap_or(groups.end);
-							given_up(
-								groups.start..from.clamp(groups.start, groups.end),
-								Refusal::Passing(StreamError::NotFound),
-								None,
-							);
+							// Lite-07 has already sent FIN. Leave the prefix outstanding until
+							// the peer's verdicts or FIN so a reset still answers the gaps.
+							if !version.has_skip() {
+								let prefix = groups.start..from.clamp(groups.start, groups.end);
+								given_up(prefix, Refusal::Passing(StreamError::NotFound), None);
+							}
 							active.started = Some(start.start);
 							self.start = Some(start.start);
 							// Starting past the run answers all of it, so nothing more is asked.
@@ -988,16 +1001,13 @@ impl Recovery {
 								cap(&self.groups, active)?;
 							}
 						}
-						// Before lite-07 a drop only ever named staleness. A lite-07 drop is this
-						// subscription's alone, so it answers the fills owing the groups now. Below
-						// its start the SUBSCRIBE_START already answered them, which a publisher
-						// naming them again, as an OLD too, does not change.
+						// Only legacy drops leave START's answer standing.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							let refusal = match version.has_skip() {
-								true => Refusal::Passing(StreamError::NotFound),
-								false => Refusal::Stale,
-							};
-							given_up(dropped.groups, refusal, answered);
+							if version.has_skip() {
+								given_up(dropped.groups, Refusal::Passing(StreamError::NotFound), None);
+							} else {
+								given_up(dropped.groups, Refusal::Stale, answered);
+							}
 						}
 						// Never produced, such as the keys between two sparse group starts: the copy
 						// records the skip, as the subscription itself does, and a fill owing one is
@@ -1009,7 +1019,10 @@ impl Recovery {
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
-							given_up(old.groups, Refusal::Stale, answered);
+							let named = old.groups.start.max(groups.start)..old.groups.end.min(groups.end);
+							self.serving
+								.give_up(named, track::Hole::stale(old.max_age).capped(active.stale_cap));
+							given_up(old.groups, Refusal::Stale, None);
 						}
 						// Nothing at or past the track's end will be produced. Lite-05 specified an
 						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
@@ -1026,13 +1039,30 @@ impl Recovery {
 						// A second START or END, or a START for a range it never asked.
 						Recv::Message(msg) => {
 							tracing::warn!(?msg, "unexpected recovery subscribe response");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(super::protocol_violation(
+								&self.serve.subscriber.session,
+								Error::ProtocolViolation,
+							)));
 						}
 						// The publisher FINs in reply to ours. On one-shot SUBSCRIBE+FIN, QUIC does
 						// not order the bidi FIN behind uni Group Streams, so wait for any stream
 						// still arriving/reading before removing the subscription entry. Lite-07
 						// names every start without a grace timer.
 						Recv::Ended if *finished => {
+							// START rules out delivery, but only FIN rules out a more specific
+							// verdict. Include refusals already handed to fills in earlier polls.
+							if version.has_skip()
+								&& let Some(end) = answered
+								&& groups.start < end
+							{
+								let prefix = groups.start..end;
+								if let Ok(mut tail) = active.tail.write() {
+									tail.account(prefix.clone(), now);
+								}
+								for gap in self.refused.gaps(&prefix) {
+									self.fresh.insert(gap, Refusal::Passing(StreamError::NotFound));
+								}
+							}
 							let settled = {
 								let tail = active.tail.read();
 								tail.covers(groups.clone()) && !tail.is_reading()
@@ -1048,6 +1078,11 @@ impl Recovery {
 								*draining = Some(Box::new(settle));
 							}
 						}
+						Recv::Ended
+							if version == lite::Version::Lite05 && active.end.is_some() && active.started.is_none() =>
+						{
+							self.end(StreamError::NotFound);
+						}
 						// Or once it finished the track, before every stream it opened landed.
 						Recv::Ended if active.end.is_some() => {
 							// At most the grace: no max delay bounds the tail's own, and before lite-07
@@ -1060,15 +1095,21 @@ impl Recovery {
 
 						Recv::Ended => {
 							tracing::warn!("recovery subscribe ended without SUBSCRIBE_END");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(super::protocol_violation(
+								&self.serve.subscriber.session,
+								Error::ProtocolViolation,
+							)));
 						}
 						// Malformed bytes are a violation, as on the subscription itself.
 						Recv::Malformed(err) => {
 							tracing::warn!(%err, "malformed recovery subscribe response");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(super::protocol_violation(
+								&self.serve.subscriber.session,
+								Error::ProtocolViolation,
+							)));
 						}
 						// A reset, or a FIN inside a message, gives up what is left with its reason.
-						Recv::Reset(err) => {
+						Recv::Reset(err, _) | Recv::Truncated(err) => {
 							tracing::debug!(%err, "recovery subscribe ended");
 							self.end(StreamError::from(&err));
 						}

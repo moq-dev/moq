@@ -449,7 +449,8 @@ pub(crate) struct Bbr3 {
     /// entering ProbeRTT, where competing BBR flows converge.
     probe_rtt_skip_app_limited: bool,
     /// Set once loss or CE signalled congestion since BBR.min_rtt_stamp last moved, holding the
-    /// lowest RTT sample since the latest signal. Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
+    /// lowest RTT sample since the latest signal. While set, it rules out duplicate probe fill.
+    /// Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
     /// denies a skip: the flow shares a full queue whose delay only ProbeRTT re-measures, and
     /// beside a loss-based flow, skipping would hold BBR.min_rtt below the queue that flow keeps
     /// and yield to it. Persistent loss with a queue thus never postpones ProbeRTT.
@@ -636,26 +637,9 @@ impl Bbr3 {
         // The 1200-based default may not hold one datagram of a larger MTU, which would block
         // the first packet with nothing in flight to ever open the window.
         let initial_cwnd = config.initial_window.max(min_pipe_cwnd);
-        let startup_pacing_gain = config.startup_pacing_gain.unwrap_or(STARTUP_PACING_GAIN);
-        let default_pacing_gain = config.default_pacing_gain.unwrap_or(DEFAULT_PACING_GAIN);
-        let probe_bw_down_pacing_gain = config
-            .probe_bw_down_pacing_gain
-            .unwrap_or(PROBE_BW_DOWN_PACING_GAIN);
-        let probe_bw_up_pacing_gain = config
-            .probe_bw_up_pacing_gain
-            .unwrap_or(PROBE_BW_UP_PACING_GAIN);
-        let drain_pacing_gain = config.drain_pacing_gain.unwrap_or(DRAIN_PACING_GAIN);
-        let pacing_margin_percent = config
-            .pacing_margin_percent
-            .unwrap_or(PACING_MARGIN_PERCENT);
-        let default_cwnd_gain = config.default_cwnd_gain.unwrap_or(DEFAULT_CWND_GAIN);
-        let probe_bw_up_cwnd_gain = config
-            .probe_bw_up_cwnd_gain
-            .unwrap_or(PROBE_BW_UP_CWND_GAIN);
-        let probe_rtt_cwnd_gain = config.probe_rtt_cwnd_gain.unwrap_or(PROBE_RTT_CWND_GAIN);
         // the calculation for initial pacing rate described here <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.2>
         let nominal_bandwidth = initial_cwnd as f64 / 0.001;
-        let pacing_rate = startup_pacing_gain * nominal_bandwidth;
+        let pacing_rate = STARTUP_PACING_GAIN * nominal_bandwidth;
         Self {
             smss,
             initial_cwnd,
@@ -668,17 +652,17 @@ impl Bbr3 {
             pacer: Pacer::new(init.rtt, initial_cwnd, init.mtu, init.now),
             // Keep the first flight conservative until an ACK measures the path's RTT.
             send_quantum: smss,
-            pacing_gain: startup_pacing_gain,
-            startup_pacing_gain,
-            default_pacing_gain,
-            probe_bw_down_pacing_gain,
-            probe_bw_up_pacing_gain,
-            drain_pacing_gain,
-            pacing_margin_percent,
-            cwnd_gain: default_cwnd_gain,
-            default_cwnd_gain,
+            pacing_gain: STARTUP_PACING_GAIN,
+            startup_pacing_gain: STARTUP_PACING_GAIN,
+            default_pacing_gain: DEFAULT_PACING_GAIN,
+            probe_bw_down_pacing_gain: PROBE_BW_DOWN_PACING_GAIN,
+            probe_bw_up_pacing_gain: PROBE_BW_UP_PACING_GAIN,
+            drain_pacing_gain: DRAIN_PACING_GAIN,
+            pacing_margin_percent: PACING_MARGIN_PERCENT,
+            cwnd_gain: DEFAULT_CWND_GAIN,
+            default_cwnd_gain: DEFAULT_CWND_GAIN,
             probe_rng,
-            probe_bw_up_cwnd_gain,
+            probe_bw_up_cwnd_gain: PROBE_BW_UP_CWND_GAIN,
             state: BbrState::Startup,
             undo_state: None,
             round_count: 0,
@@ -718,7 +702,7 @@ impl Bbr3 {
             min_rtt_filter_len: MIN_RTT_FILTER_LEN,
             // Infinity, as for `min_rtt`: a min filter zero-initialized is never lowered.
             later_min_rtt: Duration::from_secs(u64::MAX),
-            probe_rtt_cwnd_gain,
+            probe_rtt_cwnd_gain: PROBE_RTT_CWND_GAIN,
             probe_rtt_duration: Duration::from_millis(PROBE_RTT_DURATION_MS),
             probe_rtt_cwnd: u64::MAX,
             probe_rtt_skip_app_limited: false,
@@ -904,18 +888,19 @@ impl Bbr3 {
         }
     }
 
+    /// equivalent to IsProbingBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
+    fn is_probing_bw(&self) -> bool {
+        matches!(
+            self.state,
+            BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Refill | ProbeBwSubstate::Up)
+        )
+    }
+
     /// equivalent to BBRAdaptLowerBoundsFromCongestion <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.3>
     fn adapt_lower_bounds_from_congestion(&mut self) {
-        match self.state {
-            BbrState::ProbeBw(ProbeBwSubstate::Refill)
-            | BbrState::ProbeBw(ProbeBwSubstate::Up)
-            | BbrState::Startup => {}
-            _ => {
-                if self.loss_in_round || self.ce_in_round {
-                    self.init_lower_bounds();
-                    self.loss_lower_bounds();
-                }
-            }
+        if (self.loss_in_round || self.ce_in_round) && !self.is_probing_bw() {
+            self.init_lower_bounds();
+            self.loss_lower_bounds();
         }
     }
 
@@ -964,7 +949,7 @@ impl Bbr3 {
             self.extra_acked_interval_start = Some(now);
             expected_delivered = 0;
         }
-        self.extra_acked_delivered += newly_acked;
+        self.extra_acked_delivered = self.extra_acked_delivered.saturating_add(newly_acked);
 
         let mut extra = self
             .extra_acked_delivered
@@ -1270,12 +1255,14 @@ impl Bbr3 {
 
     /// equivalent to BBRIsTimeToCruise <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     ///
-    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw.
+    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw, here capped by
+    /// `bw_delay`: once the delay bound or KBR's step-down has measured the path slower than a
+    /// stale max_bw, Down drains the queue to that rate's BDP instead of the old rate's.
     fn maybe_update_budget_and_time_to_cruise(&mut self) -> bool {
         if self.inflight > self.inflight_with_headroom() {
             return false;
         }
-        if self.inflight > self.get_inflight(self.max_bw, 1.0) {
+        if self.inflight > self.get_inflight(self.max_bw.min(self.bw_delay), 1.0) {
             return false;
         }
         true
@@ -1585,13 +1572,17 @@ impl Bbr3 {
         self.set_cwnd(newly_acked);
     }
 
+    fn growing_window(&self) -> bool {
+        self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd
+    }
+
     /// equivalent to BBRSetCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.6>
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
-            self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
-            self.cwnd += newly_acked;
+            self.cwnd = Ord::min(self.cwnd.saturating_add(newly_acked), self.max_inflight);
+        } else if self.growing_window() {
+            self.cwnd = self.cwnd.saturating_add(newly_acked);
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
@@ -1605,7 +1596,7 @@ impl Bbr3 {
     /// BBR.bw * BBR.min_rtt for `target_inflight`.
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        inflight_cap = inflight_cap.saturating_add(self.extra_acked);
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
 
@@ -1615,7 +1606,7 @@ impl Bbr3 {
         let mut inflight_cap = Ord::max(inflight_cap, self.offload_budget);
         inflight_cap = Ord::max(inflight_cap, self.min_pipe_cwnd);
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-            inflight_cap += 2 * self.smss;
+            inflight_cap = inflight_cap.saturating_add(2 * self.smss);
         }
         inflight_cap
     }
@@ -1707,7 +1698,9 @@ impl Bbr3 {
             self.init_pacing_rate_from_rtt();
         }
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        // CE on an ACK-only packet can end Startup before the first delivery sample.
+        // Keep the initial rate until bandwidth can set the pace.
+        if (self.full_bw_reached && self.bw > 0.0) || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -1977,7 +1970,13 @@ impl Bbr3 {
             BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill,
             _ => false,
         };
-        if !probing || self.min_rtt == Duration::from_secs(u64::MAX) {
+        // A competing flow can inflate even the minimum RTT, making a full queue
+        // look like spare inflight capacity. After loss or CE, leave probing to
+        // real traffic until the min RTT filter restarts or the loss is undone.
+        if !probing
+            || self.min_rtt == Duration::from_secs(u64::MAX)
+            || self.probe_rtt_congested.is_some()
+        {
             return None;
         }
         let bw = self.bw.min(self.aged_bw());
@@ -2009,9 +2008,8 @@ impl Bbr3 {
     /// Startup, Drain, and ProbeRTT are BBR3's own: Startup ends on its plateau or on loss, and
     /// Drain and ProbeRTT already send below the estimate.
     ///
-    /// A round that has measured no rate, as a zero-interval sample leaves it, bounds nothing,
-    /// as `update_max_bw` skips that sample: a zero bound would stop pacing until a probe the
-    /// path carries raised it.
+    /// A round that has measured no rate bounds nothing, as `update_max_bw` skips such a sample:
+    /// a zero bound would stop pacing until a probe the path carries raised it.
     fn bound_queue_growth(&mut self, now: Instant) {
         let Some(rs) = self.rs else {
             return;
@@ -2267,11 +2265,9 @@ impl Controller for Bbr3 {
                 delivery,
             );
         }
-        // The ACK that ends a loss round acknowledges the first packet sent after that round's
-        // first loss, which is also what ends the recovery that loss began. The model steps
-        // judge the round they close, so they see the recovery as it was: otherwise Startup's
-        // high-loss exit, which asks for a full round in recovery, misses every round one
-        // recovery episode spans, and an application-limited sender never leaves Startup.
+        // A packet sent at recovery entry can end the loss round. Only a later send can
+        // also end recovery. When one ACK ends both, Startup's high-loss check must still
+        // see that the sender spent the whole round in recovery.
         if let Some(sent) = latest_sent {
             self.check_recovery_done(sent);
         }
@@ -2325,6 +2321,13 @@ impl Controller for Bbr3 {
         // No ACK may follow a loss timer, and a loss that ends ProbeBW_UP drops its gains.
         self.update_control_parameters(0);
         if loss.persistent {
+            // The loss round can end before recovery restores cwnd. Seed its first cut from
+            // the window before the collapse, as Linux BBRv3 does on entry to TCP_CA_Loss.
+            // https://github.com/google/bbr/blob/90210de4b779d40496dee0b89081780eeddf2a60/net/ipv4/tcp_bbr.c#L2329-L2335
+            // Ending ProbeBW_UP clears the round unless another loss follows in this batch.
+            if !self.is_probing_bw() && self.loss_in_round && self.inflight_shortterm == u64::MAX {
+                self.inflight_shortterm = self.cwnd.max(self.prior_cwnd);
+            }
             self.cwnd = self.min_pipe_cwnd;
         }
     }
@@ -2412,8 +2415,14 @@ impl Controller for Bbr3 {
         self.max_ack_delay = requested_max_ack_delay;
     }
 
-    fn in_startup(&self) -> bool {
+    fn needs_dense_acks(&self) -> bool {
+        // A round can start on an application-limited sample even while a keyframe
+        // fills the window. Wait for a whole round without blocking on it.
         self.state == BbrState::Startup
+            && (self.app_limited_rounds < MAX_FULL_BW_COUNT
+                || self.is_cwnd_limited
+                || self.cwnd_limited_this_round
+                || self.growing_window())
     }
 
     fn window(&self) -> u64 {
@@ -2514,26 +2523,11 @@ struct LossMarks {
     loss_round: bool,
 }
 
-/// Configuration for the BBRv3 congestion controller
-/// Different pacing_gains can be set to modify the multiplier used to
-/// increase the sending rates.
-/// Different cwnd_gains can be set to modify the multiplier used to increase
-/// the congestion windows.
-/// All of these parameters are specific to different states of the algorithm: see `BbrState`
-/// `pacing_margin_percent` is used to set a margin when calculating the `pacing_rate` in order
-/// to not send at 100% capacity when calculating pacing.
+/// Configuration for the BBRv3 congestion controller: plain BBRv3 by default, or KBR via
+/// [`Config::kbr`]
 #[derive(Debug, Clone)]
 pub struct Config {
     initial_window: u64,
-    startup_pacing_gain: Option<f64>,
-    default_pacing_gain: Option<f64>,
-    probe_bw_down_pacing_gain: Option<f64>,
-    probe_bw_up_pacing_gain: Option<f64>,
-    probe_bw_up_cwnd_gain: Option<f64>,
-    probe_rtt_cwnd_gain: Option<f64>,
-    drain_pacing_gain: Option<f64>,
-    pacing_margin_percent: Option<f64>,
-    default_cwnd_gain: Option<f64>,
     delay_bound: bool,
     rtt_step_down: bool,
     #[cfg(feature = "_ablation")]
@@ -2624,15 +2618,6 @@ impl Default for Config {
             // Bounded by the datagram size a path starts at, not [`MAX_DATAGRAM_SIZE`] (the
             // RFC 9000 ceiling), which would clamp 14720 up to 9x the intended window.
             initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
-            startup_pacing_gain: None,
-            default_pacing_gain: None,
-            probe_bw_down_pacing_gain: None,
-            probe_bw_up_pacing_gain: None,
-            probe_bw_up_cwnd_gain: None,
-            probe_rtt_cwnd_gain: None,
-            drain_pacing_gain: None,
-            pacing_margin_percent: None,
-            default_cwnd_gain: None,
             delay_bound: false,
             rtt_step_down: false,
             #[cfg(feature = "_ablation")]
@@ -2649,6 +2634,9 @@ impl Factory for Config {
 
 #[cfg(test)]
 mod test {
+    mod clock;
+    mod recovery;
+
     use super::*;
     use crate::Acked;
     use std::cell::Cell;
@@ -7296,7 +7284,8 @@ mod test {
     }
 
     /// An interval shorter than the previous min RTT counts when this ACK lowers the RTT, and a
-    /// zero interval carries no bandwidth rather than the previous sample's.
+    /// zero interval, which only a zero RTT admits, counts as one microsecond rather than
+    /// carrying no bandwidth or the previous sample's.
     #[test]
     fn short_intervals() {
         let mut sim = scripted();
@@ -7314,8 +7303,8 @@ mod test {
         let rs = sim.bbr.rs.unwrap();
         // Packet 2 was sent after two packets were delivered.
         assert_eq!(rs.prior_delivered, 2 * 1200);
-        assert_eq!(rs.delivery_rate, 0.0);
-        assert_eq!(sim.bbr.max_bw, 240_000.0);
+        assert_eq!(rs.delivery_rate, 1_200_000_000.0);
+        assert_eq!(sim.bbr.max_bw, 1_200_000_000.0);
     }
 
     /// Neither a loss nor an ACK that delivers no tracked packet folds the last sample again.
@@ -8395,7 +8384,7 @@ mod test {
     fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
         let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
-        assert!(sim.bbr.in_startup());
+        assert_eq!(sim.bbr.state, BbrState::Startup);
         // Lose six discontiguous packets of the next round.
         let first = sim.pn;
         sim.send(10 * MS, 100);
@@ -8422,8 +8411,6 @@ mod test {
             assert!(now < 1000 * MS, "ProbeRTT never ended");
         }
         assert_eq!(sim.bbr.state, BbrState::Startup);
-        // Back in Startup, which it reports as such
-        assert!(sim.bbr.in_startup());
     }
 
     /// Packet size for the packet identity tests.
@@ -8950,6 +8937,27 @@ mod test {
         assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
     }
 
+    /// After a cut, ProbeBW_DOWN drains to the BDP at the cut rate, not the stale max_bw's: a
+    /// queue of half the old BDP is still far more than the path now carries in a round trip.
+    #[test]
+    fn rtt_step_down_drains_down_to_the_cut_rate() {
+        let (mut sim, _) = cut_kbr(Config::kbr());
+        assert_eq!(
+            sim.bbr.max_bw, 500_000.0,
+            "max_bw stays stale until its filter ages"
+        );
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
+        let (max_bw, bw_delay) = (sim.bbr.max_bw, sim.bbr.bw_delay);
+        let stale_bdp = sim.bbr.get_inflight(max_bw, 1.0);
+        let cut_bdp = sim.bbr.get_inflight(bw_delay, 1.0);
+        assert!(cut_bdp < stale_bdp / 2, "cut {cut_bdp}, stale {stale_bdp}");
+
+        sim.bbr.inflight = stale_bdp / 2;
+        assert!(!sim.bbr.maybe_update_budget_and_time_to_cruise());
+        sim.bbr.inflight = cut_bdp;
+        assert!(sim.bbr.maybe_update_budget_and_time_to_cruise());
+    }
+
     /// A loss under a standing queue stands the detector down and lifts the cut, even when the
     /// ACK that reveals it also ends BBR's loss round and with it `loss_in_round`.
     #[test]
@@ -9074,10 +9082,8 @@ mod test {
         let mut sim = scripted();
         sim.send(0, 1);
         sim.ack(10 * MS, [0], false);
-        sim.send(10 * MS, 1);
-        // A zero interval, which carries no bandwidth
-        sim.ack(10 * MS, [1], false);
-        assert_eq!(sim.bbr.rs.unwrap().delivery_rate, 0.0);
+        // A sample that measured no rate
+        sim.bbr.rs.as_mut().unwrap().delivery_rate = 0.0;
 
         sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
         sim.bbr.bw_latest = 0.0;
@@ -9265,3 +9271,6 @@ mod test {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

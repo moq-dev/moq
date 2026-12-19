@@ -54,7 +54,7 @@ enum Flow {
 	Open,
 	/// Stop reading, so the sender's writes back up.
 	Stall,
-	/// Read and discard them, like a dead peer.
+	/// Discard bytes and EOF, so each end sees only silence.
 	Drop,
 }
 
@@ -90,6 +90,11 @@ async fn relay(
 			_ = flow.changed() => continue,
 		};
 		let Ok(n @ 1..) = n else {
+			// Independent probe schedules let one peer time out before the other.
+			// Keep its EOF behind the same outage as its records.
+			if mode == Flow::Drop {
+				let _ = flow.changed().await;
+			}
 			let _ = to.shutdown().await;
 			return;
 		};
@@ -184,6 +189,8 @@ async fn a_writer_out_of_credit_counts_one_stall() {
 		small.limits.stream_receive_window = std::num::NonZeroU64::new(window);
 		let (client, server) = pair(config(version), small).await;
 		let (sent, received) = (client.wire().unwrap(), server.wire().unwrap());
+
+		assert!(!sent.counts_bytes() && !received.counts_bytes());
 
 		// One byte past the credit.
 		let data = payload(window as usize + 1, 7);
@@ -1029,6 +1036,7 @@ async fn the_wire_counters_follow_the_socket() {
 		(100, 200),
 		"the handshake read"
 	);
+	assert!(wire.counts_bytes());
 	let reads = socket.reads();
 
 	// A burst of records inside one interval reads nothing, and shows the earlier count.
@@ -1185,6 +1193,7 @@ async fn a_finished_driver_releases_the_socket_stats() {
 		let (client, server) = tokio::join!(client, server);
 		let (client, driver) = client.expect("client handshake");
 		let _server = spawn(server.expect("server handshake"));
+		assert!(!client.wire().unwrap().counts_bytes());
 		let clone = client.clone();
 
 		match finish {

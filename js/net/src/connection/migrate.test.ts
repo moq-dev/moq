@@ -286,7 +286,7 @@ test("a redirect moves the pool key while the handle keeps its origin", async ()
 	}
 });
 
-// Replays RedialsALiveRelay in js/watch/verify/Failover.tla under FailoverRedirect.cfg: once the relay
+// Replays RedialsALiveRelay in js/watch/src/failover.test.ts: once the relay
 // a redirect named dies, one failed dial to it drops the redirect and the redial returns to the
 // configured URL, which still answers.
 test("a redirected connection falls back to the configured URL once its target dies", async () => {
@@ -535,12 +535,12 @@ test.each([
 
 	try {
 		// The first move is a healthy migration. Every return after it is a loop that waits out
-		// the jittered backoff, between half and all of a delay that escalates to the cap.
+		// the jittered backoff, between a quarter and all of a delay that escalates to the cap.
 		const delays = [0, 10, 40, 160, 640, 1000, 1000];
 		for (const [hop, delay] of delays.entries()) {
 			const other = await bounce(clock, reload, dials, hop, rotate);
 			const waited = await elapse(clock, () => dials.length === hop + 2);
-			expect(waited, `hop ${hop}`).toBeGreaterThanOrEqual(delay / 2);
+			expect(waited, `hop ${hop}`).toBeGreaterThanOrEqual(delay / 4);
 			expect(waited, `hop ${hop}`).toBeLessThanOrEqual(delay);
 			// The ping-pong is a loop to slow down, not a failure: the redirects are honoured.
 			expect(dials[hop + 1]?.url).toBe(other);
@@ -718,6 +718,40 @@ test("a peer restarting through immediate GOAWAYs escalates the backoff but neve
 		reload.close();
 		random.mockRestore();
 		installed.close();
+	}
+});
+
+test("coming back online cuts a restarting peer's backoff short", async () => {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const win = new EventTarget();
+	Object.assign(globalThis, { window: win, document: Object.assign(new EventTarget(), { hidden: false }) });
+	const clock = new Manual();
+	const installed = clock.install();
+	// Full delay, so a backoff that is not cut short is plainly visible.
+	const random = spyOn(Math, "random").mockReturnValue(1);
+	const { dials } = fleet();
+	const reload = new Reload({
+		url,
+		websocket: { enabled: false },
+		goaway: { handover },
+		backoff: { initial: Duration.millis(10_000), healthy: Duration.millis(1000) },
+	});
+
+	try {
+		await waitUntil(() => dials.length === 1 && reload.status.peek() === "connected");
+		// Short of the healthy bar, so the restart waits out the backoff.
+		await goaway(dials[0]?.server as WebTransport, "");
+		for (let i = 0; i < 20; i++) await settle();
+		expect(dials.length).toBe(1);
+
+		win.dispatchEvent(new Event("online"));
+		expect(await elapse(clock, () => dials.length === 2)).toBe(0);
+	} finally {
+		reload.close();
+		random.mockRestore();
+		installed.close();
+		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
 

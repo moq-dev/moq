@@ -47,6 +47,7 @@ from moq_ffi import (
 from moq_ffi import (
     MoqStableIdentity as StableIdentity,
 )
+from moq_ffi import MoqTokenVerdict as TokenVerdict
 
 from ._records import (
     Backoff,
@@ -61,6 +62,7 @@ from ._records import (
     Range,
     Subscription,
     Timestamp,
+    TokenStatus,
     TrackInfo,
     TrackRefresh,
     WebSocketConfig,
@@ -94,6 +96,8 @@ __all__ = [
     "StableIdentity",
     "Subscription",
     "Timestamp",
+    "TokenStatus",
+    "TokenVerdict",
     "TrackInfo",
     "TrackRefresh",
     "WebSocketConfig",

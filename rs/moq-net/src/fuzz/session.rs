@@ -90,9 +90,8 @@ pub fn session_lite_advancing(data: &[u8], advance: Duration) -> bool {
 	session(true, data, advance)
 }
 
-/// `data`, a session input, with its actions from its first [`Action::Advance`] on replaced by
-/// `Advance`s passing `advance` in all: its setup, then the peer idling while the bystander
-/// publishes. `None` if it has no `Advance`.
+/// Keep the setup in `data` before the first `Advance` action and replace the rest with
+/// `advance` of idle time while the bystander publishes. Return `None` if there is no `Advance`.
 pub fn session_then_idle(data: &[u8], advance: Duration) -> Option<Vec<u8>> {
 	let (&version, mut rest) = data.split_first()?;
 	let mut out = vec![version];
@@ -989,6 +988,10 @@ impl poll::Session for Recorder {
 
 	fn receive_window(&self) -> Option<crate::transport::ReceiveWindow> {
 		self.inner.receive_window()
+	}
+
+	fn peer_acks(&self) -> bool {
+		self.inner.peer_acks()
 	}
 
 	fn reliable_reset(&self) -> bool {

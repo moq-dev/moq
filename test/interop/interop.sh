@@ -5,9 +5,9 @@
 # public registry to catch packaging breakage), this builds every client from
 # the workspace source. It proves the code in the tree interoperates across
 # implementations before anything is published: a relay built from rs/moq-relay,
-# clients built from rs/moq-cli, py/, go/, cpp/moq, js/, and rs/libmoq, all
+# clients built from rs/moq-cli, py/, go/, kt/, swift/, cpp/moq, js/, and rs/libmoq, all
 # talking to each other. There's no apt/brew/npm/PyPI here, just
-# cargo/bun/uv/go/cmake/cc.
+# cargo/bun/uv/go/gradle/swiftc/cmake/cc.
 #
 # It stands up a moq-relay, then for each publisher language publishes an H.264
 # broadcast with an Opus tone per audio channel (the Rust CLI an AAC one too), and
@@ -172,8 +172,8 @@ while [[ $# -gt 0 ]]; do
         # headroom; flags after it still override.
         --all)
             FULL_MATRIX=1
-            PUBLISHERS="rust,python,go,cpp,js"
-            SUBSCRIBERS="rust,python,go,cpp,js,js-native-node,js-native-bun,c,gst"
+            PUBLISHERS="rust,python,go,kt,swift,cpp,js"
+            SUBSCRIBERS="rust,python,go,kt,swift,cpp,js,js-native-node,js-native-bun,c,gst"
             TIMEOUT=30
             shift
             ;;
@@ -295,13 +295,13 @@ COMPAT=0
 [[ -n "${INTEROP_VERSION:-}" ]] && COMPAT=1
 
 # The clients that print the grant they received as an `auth granted` line. The
-# Python, Go, and C++ clients read it through moq-ffi; libmoq's frozen ABI and
+# binding clients read it through moq-ffi; libmoq's frozen ABI and
 # GStreamer expose none, and the browser's shared connection keeps its session private.
 # Grants are checked on $AUTH_VERSION, so only in the `auto` pass.
 prints_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
     case "$1" in
-        rust | python | go | cpp | js-native-node | js-native-bun) return 0 ;;
+        rust | python | go | kt | swift | cpp | js-native-node | js-native-bun) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -311,7 +311,7 @@ prints_grant() {
 enforces_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
     case "$1" in
-        rust | python | go | cpp) return 0 ;;
+        rust | python | go | kt | swift | cpp) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -341,8 +341,7 @@ cell_version() {
     fi
 }
 
-# Set FLAGS to <lang>'s version flag in this pass, plus `--grant` for the Python, Go, and C++
-# clients when their grant is checked.
+# Set FLAGS to <lang>'s version flag in this pass, plus `--grant` for the binding clients when their grant is checked.
 FLAGS=()
 # shellcheck disable=SC2329  # reached from functions 'harness_spawn' invokes
 client_flags() {
@@ -351,7 +350,7 @@ client_flags() {
     FLAGS=()
     [[ -z "$version" ]] || FLAGS+=(--version "$version")
     case "$1" in
-        python | go | cpp) ! prints_grant "$1" || FLAGS+=(--grant) ;;
+        python | go | kt | swift | cpp) ! prints_grant "$1" || FLAGS+=(--grant) ;;
     esac
 }
 
@@ -571,8 +570,10 @@ plan_pass() {
         record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07
     done
     record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07
+    record "not run" case="datagram from moq-lite-07" publisher=rust subscriber=rust version=moq-transport-22
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        record "not run" case="datagram from moq-lite-07" publisher=rust subscriber="$runtime" version=moq-transport-22
         record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07
         record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07
         for version in "${COMPRESS_VERSIONS[@]}"; do
@@ -671,6 +672,12 @@ build_cargo() {
         [[ -n "$RELAY" ]] || RELAY="$TARGET_BASE/$PROFILE/moq-relay"
         # The `moq-cli` crate ships its binary as `moq` (a `[[bin]]` override).
         [[ -n "$MOQ" ]] || MOQ="$TARGET_BASE/$PROFILE/moq"
+    fi
+    # The media feedback case parses `moq export echo` output into hang's typed snapshot, even
+    # against override binaries.
+    if [[ "$MEDIA" -eq 1 ]]; then
+        clients=(interop-echo)
+        packages+=(moq-interop)
     fi
     if needs c && have_c; then packages+=(libmoq); fi
     if needs gst && [[ -z "$(gst_missing)" ]]; then packages+=(moq-gst); fi
@@ -806,14 +813,42 @@ prepare_go() {
     if ! (
         cd "$src"
         export CGO_ENABLED=1 GOFLAGS=-mod=mod
-        go mod edit \
-            -replace="moq.dev/moq=$wrapper_pkg" \
-            -replace="moq.dev/moq-ffi=$ffi_pkg"
+        local replaces=(-replace="moq.dev/moq=$wrapper_pkg" -replace="moq.dev/moq-ffi=$ffi_pkg") lib
+        for lib in "$ffi_pkg"/lib/*/; do
+            replaces+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+        done
+        go mod edit "${replaces[@]}"
         # Scratch copy is outside the git tree; stamping VCS info fails in a worktree.
         go build -buildvcs=false -o "$GO_INTEROP" .
     ) >"$HARNESS_RUN/go-build.log" 2>&1; then
         mark_broken go "go build failed"
         sed 's/^/        /' "$HARNESS_RUN/go-build.log" >&2 || true
+    fi
+}
+
+# Stage the Gradle project so binding generation and compilation can't race
+# another run or a workspace Kotlin check.
+prepare_kt() {
+    echo "building Kotlin client (workspace kt/moq)..."
+    local src="$HARNESS_RUN/kt-src"
+    if ! (cd "$WORKSPACE" &&
+        mkdir -p "$src"/{moq,moq-ffi,interop} &&
+        cp kt/*.gradle.kts kt/gradle.properties "$src/" &&
+        cp -R kt/moq/{build.gradle.kts,src} "$src/moq/" &&
+        cp kt/moq-ffi/build.gradle.kts "$src/moq-ffi/" &&
+        cp -R "$CLIENTS"/kt/{build.gradle.kts,src} "$src/interop/" &&
+        bash sh/kt/generate.sh "$src" &&
+        gradle -p "$src" :interop:installDist) >"$HARNESS_RUN/kt-build.log" 2>&1; then
+        mark_broken kt "Kotlin build failed"
+        sed 's/^/        /' "$HARNESS_RUN/kt-build.log" >&2 || true
+    fi
+}
+
+prepare_swift() {
+    echo "building Swift client (workspace swift/Sources/Moq)..."
+    if ! (cd "$WORKSPACE" && bash "$CLIENTS/swift/build.sh" "$HARNESS_RUN/swift" "$TARGET_BASE/debug") >"$HARNESS_RUN/swift-build.log" 2>&1; then
+        mark_broken swift "Swift build failed"
+        sed 's/^/        /' "$HARNESS_RUN/swift-build.log" >&2 || true
     fi
 }
 
@@ -954,6 +989,8 @@ prepare_clients() {
 
     needs python && prepare_python
     needs go && prepare_go
+    needs kt && prepare_kt
+    needs swift && prepare_swift
     needs cpp && prepare_cpp
     needs_js && prepare_js
     needs c && prepare_c
@@ -1177,6 +1214,18 @@ tone_media() {
     printf '%s' "$media"
 }
 
+# The same binding executable handles live and finite media in both roles.
+# shellcheck disable=SC2329  # reached from functions invoked by harness_spawn
+binding_client() {
+    case "$1" in
+        python) BINDING=("$PY" "$CLIENTS/python/interop.py") ;;
+        go) BINDING=("$GO_INTEROP") ;;
+        kt) BINDING=("$HARNESS_RUN/kt-src/interop/build/install/interop/bin/interop") ;;
+        swift) BINDING=("$HARNESS_RUN/swift/interop") ;;
+        cpp) BINDING=("$CPP_INTEROP") ;;
+    esac
+}
+
 # The publisher pipeline, run in a process group of its own by `harness_spawn`
 # so reaping it takes ffmpeg with it. Every non-browser publisher consumes the
 # same ffmpeg Annex-B stream on stdin; the client frames it (moq-cli / the FFI
@@ -1204,15 +1253,9 @@ run_publisher() {
                     --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}"
             fi
             ;;
-        python)
-            ffmpeg_h264 | "$PY" "$CLIENTS/python/interop.py" \
-                publish --url "$url" --broadcast "$broadcast" --tone "$tone" ${FLAGS[@]+"${FLAGS[@]}"}
-            ;;
-        go)
-            ffmpeg_h264 | "$GO_INTEROP" publish --url "$url" --broadcast "$broadcast" --tone "$tone" ${FLAGS[@]+"${FLAGS[@]}"}
-            ;;
-        cpp)
-            ffmpeg_h264 | "$CPP_INTEROP" publish --url "$url" --broadcast "$broadcast" --tone "$tone" ${FLAGS[@]+"${FLAGS[@]}"}
+        python | go | kt | swift | cpp)
+            binding_client "$lang"
+            ffmpeg_h264 | "${BINDING[@]}" publish --url "$url" --broadcast "$broadcast" --tone "$tone" ${FLAGS[@]+"${FLAGS[@]}"}
             ;;
         js-native)
             # exec, so the client leads the group and `stop_publisher` waits for its own close.
@@ -1510,15 +1553,9 @@ PYCODE
             [[ -z "$audio_pid" ]] || wait "$audio_pid" || audio_status=$?
             [[ "${n:-0}" -ge 1 && "$audio_status" -eq 0 ]]
             ;;
-        python)
-            "$PY" "$CLIENTS/python/interop.py" \
-                subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
-            ;;
-        go)
-            "$GO_INTEROP" subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
-            ;;
-        cpp)
-            "$CPP_INTEROP" subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
+        python | go | kt | swift | cpp)
+            binding_client "$lang"
+            "${BINDING[@]}" subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
             ;;
         c)
             "$C_INTEROP" subscribe --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
@@ -1732,12 +1769,13 @@ run_finish_client() {
     local args=("$role" --url "$url" --broadcast "$broadcast" --timeout "$read_limit")
     [[ -z "$version" ]] || args+=(--version "$version")
     if [[ "$role" == publish ]]; then args+=(--finish-ack "$ack"); else args+=(--finish --frames 10); fi
-    case "$lang/$role" in python/publish | go/publish | cpp/publish) args+=(--tone "$(publisher_tone "$lang")") ;; esac
     case "$lang" in
         rust) timeout -k 3 "$limit" "$EXAMPLES/interop-finish" "${args[@]}" ;;
-        python) timeout -k 3 "$limit" "$PY" "$CLIENTS/python/interop.py" "${args[@]}" ;;
-        go) timeout -k 3 "$limit" "$GO_INTEROP" "${args[@]}" ;;
-        cpp) timeout -k 3 "$limit" "$CPP_INTEROP" "${args[@]}" ;;
+        python | go | kt | swift | cpp)
+            binding_client "$lang"
+            if [[ "$role" == publish ]]; then args+=(--tone "$(publisher_tone "$lang")"); fi
+            timeout -k 3 "$limit" "${BINDING[@]}" "${args[@]}"
+            ;;
         c) timeout -k 3 "$limit" "$C_INTEROP" "${args[@]}" ;;
         js) (cd "$CLIENTS/js" && timeout -k 3 "$limit" bun driver.ts "${args[@]}") ;;
         js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node --import tsx subscribe.ts "${args[@]}") ;;
@@ -1775,9 +1813,9 @@ run_finish_gst() {
     window=$((${TIMEOUT%.*} * 2))
     [[ "$TIMEOUT" != *.* ]] || window=$((window + 2))
     deadline=$((SECONDS + window))
-    # A finished track's last group ages out its max delay after it ends, so moqsrc's 1 s default
-    # drops the tail whenever gst-launch takes longer than that to start. Like the other finish
-    # readers it grants the whole read phase: how late it joins is not the delivery under test.
+    # The newest group never ages, so the tail survives however late gst-launch starts. It still
+    # grants the whole read phase as its max delay, so the cell tests delivery rather than its
+    # budget.
     # moqsrc reports a rendition it could not subscribe or read only to its GStreamer debug
     # category, and its subscriptions only at debug, so both go to the log a failure prints.
     GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" GST_REGISTRY_1_0="$HARNESS_RUN/gst-run-registry.bin" \
@@ -2058,10 +2096,10 @@ run_tail_subscriber() {
 }
 
 run_tail_pair() {
-    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pid subscriber_pid started=$SECONDS from read
-    local name="${kind// /-}-$1-$2${4:+-$4}" label="$kind${4:+ $4}"
+    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pub_version="${5:-}" pid subscriber_pid started=$SECONDS from read
+    local name="${kind// /-}-$1-$2${4:+-$4}${5:+-$5}" label="$kind${5:+ $5 ->}${4:+ $4}"
     local fifo="$LOGS/tail-ack" broadcast="$name-$$-$RANDOM" mode="" want='tail clean end=4 groups=0,1,2,3 bytes=1048576'
-    local cell=(case="$kind" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
+    local cell=(case="$kind${5:+ from $5}" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
     # A tail reads from group 0, the relay's history.
     if [[ -z "$version" && "$kind" == tail ]]; then
         version=$(history_version)
@@ -2091,6 +2129,8 @@ run_tail_pair() {
         want='tail meta clean end=4 groups=0,1,2,3 frames=4'
     fi
     [[ -z "${4:-}" ]] || cell+=(version="$version")
+    # A mixed-hop cell publishes on its own version, which the relay translates.
+    [[ -n "$pub_version" ]] || pub_version="$version"
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  $label $pub -> $sub (client unavailable)"
         record fail "${cell[@]}" detail="client unavailable"
@@ -2102,7 +2142,7 @@ run_tail_pair() {
     exec 9<>"$fifo"
     from=$(relay_next_line)
     # Each side's token grants this broadcast alone, like a media round's.
-    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$version" "$mode"
+    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$pub_version" "$mode"
     pid="$HARNESS_PID"
     if [[ "$mode" == datagram ]]; then
         # Subscription metadata confirms the alias is bound. An acknowledgement per datagram
@@ -2129,7 +2169,7 @@ run_tail_pair() {
     if read=$(grep -xE "$want" "$LOGS/$name-sub.log") && { [[ "$mode" != status ]] || grep -qx "track status answered" "$LOGS/$name-sub.log"; }; then
         printf 'clean end\n' >&9
         harness_wait "$pid" || true
-        if [[ -n "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
+        if [[ -n "$version" && "$pub_version" == "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
             record fail "${cell[@]}" seconds=$((SECONDS - started)) detail="a relay connection negotiated another version"
             overall=1
         elif grep -qx 'tail acknowledged' "$LOGS/$name-pub.log"; then
@@ -2217,13 +2257,6 @@ run_fetch_round() {
     local label="CLI FETCH${3:+ $3}"
     local started=$SECONDS why="" fetch_failed=0
     local cell=(case="$label" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
-    # The relay fills its miss with an upstream FETCH, which a JS publisher refuses on
-    # moq-transport by design: it serves FETCH only over moq-lite.
-    if [[ "$VERSION" == moq-transport-* && "$pub" == js-native-* ]]; then
-        echo "  SKIP  $label $pub -> $sub (a JS publisher refuses moq-transport FETCH)"
-        record skip "${cell[@]}" detail="a JS publisher refuses moq-transport FETCH"
-        return
-    fi
     # The group comes from the relay's history.
     version=$(history_version)
     if [[ -z "$version" ]]; then
@@ -2318,6 +2351,9 @@ run_media() {
         harness_spawn "native-$MEDIA_RUNS" "$HARNESS_RUN/native-$MEDIA_RUNS.log" run_native_media "$codecs" "$offset" "$broadcast"
         pub="$HARNESS_PID"
         set -- --publisher native --broadcast "$broadcast" "$@"
+    else
+        # The fixture's feedback case reads the player's feedback back through the Rust CLI.
+        set -- --moq "$MOQ" --echo-check "$EXAMPLES/interop-echo" "$@"
     fi
     # Firefox only resumes an AudioContext on an output device, and a Linux CI runner has none. A
     # private null sink gives it one, and keeps a local run off the desktop's speakers. macOS always
@@ -2830,8 +2866,11 @@ run_tails() {
         run_lite07_pair "$runtime" rust
     done
     run_tail_pair rust rust meta moq-lite-07
+    # A lite-07 datagram-only track reaches a moq-transport subscriber through the relay.
+    run_tail_pair rust rust datagram moq-transport-22 moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        run_tail_pair rust "$runtime" datagram moq-transport-22 moq-lite-07
         run_replacement_case "$runtime" websocket
         run_replacement_case "$runtime" webtransport
         for version in "${COMPRESS_VERSIONS[@]}"; do
@@ -2880,12 +2919,12 @@ run_passes() {
 
 # Report dropped producers even when the case that lost the end passed.
 check_unfinished() {
-    local unfinished log
-    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
+    local unfinished log warning='track::Producer dropped without finish()'
+    unfinished=$(grep -rlF --include='*.log' "$warning" "$HARNESS_RUN" || true)
     if [[ -n "$unfinished" ]]; then
         while IFS= read -r log; do
-            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
-            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
+            echo "  FAIL  $warning in $log"
+            record fail case="unfinished producer" version=all log="$log" detail="$warning"
         done <<<"$unfinished"
         overall=1
     fi

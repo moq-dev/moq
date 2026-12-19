@@ -30,11 +30,20 @@ pub(super) struct PacketBuilder<P> {
 	pub(super) _span: tracing::span::EnteredSpan,
 }
 
+/// Close a connection whose peer keeps eliciting ACKs but acknowledges none of ours
+#[cold]
+fn close_unacked<R: Route>(conn: &mut Conn<R>, now: Instant) {
+	let err = TransportError::PROTOCOL_VIOLATION("too many unacknowledged packets");
+	conn.lose(err.clone().into());
+	conn.close_inner(now, Close::Connection(err.into()));
+}
+
 impl<P: Copy> PacketBuilder<P> {
 	/// Write a new packet header to `buffer` and determine the packet's properties
 	///
 	/// Marks the connection drained and returns `None` if the confidentiality limit would be
-	/// violated, or an Initial token leaves insufficient space for frames.
+	/// violated, the packet number cannot be encoded, or an Initial token leaves insufficient space
+	/// for frames. Closes the connection once too many packets go unacknowledged.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
@@ -83,6 +92,8 @@ impl<P: Copy> PacketBuilder<P> {
 			}
 		}
 
+		// Only a space with keys sends, which no discard has freed
+		let packets = conn.spaces.get_mut(space_id)?;
 		let p = &mut conn.paths[path];
 		let numbers = &mut p.spaces[space_id];
 		let next = numbers.next_packet_number;
@@ -91,11 +102,22 @@ impl<P: Copy> PacketBuilder<P> {
 			_ => numbers.get_tx_number(),
 		};
 		// A skipped packet number counts toward the key phase as one sent does
-		conn.spaces[space_id].sent_with_keys += numbers.next_packet_number - next;
+		packets.sent_with_keys += numbers.next_packet_number - next;
 
 		let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-		let number = PacketNumber::new(exact_number, numbers.largest_acked_packet.unwrap_or(0));
+		let largest_acked = numbers.largest_acked_packet.unwrap_or(0);
+		let Some(number) = PacketNumber::new(exact_number, largest_acked) else {
+			// The bound checked below closes the connection long before this, and a closed one
+			// sends too little to cross the rest of the encodable range
+			conn.kill(TransportError::PROTOCOL_VIOLATION("packet number too far past acknowledged").into());
+			return None;
+		};
+		#[cfg(not(test))]
+		let max_unacked_distance = crate::packet::MAX_UNACKED_DISTANCE;
+		#[cfg(test)]
+		let max_unacked_distance = conn.config.max_unacked_distance;
+		let unacked_limit = exact_number - largest_acked >= max_unacked_distance;
 		let header = match space_id {
 			SpaceId::Data => Header::Short {
 				dst_cid,
@@ -130,7 +152,7 @@ impl<P: Copy> PacketBuilder<P> {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
+		let crypto = packets.crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined
@@ -160,6 +182,9 @@ impl<P: Copy> PacketBuilder<P> {
 			return None;
 		}
 		debug_assert!(max_size >= min_size);
+		if unacked_limit && !conn.state.is_closed() {
+			close_unacked(conn, now);
+		}
 
 		Some(Self {
 			datagram_start,
@@ -239,7 +264,7 @@ impl<P: Copy> PacketBuilder<P> {
 			ecn: p.data.sending_ecn && !sent.off_path,
 		};
 
-		p.data.sent(exact_number, packet, &mut p.spaces[space_id]);
+		p.sent(space_id, exact_number, packet);
 		p.stats.sent_packets += 1;
 		if size != 0 {
 			if ack_eliciting {

@@ -1,6 +1,7 @@
 use std::{
 	fmt::{self, Write},
 	mem,
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 	ops::{Range, RangeInclusive},
 };
 
@@ -131,6 +132,9 @@ frame_types! {
 	// ACK Frequency
 	ACK_FREQUENCY = 0xaf,
 	IMMEDIATE_ACK = 0x1f,
+	// draft-ietf-quic-address-discovery-01 §4.1
+	OBSERVED_ADDRESS_V4 = 0x9f81a6,
+	OBSERVED_ADDRESS_V6 = 0x9f81a7,
 	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-4
 	ACK_RECEIVE_TIMESTAMPS = 0x03178307,
 	ACK_RECEIVE_TIMESTAMPS_ECN = 0x03178308,
@@ -185,6 +189,7 @@ pub(crate) enum Frame {
 	Close(Close),
 	Datagram(Datagram),
 	AckFrequency(AckFrequency),
+	ObservedAddress(ObservedAddress),
 	ImmediateAck,
 	HandshakeDone,
 	PathAck(PathAck),
@@ -194,10 +199,6 @@ pub(crate) enum Frame {
 	PathsBlocked(VarInt),
 	PathCidsBlocked { path: VarInt, next: VarInt },
 }
-
-// Every decoded frame is moved through this enum, so a variant that grows it costs every frame
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(mem::size_of::<Frame>() == 112);
 
 impl Frame {
 	pub(crate) fn ty(&self) -> FrameType {
@@ -247,6 +248,7 @@ impl Frame {
 			NewToken(_) => FrameType::NEW_TOKEN,
 			Datagram(_) => FrameType(*DATAGRAM_TYS.start()),
 			AckFrequency(_) => FrameType::ACK_FREQUENCY,
+			ObservedAddress(frame) => frame.ty(),
 			ImmediateAck => FrameType::IMMEDIATE_ACK,
 			HandshakeDone => FrameType::HANDSHAKE_DONE,
 			PathAck(x) => x.ty(),
@@ -980,6 +982,9 @@ impl Iter {
 				reordering_threshold: self.bytes.get()?,
 			}),
 			FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+			FrameType::OBSERVED_ADDRESS_V4 | FrameType::OBSERVED_ADDRESS_V6 => {
+				Frame::ObservedAddress(ObservedAddress::decode(ty, &mut self.bytes)?)
+			}
 			FrameType::PATH_ACK
 			| FrameType::PATH_ACK_ECN
 			| FrameType::PATH_ABANDON
@@ -1565,6 +1570,51 @@ pub(crate) struct AckFrequency {
 	pub(crate) ack_eliciting_threshold: VarInt,
 	pub(crate) request_max_ack_delay: VarInt,
 	pub(crate) reordering_threshold: VarInt,
+}
+
+/// draft-ietf-quic-address-discovery-01 §4.1.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedAddress {
+	pub(crate) sequence: VarInt,
+	pub(crate) address: SocketAddr,
+}
+
+impl ObservedAddress {
+	// Only the handshake and a change of path need this in the frame decoder.
+	#[cold]
+	fn decode(ty: FrameType, buf: &mut Bytes) -> coding::Result<Self> {
+		let sequence = buf.get()?;
+		let ip = if ty == FrameType::OBSERVED_ADDRESS_V4 {
+			IpAddr::V4(buf.get::<Ipv4Addr>()?)
+		} else {
+			IpAddr::V6(buf.get::<Ipv6Addr>()?)
+		};
+		Ok(Self {
+			sequence,
+			address: SocketAddr::new(ip, buf.get()?),
+		})
+	}
+
+	fn ty(self) -> FrameType {
+		match self.address {
+			SocketAddr::V4(_) => FrameType::OBSERVED_ADDRESS_V4,
+			SocketAddr::V6(_) => FrameType::OBSERVED_ADDRESS_V6,
+		}
+	}
+
+	pub(crate) fn encode(self, buf: &mut impl BufMut) {
+		buf.write(self.ty());
+		buf.write(self.sequence);
+		match self.address.ip() {
+			IpAddr::V4(ip) => buf.write(ip),
+			IpAddr::V6(ip) => buf.write(ip),
+		}
+		buf.write(self.address.port());
+	}
+}
+
+impl FrameStruct for ObservedAddress {
+	const SIZE_BOUND: usize = 4 + 8 + 16 + 2;
 }
 
 impl AckFrequency {

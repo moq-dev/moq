@@ -20,6 +20,7 @@ _fuzz = []
 [dependencies]
 arc-swap = "1.9"
 core_affinity = "0.8"
+foldhash = "0.2"
 kio = { workspace = true, features = ["async"] }
 libc = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
@@ -41,7 +42,7 @@ tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
-nix = { workspace = true }
+nix = { workspace = true, features = ["net", "socket", "uio"] }
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

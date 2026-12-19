@@ -7,6 +7,8 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
+use super::state::State;
+
 /// Longest string either side accepts: a path, a plugin id or name, or an error.
 const MAX_STRING: usize = 64 * 1024;
 
@@ -16,11 +18,33 @@ pub(crate) const MAX_FRAMES: u32 = 48_000;
 /// Most channels a block may carry.
 pub(crate) const MAX_CHANNELS: u32 = 64;
 
+/// Most bytes of a state one response carries, so a large state goes out in
+/// parts between the audio thread's answers rather than holding them up.
+#[cfg(feature = "plugin-host")]
+pub(crate) const STATE_PART: usize = MAX_STRING;
+
 /// Which plugin standard a file implements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Standard {
 	Clap,
 	Vst3,
+}
+
+impl Standard {
+	pub(crate) fn tag(self) -> u8 {
+		match self {
+			Self::Clap => 0,
+			Self::Vst3 => 1,
+		}
+	}
+
+	pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+		match tag {
+			0 => Some(Self::Clap),
+			1 => Some(Self::Vst3),
+			_ => None,
+		}
+	}
 }
 
 /// What the chain asks of the host.
@@ -34,9 +58,19 @@ pub(crate) enum Request {
 		sample_rate: u32,
 		channels: u32,
 		max_frames: u32,
+		/// Settings to load the plugin with, of `standard`.
+		state: Option<State>,
 	},
 	/// Process one block of interleaved samples.
 	Process { seq: u64, samples: Vec<f32> },
+	/// Open the plugin's editor window, answered by `EditorOpened` with the
+	/// same id, and by `EditorClosed` once a window that opened closes.
+	OpenEditor { id: u64 },
+	/// Close editor `id`, if it is still open.
+	CloseEditor { id: u64 },
+	/// Read the plugin's settings once it has every edit made so far, answered
+	/// by any number of `State` parts and then `StateEnd`, all with this id.
+	Save { id: u64 },
 }
 
 /// What the host answers.
@@ -48,6 +82,15 @@ pub(crate) enum Response {
 	Failed { message: String },
 	/// One processed block, in the same layout and length as its request.
 	Processed { seq: u64, samples: Vec<f32> },
+	/// The next part of save `id`'s [`State`] bytes, at most [`STATE_PART`] long.
+	State { id: u64, part: Vec<u8> },
+	/// Save `id` is done: its parts make a [`State`], none means the plugin
+	/// keeps no settings, and `error` says why it failed.
+	StateEnd { id: u64, error: Option<String> },
+	/// Editor `id` opened, or failed to with `error`.
+	EditorOpened { id: u64, error: Option<String> },
+	/// Editor `id`, which opened, closed without the chain asking.
+	EditorClosed { id: u64 },
 }
 
 const OPEN: u8 = 1;
@@ -55,6 +98,13 @@ const PROCESS: u8 = 2;
 const OPENED: u8 = 3;
 const FAILED: u8 = 4;
 const PROCESSED: u8 = 5;
+const OPEN_EDITOR: u8 = 6;
+const CLOSE_EDITOR: u8 = 7;
+const STATE: u8 = 8;
+const EDITOR_CLOSED: u8 = 9;
+const SAVE: u8 = 10;
+const STATE_END: u8 = 11;
+const EDITOR_OPENED: u8 = 12;
 
 impl Request {
 	pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
@@ -66,80 +116,74 @@ impl Request {
 				sample_rate,
 				channels,
 				max_frames,
+				state,
 			} => {
-				out.write_all(&[OPEN])?;
-				out.write_all(&[match standard {
-					Standard::Clap => 0,
-					Standard::Vst3 => 1,
-				}])?;
+				out.write_all(&[OPEN, standard.tag()])?;
 				write_bytes(out, &path_bytes(path))?;
-				match id {
-					Some(id) => {
-						out.write_all(&[1])?;
-						write_bytes(out, id.as_bytes())?;
-					}
-					None => out.write_all(&[0])?,
-				}
+				write_option(out, id.as_ref(), |out, id| write_bytes(out, id.as_bytes()))?;
 				out.write_all(&sample_rate.to_le_bytes())?;
 				out.write_all(&channels.to_le_bytes())?;
-				out.write_all(&max_frames.to_le_bytes())
+				out.write_all(&max_frames.to_le_bytes())?;
+				write_option(out, state.as_ref(), write_state)
 			}
 			Self::Process { seq, samples } => {
 				out.write_all(&[PROCESS])?;
 				out.write_all(&seq.to_le_bytes())?;
 				write_samples(out, samples)
 			}
+			Self::OpenEditor { id } => {
+				out.write_all(&[OPEN_EDITOR])?;
+				out.write_all(&id.to_le_bytes())
+			}
+			Self::CloseEditor { id } => {
+				out.write_all(&[CLOSE_EDITOR])?;
+				out.write_all(&id.to_le_bytes())
+			}
+			Self::Save { id } => {
+				out.write_all(&[SAVE])?;
+				out.write_all(&id.to_le_bytes())
+			}
 		}
 	}
 
 	/// The next request, or `None` at a clean end of input.
-	#[cfg_attr(
-		not(any(test, feature = "plugin-host")),
-		expect(dead_code, reason = "the host side, built with `plugin-host`")
-	)]
+	#[cfg(any(test, feature = "plugin-host"))]
 	pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Self>> {
 		let Some(tag) = read_tag(input)? else { return Ok(None) };
 		Ok(Some(match tag {
 			OPEN => {
-				let standard = match read_u8(input)? {
-					0 => Standard::Clap,
-					1 => Standard::Vst3,
-					other => return Err(invalid(format!("unknown plugin standard {other}"))),
-				};
-				let path = bytes_path(read_bytes(input)?)?;
-				let id = match read_u8(input)? {
-					0 => None,
-					1 => Some(read_string(input)?),
-					other => return Err(invalid(format!("bad id marker {other}"))),
-				};
+				let tag = read_u8(input)?;
+				let standard =
+					Standard::from_tag(tag).ok_or_else(|| invalid(format!("unknown plugin standard {tag}")))?;
 				Self::Open {
 					standard,
-					path,
-					id,
+					path: bytes_path(read_bytes(input)?)?,
+					id: read_option(input, read_string)?,
 					sample_rate: read_u32(input)?,
 					channels: read_u32(input)?,
 					max_frames: read_u32(input)?,
+					state: read_option(input, read_state)?,
 				}
 			}
 			PROCESS => Self::Process {
 				seq: read_u64(input)?,
 				samples: read_samples(input)?,
 			},
+			OPEN_EDITOR => Self::OpenEditor { id: read_u64(input)? },
+			CLOSE_EDITOR => Self::CloseEditor { id: read_u64(input)? },
+			SAVE => Self::Save { id: read_u64(input)? },
 			other => return Err(invalid(format!("unknown request {other}"))),
 		}))
 	}
 }
 
 impl Response {
-	#[cfg_attr(
-		not(any(test, feature = "plugin-host")),
-		expect(dead_code, reason = "the host side, built with `plugin-host`")
-	)]
+	#[cfg(any(test, feature = "plugin-host"))]
 	pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
 		match self {
 			Self::Opened { name, latency } => {
 				out.write_all(&[OPENED])?;
-				write_bytes(out, name.as_bytes())?;
+				write_bytes(out, truncate(name).as_bytes())?;
 				out.write_all(&latency.to_le_bytes())
 			}
 			Self::Failed { message } => {
@@ -150,6 +194,29 @@ impl Response {
 				out.write_all(&[PROCESSED])?;
 				out.write_all(&seq.to_le_bytes())?;
 				write_samples(out, samples)
+			}
+			Self::State { id, part } => {
+				out.write_all(&[STATE])?;
+				out.write_all(&id.to_le_bytes())?;
+				write_bytes(out, part)
+			}
+			Self::StateEnd { id, error } => {
+				out.write_all(&[STATE_END])?;
+				out.write_all(&id.to_le_bytes())?;
+				write_option(out, error.as_ref(), |out, error| {
+					write_bytes(out, truncate(error).as_bytes())
+				})
+			}
+			Self::EditorOpened { id, error } => {
+				out.write_all(&[EDITOR_OPENED])?;
+				out.write_all(&id.to_le_bytes())?;
+				write_option(out, error.as_ref(), |out, error| {
+					write_bytes(out, truncate(error).as_bytes())
+				})
+			}
+			Self::EditorClosed { id } => {
+				out.write_all(&[EDITOR_CLOSED])?;
+				out.write_all(&id.to_le_bytes())
 			}
 		}
 	}
@@ -169,16 +236,26 @@ impl Response {
 				seq: read_u64(input)?,
 				samples: read_samples(input)?,
 			},
+			STATE => Self::State {
+				id: read_u64(input)?,
+				part: read_bytes(input)?,
+			},
+			STATE_END => Self::StateEnd {
+				id: read_u64(input)?,
+				error: read_option(input, read_string)?,
+			},
+			EDITOR_OPENED => Self::EditorOpened {
+				id: read_u64(input)?,
+				error: read_option(input, read_string)?,
+			},
+			EDITOR_CLOSED => Self::EditorClosed { id: read_u64(input)? },
 			other => return Err(invalid(format!("unknown response {other}"))),
 		}))
 	}
 }
 
 /// Cut a message to what the reader accepts, on a character boundary.
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(any(test, feature = "plugin-host"))]
 fn truncate(message: &str) -> &str {
 	if message.len() <= MAX_STRING {
 		return message;
@@ -208,21 +285,13 @@ fn path_bytes(path: &std::path::Path) -> Vec<u8> {
 }
 
 /// The inverse of [`path_bytes`].
-#[cfg(unix)]
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(all(unix, any(test, feature = "plugin-host")))]
 fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 	use std::os::unix::ffi::OsStringExt;
 	Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
-#[cfg(windows)]
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(all(windows, any(test, feature = "plugin-host")))]
 fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 	use std::os::windows::ffi::OsStringExt;
 	let (pairs, odd) = bytes.as_chunks::<2>();
@@ -260,14 +329,60 @@ fn read_tag(input: &mut impl BufRead) -> io::Result<Option<u8>> {
 	input.bytes().next().transpose()
 }
 
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
 fn read_u8(input: &mut impl Read) -> io::Result<u8> {
 	let mut buf = [0u8; 1];
 	input.read_exact(&mut buf)?;
 	Ok(buf[0])
+}
+
+fn read_bool(input: &mut impl Read) -> io::Result<bool> {
+	match read_u8(input)? {
+		0 => Ok(false),
+		1 => Ok(true),
+		other => Err(invalid(format!("bad flag {other}"))),
+	}
+}
+
+fn write_option<W: Write, T>(
+	out: &mut W,
+	value: Option<T>,
+	write: impl FnOnce(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
+	match value {
+		Some(value) => {
+			out.write_all(&[1])?;
+			write(out, value)
+		}
+		None => out.write_all(&[0]),
+	}
+}
+
+fn read_option<R: Read, T>(input: &mut R, read: impl FnOnce(&mut R) -> io::Result<T>) -> io::Result<Option<T>> {
+	match read_bool(input)? {
+		true => read(input).map(Some),
+		false => Ok(None),
+	}
+}
+
+fn write_state(out: &mut impl Write, state: &State) -> io::Result<()> {
+	let bytes = state.as_bytes();
+	out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+	out.write_all(bytes)
+}
+
+/// A state, bounded by [`MAX_STATE`](super::state::MAX_STATE) before allocating and checked like any stored one.
+#[cfg(any(test, feature = "plugin-host"))]
+fn read_state(input: &mut impl Read) -> io::Result<State> {
+	let len = read_u32(input)? as usize;
+	if len > super::state::MAX_STATE {
+		return Err(invalid(format!(
+			"a state of {len} bytes is larger than {}",
+			super::state::MAX_STATE
+		)));
+	}
+	let mut bytes = vec![0; len];
+	input.read_exact(&mut bytes)?;
+	State::from_bytes(bytes).map_err(|error| invalid(error.to_string()))
 }
 
 fn read_u32(input: &mut impl Read) -> io::Result<u32> {
@@ -313,91 +428,4 @@ fn read_samples(input: &mut impl Read) -> io::Result<Vec<f32>> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn messages_round_trip() {
-		let requests = [
-			Request::Open {
-				standard: Standard::Vst3,
-				path: PathBuf::from("/plugins/Gain.vst3"),
-				id: Some("ABCD".into()),
-				sample_rate: 48_000,
-				channels: 2,
-				max_frames: 4800,
-			},
-			Request::Open {
-				standard: Standard::Clap,
-				path: PathBuf::from("gain.clap"),
-				id: None,
-				sample_rate: 44_100,
-				channels: 1,
-				max_frames: 441,
-			},
-			Request::Process {
-				seq: 7,
-				samples: vec![0.5, -0.25, 1.0],
-			},
-		];
-		let mut bytes = Vec::new();
-		for request in &requests {
-			request.write(&mut bytes).unwrap();
-		}
-		let mut input = bytes.as_slice();
-		for request in requests {
-			assert_eq!(Request::read(&mut input).unwrap(), Some(request));
-		}
-		assert_eq!(Request::read(&mut input).unwrap(), None);
-
-		let responses = [
-			Response::Opened {
-				name: "Gain".into(),
-				latency: 64,
-			},
-			Response::Processed {
-				seq: 3,
-				samples: vec![0.0; 960],
-			},
-			Response::Failed {
-				message: "no audio ports".into(),
-			},
-		];
-		let mut bytes = Vec::new();
-		for response in &responses {
-			response.write(&mut bytes).unwrap();
-		}
-		let mut input = bytes.as_slice();
-		for response in responses {
-			assert_eq!(Response::read(&mut input).unwrap(), Some(response));
-		}
-		assert_eq!(Response::read(&mut input).unwrap(), None);
-	}
-
-	#[test]
-	fn hostile_lengths_are_refused_before_allocating() {
-		let mut bytes = vec![PROCESSED];
-		bytes.extend_from_slice(&1u64.to_le_bytes());
-		bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-		assert!(Response::read(&mut bytes.as_slice()).is_err());
-
-		let mut bytes = vec![FAILED];
-		bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-		assert!(Response::read(&mut bytes.as_slice()).is_err());
-
-		assert!(Response::read(&mut [99u8].as_slice()).is_err());
-		// A message cut off midway is an error, not a clean end.
-		assert!(Response::read(&mut [PROCESSED, 1, 2].as_slice()).is_err());
-	}
-
-	#[test]
-	fn long_failures_are_truncated_to_what_the_reader_accepts() {
-		let message = "é".repeat(MAX_STRING);
-		let mut bytes = Vec::new();
-		Response::Failed { message }.write(&mut bytes).unwrap();
-		let Some(Response::Failed { message }) = Response::read(&mut bytes.as_slice()).unwrap() else {
-			panic!("a failure");
-		};
-		assert!(message.len() <= MAX_STRING);
-	}
-}
+mod test;

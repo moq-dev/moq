@@ -18,7 +18,6 @@ use moq_net::track::{Item, Order, Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, peer, spawn};
-use crate::support::schedule::{self, Schedule};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -224,21 +223,14 @@ async fn a_reader_behind_a_warmed_relay_starts_at_the_first_group() {
 	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// [`a_reader_behind_a_warmed_relay_starts_at_the_first_group`] with every session and origin driver
-/// held back now and then, as descheduled threads would, under a few seeded schedules.
+/// Exercise several interleavings under each adversarial `KIO_SIM_SCHEDULE`.
 #[test]
 fn a_reader_behind_a_warmed_relay_starts_at_the_first_group_under_any_schedule() {
 	let mut wrong = Vec::new();
 	for readers in Readers::ALL {
 		for early in [true, false] {
 			for seed in 0..SEEDS {
-				let item = kio::clock::sim::run_seeded(seed, async {
-					let _schedule = schedule::install(Schedule {
-						chance: 300,
-						longest: 16,
-					});
-					warmed_first_item(readers, early).await
-				});
+				let item = kio::clock::sim::run_seeded(seed, warmed_first_item(readers, early));
 				if item != format!("group {KEY}") {
 					wrong.push(format!("{readers:?}, early {early}, seed {seed}: {item}"));
 				}
@@ -279,7 +271,7 @@ async fn a_late_oldest_reader_moves_past_history_both_hops_reclaimed() {
 		.with_max_age(None);
 	let mut source = route.broadcast().create_track("text", info).unwrap();
 	route.announce().unwrap();
-	let writer = schedule::spawn(async move {
+	let writer = kio::clock::sim::spawn(async move {
 		let mut key = KEY;
 		loop {
 			write(&mut source, key);
@@ -299,12 +291,12 @@ async fn a_late_oldest_reader_moves_past_history_both_hops_reclaimed() {
 		.await
 		.unwrap()
 		.ordered();
-	let holder = schedule::spawn(async move { while let Ok(Some(_)) = held.next_item().await {} });
+	let holder = kio::clock::sim::spawn(async move { while let Ok(Some(_)) = held.next_item().await {} });
 	// Long past both pools' idle window, and the relay's for the drops it holds.
 	kio::clock::sleep(cache::DEFAULT_EXPIRY * 4).await;
 
 	let (reader_at, reader_pair) = client(version, &relay).await;
-	let items = kio::clock::timeout(TIMEOUT, async {
+	kio::clock::timeout(TIMEOUT, async {
 		let remote = reader_at.consume().follow("agent", None).unwrap().available().await;
 		let remote = remote.unwrap().expect("the broadcast resolves");
 		let mut ordered = remote
@@ -314,20 +306,27 @@ async fn a_late_oldest_reader_moves_past_history_both_hops_reclaimed() {
 			.await
 			.unwrap()
 			.ordered();
-		let mut items = Vec::new();
-		for _ in 0..2 {
-			items.push(match ordered.next_item().await.unwrap() {
-				Some(Item::Group(group)) => format!("group above KEY: {}", group.start > KEY),
-				Some(Item::Gap { range, .. }) => format!("gap from {} past KEY: {}", range.start, range.end > KEY),
-				Some(_) => "another item".to_string(),
-				None => "end".to_string(),
-			});
+		// The publisher remembers the initial skip and the 999 skipped starts
+		// between groups. Only the actual group keys can be missing.
+		let mut expected = KEY;
+		loop {
+			match ordered.next_item().await.unwrap() {
+				Some(Item::Group(group)) => {
+					assert_eq!(group.start, expected);
+					assert!(expected > KEY);
+					break;
+				}
+				Some(Item::Gap { range, error, .. }) => {
+					assert_eq!(range, expected..expected + 1);
+					assert!(matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)));
+					expected += 1000;
+				}
+				_ => panic!("expected a missing group or the first cached group"),
+			}
 		}
-		items
 	})
 	.await
 	.expect("the reader moves past the reclaimed history");
-	assert_eq!(items, ["gap from 0 past KEY: true", "group above KEY: true"]);
 	writer.abort();
 	holder.abort();
 	drop((link, holder_pair, reader_pair));

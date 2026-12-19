@@ -36,16 +36,13 @@ use crate::{
 	waiter::{Waiter, WaiterList},
 };
 
-/// Set in [`Channel::version`] once the channel closes.
-const CLOSED: u64 = 1;
-
-/// What a publish adds to [`Channel::version`], leaving [`CLOSED`] alone.
-const STEP: u64 = 2;
+mod version;
+use version::CLOSED;
 
 pub(crate) struct Channel<T> {
 	/// Locked by reads and writes of the value only, never to park.
 	value: Mutex<T>,
-	/// [`STEP`] per publish, plus [`CLOSED`] once closed. Written only under `value`'s
+	/// Two per publish, plus [`CLOSED`] once closed. Written only under `value`'s
 	/// lock, so a holder of that lock reads the version matching the value it sees.
 	version: AtomicU64,
 	/// The value list's [tag](WaiterList::tag), stored under the waiter lock whenever it
@@ -55,14 +52,6 @@ pub(crate) struct Channel<T> {
 	/// Part of the value lock's class for the debug lock-order checker.
 	site: order::Site,
 }
-
-// SAFETY: every field but `value` is `Send + Sync` for any `T`, and `Mutex<T>` is both
-// when `T: Send`, so this is exactly the derived bound. Stating it here, like `Lock` does,
-// keeps recursive channel graphs from expanding the same proof at every level.
-unsafe impl<T: Send> Send for Channel<T> {}
-
-// SAFETY: as above; `Mutex<T>` is `Sync` when `T: Send`.
-unsafe impl<T: Send> Sync for Channel<T> {}
 
 // Stop the solver at each handle instead of expanding the Arc or Weak proof
 // at every level of a recursive channel graph.
@@ -77,15 +66,25 @@ macro_rules! handle_traits {
 			check
 		};
 
-		// SAFETY: state (Arc or sync::Weak of Channel<T>) is Send + Sync
-		// when T: Send. Where present, counts (Arc<Counts>) holds only atomics.
+		// SAFETY: the exhaustive destructure above proves every field is Send
+		// and Sync for arbitrary T: Send, including non-Sync payloads.
+		#[cfg(feature = "unsafe")]
 		unsafe impl<T: Send> Send for $handle<T> {}
 
-		// SAFETY: state and any counts have the same bound for Sync.
+		// SAFETY: the same assertion checks Sync.
+		#[cfg(feature = "unsafe")]
 		unsafe impl<T: Send> Sync for $handle<T> {}
 	};
 }
 pub(crate) use handle_traits;
+
+handle_traits!(Channel {
+	value,
+	version,
+	value_tag,
+	waiters,
+	site
+});
 
 /// Waiters split by what they're waiting on, so an event only wakes the
 /// waiters that care about it. The big win is per-modification writes (the hot
@@ -110,7 +109,7 @@ impl<T> Channel<T> {
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
 			waiters: Mutex::default(),
-			site: order::Site::caller(),
+			site: order::Site::caller(std::any::type_name::<T>()),
 		}
 	}
 
@@ -119,8 +118,9 @@ impl<T> Channel<T> {
 	/// Poisoning is ignored: a panic while the lock is held must not cascade into every
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
-		let held = order::acquire::<T>(&self.site);
+		let held = order::acquire(&self.site);
 		Ref {
 			value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
 			channel: self,
@@ -145,19 +145,19 @@ impl<T> Channel<T> {
 	/// Run a read-only predicate under the value lock, registering `waiter` for the next
 	/// change while it is pending, or handing back the guard once the channel closed.
 	#[inline]
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
 	{
-		self.poll_judged(waiter, f, &mut 0)
+		self.poll_judged(waiter, f, &mut None)
 	}
 
 	/// [`poll`](Self::poll), storing in `judged` the version `f` was pending at, an open
 	/// one, so [`repoll`](Self::repoll) can tell nothing changed since. Left alone when
 	/// `f` is ready or the channel closed.
-	#[cfg_attr(feature = "sim", track_caller)]
-	pub fn poll_judged<F, R>(&self, waiter: &Waiter, f: F, judged: &mut u64) -> Poll<Result<R, Ref<'_, T>>>
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
+	pub fn poll_judged<F, R>(&self, waiter: &Waiter, f: F, judged: &mut Option<u64>) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
 	{
@@ -173,7 +173,7 @@ impl<T> Channel<T> {
 		}
 
 		drop(guard);
-		*judged = seen;
+		*judged = Some(seen);
 		self.park_value(waiter, seen);
 		Poll::Pending
 	}
@@ -184,12 +184,13 @@ impl<T> Channel<T> {
 	///
 	/// A version that was open and is unchanged is still open, since closing bumps it.
 	#[inline]
-	pub fn repoll(&self, waiter: &Waiter, judged: u64) -> bool {
-		if self.version() != judged {
+	pub fn repoll(&self, waiter: &Waiter, judged: Option<u64>) -> bool {
+		let version = self.version();
+		if !version::unchanged(version, judged) {
 			return false;
 		}
 		if !waiter.holds(self.value_tag.load(Ordering::Acquire)) {
-			self.park_value_cold(waiter, judged);
+			self.park_value_cold(waiter, version);
 		}
 		true
 	}
@@ -225,7 +226,7 @@ impl<T> Channel<T> {
 			let mut waiters = self.waiters();
 			waiter.register(&mut waiters.value);
 			self.sync_tag(&waiters);
-			self.version() != seen
+			version::raced(self.version(), seen)
 		};
 		if changed {
 			waiter.waker().wake_by_ref();
@@ -256,11 +257,13 @@ impl<T> Channel<T> {
 	}
 
 	/// Count a write, closing the channel too when `close`. Call it holding the value's
-	/// lock, on an open channel, before [`wake`](Self::wake).
+	/// lock, before [`wake`](Self::wake).
 	fn publish(&self, close: bool) {
 		#[cfg(feature = "sim")]
 		crate::clock::sim::event();
-		self.version.fetch_add(STEP | close as u64, Ordering::Release);
+		// A Shared guard can close more than once. Set the bit idempotently.
+		let old = self.version.load(Ordering::Relaxed);
+		self.version.store(version::publish(old, close), Ordering::Release);
 	}
 
 	/// Close the channel, from a holder of the value's lock. Caller wakes afterwards.
@@ -341,7 +344,6 @@ impl<'a, T> Mut<'a, T> {
 
 	/// NOTE: This takes self so it's impossible to be in a closed state.
 	pub fn close(mut self) {
-		// Every Mut is made on an open channel, and nothing closes it while the lock is held.
 		self.closing = true;
 		self.modified = true;
 	}
@@ -410,6 +412,9 @@ impl<T> Deref for Ref<'_, T> {
 		&self.value
 	}
 }
+
+#[cfg(test)]
+mod invariants;
 
 #[cfg(test)]
 mod tests {

@@ -12,11 +12,10 @@
 //!   grants holds, and a higher-priority writer takes the next credit the peer gives.
 //! - **Ordered grants.** Writers that found no credit wait here in rank order. Credit that frees
 //!   up is granted top-down, each writer up to what it tried to write, and only the writers
-//!   granted something are woken. A writer granted less than it asked for keeps its place, so
-//!   credit freed piecemeal, one acknowledged frame at a time, still tops it up before anyone
-//!   below. A grant is the writer's alone until it next polls, its stream ends, or a second
-//!   credit event (an ACK frame, a `MAX_DATA`, a send window change) passes without it polling,
-//!   so a slow-to-run writer keeps its place while one that gave up stops holding credit forever.
+//!   granted something are woken. Equal-priority groups take turns even on partial grants.
+//!   Within a group, a writer granted less than it asked for keeps its place ahead of those
+//!   below. A grant is the writer's alone until it next polls, its stream ends, or its local scheduling
+//!   deadline passes. A batch of ACKs or MAX_DATA frames can all precede the writer's next poll.
 
 use std::{
 	cmp::Reverse,
@@ -25,7 +24,10 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use crate::StreamId;
+use crate::{Duration, Instant, StreamId};
+
+/// Allow a local executor turn even under batched I/O. This bounds scheduling delay, not RTT.
+const GRANT_TTL: Duration = Duration::from_millis(50);
 
 /// Divides the send window into the headroom kept above a grouped writer with a single tier
 /// above it.
@@ -35,23 +37,16 @@ const HEADROOM_SHARE: u64 = 16;
 /// so the total stays under twice the first.
 const MAX_DEPTH: usize = 8;
 
-/// The order writers are admitted in: ungrouped streams first, then send groups by priority,
-/// then streams by priority, higher values first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Stream priority is local to a group. Ungrouped streams share a queue above every group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Rank {
-	ungrouped: bool,
-	group: i64,
+	group: Option<(i64, usize)>,
 	stream: i64,
 }
 
 impl Rank {
-	/// The rank of a stream in a group of priority `group`, or ungrouped with `None`.
-	pub(super) fn new(group: Option<i64>, stream: i64) -> Self {
-		Self {
-			ungrouped: group.is_none(),
-			group: group.unwrap_or_default(),
-			stream,
-		}
+	pub(super) fn new(group: Option<(i64, usize)>, stream: i64) -> Self {
+		Self { group, stream }
 	}
 
 	/// The headroom a writer of this rank leaves free for writers above it.
@@ -59,11 +54,12 @@ impl Rank {
 	/// `base` is the headroom for one tier, and `above` counts the member group levels above
 	/// this one's group, up to `cap`.
 	pub(super) fn headroom(self, base: u64, above: impl FnOnce(i64, usize) -> usize) -> u64 {
-		if self.ungrouped || base == 0 {
+		let Some((priority, _)) = self.group else { return 0 };
+		if base == 0 {
 			return 0;
 		}
 		// The ungrouped streams count as one tier above every group.
-		let depth = 1 + above(self.group, MAX_DEPTH - 1);
+		let depth = 1 + above(priority, MAX_DEPTH - 1);
 		2 * base - (base >> (depth - 1))
 	}
 
@@ -78,8 +74,16 @@ pub(super) fn headroom_base(send_window: u64) -> u64 {
 	send_window / HEADROOM_SHARE
 }
 
-/// Waiting writers' places in line: rank, then oldest first among equals.
-type Place = (Rank, Reverse<u64>);
+/// Ungrouped first, then descending group priority, then the oldest turn.
+type Turn = (Option<Reverse<i64>>, u64);
+/// Descending stream priority and FIFO within a group.
+type Place = (Reverse<i64>, u64);
+
+#[derive(Debug)]
+struct Group {
+	turn: Turn,
+	writers: BTreeMap<Place, Waiting>,
+}
 
 /// Whether a stream's writer waits for connection credit, kept on the stream so a poll of one
 /// that does not costs no lookup.
@@ -104,8 +108,8 @@ struct Waiting {
 #[derive(Debug)]
 struct Grant {
 	bytes: u64,
-	/// A credit event passed since the grant, so the next one revokes it.
-	aged: bool,
+	/// Dated on the next drive with a fresh clock reading, including grants made by the application.
+	deadline: Option<Instant>,
 }
 
 /// Writers waiting for connection credit, and credit granted to woken writers.
@@ -122,15 +126,19 @@ pub(super) struct Admission {
 
 #[derive(Debug, Default)]
 struct Line {
-	/// Highest rank last.
-	queue: BTreeMap<Place, Waiting>,
-	places: FxHashMap<StreamId, Place>,
+	/// One turn per nonempty group, regardless of how many streams it has waiting.
+	turns: BTreeMap<Turn, Option<usize>>,
+	groups: FxHashMap<Option<usize>, Group>,
+	places: FxHashMap<StreamId, (Option<usize>, Place)>,
 	/// Writers [`Blocked::Polled`].
 	polled: usize,
 	/// The writers woken and yet to poll.
 	grants: FxHashMap<StreamId, Grant>,
 	/// The sum of `grants`.
 	granted: u64,
+	/// Earliest expiry, or due immediately until a drive dates new grants. Taking a grant may
+	/// leave an earlier check armed, so the write path never has to scan the remaining grants.
+	check: Option<Instant>,
 	/// Increases with every wait, so equal ranks go oldest first.
 	seq: u64,
 }
@@ -149,7 +157,7 @@ pub(super) struct Room {
 pub(super) struct Admitted {
 	pub(super) own: u64,
 	pub(super) limit: u64,
-	pub(super) was_waiting: bool,
+	pub(super) prior_turn: Option<u64>,
 }
 
 impl Admission {
@@ -189,7 +197,7 @@ impl Admission {
 		Admitted {
 			own,
 			limit: own + shared,
-			was_waiting: false,
+			prior_turn: None,
 		}
 	}
 
@@ -209,15 +217,22 @@ impl Admission {
 	}
 
 	/// Wait in line for credit to write `demand` bytes, behind every writer of a higher rank.
-	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64) {
+	pub(super) fn wait(
+		&mut self,
+		id: StreamId,
+		blocked: &mut Blocked,
+		rank: Rank,
+		demand: u64,
+		prior_turn: Option<u64>,
+	) {
 		let line = self.line.get_or_insert_default();
+		// A stream credit update may refresh an existing wait without a write poll.
+		let prior_turn = prior_turn.or_else(|| line.turn(id, *blocked));
 		if !line.unblock(id, blocked) {
 			self.busy += 1;
 		}
 		line.seq += 1;
-		let place = (rank, Reverse(line.seq));
-		line.queue.insert(place, Waiting { id, demand });
-		line.places.insert(id, place);
+		line.insert(rank, line.seq, Waiting { id, demand }, prior_turn);
 		*blocked = Blocked::Waiting;
 	}
 
@@ -245,16 +260,35 @@ impl Admission {
 	/// The rank and stream of the first writer in line.
 	pub(super) fn top(&self) -> Option<(Rank, StreamId)> {
 		let line = self.line.as_ref()?;
-		line.queue
-			.last_key_value()
-			.map(|(&(rank, _), waiting)| (rank, waiting.id))
+		let (&(priority, _), &group) = line.turns.first_key_value()?;
+		let (&(Reverse(stream), _), waiting) = line.groups[&group].writers.first_key_value()?;
+		Some((
+			Rank::new(priority.zip(group).map(|(p, index)| (p.0, index)), stream),
+			waiting.id,
+		))
+	}
+
+	/// Find the live waiter reserving the most headroom, skipping abandoned waits.
+	pub(super) fn lowest_waiting(&self, mut live: impl FnMut(StreamId) -> bool) -> Option<Rank> {
+		let line = self.line.as_ref()?;
+		for (&(priority, _), &index) in line.turns.iter().rev() {
+			let group = (priority?.0, index?);
+			for (&(Reverse(stream), _), writer) in &line.groups[&index].writers {
+				if live(writer.id) {
+					return Some(Rank::new(Some(group), stream));
+				}
+			}
+		}
+		None
 	}
 
 	/// Grant the first writer in line, of `id`, up to `bytes` of what it asked for. It leaves the
 	/// line only once that is met, so credit freed later tops it up before any writer below.
 	pub(super) fn grant_top(&mut self, id: StreamId, blocked: &mut Blocked, bytes: u64) {
 		let line = self.line.as_mut().expect("a writer is waiting");
-		let mut top = line.queue.last_entry().expect("a writer is waiting");
+		let (turn, index) = line.turns.pop_first().expect("a group is waiting");
+		let group = line.groups.get_mut(&index).expect("a group is waiting");
+		let mut top = group.writers.first_entry().expect("a writer is waiting");
 		debug_assert_eq!(top.get().id, id);
 		let bytes = bytes.min(top.get().demand);
 		top.get_mut().demand -= bytes;
@@ -264,13 +298,21 @@ impl Admission {
 			*blocked = Blocked::No;
 			self.busy -= 1;
 		}
+		if group.writers.is_empty() {
+			line.groups.remove(&index);
+		} else {
+			line.seq += 1;
+			group.turn = (turn.0, line.seq);
+			line.turns.insert(group.turn, index);
+		}
 		line.granted += bytes;
 		// A writer granted credit can wait again before it polls, when its stream credit rises.
 		match line.grants.entry(id) {
 			// A top-up keeps the grant's age, so a writer that never polls still loses it
 			hash_map::Entry::Occupied(mut grant) => grant.get_mut().bytes += bytes,
 			hash_map::Entry::Vacant(grant) => {
-				grant.insert(Grant { bytes, aged: false });
+				grant.insert(Grant { bytes, deadline: None });
+				line.check = None;
 				self.busy += 1;
 			}
 		}
@@ -281,54 +323,79 @@ impl Admission {
 		let Some(line) = &mut self.line else {
 			return;
 		};
-		let Some(place) = line.places.get_mut(&id) else {
+		let Some(&(index, place)) = line.places.get(&id) else {
 			return;
 		};
-		if place.0 == rank {
-			return;
+		if index == rank.group.map(|g| g.1) {
+			let group = line.groups.get_mut(&index).unwrap();
+			let waiting = group.writers.remove(&place).unwrap();
+			let new = (Reverse(rank.stream), place.1);
+			group.writers.insert(new, waiting);
+			line.places.insert(id, (index, new));
+		} else {
+			let waiting = line.remove_writer(id);
+			line.insert(rank, place.1, waiting, None);
 		}
-		let waiting = line.queue.remove(place).expect("a waiting writer has a place");
-		place.0 = rank;
-		line.queue.insert(*place, waiting);
 	}
 
-	/// The writers waiting in groups of priority `group`.
-	pub(super) fn waiting_in_groups_at(&self, group: i64) -> Vec<StreamId> {
-		let Some(line) = &self.line else {
-			return Vec::new();
-		};
-		let rank = |stream| Rank {
-			ungrouped: false,
-			group,
-			stream,
-		};
-		let places = (rank(i64::MIN), Reverse(u64::MAX))..=(rank(i64::MAX), Reverse(0));
-		line.queue.range(places).map(|(_, waiting)| waiting.id).collect()
-	}
-
-	/// Mark a credit event: grants from before the last one are revoked.
-	pub(super) fn age(&mut self) {
-		let Some(line) = &mut self.line else {
+	/// Move all writers together without changing their order within the group.
+	pub(super) fn set_group_priority(&mut self, index: usize, priority: i64) {
+		let Some(line) = &mut self.line else { return };
+		let Some(group) = line.groups.get_mut(&Some(index)) else {
 			return;
 		};
+		line.turns.remove(&group.turn);
+		group.turn.0 = Some(Reverse(priority));
+		line.turns.insert(group.turn, Some(index));
+	}
+
+	/// A partial grant keeps its own place in line. Only another writer needs a timer.
+	pub(super) fn deadline(&self) -> Option<Instant> {
+		let line = self.line.as_ref()?;
+		if line.grants.is_empty() || line.places.is_empty() {
+			return None;
+		}
+		if line.grants.len() == 1 && line.places.len() == 1 && line.grants.contains_key(&self.top()?.1) {
+			return None;
+		}
+		// With no timestamp yet, ask the driver to run at the earliest possible instant.
+		Some(line.check.unwrap_or(Instant::ZERO))
+	}
+
+	/// Date new grants and return expired credit. Top-ups never renew a grant.
+	pub(super) fn settle(&mut self, now: Instant) -> bool {
+		let Some(line) = &mut self.line else { return false };
+		if line.grants.is_empty() || line.check.is_some_and(|at| at > now) {
+			return false;
+		}
 		let before = line.grants.len();
-		let granted = &mut line.granted;
+		line.check = None;
 		line.grants.retain(|_, grant| {
-			if grant.aged {
-				*granted -= grant.bytes;
+			let at = *grant.deadline.get_or_insert_with(|| now.saturating_add(GRANT_TTL));
+			if at <= now {
+				line.granted -= grant.bytes;
+				return false;
 			}
-			!std::mem::replace(&mut grant.aged, true)
+			line.check = Some(line.check.map_or(at, |next| next.min(at)));
+			true
 		});
 		self.busy -= before - line.grants.len();
+		before != line.grants.len()
 	}
 
 	/// End the wait of the writer of `id`, as its poll does.
-	pub(super) fn end_wait(&mut self, id: StreamId, blocked: &mut Blocked) {
-		if let Some(line) = &mut self.line
-			&& line.unblock(id, blocked)
-		{
+	pub(super) fn end_wait(&mut self, id: StreamId, blocked: &mut Blocked) -> Option<u64> {
+		let line = self.line.as_mut()?;
+		let turn = line.turn(id, *blocked);
+		if line.unblock(id, blocked) {
 			self.busy -= 1;
 		}
+		turn
+	}
+
+	/// Woken writers retain their demand until the next poll, even after a full grant.
+	pub(super) fn grantees(&self) -> impl Iterator<Item = StreamId> + '_ {
+		self.line.iter().flat_map(|line| line.grants.keys().copied())
 	}
 
 	/// Whether no writer is blocked and none holds a grant.
@@ -345,19 +412,22 @@ impl Admission {
 	/// Whether no writer waits in line.
 	#[inline]
 	pub(super) fn is_empty(&self) -> bool {
-		self.line.as_ref().is_none_or(|line| line.queue.is_empty())
+		self.line.as_ref().is_none_or(|line| line.turns.is_empty())
 	}
 
 	/// Whether some writer waits, in line or not.
 	pub(super) fn any_blocked(&self) -> bool {
 		self.line
 			.as_ref()
-			.is_some_and(|line| !line.queue.is_empty() || line.polled > 0)
+			.is_some_and(|line| !line.turns.is_empty() || line.polled > 0)
 	}
 
 	/// Contract the place table after a burst of writers came and went.
 	pub(super) fn shrink(&mut self) {
 		if let Some(line) = &mut self.line {
+			if line.groups.capacity() > line.groups.len().saturating_mul(4) {
+				line.groups.shrink_to_fit();
+			}
 			if line.places.capacity() > line.places.len().saturating_mul(4) {
 				line.places.shrink_to_fit();
 			}
@@ -369,7 +439,7 @@ impl Admission {
 
 	#[cfg(test)]
 	pub(super) fn len(&self) -> usize {
-		self.line.as_ref().map_or(0, |line| line.queue.len() + line.polled)
+		self.line.as_ref().map_or(0, |line| line.places.len() + line.polled)
 	}
 
 	/// Whether the writer of `id` holds a grant it has yet to poll for.
@@ -379,6 +449,38 @@ impl Admission {
 }
 
 impl Line {
+	fn turn(&self, id: StreamId, blocked: Blocked) -> Option<u64> {
+		(blocked == Blocked::Waiting).then(|| self.groups[&self.places[&id].0].turn.1)
+	}
+
+	fn insert(&mut self, rank: Rank, age: u64, waiting: Waiting, prior_turn: Option<u64>) {
+		let index = rank.group.map(|g| g.1);
+		let group = self.groups.entry(index).or_insert_with(|| {
+			self.seq += 1;
+			let turn = (rank.group.map(|g| Reverse(g.0)), prior_turn.unwrap_or(self.seq));
+			self.turns.insert(turn, index);
+			Group {
+				turn,
+				writers: BTreeMap::new(),
+			}
+		});
+		debug_assert_eq!(group.turn.0, rank.group.map(|g| Reverse(g.0)));
+		let place = (Reverse(rank.stream), age);
+		self.places.insert(waiting.id, (index, place));
+		group.writers.insert(place, waiting);
+	}
+
+	fn remove_writer(&mut self, id: StreamId) -> Waiting {
+		let (index, place) = self.places.remove(&id).expect("a waiting writer has a place");
+		let group = self.groups.get_mut(&index).unwrap();
+		let waiting = group.writers.remove(&place).unwrap();
+		if group.writers.is_empty() {
+			self.turns.remove(&group.turn);
+			self.groups.remove(&index);
+		}
+		waiting
+	}
+
 	fn take_grant(&mut self, id: StreamId) -> Option<u64> {
 		let grant = self.grants.remove(&id)?;
 		self.granted -= grant.bytes;
@@ -391,8 +493,7 @@ impl Line {
 			Blocked::No => return false,
 			Blocked::Polled => self.polled -= 1,
 			Blocked::Waiting => {
-				let place = self.places.remove(&id).expect("a waiting writer has a place");
-				self.queue.remove(&place);
+				self.remove_writer(id);
 			}
 		}
 		true

@@ -59,3 +59,6 @@ impl Drop for Detached {
 		self.0.abort();
 	}
 }
+
+#[cfg(test)]
+mod invariants;

@@ -12,6 +12,7 @@ use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use anyhow::Context;
+use futures::StreamExt;
 use moq_net::track::{Info, Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -606,15 +607,9 @@ async fn relay_fill_range_table() {
 		.iter()
 		.filter_map(serde_json::Value::as_u64)
 		.collect();
-	let mut failures = Vec::new();
+
+	let mut runs = Vec::new();
 	for case in table["cases"].as_array().expect("cases") {
-		let name = case["name"].as_str().expect("a name");
-		let want: Vec<u64> = case["deliver"]
-			.as_array()
-			.expect("deliver")
-			.iter()
-			.filter_map(serde_json::Value::as_u64)
-			.collect();
 		for (mode, warm) in [("cold", false), ("warm", true)] {
 			if warm && case.get("copy").is_none() {
 				continue;
@@ -633,13 +628,29 @@ async fn relay_fill_range_table() {
 			if known {
 				continue;
 			}
-			match kio::clock::timeout(TIMEOUT, table_case(case, &groups, frames, warm)).await {
-				Ok(Ok(got)) if got == want => {}
-				Ok(Ok(got)) => failures.push(format!("{mode}: {name}: delivered {got:?}")),
-				Ok(Err(err)) => failures.push(format!("{mode}: {name}: {err:#}")),
-				Err(_) => failures.push(format!("{mode}: {name}: timed out")),
-			}
+			let groups = &groups;
+			runs.push(async move {
+				let name = case["name"].as_str().expect("a name");
+				let want: Vec<u64> = case["deliver"]
+					.as_array()
+					.expect("deliver")
+					.iter()
+					.filter_map(serde_json::Value::as_u64)
+					.collect();
+				match kio::clock::timeout(TIMEOUT, table_case(case, groups, frames, warm)).await {
+					Ok(Ok(got)) if got == want => None,
+					Ok(Ok(got)) => Some(format!("{mode}: {name}: delivered {got:?}")),
+					Ok(Err(err)) => Some(format!("{mode}: {name}: {err:#}")),
+					Err(_) => Some(format!("{mode}: {name}: timed out")),
+				}
+			});
 		}
 	}
+	// Overlap quiet waits while bounding the number of independent Bun relays.
+	let failures: Vec<_> = futures::stream::iter(runs)
+		.buffer_unordered(4)
+		.filter_map(futures::future::ready)
+		.collect()
+		.await;
 	assert!(failures.is_empty(), "{failures:#?}");
 }

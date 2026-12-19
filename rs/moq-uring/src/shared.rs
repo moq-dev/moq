@@ -44,8 +44,9 @@ pub(crate) enum Op {
 	},
 	/// An in-flight `sendmsg`.
 	Send(udp::SendOp),
-	/// The armed `FUTEX_WAIT` on the park word.
-	FutexWait,
+	/// Teardown may have to retain the slab after Shared is gone. Keep the
+	/// kernel's wait address alive with the operation in that case too.
+	FutexWait { word: std::sync::Arc<Unpark> },
 	/// A fire-and-forget cancellation; only its own CQE to consume.
 	Cancel,
 }
@@ -77,9 +78,9 @@ pub(crate) struct Shared {
 	/// A ring failure found where it could not be returned, such as a dropped
 	/// socket's cancel. The worker's next turn fails with it.
 	pub failed: Cell<Option<io::Error>>,
-	/// Set by [`crate::Worker`]'s drop: handles outlive the loop that would
-	/// drive them, so operations must fail instead of pending forever.
-	pub stopped: Cell<bool>,
+	/// Pending I/O must also wake if the loop disappears. Taken on shutdown,
+	/// before any cancellation can deliver a completion to a surviving handle.
+	pub running: RefCell<Option<kio::WaiterList>>,
 	/// Completions copied out of the CQ by [`push`](Self::push) when the
 	/// kernel reported it full mid-submit. [`crate::Worker`]'s pump dispatches
 	/// these before anything newer in the CQ.
@@ -98,6 +99,8 @@ pub(crate) struct Bgids {
 	/// The lowest id never handed out; past `u16::MAX`, only reuse remains.
 	pub next: u32,
 	pub free: Vec<u16>,
+	/// The ring may still read these allocations. Shared drops its IoUring first.
+	pub retired: Vec<udp::BufRing>,
 }
 
 impl Bgids {
@@ -118,6 +121,10 @@ impl Bgids {
 }
 
 impl Shared {
+	pub fn stopped(&self) -> bool {
+		self.running.borrow().is_none()
+	}
+
 	/// The worker's time: the current turn's instant. Between turns the queue
 	/// still holds the last turn's, so it catches up to the clock first.
 	pub fn now(&self) -> Instant {

@@ -1,6 +1,8 @@
 //! moq-lite's session close boundary.
 
-use crate::{Error, SessionError};
+#[cfg(feature = "async")]
+use crate::Error;
+use crate::SessionError;
 
 /// The code to close a moq-lite session with.
 pub(crate) fn to_session_code(error: &SessionError) -> u32 {
@@ -12,18 +14,39 @@ pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 	}
 }
 
-/// Classify control bytes at a stream boundary, keeping a transport FIN/reset distinct.
+/// Close the session at the violation and return the same verdict to the task.
 #[cfg(feature = "async")]
-pub(super) fn control(session: &mut crate::driver::Transport, err: Error) -> Error {
+pub(super) fn protocol_violation(session: &crate::driver::Transport, reason: impl std::fmt::Display) -> Error {
 	use crate::transport::poll::Session as _;
-	let err = match err {
-		Error::Decode(crate::DecodeError::Short) => err,
-		err => crate::auth::protocol_error(err),
-	};
-	if matches!(err, Error::ProtocolViolation) {
-		session.close(SessionError::ProtocolViolation.to_code(), &err.to_string());
+	tracing::warn!(%reason, "MoQ Lite protocol violation");
+	session.close(SessionError::ProtocolViolation.to_code(), &reason.to_string());
+	Error::ProtocolViolation
+}
+
+#[cfg(feature = "async")]
+impl<T> crate::coding::Recv<T> {
+	/// A truncated Announce Stream loses routing state and ends the session.
+	pub(super) fn announce(self) -> Self {
+		match self {
+			Self::Truncated(_) => Self::Malformed(crate::DecodeError::Short),
+			other => other,
+		}
 	}
-	err
+
+	/// Outside Setup, Announce and Auth, a partial FIN cuts only this stream.
+	pub(in crate::lite) fn optional(self, session: &crate::driver::Transport) -> Result<Option<T>, Error> {
+		match self {
+			Self::Message(msg) => Ok(Some(msg)),
+			Self::Ended => Ok(None),
+			Self::Reset(err, _) | Self::Truncated(err) => Err(err),
+			Self::Malformed(err) => Err(protocol_violation(session, err)),
+		}
+	}
+
+	/// A FIN before the required message ends only this request.
+	pub(in crate::lite) fn required(self, session: &crate::driver::Transport) -> Result<T, Error> {
+		self.optional(session)?.ok_or_else(|| crate::DecodeError::Short.into())
+	}
 }
 
 #[cfg(test)]

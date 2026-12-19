@@ -19,6 +19,7 @@ fn roundtrip(event: &TracksEvent<'_>) -> TracksEvent<'static> {
 			name: name.into_owned().into(),
 		},
 		TracksEvent::Synced => TracksEvent::Synced,
+		TracksEvent::Incomplete => TracksEvent::Incomplete,
 	}
 }
 
@@ -152,7 +153,7 @@ fn the_request_roundtrips() {
 		broadcast: Path::from_static("room/alice"),
 		identity: Some(identity.clone()),
 		node: Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		}),
 	};
@@ -163,7 +164,7 @@ fn the_request_roundtrips() {
 	assert_eq!(
 		got.node,
 		Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		})
 	);

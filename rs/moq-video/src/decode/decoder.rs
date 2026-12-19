@@ -30,7 +30,8 @@ use moq_mux::codec::{annexb, h264, h265};
 use moq_net::Timestamp;
 
 use super::backend::{self, Codec};
-use crate::{Color, Error, Frame, Output, Size};
+use super::vui::Sequence;
+use crate::{Color, Deinterlace, Error, Frame, Output, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
@@ -61,9 +62,13 @@ pub enum Backend {
 pub struct Config {
 	/// Which backend to use.
 	pub backend: Backend,
+	/// Convert interlaced pictures to progressive frames before scaling.
+	/// The CPU filter can return I420 even for native output. VideoToolbox
+	/// uploads the filtered pixels back to NV12 for native consumers.
+	pub deinterlace: Deinterlace,
 	/// Where decoded pictures live.
 	///
-	/// [`Output::Native`] hands back whatever the backend decoded into: a
+	/// [`Output::Native`] normally hands back whatever the backend decoded into: a
 	/// `CVPixelBuffer` from VideoToolbox, a Direct3D11 texture from Media
 	/// Foundation, a CUDA buffer from NVDEC, a DMA-BUF from VAAPI, CPU I420 from
 	/// OpenH264. A consumer that draws imports those directly (`render::Renderer`),
@@ -139,7 +144,7 @@ impl Conversion {
 	}
 }
 
-/// The most colour switches a decoder waits on. Each one is a keyframe whose
+/// The most sequence switches a decoder waits on. Each one is a keyframe whose
 /// pictures the backend still holds behind earlier ones, so a decoder never needs
 /// more than it holds pictures: at most 16 for H.264 and H.265, and this leaves
 /// room for a hardware pipeline beyond that, as the consumer's arrivals do.
@@ -168,15 +173,14 @@ pub struct Decoder {
 	conversion: Conversion,
 	output: Output,
 	got_keyframe: bool,
-	/// The space the stream's pictures are in: what the last keyframe's SPS
-	/// signalled, or the guess for the catalog's coded size. Labels the pictures
-	/// a backend hands back unlabelled, which keeps their space once a decoder
-	/// scale or a resize moves them across 576 lines.
-	color: Option<Color>,
-	/// Spaces later keyframes switched to, each from that keyframe's timestamp.
+	/// Field coding and color space at the current output timestamp. Before
+	/// the first SPS, infer the space from the catalog's original coded size.
+	sequence: Sequence,
+	deinterlace: Deinterlace,
+	/// Sequence changes, each from that keyframe's presentation timestamp.
 	/// A reordering backend can still be holding pictures from before the
-	/// switch, which keep the old space until output reaches the keyframe.
-	switches: VecDeque<(Timestamp, Option<Color>)>,
+	/// switch, which keep the old settings until output reaches the keyframe.
+	switches: VecDeque<(Timestamp, Sequence)>,
 	/// Set by [`flush`](Self::flush) until the tail is received or more input
 	/// arrives, so a switch no picture reached still applies to the next stream.
 	flushed: bool,
@@ -185,18 +189,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
-	/// Build a decoder for the catalog's video config.
-	///
-	/// On Windows, the Media Foundation backend requires this thread to enter
-	/// the COM multithreaded apartment. From a single-threaded apartment, use
-	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
-	///
-	/// A codec or description this build cannot decode is
-	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
-	/// refused because its device cannot decode it. When any of them failed to open
-	/// for another reason, such as a missing driver, the result is
-	/// [`Error::NoDecoder`], a fault rather than a property of the track.
-	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
+	/// Compiled playback candidates for this catalog entry, before probing any device.
+	pub fn candidates(catalog: &VideoConfig) -> Vec<&'static str> {
+		Self::conversion(catalog).map_or_else(
+			|_| Vec::new(),
+			|(codec, conversion)| backend::available_names(&stream(catalog, codec, &conversion)),
+		)
+	}
+
+	fn conversion(catalog: &VideoConfig) -> Result<(Codec, Conversion), Error> {
 		// The description decides the framing, never the codec prefix: with a
 		// configuration record the NAL units are length-prefixed by its length size,
 		// without one they are Annex-B. CMAF samples are always length-prefixed, so
@@ -245,7 +246,22 @@ impl Decoder {
 			VideoCodec::VP9(vp9) if is_supported_vp9(vp9) => (Codec::Vp9, Conversion::Passthrough),
 			other => return Err(Error::UnsupportedCodec(other.to_string())),
 		};
+		Ok((codec, conversion))
+	}
 
+	/// Build a decoder for the catalog's video config.
+	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
+	/// A codec or description this build cannot decode is
+	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
+	/// refused because its device cannot decode it. When any of them failed to open
+	/// for another reason, such as a missing driver, the result is
+	/// [`Error::NoDecoder`], a fault rather than a property of the track.
+	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
+		let (codec, conversion) = Self::conversion(catalog)?;
 		// Refused here for every backend, so a hint no backend reads is still
 		// checked rather than silently carried. NV12 output is what every
 		// scaler produces, and its chroma is 2x2 subsampled.
@@ -253,7 +269,8 @@ impl Decoder {
 			size.validate("decoder scale hint")?;
 		}
 
-		let backend = backend::open(&stream(catalog, codec, &conversion), config)?;
+		let stream = stream(catalog, codec, &conversion);
+		let backend = backend::open(&stream, config)?;
 		tracing::debug!(decoder = backend.name(), "opened video decoder");
 		Ok(Self {
 			backend,
@@ -261,7 +278,11 @@ impl Decoder {
 			conversion,
 			output: config.output,
 			got_keyframe: false,
-			color: declared(catalog),
+			sequence: Sequence {
+				color: declared(catalog),
+				interlaced: false,
+			},
+			deinterlace: config.deinterlace.for_stream(stream.interlaced),
 			switches: VecDeque::new(),
 			flushed: false,
 			_thread_bound: PhantomData,
@@ -310,25 +331,25 @@ impl Decoder {
 		Ok(())
 	}
 
-	/// Record the space a keyframe at `timestamp` switched to, if it signalled one.
-	fn switch(&mut self, timestamp: Timestamp, signalled: Option<Option<Color>>) {
+	/// Record the sequence a keyframe at `timestamp` switched to, if it signalled one.
+	fn switch(&mut self, timestamp: Timestamp, signalled: Option<Sequence>) {
 		// Nothing decoded before a keyframe presents at or after it, so a switch there was
 		// never going to be reached: only timestamps that run backwards leave one.
 		while self.switches.back().is_some_and(|(at, _)| *at >= timestamp) {
 			self.switches.pop_back();
 		}
-		let Some(color) = signalled else { return };
-		if self.switches.back().map_or(self.color, |(_, color)| *color) == color {
+		let Some(sequence) = signalled else { return };
+		if self.switches.back().map_or(self.sequence, |(_, sequence)| *sequence) == sequence {
 			return;
 		}
 		// A backend that drops pictures leaves switches no output reaches. The oldest is
 		// applied early rather than kept, so the queue stays bounded.
 		if self.switches.len() == SWITCHES
-			&& let Some((_, color)) = self.switches.pop_front()
+			&& let Some((_, sequence)) = self.switches.pop_front()
 		{
-			self.color = color;
+			self.sequence = sequence;
 		}
-		self.switches.push_back((timestamp, color));
+		self.switches.push_back((timestamp, sequence));
 	}
 
 	/// Pop the oldest ready raw frame, or `None` while the decoder holds the rest.
@@ -339,9 +360,9 @@ impl Decoder {
 		let Some(frame) = self.backend.receive()? else {
 			// The tail is out, so a switch no picture reached still applies.
 			if std::mem::take(&mut self.flushed)
-				&& let Some((_, color)) = self.switches.drain(..).next_back()
+				&& let Some((_, sequence)) = self.switches.drain(..).next_back()
 			{
-				self.color = color;
+				self.sequence = sequence;
 			}
 			return Ok(None);
 		};
@@ -367,18 +388,44 @@ impl Decoder {
 	/// about it when decoding to the CPU directly is cheaper than downloading
 	/// afterwards (VAAPI). A surface with no CPU path fails here rather than
 	/// arriving GPU-resident at a caller that said it could not take one.
-	fn deliver(&mut self, frame: Frame) -> Result<Frame, Error> {
+	fn deliver(&mut self, picture: backend::Picture) -> Result<Frame, Error> {
+		let backend::Picture { mut frame, scan } = picture;
 		// Every backend returns pictures in presentation order, and nothing decoded
 		// after a keyframe is shown before it, so a picture's timestamp says which
 		// side of a switch it is on.
-		while let Some(&(at, color)) = self.switches.front()
+		while let Some(&(at, sequence)) = self.switches.front()
 			&& frame.timestamp >= at
 		{
-			self.color = color;
+			self.sequence = sequence;
 			self.switches.pop_front();
 		}
-		let mut surface = self.output.convert(frame.surface)?;
-		if let Some(color) = self.color {
+		let mut surface = if self.deinterlace.filter(self.sequence.interlaced, scan) {
+			// Label before downloading: CoreVideo otherwise infers primaries
+			// from the matrix alone, which would mask the stream's own label.
+			if let Some(color) = self.sequence.color {
+				frame.surface.label(color);
+			}
+			#[cfg(apple)]
+			let native = self.output == Output::Native && matches!(frame.surface, crate::Surface::PixelBuffer(_));
+			let mut pixels = frame.surface.into_i420()?;
+			crate::deinterlace::interpolate(&mut pixels);
+			let surface = crate::Surface::I420(pixels);
+			// Surface-only Apple consumers require IOSurface-backed NV12. An
+			// upload alone is planar, so transfer it into the native pool.
+			#[cfg(apple)]
+			let surface = if native {
+				let planar = surface.into_pixel_buffer()?;
+				let mut buffer = planar.resize(planar.width(), planar.height())?;
+				buffer.color = planar.color;
+				crate::Surface::PixelBuffer(buffer)
+			} else {
+				surface
+			};
+			surface
+		} else {
+			self.output.convert(frame.surface)?
+		};
+		if let Some(color) = self.sequence.color {
 			surface.label(color);
 		}
 		Ok(Frame::new(frame.timestamp, surface))
@@ -495,6 +542,7 @@ fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backe
 	};
 	backend::Stream {
 		codec,
+		interlaced: catalog.interlaced,
 		h264_profile: match &catalog.codec {
 			VideoCodec::H264(h264) => Some(h264.profile),
 			_ => None,
@@ -573,6 +621,7 @@ mod tests {
 	/// first packet is a keyframe with inline parameter sets).
 	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn backend::Backend>, expect_name: &str) {
 		assert_eq!(decoder.name(), expect_name);
+		let size = encoder.size();
 
 		let mut decoded = Vec::new();
 		let mut decode = |encoded: crate::encode::Encoded| {
@@ -587,7 +636,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+			for encoded in encoder.encode_all(&flat_frame(i, 0x80, size)).unwrap() {
 				decode(encoded);
 			}
 		}
@@ -599,7 +648,7 @@ mod tests {
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
-			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+			assert_gray(&out.surface.to_i420().unwrap(), size.width, size.height);
 		}
 
 		// The timestamp rides through the codec and comes back on each picture,
@@ -1240,6 +1289,24 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(any(feature = "openh264", all(target_os = "linux", feature = "vaapi")))]
+	fn candidates_check_the_declared_stream_before_device_probing() {
+		let mut catalog = probe_catalog();
+		let progressive = super::Decoder::candidates(&catalog);
+		catalog.interlaced = true;
+		let interlaced = super::Decoder::candidates(&catalog);
+		for name in ["openh264", "vaapi"] {
+			if progressive.contains(&name) {
+				assert!(!interlaced.contains(&name));
+			}
+		}
+		assert!(progressive.contains(&"openh264") || progressive.contains(&"vaapi"));
+		catalog.interlaced = false;
+		catalog.codec = "avc3.f4001e".parse().unwrap();
+		assert!(!super::Decoder::candidates(&catalog).contains(&"vaapi"));
+	}
+
+	#[test]
 	fn av1_is_supported_by_hardware_only() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
 		let config = decode_config(super::Backend::Software);
@@ -1256,6 +1323,7 @@ mod tests {
 			..hang::catalog::AV1::default()
 		};
 		let catalog = hang::catalog::VideoConfig::new(av1);
+		assert!(super::Decoder::candidates(&catalog).is_empty());
 		let config = decode_config(super::Backend::Auto);
 		let Err(err) = super::Decoder::new(&catalog, &config) else {
 			panic!("10-bit AV1 decode unexpectedly opened");
@@ -1274,20 +1342,13 @@ mod tests {
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
 	}
 
-	/// With the OpenH264 fallback compiled in beside the platform's hardware
-	/// codec, automatic selection opens the hardware one to encode and to decode.
-	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
-	#[cfg_attr(
-		target_os = "android",
-		ignore = "needs an Android device or emulator: just rs android-test"
-	)]
+	/// With the OpenH264 fallback compiled in beside VideoToolbox, automatic
+	/// selection opens VideoToolbox to encode and to decode. rs/moq-android-test
+	/// checks the same of MediaCodec on a device.
+	#[cfg(all(feature = "openh264", apple))]
 	#[test]
 	fn auto_prefers_hardware_over_openh264() {
-		let hardware = if cfg!(target_os = "android") {
-			"mediacodec"
-		} else {
-			"videotoolbox"
-		};
+		let hardware = "videotoolbox";
 		// The fallback opens here, so passing it over below is selection's choice.
 		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
 
@@ -1464,31 +1525,8 @@ mod tests {
 		}
 	}
 
-	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
-	/// the render node the two share. Skips without a VA-API H.265 encoder, which
-	/// includes radeonsi at this size (its H.265 minimum width is 384).
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
-	#[test]
-	fn vaapi_hevc_round_trip() {
-		let encoder = match Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Named("vaapi".into()),
-			codec: crate::encode::Codec::H265,
-			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		}) {
-			Ok(encoder) => encoder,
-			// No H.265 encoder, or none this small: AMD's VCN 5 starts at 384 wide.
-			Err(err) => {
-				eprintln!("skipping: no VA-API H.265 encoder at 320x240: {err}");
-				return;
-			}
-		};
-		let decoder = backend::open(
-			&Codec::H265.into(),
-			&decode_config(super::Backend::Named("vaapi".into())),
-		)
-		.expect("a VA-API H.265 decoder beside the encoder");
-		round_trip(encoder, decoder, "vaapi");
-	}
+	mod vaapi_gpu;
 
 	#[cfg(all(target_os = "windows", feature = "openh264"))]
 	#[test]

@@ -1,0 +1,139 @@
+use super::*;
+
+#[tokio::test]
+async fn http_error_redacts_url() {
+	kio::clock::host_time(); // real sockets
+	// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
+	// so reqwest fails with the dialed URL attached without racing parallel tests.
+	let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+	socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+	let address = socket.local_addr().expect("local address");
+
+	let url = format!("http://user:pass@{address}/whep/test?jwt=secret")
+		.parse()
+		.expect("WHEP URL");
+	let err = pull(&Client::new().unwrap(), url)
+		.await
+		.expect_err("dial a closed port");
+	drop(socket);
+
+	assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
+	let printed = format!("{err} {err:?}");
+	for secret in ["jwt", "secret", "user:pass"] {
+		assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
+	}
+}
+
+async fn pull(client: &Client, url: Url) -> crate::Result<()> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	client.pull(url, &broadcast, &catalog).await
+}
+
+#[tokio::test]
+async fn dial_policy_refuses_before_http() {
+	kio::clock::host_time();
+	let client = Client::with_config(Config {
+		policy: DialPolicy::public(),
+	})
+	.unwrap();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = listener.local_addr().unwrap().port();
+	for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "127.1", "0x7f000001"] {
+		let url: Url = format!("http://{host}:{port}/whep?token=secret").parse().unwrap();
+		tokio::select! {
+			result = client.delete(url.clone()) => assert!(matches!(result, Err(Error::DialRefused)), "{host}: {result:?}"),
+			_ = listener.accept() => panic!("sent DELETE to {host}"),
+		}
+		tokio::select! {
+			result = pull(&client, url) => assert!(matches!(result, Err(Error::DialRefused)), "{host}: {result:?}"),
+			_ = listener.accept() => panic!("connected to {host}"),
+		}
+	}
+	let result = pull(&client, "ftp://example.org/".parse().unwrap()).await;
+	assert!(matches!(result, Err(Error::DialRefused)), "{result:?}");
+}
+
+// Only the test endpoint bypasses DNS filtering. Redirects still go through the real resolver.
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn dial_policy_checks_redirects_and_answers() {
+	use axum::{Router, response::Redirect, routing::post};
+	use str0m::{Candidate, change::SdpOffer};
+	use tokio::net::TcpListener;
+	kio::clock::host_time();
+	let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = tcp.local_addr().unwrap().port();
+	let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let peer = udp.local_addr().unwrap();
+	let app = Router::new()
+		.route(
+			"/literal",
+			post(move || async move { Redirect::temporary(&format!("http://127.0.0.1:{port}/")) }),
+		)
+		.route(
+			"/name",
+			post(move || async move { Redirect::temporary(&format!("http://localhost:{port}/")) }),
+		)
+		.route("/scheme", post(|| async { Redirect::temporary("ftp://example.org/") }))
+		.route(
+			"/ice",
+			post(move |body: String| async move {
+				let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
+				rtc.add_local_candidate(Candidate::host(peer, "udp").unwrap());
+				rtc.sdp_api()
+					.accept_offer(SdpOffer::from_sdp_string(&body).unwrap())
+					.unwrap()
+					.to_sdp_string()
+			}),
+		);
+	let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let policy = DialPolicy::public();
+	let http = builder(&policy)
+		.resolve("endpoint.test", server.local_addr().unwrap())
+		.build()
+		.unwrap();
+	let client = Client { http, policy };
+	let serve = axum::serve(server, app);
+	let check = async {
+		for path in ["literal", "name", "scheme", "ice"] {
+			let url = format!("http://endpoint.test/{path}").parse().unwrap();
+			let result = pull(&client, url).await;
+			assert!(matches!(result, Err(Error::DialRefused)), "{path}: {result:?}");
+		}
+	};
+	let mut buf = [0; 1500];
+	tokio::select! {
+		_ = serve => panic!("server ended"),
+		_ = tcp.accept() => panic!("followed a refused redirect"),
+		_ = udp.recv_from(&mut buf) => panic!("checked a refused candidate"),
+		_ = check => {}
+	}
+}
+
+#[test]
+fn mixed_ice_candidates() {
+	let body = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n\
+		a=candidate:1 1 udp 123 10.0.0.1 1234 typ host\r\n\
+		m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+		a=mid:0\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\n\
+		a=candidate:2 1 udp 123 1.1.1.1 5678 typ srflx raddr 10.0.0.1 rport 1234\r\n";
+	let unrestricted = answer(body, &DialPolicy::default()).unwrap();
+	assert_eq!(unrestricted.session.ice_candidates().count(), 1);
+	let filtered = answer(body, &DialPolicy::public()).unwrap();
+	assert_eq!(filtered.session.ice_candidates().count(), 0);
+	assert_eq!(
+		filtered.media_lines[0].ice_candidates().next().unwrap().addr(),
+		"1.1.1.1:5678".parse().unwrap()
+	);
+}
+
+#[test]
+fn mixed_dns_answers() {
+	let local = "127.0.0.1:0".parse().unwrap();
+	let public = "1.1.1.1:0".parse().unwrap();
+	let policy = DialPolicy::public();
+	let addrs = resolved([local, public, local].into_iter(), &policy).unwrap();
+	assert_eq!(addrs.collect::<Vec<_>>(), [public]);
+	assert!(resolved(std::iter::empty(), &policy).unwrap().next().is_none());
+}

@@ -19,7 +19,7 @@
 # and two optional ones, for a test outside moq-relay's drills:
 #
 #   # package: the crate holding the test (default moq-relay)
-#   # target:  the nextest target selection (default --test drills)
+#   # target:  the nextest target selection (default --features test-support --test drills)
 #
 # A mutated tree that fails to COMPILE is not a pass here: a compile error proves
 # the patch touched something, not that the drill was watching. Same for a drill
@@ -163,7 +163,7 @@ for patch in "$MUTATIONS"/*.patch; do
     package=$(header "$patch" package)
     package=${package:-moq-relay}
     target=$(header "$patch" target)
-    target=${target:---test drills}
+    target=${target:---features test-support --test drills}
     if [[ -z "$drill" || -z "$expect" ]]; then
         echo "$name: missing a '# drill:' or '# expect:' header" >&2
         failed=$((failed + 1))

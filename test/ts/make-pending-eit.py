@@ -31,28 +31,18 @@ Usage:
 import argparse
 import sys
 
-PACKET = 188
-SYNC = 0x47
-
-
-def crc32_mpeg(data: bytes) -> int:
-    """ISO 13818-1 Annex B: poly 0x04C11DB7, all ones in, MSB first, no final inversion."""
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc ^= byte << 24
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
-    return crc
+from tslib import SIZE as PACKET
+from tslib import SYNC, crc32_mpeg, pid
 
 
 def parse_int(value: str) -> int:
     return int(value, 0)
 
 
-def section_starts(ts: bytes | bytearray, pid: int):
+def section_starts(ts: bytes | bytearray, route: int):
     for off in range(0, len(ts) - PACKET + 1, PACKET):
         pkt = ts[off : off + PACKET]
-        if pkt[0] != SYNC or ((pkt[1] & 0x1F) << 8 | pkt[2]) != pid or not pkt[1] & 0x40:
+        if pkt[0] != SYNC or pid(pkt) != route or not pkt[1] & 0x40:
             continue
         if not pkt[3] & 0x10:
             continue

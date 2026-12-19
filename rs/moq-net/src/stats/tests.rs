@@ -200,10 +200,12 @@ fn presence_transmitted_bytes_tells_an_older_node_apart() {
 	};
 	let output = serde_json::to_value(known).unwrap();
 	assert_eq!(output["transmitted_bytes"], 5);
+	assert_eq!(output["subscribers"], 0);
 	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), known);
 
 	let older: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
 	assert_eq!(older.transmitted_bytes, None);
+	assert_eq!(older.subscribers, None);
 	assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
 
 	let mut sum = Presence::default();
@@ -211,6 +213,54 @@ fn presence_transmitted_bytes_tells_an_older_node_apart() {
 	assert_eq!(sum.transmitted_bytes, Some(5));
 	sum.add(older);
 	assert_eq!(sum.transmitted_bytes, None);
+	assert_eq!(sum.subscribers, None);
+}
+
+#[test]
+fn credit_only_counters_exclude_payload_from_wire_overhead() {
+	let registry = test_stats();
+	let session = registry
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let wire = crate::transport::Wire::without_bytes();
+	let _wire = session.wire(wire.clone());
+	wire.set_sent_bytes(13);
+	wire.set_received_bytes(17);
+	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
+	let us = std::time::Duration::from_micros;
+	wire.set_credit_stalls(2, us(30));
+	wire.set_credit_held(us(40), us(10));
+	session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+	let report = drain(&registry);
+	let row = &report.sessions[0].presence;
+	assert_eq!((row.credit_stalls, row.credit_stalled_us), (2, 30));
+	assert_eq!((row.credit_held_readers_us, row.credit_held_evicted_us), (40, 10));
+	assert_eq!(row.sent_bytes, 7);
+	assert_eq!((row.wire_tx, row.wire_rx, row.transmitted_bytes), (0, 0, Some(0)));
+}
+
+#[test]
+fn shared_context_pairs_payload_with_its_own_connection() {
+	for measured_first in [true, false] {
+		let registry = test_stats();
+		let session = registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(Path::from_static("root")));
+		let measured = counters(11, 0);
+		let credit = crate::transport::Wire::without_bytes();
+		let publisher = session.clone().with_wire(Some(measured.clone()));
+		let other = session.clone().with_wire(Some(credit.clone()));
+		let _guards = if measured_first {
+			[session.wire(measured), session.wire(credit)]
+		} else {
+			[session.wire(credit), session.wire(measured)]
+		};
+		publisher.egress(Path::from_static("demo")).meter().bytes(5);
+		other.egress(Path::from_static("demo")).meter().bytes(7);
+		let report = drain(&registry);
+		let row = &report.sessions[0].presence;
+		assert_eq!((row.wire_tx, row.sent_bytes, row.transmitted_bytes), (11, 12, Some(5)));
+	}
 }
 
 /// Payload counts as transmitted only on a context a wire counter reports, so a label that
@@ -227,6 +277,40 @@ fn transmitted_bytes_counts_only_beside_a_wire() {
 	let report = drain(&registry);
 	let row = report.sessions.iter().find(|row| row.label.as_str() == "root").unwrap();
 	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
+}
+
+#[kio::test]
+async fn outcomes_follow_the_final_label_and_end_once() {
+	let registry = test_stats();
+	let label = Path::from_static("room");
+	let handle = registry.tier(Tier::default());
+	let mut outcomes = registry.outcomes(&label).unwrap();
+	let endpoint = Endpoint::new("/live", "quic");
+	drop(handle.session(SessionInfo::new(&label)));
+	let session = handle.session(SessionInfo::new(Path::empty()).with_endpoint(endpoint.clone()));
+	let clone = session.clone();
+	session.retag(Tier::default(), &label);
+	session.end(&crate::Error::IdleTimeout);
+	drop(session);
+	let noop = kio::Waiter::noop();
+	assert!(outcomes.poll_next(&noop).is_pending());
+	kio::clock::sleep(std::time::Duration::from_millis(250)).await;
+	drop(clone);
+	let std::task::Poll::Ready(Outcome::Failed {
+		reason,
+		duration_ms,
+		endpoint: got,
+		..
+	}) = outcomes.poll_next(&noop)
+	else {
+		panic!("missing abnormal end")
+	};
+	assert_eq!(reason, Failure::IdleTimeout);
+	assert_eq!(duration_ms, 250);
+	assert_eq!(got, Some(endpoint));
+	assert!(outcomes.poll_next(&noop).is_pending());
+	drop(outcomes);
+	assert!(registry.shared().outcomes.lock().is_empty());
 }
 
 #[test]
@@ -306,12 +390,8 @@ fn default_tier_has_empty_label() {
 /// Counters for `(path, tier)`, creating the tier slot if absent.
 fn tier_counters(stats: &Registry, path: &str, tier: &Tier) -> Arc<TierCounters> {
 	stats
-		.shared()
-		.entries
-		.lock()
-		.get(&crate::Path::try_from(path.to_string()).unwrap())
+		.entry(Path::new(path).unwrap(), &Path::empty(), tier)
 		.expect("entry")
-		.tier(tier)
 }
 
 /// The [`Presence`] for `(tier, label)`, or `None` if absent.
@@ -776,11 +856,75 @@ fn paths_under_exclude_are_no_op() {
 }
 
 #[test]
+fn excluded_egress_isolated_by_prefix_side_and_tier() {
+	let path = Path::from_static;
+	let tier = Tier::default();
+	let mut config = Config::new().with_tracks(true).with_track_activity(1);
+	let all = config.track_excluded_egress(".stats".parse().unwrap(), tier.clone());
+	let node = config.track_excluded_egress(".stats/node".parse().unwrap(), tier.clone());
+	let observed = node.clone();
+	let stats = Registry::new(config);
+	let session = stats.tier(tier.clone()).session(SessionInfo::new(path("peer")));
+	let mut scope = session.egress(path(".stats/node")).track("data");
+	let _subscription = scope.subscribe();
+	let _announce = scope.announce();
+	scope.fetch();
+	scope.meter().datagram(100);
+	session.ingress(path(".stats/node")).meter().bytes(200);
+	session.egress(path(".stats2")).meter().bytes(7);
+	assert_eq!(all.bytes(), 0);
+
+	let bill = scope.bill();
+	scope.meter().bytes(300);
+	bill.deliver(11);
+	assert_eq!(observed.bytes(), 11);
+	session.egress(path(".stats/other")).meter().bytes(5);
+	session.retag(Tier::new(path("other")), path("peer"));
+	bill.deliver(400);
+	assert_eq!((all.bytes(), node.bytes()), (16, 11));
+	assert!(session.tracks().is_empty());
+
+	let report = drain(&stats);
+	assert!(report.track_activity.is_empty());
+	assert_eq!(report.traffic.len(), 1);
+	assert_eq!(report.traffic[0].path, path(".stats2"));
+	assert_eq!(report.traffic[0].publisher.bytes, 7);
+	assert_eq!(report.sessions.len(), 2);
+	for row in report.sessions {
+		assert_eq!(row.presence.received_bytes, 0);
+		assert_eq!(row.presence.sent_bytes, if row.tier == tier { 7 } else { 0 });
+	}
+	session.retag(tier, path("peer"));
+	bill.deliver(3);
+	assert_eq!((all.bytes(), node.bytes(), observed.bytes()), (19, 14, 14));
+}
+
+#[test]
+fn aggregate_retags_excluded_egress_without_reopening_the_session() {
+	let mut config = Config::new();
+	let total = config.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+	let stats = Registry::aggregate(config);
+	let session = stats
+		.tier(Tier::new(Path::from_static("other")))
+		.session(SessionInfo::new(Path::empty()));
+	let scope = session.egress(Path::from_static(".stats/node"));
+	scope.meter().bytes(10);
+	session.retag(Tier::default(), Path::empty());
+	scope.meter().bytes(3);
+	assert_eq!(total.bytes(), 3);
+	let presence = stats.snapshot().sessions()[0].1;
+	assert_eq!(
+		(presence.sessions_started, presence.sessions_ended, presence.sent_bytes),
+		(1, 0, 0)
+	);
+}
+
+#[test]
 fn disabled_stats_are_noop() {
 	// A disabled registry, like a default session, allocates no shared state; every
 	// handle is empty and bumps are dropped.
 	let stats = Registry::default();
-	assert!(stats.shared.is_none());
+	assert!(!stats.is_enabled());
 	let session = stats
 		.tier(Tier::default())
 		.session(SessionInfo::new(crate::Path::from_static("root")));
@@ -1145,6 +1289,35 @@ fn egress_subscribe_drives_subscriptions_and_viewers() {
 }
 
 #[test]
+fn subscribers_follow_sessions_across_broadcasts_and_retags() {
+	let stats = test_stats();
+	let tier = stats.tier(Tier::default());
+	let info = || SessionInfo::new(Path::from_static("room"));
+	let count = |label| session_snapshot(&stats, &Tier::default(), label).unwrap().subscribers;
+	let a = tier.session(info());
+	let b = tier.session(info());
+	let first = Path::from_static("room/one");
+	let second = Path::from_static("room/two");
+	let _publishing = a.ingress(first.clone()).subscribe();
+	let _request = tier.request(info()).egress(first.clone()).subscribe();
+	let _excluded = b.egress(Path::from_static(".stats/node")).subscribe();
+	assert_eq!(count("room"), Some(0));
+
+	let audio = a.egress(first.clone()).subscribe();
+	let video = a.egress(first.clone()).subscribe();
+	let other = a.egress(second.clone()).subscribe();
+	assert_eq!(count("room"), Some(1));
+	let peer = b.egress(second).subscribe();
+	assert_eq!(count("room"), Some(2));
+	drop((audio, other));
+	assert_eq!(count("room"), Some(2));
+	a.retag(Tier::default(), Path::from_static("new"));
+	assert_eq!((count("room"), count("new")), (Some(1), Some(1)));
+	drop((video, peer));
+	assert_eq!((count("room"), count("new")), (Some(0), Some(0)));
+}
+
+#[test]
 fn distinct_contexts_are_distinct_viewers() {
 	// Two contexts (sessions) subscribing to the same broadcast are two viewers.
 	let stats = test_stats();
@@ -1349,7 +1522,7 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 		audio.meter().datagram(7);
 		let mut delegated = video.meter().with_group();
 		let mut delivery = Delivery::new(delegated.delegate());
-		delivery.frame(0, 5);
+		delivery.frame(0, 5, None);
 		delivery.deliver(5);
 		drop((subscriptions, reading, meter, delegated, delivery));
 		let kept = ctx.tracks().len();
@@ -1379,6 +1552,237 @@ fn the_default_keeps_no_per_track_state() {
 	assert!(scope.carried().is_none());
 	assert!(scope.meter().track().is_none());
 	assert!(scope.read_datagrams().0.is_none());
+	assert!(scope.counters().unwrap().activity.is_none());
+}
+
+#[test]
+fn track_activity_is_independent_of_session_tracks() {
+	for tracks in [false, true] {
+		let registry = Registry::new(Config::new().with_tracks(tracks));
+		let session = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+		let _reader = session.egress(Path::from_static("live")).track("video").subscribe();
+		assert_eq!(session.tracks().len(), usize::from(tracks));
+		assert!(drain(&registry).track_activity.is_empty());
+	}
+}
+
+#[kio::test]
+async fn track_activity_counts_overlapping_subscriptions_once_and_retires_with_the_path() {
+	use kio::clock::sim::advance;
+	let registry = Registry::new(Config::new().with_track_activity(1));
+	let path = Path::from_static("live");
+	let first = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	let second = registry
+		.tier(Tier::new(Path::from_static("other")))
+		.session(SessionInfo::new(Path::empty()));
+	let track = first.egress(&path).track("video");
+	let mut report = Report::default();
+	let mut check = |started, ended, seconds, closed| {
+		registry.report(&mut report, Instant::now());
+		let [row] = &report.track_activity[..] else {
+			panic!("expected a single track")
+		};
+		assert_eq!((&row.path, row.name.as_ref()), (&path, "video"));
+		assert_eq!((row.subscriptions_started, row.subscriptions_ended), (started, ended));
+		assert_eq!(row.active_subscriptions(), started - ended);
+		assert_eq!(row.active_duration, Duration::from_secs(seconds));
+		assert_eq!(row.closed, closed);
+	};
+	assert!(drain(&registry).track_activity.is_empty());
+	let one = track.subscribe();
+	assert!(first.tracks().is_empty());
+	advance(Duration::from_secs(1)).await;
+	check(1, 0, 1, false);
+	let two = second.egress(&path).track("video").subscribe();
+	advance(Duration::from_secs(2)).await;
+	check(2, 0, 3, false);
+	drop(one);
+	check(2, 1, 3, false);
+	advance(Duration::from_secs(1)).await;
+	drop(two);
+	advance(Duration::from_secs(5)).await;
+	check(2, 2, 4, false);
+	let reading = track.subscribe();
+	drop(track);
+	advance(Duration::from_secs(2)).await;
+	check(3, 2, 6, false);
+	drop(reading);
+	check(3, 3, 6, true);
+	registry.report(&mut report, Instant::now());
+	assert!(report.track_activity.is_empty());
+	assert!(registry.shared().entries.lock().is_empty());
+}
+
+#[test]
+fn track_activity_caps_live_names_per_broadcast_across_tiers() {
+	let registry = Registry::new(
+		Config::new()
+			.with_track_activity(2)
+			.with_tracks(true)
+			.with_exclude("internal".parse().unwrap())
+			.with_exclude_rooted(".stats".parse().unwrap()),
+	);
+	let path = Path::from_static;
+	let session = registry
+		.tier(Tier::default())
+		.session(SessionInfo::new(Path::empty()).with_root(path("room")));
+	let _excluded = session.egress(path("internal/a")).track("audio").subscribe();
+	let _rooted = session.egress(path("room/.stats/a")).track("audio").subscribe();
+	let _ingress = session.ingress(path("room/live")).track("source").subscribe();
+	let live = session.egress(path("room/live"));
+	live.track("fetch").fetch();
+	assert!(drain(&registry).track_activity.is_empty());
+	drop(live.track("a").subscribe());
+	let b = live.track("b").subscribe();
+	session.retag(Tier::new(path("other")), Path::empty());
+	for i in 0..32 {
+		drop(live.track(&i.to_string()).subscribe());
+	}
+	let _a = live.track("a").subscribe();
+	let _other = session.egress(path("room/other")).track("c").subscribe();
+	let report = drain(&registry);
+	let mut rows: Vec<_> = report
+		.track_activity
+		.iter()
+		.map(|row| (row.path.as_str(), row.name.as_ref(), row.subscriptions_started))
+		.collect();
+	rows.sort_unstable();
+	assert_eq!(
+		rows,
+		[("room/live", "a", 2), ("room/live", "b", 1), ("room/other", "c", 1)]
+	);
+	assert_eq!(
+		report
+			.traffic
+			.iter()
+			.map(|row| row.publisher.subscriptions_started)
+			.sum::<u64>(),
+		36
+	);
+	assert_eq!(session.tracks().len(), 3);
+	drop(b);
+}
+
+#[cfg(feature = "async")]
+#[kio::test]
+async fn only_accepted_datagrams_claim_track_activity_slots() {
+	use crate::model::ProduceTest;
+
+	let registry = Registry::new(
+		Config::new()
+			.with_activity_windows([Tier::default()], 1)
+			.with_track_activity(1)
+			.with_tracks(true),
+	);
+	let windows = registry.activity_windows().unwrap();
+	let session = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	let origin = crate::origin::Config::default().produce();
+	let route = origin.route("live", Default::default()).unwrap();
+	let mut requests = route.broadcast().requests().datagrams();
+	let broadcast = origin
+		.consume()
+		.with_stats(session.clone())
+		.request("live", None)
+		.await
+		.unwrap();
+
+	let missing = broadcast.datagrams("missing").unwrap();
+	requests
+		.requested()
+		.await
+		.unwrap()
+		.reject(crate::Error::Stream(crate::StreamError::NotFound));
+	drop(missing);
+	let reader = broadcast.datagrams("audio").unwrap();
+	let second = reader.clone();
+	drop(reader.clone());
+	assert_eq!(session.tracks()[0].egress.subscriptions, 2);
+	assert_eq!(drain(&registry).sessions[0].presence.subscribers, Some(0));
+	assert!(drain(&registry).track_activity.is_empty());
+	assert!(windows.snapshot().unwrap().windows.is_empty());
+
+	let _producer = requests.requested().await.unwrap().accept(Default::default());
+	let report = drain(&registry);
+	assert_eq!(report.sessions[0].presence.subscribers, Some(1));
+	assert_eq!(report.track_activity.len(), 1);
+	let row = &report.track_activity[0];
+	assert_eq!(row.name.as_ref(), "audio");
+	assert_eq!(row.active_subscriptions(), 2);
+	let active = windows.snapshot().unwrap();
+	assert_eq!(active.windows.len(), 1);
+	assert_eq!(active.windows[0].name.as_ref(), "audio");
+	assert_eq!(active.windows[0].end, None);
+	let mut lookup = broadcast.datagrams_lookup("audio").unwrap();
+	assert_eq!(drain(&registry).track_activity[0].subscriptions_started, 2);
+	lookup.set_priority(1);
+	lookup.set_priority(2);
+	assert_eq!(drain(&registry).track_activity[0].active_subscriptions(), 3);
+	drop((reader, second, lookup));
+	assert_eq!(drain(&registry).sessions[0].presence.subscribers, Some(0));
+	assert_eq!(drain(&registry).track_activity[0].subscriptions_ended, 3);
+	assert_eq!(windows.snapshot().unwrap().windows[0].end, Some(Instant::now()));
+}
+
+#[cfg(feature = "async")]
+#[kio::test]
+async fn track_activity_reports_never_wake_lazy_producers() {
+	use crate::model::ProduceTest;
+	use std::task::Wake;
+	#[derive(Default)]
+	struct Flag(AtomicBool);
+	impl Wake for Flag {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Relaxed);
+		}
+	}
+
+	let registry = Registry::new(
+		Config::new()
+			.with_activity_windows([Tier::default()], 1)
+			.with_track_activity(1),
+	);
+	let windows = registry.activity_windows().unwrap();
+	let session = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	let origin = crate::origin::Config::default().produce();
+	let route = origin.route("live", Default::default()).unwrap();
+	let mut requests = route.broadcast().requests();
+	let broadcast = origin
+		.consume()
+		.with_stats(session)
+		.request("live", None)
+		.await
+		.unwrap();
+	let lazy = broadcast.track("video").unwrap();
+	let flag = Arc::new(Flag::default());
+	let waiter = kio::Waiter::new(flag.clone().into());
+	assert!(requests.poll_requested_track(&waiter).is_pending());
+	for _ in 0..3 {
+		assert!(drain(&registry).track_activity.is_empty());
+		assert!(windows.snapshot().unwrap().windows.is_empty());
+		assert!(!flag.0.load(Relaxed));
+		assert!(requests.poll_requested_track(&waiter).is_pending());
+	}
+	let subscribing = lazy.subscribe(None);
+	let request = requests.requested_track().await.unwrap();
+	assert!(flag.0.swap(false, Relaxed));
+	let producer = request.accept(None);
+	let reader = subscribing.await.unwrap();
+	let mut demand = producer.demand();
+	assert!(demand.wanted_changed().await.unwrap());
+	assert_eq!(drain(&registry).track_activity[0].active_subscriptions(), 1);
+	drop(reader);
+	assert!(!demand.wanted_changed().await.unwrap());
+	assert!(demand.poll_wanted_changed(&waiter).is_pending());
+	flag.0.store(false, Relaxed);
+	for _ in 0..3 {
+		assert_eq!(drain(&registry).track_activity[0].active_subscriptions(), 0);
+		assert!(windows.snapshot().unwrap().windows[0].end.is_some());
+		assert!(!flag.0.load(Relaxed));
+		assert!(!demand.wanted());
+		assert!(demand.poll_wanted_changed(&waiter).is_pending());
+	}
+	let _metadata = broadcast.meta("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(drain(&registry).track_activity[0].subscriptions_started, 1);
 }
 
 #[test]
@@ -1551,4 +1955,217 @@ async fn announced_holds_the_start_while_any_guard_does() {
 		Some(kio::clock::wall()),
 		"announced again after a gap starts over"
 	);
+}
+
+#[test]
+fn aggregate_reclaims_churn_without_a_scrape() {
+	let registry = Registry::aggregate(Config::new().with_exclude(".stats".parse().unwrap()));
+	let Storage::Aggregate(total) = &registry.storage else {
+		unreachable!()
+	};
+	let count = if cfg!(miri) { 4 } else { 4096 };
+	let mut guards = Vec::new();
+	for i in 0..count {
+		let path = Path::new(&format!("room/{i}")).unwrap();
+		let handle = registry.tier(Tier::new(path.clone()));
+		let info = || SessionInfo::new(path.clone()).with_root(path.clone());
+		let session = handle.session(info());
+		let wire = session.wire(counters(3, 4));
+		session.egress(Path::from_static(".stats/node/peer")).meter().bytes(13);
+		session.route_changed(2);
+		session.control(Message::Session, 5, false);
+		session.retag(Tier::default(), Path::empty());
+		assert_eq!(session.inner.as_ref().unwrap().generation.load(Relaxed), 0);
+		let scope = session.egress(&path);
+		let a = scope.subscribe();
+		let b = scope.subscribe();
+		scope.meter().bytes(7);
+		drop((a, b));
+		drop(session.ingress(&path).announce());
+		handle.request(info()).ingress(&path).meter().bytes(11);
+		guards.push(wire);
+	}
+	assert_eq!(total.sessions.bytes().live.len(), count);
+	let live_capacity = total.sessions.bytes().live.capacity();
+	let wire_capacity = total.wire.lock().capacity();
+	drop(guards);
+	assert!(total.sessions.bytes().live.is_empty());
+	assert!(total.wire.lock().is_empty());
+	if !cfg!(miri) {
+		assert!(total.sessions.bytes().live.capacity() < live_capacity);
+		assert!(total.wire.lock().capacity() < wire_capacity);
+	}
+	let snap = registry.snapshot();
+	let count = count as u64;
+	let sessions = snap.sessions();
+	assert_eq!(sessions.len(), 1);
+	let (tier, row) = &sessions[0];
+	assert_eq!(tier, &Tier::default());
+	assert_eq!(
+		(row.sessions_started, row.sessions_ended, row.requests),
+		(count, count, count)
+	);
+	assert_eq!((row.sent_bytes, row.received_bytes), (7 * count, 11 * count));
+	assert_eq!((row.wire_tx, row.wire_rx), (3 * count, 4 * count));
+	assert_eq!((row.routes.changed, row.routes.rewritten), (count, 2 * count));
+	assert_eq!(snap.control()[0].2.tx, 5 * count);
+	let traffic = &snap.traffic[&Tier::default()][Role::Publisher.idx()];
+	assert_eq!((traffic.broadcasts_started, traffic.broadcasts_ended), (count, count));
+	assert_eq!(traffic.subscriptions_started, 2 * count);
+	assert!(registry.outcomes(Path::empty()).is_none());
+	let full = test_stats();
+	drop(full.tier(Tier::default()).session(SessionInfo::new(Path::empty())));
+	let mut report = drain(&full);
+	assert!(!report.sessions.is_empty());
+	registry.report(&mut report, Instant::now());
+	assert!(report.sessions.is_empty() && report.traffic.is_empty());
+}
+
+#[kio::test]
+async fn selected_activity_windows() {
+	use kio::clock::sim::advance;
+	let secs = Duration::from_secs;
+	let other = Tier::new(Path::from_static("other"));
+	let ignored = Tier::new(Path::from_static("ignored"));
+	let start = Instant::now();
+	let registry = Registry::new(
+		Config::new()
+			.with_track_activity(1)
+			.with_activity_windows([Tier::default(), other.clone()], 1),
+	);
+	let windows = registry.activity_windows().unwrap();
+	let session = |tier| registry.tier(tier).session(SessionInfo::new(Path::empty()));
+	let path = Path::from_static("live");
+	let default = session(Tier::default());
+	let named = session(other);
+	let excluded = session(ignored);
+	let _noise = excluded.egress(&path).track("noise").subscribe();
+	let _same = excluded.egress(&path).track("video").subscribe();
+	advance(secs(1)).await;
+	let first = default.egress(&path).track("video").subscribe();
+	advance(secs(2)).await;
+	let second = named.egress(&path).track("video").subscribe();
+	advance(secs(1)).await;
+	drop(first);
+	let live = windows.snapshot().unwrap();
+	assert_eq!(live.since, Some(start));
+	assert_eq!(live.at, start.saturating_add(secs(4)));
+	assert_eq!(live.wall, kio::clock::wall());
+	assert_eq!(live.windows.len(), 1);
+	let row = &live.windows[0];
+	assert_eq!((&row.path, row.name.as_ref()), (&path, "video"));
+	assert_eq!((row.start, row.end), (start.saturating_add(secs(1)), None));
+	advance(secs(1)).await;
+	drop(second);
+	advance(secs(2)).await;
+	let report = drain(&registry);
+	assert_eq!(report.track_activity[0].name.as_ref(), "noise");
+	let idle = windows.snapshot().unwrap();
+	assert_eq!(idle.source, live.source);
+	assert_eq!(idle.since, Some(start));
+	assert_eq!(idle.windows.len(), 1);
+	assert_eq!(
+		(idle.windows[0].start, idle.windows[0].end),
+		(start.saturating_add(secs(1)), Some(start.saturating_add(secs(5))))
+	);
+}
+
+#[kio::test]
+async fn activity_windows_bound_history_and_recover_from_omissions() {
+	use kio::clock::sim::advance;
+	let registry = Registry::new(Config::new().with_activity_windows([Tier::default()], 1));
+	let windows = registry.activity_windows().unwrap();
+	let session = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	let live = session.egress(Path::from_static("live"));
+	let tick = Duration::from_secs(1);
+	let a = live.track("a").subscribe();
+	advance(tick).await;
+	drop(a);
+	let cutoff = Instant::now();
+	let b = live.track("b").subscribe();
+	advance(tick).await;
+	drop(b);
+	let snapshot = windows.snapshot().unwrap();
+	assert_eq!(snapshot.since, Some(cutoff));
+	assert_eq!(snapshot.windows.len(), 1);
+	assert_eq!(snapshot.windows[0].name.as_ref(), "b");
+
+	let held = live.track("held").subscribe();
+	let missed = live.track("overflow").subscribe();
+	assert!(windows.snapshot().unwrap().since.is_none());
+	drop(held);
+	let admitted = live.track("overflow").subscribe();
+	advance(tick).await;
+	drop(missed);
+	let recovered = Instant::now();
+	advance(tick).await;
+	drop(admitted);
+	let snapshot = windows.snapshot().unwrap();
+	assert_eq!(snapshot.since, Some(recovered));
+	assert_eq!(snapshot.windows.len(), 1);
+	assert_eq!(snapshot.windows[0].end, Some(Instant::now()));
+}
+
+#[kio::test]
+async fn activity_windows_are_scoped_to_the_registry_run() {
+	use kio::clock::sim::advance;
+	fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	unwind_safe::<Config>();
+	unwind_safe::<Registry>();
+	let config = Config::new().with_activity_windows([Tier::default()], 2);
+	assert!(Registry::aggregate(config.clone()).activity_windows().is_none());
+	assert!(Registry::new(Config::new()).activity_windows().is_none());
+	let first = Registry::new(config.clone());
+	let old = first.activity_windows().unwrap();
+	let ctx = first
+		.tier(Tier::new(Path::from_static("other")))
+		.session(SessionInfo::new(Path::empty()));
+	let track = ctx.egress(Path::from_static("live")).track("video");
+	ctx.retag(Tier::default(), Path::empty());
+	let reader = track.subscribe();
+	ctx.retag(Tier::new(Path::from_static("other")), Path::empty());
+	advance(Duration::from_secs(2)).await;
+	drop((reader, track, ctx));
+	let previous = old.snapshot().unwrap();
+	assert_eq!(previous.windows.len(), 1);
+	assert_eq!(previous.windows[0].end, Some(Instant::now()));
+	drop(first);
+	assert!(old.snapshot().is_none());
+	let restarted = Registry::new(config);
+	let fresh = restarted.activity_windows().unwrap().snapshot().unwrap();
+	assert_ne!(fresh.source, previous.source);
+	assert_eq!(fresh.since, Some(Instant::now()));
+	assert!(fresh.windows.is_empty());
+}
+
+#[kio::test]
+async fn activity_windows_align_overlapping_nodes_at_different_sample_times() {
+	use kio::clock::sim::advance;
+	let config = Config::new().with_activity_windows([Tier::default()], 1);
+	let a = Registry::new(config.clone());
+	let b = Registry::new(config);
+	let subscribe = |registry: &Registry| {
+		registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(Path::empty()))
+			.egress(Path::from_static("live"))
+			.track("video")
+			.subscribe()
+	};
+	let interval = |registry: &Registry| {
+		let snapshot = registry.activity_windows().unwrap().snapshot().unwrap();
+		let window = &snapshot.windows[0];
+		let wall = |t| snapshot.wall.checked_sub(snapshot.at - t).unwrap();
+		(wall(window.start), wall(window.end.unwrap_or(snapshot.at)))
+	};
+	let first = subscribe(&a);
+	advance(Duration::from_secs(2)).await;
+	let _second = subscribe(&b);
+	advance(Duration::from_secs(1)).await;
+	drop(first);
+	let (a_start, a_end) = interval(&a);
+	advance(Duration::from_secs(2)).await;
+	let (b_start, b_end) = interval(&b);
+	assert_eq!(a_end.checked_duration_since(b_start), Some(Duration::from_secs(1)));
+	assert_eq!(b_end.checked_duration_since(a_start), Some(Duration::from_secs(5)));
 }

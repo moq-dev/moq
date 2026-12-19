@@ -7,7 +7,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announce.ts";
-import { Producer as AnnounceProducer, list, type Routes } from "../announced.ts";
+import { Producer as AnnounceProducer, list, routes, type WireRoutes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
@@ -122,15 +122,17 @@ export interface ConnectionProps {
  *
  * The shared {@link origin} is wired to both directions. Everything the relay announces
  * lands in it, a publish into it is announced to the relay, and a page that publishes and
- * watches the same path resolves it locally with no round trip.
+ * watches the same path can use its local broadcast. An unpinned request waits for
+ * covering sessions to deliver their initial announcements before ranking routes.
  *
  * {@link close} releases this handle; the connection survives its last handle by a two-second
  * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
  *
  * The loop reconnects for as long as a handle holds it, so an outage of any length recovers
- * on its own. An auth rejection stops retrying those credentials and retires the shared
- * connection so the next handle dials fresh; a new URL on this handle starts another
- * key. {@link closed} settles only when this handle is released.
+ * on its own. An auth rejection before a URL's first session is admitted stops retrying those
+ * credentials and retires the shared connection so the next handle dials fresh; a new URL on
+ * this handle starts another key. A close after admission, `Expired` included, redials with
+ * backoff, so renewed `tokens` recover. {@link closed} settles only when this handle is released.
  *
  * A relay's GOAWAY migrates rather than drops: the replacement dials at once while the old
  * session finishes its groups, and the handle and its origin carry across. A redirect the
@@ -145,7 +147,6 @@ export interface ConnectionProps {
  */
 export class Connection {
 	/** Tokens a connection asks for at each dial: pass one as `tokens` and answer its {@link Dials.next} dials. */
-	// fallow-ignore-next-line unused-class-member
 	static readonly Dials = DialsClass;
 
 	/** Establish a one-shot session; a supplied transport belongs here, not in the reconnect loop. */
@@ -178,7 +179,7 @@ export class Connection {
 	/**
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
-	 * Set on an auth rejection, when a private retry window expires, or when {@link versions} names
+	 * Set on an auth rejection before the URL's first session is admitted, when a private retry window expires, or when {@link versions} names
 	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, or a
 	 * new URL or version list starts another key, not on a page hide/show.
 	 */
@@ -400,19 +401,29 @@ export class Connection {
 
 	/**
 	 * Subscribe to broadcast announcements at or beneath `prefix`, spanning reconnects
-	 * and URL switches: a switch retracts everything from
-	 * the old relay's origin, then the new one's arrivals stream in.
+	 * and URL switches. For each path, a switch retracts the old relay's announcement
+	 * before reporting the new one's.
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
-		return list(this.routes(prefix, options));
+		return list(this.wireRoutes(prefix, options));
 	}
 
 	/**
-	 * Every route change at or beneath `prefix`, spanning reconnects like {@link announced}.
+	 * Every change to the routes at or beneath `prefix`, spanning reconnects like
+	 * {@link announced}: a route changing in place, such as starting or stopping to drain, is an
+	 * `update`, and another identity serving a prefix a `restart`.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Routes {
+		return routes(this.wireRoutes(prefix, options));
+	}
+
+	/**
+	 * {@link routes} with each route as the origin and sessions carry it.
 	 *
 	 * @internal
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): WireRoutes {
 		// Throw here: inside the effect below, a refused prefix would leave the listing open and empty.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -431,9 +442,9 @@ export class Connection {
 				else producer.synced();
 				return;
 			}
-			let routes: Routes;
+			let routes: WireRoutes;
 			try {
-				routes = origin.routes(prefix, options);
+				routes = origin.wireRoutes(prefix, options);
 			} catch (err) {
 				// The origin's root can still push the prefix past the wire limits: end the listing with why.
 				producer.close(error(err));
@@ -460,7 +471,6 @@ export class Connection {
 	 * prior announcements or discovery, or `undefined` while disconnected.
 	 * The broadcast ends with that session. Call again after reconnecting.
 	 */
-	// fallow-ignore-next-line unused-class-member
 	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined {
 		return this.#established.peek()?.consumeBroadcast(path);
 	}
@@ -473,10 +483,12 @@ export class Connection {
 	 * once the peer refuses it, and nothing is re-checked after the answer. A set replaced before
 	 * its answer moves the wait to the new one, and a connection with no tokens answers at once.
 	 *
+	 * With {@link Connection.Dials}, every dial gets a fresh verdict even for repeated values.
 	 * An app that re-signs its credential for each dial can end the connection on a refusal by
 	 * aborting its {@link auth} handle, which makes the loop give up with that error.
 	 *
-	 * Waits while no connection is held, such as before a URL is set.
+	 * A moq-transport request may succeed under the previous grant, so a replacement can wait
+	 * until the next dial. Also waits while no connection is held, such as before a URL is set.
 	 *
 	 * @throws The peer's refusal, an `Unsupported` error when the session cannot carry a token in
 	 * band, the connection's end such as an abort of its auth handle, or the failure that stopped

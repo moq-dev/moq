@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Rung::codec` encodes a rung in H.265 or H.264 regardless of the source, and a rung not in H.264 is named with a codec suffix (`video/720p-h265`). Setting a codec on any rung makes every rung in a codec other than the source's a fallback, rungs with no codec included for H.264: fallbacks are kept at the source's size and any bitrate, and share one `preference` tier below the source. A ladder that sets no codec keeps its rungs in the source's tier and under its bitrate, as before.
+- `Rung::max_framerate` divides a faster source by the smallest whole number within the cap (60 to 30, 50 to 25 fps), keeping one in that many frames at its source timestamp, in step with the source frame grid, placing each group by its distance from the first frame the rung encoded, with each group opening on its keyframe in place of the next grid frame, and advertises the divided rate. A source with no or a zero `framerate` leaves capped rungs out, as does one whose `sync.interval` is shorter than the frames a capped rung divides by, retiring a published one at once, as does a rate change that leaves a serving rung's divisor wrong; every `active::Rendition` handle for a rung the interval rules out, an older name included, then reads `None` from `framerate`, since its frames never met the cap. `ResolvedRung` reports each rung's `codec` and `framerate`.
+- `Transcoder::decoded` hands out a `decoded::Consumer` pull handle on the newest picture of the ladder's shared video decode. Holding one keeps the source subscription and decoder running with no rung encoding (even with no video rung configured, or when the encoder refuses every rung), follows source switches, waits out a finished source track for the next one, skips pictures a slow reader missed instead of queueing them, and ends with the transcoder. A transcoder never asked for one does no work for it.
+
+### Changed
+
+- Ladders validate bitrate and size order within each codec, so rungs in different codecs may share a bitrate or size.
+- Rungs are named past the IDs the derivative passes the source's video and audio through under, renaming a rung that a later source snapshot collides with, so a passthrough rendition is never left out of the derivative catalog.
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.25...moq-transcode-v0.22.0) - 2026-12-06
 
 ### Changed

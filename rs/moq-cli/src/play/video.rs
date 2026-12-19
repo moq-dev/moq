@@ -6,10 +6,13 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use moq_mux::container::{Frame, Read};
+#[cfg(test)]
+use moq_mux::estimate::Mode;
+use moq_mux::estimate::Target;
 
 use super::buffer::Buffer;
+use super::output::Event;
 use super::output::Output;
-use super::window::Event;
 use moq_mux::sync::Producer as Presentation;
 
 /// A few surfaces, independent of the requested playout delay. A codec batch
@@ -18,6 +21,29 @@ use moq_mux::sync::Producer as Presentation;
 pub(super) const MAX_FRAMES: usize = 3;
 /// How long before the earliest owed picture is due to feed the codec.
 const DECODE_AHEAD: Duration = Duration::from_millis(100);
+
+/// The display keeps the poster texture. Its queue entry still follows the shared clock.
+pub(super) enum Picture {
+	First(moq_video::Frame),
+	Next(moq_video::Frame),
+	Poster(moq_net::Timestamp),
+}
+
+impl Picture {
+	pub fn into_frame(self) -> Option<moq_video::Frame> {
+		match self {
+			Self::First(frame) | Self::Next(frame) => Some(frame),
+			Self::Poster(_) => None,
+		}
+	}
+
+	pub fn timestamp(&self) -> moq_net::Timestamp {
+		match self {
+			Self::First(frame) | Self::Next(frame) => frame.timestamp,
+			Self::Poster(at) => *at,
+		}
+	}
+}
 
 /// What the decode loop does next.
 enum Step {
@@ -37,11 +63,11 @@ enum Step {
 /// is skipped anyway once the next falls due. Making room then keeps a
 /// stalled window from stalling decode without dropping a picture a live one
 /// would show.
-fn vacancy(queue: &VecDeque<moq_video::Frame>, presentation: &Presentation) -> Option<Instant> {
+fn vacancy(queue: &VecDeque<Picture>, presentation: &Presentation) -> Option<Instant> {
 	if queue.len() < MAX_FRAMES {
 		return None;
 	}
-	queue.get(1).and_then(|frame| presentation.due(frame.timestamp))
+	queue.get(1).and_then(|frame| presentation.due(frame.timestamp()))
 }
 
 type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
@@ -50,13 +76,13 @@ type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 pub(super) struct Video<O> {
 	pub report: Option<Arc<moq_mux::report::Received>>,
 	pub presentation: Presentation,
-	pub frames: Arc<Mutex<VecDeque<moq_video::Frame>>>,
+	pub frames: Arc<Mutex<VecDeque<Picture>>>,
 	pub changed: Arc<tokio::sync::Notify>,
 	pub output: O,
 	pub max_delay: Duration,
-	/// The playout delay the subscription was opened for; a shared delay past it grows every budget by the excess.
+	/// The fixed playout delay, zero under auto; a shared delay past it grows every budget by the excess.
 	pub min_delay: Duration,
-	/// The rendition's catalog `delay`, held as this track's playout target.
+	/// The rendition's catalog `delay`, added to the measured target.
 	pub delay: tokio::sync::watch::Receiver<Option<Duration>>,
 }
 
@@ -149,7 +175,8 @@ impl<O: Output> Video<O> {
 	/// Play `track` through `decoder`.
 	#[cfg(test)]
 	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<()> {
-		self.resume(None, track, decoder).await
+		let target = Target::new(Mode::Fixed(self.min_delay), None);
+		self.resume(None, track, decoder, kio::Lock::new(target)).await
 	}
 
 	/// Play `track` through `decoder`, starting with `first`, already read from it.
@@ -158,6 +185,7 @@ impl<O: Output> Video<O> {
 		mut first: Option<Read>,
 		mut track: Track,
 		mut decoder: D,
+		estimate: kio::Lock<Target>,
 	) -> anyhow::Result<()> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
@@ -176,13 +204,17 @@ impl<O: Output> Video<O> {
 		let advanced = tokio::sync::Notify::new();
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
 		let receive = async {
-			// Video has no jitter estimate, so its target is the encoder delay alone,
-			// which holds audio back with it.
 			let mut encoder = self.delay.clone();
-			let target = |delay: Option<Duration>| {
-				if let Some(delay) = delay
-					&& role.set_target(delay)
-				{
+			let auto = estimate.lock().is_auto();
+			// The receiver can drain several pictures in one turn before the
+			// decoder runs. Keep its decode lead locally so a short target
+			// cannot evict their keyframe. The wire still follows the clock.
+			let retention = |held| {
+				let budget: Duration = self.max_delay + held;
+				if auto { budget.max(DECODE_AHEAD) } else { budget }
+			};
+			let target = |delay| {
+				if auto && role.set_target(estimate.lock().playout(delay)) {
 					self.changed.notify_one();
 					self.output.send(Event::Wake);
 				}
@@ -218,7 +250,7 @@ impl<O: Output> Video<O> {
 					.filter(|segment| segment.oldest().is_some())
 					.filter_map(|segment| segment.arrived)
 					.min()
-					.is_some_and(|arrived| arrived.elapsed() > self.max_delay + held)
+					.is_some_and(|arrived| arrived.elapsed() > retention(held))
 				{
 					tokio::select! {
 						() = advanced.notified() => {}
@@ -232,18 +264,34 @@ impl<O: Output> Video<O> {
 				let read = if let Some(read) = first.take() {
 					Some(read)
 				} else {
-					tokio::select! {
-					read = track.read() => read?,
-					Ok(()) = encoder.changed() => {
-						target(*encoder.borrow_and_update());
-						continue;
+					let read = tokio::select! {
+						read = track.read() => read?,
+						Ok(()) = encoder.changed() => {
+							target(*encoder.borrow_and_update());
+							continue;
+						}
+						delay = role.delay_changed(shared) => {
+							shared = delay;
+							follow(&mut track, &mut held, shared);
+							continue;
+						}
+					};
+					if let Some(item) = &read
+						&& auto
+					{
+						let changed = {
+							let mut current = estimate.lock();
+							let before = current.delay();
+							current.read(&track, item);
+							current.delay() != before
+						};
+						if changed {
+							target(*encoder.borrow_and_update());
+							shared = schedule.delay();
+							follow(&mut track, &mut held, shared);
+						}
 					}
-					delay = role.delay_changed(shared) => {
-						shared = delay;
-						follow(&mut track, &mut held, shared);
-						continue;
-					}
-					}
+					read
 				};
 				let mut buffers = buffers.lock().unwrap();
 				let before = buffers.front().unwrap().generation;
@@ -269,11 +317,11 @@ impl<O: Output> Video<O> {
 						if let Some(report) = &self.report {
 							report.frame(frame.timestamp, frame.payload.len());
 						}
-						if role.received(frame.timestamp, Instant::now()) {
+						if role.received(frame.timestamp, track.arrival().unwrap_or_else(Instant::now)) {
 							self.output.send(Event::Wake);
 						}
 						let back = buffers.back_mut().unwrap();
-						let late = back.push(frame, self.max_delay + held);
+						let late = back.push(frame, retention(held));
 						if let Some(report) = &self.report {
 							report.late(late as u64);
 						}
@@ -324,6 +372,8 @@ impl<O: Output> Video<O> {
 		};
 		let decode = async {
 			let mut between_segments = false;
+			// Loss and eviction keep the current timeline. Only a new encoder gets a new poster.
+			let mut first = true;
 			let on_error = |_: &anyhow::Error| {
 				if let Some(report) = &self.report {
 					report.error();
@@ -364,14 +414,22 @@ impl<O: Output> Video<O> {
 					let mut placed = false;
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
-							queue.pop_front();
-							if let Some(report) = &self.report {
+							let skipped = queue.pop_front();
+							if let Some(report) = &self.report
+								&& !matches!(skipped, Some(Picture::Poster(_)))
+							{
 								report.late(1);
 							}
 						}
 						let frame: moq_video::Frame = pending.pop_front().expect("checked by the loop");
-						let index = queue.partition_point(|queued| queued.timestamp <= frame.timestamp);
-						queue.insert(index, frame);
+						let index = queue.partition_point(|queued| queued.timestamp() <= frame.timestamp);
+						let picture = if first && queue.is_empty() {
+							Picture::First(frame)
+						} else {
+							Picture::Next(frame)
+						};
+						first = false;
+						queue.insert(index, picture);
 						placed = true;
 					}
 					if placed {
@@ -379,6 +437,9 @@ impl<O: Output> Video<O> {
 					}
 					if !pending.is_empty() {
 						Step::Wait(vacancy(&queue, presentation))
+					} else if first && queue.is_empty() && oldest.is_some() {
+						// A reordering codec may need several inputs before it yields a poster.
+						Step::Decode
 					} else if let Some(oldest) = oldest {
 						// Every access unit up to the earliest picture still owed must be
 						// decoded before that picture is due, however deep the stream
@@ -443,12 +504,13 @@ impl<O: Output> Video<O> {
 							}
 							next
 						};
-						if next && between_segments {
-							if let Some(report) = &self.report {
+						if next {
+							first = true;
+							if between_segments && let Some(report) = &self.report {
 								self.output.send(Event::VideoReport(Some(report.clone())));
 							}
 							between_segments = false;
-						} else if !next {
+						} else {
 							if closed.load(std::sync::atomic::Ordering::Relaxed) {
 								break;
 							}
@@ -497,7 +559,7 @@ impl<O: Output> Video<O> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::super::{
 		args::{Args, Delay},
 		fake::Recorder,
@@ -573,6 +635,7 @@ mod tests {
 				stretch: Duration::ZERO.into(),
 				catalog_format: None,
 				metrics: None,
+				render: Default::default(),
 				vaapi_device: None,
 				v4l2_decoder: None,
 				select: Default::default(),
@@ -637,6 +700,47 @@ mod tests {
 		moq_mux::container::Consumer::new(subscriber, format)
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn a_short_auto_target_keeps_a_burst_decodable() {
+		let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
+		for i in 0..500 {
+			let media = Duration::from_millis(i * 16);
+			target.observe(Instant::ZERO.saturating_add(media), media);
+		}
+		let delay = target.delay();
+		assert_eq!(delay, Duration::from_millis(20));
+		let media = media(Duration::ZERO);
+		let track = track([frame(0, true), frame(16, false), frame(33, false)], delay).await;
+		let decoder = Buffered::default();
+		let decoded = decoder.decoded.clone();
+		playback(&media, Duration::ZERO)
+			.resume(None, track, decoder, kio::Lock::new(target))
+			.await
+			.unwrap();
+		assert_eq!(decoded.lock().unwrap().len(), 3);
+	}
+
+	/// A burst through a codec that needs two inputs for its first picture.
+	pub(in crate::play) async fn poster_burst(
+		delay: Duration,
+	) -> (Media<Recorder>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+		let media = media(delay);
+		let start = Instant::now();
+		let track = track([frame(0, true), frame(40, false), frame(80, false)], delay).await;
+		let decoder = Buffered::default();
+		let decoded = decoder.decoded.clone();
+		let task = tokio::spawn(playback(&media, delay).run(track, decoder));
+		tokio::task::yield_now().await;
+		let submitted: Vec<_> = decoded
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|(at, when)| (at.as_millis().unwrap(), *when))
+			.collect();
+		assert_eq!(submitted, [(0, start), (40, start)]);
+		(media, task)
+	}
+
 	/// A video rendition's catalog `delay` holds audio back with it, and a rise moves both.
 	#[tokio::test]
 	async fn a_video_encoder_delay_delays_audio_to_match() {
@@ -682,12 +786,17 @@ mod tests {
 			delay,
 			..playback(&media, budget)
 		};
-		let task = tokio::spawn(video.run(track_consumer, Buffered::default()));
+		let task = tokio::spawn(video.resume(
+			None,
+			track_consumer,
+			Buffered::default(),
+			kio::Lock::new(Target::new(Mode::Auto(Duration::ZERO), None)),
+		));
 		producer.write(frame(0, true)).unwrap();
 		settle().await;
 		assert_eq!(
 			media.presentation.due(moq_net::Timestamp::ZERO),
-			start.checked_add(Duration::from_millis(200)),
+			start.checked_add(Duration::from_millis(300)),
 			"audio plays in sync with the delayed video"
 		);
 
@@ -697,7 +806,7 @@ mod tests {
 		let clock = media.presentation.consume();
 		assert_eq!(
 			clock.delay(),
-			Duration::from_millis(300),
+			Duration::from_millis(400),
 			"a rising catalog delay moves the schedule"
 		);
 
@@ -894,13 +1003,15 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer.write(frame(0, true)).unwrap();
+		producer.write(frame(40, false)).unwrap();
 		let decoder = Buffered::default();
 		let decoded = decoder.decoded.clone();
 		let task = tokio::spawn(playback(&media, delay).run(track, decoder));
 		tokio::task::yield_now().await;
 		tokio::time::advance(delay).await;
 		tokio::task::yield_now().await;
-		assert_eq!(decoded.lock().unwrap().len(), 1, "old picture held inside decoder");
+		assert_eq!(media.output.present(&media).unwrap().as_millis().unwrap(), 0);
+		assert_eq!(decoded.lock().unwrap().len(), 2, "second picture held inside decoder");
 		// A hole: the groups before it were lost.
 		let next = frame(500, true);
 		let mut buf = bytes::BytesMut::new();
@@ -921,6 +1032,7 @@ mod tests {
 			Some(restarted.saturating_add(delay))
 		);
 		assert!(media.output.present(&media).is_none());
+		assert_eq!(decoded.lock().unwrap().len(), 2, "a gap must not start another poster");
 		tokio::time::advance(delay + Duration::from_millis(1)).await;
 		task.await.unwrap().unwrap();
 		let queued = media
@@ -928,7 +1040,7 @@ mod tests {
 			.lock()
 			.unwrap()
 			.iter()
-			.map(|frame| frame.timestamp.as_millis().unwrap())
+			.map(|frame| frame.timestamp().as_millis().unwrap())
 			.collect::<Vec<_>>();
 		assert_eq!(queued, [500], "old decoder output crossed the discontinuity");
 		assert_eq!(media.output.present(&media).unwrap().as_millis().unwrap(), 500);

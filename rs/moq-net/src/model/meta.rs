@@ -34,6 +34,11 @@ impl Consumer {
 		self.inner.name()
 	}
 
+	/// Clear the stats scope for internal reads, as [`track::Consumer::unmetered`] does.
+	pub fn unmetered(self) -> Self {
+		Self::new(self.inner.unmetered())
+	}
+
 	/// The broadcast this track belongs to, as reached through the handle it came from.
 	pub fn broadcast(&self) -> &broadcast::Info {
 		self.inner.broadcast()
@@ -152,6 +157,23 @@ pub enum Item {
 }
 
 impl Ordered {
+	/// The next group in key order, passing over gaps as [`track::Ordered::poll_next_group`] does.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Group>>> {
+		self.inner.poll_next_group(waiter).map_ok(|group| group.map(Group::new))
+	}
+
+	/// Whether the publisher declared this entire range skipped, as [`track::Ordered::is_skipped`] reports.
+	pub fn is_skipped(&self, groups: std::ops::Range<u64>) -> bool {
+		self.inner.is_skipped(groups)
+	}
+
+	/// The next declared skip, independent of group and gap reads. See [`track::Ordered::poll_next_skip`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<std::ops::Range<u64>>> {
+		self.inner.poll_next_skip(waiter)
+	}
+
 	/// The track's [`track::Info`], resolved when the subscription was established.
 	pub fn info(&self) -> &track::Info {
 		self.inner.info()
@@ -198,8 +220,11 @@ impl Ordered {
 /// One group of a metadata subscription, read header by header.
 ///
 /// Dereferences to its [`group::Info`] for the group's start.
+#[derive(Clone)]
 pub struct Group {
 	inner: group::Consumer,
+	// A route may close without GROUP_END while this reader still has unread headers.
+	finishing: Option<Box<group::Consumer>>,
 }
 
 impl Deref for Group {
@@ -216,6 +241,7 @@ impl Group {
 		// waits for nor inflates a compressed frame.
 		Self {
 			inner: inner.compressed(),
+			finishing: None,
 		}
 	}
 
@@ -226,7 +252,26 @@ impl Group {
 
 	/// The group's declared end in its track's timescale, if it finished with one.
 	pub fn end(&self) -> Option<u64> {
-		self.inner.end()
+		self.inner.end().or_else(|| self.finishing.as_ref()?.end())
+	}
+
+	/// This reader's next frame index once the group ends, without consuming any headers.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
+		if self.finishing.is_none() && (!self.inner.resumes() || self.inner.end().is_some()) {
+			return self.inner.poll_finished(waiter);
+		}
+		// Judge a short close at the end of the buffered prefix, like a header read.
+		// Keep the route alive across polls without advancing the caller's cursor.
+		let reader = self.finishing.get_or_insert_with(|| Box::new(self.inner.clone()));
+		loop {
+			let at = ready!(reader.poll_finished(waiter))?;
+			let frames = reader.frame_count() as u64;
+			if reader.end().is_some() || at >= frames {
+				return Poll::Ready(Ok(self.inner.index()));
+			}
+			reader.skip_to(frames);
+		}
 	}
 
 	/// The next frame's header: its timestamp and declared plain size, without its payload.

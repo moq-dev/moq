@@ -1472,13 +1472,13 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let err = export_declared(0, &[&[0, 80_000, 40_000]], false).await.unwrap_err();
 	assert!(err.to_string().contains("declared depth"), "{err}");
 
-	// Distinct timestamps within one millisecond present a tick apart; identical ones fail.
+	// Sub-millisecond and exact ties both present a tick apart.
 	let (video, _) = export_declared(0, &[&[0, 40_000, 40_011, 80_000]], false)
 		.await
 		.unwrap();
 	assert_eq!(video, [(0, 0), (40, 40), (41, 41), (80, 80)]);
-	let err = export_declared(0, &[&[0, 40_000, 40_000]], false).await.unwrap_err();
-	assert!(err.to_string().contains("one timestamp"), "{err}");
+	let (video, _) = export_declared(0, &[&[0, 40_000, 40_000]], false).await.unwrap();
+	assert_eq!(video, [(0, 0), (40, 40), (41, 41)]);
 
 	// A group that ends goes out whole while the track stays open, though fewer frames than the
 	// depth settle nothing.

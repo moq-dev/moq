@@ -1,0 +1,6 @@
+--- a/rs/moq-relay/src/uring.rs
++++ b/rs/moq-relay/src/uring.rs
+@@ -622,2 +622,3 @@
+ 				Ok(conn) => {
++					accept_handle.spawn(std::future::pending::<()>());
+ 					accept_handle.spawn(serve_connection(accept_handle.clone(), conn, serve.clone()));

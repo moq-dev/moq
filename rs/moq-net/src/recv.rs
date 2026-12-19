@@ -137,20 +137,17 @@ impl Group {
 	}
 
 	/// Finish receiving a whole group that ends at `end`, as GROUP_END says, without running
-	/// cancellation cleanup. An `end` the group refuses (see [`group::Producer::finish_at`]) is
-	/// [`Error::MalformedTrack`], which aborts the group; one already aborted stays so.
+	/// cancellation cleanup. An `end` the group refuses, below its frames or past the next
+	/// group's start, aborts it with [`StreamError::TimestampMismatch`] (see
+	/// [`group::Producer::finish_at`]); one already aborted fails with its abort error.
 	pub fn finish_at(mut self, end: u64) -> Result<(), Error> {
-		if self.check_end(end).is_err() {
-			let _ = self.abort(Error::MalformedTrack);
-			return Err(Error::MalformedTrack);
-		}
-		let _ = self.writer.take().expect("group owned until consumed").finish_at(end);
 		self.armed = false;
+		self.writer.take().expect("group owned until consumed").finish_at(end)?;
 		Ok(())
 	}
 
 	/// Finish receiving as the stream ended: whole at a GROUP_END's `end`, else without one.
-	/// Only an `end` the group refuses fails (see [`Self::finish_at`]).
+	/// Only a GROUP_END fails (see [`Self::finish_at`]).
 	pub fn end(self, end: Option<u64>) -> Result<(), Error> {
 		match end {
 			Some(end) => self.finish_at(end),
@@ -175,11 +172,12 @@ impl Group {
 		self.handle.abort_received(err)
 	}
 
-	/// Abort with an error this side decided rather than the peer's, such as the transport
-	/// evicting the stream under receive pressure.
-	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+	/// Give the group up as the transport evicted its stream under receive pressure: this side's
+	/// decision, not the peer's, so it frees the frames as the pool's eviction does, and a reader
+	/// yet to take the group asks for it again rather than reading past it.
+	pub fn evict(mut self) {
 		self.armed = false;
-		self.handle.abort(err)
+		self.handle.evict_received();
 	}
 }
 

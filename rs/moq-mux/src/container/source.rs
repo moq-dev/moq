@@ -72,7 +72,7 @@ enum SourceState {
 	/// The resolved consumer, reading frames. Boxed because it's much larger than
 	/// the other variants (clippy `large_enum_variant`).
 	Active(Box<Active>),
-	/// The track ended, the sibling identity it read went, or the source was stopped.
+	/// The track ended or the source was stopped.
 	Ended,
 	/// The track itself failed: its subscription was refused, or it ended with an error once the
 	/// groups already here were read. Media that failed to decode is the export's own error instead.
@@ -96,8 +96,6 @@ struct Active {
 	consumer: Consumer<HangWire>,
 	/// Keeps the subscription's priority registered while it reads.
 	_priority: crate::source::Priority,
-	/// The sibling broadcast the rendition reads: its end ends the rendition.
-	identity: Option<moq_net::broadcast::Consumer>,
 }
 
 /// The track a source reads: its broadcast's path and the track's name there.
@@ -217,8 +215,9 @@ pub(crate) struct ExportSource {
 	state: SourceState,
 	/// Where the subscription starts behind the live edge, and how late a group may fall.
 	delay: crate::container::Delay,
-	/// The delay the consumer skips and starts at, if not the one the subscription states.
-	skip: Option<crate::container::Delay>,
+	/// A muxer with its own release clock can choose its skip budget and delivery order
+	/// independently of where it joins.
+	delivery: Option<(crate::container::Delay, moq_net::track::Order)>,
 	transform: Option<VideoTransform>,
 	/// Resolved codec configuration record (avcC / hvcC / AudioSpecificConfig /
 	/// OpusHead). Some once the codec config is available - from the catalog
@@ -233,6 +232,8 @@ pub(crate) struct ExportSource {
 	absorbed_keyframe: bool,
 	skips: u64,
 	markers: u64,
+	/// What the upstream delivery said since the last frame handed out ([`Self::take_heard`]).
+	heard: crate::jitter::Delivered,
 	/// Whether a frame of the group being read went out and the group has not ended since.
 	open: bool,
 	/// Whether any frame was read, including one the transform absorbed or the splice dropped.
@@ -400,13 +401,14 @@ impl ExportSource {
 			state: target.request(source, media),
 			target,
 			delay,
-			skip: None,
+			delivery: None,
 			transform: None,
 			description: None,
 			video_codec: None,
 			video_dimensions: None,
 			absorbed_keyframe: false,
 			skips: 0,
+			heard: Default::default(),
 			markers: 0,
 			open: false,
 			read: false,
@@ -501,11 +503,9 @@ impl ExportSource {
 		self
 	}
 
-	/// Skip and start at `delay` instead of the subscription's own, which still tells the
-	/// publisher how long to keep a group: for a reader that asks the publisher for more than
-	/// it plays out itself.
-	pub(crate) fn skipping_at(mut self, delay: crate::container::Delay) -> Self {
-		self.skip = Some(delay);
+	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
+	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
+		self.delivery = Some((delay, order));
 		self
 	}
 
@@ -536,6 +536,13 @@ impl ExportSource {
 	/// Gaps and declared ends this source has advanced past.
 	pub fn skips(&self) -> u64 {
 		self.skips
+	}
+
+	/// What the upstream delivery said of the frame last handed out: whether a frame read since
+	/// the one before it opened an upstream group, and whether the upstream skipped media (an
+	/// expired or lost group, not a declared end, a restart, or a move). Taken once per frame.
+	pub(crate) fn take_heard(&mut self) -> crate::jitter::Delivered {
+		std::mem::take(&mut self.heard)
 	}
 
 	/// Whether any frame was read, even one that never came out as an [`Event::Frame`].
@@ -713,29 +720,29 @@ impl ExportSource {
 			let opening = match subscribing {
 				Some(opening) => opening,
 				None => {
-					let subscription =
-						moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
 					let delay = match start.live {
 						true => self.delay.with_min(Duration::ZERO),
 						false => self.delay,
 					};
-					let subscription = self.source.subscription(delay.subscription(subscription));
+					// Drain a buffered join in playback order before its oldest group expires.
+					// An edge join needs fresh groups first to keep up on a congested path.
+					let order = match self.delivery {
+						Some((_, order)) => order,
+						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
+						None => moq_net::track::Order::Ascending,
+					};
+					let range = floor_range(start.floor, delay).with_order(order);
+					let subscription = self.source.subscription(delay.subscription(range.into()));
 					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
 				}
 			};
-			let (broadcast, mut track) = match opening.poll_ok(waiter) {
+			let (_, mut track) = match opening.poll_ok(waiter) {
 				Poll::Ready(Ok(opened)) => opened,
-				// The sibling identity going for good is the rendition's end, whatever its track did:
-				// a cold claim's broadcast closing hands off to its job instead.
-				Poll::Ready(Err(_)) | Poll::Pending if binding.sibling() && binding.poll_closed(waiter).is_ready() => {
-					return self.end();
-				}
 				Poll::Ready(Err(err)) => return self.lose(err),
 				Poll::Pending => return Poll::Pending,
 			};
-			let identity = binding.sibling().then_some(broadcast);
 			let priority = self.source.control(track.control())?;
 			let SourceState::Requesting(requesting) = std::mem::replace(&mut self.state, SourceState::Ended) else {
 				unreachable!("just matched Requesting");
@@ -755,7 +762,7 @@ impl ExportSource {
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay))
+				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
 				.with_opaque_groups(opaque);
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
@@ -771,7 +778,6 @@ impl ExportSource {
 			self.state = SourceState::Active(Box::new(Active {
 				consumer,
 				_priority: priority,
-				identity,
 			}));
 		}
 
@@ -783,25 +789,10 @@ impl ExportSource {
 					return Poll::Ready(Ok(None));
 				};
 				let consumer = &mut active.consumer;
+				// Only the track's own end ends the rendition: a publisher going offline with the
+				// track unfinished aborted it.
 				let item = match consumer.poll_item(waiter) {
 					Poll::Ready(Ok(item)) => item,
-					// Only an orderly shutdown of the identity is its end: malformed media or a
-					// failed transport still fails the export.
-					Poll::Ready(Err(crate::Error::Moq(
-						moq_net::Error::Stream(moq_net::StreamError::Cancel)
-						| moq_net::Error::Closed
-						| moq_net::Error::GoingAway
-						| moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel))
-						| moq_net::Error::Session(moq_net::SessionError::Cancel),
-					)))
-					| Poll::Pending
-						if active
-							.identity
-							.as_ref()
-							.is_some_and(|identity| identity.poll_closed(waiter).is_ready()) =>
-					{
-						return self.end();
-					}
 					Poll::Ready(Err(err)) if consumer.lost() => return self.lose(err),
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => return Poll::Pending,
@@ -813,6 +804,9 @@ impl ExportSource {
 						}
 						self.open = true;
 						self.read = true;
+						// Past what was delivered of a group, here or by the source this one resumes, so a
+						// group it replays opens nothing.
+						self.heard.opens |= self.delivered != Some(group);
 						let fresh = self.fresh(group);
 						if fresh {
 							self.received.frame(frame.timestamp, frame.payload.len());
@@ -830,6 +824,7 @@ impl ExportSource {
 						self.finish_ends();
 						self.reading = None;
 						self.skips += 1;
+						self.heard.gap = true;
 						self.cuts += u64::from(std::mem::take(&mut self.open));
 						return Poll::Ready(Ok(Some(Event::GroupEnd)));
 					}
@@ -914,23 +909,7 @@ impl ExportSource {
 		self.state = SourceState::Ended;
 	}
 
-	/// Whether the sibling broadcast this rendition reads has stopped serving.
-	#[cfg(test)]
-	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
-		let identity = match &self.state {
-			SourceState::Requesting(requesting) if requesting.binding.sibling() => {
-				return requesting.binding.poll_closed(waiter).is_ready();
-			}
-			SourceState::Active(active) => active.identity.as_ref(),
-			_ => None,
-		};
-		identity.is_some_and(|identity| identity.poll_closed(waiter).is_ready())
-	}
-
-	/// End the rendition: its track ended, or the sibling identity it read went. Its track
-	/// stalling or failing then is that identity's end, which ends the rendition rather than the
-	/// export once what it delivered is read; following the identity that replaces it is the
-	/// export's own call.
+	/// End the rendition at its track's end, once what it delivered is read.
 	fn end(&mut self) -> Poll<crate::Result<Option<Event>>> {
 		self.stop();
 		Poll::Ready(Ok(None))
@@ -1165,11 +1144,10 @@ mod tests {
 		}
 	}
 
-	/// A sibling rendition's first announcement starts it, a replacement is never read, and its
-	/// identity going ends the rendition instead of failing the export, both mid-stream and
-	/// before the subscription resolves.
+	/// A sibling rendition's first announcement starts it and a replacement is never read. Its
+	/// publisher going offline is not its end: the track still delivers until it finishes.
 	#[tokio::test(start_paused = true)]
-	async fn a_sibling_rendition_starts_late_and_ends_with_its_identity() {
+	async fn a_sibling_rendition_starts_late_and_ends_with_its_track() {
 		use std::time::Duration;
 
 		use crate::container::test_util::raw_frame;
@@ -1210,34 +1188,27 @@ mod tests {
 		assert_eq!(read().await, Some(Some(24_000)), "the replacement is never read");
 
 		drop(old);
-		assert_eq!(read().await, Some(None), "its end ends the rendition");
-
-		// A rendition still subscribing when its identity goes ends too.
-		let mut late = ExportSource::for_audio(
-			&source,
-			"late",
-			&config,
-			crate::container::Delay::default().with_max(Duration::from_secs(10)),
-		)
-		.unwrap()
-		.unwrap();
-		let ended = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| late.poll_read(waiter))).await;
-		assert!(
-			matches!(ended, Ok(Ok(None))),
-			"{:?}",
-			ended.map(|read| read.map(|_| ()))
-		);
-		drop((track, replacement, new));
+		track.write(raw_frame(48_000, b"old", true)).unwrap();
+		assert_eq!(read().await, Some(Some(48_000)), "going offline is not the end");
+		assert_eq!(read().await, None, "nor does it end the track");
+		let _finished = track.finish().unwrap();
+		assert_eq!(read().await, Some(None), "the track's end ends the rendition");
+		drop((replacement, new));
 	}
 
-	/// A sibling's failure still fails the export when its identity goes, whether its media is
-	/// malformed or its producers went away unfinished: only an orderly shutdown of the identity
-	/// is the rendition's end.
+	/// A sibling's failure fails its rendition, whether its media is malformed or its producers
+	/// went away unfinished, and whether or not its publisher went offline first: only the
+	/// track's own end ends the rendition.
 	#[tokio::test(start_paused = true)]
-	async fn a_sibling_failure_outlives_its_identity() {
+	async fn a_sibling_failure_fails_the_rendition() {
 		use std::time::Duration;
 
-		for failure in ["malformed", "dropped"] {
+		for (failure, offline) in [
+			("malformed", false),
+			("malformed", true),
+			("dropped", false),
+			("dropped", true),
+		] {
 			let origin = crate::source::produce_origin();
 			let _catalog = origin.route("a/pub", Default::default()).unwrap();
 			tokio::task::yield_now().await;
@@ -1257,10 +1228,17 @@ mod tests {
 				.broadcast()
 				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 				.unwrap();
-			// Subscribe before anything is written, so the failure and the identity's end arrive
+			// Subscribe before anything is written, so the failure and the publisher's leaving arrive
 			// together.
 			let settle = kio::clock::timeout(Duration::from_millis(100), kio::wait(|waiter| export.poll_read(waiter)));
 			assert!(settle.await.is_err(), "nothing is written yet");
+			let sibling = match offline {
+				true => {
+					drop(sibling);
+					None
+				}
+				false => Some(sibling),
+			};
 			let mut group = Lazy::new(&track);
 			let held = match failure {
 				"malformed" => {
@@ -1275,65 +1253,80 @@ mod tests {
 					None
 				}
 			};
-			drop(sibling);
-			kio::clock::sleep(Duration::from_millis(10)).await;
-			assert!(export.identity_ended(&kio::Waiter::noop()), "the identity has gone");
 
 			let read = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| export.poll_read(waiter)))
 				.await
 				.expect("the read settles");
 			assert!(
 				read.is_err(),
-				"{failure}: {:?}",
+				"{failure} offline={offline}: {:?}",
 				read.map(|frame| frame.map(|frame| frame.timestamp))
 			);
-			drop(held);
+			drop((held, sibling));
 		}
 	}
 
-	/// A sibling served over a session ends the rendition cleanly when its publisher goes, which
-	/// the session reports as its own cancellation.
+	/// A sibling served over a session ends the rendition once its publisher finishes the track,
+	/// however it then goes offline, and fails it once the publisher leaves it unfinished.
 	#[tokio::test(start_paused = true)]
-	async fn a_remote_sibling_ends_with_its_identity() {
+	async fn a_remote_sibling_ends_with_its_track() {
 		use std::time::Duration;
 
 		use crate::container::test_util::{Link, raw_frame};
 
-		let remote = crate::source::produce_origin();
-		let origin = crate::source::produce_origin();
-		let _catalog = origin.route("a/pub", Default::default()).unwrap();
-		tokio::task::yield_now().await;
-		let source = crate::source::resolved(&origin, "a/pub").await;
-		let _link = Link::new(&remote, &origin).await;
-		let sibling = remote.route("a/source", Default::default()).unwrap();
-		let mut track = crate::container::Producer::new(
-			sibling
-				.broadcast()
-				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-				.unwrap(),
-			HangWire::legacy(crate::container::Kind::Audio),
-		);
-		track.write(raw_frame(0, b"x", true)).unwrap();
-		let mut export = ExportSource::for_audio(
-			&source,
-			"audio",
-			&audio(Some("./source")),
-			crate::container::Delay::default().with_max(Duration::from_secs(10)),
-		)
-		.unwrap()
-		.unwrap();
-		let mut read = async || {
-			kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| export.poll_read(waiter)))
-				.await
-				.expect("the read settles")
-				.unwrap()
-				.map(|frame| frame.timestamp.as_micros().unwrap())
-		};
-		assert_eq!(read().await, Some(0));
+		for finish in [true, false] {
+			let remote = crate::source::produce_origin();
+			let origin = crate::source::produce_origin();
+			let _catalog = origin.route("a/pub", Default::default()).unwrap();
+			tokio::task::yield_now().await;
+			let source = crate::source::resolved(&origin, "a/pub").await;
+			let _link = Link::new(&remote, &origin).await;
+			let sibling = remote.route("a/source", Default::default()).unwrap();
+			let mut track = crate::container::Producer::new(
+				sibling
+					.broadcast()
+					.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+					.unwrap(),
+				HangWire::legacy(crate::container::Kind::Audio),
+			);
+			track.write(raw_frame(0, b"x", true)).unwrap();
+			let mut export = ExportSource::for_audio(
+				&source,
+				"audio",
+				&audio(Some("./source")),
+				crate::container::Delay::default().with_max(Duration::from_secs(10)),
+			)
+			.unwrap()
+			.unwrap();
+			let mut read = async || {
+				kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| export.poll_read(waiter)))
+					.await
+					.expect("the read settles")
+					.map(|frame| frame.map(|frame| frame.timestamp.as_micros().unwrap()))
+			};
+			assert_eq!(read().await.unwrap(), Some(0));
 
-		drop(sibling);
-		assert_eq!(read().await, None, "its end ends the rendition");
-		drop(track);
+			track.write(raw_frame(24_000, b"x", true)).unwrap();
+			match finish {
+				true => {
+					let finished = track.finish().unwrap();
+					drop(sibling);
+					drop(finished);
+					assert_eq!(read().await.unwrap(), Some(24_000), "the tail arrives");
+					assert_eq!(read().await.unwrap(), None, "its end ends the rendition");
+				}
+				false => {
+					drop(sibling);
+					drop(track);
+					// An abort may reset the tail's group before it arrives.
+					let mut ended = read().await;
+					if ended.as_ref().is_ok_and(|frame| *frame == Some(24_000)) {
+						ended = read().await;
+					}
+					assert!(ended.is_err(), "an unfinished track is lost: {ended:?}");
+				}
+			}
+		}
 	}
 
 	/// A rendition whose sibling is a cold on-demand path reached through a session reads the
@@ -1378,10 +1371,19 @@ mod tests {
 	/// newest group by a group or two.
 	#[tokio::test(start_paused = true)]
 	async fn latency_is_sent_with_the_initial_subscription() {
-		for live_start in [false, true] {
+		use moq_net::track::{Order, Range, Start};
+
+		let max = Some(Duration::from_secs(10));
+		let edge = Some(Duration::ZERO);
+		for (min, max, live_start, join, order) in [
+			(None, max, false, max, Order::Ascending),
+			(max, max, false, max, Order::Ascending),
+			(edge, max, false, edge, Order::Descending),
+			(max, max, true, edge, Order::Descending),
+			(None, None, false, None, Order::Ascending),
+		] {
 			let live = Live::avc3();
-			let max_delay = std::time::Duration::from_secs(10);
-			let delay = crate::container::Delay::default().with_max(max_delay);
+			let delay = crate::container::Delay::default().with_min(min).with_max(max);
 			let export = ExportSource::for_video(&live.source().await, live.track.name(), &video(None), delay)
 				.unwrap()
 				.expect("fixture should produce a video rendition");
@@ -1393,20 +1395,21 @@ mod tests {
 			let observed = kio::wait(|waiter| {
 				let _ = export.poll_read(waiter);
 				match live.track.subscription() {
-					Some(subscription) => Poll::Ready(subscription.ranges.iter().find_map(|range| match range.start {
-						moq_net::track::Start::Live { min, max } => Some((min, max)),
-						_ => None,
-					})),
+					Some(subscription) => Poll::Ready(subscription),
 					None => Poll::Pending,
 				}
 			})
 			.await;
 
-			let min = match live_start {
-				true => std::time::Duration::ZERO,
-				false => max_delay,
+			let start = match join {
+				Some(_) => Start::Live { min: join, max },
+				None => Start::Oldest,
 			};
-			assert_eq!(observed, Some((Some(min), Some(max_delay))), "live start: {live_start}");
+			assert_eq!(
+				observed.ranges,
+				[Range::from(start).with_order(order)],
+				"min: {min:?}, live start: {live_start}"
+			);
 		}
 	}
 
@@ -1701,8 +1704,18 @@ mod tests {
 	}
 
 	async fn audio_export() -> (moq_net::track::Producer, ExportSource) {
-		use std::time::Duration;
 		let live = Live::audio(audio(None));
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let export = audio_reader(&live, &track, None).await;
+		(track, export)
+	}
+
+	/// A source of `live`'s audio rendition reading `track`, resuming where `resume` says.
+	async fn audio_reader(live: &Live, track: &moq_net::track::Producer, resume: Option<&Resume>) -> ExportSource {
+		use std::time::Duration;
 		let mut export = ExportSource::for_audio(
 			&live.source().await,
 			live.track.name(),
@@ -1711,10 +1724,9 @@ mod tests {
 		)
 		.unwrap()
 		.unwrap();
-		let track = moq_net::broadcast::Info::new()
-			.produce()
-			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-			.unwrap();
+		if let Some(resume) = resume {
+			export = export.resuming(resume);
+		}
 		let subscribed =
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
@@ -1727,9 +1739,8 @@ mod tests {
 		export.state = SourceState::Active(Box::new(Active {
 			_priority: export.source.control(subscribed.control()).unwrap(),
 			consumer: Consumer::new(subscribed, HangWire::legacy(crate::container::Kind::Audio)),
-			identity: None,
 		}));
-		(track, export)
+		export
 	}
 
 	/// A gap that loses the rest of a group already begun is a cut; whole groups missing after
@@ -1796,6 +1807,43 @@ mod tests {
 		while !matches!(export.poll_event(&waiter), Poll::Ready(Ok(Some(Event::Cut { .. })))) {}
 		assert_eq!(export.resume().cursor, Some(Cursor::Within { group: 0, taken: 2 }));
 		drop(track);
+	}
+
+	/// A source resuming another within a group drops what that one delivered of it, and the
+	/// first frame it hands out continues the group rather than open one; the next group's first
+	/// opens one.
+	#[tokio::test(start_paused = true)]
+	async fn a_resumed_group_opens_nothing() {
+		use crate::container::Container as _;
+		use crate::container::test_util::raw_frame;
+
+		let live = Live::audio(audio(None));
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		let mut group = Lazy::new(&track);
+		let frames = [0, 20_000].map(|at| raw_frame(at, b"audio", at == 0));
+		wire.write(&mut group.writer(), &frames).unwrap();
+		let waiter = kio::Waiter::noop();
+		let read = |export: &mut ExportSource| {
+			let Poll::Ready(Ok(Some(frame))) = export.poll_read(&waiter) else {
+				panic!("frame ready")
+			};
+			(frame.timestamp.as_micros().unwrap(), export.take_heard().opens)
+		};
+
+		let mut first = audio_reader(&live, &track, None).await;
+		assert_eq!(read(&mut first), (0, true));
+		assert_eq!(first.resume().cursor, Some(Cursor::Within { group: 0, taken: 1 }));
+		let mut second = audio_reader(&live, &track, Some(&first.resume())).await;
+		assert_eq!(read(&mut second), (20_000, false), "the resumed group opened one");
+		group.finish().unwrap();
+		let mut next = Lazy::new(&track);
+		wire.write(&mut next.writer(), &[raw_frame(40_000, b"audio", true)])
+			.unwrap();
+		assert_eq!(read(&mut second), (40_000, true));
 	}
 
 	#[tokio::test(start_paused = true)]

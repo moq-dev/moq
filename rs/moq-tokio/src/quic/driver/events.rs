@@ -12,7 +12,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use crate::quic::driver::{ConnectionEvent, VarInt, mutex::Mutex};
+use crate::quic::driver::{ConnectionEvent, IO_LOOP_BOUND, VarInt, mutex::Mutex};
 
 /// What an idle queue keeps: a batch of this many events or fewer never reallocates, and the
 /// queue shrinks back to it, so a connection holds about this many events while it idles.
@@ -20,7 +20,10 @@ const IDLE_EVENTS: usize = 4;
 
 /// The sending half, held by the endpoint. Dropping it closes the queue once it is drained.
 #[derive(Debug)]
-pub(crate) struct Sender(Arc<Mutex<State>>);
+pub(crate) struct Sender {
+	shared: Arc<Mutex<State>>,
+	capacity: usize,
+}
 
 /// The receiving half, held by the connection's driver.
 #[derive(Debug)]
@@ -52,22 +55,35 @@ enum State {
 	ReceiverGone,
 }
 
-pub(crate) fn channel() -> (Sender, Receiver) {
+pub(crate) fn channel(max_receive_segments: usize) -> (Sender, Receiver) {
+	// The endpoint always finishes the batch that takes it past its turn budget.
+	// Reserve no memory up front, but admit that whole batch even for a single flow.
+	let capacity = IO_LOOP_BOUND - 1 + kuic_sock::udp::BATCH_SIZE * max_receive_segments;
 	let shared = Arc::new(Mutex::new(State::Open {
 		queue: VecDeque::new(),
 		waker: None,
 		close: None,
 	}));
-	(Sender(shared.clone()), Receiver { shared, batch: 0 })
+	(
+		Sender {
+			shared: shared.clone(),
+			capacity,
+		},
+		Receiver { shared, batch: 0 },
+	)
 }
 
 impl Sender {
-	/// Queue `event` and wake the receiver, or hand it back when the receiver is gone.
+	/// Give each connection one driver turn of backlog. Drop excess UDP packets as the
+	/// kernel would, but only for this connection. Control events must always get through.
 	pub(crate) fn send(&self, event: ConnectionEvent) -> Result<(), Closed> {
 		let waker = {
-			let mut state = self.0.lock();
+			let mut state = self.shared.lock();
 			match &mut *state {
 				State::Open { queue, waker, close } => {
+					if queue.len() >= self.capacity && matches!(event, ConnectionEvent::Datagram(_)) {
+						return Ok(());
+					}
 					if let ConnectionEvent::Close { error_code, reason } = &event {
 						close.get_or_insert_with(|| (*error_code, reason.clone()));
 					}
@@ -88,7 +104,7 @@ impl Sender {
 
 impl Drop for Sender {
 	fn drop(&mut self) {
-		let Some(mut state) = self.0.lock_for_drop() else {
+		let Some(mut state) = self.shared.lock_for_drop() else {
 			return;
 		};
 		let waker = match std::mem::replace(&mut *state, State::ReceiverGone) {
@@ -161,6 +177,9 @@ impl Drop for Receiver {
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -205,7 +224,7 @@ mod tests {
 		let wakes = Arc::new(Wakes::default());
 		let waker = waker(wakes.clone());
 		let mut cx = Context::from_waker(&waker);
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 
 		assert!(rx.poll_recv(&mut cx).is_pending());
 		tx.send(event()).unwrap();
@@ -219,7 +238,7 @@ mod tests {
 		let wakes = Arc::new(Wakes::default());
 		let waker = waker(wakes.clone());
 		let mut cx = Context::from_waker(&waker);
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 
 		assert!(rx.poll_recv(&mut cx).is_pending());
 		tx.send(event()).unwrap();
@@ -228,7 +247,7 @@ mod tests {
 		assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(Some(_))));
 		assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(None)));
 
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 		assert!(rx.poll_recv(&mut cx).is_pending());
 		drop(tx);
 		assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
@@ -237,18 +256,18 @@ mod tests {
 
 	#[test]
 	fn send_after_receiver_drop_holds_nothing() {
-		let (tx, rx) = channel();
+		let (tx, rx) = channel(1);
 		tx.send(event()).unwrap();
 		drop(rx);
 		assert!(tx.send(event()).is_err());
-		assert!(matches!(&*tx.0.lock(), State::ReceiverGone));
+		assert!(matches!(&*tx.shared.lock(), State::ReceiverGone));
 	}
 
 	#[test]
 	fn idle_queue_allocates_on_demand_and_shrinks_after_a_burst() {
 		let waker = waker(Arc::new(Wakes::default()));
 		let mut cx = Context::from_waker(&waker);
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 		assert_eq!(capacity(&rx), 0);
 
 		for _ in 0..40 {
@@ -278,7 +297,7 @@ mod tests {
 	fn large_batches_keep_their_buffer() {
 		let waker = waker(Arc::new(Wakes::default()));
 		let mut cx = Context::from_waker(&waker);
-		let (tx, mut rx) = channel();
+		let (tx, mut rx) = channel(1);
 
 		for _ in 0..3 {
 			for _ in 0..64 {

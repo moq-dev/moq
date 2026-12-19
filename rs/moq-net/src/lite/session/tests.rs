@@ -519,14 +519,17 @@ async fn malformed_probe_reports_close_the_session() {
 			ScriptedSession::new(vec![0])
 		};
 		let log = transport.log.clone();
-		let peer_setup = AcceptedSetup {
-			setup: Setup {
+		let mut setup = vec![DataType::Setup as u8];
+		setup.extend(
+			Setup {
 				probe: super::super::ProbeLevel::Report,
 				..Default::default()
-			},
-			size: 0,
-			early: Vec::new(),
-		};
+			}
+			.encode_bytes(version)
+			.unwrap(),
+		);
+		let transport = transport.with_incoming_unis(vec![setup]);
+		let peer_setup = accept_setup(&Transport::new(transport.clone()), version).await.unwrap();
 		let mut started = raw_session(transport, version, true, Some(peer_setup));
 		let _bandwidth = started.recv_bandwidth.take().unwrap().consume();
 		let _ = started.driver.poll(&kio::Waiter::noop());
@@ -590,3 +593,154 @@ async fn clients_never_emit_a_goaway_redirect() {
 		);
 	}
 }
+
+#[kio::test]
+async fn unsupported_uni_types_stop_only_the_stream() {
+	for (version, kind) in [
+		(Version::Lite04, DataType::Setup as u8),
+		(Version::Lite06, DataType::Announce as u8),
+		(Version::Lite07, 10),
+	] {
+		let transport = ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![kind]]);
+		let log = transport.log.clone();
+		let mut started = raw_session(transport, version, true, None);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert_eq!(
+			log.stops(),
+			vec![crate::StreamError::NotSupported.to_code()],
+			"{version}"
+		);
+		assert!(log.closes().is_empty());
+	}
+}
+
+#[kio::test]
+async fn setup_trailing_data_closes_even_after_admission() {
+	let version = Version::Lite07;
+	for client in [true, false] {
+		let mut script = vec![DataType::Setup as u8];
+		script.extend(Setup::default().encode_bytes(version).unwrap());
+		script.push(0);
+		let transport = ScriptedSession::new(Vec::new()).with_incoming_unis(vec![script]);
+		let log = transport.log.clone();
+		let accepted = if client {
+			None
+		} else {
+			Some(accept_setup(&Transport::new(transport.clone()), version).await.unwrap())
+		};
+		let mut started = raw_session(transport, version, client, accepted);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert_eq!(
+			log.closes().first().map(|c| c.0),
+			Some(SessionError::ProtocolViolation.to_code()),
+			"client={client}"
+		);
+	}
+}
+
+#[kio::test]
+async fn goaway_is_delivered_before_fin_and_rejects_more_bytes() {
+	for trailing in [false, true] {
+		let mut script = vec![super::super::ControlType::Goaway as u8, 1, 0];
+		if trailing {
+			script.push(0);
+		}
+		let transport = ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![script]);
+		let log = transport.log.clone();
+		let mut started = raw_session(transport, Version::Lite07, true, None);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert!(started.goaway.draining());
+		assert_eq!(
+			log.closes().first().map(|c| c.0),
+			trailing.then(|| SessionError::ProtocolViolation.to_code())
+		);
+	}
+}
+
+#[kio::test]
+async fn setup_and_goaway_teardown_is_not_trailing_data() {
+	use crate::lite::test_transport::Close;
+
+	for end in [Close::Fin, Close::Reset] {
+		let transport = ScriptedSession::new(Vec::new())
+			.with_incoming_unis(vec![vec![DataType::Setup as u8, 1, 0]])
+			.with_incoming_bidis(vec![vec![super::super::ControlType::Goaway as u8, 1, 0]]);
+		transport.close(end);
+		let log = transport.log.clone();
+		let mut started = raw_session(transport, Version::Lite06, true, None);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert!(started.goaway.draining());
+		assert!(log.closes().is_empty());
+	}
+}
+
+#[kio::test]
+async fn only_legacy_sessions_have_a_bidi_session_stream() {
+	for version in [Version::Lite01, Version::Lite02] {
+		let transport = ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![vec![0]]);
+		let log = transport.log.clone();
+		let mut started = raw_session(transport, version, true, None);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert_eq!(
+			log.closes().first().map(|c| c.0),
+			Some(SessionError::ProtocolViolation.to_code())
+		);
+	}
+}
+
+#[kio::test]
+async fn probe_predates_setup_advertisement() {
+	for version in [Version::Lite03, Version::Lite04] {
+		let transport =
+			ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![vec![super::super::ControlType::Probe as u8]]);
+		let log = transport.log.clone();
+		let mut started = raw_session(transport, version, true, None);
+		let _ = started.driver.poll(&kio::Waiter::noop());
+		assert!(log.resets().is_empty());
+		assert!(log.closes().is_empty());
+	}
+}
+
+#[kio::test]
+async fn a_finished_grant_is_not_presented_again() {
+	let grant = empty_grant(Version::Lite07);
+	let session = ScriptedSession::per_stream_eof(vec![grant.clone(), grant]);
+	let log = session.log.clone();
+	let _token = present_on_shared_handle(session).await;
+	assert_eq!(
+		log.writes
+			.lock()
+			.unwrap()
+			.windows(5)
+			.filter(|window| *window == b"token")
+			.count(),
+		1
+	);
+	assert!(log.closes().is_empty());
+}
+
+#[kio::test]
+async fn legacy_session_info_ends() {
+	use crate::lite::test_transport::Close;
+	for (close, expected) in [
+		(Some(Close::Fin), Error::Stream(crate::StreamError::Cancel)),
+		(
+			Some(Close::ResetStream(crate::StreamError::Internal.to_code())),
+			Error::Stream(crate::StreamError::Internal),
+		),
+		(None, Error::ProtocolViolation),
+	] {
+		let session = ScriptedSession::new(Vec::new());
+		if let Some(close) = close {
+			session.close(close);
+		} else {
+			session.push(&[0]);
+		}
+		let mut stream = Stream::open(&Transport::new(session), Version::Lite02).await.unwrap();
+		let err = kio::wait(|waiter| poll_session_stream(&mut stream, waiter)).await;
+		assert_eq!(err.stream(), expected.stream());
+		assert_eq!(SessionError::from(&err), SessionError::from(&expected));
+	}
+}
+
+mod lifecycle_model;

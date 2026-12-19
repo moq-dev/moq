@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { constants, createDeflateRaw, inflateRawSync } from "node:zlib";
 import { Deflate, type DeflateOptions, deflateRaw, Inflate, Z_SYNC_FLUSH } from "pako";
+import { StreamCode } from "../error.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
 
@@ -27,7 +28,9 @@ test("a retained frame owns only its payload, across later pushes", () => {
 
 test("each declared size is exact, including an empty slice", () => {
 	const slice = new Encoder().frame(new Uint8Array(1024));
-	for (const size of [512, 2048]) expect(() => new Decoder().frame(slice, size)).toThrow(/declared size/);
+	for (const size of [512, 2048]) {
+		expect(() => new Decoder().frame(slice, size)).toThrow(expect.objectContaining({ code: StreamCode.WrongSize }));
+	}
 	expect(() => new Decoder().frame(new Uint8Array(), 1)).toThrow(/declared size/);
 });
 

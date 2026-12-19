@@ -597,11 +597,107 @@ fn find_hdr(payload: &Bytes) -> crate::codec::color::Hdr {
 	hdr
 }
 
+/// Where a temporal unit's leading OBUs leave its sequence header, read from its first bytes, so a
+/// streamed sample can be sized before the rest arrives.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lead {
+	/// The leading OBUs run past the bytes read: at least this many are needed.
+	Short(usize),
+	/// A sequence header precedes the first picture OBU; the range is the last one's.
+	Carries(std::ops::Range<usize>),
+	/// No sequence header precedes the first picture OBU, so one belongs at this offset: after a
+	/// leading temporal delimiter, as [`with_sequence_header`] places it.
+	Lacks(usize),
+	/// An OBU header is invalid or runs past the unit, or more than [`MAX_LEADING_OBUS`] precede
+	/// the first picture OBU.
+	Unreadable,
+}
+
+/// The most OBUs [`lead`] reads before a picture OBU. An encoder sends a few (a temporal delimiter,
+/// a sequence header, metadata), and the bound keeps a rescan cheap as a unit arrives.
+pub(crate) const MAX_LEADING_OBUS: usize = 32;
+
+/// Read the OBUs leading a temporal unit of `len` bytes from its first bytes, `prefix`, up to its
+/// first picture OBU (a frame, frame header, or tile group), skipping each payload unread.
+pub(crate) fn lead(prefix: &[u8], len: usize) -> Lead {
+	let mut pos = 0;
+	let mut at = 0;
+	let mut seq = None;
+	let mut read = 0;
+	while pos < len {
+		let Some(&header) = prefix.get(pos) else {
+			return Lead::Short(pos + 1);
+		};
+		if header & 0x80 != 0 {
+			return Lead::Unreadable;
+		}
+		let kind = (header >> 3) & 0x0f;
+		// OBU_FRAME_HEADER, OBU_TILE_GROUP, OBU_FRAME, OBU_REDUNDANT_FRAME_HEADER, OBU_TILE_LIST.
+		if matches!(kind, 3 | 4 | 6 | 7 | 8) {
+			break;
+		}
+		read += 1;
+		if read > MAX_LEADING_OBUS {
+			return Lead::Unreadable;
+		}
+		let mut cursor = pos + 1 + usize::from(header & 0x04 != 0);
+		let end = match header & 0x02 != 0 {
+			// The LEB128 size: at most eight bytes, holding at most `u32::MAX` (AV1 spec 4.10.5).
+			true => {
+				let mut size = 0u64;
+				for shift in (0..56).step_by(7) {
+					if cursor >= len {
+						return Lead::Unreadable;
+					}
+					let Some(&byte) = prefix.get(cursor) else {
+						return Lead::Short(cursor + 1);
+					};
+					cursor += 1;
+					size |= u64::from(byte & 0x7f) << shift;
+					if byte & 0x80 == 0 {
+						break;
+					}
+					if shift == 49 {
+						return Lead::Unreadable;
+					}
+				}
+				match u32::try_from(size)
+					.ok()
+					.and_then(|size| cursor.checked_add(size as usize))
+				{
+					Some(end) => end,
+					None => return Lead::Unreadable,
+				}
+			}
+			// An OBU without a size runs to the end of the unit.
+			false => len,
+		};
+		if cursor > len || end > len {
+			return Lead::Unreadable;
+		}
+		match kind {
+			1 => seq = Some(pos..end),
+			2 if pos == 0 => at = end,
+			_ => {}
+		}
+		pos = end;
+	}
+	// What the answer points at has to have arrived.
+	let need = seq.as_ref().map_or(at, |seq| seq.end);
+	if prefix.len() < need {
+		return Lead::Short(need);
+	}
+	match seq {
+		Some(seq) => Lead::Carries(seq),
+		None => Lead::Lacks(at),
+	}
+}
+
 /// Find the last sequence-header OBU in a payload, if any: the one a decoder applies.
 ///
 /// A splitter that retained its init's header across a reset puts it ahead of the keyframe's own,
 /// so the first one can be stale.
-fn find_sequence_header(payload: &[u8]) -> Option<Bytes> {
+pub(crate) fn find_sequence_header(payload: &[u8]) -> Option<Bytes> {
 	let mut buf = Bytes::copy_from_slice(payload);
 	let mut obus = ObuIterator::new(&mut buf);
 	let mut last = None;

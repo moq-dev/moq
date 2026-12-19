@@ -25,7 +25,7 @@ Implementation and verification (update Rust and JS together):
 - **Tests:**
   - Ensure `js/net/src/lite/widened_max_age.test.ts` (`a widened reader gets what was skipped on moq-lite-07-wip`) asserts that the lite-07 widened reader receives exactly groups 2 to 5.
   - Ensure `rs/moq-net/tests/integration/widened_max_age.rs` drives recovery groups landing one at a time (plus out-of-order arrival, a wider reader joining an in-flight narrower recovery, and a history fill overlapping a live recovery) and asserts exact expected groups (2 to 5 for the 6.5 s reader).
-  - Run `/verify-subscribe` if drop/expiry accounting invariants change.
+  - Run the `moq-net` Rust checks in `accounting_model`, `relay_model`, `shed_model`, and `fold_model` if drop/expiry accounting invariants change.
 
 Public API: none. Wire: none.
 

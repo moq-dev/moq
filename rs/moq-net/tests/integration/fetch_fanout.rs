@@ -141,6 +141,10 @@ async fn a_group_fetched_as_written_is_asked_upstream_once() {
 		group.finish().unwrap();
 		let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
 		while group.read_frame().await.unwrap().is_some() {}
+		// A live SUBSCRIBE can carry the next group by UPDATE. Let the completed
+		// request retire so each round counts a distinct bounded stream.
+		drop(group);
+		upstream.server_transport.retired_bidis(kind, round + 1).await;
 		let asked = (upstream.server_transport.bidi_types().into_iter())
 			.filter(|found| *found == kind)
 			.count();
@@ -284,8 +288,57 @@ async fn an_idle_relay_copy_answers_a_fetch() {
 	let holding = kio::clock::sim::spawn(async move { held.fetch_group(9, None).await.map(|_| ()) });
 	drop(reader);
 	kio::clock::sleep(Duration::from_secs(1)).await;
+	let sent = fanned.upstream.client_transport.uni_writes(0).len();
 	fetch_whole(&fanned.viewers[1], 3, up).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	// Lite-07 sends each group on a stream of type 0: the copy's own served it.
+	assert_eq!(
+		fanned.upstream.client_transport.uni_writes(0).len(),
+		sent,
+		"{up}: asked upstream again"
+	);
 	holding.abort();
+}
+
+/// A relay fetch of history its copy holds counts in no demand, so it never widens the copy's
+/// upstream subscription, which feeds only later groups.
+#[kio::test]
+async fn a_fetch_of_history_the_relay_holds_asks_nothing_upstream() {
+	let up = "moq-lite-07";
+	let fanned = fanned(up, up, 4, 2).await;
+	fanned.upstream.server_transport.record_bidi_writes();
+	let mut reader = fanned.viewers[0]
+		.track("video")
+		.unwrap()
+		.subscribe(track::Subscription::default().with_ranges([support::keys(0..)]))
+		.await
+		.unwrap();
+	let mut got = std::collections::BTreeSet::new();
+	while got.len() < 4 {
+		let group = kio::clock::timeout(Duration::from_secs(5), reader.recv_group())
+			.await
+			.expect("groups 0 to 3 never arrived")
+			.unwrap()
+			.unwrap();
+		got.insert(group.start);
+	}
+	reader
+		.update(track::Subscription::default().with_ranges([support::keys(3..)]))
+		.unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let asked = fanned.upstream.server_transport.bidi_writes(2);
+	assert_eq!(asked.len(), 1, "the relay's one subscription");
+	let sent = fanned.upstream.client_transport.uni_writes(0).len();
+	fetch_whole(&fanned.viewers[1], 1, up).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	// Lite-07 asks with a SUBSCRIBE (2) and updates it on the same stream.
+	assert_eq!(fanned.upstream.server_transport.bidi_writes(2), asked, "asked upstream");
+	assert_eq!(
+		fanned.upstream.client_transport.uni_writes(0).len(),
+		sent,
+		"a group was sent again"
+	);
+	drop(reader);
 }
 
 /// A cold relay asks its upstream once for an older group a viewer fetches: the request the

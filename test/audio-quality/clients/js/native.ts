@@ -11,7 +11,8 @@
  *
  * Leaves the same pair the browser driver does: `<tag>.ndjson`, the player's own samples, and
  * `<tag>.page.json`, the environment, notes, and voids. The player's log is `player-<tag>.log`.
- * Exits nonzero when playback fails.
+ * `--record` also writes `<tag>.f32`, what the null sink's monitor heard (interleaved float32), and
+ * `<tag>.pcm.json`, its layout. Exits nonzero when playback fails.
  *
  * @module
  */
@@ -19,7 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { sleep } from "../../../interop/clients/js/harness.ts";
-import type { Environment, Sample, Void } from "./src/schema.ts";
+import type { Environment, PcmLayout, Sample, Void } from "./src/schema.ts";
 
 const { values } = parseArgs({
 	options: {
@@ -31,6 +32,7 @@ const { values } = parseArgs({
 		duration: { type: "string", default: "60" },
 		tag: { type: "string" },
 		out: { type: "string" },
+		record: { type: "boolean", default: false },
 	},
 });
 
@@ -51,6 +53,8 @@ if (!process.env.PULSE_SERVER) {
 const STARTUP_MS = 20_000;
 /** How long the player gets to write its last sample and exit after Ctrl-C. */
 const SHUTDOWN_MS = 10_000;
+/** The null sink's monitor, as `test/lib/pulse.py` names it, read at the rate the player opens it. */
+const MONITOR: PcmLayout = { rate: 48_000, channels: 2 };
 
 const samplesFile = join(out, `${tag}.ndjson`);
 const logFile = join(out, `player-${tag}.log`);
@@ -93,6 +97,22 @@ const args = [
 // The element takes "auto" or a duration, and so does the player.
 if (values.delay !== "auto") args.push("--delay", values.delay);
 console.log(`player: ${args.join(" ")}`);
+// What the device played, from before the player opens it, so its first callback is on the record.
+const monitor = values.record
+	? Bun.spawn(
+			[
+				"parec",
+				"--raw",
+				"--format=float32le",
+				`--rate=${MONITOR.rate}`,
+				`--channels=${MONITOR.channels}`,
+				"--latency-msec=20",
+				"--device=moq-null.monitor",
+			],
+			{ stdout: Bun.file(join(out, `${tag}.f32`)), stderr: Bun.file(join(out, `monitor-${tag}.log`)) },
+		)
+	: undefined;
+if (monitor) await Bun.write(join(out, `${tag}.pcm.json`), JSON.stringify(MONITOR));
 // The player logs to stderr and writes nothing to stdout.
 const player = Bun.spawn(args, {
 	stdout: "inherit",
@@ -125,6 +145,8 @@ try {
 } finally {
 	if (player.exitCode === null) player.kill("SIGKILL");
 	await player.exited;
+	monitor?.kill("SIGTERM");
+	await monitor?.exited;
 }
 
 const text = log();

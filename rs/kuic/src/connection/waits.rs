@@ -88,6 +88,7 @@ pub(crate) struct Waits {
 	datagram: WaiterList,
 	/// For the peer to turn stale or live again under a keep-alive
 	stale: WaiterList,
+	pub(super) observed_address: WaiterList,
 	/// For something to transmit: the driver, woken by whatever the application queues
 	transmit: WaiterList,
 	handshake_data: Latch,
@@ -207,6 +208,15 @@ impl Waits {
 		self.transmit.wake();
 	}
 
+	/// Drivers unable to poll transmit under socket backpressure still wait for close.
+	pub(crate) fn wake_timer(&mut self) {
+		if self.transmit.is_empty() {
+			self.wake_closed();
+		} else {
+			self.wake_transmit();
+		}
+	}
+
 	/// The handshake's negotiated parameters became available
 	pub(crate) fn handshake_data(&mut self) {
 		self.handshake_data.set();
@@ -290,6 +300,7 @@ impl Waits {
 		}
 		self.ended.wake();
 		self.datagram.wake();
+		self.observed_address.wake();
 		self.stale.wake();
 		// A close still owes the peer its CONNECTION_CLOSE.
 		self.transmit.wake();

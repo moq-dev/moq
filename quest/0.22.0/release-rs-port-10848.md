@@ -20,10 +20,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Sync standalone Cargo.lock files in Release RS](/quest/0.22.0/release-rs-standalone-locks.md) - sibling `0.22.x` Release RS tooling fix
-
 ## Closes
 
 - [#11147](https://github.com/moq-dev/moq/issues/11147)

@@ -123,9 +123,8 @@ pub struct Stats {
 
 	/// Total bytes sent over the connection, including retransmissions and overhead.
 	///
-	/// A transport that exposes a wire but has no byte count of its own, such as a WebSocket
-	/// where the platform cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
-	/// samples sees no bytes moved, which grades the same as an absent counter.
+	/// Both byte totals are `None` when the transport cannot measure them, even if it
+	/// reports credit stalls. A measured idle connection can report `Some(0)`.
 	///
 	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
 	/// diffs samples detects the reset only when the new count is lower, so one interval can
@@ -243,6 +242,8 @@ impl From<&Stats> for Estimate {
 /// the stats sample) is relayed through the driver.
 #[derive(Clone)]
 pub struct Session {
+	#[cfg(feature = "_relay")]
+	observation: Option<Arc<crate::stats::Observation>>,
 	/// Handle side to driver: `Some` once [`abort`](Self::abort) or
 	/// [`close`](Self::close) ran; the channel closing (the last handle
 	/// dropping) is the implicit Cancel, unless a drain was already requested.
@@ -414,6 +415,55 @@ impl Session {
 		self.viewers.with_estimate(self.recv_bandwidth.clone())
 	}
 
+	/// Notify the relay when the scope issued to this peer changes.
+	#[cfg(feature = "_relay")]
+	pub fn observe(&self, id: u64, changes: crate::stats::Changes) {
+		if let Some(observation) = &self.observation {
+			let _ = observation.id.set(id);
+		}
+		self.link.observe(changes);
+	}
+
+	/// Absolute paths with accepted egress subscriptions on this connection.
+	#[cfg(feature = "_relay")]
+	pub fn subscriptions(&self) -> Vec<crate::Path> {
+		self.observation
+			.as_ref()
+			.map(|observation| observation.subscriptions())
+			.unwrap_or_default()
+	}
+
+	/// Current session-wide grant, or `None` when only the origins enforce the admission.
+	#[cfg(feature = "_relay")]
+	pub fn scope(&self) -> Option<auth::Grant> {
+		self.link.scope()
+	}
+
+	/// Ask the driver for one new sample without retaining a session handle.
+	#[cfg(feature = "_relay")]
+	pub fn sample(&self) -> impl Future<Output = Option<Stats>> + Send + 'static + use<> {
+		let stats = self.stats.clone();
+		let closed = self.closed.clone();
+		let unrouted = self.datagrams_unrouted.clone();
+		let before = self.stats().at;
+		kio::wait(move |waiter| {
+			if poll_ended(&closed, waiter, |_| ()).is_ready() {
+				return Poll::Ready(None);
+			}
+			let state = ready!(stats.poll(waiter, |state| {
+				if state.sample.at != before || !state.demanded {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			}));
+			Poll::Ready(Some(Stats {
+				datagrams_unrouted: unrouted.as_ref().map(|count| count.load(Ordering::Relaxed)),
+				..state.sample
+			}))
+		})
+	}
+
 	/// Returns a snapshot of the current connection statistics.
 	///
 	/// Cheap and non-blocking: this reads the latest sample the session's
@@ -457,8 +507,8 @@ impl Session {
 	/// transport acknowledged them, then closes the transport. Lite-05 and newer also wait for the subscriber to receive a subscription's tail.
 	/// Older Lite versions and IETF wait only for transport ACKs. Returns
 	/// [`Error::Timeout`] if that takes longer than one second, closing anyway, or
-	/// the session's terminal error if it ended some other way first. A track that
-	/// is still live never finishes, so finish or abort tracks before closing.
+	/// the session's terminal error if it ended some other way first. Before closing,
+	/// finish each live track or drop all its producer handles.
 	///
 	/// Both protocols withdraw this session's announcements and wait for their
 	/// delivery.
@@ -604,9 +654,8 @@ impl Session {
 	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. This skips
 	/// discovery only: the peer still authorizes each request, and track listings fail with
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) on moq-lite-06 and
-	/// older. On moq-lite-07, the peer needs publish rights for the path. An attached
-	/// subscribe origin limits those rights to its scope. Attaching only a publish origin
-	/// grants none.
+	/// older. On moq-lite-07, the peer needs publish rights for the path. The default
+	/// grant covers the subscribe origin's scope, or all paths without a subscribe origin.
 	///
 	/// Use a path that stays bound to the same publisher identity for the duration of the
 	/// read. Direct requests name only the path, including when filling a gap in the cache.
@@ -807,6 +856,8 @@ impl Session {
 		};
 
 		let session = Self {
+			#[cfg(feature = "_relay")]
+			observation: context.observation.clone(),
 			close,
 			closed: closed_consumer,
 			stats,
@@ -993,13 +1044,18 @@ impl Supervisor {
 			Poll::Ready(err) => match err.close_kind() {
 				// The transport only knows this side closed it, so the reason is ours.
 				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
-				_ => return Poll::Ready(self.version.transport_error(err)),
+				_ => {
+					return Poll::Ready(self.version.transport_error_with(err, |err| {
+						if self.version.is_lite() && !self.session.closing().is_local() {
+							tracing::warn!(%err, "session transport error");
+						}
+					}));
+				}
 			},
-			// A peer that is gone never lets some transports confirm a close, such as a
-			// WebTransport close waiting for its capsule's acknowledgement until the idle
-			// timeout. So a close this side sent, by a handle or the protocol, ends the
-			// session after three round trips and at least [`CLOSE_GRACE`], the time a live
-			// peer takes; the transport goes on delivering it on its own.
+			// A peer that is gone may never let a transport confirm a close, so a close this
+			// side sent, by a handle or the protocol, ends the session after three round trips
+			// and at least [`CLOSE_GRACE`], the time a live peer takes, however long the
+			// transport takes; the transport goes on delivering it on its own.
 			Poll::Pending => {
 				if self.unconfirmed.is_none() && self.session.closing().is_sent() {
 					let rtt = self.session.metrics().rtt().unwrap_or_default();
@@ -1318,11 +1374,12 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::I
 	// Metrics first: a transport that polls its byte counts refreshes its wire while reading them.
 	let metrics = session.metrics();
 	let wire = session.wire();
+	let bytes = wire.as_ref().filter(|wire| wire.counts_bytes());
 	Stats {
 		rtt: metrics.rtt(),
 		estimated_send_rate: metrics.estimated_send_rate(),
-		bytes_sent: wire.as_ref().map(crate::transport::Wire::sent_bytes),
-		bytes_received: wire.as_ref().map(crate::transport::Wire::received_bytes),
+		bytes_sent: bytes.map(crate::transport::Wire::sent_bytes),
+		bytes_received: bytes.map(crate::transport::Wire::received_bytes),
 		bytes_lost: metrics.bytes_lost(),
 		packets_sent: metrics.packets_sent(),
 		packets_received: metrics.packets_received(),
@@ -1356,7 +1413,10 @@ struct WithdrawalState {
 
 impl Withdrawal {
 	pub(crate) fn begin(&self) {
-		self.0.lock().closing = true;
+		let mut state = self.0.lock();
+		if !state.closing {
+			state.closing = true;
+		}
 	}
 
 	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -1421,13 +1481,15 @@ impl Drop for Working {
 ///
 /// Each request holds a stream of its own, so the transport's stream credit bounds those.
 /// A peer that announces past `announces` or `announce_bytes` loses the session, closed with
-/// `TOO_MANY_REQUESTS`. The stats sessions rows report announcement and subscription peaks.
+/// `TOO_MANY_REQUESTS`; a listing past `tracks` fails alone. The stats sessions rows report
+/// announcement and subscription peaks.
 ///
 /// ```
 /// let mut limits = moq_net::session::Limits::default();
 /// limits.announces = 1_000;
+/// limits.tracks = 10_000;
 /// limits.announce_bytes = 256 << 10;
-/// limits.live_edges = Some(256 << 20);
+/// limits.live_edges = Some(64 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1435,6 +1497,10 @@ impl Drop for Working {
 pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
 	pub announces: usize,
+
+	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every
+	/// broadcast listed.
+	pub tracks: usize,
 
 	/// Bytes of path the claims a moq-lite-07 peer has announced to us may name in all.
 	///
@@ -1450,7 +1516,8 @@ pub struct Limits {
 	/// session sheds its own live edges in delivery's priority order, the lowest-priority
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
-	/// written keeps its newest frame. `None` leaves them unbounded.
+	/// written keeps its newest frame. Defaults to 256 MiB; `None` leaves them unbounded, as
+	/// a relay does for its trusted peers.
 	///
 	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
 	/// too, and a session past this first gives up its floors' protection, evicting nothing,
@@ -1459,13 +1526,15 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-	/// Generous enough for a relay mesh carrying a large origin; lower it for untrusted peers.
+	/// Generous enough for a relay mesh carrying a large origin, apart from `live_edges`, which
+	/// a relay lifts for its trusted peers; lower them for untrusted peers.
 	fn default() -> Self {
 		Self {
 			announces: 100_000,
+			tracks: 100_000,
 			// An average path of about 160 bytes at the full count.
 			announce_bytes: 16 << 20,
-			live_edges: None,
+			live_edges: Some(256 << 20),
 		}
 	}
 }
@@ -1512,21 +1581,13 @@ impl Slots {
 	/// they would run past the cap.
 	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
-		let mut live = self.live.load(Ordering::Acquire);
-		let held = loop {
-			let held = live
-				.checked_add(count)
-				.filter(|held| *held <= self.max)
-				.ok_or(Error::TooManyRequests)?;
-			match self
-				.live
-				.compare_exchange_weak(live, held, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => break held,
-				Err(actual) => live = actual,
-			}
-		};
-		Ok(self.held(held, count))
+		let live = self
+			.live
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+				live.checked_add(count).filter(|held| *held <= self.max)
+			})
+			.map_err(|_| Error::TooManyRequests)?;
+		Ok(self.held(live + count, count))
 	}
 
 	/// Count one entry the transport already bounds until the returned guard drops, past the

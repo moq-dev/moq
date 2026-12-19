@@ -18,17 +18,19 @@ import {
 import type { Cost } from "../hop.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
+import { lines } from "../open.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { webTransportDialed } from "./browser.ts";
+import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import {
 	type Carried,
 	checkCost,
 	connectTimeout,
+	DEFAULT_TIMEOUT,
 	handsOff,
 	link,
 	pinned,
@@ -42,19 +44,14 @@ import { credential, fallback, hold, type Presentation } from "./tokens.ts";
 import { protocolOf, transportOf } from "./transport.ts";
 
 // Default head start for WebTransport before attempting the WebSocket fallback.
-const DEFAULT_WEBSOCKET_DELAY = Duration.millis(500);
+const DEFAULT_WEBSOCKET_DELAY = Duration.millis(200);
 
-// How long the first WebTransport dial may stay unopened before a second one dials alongside
-// it. The same moment as the WebSocket's default head start, so a fresh WebTransport flow
-// races the fallback rather than losing to it, which would leave the session on WebSocket for
-// good. A healthy open is about two round trips, so this spares round trips up to about
-// 250 ms, and it is inside the 2 s ceiling RFC 8305 recommends for staggered attempts.
-const WEBTRANSPORT_HEDGE = DEFAULT_WEBSOCKET_DELAY;
+// Allow two 250 ms round trips before spending another WebTransport handshake.
+const WEBTRANSPORT_HEDGE = Duration.millis(500);
 
-// How long a WebSocket dial may stay unopened before it is closed and dialed again. Generous,
-// since script cannot tell a silent connect from a slow one; Firefox and socket.io give a
-// WebSocket 20 s to open.
-const WEBSOCKET_REDIAL = Duration.millis(10_000);
+// Retry a silent socket early, doubling the allowance for slow working paths.
+const WEBSOCKET_REDIAL = Duration.secs(2);
+const WEBSOCKET_PREFERENCE = Duration.secs(300);
 
 // MoQ holds a stream open per subscription and per live group, far past qmux's default of
 // 100 each way, where the peer's opens are refused or wait on credit forever. Matches
@@ -78,9 +75,9 @@ export interface WebSocketProps {
 	url?: URL;
 
 	/**
-	 * The delay in milliseconds before attempting the WebSocket fallback (default: 500).
+	 * The delay in milliseconds before attempting the WebSocket fallback (default: 200).
 	 * It is 0 while WebSocket holds the last win against the host and port the fallback dials,
-	 * until WebTransport wins a race there again.
+	 * for five minutes or until WebTransport wins there again.
 	 */
 	delay?: Duration;
 
@@ -148,8 +145,8 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 	serverCertificate?: string | BufferSource;
 }
 
-// Work-in-progress lite-08 and the partial draft-23 port are offered only when named.
-const OPT_IN = new Set(["moq-lite-08-wip", "moq-transport-23"]);
+// The partial draft-23 port is offered only when named.
+const OPT_IN = new Set(["moq-transport-23"]);
 const DEFAULT_VERSIONS = Object.keys(VERSIONS).filter((name) => !OPT_IN.has(name));
 
 /** What one version list offers: the ALPNs in preference order, and the versions offered in SETUP. */
@@ -253,7 +250,7 @@ export interface ConnectProps {
 	 * nothing.
 	 *
 	 * What the peer announces under the prefixes the origin's readers watch
-	 * (`announced(scope)`, `request(path)`, or `follow(path)`) appears in its table for
+	 * (`announced(scope)`, `routes(scope)`, `request(path)`, or `follow(path)`) appears in its table for
 	 * the session's lifetime, consumable by path; nothing is asked until something watches,
 	 * and the entries retract when the session dies. Pass the producer behind
 	 * `publish` to route both directions through one origin: a locally
@@ -328,9 +325,8 @@ export interface ConnectProps {
 
 	/**
 	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
-	 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still
-	 * want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
+	 * `moq-lite-07`. Defaults to every supported version except the partial `moq-transport-23`;
+	 * list every fallback you still want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
 	 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
 	 */
 	versions?: readonly string[];
@@ -372,15 +368,14 @@ export interface ConnectProps {
 /** The options of a {@link connect} that dials. */
 type DialProps = Omit<ConnectProps, "transport">;
 
-/**
- * Servers (host and port) the WebSocket fallback dials where WebSocket won the last race, so the
- * next dial there skips QUIC's head start. Both transports still race. The entry is provisional:
- * a WebTransport win or {@link reachable} probe deletes it, since UDP gets through again, and so
- * does the end of the MoQ session the winning WebSocket carried, so a redial after an outage gives WebTransport
- * its head start. Keyed like moq-tokio's: whether UDP reaches a server does not depend on the
- * path or query, which may hold a rotating credential.
- */
-const websocketWon = new Set<string>();
+// A recent WebSocket win skips the head start across reconnects, even with a rotated
+// credential. Both transports still race. A successful QUIC dial or probe clears it.
+const websocketWon = new Map<string, () => void>();
+
+function forgetWebSocket(server: string) {
+	websocketWon.get(server)?.();
+	websocketWon.delete(server);
+}
 
 /** The {@link websocketWon} key for the URL the WebSocket fallback dials. */
 function websocketKey(url: URL): string {
@@ -449,7 +444,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			const [connection, dial] = connected;
 			if (props.consume) forwardAnnounced(connection, props.consume);
 			// Before the caller sees the session, so its first requests wait on these answers.
-			hold(connection, dial, tokens);
+			hold(connection, dial, tokens, signed);
 			return connection;
 		}
 
@@ -509,7 +504,7 @@ export async function reachable(
 			quic.close();
 			return undefined;
 		}
-		websocketWon.delete(websocketKey(props.websocket?.url ?? dialUrl));
+		forgetWebSocket(websocketKey(props.websocket?.url ?? dialUrl));
 		return new Reached(quic, tokens);
 	} catch {
 		return undefined;
@@ -566,10 +561,16 @@ async function connectInner(
 	const raced = webTransportDialed(props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
-		if (raced) websocketWon.add(server);
+		if (raced) {
+			forgetWebSocket(server);
+			websocketWon.set(
+				server,
+				after(WEBSOCKET_PREFERENCE, () => websocketWon.delete(server), { ref: false }),
+			);
+		}
 	} else {
 		console.debug(show(parse(url)), "connected via WebTransport");
-		websocketWon.delete(server);
+		forgetWebSocket(server);
 	}
 
 	const protocol = protocolOf(session as WebTransport);
@@ -582,10 +583,6 @@ async function connectInner(
 	const connection = await connectTransport(url, session as WebTransport, wiring(won), offered.setup).catch(
 		refusing(won),
 	);
-	if (websocket && raced) {
-		const forget = () => websocketWon.delete(server);
-		void connection.closed.then(forget, forget);
-	}
 	return [connection, won];
 }
 
@@ -618,7 +615,7 @@ async function dialRace(
 	const cancel = Promise.race([raced, abort]);
 
 	const webtransport = webTransportDialed(props.webtransport)
-		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport)
+		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport, props.signal)
 		: undefined;
 
 	// Give QUIC a head start to connect before trying WebSocket, unless WebSocket won the last race
@@ -699,13 +696,17 @@ async function connectTransport(
 		throw cause ?? new Error("session closed during SETUP");
 	});
 
+	const opening = lines(session);
+	const initial = inspect(session);
+	opening.initial = initial;
 	try {
-		// Liveness waits on a qmux session's parameters, which also settle its protocol.
-		const ready = Promise.all([Liveness.watch(session), inspect(session)]);
-		return await Promise.race([
-			terminal,
-			ready.then(([liveness]) => negotiate(url, session, { ...wiring, liveness }, setup)),
-		]);
+		// QMux parameters settle the protocol. Open SETUP while the browser samples stats,
+		// but finish stub detection before exposing the connection to bandwidth estimation.
+		const negotiated = Liveness.watch(session).then((liveness) =>
+			negotiate(url, session, { ...wiring, liveness }, setup),
+		);
+		const [connection] = await Promise.race([terminal, Promise.all([negotiated, initial])]);
+		return connection;
 	} catch (failure) {
 		// We refused the peer's SETUP and already closed with the code that says why.
 		if (failure instanceof ProtocolViolation) throw failure;
@@ -724,6 +725,8 @@ async function connectTransport(
 
 		session.close();
 		throw cause;
+	} finally {
+		opening.initial = undefined;
 	}
 }
 
@@ -814,13 +817,17 @@ function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], win
  * its own, only by the attempt's `timeout`: the browser's handshake timer
  * tells a silent dial from a slow one, which script cannot, and every dial the browser fails
  * or abandons counts against its WebTransport throttle. A first dial that fails outright is
- * not hedged; that is left to the caller's retry.
+ * not hedged; that is left to the caller's retry. While the page is hidden or
+ * `navigator.onLine` is `false`, the hedge waits until the page is visible and online (unless
+ * the first dial settles or is cancelled first) so background/offline outages do not double
+ * failed handshakes against that throttle.
  */
 async function hedgeWebTransport(
 	url: URL,
 	cancel: Promise<void>,
 	alpns: string[],
 	options?: WebTransportProps,
+	signal?: AbortSignal,
 ): Promise<WebTransport | undefined> {
 	// Resolve pins (and fetch an http:// fingerprint) once, before the hedge delay starts, so a slow
 	// fingerprint fetch can't start a second dial and both dials share the one fetch.
@@ -834,7 +841,7 @@ async function hedgeWebTransport(
 		() => false,
 		(err: unknown) => err instanceof Elapsed,
 	);
-	if (!hedge) return first;
+	if (!hedge || !(await waitForHedgeWindow(first, cancel)) || signal?.aborted) return first;
 	console.debug(show(parse(url)), `WebTransport not open after ${WEBTRANSPORT_HEDGE}; dialing a second`);
 
 	const dials = [first, dialWebTransport(target, cancel)];
@@ -846,6 +853,43 @@ async function hedgeWebTransport(
 		// Both failed. Report the first dial's reason, as when there is no hedge, so `no transport
 		// connected` keeps one reason per transport; a browser words every handshake failure alike.
 		throw (err as AggregateError).errors[0];
+	}
+}
+
+/**
+ * Wait until hedging is allowed (visible and not offline), or until `first` settles or `cancel`
+ * fires first. Cleans up browser event listeners before returning.
+ */
+async function waitForHedgeWindow(first: Promise<WebTransport | undefined>, cancel: Promise<void>): Promise<boolean> {
+	if (!hiddenOrOffline()) return true;
+	const doc = globalThis.document;
+	const win = globalThis.window;
+	const listenDoc = typeof doc?.addEventListener === "function";
+	const listenWin = typeof win?.addEventListener === "function";
+	if (!listenDoc && !listenWin) return false;
+
+	const listening = new AbortController();
+	try {
+		return await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const finish = (value: boolean) => {
+				if (settled) return;
+				settled = true;
+				resolve(value);
+			};
+			const onEvent = () => {
+				if (!hiddenOrOffline()) finish(true);
+			};
+			if (listenDoc) doc.addEventListener("visibilitychange", onEvent, { signal: listening.signal });
+			if (listenWin) win.addEventListener("online", onEvent, { signal: listening.signal });
+			void first.then(
+				() => finish(false),
+				() => finish(false),
+			);
+			void cancel.then(() => finish(false));
+		});
+	} finally {
+		listening.abort();
 	}
 }
 
@@ -999,16 +1043,12 @@ async function connectWebSocket(
 	cancel: Promise<void>,
 	options: QmuxOptions,
 ): Promise<Qmux | undefined> {
-	const active = await race([cancel, sleep(delay).then(() => true)]);
-	if (!active) return undefined;
+	// Fetch and evaluate the fallback chunk during QUIC's head start.
+	const ready = await race([cancel, Promise.all([import("@moq/qmux"), sleep(delay)])]);
+	if (!ready) return undefined;
+	const [{ Session }] = ready;
 
-	// qmux loads only once the fallback dials, so a session WebTransport wins within its head
-	// start never downloads it.
-	const qmux = await race([cancel, import("@moq/qmux")]);
-	if (!qmux) return undefined;
-	const { Session } = qmux;
-
-	for (let wait = WEBSOCKET_REDIAL; ; wait = wait.mul(2)) {
+	for (let wait = WEBSOCKET_REDIAL; ; wait = wait.mul(2).min(DEFAULT_TIMEOUT)) {
 		const quic = new Session(url, options);
 
 		// Wait for the WebSocket to connect, for the cancel promise to resolve, or for the

@@ -279,12 +279,6 @@ impl<'a> Decoder<'a> {
 			Err(_) => Err(String::from_utf8(bytes.to_vec()).unwrap_err().into()),
 		}
 	}
-
-	/// Read a varint length, then that many bytes of UTF-8.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn string(&mut self) -> Result<String, DecodeError> {
-		Ok(self.str()?.to_owned())
-	}
 }
 
 /// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.

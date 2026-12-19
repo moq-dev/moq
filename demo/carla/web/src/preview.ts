@@ -8,7 +8,7 @@ export function populatePreview(add: (path: Moq.Path.Valid) => Truck) {
 	const cleanup: (() => void)[] = [];
 	for (const [index, pose] of [
 		{ x: 30, y: 20, yaw: 0, speed: 5.4 },
-		{ x: 35, y: 22, yaw: 10, speed: 3.8 },
+		{ x: 95, y: -60, yaw: 10, speed: 3.8 },
 		{ x: -40, y: 90, yaw: 90, speed: 0 },
 	].entries()) {
 		const truck = add(Moq.Path.from(`carla/truck${index + 1}/front.hang`));
@@ -26,7 +26,14 @@ export function populatePreview(add: (path: Moq.Path.Valid) => Truck) {
 					brake: index === 2 ? 1 : 0,
 					gear: "forward",
 				},
-				autonomy: "autonomous",
+				autonomy: index === 0 ? "manual" : "autonomous",
+				drivers:
+					index === 0
+						? {
+								alex: { steering: -0.42, throttle: 0.78, brake: 0, gear: "forward", sequence: 16 },
+								jo: { steering: 0.65, throttle: 0, brake: 0.4, gear: "reverse", sequence: 8 },
+							}
+						: {},
 				estopped: false,
 				map: "Town10HD_Opt",
 				pose,

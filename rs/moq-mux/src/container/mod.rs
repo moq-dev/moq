@@ -17,9 +17,12 @@ mod consumer;
 mod declared;
 pub use declared::ReorderError;
 mod decode;
+#[cfg(test)]
+mod end_test;
 mod group;
 mod input;
 mod join;
+mod lang;
 mod producer;
 mod source;
 #[cfg(test)]
@@ -63,7 +66,7 @@ const _: () = {
 pub enum Kind {
 	/// Audio packets carry codec-defined durations.
 	Audio,
-	/// Video frames can need a duration marker at group end.
+	/// The group's end can time its last video frame.
 	Video,
 	/// Opaque data has no sample-duration semantics.
 	Data,
@@ -139,7 +142,7 @@ pub struct Frame {
 	/// Sample duration in the frame's own scale, when the container reports it.
 	///
 	/// CMAF carries a per-sample duration (trun sample-duration). Legacy and LOC
-	/// can fill it from a duration marker that has already landed when a
+	/// can fill it from a group end or legacy marker that has already landed when a
 	/// [`GroupConsumer`] reads the frame, as in a fetched group. Streaming
 	/// muxers receive the later endpoint separately, so media stays immediately available.
 	/// The [`Consumer`] adds it to `timestamp` to learn how far a group has
@@ -237,25 +240,65 @@ pub(crate) fn decode_time(
 		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 }
 
+/// Whether `left` is before `right` at full precision, a tie across scales included as not
+/// before; false when either is unscaled.
+fn timestamp_before(left: moq_net::Timestamp, right: moq_net::Timestamp) -> bool {
+	match (left.scale(), right.scale()) {
+		(Some(lhs), Some(rhs)) => {
+			(left.value() as u128) * (rhs.as_u64() as u128) < (right.value() as u128) * (lhs.as_u64() as u128)
+		}
+		_ => false,
+	}
+}
+
+/// A group's highest presentation timestamp. On a decode-order track with composition
+/// offsets the transport end is a decode time, so it cannot time a picture.
+#[derive(Default)]
+struct Presentation {
+	highest: Option<moq_net::Timestamp>,
+	shifted: bool,
+}
+
+impl Presentation {
+	fn observe(&mut self, format: &impl Container, frame: &Frame) {
+		self.shifted |= format.decode_order() && frame.decode.is_some();
+		// Keep the last picture on a tie, even when LOC encoded the same instant at two scales.
+		if self.highest.is_none_or(|at| !timestamp_before(frame.timestamp, at)) {
+			self.highest = Some(frame.timestamp);
+		}
+	}
+
+	fn end(&self, group: &moq_net::group::Consumer) -> Option<moq_net::Timestamp> {
+		if self.shifted { None } else { group_end(group) }
+	}
+}
+
+/// A whole group's exclusive end in its own timescale.
+fn group_end(group: &moq_net::group::Consumer) -> Option<moq_net::Timestamp> {
+	let end = group.end()?;
+	// A range can return EOF before the picture this end belongs to.
+	if group.index() < group.frame_count() as u64 {
+		return None;
+	}
+	moq_net::Timestamp::new(end, group.timescale()?).ok()
+}
+
 /// Stamp `frame` with the duration that ends at `bound`, unless it already has one.
 pub(crate) fn close_duration(frame: &mut Frame, bound: moq_net::Timestamp) {
 	if frame.duration.is_some() {
 		return;
 	}
-	let (Ok(bound), Ok(timestamp)) = (bound.as_micros(), frame.timestamp.as_micros()) else {
+	let (Some(end), Some(start)) = (bound.scale(), frame.timestamp.scale()) else {
 		return;
 	};
-	let Some(delta) = bound.checked_sub(timestamp) else {
-		return;
-	};
-	if delta == 0 {
-		return;
-	}
-	let Ok(delta) = u64::try_from(delta) else {
-		return;
-	};
-	if let Ok(duration) = moq_net::Timestamp::from_micros(delta) {
-		frame.duration = Some(duration);
+	// Subtract before rounding, then express the gap in the finer of the two scales.
+	let until = u128::from(bound.value()) * u128::from(start.as_u64());
+	let from = u128::from(frame.timestamp.value()) * u128::from(end.as_u64());
+	let ticks = until.saturating_sub(from) / u128::from(start.min(end).as_u64());
+	if ticks > 0
+		&& let Ok(value) = u64::try_from(ticks)
+	{
+		frame.duration = moq_net::Timestamp::new(value, start.max(end)).ok();
 	}
 }
 

@@ -423,6 +423,7 @@ describe("Session integration (scripted peer)", () => {
 	for (const [kind, params] of [
 		["stream", { initialMaxStreamDataUni: 0n }],
 		["connection", { initialMaxData: 0n }],
+		["both", { initialMaxData: 0n, initialMaxStreamDataUni: 0n }],
 	] as const) {
 		test(`aborting a write parked on ${kind} credit sends RESET_STREAM at once`, async () => {
 			const { session, peer } = connect();
@@ -433,6 +434,7 @@ describe("Session integration (scripted peer)", () => {
 			const write = settleTo(writer.write(new Uint8Array(10)));
 			await settle();
 
+			expect((await session.getStats()).creditStalls).toBe(kind === "stream" ? 0 : 1);
 			const reason = new StreamError(7, "RESET_STREAM");
 			await writer.abort(reason);
 			expect(await write).toBe(reason);
@@ -445,6 +447,57 @@ describe("Session integration (scripted peer)", () => {
 			session.close();
 		});
 	}
+
+	test("MAX_DATA stalls span overlapping writers and end at grant, last abort or close", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const { session, peer } = connect();
+		try {
+			peer.send({ type: "transport_parameters", params: peerParams({ initialMaxData: 0n }) });
+			await session.ready;
+			peer.send({ type: "data_blocked", limit: 0n });
+			await settle();
+			expect((await session.getStats()).creditStalls).toBe(0);
+
+			const a = (await session.createUnidirectionalStream()).getWriter();
+			const b = (await session.createUnidirectionalStream()).getWriter();
+			const first = settleTo(a.write(new Uint8Array(1)));
+			const second = b.write(new Uint8Array(1));
+			await settle();
+			await clock.advance(Duration.millis(5));
+			await a.abort(new Error("cancel"));
+			expect(await first).toBeInstanceOf(Error);
+			peer.send({ type: "max_data", max: 0n });
+			await settle();
+			await clock.advance(Duration.millis(2));
+			expect(await session.getStats()).toMatchObject({ creditStalls: 1, creditStalled: Duration.millis(7) });
+
+			peer.send({ type: "max_data", max: 1n });
+			await second;
+			await clock.advance(Duration.millis(10));
+			expect((await session.getStats()).creditStalled).toEqual(Duration.millis(7));
+
+			const third = settleTo(b.write(new Uint8Array(1)));
+			await settle();
+			await clock.advance(Duration.millis(3));
+			await b.abort(new Error("cancel"));
+			expect(await third).toBeInstanceOf(Error);
+			await clock.advance(Duration.millis(10));
+			expect(await session.getStats()).toMatchObject({ creditStalls: 2, creditStalled: Duration.millis(10) });
+
+			const c = (await session.createUnidirectionalStream()).getWriter();
+			const last = settleTo(c.write(new Uint8Array(1)));
+			await settle();
+			await clock.advance(Duration.millis(4));
+			session.close();
+			expect(await last).toBeInstanceOf(Error);
+			await clock.advance(Duration.millis(10));
+			expect(await session.getStats()).toMatchObject({ creditStalls: 3, creditStalled: Duration.millis(14) });
+		} finally {
+			session.close();
+			installed.close();
+		}
+	});
 
 	test("a send stream's bytes count as acknowledged once they reach the socket", async () => {
 		const { session, peer } = connect();
@@ -461,6 +514,7 @@ describe("Session integration (scripted peer)", () => {
 		await settle();
 		const write = writer.write(new Uint8Array(10));
 		await settle();
+		expect((await session.getStats()).creditStalls).toBe(0);
 		expect(await stream.getStats()).toEqual({ bytesWritten: 10, bytesSent: 0, bytesAcknowledged: 0 });
 
 		peer.unblockWrites();

@@ -23,6 +23,45 @@ use futures::{
 	stream::{FuturesUnordered, StreamExt},
 };
 
+fn accept_quic(
+	conn: crate::quic::driver::endpoint::Incoming,
+	server: moq_net::Server,
+	local: Option<net::SocketAddr>,
+	alpns: Vec<&'static str>,
+	tls: crate::tls::Serve,
+	deadline: Option<kio::clock::Instant>,
+	active: Admitted,
+) -> BoxFuture<'static, Option<crate::Result<Request>>> {
+	Box::pin(crate::panic::isolate(
+		async move {
+			let Accepted {
+				session,
+				url,
+				identity,
+				authority,
+				mut link,
+			} = within(deadline, crate::quic::accept(conn, alpns, tls)).await?;
+			link.local = local;
+			let under = Under::Quic(session.connection().clone());
+			let transport = match url {
+				Some(_) => Transport::WebTransport,
+				None => Transport::Quic,
+			};
+			let incoming = Incoming {
+				transport,
+				url,
+				link,
+				authority,
+				identity,
+				deadline,
+				active,
+			};
+			Request::accept(&server, session, under, incoming).await
+		}
+		.boxed(),
+	))
+}
+
 impl crate::listen::Config {
 	/// Build the [`Server`] this config describes, binding its listeners.
 	pub fn init(self, quic: crate::quic::Config) -> crate::Result<Server> {
@@ -191,7 +230,8 @@ pub struct Config {
 	pub stats: moq_net::stats::Session,
 
 	/// What the QUIC socket diverts from the shared port and drops; keep a clone to
-	/// take its [`webrtc`](crate::quic::demux::Demux::webrtc) feed or read its counters.
+	/// take its [`webrtc`](crate::quic::demux::Demux::webrtc) feed, its
+	/// [`srt`](crate::quic::demux::Demux::srt) feed once the port is bound, or read its counters.
 	pub demux: crate::quic::demux::Demux,
 
 	/// Stream listeners the caller already holds, served in place of binding the
@@ -257,8 +297,8 @@ impl Config {
 
 /// Server for accepting MoQ connections.
 ///
-/// Accepts QUIC (and optionally WebSocket), plus plaintext qmux over TCP
-/// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
+/// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
+/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -268,6 +308,8 @@ pub struct Server {
 	/// Each is boxed before `isolate` wraps it, so a debug build never holds a
 	/// handshake's large state twice on the accept loop's stack.
 	accept: FuturesUnordered<BoxFuture<'static, Option<crate::Result<Request>>>>,
+	/// QUIC TLS and SETUP can run on separate workers. Dropping the listener cancels them.
+	handshakes: tokio::task::JoinSet<Option<crate::Result<Request>>>,
 	streams: StreamListeners,
 	/// The `tls://` config another listener can serve, when a listen identity is loaded.
 	tls_stream: Option<TcpTls>,
@@ -334,10 +376,10 @@ impl Server {
 
 		// The QUIC backend and a `tls://` listener verify client certificates; the
 		// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
-		// server with neither would ignore the CA. A caller opening
+		// server with neither would ignore client authentication. A caller opening
 		// only the streams owns QUIC elsewhere.
 		let tcp_tls = build_streams && config.tcp.bind.is_some() && config.tcp.tls == Some(true);
-		let client_auth = !config.tls.root.is_empty();
+		let client_auth = !config.tls.root.is_empty() || config.tls.any_client_cert;
 		if parts.quic() && !build_quic && !tcp_tls && client_auth {
 			return Err(Error::MtlsUnsupported);
 		}
@@ -433,6 +475,7 @@ impl Server {
 		Ok(Server {
 			admission,
 			accept: Default::default(),
+			handshakes: Default::default(),
 			moq,
 			versions,
 			streams,
@@ -466,13 +509,15 @@ impl Server {
 	/// self-signed server. The handle tracks cert hot reloads, so hold it rather
 	/// than the values it returns.
 	///
-	/// Empty when no TLS-bearing backend is configured (e.g. a stream-only server).
+	/// Empty when the server has no TLS identity, as with plaintext TCP alone.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		if let Some(quic) = self.quic.as_ref() {
 			return quic.certificates();
 		}
-		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::default()
+		self.tls_stream
+			.as_ref()
+			.map(|tls| tls.serve.certificates())
+			.unwrap_or_default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -542,129 +587,137 @@ impl Server {
 
 	/// The body of [`Listener::accept`]. Stream accept loops start here if
 	/// [`Server::bind`] left them stopped; [`Server::listen`] already started them.
-	async fn accept_next(&mut self) -> crate::Result<Request> {
-		// A `bind` (rather than `listen`) leaves the stream loops stopped so an
-		// embedder can read the port before it is willing to take sessions.
-		// Starting them here, on the first accept, is that moment.
-		let server = self.moq.clone().with_versions(self.streams.versions.clone());
-		self.streams.serve(&server, &self.admission);
-		loop {
-			// The QUIC endpoint address, reported as a QUIC session's local side.
-			let local = self.local_addr();
-			let quic_tls = self.quic.as_ref().map(|quic| quic.tls.clone());
+	fn accept_next(&mut self) -> BoxFuture<'_, crate::Result<Request>> {
+		Box::pin(async move {
+			// A `bind` (rather than `listen`) leaves the stream loops stopped so an
+			// embedder can read the port before it is willing to take sessions.
+			// Starting them here, on the first accept, is that moment.
+			let server = self.moq.clone().with_versions(self.streams.versions.clone());
+			self.streams.serve(&server, &self.admission);
+			loop {
+				// The QUIC endpoint address, reported as a QUIC session's local side.
+				let local = self.local_addr();
+				let quic_tls = self.quic.as_ref().map(|quic| quic.tls.clone());
 
-			// tokio::select! does not support cfg directives on arms, so we need to create the futures here.
-			// `Some(None)` once a configured endpoint stops, which only losing its
-			// driver does while we accept.
-			let quic_accept = async {
-				if let Some(quic) = self.quic.as_mut() {
-					return Some(quic.accept().await);
-				}
-				None
-			};
+				// tokio::select! does not support cfg directives on arms, so we need to create the futures here.
+				// `Some(None)` once a configured endpoint stops, which only losing its
+				// driver does while we accept.
+				let quic_accept = async {
+					if let Some(quic) = self.quic.as_mut() {
+						return Some(quic.accept().await);
+					}
+					None
+				};
 
-			let ws_ref = self.websocket.as_ref();
-			let ws_accept = async {
-				match ws_ref {
-					Some(ws) => Some(ws.accept_pending().await),
-					None => None,
-				}
-			};
+				let ws_ref = self.websocket.as_ref();
+				let ws_accept = async {
+					match ws_ref {
+						// The upgrade future would size every select arm's output, even
+						// while polling an inline QUIC handshake on a small debug stack.
+						Some(ws) => Some(Box::pin(ws.accept_pending().await)),
+						None => None,
+					}
+				};
 
-			let setup = Setup {
-				admission: self.admission.clone(),
-				server: self.moq.clone(),
-			};
-			let versions = self.versions.clone();
+				let setup = Setup {
+					admission: self.admission.clone(),
+					server: self.moq.clone(),
+				};
+				let versions = self.versions.clone();
 
-			// An absent transport resolves `None` rather than parking, so its arm is
-			// disabled instead of holding the `select!` open. That is what lets `else`
-			// mean "nothing is left that could accept" instead of "the one transport
-			// nobody configured is still notionally pending".
-			let stream_accept = self.streams.recv();
+				// An absent transport resolves `None` rather than parking, so its arm is
+				// disabled instead of holding the `select!` open. That is what lets `else`
+				// mean "nothing is left that could accept" instead of "the one transport
+				// nobody configured is still notionally pending".
+				let stream_accept = self.streams.recv();
 
-			tokio::select! {
-				Some(request) = stream_accept => {
-					match request {
-						Ok(request) => return Ok(request),
+				let result = tokio::select! {
+					Some(request) = stream_accept => request.map(|request| Some(Ok(request))),
+					Some(conn) = quic_accept => {
 						// The process would keep its other listeners and silently drop
-						// this one, so stop accepting at all and let the owner fail loudly.
-						Err(err) => {
-							tracing::error!(%err, "a stream accept loop died");
+						// QUIC, so stop accepting at all and let the owner fail loudly.
+						let Some(conn) = conn else {
 							self.shutdown().await;
-							if err.is_panic() { std::panic::resume_unwind(err.into_panic()); }
-							// Only an abort cancels a loop, and `shutdown` is the one that aborts.
-							return Err(Error::Stopped);
+							return Err(Error::Accept(Transport::Quic));
+						};
+						let alpns = versions.alpns();
+						let tls = quic_tls.expect("an accepting QUIC endpoint has its TLS");
+						let deadline = setup.deadline();
+						// Closed for drain: refuse so the peer redials elsewhere at once.
+						let Some(active) = setup.admission.enter() else {
+							conn.refuse();
+							continue;
+						};
+						let handshake = accept_quic(conn, setup.server.clone(), local, alpns, tls, deadline, active);
+						if crate::runtime::Spawner::current().multi_thread() {
+							self.handshakes.spawn(handshake);
+						} else {
+							// Simulated and single-thread listeners drive the handshake inline.
+							self.accept.push(handshake);
 						}
+						continue;
 					}
-				}
-				Some(conn) = quic_accept => {
-					// The process would keep its other listeners and silently drop
-					// QUIC, so stop accepting at all and let the owner fail loudly.
-					let Some(conn) = conn else {
+					Some(pending) = ws_accept => {
+						// Upgrade and read the SETUP before handing the session over, so a slow
+						// peer doesn't stall the accept loop (spawned like the others). A failed
+						// `accept(2)` never reaches here, having been classified, counted, and
+						// warned about by the listener itself.
+						let local = self.websocket_local_addr();
+						let deadline = setup.deadline();
+						// Dropping the pending upgrade closes its socket.
+						let Some(active) = setup.admission.enter() else {
+							continue;
+						};
+						self.accept.push(crate::panic::isolate(async move {
+							let (session, url, accepted) = within(deadline, pending).await?;
+							let mut options = crate::websocket::Options::new(url, setup.server, active);
+							options.link = Link { remote: Some(accepted.remote), local, alpn: Some(accepted.protocol), ..Default::default() };
+							accept_websocket(session, options, deadline).await
+						}.boxed()).boxed());
+						continue;
+					}
+					Some(res) = self.accept.next() => Ok(res),
+					Some(joined) = self.handshakes.join_next() => joined,
+					// Nothing is configured that could accept: a dead listener returned above.
+					// Process signals are the owner's; an accept loop that consumes a global
+					// ctrl-C leaves no way to sequence shutdown around it (moq-relay drains
+					// sessions first).
+					else => return Err(Error::NoBackend("no listener to accept from")),
+				};
+				match result {
+					Ok(Some(Ok(session))) => return Ok(session),
+					Ok(Some(Err(err))) => tracing::debug!(%err, "failed to accept session"),
+					// `isolate` logged and counted the panic. Only this handshake is lost.
+					Ok(None) => {}
+					// A lost accept task must not silently leave only the other listeners serving.
+					Err(err) => {
+						tracing::error!(%err, "an accept task died");
 						self.shutdown().await;
-						return Err(Error::Accept(Transport::Quic));
-					};
-					let alpns = versions.alpns();
-					let tls = quic_tls.expect("an accepting QUIC endpoint has its TLS");
-					let deadline = setup.deadline();
-					// Closed for drain: refuse so the peer redials elsewhere at once.
-					let Some(active) = setup.admission.enter() else {
-						conn.refuse();
-						continue;
-					};
-					self.accept.push(crate::panic::isolate(async move {
-						// Accept the transport (capturing url + mTLS identity) and exchange the
-						// MoQ SETUP up front, so path/role are known before the caller authorizes
-						// (like the stream bindings).
-						let Accepted { session, url, identity, authority, mut link } = within(deadline, crate::quic::accept(conn, alpns, tls)).await?;
-						link.local = local;
-						let under = Under::Quic(session.connection().clone());
-						// Only WebTransport carries a request URL; raw QUIC puts the path in the SETUP.
-						let transport = match url { Some(_) => Transport::WebTransport, None => Transport::Quic };
-						let incoming = Incoming { transport, url, link, authority, identity, deadline, active };
-						Request::accept(&setup.server, session, under, incoming).await
-					}.boxed()).boxed());
-				}
-				Some(pending) = ws_accept => {
-					// Upgrade and read the SETUP before handing the session over, so a slow
-					// peer doesn't stall the accept loop (spawned like the others). A failed
-					// `accept(2)` never reaches here, having been classified, counted, and
-					// warned about by the listener itself.
-					let local = self.websocket_local_addr();
-					let deadline = setup.deadline();
-					// Dropping the pending upgrade closes its socket.
-					let Some(active) = setup.admission.enter() else {
-						continue;
-					};
-					self.accept.push(crate::panic::isolate(async move {
-						let (session, url, accepted) = within(deadline, pending).await?;
-						let mut options = crate::websocket::Options::new(url, setup.server, active);
-						options.link = Link { remote: Some(accepted.remote), local, alpn: Some(accepted.protocol), ..Default::default() };
-						accept_websocket(session, options, deadline).await
-					}.boxed()).boxed());
-				}
-				Some(res) = self.accept.next() => {
-					match res {
-						Some(Ok(session)) => return Ok(session),
-						Some(Err(err)) => tracing::debug!(%err, "failed to accept session"),
-						// `isolate` logged and counted the panic; only this handshake is lost.
-						None => {}
+						if err.is_panic() {
+							std::panic::resume_unwind(err.into_panic());
+						}
+						return Err(Error::Stopped);
 					}
 				}
-				// Nothing is configured that could accept: a dead listener returned above.
-				// Process signals are the owner's; an accept loop that consumes a global
-				// ctrl-C leaves no way to sequence shutdown around it (moq-relay drains
-				// sessions first).
-				else => return Err(Error::NoBackend("no listener to accept from")),
 			}
-		}
+		})
+	}
+
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only server.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.quic.as_ref().map(|server| server.quic.inner.slot.metrics.clone())
 	}
 
 	/// The address the QUIC listener bound to, useful when the config asked for
 	/// port 0, or `None` on a stream-only server, which has no QUIC listener.
 	pub fn local_addr(&self) -> Option<net::SocketAddr> {
 		self.quic.as_ref().map(crate::quic::Server::local_addr)
+	}
+
+	/// Dial from this server's QUIC listening socket, or `None` on a stream-only server;
+	/// see [`crate::quic::Dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.quic.as_ref().map(crate::quic::Server::dialer)
 	}
 
 	/// Closes the QUIC connections once this server has been handed away.
@@ -679,6 +732,8 @@ impl Server {
 
 	/// The body of [`Listener::close`].
 	async fn shutdown(&mut self) {
+		self.accept.clear();
+		self.handshakes.shutdown().await;
 		self.streams.shutdown().await;
 
 		if let Some(quic) = self.quic.take() {
@@ -704,8 +759,8 @@ pub struct Listener {
 }
 
 impl Listener {
-	/// Returns the next partially established session, across every configured
-	/// transport (QUIC, WebSocket, and plaintext qmux over TCP/Unix).
+	/// Returns the next partially established session across all transports
+	/// configured on the [`Server`].
 	///
 	/// This returns a [Request] instead of a session so the connection can be
 	/// rejected early on an invalid path or missing auth. Call [Request::ok] or
@@ -749,6 +804,11 @@ impl Listener {
 		self.server.local_addr()
 	}
 
+	/// See [`Server::dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.server.dialer()
+	}
+
 	/// The address the WebSocket listener from [`Config::websocket`] bound to, if one was set.
 	pub fn websocket_local_addr(&self) -> Option<net::SocketAddr> {
 		self.server.websocket_local_addr()
@@ -764,6 +824,11 @@ impl Listener {
 	/// See [`Server::certificates`], which is also readable before listening.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.server.certificates()
+	}
+
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only listener.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.server.quic_metrics()
 	}
 
 	/// The accept-loop health of every listener that performs a real `accept(2)`.
@@ -1080,13 +1145,22 @@ impl StreamListeners {
 	async fn shutdown(&mut self) {
 		// Drop sockets that were bound but never accepted, so the address frees
 		// even when `run` never started the loops.
-		let tasks = match std::mem::replace(&mut self.phase, StreamPhase::Stopped(Vec::new())) {
-			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => tasks,
+		let tasks = match &mut self.phase {
+			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => std::mem::take(tasks),
 			StreamPhase::Unbound(_) | StreamPhase::Bound(_) => Vec::new(),
 		};
-		for task in tasks {
+		// A final close can cancel close_streams mid-join. Keep every outstanding
+		// handle on the listener so that close can finish joining them.
+		self.phase = StreamPhase::Stopped(tasks);
+		let StreamPhase::Stopped(tasks) = &mut self.phase else {
+			unreachable!()
+		};
+		for task in tasks.iter() {
 			task.abort();
+		}
+		while let Some(task) = tasks.last_mut() {
 			let _ = task.await;
+			tasks.pop();
 		}
 	}
 }
@@ -1189,7 +1263,7 @@ pub(crate) struct Incoming {
 	/// `tls://`, the CONNECT authority on WebTransport. `None` on the plaintext stream
 	/// bindings.
 	pub authority: Option<String>,
-	/// The peer's validated mTLS identity, captured at the transport handshake (before
+	/// The peer's mTLS identity, captured at the transport handshake (before
 	/// the MoQ SETUP), when the backend supports it.
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
@@ -1229,7 +1303,7 @@ pub(crate) enum Under {
 }
 
 impl Incoming {
-	/// A TCP session's facts. On `tls://` these are the SNI, and the client
+	/// A TCP session's facts. On `tls://` these are the ALPN, SNI, and client
 	/// certificate the verifier of `tls` already accepted.
 	pub(crate) fn tcp(
 		session: &qmux::Session,
@@ -1239,6 +1313,13 @@ impl Incoming {
 		deadline: Option<kio::clock::Instant>,
 		active: kuic_sock::admission::Admitted,
 	) -> Self {
+		// QMux splits the rustls ALPN at the version prefix. Plain TCP negotiates
+		// its application protocol in-band and has no ALPN.
+		let alpn = tls.and_then(|_| {
+			session
+				.protocol()
+				.map(|protocol| format!("{}{protocol}", session.version().prefix()))
+		});
 		let server_name = session.server_name().map(str::to_owned);
 		let identity = tls
 			.zip(session.peer_certificates())
@@ -1250,7 +1331,7 @@ impl Incoming {
 				remote,
 				local,
 				server_name: server_name.clone(),
-				..Default::default()
+				alpn,
 			},
 			// Like raw QUIC, the SNI is the only authority a `tls://` client offers.
 			authority: server_name,
@@ -1258,12 +1339,6 @@ impl Incoming {
 			deadline,
 			active,
 		}
-	}
-
-	/// Report the ALPN the connection's TLS handshake negotiated.
-	pub(crate) fn with_alpn(mut self, alpn: Option<String>) -> Self {
-		self.link.alpn = alpn;
-		self
 	}
 }
 
@@ -1294,8 +1369,8 @@ pub(crate) struct Accepted<S> {
 }
 
 /// What the transport knows about an accepted session's link, reported to whoever
-/// authorizes it. Every field is optional: a unix socket has no addresses, and a qmux
-/// stream negotiates no ALPN.
+/// authorizes it. Every field is optional: a Unix socket has no IP addresses, and
+/// plaintext `tcp://` negotiates no ALPN.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
@@ -1305,7 +1380,7 @@ pub struct Link {
 	pub local: Option<net::SocketAddr>,
 	/// The SNI the client presented, when the transport carried TLS.
 	pub server_name: Option<String>,
-	/// The negotiated application protocol: the TLS ALPN on raw QUIC, the chosen
+	/// The negotiated application protocol: the TLS ALPN on raw QUIC and `tls://`, the chosen
 	/// sub-protocol on WebTransport and WebSocket.
 	pub alpn: Option<String>,
 }
@@ -1347,6 +1422,8 @@ pub struct Request {
 	under: Under,
 	/// What [`Request::ok`] applies to the connection before answering SETUP.
 	quic_limits: kuic::Limits,
+	/// The congestion control [`Request::ok`] switches a QUIC connection to, if any.
+	congestion: Option<crate::quic::CongestionControl>,
 }
 
 impl Request {
@@ -1367,6 +1444,7 @@ impl Request {
 			handshake: Box::new(handshake),
 			under,
 			quic_limits: Default::default(),
+			congestion: None,
 		})
 	}
 
@@ -1413,8 +1491,8 @@ impl Request {
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to; see
-	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
-	/// never from something coarser.
+	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from the authorized
+	/// [fingerprint](crate::tls::PeerIdentity::fingerprint) of [`Self::peer_identity`].
 	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
@@ -1456,6 +1534,20 @@ impl Request {
 		Ok(self)
 	}
 
+	/// Run this connection's congestion control with `congestion` in place of the listener's
+	/// `[quic] congestion_control`, from when [`Self::ok`] accepts it, replacing any set before.
+	///
+	/// The connection ran the listener's controller through its handshake, so the new one starts
+	/// from the RTT and MTU measured there and hears nothing of the packets sent before it. The
+	/// session sees the new controller from its first message: whether it can probe for
+	/// bandwidth decides the probe level its SETUP reply advertises. Paths the connection opens
+	/// or migrates to later build from `congestion` too. Does nothing on a transport without
+	/// congestion control of its own (qmux streams: WebSocket, `tcp://`, `tls://`, `unix://`).
+	pub fn with_congestion(mut self, congestion: crate::quic::CongestionControl) -> Self {
+		self.congestion = Some(congestion);
+		self
+	}
+
 	/// Resolve once the accept deadline passes, having refused the session with the timeout
 	/// code; never, without a deadline. See [`moq_net::server::Handshake::poll_expired`].
 	///
@@ -1492,7 +1584,13 @@ impl Request {
 		match &self.under {
 			#[cfg(test)]
 			Under::Opaque => {}
-			Under::Quic(quic) => quic.set_limits(limits).expect("validated by with_quic_limits"),
+			Under::Quic(quic) => {
+				quic.set_limits(limits).expect("validated by with_quic_limits");
+				// Before SETUP, so moq-net reads the new controller's probing.
+				if let Some(congestion) = self.congestion.clone() {
+					quic.set_congestion(congestion.into());
+				}
+			}
 			Under::Qmux(qmux) => {
 				if let Err(err) = qmux.set_limits(limits) {
 					self.handshake.close(moq_net::SessionError::Internal.into());
@@ -1654,17 +1752,18 @@ impl Request {
 		self.handshake.token()
 	}
 
-	/// The client certificate chain the peer presented, if any, validated
-	/// against a configured [`crate::tls::Listen::root`] during the handshake.
+	/// The client certificate chain presented during the QUIC or `tls://` handshake, if any.
 	///
-	/// Captured at the transport handshake (before the SETUP). The QUIC backend and the
-	/// `tls://` TCP listener support mTLS; other transports always return `None`. Use it to grant
-	/// elevated access or to close the session once the certificate expires (see
-	/// [`crate::tls::PeerIdentity::expiry`]).
+	/// With [`crate::tls::Listen::root`], TLS validates the chain against the configured CAs.
+	/// With [`crate::tls::Listen::any_client_cert`], only possession of the leaf key is proven.
+	/// Check the fingerprint before granting access. Anyone can claim a name or issuer.
 	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
 		self.incoming.identity.clone()
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -1735,6 +1834,7 @@ mod tests {
 			.expect("accept timeout")
 			.expect("accept");
 
+		assert_eq!(request.link().alpn, None);
 		let window = request.qmux_window();
 		assert_eq!(
 			window.connection,
@@ -2140,6 +2240,7 @@ mod tests {
 				handshake: Box::new(handshake),
 				under: Under::Opaque,
 				quic_limits: Default::default(),
+				congestion: None,
 			};
 			(request, client)
 		});
@@ -2921,7 +3022,7 @@ mod tests {
 		assert!(fingerprints[0].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 
-	/// A stream-only server has no TLS backend, so there's nothing to pin. This
+	/// A Unix-only server has no TLS backend, so there's nothing to pin. This
 	/// must report empty rather than panic.
 	#[cfg(unix)]
 	#[tokio::test]

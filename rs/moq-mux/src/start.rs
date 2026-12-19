@@ -41,16 +41,13 @@ pub(crate) fn next(
 	}
 }
 
-/// The start of a group whose first frame is at `timestamp` on `track`, and the timestamp to stamp
-/// it with, when no group may start below `floor`, such as the End of a group that ended whole:
-/// `timestamp` when it passes the newest start and `floor`, else the first start past both, so a
-/// frame resuming right at a marker, or just inside an End its group's last frame overshot, still
-/// opens a group. Refused with [`TimestampRewind`](crate::container::TimestampRewind) below the
-/// newest start.
+/// Place a resumed keyframe past the latest frame and marker, and at or past
+/// the last declared end. Refuse a rewind below the newest start.
 pub(crate) fn resume(
 	track: &moq_net::track::Producer,
 	timestamp: moq_net::Timestamp,
-	floor: Option<moq_net::Timestamp>,
+	frame: Option<moq_net::Timestamp>,
+	ended: Option<moq_net::Timestamp>,
 ) -> crate::Result<(u64, moq_net::Timestamp)> {
 	let (start, scale, newest) = of(track, timestamp)?;
 	if let Some(newest) = newest
@@ -59,25 +56,41 @@ pub(crate) fn resume(
 		let floor = moq_net::Timestamp::new(newest, scale).unwrap_or(start);
 		return Err(crate::container::TimestampRewind { timestamp, floor }.into());
 	}
-	match floor {
-		Some(floor) if start.value() < of(track, floor)?.0.value() => next(track, floor),
-		_ => next(track, timestamp),
+	let floor = floor(track, frame, ended)?;
+	if start.value() < floor {
+		let at = moq_net::Timestamp::new(floor, scale)
+			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+		return next(track, at);
 	}
+	next(track, timestamp)
 }
 
-/// [`next`] for a group stamped one unit of the track's timescale before `timestamp`, so a group
-/// whose first frame is at `timestamp` can still follow it, but never below `floor`.
+/// The first tick strictly past the newest frame and at or past the last declared end.
+fn floor(
+	track: &moq_net::track::Producer,
+	frame: Option<moq_net::Timestamp>,
+	ended: Option<moq_net::Timestamp>,
+) -> crate::Result<u64> {
+	let end = ended.map_or(0, |end| end.value());
+	let Some(frame) = frame else { return Ok(end) };
+	let next = key(track, frame)?
+		.checked_add(1)
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	Ok(next.max(end))
+}
+
+/// Place a discontinuity just before the live edge where space permits.
 pub(crate) fn before(
 	track: &moq_net::track::Producer,
-	timestamp: moq_net::Timestamp,
-	floor: moq_net::Timestamp,
-) -> crate::Result<(u64, moq_net::Timestamp)> {
-	let (start, scale, _) = of(track, timestamp)?;
-	let (floor, _, _) = of(track, floor)?;
-	let below = start.value().saturating_sub(1).max(floor.value());
-	let below = moq_net::Timestamp::new(below, scale)
+	edge: moq_net::Timestamp,
+	newest: Option<moq_net::Timestamp>,
+	ended: Option<moq_net::Timestamp>,
+) -> crate::Result<moq_net::Timestamp> {
+	let (start, scale, _) = of(track, edge)?;
+	let at = start.value().saturating_sub(1).max(floor(track, newest, ended)?);
+	let at = moq_net::Timestamp::new(at, scale)
 		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
-	next(track, below)
+	Ok(next(track, at)?.1)
 }
 
 /// The start of a group whose first frame is at `timestamp` on `track`: `timestamp` in the track's

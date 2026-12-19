@@ -16,7 +16,7 @@ use crate::{
 	util::SendCell,
 };
 
-use super::Version;
+use super::{Version, error::protocol_violation, publisher::NoUpdate};
 use crate::tail::{self, Reading, Settle, Tail};
 
 use kio::Lock;
@@ -60,6 +60,8 @@ pub(super) struct SubscriberConfig {
 	/// Bytes of path the peer's lite-07 claims may name at once
 	/// (`session::Limits::announce_bytes`).
 	pub announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	pub tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -172,6 +174,8 @@ pub(super) struct Shared {
 	pub(super) announces: crate::session::Slots,
 	/// Bytes of path the peer's lite-07 claims may name at once.
 	announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -256,7 +260,7 @@ struct TrackEntry {
 	/// The group streams that arrived before the copy, while any wait. Parked groups hold
 	/// group writers, which reach the whole track model: the cell proves `Send` once here, so
 	/// the session driver's proof stays within the default recursion limit.
-	parked: Option<SendCell<kio::Producer<Parked>>>,
+	parked: Option<kio::Producer<SendCell<Parked>>>,
 	/// The groups received so far, so the subscription's end can wait for the ones owed.
 	tail: kio::Producer<Tail>,
 	/// Lite-05/06: where the feed starts, from SUBSCRIBE_START.
@@ -301,6 +305,8 @@ impl TrackEntry {
 /// A subscription's accepted copy of its track.
 struct Accepted {
 	producer: track::Producer,
+	/// A separate recovery supplies history even where the feed overlaps it.
+	recovery: bool,
 	/// How to read the track, from its TRACK_INFO.
 	framing: lite::Framing,
 }
@@ -452,12 +458,19 @@ impl TrackEntry {
 
 	#[cfg(test)]
 	fn accepted(producer: track::Producer, framing: lite::Framing, tail: kio::Producer<Tail>) -> Self {
-		Self::new(Some(Accepted { producer, framing }), tail)
+		Self::new(
+			Some(Accepted {
+				producer,
+				framing,
+				recovery: false,
+			}),
+			tail,
+		)
 	}
 
 	/// Park a group stream whose `hdr` arrived before the copy, opening its [`Reading`] now so
 	/// its key is accounted for in the tail even if reset or evicted before `TRACK_INFO` lands.
-	fn park(&mut self, hdr: &lite::Group, now: crate::clock::Instant) -> (kio::Consumer<Parked>, u64) {
+	fn park(&mut self, hdr: &lite::Group, now: crate::clock::Instant) -> (kio::Consumer<SendCell<Parked>>, u64) {
 		let reading = Reading::open(&self.tail, Some(hdr.key), now);
 		let parked = self.parked.get_or_insert_with(Default::default);
 		let ticket = match parked.write() {
@@ -662,10 +675,15 @@ impl TrackEntry {
 		mut reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let TrackTarget::Copy(Accepted { producer, framing }) = &self.target else {
+		let TrackTarget::Copy(Accepted {
+			producer,
+			framing,
+			recovery,
+		}) = &self.target
+		else {
 			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
-		let group = match received {
+		let mut group = match received {
 			Ok(track::Received::Group(group)) => group,
 			Ok(track::Received::Held(arriving)) => {
 				return Ok(Open::Duplicate(Duplicate {
@@ -698,7 +716,10 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if version.has_skip() {
+		if *recovery {
+			group.historical();
+		}
+		if version.has_track_stream() {
 			reading.writing(&group.handle());
 		}
 		Ok(Open::Group(Opened {
@@ -767,6 +788,7 @@ impl Subscriber {
 			auth: config.auth,
 			announces: config.announces,
 			announce_bytes: config.announce_bytes,
+			tracks: config.tracks,
 			viewers: config.viewers,
 			minted: Default::default(),
 		});
@@ -785,7 +807,7 @@ impl Subscriber {
 		}
 	}
 
-	/// The recorded session end, or cancellation when the dispatcher was dropped.
+	/// The recorded session end, or stream cancellation for a run dropped mid-session.
 	fn end_reason(&self) -> Error {
 		self.ended
 			.lock()
@@ -1238,19 +1260,21 @@ pub(super) struct SubscriberDriver {
 	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
 	/// idle group/frame polls skip the route stream's channel polls and flushes.
 	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
+	/// Drop the sources after active subscription cleanup but before the group receivers:
+	/// each lingering copy must end its open groups before their receivers cancel them.
+	sources: kio::Tasks<SourceServe>,
 	uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
 	/// Datagram receive; inert on a version or transport without datagrams.
 	datagrams: Option<DatagramRecv>,
-	/// One machine per minted source, serving the origin's track requests.
-	sources: kio::Tasks<SourceServe>,
 }
 
 impl SubscriberDriver {
 	pub fn new(
 		subscriber: Subscriber,
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 		client: bool,
 		publish: route_stream::Publish,
 	) -> Self {
@@ -1267,7 +1291,7 @@ impl SubscriberDriver {
 				(tasks, key)
 			}),
 			cleanup: SubscriptionCleanup(subscriber.subscribes.clone(), subscriber.datagrams.clone()),
-			uni: UniAccept::new(subscriber.clone(), early),
+			uni: UniAccept::new(subscriber.clone(), early, trailing),
 			bandwidth: Some(RecvBandwidth::new(subscriber.clone())),
 			datagrams: Some(DatagramRecv::new(subscriber.clone())),
 			sources: kio::Tasks::new(),
@@ -1454,7 +1478,7 @@ impl Drop for SubscriberDriver {
 		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
-		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
+		self.subscriber.note_end(&Error::Session(crate::SessionError::Cancel));
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
@@ -1472,9 +1496,19 @@ struct UniAccept {
 }
 
 impl UniAccept {
-	fn new(subscriber: Subscriber, early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>) -> Self {
+	fn new(
+		subscriber: Subscriber,
+		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
+	) -> Self {
 		let accept = subscriber.session.clone();
 		let mut children = kio::Tasks::new();
+		if let Some(reader) = trailing {
+			children.push(UniServe {
+				subscriber: subscriber.clone(),
+				state: UniState::SetupTrailing { reader },
+			});
+		}
 		for reader in early {
 			children.push(UniServe {
 				subscriber: subscriber.clone(),
@@ -1541,6 +1575,9 @@ enum UniState {
 	Setup {
 		reader: Reader<crate::transport::boxed::RecvStream, Version>,
 	},
+	SetupTrailing {
+		reader: Reader<crate::transport::boxed::RecvStream, Version>,
+	},
 	Group(GroupRecv),
 	Done,
 }
@@ -1566,7 +1603,9 @@ impl UniServe {
 	/// Abort the stream with the given error, wherever the reader currently lives.
 	fn abort(&mut self, err: &Error) {
 		match &mut self.state {
-			UniState::Start { reader } | UniState::Setup { reader } => reader.abort(err),
+			UniState::Start { reader } | UniState::Setup { reader } | UniState::SetupTrailing { reader } => {
+				reader.abort(err)
+			}
 			UniState::Group(recv) => recv.reader.abort(err),
 			UniState::Done => {}
 		}
@@ -1578,18 +1617,21 @@ impl UniServe {
 				UniState::Start { reader } => {
 					// An unknown type is stopped, never the session's failure, so a later
 					// version can add one.
-					let kind = match ready!(reader.poll_decode::<lite::DataType>(waiter)) {
-						Ok(kind) => kind,
-						Err(err) => {
-							tracing::debug!(%err, "unknown uni stream");
-							reader.abort(&Error::UnexpectedStream);
+					let version = self.subscriber.version;
+					let typ = ready!(reader.poll_varint(waiter))?;
+					let kind = match lite::DataType::try_from(typ) {
+						Ok(lite::DataType::Setup) if version.has_setup_stream() => {
+							// Two incomplete SETUPs are duplicates too.
+							self.subscriber.peer_setup.claim()?;
+							lite::DataType::Setup
+						}
+						Ok(lite::DataType::Announce) if version.has_routes() => lite::DataType::Announce,
+						Ok(lite::DataType::Group) => lite::DataType::Group,
+						_ => {
+							reader.abort(&Error::Stream(crate::StreamError::NotSupported));
 							return Poll::Ready(Ok(()));
 						}
 					};
-					// Claim before decoding the body, so two incomplete SETUPs are duplicates too.
-					if matches!(kind, lite::DataType::Setup) && self.subscriber.version.has_setup_stream() {
-						self.subscriber.peer_setup.claim()?;
-					}
 					let UniState::Start { reader } = std::mem::replace(&mut self.state, UniState::Done) else {
 						unreachable!()
 					};
@@ -1602,10 +1644,6 @@ impl UniServe {
 						}
 						lite::DataType::Announce => {
 							let mut reader = reader;
-							if !self.subscriber.version.has_routes() {
-								reader.abort(&Error::UnexpectedStream);
-								return Poll::Ready(Ok(()));
-							}
 							// The route layer reads it, and closes the session on a second.
 							reader.set_priority(crate::priority::RECV_CONTROL);
 							let _ = self.subscriber.announce_streams.try_push(reader);
@@ -1614,17 +1652,15 @@ impl UniServe {
 					};
 				}
 				UniState::Setup { reader } => {
-					if !self.subscriber.version.has_setup_stream() {
-						let err = Error::UnexpectedStream;
-						self.abort(&err);
-						return Poll::Ready(Ok(()));
-					}
 					let res = ready!(reader.poll_decode::<lite::setup::ReceivedSetup>(waiter));
 					match res {
 						Ok(setup) => {
 							tracing::debug!(?setup, "received peer setup");
 							self.subscriber.peer_setup.receive(setup)?;
-							return Poll::Ready(Ok(()));
+							let UniState::Setup { reader } = std::mem::replace(&mut self.state, UniState::Done) else {
+								unreachable!()
+							};
+							self.state = UniState::SetupTrailing { reader };
 						}
 						// The slot is claimed, so no other SETUP can arrive and the streams
 						// waiting on it would hang. The session cannot continue.
@@ -1636,6 +1672,7 @@ impl UniServe {
 					}
 				}
 
+				UniState::SetupTrailing { reader } => return super::session::poll_trailing(reader, waiter),
 				UniState::Group(recv) => {
 					let res = ready!(recv.poll_serve(waiter));
 					if let Err(err) = res {
@@ -1698,7 +1735,7 @@ impl GroupRecv {
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
-		let parked: Option<(kio::Consumer<Parked>, u64)> = {
+		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
 			let mut subs = self.subscriber.subscribes.lock();
 			match subs.get_mut(&hdr.subscribe) {
 				Some(entry) if !entry.is_ready() => {
@@ -1856,7 +1893,7 @@ impl GroupRecv {
 				&& let Poll::Ready(err) = track.poll_aborted(waiter)
 			{
 				Poll::Ready(Err(err))
-			} else if let Poll::Ready(err) = group.handle().poll_aborted(waiter) {
+			} else if let Poll::Ready(err) = group.handle().poll_receive_error(waiter) {
 				// If the entire stream up to FIN already arrived in the transport buffer, the
 				// publisher may already have received the FIN ACK and retired the group stream,
 				// so a STOP_SENDING would not trigger a re-sent skip. Drain locally to extract
@@ -1864,7 +1901,7 @@ impl GroupRecv {
 				// STOP_SENDING reaches the live publisher stream and it re-sends the cut span.
 				if self.subscriber.version.has_group_span()
 					&& let Some(end) = ingest.try_drain_end(&mut self.reader, group.compressed(), group.is_meta())
-					&& group.check_end(end).is_ok()
+					&& group.handle().check_end(end).is_ok()
 				{
 					reading.account(hdr.key..end, self.subscriber.runtime.now());
 					if let OpenedTarget::Copy(track) = &target {
@@ -1925,10 +1962,12 @@ impl GroupRecv {
 			}
 			Err(err) => {
 				tracing::debug!(%err, group = %group.key, "group error");
-				let _ = match self.reader.evicted() {
-					true => group.abort_local(err.clone()),
-					false => group.abort(err.clone()),
-				};
+				match self.reader.evicted() {
+					true => group.evict(),
+					false => {
+						let _ = group.abort(err.clone());
+					}
+				}
 				Err(err)
 			}
 		};
@@ -2058,28 +2097,52 @@ impl FrameIngest {
 		timestamp: Option<Timestamp>,
 		inflated: Option<u64>,
 		size: u64,
-	) -> Result<frame::Header, Error> {
+	) -> Result<IngestPhase, Error> {
 		// A frame that says nothing a plain frame would not keeps no fields.
 		let fields = match &mut self.records {
 			Some(records) => {
 				let (id, block) = records.pending.take().expect("a record precedes each frame");
-				let lite::ietf::Decoded { properties, gap } = lite::ietf::decode_properties(&block, self.framing)?;
+				let lite::ietf::Decoded {
+					properties,
+					gap,
+					fin_tie,
+				} = lite::ietf::decode_properties(&block, self.framing)?;
 				let plain = id == group.frame_count() as u64 && properties.is_empty();
 				if !plain && !records.relayed {
-					return Err(Error::ProtocolViolation);
+					return Err(Error::MalformedTrack);
 				}
 				// Only a frame we accept names the keys below its group.
 				group.mark_gap(id, gap)?;
+				if let Some(tie) = fin_tie {
+					let end = group
+						.key
+						.checked_add(id)
+						.and_then(|sum| sum.checked_sub(tie))
+						.ok_or(Error::MalformedTrack)?;
+					let stamp = timestamp.ok_or(Error::MalformedTrack)?;
+					if size != 0
+						|| inflated.is_some_and(|size| size != 0)
+						|| ((!self.empty || self.frame_start != 0) && stamp.value() != end)
+					{
+						return Err(Error::MalformedTrack);
+					}
+					group
+						.handle()
+						.set_group_fin(end, crate::model::object::Fields { id, properties })?;
+					return Ok(IngestPhase::Object);
+				}
 				(!plain).then(|| Arc::new(crate::model::object::Fields { id, properties }))
 			}
 			None => None,
 		};
 		let timestamp = Timestamp::received(timestamp, group.key);
 		self.empty = false;
-		Ok(frame::Header {
-			info: frame::Info { size, timestamp },
-			fields,
-			inflated,
+		Ok(IngestPhase::Admit {
+			header: frame::Header {
+				info: frame::Info { size, timestamp },
+				fields,
+				inflated,
+			},
 		})
 	}
 
@@ -2128,7 +2191,7 @@ impl FrameIngest {
 				}
 				IngestPhase::Object => {
 					let Some(code) = ready!(reader.poll_varint_maybe(waiter))? else {
-						return Poll::Ready(Ok(None));
+						return Poll::Ready(Ok(group.handle().group_fin()));
 					};
 					let records = self.records.as_mut().expect("the Group State came first");
 					let (id, end) = lite::ietf::decode_object(records.prior, code)?;
@@ -2156,7 +2219,7 @@ impl FrameIngest {
 					let (id, end) = (*id, *end);
 					let records = self.records.as_mut().expect("the Group State came first");
 					if (end && !records.relayed) || (!block.is_empty() && !records.extensions) {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					if end {
 						let decoded = lite::ietf::decode_end(&block, self.framing)?;
@@ -2173,9 +2236,9 @@ impl FrameIngest {
 				}
 				IngestPhase::Ended => {
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
-					return Poll::Ready(Ok(None));
+					return Poll::Ready(Ok(group.handle().group_fin()));
 				}
 				IngestPhase::Length => {
 					let Some(length) = ready!(self.poll_header_varint(reader, true, waiter))? else {
@@ -2185,7 +2248,7 @@ impl FrameIngest {
 					// precedes every FRAME, and the group's end is the stream's.
 					let Some(size) = length.checked_sub(1) else {
 						if self.records.is_some() {
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(Error::MalformedTrack));
 						}
 						self.phase = IngestPhase::GroupEnd;
 						continue;
@@ -2264,8 +2327,7 @@ impl FrameIngest {
 						self.phase = IngestPhase::Size { timestamp, inflated };
 						continue;
 					};
-					let header = self.header(group, timestamp, inflated, size)?;
-					self.phase = IngestPhase::Admit { header };
+					self.phase = self.header(group, timestamp, inflated, size)?;
 				}
 				IngestPhase::Size { timestamp, inflated } => {
 					let (timestamp, inflated) = (*timestamp, *inflated);
@@ -2273,8 +2335,7 @@ impl FrameIngest {
 					let Some(size) = ready!(self.poll_header_varint(reader, boundary, waiter))? else {
 						return Poll::Ready(Ok(None));
 					};
-					let header = self.header(group, timestamp, inflated, size)?;
-					self.phase = IngestPhase::Admit { header };
+					self.phase = self.header(group, timestamp, inflated, size)?;
 				}
 				IngestPhase::Admit { header } => {
 					ready!(reader.poll_admit(waiter, group, header))?;
@@ -2310,7 +2371,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -2342,26 +2403,25 @@ impl FrameIngest {
 		let mut max_ts = 0u64;
 		// Whether no frame began: a stream from frame 0 carries one before GROUP_END.
 		let mut empty = self.empty && matches!(self.phase, IngestPhase::Length);
-		let mut skip = match std::mem::replace(&mut self.phase, IngestPhase::Length) {
-			IngestPhase::Payload { frame } => frame.remaining() as u64,
+		// A partial frame owns the writer. Leave it in the ingest until the receiver has
+		// committed the abort reason, or dropping it here would cancel the group first.
+		let mut skip = 0;
+		let mut phase = match &self.phase {
+			IngestPhase::Payload { frame } => {
+				skip = frame.remaining() as u64;
+				IngestPhase::Length
+			}
 			IngestPhase::Admit { header } => {
 				if header.info.timestamp.scale().is_some() {
 					max_ts = max_ts.max(header.info.timestamp.value());
 				}
 				// A metadata FRAME paused to admit has no payload behind it to skip.
-				if meta { 0 } else { header.info.size }
-			}
-			other @ (IngestPhase::Inflated { timestamp, .. } | IngestPhase::Size { timestamp, .. }) => {
-				if let Some(ts) = timestamp {
-					max_ts = max_ts.max(ts.value());
+				if !meta {
+					skip = header.info.size;
 				}
-				self.phase = other;
-				0
+				IngestPhase::Length
 			}
-			other => {
-				self.phase = other;
-				0
-			}
+			_ => std::mem::replace(&mut self.phase, IngestPhase::Length),
 		};
 		loop {
 			if skip > 0 {
@@ -2370,17 +2430,16 @@ impl FrameIngest {
 					Poll::Ready(Err(_)) | Poll::Pending => return None,
 				}
 			}
-			match &self.phase {
+			match phase {
 				IngestPhase::Length => match reader.poll_varint_maybe(&noop) {
-					Poll::Ready(Ok(Some(0))) => self.phase = IngestPhase::GroupEnd,
+					Poll::Ready(Ok(Some(0))) => phase = IngestPhase::GroupEnd,
 					Poll::Ready(Ok(Some(length))) => {
 						empty = false;
-						self.phase = IngestPhase::Timing { size: Some(length - 1) };
+						phase = IngestPhase::Timing { size: Some(length - 1) };
 					}
 					Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => return None,
 				},
 				IngestPhase::Timing { size } => {
-					let size = *size;
 					if self.framing.stamped() {
 						let next = match self.clock.implicit() {
 							true => self.clock.decode_implicit(),
@@ -2393,10 +2452,13 @@ impl FrameIngest {
 						};
 						max_ts = max_ts.max(next);
 					}
-					self.phase = IngestPhase::Inflated { size, timestamp: None };
+					phase = IngestPhase::Inflated { size, timestamp: None };
 				}
-				IngestPhase::Inflated { size, .. } => {
-					let size = (*size)?;
+				IngestPhase::Inflated { size, timestamp } => {
+					let size = size?;
+					if let Some(ts) = timestamp {
+						max_ts = max_ts.max(ts.value());
+					}
 					if compressed {
 						let Poll::Ready(Ok(_)) = reader.poll_varint(&noop) else {
 							return None;
@@ -2404,7 +2466,7 @@ impl FrameIngest {
 					}
 					// A metadata FRAME has no payload to skip.
 					skip = if meta { 0 } else { size };
-					self.phase = IngestPhase::Length;
+					phase = IngestPhase::Length;
 				}
 				IngestPhase::GroupEnd => {
 					if empty && self.frame_start == 0 {
@@ -2417,10 +2479,9 @@ impl FrameIngest {
 					if end < max_ts {
 						return None;
 					}
-					self.phase = IngestPhase::Finished { end };
+					phase = IngestPhase::Finished { end };
 				}
 				IngestPhase::Finished { end } => {
-					let end = *end;
 					if end < max_ts {
 						return None;
 					}
@@ -2603,19 +2664,8 @@ impl RecvBandwidth {
 							self.wanted = rate;
 						}
 					}
-					match ready!(probe.poll(waiter, self.wanted)) {
-						Ok(()) => tracing::debug!("probe stream closed"),
-						Err(err) => {
-							let err = lite::error::control(&mut self.subscriber.session.clone(), err);
-							match &err {
-								// The session or the peer ended it cleanly.
-								Error::Stream(crate::StreamError::Cancel)
-								| Error::Session(crate::SessionError::Cancel) => {
-									tracing::debug!(%err, "probe stream cancelled")
-								}
-								err => tracing::warn!(%err, "probe stream error"),
-							}
-						}
+					if let Err(err) = ready!(probe.poll(waiter, self.wanted)) {
+						tracing::debug!(%err,"probe stream ended");
 					}
 					// The stream ended (peer FIN'd or errored). Don't hammer an
 					// uncooperative peer; give up for the rest of the session, and
@@ -2661,7 +2711,7 @@ impl ProbeStream {
 			if self.subscriber.draining.going_away.is_set() {
 				return Poll::Ready(Ok(()));
 			}
-			Stream::poll_open(&self.session, &mut self.open, self.subscriber.version, waiter)
+			Stream::poll_open_with_log(&self.session, &mut self.open, self.subscriber.version, waiter, self.session.control_log())
 		})?
 		.with_stats(self.subscriber.origin.stats());
 		stream.writer.buffer(&lite::ControlType::Probe)?;
@@ -2688,7 +2738,7 @@ impl ProbeStream {
 			let mut budget = kio::coop::Budget::new(32);
 			loop {
 				ready!(budget.poll_yield(waiter));
-				let Some(probe) = ready!(stream.reader.poll_decode_maybe::<lite::Probe>(waiter))? else {
+				let Some(probe) = ready!(stream.reader.poll_recv::<lite::Probe>(waiter)).optional(&self.subscriber.session)? else {
 					break Poll::Ready(Ok(()));
 				};
 				bandwidth.set(probe.bitrate.map(bandwidth::Rate::from_bps))?;
@@ -2758,11 +2808,6 @@ impl AnnouncePrefix {
 	/// Fails the session on any error, [`Error::TooManyRequests`] included: a peer
 	/// announcing more than the session allows loses the session.
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		self.poll_run(waiter)
-			.map_err(|err| lite::error::control(&mut self.subscriber.session.clone(), err))
-	}
-
-	fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		// Opening the control stream (after the GOAWAY gate).
 		let mut stream: Stream<Transport, Version> = wait!(Open => Stream::poll_open(
 			&self.subscriber.session,
@@ -2791,7 +2836,7 @@ impl AnnouncePrefix {
 
 		// Lite05+: reading the publisher's ANNOUNCE_OK.
 		let ok = wait!(ReadOk => match self.subscriber.version.has_announce_ok() {
-			true => stream.reader.poll_decode::<lite::AnnounceOk>(waiter).map_ok(Some),
+			true => stream.reader.poll_recv::<lite::AnnounceOk>(waiter).map(|msg| msg.announce().required(&self.subscriber.session)).map_ok(Some),
 			false => Poll::Ready(Ok(None)),
 		})?;
 		// The publisher reports its own origin id, which we stamp onto every received
@@ -2830,7 +2875,7 @@ impl AnnouncePrefix {
 				let budget = run.announced.slots.available();
 				stream
 					.reader
-					.poll_decode_with(waiter, |r| lite::AnnounceInit::decode_within(r, *version, budget))
+					.poll_recv_with(waiter, |r| lite::AnnounceInit::decode_within(r, *version, budget)).map(|msg| msg.announce().required(&self.subscriber.session))
 					.map_ok(Some)
 			}
 			_ => Poll::Ready(Ok(None)),
@@ -2877,7 +2922,7 @@ impl AnnouncePrefix {
 			// ends Pending, so the routes below are still served this turn.
 			let mut budget = kio::coop::Budget::new(32);
 			while budget.poll_yield(waiter).is_ready() {
-				match stream.reader.poll_decode_maybe::<lite::AnnounceBroadcast>(waiter) {
+				match stream.reader.poll_recv::<lite::AnnounceBroadcast>(waiter).map(|msg| msg.announce().optional(&self.subscriber.session)) {
 					Poll::Ready(Ok(Some(announce))) => {
 						if run.initial > 0 {
 							match announce {
@@ -2949,10 +2994,11 @@ struct SourceServe {
 	route: Option<kio::Consumer<()>>,
 	// A dedicated close-watch handle, since each pending operation needs its own.
 	closed: Transport,
-	tracks: kio::Tasks<TrackServeRun>,
+	// Prove these nested tasks separately from the session's source task set.
+	tracks: SendCell<kio::Tasks<TrackServeRun>>,
 	/// Answers the datagram tracks consumers ask the source for.
 	datagram_requests: crate::broadcast::DatagramRequests,
-	datagrams: kio::Tasks<DatagramServe>,
+	datagrams: SendCell<kio::Tasks<DatagramServe>>,
 	// The source ended: no more track requests will arrive.
 	ended: bool,
 	/// Answers listings of the source with the peer's TRACKS.
@@ -2967,7 +3013,7 @@ struct TracksRecv {
 	open: crate::transport::open::Open,
 	session: Transport,
 	stream: Option<Stream<Transport, Version>>,
-	/// What the peer lists, by kind then name, each holding an `announces` slot: discovery
+	/// What the peer lists, by kind then name, each holding a `tracks` slot: discovery
 	/// state the peer makes us hold.
 	listed: TracksListed,
 	synced: bool,
@@ -3017,6 +3063,7 @@ enum Listing {
 	/// Like [`Self::Removed`].
 	Finished(crate::broadcast::Kind, Option<Arc<str>>),
 	Synced,
+	Incomplete,
 }
 
 impl TracksRecv {
@@ -3047,19 +3094,22 @@ impl TracksRecv {
 			}
 		};
 		ready!(stream.writer.poll_flush(waiter))?;
+		let resync = ready!(source.subscriber.peer_setup.poll_track_resync(waiter));
 		loop {
 			ready!(self.budget.poll_yield(waiter));
 			// Resolved while the name is still the wire's: only a new listing copies it, and
 			// a removal is a lookup.
 			let listed = &self.listed;
-			let event = ready!(stream.reader.poll_decode_maybe_with(waiter, |r| {
+			let event = ready!(stream.reader.poll_recv_with(waiter, |r| {
 				Ok(match lite::TracksEvent::decode(r, version)? {
 					lite::TracksEvent::Added { name, info } => Listing::Added(name.as_ref().into(), info),
 					lite::TracksEvent::Removed { kind, name } => Listing::Removed(kind, listed.known(kind, &name)),
 					lite::TracksEvent::Finished { kind, name } => Listing::Finished(kind, listed.known(kind, &name)),
 					lite::TracksEvent::Synced => Listing::Synced,
+					lite::TracksEvent::Incomplete => Listing::Incomplete,
 				})
-			}))?;
+			}))
+			.optional(&source.subscriber.session)?;
 			self.unanswered = None;
 			let Some(event) = event else {
 				return Poll::Ready(Ok(()));
@@ -3068,9 +3118,12 @@ impl TracksRecv {
 				Listing::Added(name, info) => {
 					let listed = self.listed.of(info.kind());
 					if listed.contains_key(&name) {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(protocol_violation(
+							&source.subscriber.session,
+							"duplicate TRACKS event",
+						)));
 					}
-					let slot = source.subscriber.announces.acquire()?;
+					let slot = source.subscriber.tracks.acquire()?;
 					match info {
 						lite::Listed::Track(info) => source.lister.add(name.clone(), crate::track::Info::from(info))?,
 						lite::Listed::Datagrams(info) => source.lister.add(name.clone(), datagram::Info::from(info))?,
@@ -3078,18 +3131,33 @@ impl TracksRecv {
 					listed.insert(name, slot);
 				}
 				Listing::Removed(kind, name) => {
-					let name = name.ok_or(Error::ProtocolViolation)?;
+					let name =
+						name.ok_or_else(|| protocol_violation(&source.subscriber.session, "unknown listed track"))?;
 					self.listed.of(kind).remove(&name);
 					source.lister.remove(kind, name)?;
 				}
 				Listing::Finished(kind, name) => {
-					let name = name.ok_or(Error::ProtocolViolation)?;
+					let name =
+						name.ok_or_else(|| protocol_violation(&source.subscriber.session, "unknown listed track"))?;
 					self.listed.of(kind).remove(&name);
 					source.lister.finish(kind, name)?;
 				}
+				Listing::Incomplete => {
+					if !resync || !self.synced {
+						return Poll::Ready(Err(protocol_violation(
+							&source.subscriber.session,
+							"unexpected TRACKS_INCOMPLETE",
+						)));
+					}
+					self.synced = false;
+					source.lister.unsync();
+				}
 				Listing::Synced => {
 					if std::mem::replace(&mut self.synced, true) {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(protocol_violation(
+							&source.subscriber.session,
+							"duplicate TRACKS event",
+						)));
 					}
 					// Synced when the peer is, so a track listed after it is new upstream too.
 					source.lister.synced();
@@ -3100,6 +3168,18 @@ impl TracksRecv {
 }
 
 impl SourceServe {
+	fn gate(&self) -> crate::auth::Gate {
+		if self.route.is_none() {
+			crate::auth::Gate::direct(self.subscriber.auth.clone(), self.path.clone())
+		} else {
+			crate::auth::Gate::new(
+				self.subscriber.auth.clone(),
+				self.path.clone(),
+				crate::auth::Direction::Subscribe,
+			)
+		}
+	}
+
 	fn new(mut subscriber: Subscriber, minted: MintedSource) -> Self {
 		if subscriber.version.has_datagrams() && !subscriber.version.has_datagram_tracks() {
 			subscriber.legacy_datagrams = Default::default();
@@ -3117,8 +3197,8 @@ impl SourceServe {
 			dynamic: minted.handlers.tracks,
 			route: minted.route,
 			closed,
-			tracks: kio::Tasks::new(),
-			datagrams: kio::Tasks::new(),
+			tracks: SendCell::default(),
+			datagrams: SendCell::default(),
 			ended: false,
 		}
 	}
@@ -3145,11 +3225,7 @@ impl SourceServe {
 						listed: TracksListed::default(),
 						synced: false,
 						budget: kio::coop::Budget::new(32),
-						gate: crate::auth::Gate::new(
-							self.subscriber.auth.clone(),
-							self.path.clone(),
-							crate::auth::Direction::Subscribe,
-						),
+						gate: self.gate(),
 						unanswered: Some(self.dynamic.validity().start()),
 					});
 				}
@@ -3167,7 +3243,6 @@ impl SourceServe {
 						self.lister.end();
 					}
 					Poll::Ready(Err(err)) => {
-						let err = lite::error::control(&mut self.subscriber.session.clone(), err);
 						tracing::debug!(broadcast = %self.path, %err, "tracks failed");
 						if let Some(stream) = recv.stream.take() {
 							stream.writer.abort(&err);
@@ -3204,6 +3279,7 @@ impl kio::Task for SourceServe {
 			}
 			if let Poll::Ready(Ok(request)) = self.datagram_requests.poll_requested(waiter) {
 				let serve = DatagramServe::new(
+					self.gate(),
 					self.subscriber.clone(),
 					self.path.clone(),
 					(self.identity.clone(), self.node),
@@ -3342,6 +3418,7 @@ enum DatagramState {
 
 impl DatagramServe {
 	fn new(
+		gate: crate::auth::Gate,
 		subscriber: Subscriber,
 		path: Path,
 		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeName>),
@@ -3352,7 +3429,7 @@ impl DatagramServe {
 		let id = subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
 		Self {
 			open: Default::default(),
-			gate: crate::auth::Gate::new(subscriber.auth.clone(), path.clone(), crate::auth::Direction::Subscribe),
+			gate,
 			_working: subscriber.session.work().start(),
 			closed: subscriber.session.clone(),
 			subscriber,
@@ -3462,7 +3539,8 @@ impl DatagramServe {
 				DatagramState::Info { stream, .. } => {
 					self.validity.check_unanswered(waiter)?;
 					ready!(stream.writer.poll_flush(waiter))?;
-					let info = ready!(stream.reader.poll_decode::<lite::DatagramsInfo>(waiter))?;
+					let info = ready!(stream.reader.poll_recv::<lite::DatagramsInfo>(waiter))
+						.required(&self.subscriber.session)?;
 					let DatagramState::Info {
 						request,
 						stream,
@@ -3511,13 +3589,8 @@ impl DatagramServe {
 					priority,
 				} => {
 					// Nothing follows DATAGRAMS_INFO but the publisher's end.
-					let ended = match ready_or(stream.reader.poll_decode_maybe::<lite::DatagramsInfo>(waiter)) {
-						Some(Ok(None)) => Some(Ok(())),
-						Some(Ok(Some(_))) => return Poll::Ready(Err(Error::ProtocolViolation)),
-						Some(Err(err)) => Some(Err(err)),
-						None => None,
-					};
-					if let Some(end) = ended {
+					if let Poll::Ready(end) = stream.reader.poll_recv::<NoUpdate>(waiter) {
+						let end = end.optional(&self.subscriber.session).map(|_| ());
 						let DatagramState::Live { producer, stream, .. } =
 							std::mem::replace(&mut self.state, DatagramState::Done)
 						else {
@@ -3648,14 +3721,6 @@ impl DatagramServe {
 			}
 			DatagramState::Ending { .. } | DatagramState::Finish { .. } | DatagramState::Done => {}
 		}
-	}
-}
-
-/// A ready poll's value, or `None` while pending.
-fn ready_or<T>(poll: Poll<T>) -> Option<T> {
-	match poll {
-		Poll::Ready(value) => Some(value),
-		Poll::Pending => None,
 	}
 }
 
@@ -3802,8 +3867,10 @@ struct SubStream {
 	/// The `Subscriber Max Age` a wire before lite-07 carries, echoed in every
 	/// SUBSCRIBE_UPDATE; refreshed as the downstream aggregate changes.
 	max_delay: Option<Duration>,
+	/// A legacy DROP can cross an update, so only the narrowest finite max ever asked is safe.
+	drop_budget: Option<Duration>,
 	/// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked
-	/// ended at, `None` once one followed the live edge or two ended apart: the cap a lite-07
+	/// ended at, `None` once one followed the live edge or two ended apart: the cap a
 	/// stale drop is recorded within, so a reader capped alike settles on it. The wire does not
 	/// say which update a drop crossed, so a cap that ever varied settles no capped reader.
 	stale_cap: Option<u64>,
@@ -3868,6 +3935,8 @@ struct SubStream {
 	end: Option<lite::SubscribeEnd>,
 	/// The refresh join's wanted group, restated in every SUBSCRIBE_UPDATE.
 	wanted: Option<u64>,
+	/// A newer wanted group held until the live joins out when it was first seen are answered.
+	held: Option<HeldRefresh>,
 	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed`].
 	fed_dirty: bool,
 	/// Until the publisher's first response, what the source must still hold: a SUBSCRIBE
@@ -3876,6 +3945,14 @@ struct SubStream {
 	unanswered: Option<crate::model::broadcast::RequestValidity>,
 	/// Holds the session busy for as long as the subscription is open.
 	_working: crate::session::Working,
+}
+
+/// A refresh request a relay holds back: the wanted group it asks for, and the Range ID next
+/// assigned once the update that saw it was edited, below which every live join answers first.
+#[derive(Clone, Copy)]
+struct HeldRefresh {
+	wanted: u64,
+	before: u64,
 }
 
 impl SubStream {
@@ -3951,7 +4028,7 @@ impl SubStream {
 						let budget = asked.min(crate::track::budget(max));
 						// Kept with it, so a retune wider after it lands still finds the answer narrower.
 						self.join_budgets.insert(id, budget);
-						entry.insert(serving.answer_join(min, through(range.end), start, budget));
+						entry.insert(serving.answer_join(id, min, through(range.end), start, budget));
 					}
 					continue;
 				}
@@ -3975,7 +4052,7 @@ impl SubStream {
 		}
 		serving.time_starts(times);
 		let live = &self.live;
-		serving.retain_joins(|min, end| live.iter().any(|(_, range)| wire_join(range) == Some((min, end))));
+		serving.retain_joins(|id, min, end| live.get(id).is_some_and(|range| wire_join(range) == Some((min, end))));
 	}
 
 	/// Declare on the copy where the live feed starts, by [`Self::feed_start`], so a reader
@@ -4126,6 +4203,16 @@ impl SubStream {
 			}
 			_ => None,
 		}
+	}
+
+	/// Whether a live join with a Range ID below `before` still awaits its SUBSCRIBE_START. A
+	/// refresh asked meanwhile can land its fresh group here ahead of that answer, superseding
+	/// the cached group the joiner is owed first. A join already placed needs no answer.
+	fn joining(&self, before: u64) -> bool {
+		self.live.reports_starts()
+			&& self.live.iter().any(|(id, range)| {
+				id < before && matches!(range.start, Some(lite::Anchor::Live { .. })) && !self.starts.contains_key(&id)
+			})
 	}
 
 	/// Whether the live range `id` is the demand's, which alone says where the live feed is:
@@ -4702,8 +4789,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 	// Cleared before polling, so a request landing mid-pass queues the route again.
 	entry.wake.popped();
 	let cx = std::task::Context::from_waker(&entry.waker);
-	let route_waiter = entry.park.hold(&cx);
-	while let Poll::Ready(Some(request)) = entry.dynamic.poll_requested(route_waiter) {
+	while let Poll::Ready(Some(request)) = entry.park.poll(&cx, |waiter| entry.dynamic.poll_requested(waiter)) {
 		// The request path is absolute; the wire (and our origin handle)
 		// speak paths relative to the session's root.
 		let Some(path) = request.path().strip_prefix(root) else {
@@ -4848,6 +4934,9 @@ impl TrackServe {
 	/// Watches whether the session still lets us receive this broadcast from the peer:
 	/// our grant, and the ceiling on what the peer may publish.
 	fn gate(&self) -> crate::auth::Gate {
+		if self.route.is_none() {
+			return crate::auth::Gate::direct(self.subscriber.auth.clone(), self.path.clone());
+		}
 		crate::auth::Gate::new(
 			self.subscriber.auth.clone(),
 			self.path.clone(),
@@ -4991,6 +5080,9 @@ impl TrackServe {
 						let policy = lite::Policy::top(ranges.iter().map(lite::Range::policy));
 						(active.priority, active.order) = (policy.priority, policy.order);
 						active.max_delay = max_age;
+						if let Some(age) = max_age {
+							active.drop_budget = Some(active.drop_budget.map_or(age, |old| old.min(age)));
+						}
 						// A lowered floor owes groups nobody asked for until now, in the session's
 						// tail as well as in the track's arrivals, which its start declaration
 						// restarts.
@@ -5105,8 +5197,14 @@ impl TrackServe {
 			meta: self.meta,
 		};
 		// One that can't go out leaves no room, and fails as it would have.
-		msg.encode_bytes(self.subscriber.version)
-			.map_or(usize::MAX, |bytes| bytes.len())
+		let version = self.subscriber.version;
+		// Reserve the variable-length strings and room for the ID, lengths and open range.
+		// Only the size is needed, so keep the scratch buffer out of Bytes.
+		let strings =
+			self.path.as_str().len() + self.name.len() + self.identity.as_ref().map_or(0, |id| id.as_str().len());
+		let mut buf = Vec::with_capacity(strings + 4 * crate::coding::varint::MAX_LEN);
+		msg.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
+			.map_or(usize::MAX, |()| buf.len())
 	}
 
 	/// What a SUBSCRIBE carries for the demand `pref`: the subscription and its ranges, or
@@ -5211,6 +5309,7 @@ impl TrackServe {
 		let mut establish = self.register(
 			request,
 			Some(Accepted {
+				recovery: false,
 				producer: producer.clone(),
 				framing,
 			}),
@@ -5245,6 +5344,7 @@ impl TrackServe {
 			return;
 		};
 		let copy = Accepted {
+			recovery: false,
 			producer: producer.clone(),
 			framing,
 		};
@@ -5294,6 +5394,7 @@ impl TrackServe {
 		let session = self.subscriber.session.clone();
 		Establish {
 			open: Default::default(),
+			stall: Default::default(),
 			validity: self.validity.start(),
 			serve: self.clone(),
 			_working: session.work().start(),
@@ -5404,6 +5505,8 @@ struct Request {
 struct Establish {
 	/// Its place in line for the peer's stream credit while its stream opens.
 	open: crate::transport::open::Open,
+	/// Lite-07 with live demand, not one-shot: whether that credit stopped returning.
+	stall: crate::transport::open::Stall,
 	validity: crate::model::broadcast::RequestValidity,
 	serve: TrackServe,
 	session: Transport,
@@ -5442,12 +5545,22 @@ impl Establish {
 		#[every_poll]
 		self.validity.check(waiter)?;
 
-		let mut stream: Stream<Transport, Version> = wait!(Open => Stream::poll_open(
-			&self.session,
-			&mut self.open,
-			self.serve.subscriber.version,
-			waiter
-		))?;
+		let mut stream: Stream<Transport, Version> = wait!(Open => {
+			let version = self.serve.subscriber.version;
+			let opened = Stream::poll_open(&self.session, &mut self.open, version, waiter);
+			// A lite-07 live subscription's TRACK stays open until this answers, so credit held
+			// by subscriptions that never end could leave both waiting for good. A one-shot
+			// recovery holds no TRACK, so it waits like a fill.
+			if opened.is_pending()
+				&& version.keeps_subscribe_open()
+				&& self.demand.is_some()
+				&& !self.fin
+				&& self.stall.poll(&self.open, &self.serve.subscriber.runtime, waiter).is_ready()
+			{
+				return Poll::Ready(Err(Error::StreamCredit));
+			}
+			opened
+		})?;
 		let policy = self.policy();
 		let msg = lite::Subscribe {
 			identity: self.serve.identity.clone(),
@@ -5479,10 +5592,13 @@ impl Establish {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
 				return Poll::Ready(Err(Error::from_transport(err)));
 			}
-			stream.reader.poll_decode::<lite::SubscribeResponse>(waiter)
+			stream.reader.poll_recv::<lite::SubscribeResponse>(waiter).map(|received| received.required(&self.serve.subscriber.session))
 		})?;
 		if !matches!(resp, lite::SubscribeResponse::Ok(_)) {
-			return Poll::Ready(Err(Error::ProtocolViolation));
+			return Poll::Ready(Err(protocol_violation(
+				&self.serve.subscriber.session,
+				"expected SUBSCRIBE_OK",
+			)));
 		}
 		Poll::Ready(Ok(self.activate(stream, true)))
 	}
@@ -5514,6 +5630,7 @@ impl Establish {
 			stream,
 			id: self.id,
 			max_delay: self.max_age,
+			drop_budget: self.max_age,
 			stale_cap: cap_of(&live),
 			start: self.subscription.start(),
 			live,
@@ -5536,6 +5653,7 @@ impl Establish {
 			declared: None,
 			end: None,
 			wanted: None,
+			held: None,
 			fed_dirty: true,
 			_working: self.session.work().start(),
 		}
@@ -5549,7 +5667,8 @@ struct Pipelined {
 	state: PipelinedState,
 }
 
-#[expect(
+// `allow`, not `expect`: whether the gap crosses clippy's threshold depends on the target.
+#[allow(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
 )]
@@ -5596,7 +5715,7 @@ struct TrackServeRun {
 	/// Lite-05/06: the name's datagram track, taking the datagrams its subscription carries.
 	datagrams: Option<SharedDatagrams>,
 	/// The copy once the publisher finished it, still serving fills below its end.
-	finished: Option<FinishedServe>,
+	finished: Option<Box<FinishedServe>>,
 }
 
 /// A copy whose publisher finished the track, which still takes a group below its end that a
@@ -5704,13 +5823,12 @@ impl FinishedServe {
 	}
 
 	/// Whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`). On lite-07, frame
-	/// slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE); an older wire has no
-	/// request for part of a group, so it refuses them.
+	/// slices / flights go on `SubFillRun`. Older wires replay suffixes from frame zero.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
-		if whole_groups(&fill) {
+		if whole_groups(&fill) || (!serve.subscriber.version.has_ranges() && replayable(&fill)) {
 			self.range_fills.push(fill);
 		} else if serve.subscriber.version.has_ranges() {
 			let info = FetchInfo::Known(serving.info().clone());
@@ -5740,12 +5858,13 @@ impl FinishedServe {
 			}
 			let _ = self.fetches.poll(waiter);
 			let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
+			// Recovery closes the session on a violation. Keep the copy until the
+			// close below supplies its reason, even if a recovery failed locally.
 			if let Err(err) = self.range_fills.poll(serve, serving, None, read, waiter) {
-				// A recovery's publisher broke the protocol, which closes the session.
-				lite::error::control(&mut serve.subscriber.session.clone(), err);
+				tracing::debug!(%err,"finished track recovery ended");
 			}
 			if let Err(err) = self.probe(serve, read, waiter) {
-				lite::error::control(&mut serve.subscriber.session.clone(), err);
+				tracing::debug!(%err,"finished track probe ended");
 			}
 			if self.serving.is_none() {
 				return Poll::Ready(());
@@ -5851,10 +5970,6 @@ impl Drop for SharedDatagrams {
 	}
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
 	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather
@@ -6114,8 +6229,8 @@ impl TrackServeRun {
 						}
 					}
 					pending_fills.retain_mut(|fill| fill.poll_withdrawn(waiter).is_pending());
-					// TRACK opens first: its stream fails fast without credit, where a fetch's
-					// waits for it, so fetches opened ahead could starve their own prerequisite.
+					// TRACK opens first: its SUBSCRIBE and any fetch that needs its answer wait
+					// behind it in line for credit.
 					let subscribed = pipelined
 						.as_ref()
 						.is_some_and(|subscribing| matches!(subscribing.state, PipelinedState::Open(_)));
@@ -6125,7 +6240,7 @@ impl TrackServeRun {
 						None => Poll::Pending,
 					};
 					let res = match (started, failed, fetched) {
-						(Err(err), _, _) | (_, Poll::Ready(err), _) => Err(err),
+						(Err(err), _, _) | (_, Poll::Ready(err), _) => Err(err.into()),
 						(_, _, Poll::Ready(res)) => res,
 						(_, _, Poll::Pending) => {
 							let _ = fetches.poll(waiter);
@@ -6161,16 +6276,10 @@ impl TrackServeRun {
 							known.resolve(Ok(info));
 							self.state = TrackRunState::Serve(serve_loop);
 						}
-						Err(err) => {
-							let err = lite::error::control(&mut self.serve.subscriber.session.clone(), err);
+						Err(refusal) => {
+							let err = refusal.error().clone();
 							let broadcast = self.serve.subscriber.log_path(&self.serve.path);
-							match &err {
-								// A request racing the route's removal: a normal outcome.
-								Error::Stream(crate::StreamError::Unroutable) => {
-									tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed")
-								}
-								err => tracing::warn!(%broadcast, track = %self.serve.name, %err, "track info failed"),
-							}
+							tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed");
 							// The fetches sent alongside fail with it, resetting their streams.
 							known.resolve(Err(err.clone()));
 							for fill in pending_fills {
@@ -6184,7 +6293,7 @@ impl TrackServeRun {
 								pipelined.abort(&self.serve, &err);
 							}
 							self.serve.close_if_ending();
-							request.reject(err);
+							request.refuse(refusal);
 							return Poll::Ready(());
 						}
 					}
@@ -6239,7 +6348,7 @@ impl TrackServeRun {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
 									.map_or((0, Vec::new()), |demand| (demand.policy().priority, demand.asks));
-								self.finished = Some(FinishedServe {
+								self.finished = Some(Box::new(FinishedServe {
 									serving: Some(serve_loop.serving),
 									asks,
 									priority,
@@ -6250,14 +6359,13 @@ impl TrackServeRun {
 									fetches: serve_loop.fetches,
 									range_fills: serve_loop.range_fills.finish_feed(),
 									closed: serve_loop.closed,
-								});
+								}));
 							}
 							if let Some(datagrams) = &mut self.datagrams {
 								datagrams.end(Ok(()));
 							}
 						}
 						ServeEnd::GiveBack(err) => {
-							let err = lite::error::control(&mut self.serve.subscriber.session.clone(), err);
 							if let Some(datagrams) = &mut self.datagrams {
 								datagrams.end(Err(err.clone()));
 							}
@@ -6315,18 +6423,15 @@ impl TrackServeRun {
 						match res {
 							Recv::Message(_) => {}
 							// The publisher's FIN in reply, or a reset: the stream is done.
-							Recv::Ended | Recv::Reset(_) => {
+							Recv::Ended | Recv::Reset(..) | Recv::Truncated(_) => {
 								*reader = None;
 								break;
 							}
 							// Malformed bytes are a protocol violation here as on any Subscribe
 							// Stream, which closes the session; a reset or a FIN inside a message
 							// is not.
-							Recv::Malformed(_) => {
-								let _ = lite::error::control(
-									&mut self.serve.subscriber.session.clone(),
-									Error::ProtocolViolation,
-								);
+							Recv::Malformed(err) => {
+								protocol_violation(&self.serve.subscriber.session, err);
 								*reader = None;
 								break;
 							}
@@ -6351,6 +6456,19 @@ impl TrackServeRun {
 
 impl Drop for TrackServeRun {
 	fn drop(&mut self) {
+		// The last unsubscribe removes the map entry before the copy's last reader
+		// leaves. End that copy too, after SubscriptionCleanup has settled active tails.
+		let copy = match &self.state {
+			TrackRunState::Serve(run) => Some(&run.serving),
+			_ => self.finished.as_ref().and_then(|run| run.serving.as_ref()),
+		};
+		if let Some(copy) = copy {
+			let end = self.serve.subscriber.ended.lock().clone();
+			if let Some(err) = end {
+				let _ = copy.clone().abort(err);
+			}
+			return;
+		}
 		// Still waiting on TRACK_INFO: the request has no copy for the driver's abort to
 		// end. Reject with the session's error.
 		let TrackRunState::Info {
@@ -6406,7 +6524,7 @@ impl TrackInfoFetch {
 		serve: &TrackServe,
 		subscribed: bool,
 		waiter: &kio::Waiter,
-	) -> Poll<Result<(track::Info, HeldTrack), Error>> {
+	) -> Poll<Result<(track::Info, HeldTrack), track::Refusal>> {
 		#[every_poll]
 		if subscribed && matches!(self.state, TrackInfoState::Read(..) | TrackInfoState::Properties(..)) {
 			// The request is on the wire: withdrawal leaves it to its answer, just like
@@ -6415,7 +6533,7 @@ impl TrackInfoFetch {
 		} else {
 			self.validity.check(waiter)?;
 			if withdrawn(serve, waiter) {
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable).into()));
 			}
 		}
 
@@ -6433,10 +6551,10 @@ impl TrackInfoFetch {
 
 		let (ietf, info) = wait!(Read => {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
-				return Poll::Ready(Err(Error::from_transport(err)));
+				return Poll::Ready(Err(Error::from_transport(err).into()));
 			}
 			match serve.subscriber.peer_setup.poll_ietf(waiter) {
-				Poll::Ready(ietf) => stream.reader.poll_decode::<lite::TrackInfo>(waiter).map_ok(|info| (ietf, info)),
+				Poll::Ready(ietf) => stream.reader.poll_recv::<lite::TrackInfo>(waiter).map(|msg| msg.required(&serve.subscriber.session).map_err(track::Refusal::from)).map_ok(|info| (ietf, info)),
 				Poll::Pending => Poll::Pending,
 			}
 		})?;
@@ -6453,13 +6571,13 @@ impl TrackInfoFetch {
 		// Reading the TRACK_PROPERTIES the `ietf` extension sends after TRACK_INFO.
 		let properties = wait!(Properties => {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
-				return Poll::Ready(Err(Error::from_transport(err)));
+				return Poll::Ready(Err(Error::from_transport(err).into()));
 			}
-			stream.reader.poll_decode::<lite::ietf::TrackProperties>(waiter)
+			stream.reader.poll_recv::<lite::ietf::TrackProperties>(waiter).map(|msg| msg.required(&serve.subscriber.session))
 		})?;
 		// Refused as moq-transport ingress refuses it.
 		if let Some(refusal) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
-			return Poll::Ready(Err(refusal.into()));
+			return Poll::Ready(Err(Error::from(refusal).into()));
 		}
 		info.properties = properties.0;
 		Poll::Ready(Ok((info, HeldTrack(stream))))
@@ -6554,15 +6672,12 @@ enum FedState {
 	Active,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum ServeMode {
 	/// Selecting the next event.
 	Select,
 	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile.
-	Establish(Establish),
+	/// Keep setup off the live track's task slot while it waits in Select.
+	Establish(Box<Establish>),
 	/// The publisher FINned once the track ended, as before lite-07, but QUIC does not order
 	/// streams: keep the subscription routable until every owed group is accounted for. The
 	/// grace bounds an unaccounted key. Lite-07 keeps serving
@@ -6799,7 +6914,7 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: whole-group fills ride a subscription of their own via `range_fills`;
+	/// - On lite-05/06: whole groups and suffixes ride a subscription of their own via `range_fills`;
 	///   frame slices and flights wait on the live feed, as there is no FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
@@ -6815,7 +6930,7 @@ impl ServeLoop {
 				let info = FetchInfo::Known(self.serving.info().clone());
 				self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 			}
-		} else if serve.subscriber.version.has_track_stream() && whole_groups(&fill) {
+		} else if serve.subscriber.version.has_track_stream() && replayable(&fill) {
 			self.range_fills.push(fill);
 		} else {
 			// Nothing on the wire asks for part of a group: wait for the live feed, which a
@@ -6918,7 +7033,7 @@ impl ServeLoop {
 		match pipelined.state {
 			PipelinedState::Opening(mut establish) => {
 				establish.parked = true;
-				self.mode = ServeMode::Establish(establish);
+				self.mode = ServeMode::Establish(Box::new(establish));
 			}
 			PipelinedState::Open(mut active) => {
 				active.parked = true;
@@ -6988,7 +7103,7 @@ impl ServeLoop {
 				self.linger.set(None);
 				// A fresh subscription may deliver what the last one would not.
 				self.range_fills.forget_refused();
-				self.mode = ServeMode::Establish(est);
+				self.mode = ServeMode::Establish(Box::new(est));
 			}
 			Begin::None => {}
 		}
@@ -7022,7 +7137,10 @@ impl ServeLoop {
 			|| (start.largest == lite::Edge::Unknown && range.is_some_and(|range| range.follows_live()))
 		{
 			tracing::warn!(track = %serve.name, id, "unexpected subscribe start");
-			return Err(Error::ProtocolViolation);
+			return Err(protocol_violation(
+				&serve.subscriber.session,
+				"unexpected SUBSCRIBE_START",
+			));
 		}
 		// One retired since is owed nothing.
 		if range.is_none() {
@@ -7115,7 +7233,7 @@ impl ServeLoop {
 			lite::SubscribeResponse::End(end) => {
 				if active.end.is_some() {
 					tracing::warn!(track = %serve.name, group = end.group, "duplicate subscribe finish");
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(&serve.subscriber.session, "duplicate SUBSCRIBE_END"));
 				}
 				// Lower groups may still be on the wire, behind a higher
 				// one, so the end holds readers at a hole until it fills or
@@ -7130,7 +7248,10 @@ impl ServeLoop {
 					&& let Err(err) = self.serving.finish_at(Position::group(end.group))
 				{
 					tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(
+						&serve.subscriber.session,
+						"SUBSCRIBE_END below a received group",
+					));
 				}
 				active.end = Some(end.clone());
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
@@ -7208,49 +7329,44 @@ impl ServeLoop {
 			// The publisher will never send these groups on this subscription, so each of the
 			// three is accounted for without a stream, and is final on the subscription.
 			//
-			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
-			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
-			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read. A group a fill still owes is left to the fill's
-			// recovery, which asks with no max delay: the publisher answers both, and which lands
-			// first must not decide what the reader gets.
+			// A recovery may already be streaming the same key on another subscription.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
 					return Ok(());
 				}
 				let now = serve.subscriber.runtime.now();
-				match serve.subscriber.version.has_skip() {
-					true => {
-						let writers = active
-							.tail
-							.write()
-							.map(|mut tail| tail.drop_groups(groups.clone(), now))
-							.unwrap_or_default();
-						self.serving.drop_received(groups.clone(), writers);
-						self.range_fills.refuse(groups, Refusal::Scoped);
+				let version = serve.subscriber.version;
+				if !version.has_track_stream() {
+					if let Ok(mut tail) = active.tail.write() {
+						tail.account(groups.clone(), now);
 					}
-					false => {
-						if let Ok(mut tail) = active.tail.write() {
-							tail.account(groups.clone(), now);
-						}
-						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
-						// drop is recorded for it too.
-						let owed = match serve.subscriber.version.has_track_stream() {
-							true => self.serving.fills_owe(groups.clone()),
-							false => rangemap::RangeSet::new(),
-						};
-						let mut given = rangemap::RangeSet::new();
-						given.insert(groups.clone());
-						for owed in owed.iter() {
-							given.remove(owed.clone());
-						}
-						for given in given.iter() {
-							self.serving.give_up(given.clone(), track::Hole::superseded());
-						}
-						self.feed_fetches.give_up_stale(&owed);
-						self.range_fills.refuse(groups, Refusal::Stale);
+					self.serving.give_up(groups, track::Hole::superseded());
+					return Ok(());
+				}
+				let writers = active
+					.tail
+					.write()
+					.map(|mut tail| tail.drop_groups(groups.clone(), now))
+					.unwrap_or_default();
+				if version.has_skip() {
+					self.serving.drop_received(groups.clone(), writers);
+					self.range_fills.refuse(groups, Refusal::Scoped);
+					return Ok(());
+				}
+				track::Producer::abort_legacy(writers);
+				if let Some(budget) = active.drop_budget {
+					// Wider readers and independent fetches can still ask for these groups.
+					self.serving
+						.give_up(groups, track::Hole::stale(budget).capped(active.stale_cap));
+				} else {
+					// Unbounded feeds must settle ordered gaps without a recovery per gap.
+					let owed = self.serving.fills_owe(groups.clone());
+					for gap in owed.gaps(&groups) {
+						self.serving.legacy_gap(gap);
 					}
+					self.feed_fetches.give_up_stale(&owed);
+					self.range_fills.refuse(groups, Refusal::Stale);
 				}
 			}
 			// Lite-07: starts never produced. A skip ends no reader, replaces any drop of the same
@@ -7645,10 +7761,34 @@ impl ServeLoop {
 								self.largest = Some(largest.group);
 							}
 						}
+						// A new request waits on the live joins out when it was first seen, so the
+						// joiners read the cached group before the fresh one; later joins don't hold it.
+						let newer = self.largest.and_then(|largest| {
+							(self.demand.peek_asked(waiter))
+								.filter(|&wanted| wanted > largest && active.wanted != Some(wanted))
+						});
+						// Each request keeps its own cutoff: a new one, or none, replaces the last.
+						let held = match newer {
+							Some(wanted) => {
+								let held = match active.held {
+									Some(held) if held.wanted == wanted => held,
+									_ => HeldRefresh {
+										wanted,
+										before: active.live.next(),
+									},
+								};
+								active.held = Some(held);
+								active.joining(held.before)
+							}
+							None => {
+								active.held = None;
+								false
+							}
+						};
 						// Asking marks the refresh sent, so ask only once an update can go out. Once
 						// known, the edge is re-read only when a refresh is asked.
 						if self.largest.is_some()
-							&& let Some(wanted) = self.demand.poll_asked(waiter)
+							&& !held && let Some(wanted) = self.demand.poll_asked(waiter)
 							&& active.wanted != Some(wanted)
 						{
 							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(&kio::Waiter::noop()) {
@@ -7658,6 +7798,7 @@ impl ServeLoop {
 								&& wanted > largest
 							{
 								active.wanted = Some(wanted);
+								active.held = None;
 								let ranges = active.live.unchanged();
 								if let Err(err) = buffer_update(active, ranges) {
 									return Poll::Ready(ServeEnd::GiveBack(err));
@@ -7838,7 +7979,10 @@ impl ServeLoop {
 									// track's end: with SUBSCRIBE_END from lite-05, which lite-07
 									// reads into the tail without a FIN.
 									if serve.subscriber.version.has_track_stream() && active.end.is_none() {
-										return Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation));
+										return Poll::Ready(ServeEnd::GiveBack(protocol_violation(
+											&serve.subscriber.session,
+											"missing SUBSCRIBE_END",
+										)));
 									}
 									tracing::debug!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscribe complete");
 									// Upstream FIN'd the subscription: the publisher only FINs
@@ -7857,14 +8001,21 @@ impl ServeLoop {
 								// left meanwhile. A reset gives up the subscription with its reason.
 								Recv::Malformed(err) => {
 									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
-									return Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation));
+									return Poll::Ready(ServeEnd::GiveBack(protocol_violation(
+										&serve.subscriber.session,
+										err,
+									)));
 								}
-								Recv::Reset(err) => {
+								Recv::Reset(err, _) | Recv::Truncated(err) => {
 									repoll = true;
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
-									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									if serve.subscriber.session.closing().is_local() {
+										tracing::info!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription closed");
+									} else {
+										tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									}
 									self.mode = ServeMode::Failed {
 										err,
 										tail: active.tail.consume(),
@@ -7925,8 +8076,14 @@ fn spans_groups(fill: &track::FillGroups) -> bool {
 /// Whether `fill` asks for one or more whole groups (not a flight, frame slice, or mid-group
 /// start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
 fn whole_groups(fill: &track::FillGroups) -> bool {
+	fill.start().frame == 0 && replayable(fill)
+}
+
+/// A legacy range can deliver the whole group and let the cursor skip its prefix.
+/// Flights and capped slices require a frame boundary on the wire.
+fn replayable(fill: &track::FillGroups) -> bool {
 	let last = fill.end().saturating_sub(1);
-	!fill.is_flight() && fill.start().frame == 0 && fill.group(last).frame_end().is_none()
+	!fill.is_flight() && fill.group(last).frame_end().is_none()
 }
 
 /// Serves one fill a group at a time, newest first for a descending reader, each with its
@@ -8148,12 +8305,14 @@ impl Drop for SubFillRun {
 		if matches!(self.state, SubFillState::Done) {
 			return;
 		}
-		let err = match self
-			.serve
-			.subscriber
-			.auth
-			.allows(crate::auth::Direction::Subscribe, self.serve.path.as_str())
-		{
+		let auth = &self.serve.subscriber.auth;
+		let direction = crate::auth::Direction::Subscribe;
+		let path = self.serve.path.as_str();
+		let allowed = match self.serve.route {
+			Some(_) => auth.allows(direction, path),
+			None => auth.within_limit(direction, path),
+		};
+		let err = match allowed {
 			false => Some(Error::Stream(crate::StreamError::Unauthorized)),
 			true => info_failed(&self.info),
 		};
@@ -8359,13 +8518,11 @@ impl kio::Task for SubFillRun {
 					match res {
 						Recv::Message(lite::SubscribeResponse::Start(start)) if !*started && start.id == 0 => {
 							*started = true;
-							if start.start.is_none_or(|s| s > key) {
-								if let Ok(mut tail) = self.tail.write() {
-									tail.account(key..key.saturating_add(1), now);
-								}
-								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::Stream(crate::StreamError::NotFound));
-								}
+							// FIN supplies NotFound only if no explicit verdict follows START.
+							if start.start.is_none_or(|s| s > key)
+								&& let Ok(mut tail) = self.tail.write()
+							{
+								tail.account(key..key.saturating_add(1), now);
 							}
 						}
 						// A lite-07 drop answers this request alone: it will not deliver the groups,
@@ -8425,8 +8582,10 @@ impl kio::Task for SubFillRun {
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}
 						Recv::Message(msg) => {
 							tracing::warn!(?msg, "unexpected subscribe fill response");
-							lite::error::control(&mut self.serve.subscriber.session.clone(), Error::ProtocolViolation);
-							self.finish_err(Error::ProtocolViolation);
+							self.finish_err(protocol_violation(
+								&self.serve.subscriber.session,
+								"unexpected subscribe fill response",
+							));
 							return Poll::Ready(());
 						}
 						Recv::Ended => {
@@ -8452,11 +8611,10 @@ impl kio::Task for SubFillRun {
 						}
 						Recv::Malformed(err) => {
 							tracing::warn!(%err, "malformed subscribe fill response");
-							lite::error::control(&mut self.serve.subscriber.session.clone(), Error::ProtocolViolation);
-							self.finish_err(Error::ProtocolViolation);
+							self.finish_err(protocol_violation(&self.serve.subscriber.session, err));
 							return Poll::Ready(());
 						}
-						Recv::Reset(err) => {
+						Recv::Reset(err, _) | Recv::Truncated(err) => {
 							self.finish_err(err);
 							return Poll::Ready(());
 						}

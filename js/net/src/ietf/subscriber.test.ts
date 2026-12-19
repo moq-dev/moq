@@ -3,13 +3,14 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { AuthSession } from "../auth_session.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { AuthSession, Handle } from "../auth_session.ts";
+import { Held } from "../connection/tokens.ts";
+import { ProtocolViolation, SessionCode, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { encodeVarint, Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -60,7 +61,7 @@ test("every peer is asked", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 
 	const subscriber = new Subscriber({ session });
-	subscriber.routes();
+	subscriber.wireRoutes();
 
 	expect(await nextStream(pair.client)).toBeDefined();
 });
@@ -75,7 +76,7 @@ test("an unsolicited announcement lands", async () => {
 	const session = new NativeSession(pair.server, version, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 
 	// The question we asked, which this peer never answers.
 	expect(await nextStream(pair.client)).toBeDefined();
@@ -121,7 +122,7 @@ test("an unsolicited announcement lands", async () => {
 test("an advertisement with no path is anonymous", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	expect(await nextStream(pair.client)).toBeDefined();
 
 	const stream = await Stream.open(pair.server, { version: VERSION });
@@ -164,7 +165,7 @@ async function inlineNamespace(
  * before it on the same stream have been read. Announcing an already-announced path is
  * silent by design, so it cannot be waited on directly.
  */
-async function syncInline(stream: Stream, announced: announce.Routes, cluster?: Cluster.Advert): Promise<void> {
+async function syncInline(stream: Stream, announced: announce.WireRoutes, cluster?: Cluster.Advert): Promise<void> {
 	await inlineNamespace(stream, Path.from("sentinel"), cluster);
 	expect(await announced.next()).toMatchObject({
 		prefix: Path.from("sentinel"),
@@ -186,7 +187,7 @@ test("an announcement survives until both of its sources end", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Unsolicited first, then the same path inline on the subscription.
@@ -221,8 +222,8 @@ test("announced lists routes beneath the prefix unless covering asks for those a
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
 	const prefix = Path.from("room/lobby");
-	const listed = subscriber.routes(prefix);
-	const covering = subscriber.routes(prefix, { covering: true });
+	const listed = subscriber.wireRoutes(prefix);
+	const covering = subscriber.wireRoutes(prefix, { covering: true });
 
 	// `room` could serve `room/lobby/chat`, but it lies above the prefix; `other` lies nowhere near it.
 	for (const [requestId, path] of [
@@ -247,7 +248,7 @@ test("announced lists routes beneath the prefix unless covering asks for those a
 test("a starred announcement is never listed", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const listed = subscriber.routes();
+	const listed = subscriber.wireRoutes();
 
 	// No origin accepts a `*`, so a listing never reports one.
 	for (const [requestId, path] of [
@@ -268,8 +269,8 @@ test("a starred announcement is never listed", async () => {
 test("a prefix no request can carry is refused before anything is asked", () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	expect(() => subscriber.routes(Path.from("room/*"))).toThrow(Path.InvalidPrefix);
-	expect(() => subscriber.routes(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
+	expect(() => subscriber.wireRoutes(Path.from("room/*"))).toThrow(Path.InvalidPrefix);
+	expect(() => subscriber.wireRoutes(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 });
 
 /**
@@ -284,9 +285,9 @@ test("a subscription that dies releases what it advertised", async () => {
 	const subscriber = new Subscriber({ session });
 
 	// Two feeds, so one outlives the stream that carries the advertisement.
-	const doomed = subscriber.routes();
+	const doomed = subscriber.wireRoutes();
 	const streamA = await acceptSubscribeNamespace(pair.client);
-	const survivor = subscriber.routes();
+	const survivor = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(streamA, Path.from("orphan"));
@@ -311,7 +312,7 @@ test("an entry buffered past a consumer close does not pin the path", async () =
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Both entries land in one chunk, so the second is buffered while the first is being
@@ -326,7 +327,7 @@ test("an entry buffered past a consumer close does not pin the path", async () =
 	// Whatever the loop managed to attach, the stream gave back on its way out.
 	await clock.advance(Duration.ZERO);
 
-	const fresh = subscriber.routes();
+	const fresh = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 	expect(await settlesWithin(fresh.next(), clock, Duration.millis(250))).toBe(false);
 });
@@ -345,7 +346,7 @@ test("an inline NAMESPACE that looped back through us is dropped", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// Ours coming back, then someone else's. Only the second is news.
@@ -363,7 +364,7 @@ test("an inline NAMESPACE that starts looping back is retracted", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [PEER], cost: 0n });
@@ -383,7 +384,7 @@ test("a repeated NAMESPACE reprices in place", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	await inlineNamespace(subscription, Path.from("theirs"), { hops: [PEER], cost: 4n });
@@ -407,7 +408,7 @@ test("a PUBLISH_NAMESPACE that looped back through us is refused", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -440,7 +441,7 @@ test("a NAMESPACE missing its hop path closes the session", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	subscriber.routes();
+	subscriber.wireRoutes();
 	const subscription = await acceptSubscribeNamespace(pair.client);
 
 	// The base form, which a negotiated session must never send.
@@ -498,7 +499,7 @@ test("a PUBLISH_NAMESPACE update that starts looping back is detached", async ()
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 
 	// Published by 11, relayed by the peer. Every update keeps that publisher.
@@ -553,7 +554,7 @@ test("a PUBLISH_NAMESPACE repricing is acknowledged in place", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -601,7 +602,7 @@ test("a PUBLISH_NAMESPACE update that changes the publisher applies in place", a
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 
 	const request = await Stream.open(pair.server, { version: VERSION });
@@ -786,7 +787,7 @@ test("a SUBSCRIBE_NAMESPACE carries and renews the session credential", async ()
 		});
 		auth.carry(new TextEncoder().encode("first"), false);
 		const subscriber = new Subscriber({ session, auth });
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 
 		const peer = await nextStream(pair.client, version);
 		expect(await peer.reader.u53()).toBe(SubscribeNamespace.id);
@@ -827,7 +828,7 @@ test("a refused SUBSCRIBE or SUBSCRIBE_NAMESPACE ends its stream cleanly", async
 		peer.writer.close();
 	};
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const namespace = await nextStream(pair.client);
 	expect(await namespace.reader.u53()).toBe(SubscribeNamespace.id);
 	await SubscribeNamespace.decode(namespace.reader, VERSION);
@@ -921,6 +922,33 @@ test.each(VERSIONS)(
 		track.close();
 	},
 );
+
+test.each(VERSIONS)("%p: GROUP_FIN alone before END_OF_TRACK ends after the empty group", async (version) => {
+	const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+	const props = [...encodeVarint(0x40b74, version), 0];
+	const objects = Uint8Array.of(40, props.length, ...props, 0, 0, 0, 0, 0, 4);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	expect(hooks.subscriberEnd(track)).toEqual({ group: 8n, frame: 0 });
+	track.close();
+});
+
+test.each(VERSIONS)("%p: an opaque relay preserves GROUP_FIN beside an ordinary empty object", async (version) => {
+	const { subscriber, track } = await subscribeTrack({
+		version,
+		properties: { timescale: Timescale.MICRO },
+		subscription: withMax({ delay: { max: null }, ranges: [{ start: 7n }] }),
+	});
+	// A stock server forwards the properties verbatim. No SETUP option, media codec or end status.
+	const props = [...encodeVarint(0x40b72, version), 1, 2, 0];
+	const objects = Uint8Array.of(...encodeStamped([]), 0, 0, 0, 0, 0, props.length, ...props, 0, 0);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	const group = await track.ordered().nextGroup();
+	expect((await group?.readFrame())?.payload).toEqual(Uint8Array.of(42));
+	expect((await group?.readFrame())?.payload).toEqual(new Uint8Array(0));
+	expect(await group?.readFrame()).toBeUndefined();
+	expect(group?.end).toBe(8n);
+	track.close();
+});
 
 test.each(VERSIONS)(
 	"%p: a timed group whose first object misses its Group ID is refused, not the track",
@@ -1876,8 +1904,8 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 test("local readers filter hidden unsolicited namespaces from a legacy peer", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const plain = subscriber.routes();
-	const opted = subscriber.routes(undefined, { hidden: true });
+	const plain = subscriber.wireRoutes();
+	const opted = subscriber.wireRoutes(undefined, { hidden: true });
 	const handlers: Promise<void>[] = [];
 	const streams: Stream[] = [];
 	for (const path of [".stats/node", "visible"]) {
@@ -1942,7 +1970,7 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 test("a more specific unnamed announcement replaces the consumed source", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await acceptSubscribeNamespace(pair.client);
 	const pool = Path.from("pool");
 	const job = Path.from("pool/job");
@@ -2013,17 +2041,17 @@ test("a request overlapping one on its way out waits for the peer to end it", as
 	const session = new NativeSession(pair.server, version, true);
 	const subscriber = new Subscriber({ session });
 
-	const narrow = subscriber.routes(Path.from("a/b"));
+	const narrow = subscriber.wireRoutes(Path.from("a/b"));
 	const stream = await acceptSubscribeNamespace(pair.client, version);
 	await inlineNamespace(stream, Path.from("x"), undefined, version);
 	expect(await narrow.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
 
 	// A request still open is no blocker, and hears the narrower one's route go at once.
-	const watcher = subscriber.routes(Path.from("a/b"));
+	const watcher = subscriber.wireRoutes(Path.from("a/b"));
 	const watching = await acceptSubscribeNamespace(pair.client, version);
 	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
 	narrow.close();
-	const broad = subscriber.routes(Path.from("a"));
+	const broad = subscriber.wireRoutes(Path.from("a"));
 	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "offline" });
 
 	// Draft 22 cancels with a reset, and the broader request waits on the peer's half.
@@ -2078,7 +2106,7 @@ test("counted NAMESPACEs sync", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	const subscription = await answerCounted(pair.client, 2);
 	await inlineNamespace(subscription, Path.from("a"));
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("a"), kind: "start" });
@@ -2103,7 +2131,7 @@ test("an uncounted answer syncs on the OK", async () => {
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
 
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await yieldTask();
 	expect(announced.synced.peek()).toBe(false);
 	await acceptSubscribeNamespace(pair.client);
@@ -2121,7 +2149,7 @@ test("a namespace subscription closes the session once over a violation", async 
 	onTestFinished(() => warn.mockRestore());
 	const close = spyOn(pair.server, "close");
 
-	subscriber.routes();
+	subscriber.wireRoutes();
 	const subscription = await answerCounted(pair.client, undefined);
 	// A NAMESPACE whose one field is empty, behind a two-byte length.
 	await subscription.writer.u53(SubscribeNamespaceEntry.id);
@@ -2154,4 +2182,59 @@ test("a subscriber budget is not sent on moq-transport", async () => {
 	tolerant.close();
 	track.close();
 	peer.close();
+});
+
+function rotatedSubscriber() {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const handle = new Handle();
+	const auth = new AuthSession({
+		handle,
+		requests: true,
+		peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+	});
+	const held = new Held(handle, { url: new URL("https://example.com"), connection: "old" });
+	held.update(["new"], true);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true), auth });
+	return { pair, held, subscriber, auth };
+}
+
+test("a forwarded SUBSCRIBE refusal never answers a rotated credential", async () => {
+	for (const errorCode of [0x1, 0x4, 0x5]) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+		const peer = await nextStream(pair.client);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, VERSION);
+		expect(held.status("new")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await track.closed;
+		expect(held.status("new")?.verdict).toBeUndefined();
+		track.close();
+		auth.close();
+	}
+});
+
+test("a namespace renewal refusal answers only the credential sent on the update", async () => {
+	for (const [errorCode, code] of [
+		[0x4, SessionCode.MalformedAuthToken],
+		[0x5, SessionCode.Expired],
+	] as const) {
+		const { pair, held, subscriber, auth } = rotatedSubscriber();
+		const announced = subscriber.wireRoutes();
+		const peer = await acceptSubscribeNamespace(pair.client);
+		held.update(["replacement"], true);
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, VERSION);
+		expect(carried(update.parameters)).toBe("replacement");
+		expect(held.status("replacement")?.verdict).toBeUndefined();
+		await peer.writer.u53(RequestError.id);
+		await new RequestError({ errorCode, reasonPhrase: "refused" }).encode(peer.writer, VERSION);
+		peer.writer.close();
+		await peer.reader.done();
+		expect(held.status("replacement")?.verdict).toMatchObject({ code });
+		announced.close();
+		auth.close();
+	}
 });

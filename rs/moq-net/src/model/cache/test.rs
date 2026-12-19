@@ -10,15 +10,15 @@ fn bounded(capacity: u64) -> Pool {
 	Pool::new(config)
 }
 
-/// Reuse transfers existing heap, concurrent users allocate separately, and only
-/// one finished encoder stays parked until the account's final owner drops.
+/// Reuse transfers existing heap, concurrent users allocate separately, and a finished
+/// encoder parks in the pool, not its track, so another track's group reuses it.
 #[test]
 fn encoder_spare_transfers_its_charge_without_write_debt() {
 	let pool = Pool::unbounded();
-	let charge = charge(&pool);
-	let first = charge.extra();
-	let second = charge.extra();
-	let account = charge.track.as_ref().unwrap();
+	let track = charge(&pool);
+	let first = track.extra();
+	let second = track.extra();
+	let account = track.track.as_ref().unwrap();
 	account.take_written();
 	let encoder = first.take_encoder();
 	let concurrent = second.take_encoder();
@@ -28,22 +28,53 @@ fn encoder_spare_transfers_its_charge_without_write_debt() {
 	first.park_encoder(encoder);
 	assert_eq!(first.size(), 0);
 	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
-	let encoder = first.take_encoder();
-	assert_eq!(first.size(), flate::ENCODER_HEAP);
-	assert_eq!(account.take_written(), 0, "reuse must not inflate write debt");
-	first.park_encoder(encoder);
+	assert_eq!(pool.pinned(), flate::ENCODER_HEAP);
+
+	// Another track's group takes the spare its sibling track parked.
+	let other = charge(&pool);
+	let third = other.extra();
+	other.track.as_ref().unwrap().take_written();
+	let encoder = third.take_encoder();
+	assert_eq!(third.size(), flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), 0);
+	assert_eq!(
+		other.track.as_ref().unwrap().take_written(),
+		0,
+		"reuse must not inflate write debt"
+	);
+	third.park_encoder(encoder);
 	second.park_encoder(concurrent);
 	assert_eq!(second.size(), 0);
-	assert_eq!(pool.used(), ENTRY_OVERHEAD + flate::ENCODER_HEAP, "only one spare");
+	assert_eq!(pool.used(), 2 * ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
 
-	// A group and its inflated copy may outlive the track. They still own its
-	// account, so the parked encoder stays billed until that last owner drops.
-	drop(charge);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(first);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(second);
-	assert_eq!(pool.used(), 0);
+	// The spares belong to the pool: tracks ending free nothing, and the next one reuses them.
+	drop((track, first, second, other, third));
+	assert_eq!(pool.used(), 2 * flate::ENCODER_HEAP);
+	let next = charge(&pool);
+	let extra = next.extra();
+	let encoder = extra.take_encoder();
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+	extra.park_encoder(encoder);
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+}
+
+/// The pool keeps at most [`SPARE_ENCODERS`] finished encoders however many groups finish at
+/// once, freeing the rest, and an idle track holds none.
+#[test]
+fn encoder_spares_are_capped() {
+	let pool = Pool::unbounded();
+	let charges: Vec<_> = (0..SPARE_ENCODERS + 2).map(|_| charge(&pool)).collect();
+	let extras: Vec<_> = charges.iter().map(Charge::extra).collect();
+	let encoders: Vec<_> = extras.iter().map(Extra::take_encoder).collect();
+	let entries = ENTRY_OVERHEAD * charges.len() as u64;
+	assert_eq!(pool.used(), entries + charges.len() as u64 * flate::ENCODER_HEAP);
+
+	for (extra, encoder) in extras.iter().zip(encoders) {
+		extra.park_encoder(encoder);
+		assert_eq!(extra.size(), 0);
+	}
+	assert_eq!(pool.used(), entries + SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
 }
 
 struct Flag(std::sync::atomic::AtomicBool);
@@ -592,8 +623,12 @@ fn collecting_before_the_deadline_does_not_postpone_it() {
 fn bounded_pools_sample_recency_without_expiration() {
 	let pool = Pool::unbounded();
 	let now = crate::clock::Instant::now();
-	assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
+	let (flag, waiter) = flag();
+	assert_eq!(pool.poll(now, &waiter), None);
+	pool.resize(None);
+	assert!(!flag.0.load(Ordering::SeqCst), "staying unbounded wakes nothing");
 	pool.resize(1024);
+	assert!(flag.0.load(Ordering::SeqCst), "bounding wakes the driver to sample");
 	assert_eq!(
 		pool.poll(now, &kio::Waiter::noop()),
 		Some(now.saturating_add(DEFAULT_EXPIRY / 2))
@@ -766,5 +801,52 @@ fn marks_count_every_byte_in_one_class() {
 			assert_eq!((pool.kept(), pool.pins(), pool.floating(), pool.held()), (0, 0, 0, 0));
 			assert_eq!(edges.used(), 0);
 		}
+	}
+}
+
+/// After a sampled read, the next read can leave the pin behind until the next
+/// sample. Shedding those frames must return their pins to the hold or floor now.
+#[test]
+fn unread_window_shrinks_with_retained_content() {
+	for mark in [Mark::Held, Mark::Floor] {
+		let pool = bounded(4 << 20);
+		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		track.refly_flag().store(true, Ordering::Relaxed);
+		let mut live = group::Producer::new(group::Info { start: 0 }, track::Info::timed(), track);
+		let handle = live.handle();
+		handle.cache_promote();
+		handle.cache_mark(mark, true);
+		for size in [group::WARM as usize, 32 * 1024, 1] {
+			live.write_frame(crate::frame::Frame::new(
+				live.key_time(),
+				bytes::Bytes::from(vec![0; size]),
+			))
+			.unwrap();
+		}
+		let mut reader = live.consume();
+		for _ in 0..2 {
+			assert!(matches!(
+				reader.poll_next_frame(&kio::Waiter::noop()),
+				Poll::Ready(Ok(Some(_)))
+			));
+		}
+		let check = || {
+			let kept = pool.inner.pinned.load(Ordering::Relaxed);
+			let held = pool.inner.fill_held.load(Ordering::Relaxed);
+			let floating = pool.inner.floating.load(Ordering::Relaxed);
+			assert!(
+				kept >= 0 && held >= 0 && floating >= 0,
+				"kept {kept}, held {held}, floating {floating}"
+			);
+			assert_eq!(kept + held + floating, pool.used() as i64);
+			assert!(pool.pinned() <= pool.used());
+		};
+		assert!(handle.shed_read(group::WARM, group::WARM) > 0);
+		check();
+		assert!(handle.drop_warm(2 * group::WARM) > 0);
+		check();
+		drop((reader, handle, live));
+		check();
+		assert_eq!(pool.used(), 0);
 	}
 }

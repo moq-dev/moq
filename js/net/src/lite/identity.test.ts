@@ -25,7 +25,7 @@ test("an identity keeps a leading byte order mark", async () => {
 		const pin = await encoded((w) => encodePin(w, Version.DRAFT_07, identity));
 		expect(await decodePin(new Reader(undefined, pin, Version.DRAFT_07), Version.DRAFT_07)).toBe(identity);
 		const route = await encoded((w) => encodeRoute(w, Version.DRAFT_07, identity, 3n));
-		expect(await decodeRoute(new Reader(undefined, route, Version.DRAFT_07), Version.DRAFT_07)).toEqual({
+		expect(await new Reader(undefined, route, Version.DRAFT_07).decode(decodeRoute)).toEqual({
 			identity,
 			epoch: 3n,
 		});
@@ -60,9 +60,7 @@ test("a minted identity keeps its flag, and text never builds one", async () => 
 		const pin = await encoded((w) => encodePin(w, Version.DRAFT_07, identity));
 		expect(await decodePin(new Reader(undefined, pin, Version.DRAFT_07), Version.DRAFT_07)).toBe(identity);
 		const route = await encoded((w) => encodeRoute(w, Version.DRAFT_07, identity, 0n));
-		expect((await decodeRoute(new Reader(undefined, route, Version.DRAFT_07), Version.DRAFT_07)).identity).toBe(
-			identity,
-		);
+		expect((await new Reader(undefined, route, Version.DRAFT_07).decode(decodeRoute)).identity).toBe(identity);
 	}
 });
 
@@ -104,7 +102,7 @@ test("an identity holds at most 256 UTF-8 bytes", async () => {
 	] as const) {
 		const bytes = await raw(text);
 		const pin = () => decodePin(new Reader(undefined, bytes, Version.DRAFT_07), Version.DRAFT_07);
-		const route = () => decodeRoute(new Reader(undefined, bytes, Version.DRAFT_07), Version.DRAFT_07);
+		const route = () => new Reader(undefined, bytes, Version.DRAFT_07).decode(decodeRoute);
 		if (ok) {
 			expect((await pin())?.toString()).toBe(text);
 			expect((await route()).identity?.toString()).toBe(text);

@@ -105,7 +105,7 @@ pub(crate) struct Setup {
 impl Setup {
 	/// Both ends negotiating multipath at a limit of `paths` paths, which runs the many-path route
 	/// on path 0: a `*_negotiated` row's setup at a limit of one path, a `*_negotiated4` row's at
-	/// four, each judged against the one-path row of its workload.
+	/// four.
 	pub(crate) fn negotiated(paths: u8) -> Self {
 		let paths = NonZeroU8::new(paths);
 		Self {
@@ -116,8 +116,7 @@ impl Setup {
 	}
 
 	/// [`Self::negotiated`] at a limit of four paths, with each client holding a second path open as
-	/// an idle backup: a `*_negotiated4_backup` row's setup, judged against the one-path row of its
-	/// workload.
+	/// an idle backup: a `*_negotiated4_backup` row's setup.
 	pub(crate) fn negotiated_backup() -> Self {
 		Self {
 			backup_path: true,
@@ -511,7 +510,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset(_) => received.reset += 1,
+					recv::Error::Reset(_) | recv::Error::Truncated(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}

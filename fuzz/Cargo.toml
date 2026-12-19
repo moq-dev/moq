@@ -1,4 +1,4 @@
-# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and nightly.yml
+# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and suite-weekly.yml
 # runs every target.
 #
 # Its own workspace, outside the root one: libFuzzer needs a nightly toolchain and sanitizer
@@ -9,7 +9,7 @@
 # One package, so every target shares one feature-unified build of the instrumented crates.
 # Each target is a shim in `fuzz_targets/<crate>/` calling a body in that crate's `fuzz`
 # module, where the crate's own tests replay the regressions committed under
-# `rs/<crate>/fuzz/`. Its corpus and seeds are kept there too. The `sock_cmsg` and
+# `rs/<crate>/fuzz/regressions/`. The `sock_cmsg` and
 # `uring_cmsg` bodies exist only on Linux, so other hosts build one target at a time.
 #
 # Cargo's default release profile is deliberate: the root's fat LTO drops the
@@ -116,6 +116,46 @@ name = "loc"
 path = "fuzz_targets/moq-mux/loc.rs"
 
 [[bin]]
+name = "mux_export"
+path = "fuzz_targets/moq-mux/mux_export.rs"
+
+[[bin]]
+name = "hang"
+path = "fuzz_targets/hang/hang.rs"
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/moq-json/json.rs"
+
+[[bin]]
+name = "msf"
+path = "fuzz_targets/moq-msf/msf.rs"
+
+[[bin]]
+name = "sdp"
+path = "fuzz_targets/moq-webrtc/sdp.rs"
+
+[[bin]]
+name = "stun"
+path = "fuzz_targets/moq-webrtc/stun.rs"
+
+[[bin]]
+name = "rtp"
+path = "fuzz_targets/moq-webrtc/rtp.rs"
+
+[[bin]]
+name = "srt"
+path = "fuzz_targets/moq-srt/srt.rs"
+
+[[bin]]
+name = "playlist"
+path = "fuzz_targets/moq-hls/playlist.rs"
+
+[[bin]]
+name = "rtsp"
+path = "fuzz_targets/moq-rtsp/rtsp.rs"
+
+[[bin]]
 name = "lite"
 path = "fuzz_targets/moq-net/lite.rs"
 
@@ -152,6 +192,18 @@ name = "session_ietf"
 path = "fuzz_targets/moq-net/session_ietf.rs"
 
 [[bin]]
+name = "rtmp_publish"
+path = "fuzz_targets/moq-rtmp/rtmp_publish.rs"
+
+[[bin]]
+name = "rtmp_tags"
+path = "fuzz_targets/moq-rtmp/rtmp_tags.rs"
+
+[[bin]]
+name = "rtmp_receive"
+path = "fuzz_targets/moq-rtmp/rtmp_receive.rs"
+
+[[bin]]
 name = "uring_cmsg"
 path = "fuzz_targets/moq-uring/uring_cmsg.rs"
 
@@ -160,13 +212,23 @@ name = "qmux"
 path = "fuzz_targets/qmux/qmux.rs"
 
 [dependencies]
+hang = { path = "../rs/hang", features = ["_fuzz"] }
 kuic = { path = "../rs/kuic", default-features = false, features = ["_fuzz"] }
 kuic-sock = { path = "../rs/kuic-sock", features = ["_fuzz"] }
 # Exact: the root lockfile that seeds this one does not hold it, so nothing else pins it.
 libfuzzer-sys = "=0.4.13"
 moq-archive = { path = "../rs/moq-archive", features = ["_fuzz"] }
 moq-auth = { path = "../rs/moq-auth", features = ["_fuzz"] }
+# Without the HTTP export server, which no target reaches.
+moq-hls = { path = "../rs/moq-hls", default-features = false, features = ["_fuzz"] }
+moq-json = { path = "../rs/moq-json", features = ["_fuzz"] }
+moq-msf = { path = "../rs/moq-msf", features = ["_fuzz"] }
 moq-mux = { path = "../rs/moq-mux", features = ["_fuzz"] }
 moq-net = { path = "../rs/moq-net", features = ["_fuzz"] }
+moq-rtmp = { path = "../rs/moq-rtmp", features = ["_fuzz"] }
+moq-rtsp = { path = "../rs/moq-rtsp", features = ["_fuzz"] }
+moq-srt = { path = "../rs/moq-srt", features = ["_fuzz"] }
 moq-uring = { path = "../rs/moq-uring", default-features = false, features = ["_fuzz"] }
+# Without the bundled axum routers, which no target reaches.
+moq-webrtc = { path = "../rs/moq-webrtc", default-features = false, features = ["_fuzz"] }
 qmux = { path = "../rs/qmux", default-features = false, features = ["_fuzz"] }

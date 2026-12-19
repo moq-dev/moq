@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
 	Closed, Counts,
-	channel::{Channel, Ref},
+	channel::{Channel, Mut, Ref},
 	consumer::Consumer,
 	producer::Producer,
 	waiter::*,
@@ -56,6 +56,7 @@ impl<T> Weak<T> {
 	///
 	/// This counts: while the returned producer lives the channel stays open, and
 	/// dropping it can be what finally closes it.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn upgrade(&self) -> Option<Producer<T>> {
 		// Reuse `ProducerPassive::upgrade`'s increment-then-check ordering, which is what keeps the
 		// last `Producer::drop` from closing the channel out from under us.
@@ -68,10 +69,21 @@ impl<T> Weak<T> {
 
 	/// Read the state while another handle keeps it allocated, even once the channel
 	/// closed. Counts as neither a producer nor a consumer. `None` once it was dropped.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
 		let state = self.state.upgrade()?;
 		let guard = state.read();
 		Some(f(&guard))
+	}
+
+	/// [`Producer::write_any`](crate::Producer::write_any) while another handle keeps the
+	/// state allocated, even once the channel closed, which stays closed. Counts as neither a
+	/// producer nor a consumer, so it never keeps the state allocated past `f`: `None` once
+	/// every other handle dropped it.
+	#[cfg_attr(debug_assertions, track_caller)]
+	pub fn write_any<R>(&self, f: impl FnOnce(Mut<'_, T>) -> R) -> Option<R> {
+		let state = self.state.upgrade()?;
+		Some(f(Mut::new(state.read())))
 	}
 }
 
@@ -128,6 +140,7 @@ crate::channel::handle_traits!(ProducerPassive { state, counts });
 
 impl<T> ProducerPassive<T> {
 	/// Upgrade to a [`Producer`], returning `None` if the channel is already closed.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn upgrade(&self) -> Option<Producer<T>> {
 		{
 			// Registering under the same lock that guards `closed` is what makes the
@@ -147,6 +160,7 @@ impl<T> ProducerPassive<T> {
 	}
 
 	/// Create a consumer that can read the final value even after the channel closes.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn consume(&self) -> Consumer<T> {
 		crate::consumer::consume(&self.state, &self.counts)
 	}
@@ -164,11 +178,13 @@ impl<T> ProducerPassive<T> {
 	/// The closed check and count increment share the lock held by
 	/// [`Producer::write_unwanted`], so an idle teardown either sees this consumer
 	/// or closes the channel before this returns `None`.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn try_consume(&self) -> Option<Consumer<T>> {
 		crate::consumer::consume_open(&self.state, &self.counts)
 	}
 
 	/// Get read-only access to the shared state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}
@@ -251,11 +267,13 @@ crate::channel::handle_traits!(ConsumerPassive { state, counts });
 
 impl<T> ConsumerPassive<T> {
 	/// Create a consumer that can read the final value even after the channel closes.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn consume(&self) -> Consumer<T> {
 		crate::consumer::consume(&self.state, &self.counts)
 	}
 
 	/// Get read-only access to the shared state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}
@@ -265,7 +283,7 @@ impl<T> ConsumerPassive<T> {
 	/// Available here so a watcher can register for changes without joining the
 	/// consumer count, which is what [`Producer::poll_wanted_changed`](crate::Producer::poll_wanted_changed)
 	/// keys off.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,

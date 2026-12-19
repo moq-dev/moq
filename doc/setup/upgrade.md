@@ -46,10 +46,10 @@ mostly be upgraded in any order, apart from these:
   `put`/`get` and those subtree patterns alike. Any other wildcard, such as
   `*/chat`, is refused, so re-mint those tokens first. The next breaking
   release writes bare prefixes, which only this release onward reads. Released verifiers refuse a role with a `rate` cap or an `exclude_hidden`
-  list, and a relay refuses a cap on a session with no QUIC pacer, such as
-  WebSocket: upgrade verifiers first, send either field only to a relay whose
-  auth request names its version (`Request::relay`), and issue capped grants
-  only to QUIC clients. A released relay also reads an
+  list. Upgrade verifiers first and send either field only to a relay whose
+  auth request names its version (`Request::relay`). QUIC and WebTransport
+  enforce [caps](/bin/relay/auth#bitrate-caps) from 0.22.0. Upgrade past
+  0.22.0 before issuing capped grants to WebSocket clients. A released relay also reads an
   [`upstream` link](/bin/relay/cluster#upstream-links) as a plain peer, which
   can carry traffic between two upstreams: where that matters, refuse a relay
   whose request names no version ([relay auth](/bin/relay/auth#the-contract)).
@@ -142,12 +142,9 @@ mostly be upgraded in any order, apart from these:
   Location. Relays interconnect over moq-lite, so upgrade moq-transport
   publishers and subscribers together with the relays they use.
 
-- **moq-lite 05 and 06 drop FETCH** (#10590). Upgraded Rust and JavaScript
-  endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED` and never
-  send one: over those versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. A released client that fetches over them,
-  such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`,
-  is refused by an upgraded relay or publisher, so upgrade such clients before
-  relays.
+- **moq-lite 05 and 06 no longer send FETCH** (#10590). Upgraded Rust and
+  JavaScript endpoints never send a moq-lite 05 or 06 `FETCH`: over those
+  versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. They still serve a `FETCH` from a released client, such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`, from their cache or upstream, so those clients keep working through upgraded relays and publishers. A `FETCH` ending partway through a group the relay has not cached is refused when the relay's upstream also speaks moq-lite 05 or 06.
 
 - **Datagrams are keyed by timestamp** (#9965, #7752, #7846, #7959, #4982). A
   datagram track is a track kind apart from a stream track of the same name,

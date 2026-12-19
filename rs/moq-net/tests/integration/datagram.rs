@@ -615,6 +615,164 @@ async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
 	assert_eq!(datagram.timestamp, Timestamp::unscaled(millis(4).value()));
 }
 
+/// A relay serving a moq-transport subscriber asks its lite-07 upstream for a name's datagram
+/// track once the stream track is not found there, with nobody else reading it.
+#[kio::test]
+async fn an_ietf_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
+	for downstream in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
+		let chain = Chain::new(&["moq-lite-07", downstream]).await;
+		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
+		let mut consumer = chain.consume(&producer, 2).await;
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(4), &b"relayed"[..]))
+			.unwrap();
+		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
+		assert_eq!(&datagram.payload[..], b"relayed", "{downstream}");
+		assert_eq!(datagram.timestamp, millis(4), "{downstream}");
+
+		drop(consumer);
+		kio::clock::timeout(TIMEOUT, datagram_priority(&producer, None))
+			.await
+			.unwrap_or_else(|_| panic!("{downstream}: the relay kept the upstream subscription"));
+	}
+}
+
+/// A relayed stream refusal other than not-found reaches a moq-transport subscriber, though the
+/// relay already reads a datagram track of the name it could answer with.
+#[kio::test]
+async fn a_relayed_stream_refusal_stands_beside_a_live_datagram_track() {
+	let chain = Chain::new(&["moq-lite-07", "moq-transport-22"]).await;
+	let mut requests = chain.publication.broadcast().requests();
+	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
+	let relay = chain.nodes[1].consume();
+	kio::clock::timeout(TIMEOUT, support::announced(&relay, "room"))
+		.await
+		.expect("announce timeout");
+	let relayed = kio::clock::timeout(TIMEOUT, relay.request("room", None))
+		.await
+		.expect("resolve timeout")
+		.unwrap();
+	let mut reader = relayed.datagrams(TRACK).unwrap();
+	reader.set_priority(1);
+	kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(1)))
+		.await
+		.expect("the relay's reader never reached the publisher");
+
+	let remote = chain.remote().await;
+	let subscribing = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(None));
+	let refusing = async {
+		let stream = kio::clock::timeout(TIMEOUT, requests.requested_track())
+			.await
+			.expect("the stream lookup never reached the publisher")
+			.unwrap();
+		stream.reject(Error::Stream(StreamError::NotSupported));
+	};
+	let (subscribed, ()) = futures::join!(subscribing, refusing);
+	let subscribed = subscribed.expect("subscribe timeout");
+	assert!(subscribed.is_err(), "the relay answered with its datagram reader");
+}
+
+/// A moq-transport subscriber leaving while the relay still waits on its datagram fallback's
+/// answer releases the relay's upstream datagram request.
+#[kio::test]
+async fn a_withdrawn_subscribe_releases_its_pending_datagram_fallback() {
+	let chain = Chain::new(&["moq-lite-07", "moq-transport-22"]).await;
+	let mut requests = chain.publication.broadcast().requests();
+	let mut handler = requests.datagrams();
+	let remote = chain.remote().await;
+	let track = remote.track(TRACK).unwrap();
+	let subscribing = kio::clock::timeout(Duration::from_millis(500), track.subscribe(None));
+	let answering = async {
+		let stream = kio::clock::timeout(TIMEOUT, requests.requested_track())
+			.await
+			.expect("the stream lookup never reached the publisher")
+			.unwrap();
+		stream.reject(Error::Stream(StreamError::NotFound));
+		kio::clock::timeout(TIMEOUT, handler.requested())
+			.await
+			.expect("the relay never asked for the datagram track")
+			.unwrap()
+	};
+	let (subscribed, request) = futures::join!(subscribing, answering);
+	assert!(subscribed.is_err(), "the subscribe resolved before its answer");
+	assert!(request.priority().is_some(), "the relay's fallback never asked");
+	drop(track);
+	// Left unanswered: only the subscriber leaving can release it.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert!(
+		request.priority().is_none(),
+		"the relay kept the abandoned datagram request"
+	);
+}
+
+/// A relay whose upstream carries both of a name's kinds on one subscription asks it once for a
+/// name it does not have: that refusal covers the datagram track too.
+#[kio::test]
+async fn a_kindless_relay_asks_once_for_a_missing_name() {
+	let chain = Chain::new(&["moq-transport-22", "moq-transport-22"]).await;
+	let mut requests = chain.publication.broadcast().requests();
+	let remote = chain.remote().await;
+	let subscribing = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(None));
+	let refusing = async {
+		let stream = kio::clock::timeout(TIMEOUT, requests.requested_track())
+			.await
+			.expect("the stream lookup never reached the publisher")
+			.unwrap();
+		stream.reject(Error::Stream(StreamError::NotFound));
+	};
+	let (subscribed, ()) = futures::join!(subscribing, refusing);
+	assert!(subscribed.expect("subscribe timeout").is_err());
+	assert!(
+		kio::clock::timeout(Duration::from_millis(500), requests.requested_track())
+			.await
+			.is_err(),
+		"the relay asked its upstream again"
+	);
+}
+
+/// A relay answers a moq-transport TRACK_STATUS for a datagram-only name from the datagram
+/// track its lite-07 upstream serves, as it would a SUBSCRIBE.
+#[kio::test]
+async fn an_ietf_track_status_reaches_a_datagram_track_through_a_lite07_relay() {
+	for downstream in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
+		let chain = Chain::new(&["moq-lite-07", downstream]).await;
+		let _producer = chain
+			.publication
+			.broadcast()
+			.create_datagrams(TRACK, timed().with_priority(3))
+			.unwrap();
+		let info = kio::clock::timeout(TIMEOUT, chain.remote().await.track(TRACK).unwrap().info())
+			.await
+			.expect("TRACK_STATUS timeout")
+			.unwrap_or_else(|err| panic!("{downstream}: {err:?}"));
+		assert_eq!(info.timescale, Some(Timescale::MILLI), "{downstream}");
+	}
+}
+
+/// Over a session without datagrams, the relay's TRACK_STATUS for a datagram-only name keeps the
+/// stream track's refusal, since a SUBSCRIBE could not be served from the datagram track either.
+#[kio::test]
+async fn an_ietf_track_status_refuses_a_datagram_track_without_datagrams() {
+	for downstream in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
+		let chain = Chain::new(&["moq-lite-07", downstream]).await;
+		chain.pairs[1].client_transport.disable_datagrams();
+		chain.pairs[1].server_transport.disable_datagrams();
+		let _producer = chain
+			.publication
+			.broadcast()
+			.create_datagrams(TRACK, timed().with_priority(3))
+			.unwrap();
+		let err = kio::clock::timeout(TIMEOUT, chain.remote().await.track(TRACK).unwrap().info())
+			.await
+			.expect("TRACK_STATUS timeout")
+			.unwrap_err();
+		assert!(
+			matches!(err, Error::Stream(StreamError::NotFound)),
+			"{downstream}: {err:?}"
+		);
+	}
+}
+
 /// A relay's upstream datagram subscription outlives its last demanding reader while an old
 /// subscriber's stream subscription still forwards the datagrams passively, parking rather
 /// than spinning, and ends once that subscription goes too. Lite-07 upstream asks on a

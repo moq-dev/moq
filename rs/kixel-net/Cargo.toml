@@ -16,13 +16,19 @@ categories = ["network-programming"]
 features = ["async"]
 
 [features]
-default = []
+default = ["unsafe"]
+# Skip revalidating UTF-8 for inline paths.
+unsafe = ["kio/unsafe"]
 # Runtime-backed driver helpers and async wrappers for poll methods. Off by default:
 # the sans-IO router, poll transport traits, and data types stay available without it.
 async = ["kio/async", "kio/runtime"]
 
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
 _fuzz = ["async", "kio/sim"]
+
+# `identity::wire` constructors, private to MoQ wire sessions (moq-net). Off by default
+# and left out of docs.rs.
+_wire = []
 
 # Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
 test-support = []
@@ -36,9 +42,16 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
+kla = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
-[lints]
-workspace = true
+# Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

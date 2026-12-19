@@ -140,13 +140,15 @@ async fn json_snapshot_refresh_crosses_a_two_relay_cluster() {
 			producer.poll_refresh(&kio::Waiter::noop()).is_pending(),
 			"answered once"
 		);
-		assert_eq!(fresh.start, key(n), "new content gets a new group identity");
+		assert!(cached.read_frame().await.unwrap().is_none());
+		assert_eq!(cached.end(), Some(key(n + 1)));
+		assert_eq!(fresh.start, key(n + 1), "the last delta already occupies tick n");
 		let frame = fresh.read_frame().await.unwrap().unwrap();
-		assert_eq!(frame.timestamp, at(n), "refresh preserves the newest source time");
+		assert_eq!(frame.timestamp, at(n + 1));
 		assert_eq!(serde_json::from_slice::<Value>(&frame.payload).unwrap(), value(n));
 		assert_eq!(frame.payload.len(), snapshot_bytes);
 		assert!(fresh.poll_read_frame(&kio::Waiter::noop()).is_pending());
-		assert_eq!(baseline.recv_group().await.unwrap().unwrap().start, key(n));
+		assert_eq!(baseline.recv_group().await.unwrap().unwrap().start, key(n + 1));
 
 		producer.update(&value(n + 1), at(n + 1)).unwrap();
 		let delta = fresh.read_frame().await.unwrap().unwrap();

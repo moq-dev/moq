@@ -42,30 +42,44 @@ const Base64FieldSchema = z.string().check(
 );
 
 const BaseKeySchema = z.object({
+	/** The signing algorithm, which must suit the key type. */
 	alg: AlgorithmSchema,
-	// RFC 7517 leaves omitted key_ops unrestricted. Default to the operations this library supports.
+	/** The operations the key may perform; defaults to both, since RFC 7517 leaves an omitted `key_ops` unrestricted. */
 	key_ops: z._default(z.array(OperationSchema).check(z.minLength(1)), ["sign", "verify"]),
+	/** The key ID, written into each token's header, which must match it on verification. */
 	kid: z.optional(KeyIdSchema),
+	/** The ceiling on what tokens this key signs may grant; absent grants without bound. */
 	scope: z.optional(ScopeSchema),
 });
 
 const OctKeySchema = z.extend(BaseKeySchema, {
+	/** A symmetric HMAC secret. */
 	kty: z.literal("oct"),
+	/** The secret, at least 32 bytes. Base64url-encoded, unpadded. */
 	k: Base64FieldSchema,
 });
 
 const RsaKeySchema = z
 	.extend(BaseKeySchema, {
+		/** An RSA key. */
 		kty: z.literal("RSA"),
+		/** The modulus. Base64url-encoded, unpadded. */
 		n: Base64FieldSchema,
+		/** The public exponent. Base64url-encoded, unpadded. */
 		e: Base64FieldSchema,
+		/** The private exponent, absent on a public key. Base64url-encoded, unpadded. */
 		d: z.optional(Base64FieldSchema),
+		/** The first prime factor. Base64url-encoded, unpadded. */
 		p: z.optional(Base64FieldSchema),
+		/** The second prime factor. Base64url-encoded, unpadded. */
 		q: z.optional(Base64FieldSchema),
+		/** The first factor's CRT exponent. Base64url-encoded, unpadded. */
 		dp: z.optional(Base64FieldSchema),
+		/** The second factor's CRT exponent. Base64url-encoded, unpadded. */
 		dq: z.optional(Base64FieldSchema),
+		/** The first CRT coefficient. Base64url-encoded, unpadded. */
 		qi: z.optional(Base64FieldSchema),
-		// Multi-prime RSA is unsupported by the shared key contract.
+		/** Other primes for multi-prime RSA, which is unsupported, so always absent. */
 		oth: z.optional(z.never()),
 	})
 	.check(
@@ -87,17 +101,26 @@ const RsaKeySchema = z
 	);
 
 const EcKeySchema = z.extend(BaseKeySchema, {
+	/** An elliptic-curve key. */
 	kty: z.literal("EC"),
+	/** The curve, matching `alg`: P-256 for ES256, P-384 for ES384. */
 	crv: z.enum(["P-256", "P-384"]),
+	/** The public point's x coordinate. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
+	/** The public point's y coordinate. Base64url-encoded, unpadded. */
 	y: Base64FieldSchema,
+	/** The private scalar, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
 const OkpKeySchema = z.extend(BaseKeySchema, {
+	/** An octet key pair. */
 	kty: z.literal("OKP"),
+	/** The curve, always Ed25519. */
 	crv: z.literal("Ed25519"),
+	/** The public key. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
+	/** The private key, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
@@ -111,9 +134,21 @@ export const KeySchema = z.discriminatedUnion("kty", [OctKeySchema, RsaKeySchema
 /** A value parsed by {@link KeySchema}. */
 export type Key = z.infer<typeof KeySchema>;
 /** An RSA, EC, or OKP key. */
-export type AsymmetricKey = Exclude<Key, { kty: "oct" }>;
+export type AsymmetricKey = Exclude<
+	Key,
+	{
+		/** The oct key type, excluded. */
+		kty: "oct";
+	}
+>;
 /** An oct (HMAC secret) key. */
-export type SymmetricKey = Extract<Key, { kty: "oct" }>;
+export type SymmetricKey = Extract<
+	Key,
+	{
+		/** The oct key type. */
+		kty: "oct";
+	}
+>;
 /** An asymmetric key without its private parameters. */
 export type PublicKey = Omit<AsymmetricKey, "d" | "p" | "q" | "dp" | "dq" | "qi">;
 

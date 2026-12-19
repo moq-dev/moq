@@ -2,7 +2,7 @@ import * as z from "zod/mini";
 
 /** The publisher's optional media snapshot track in this broadcast. */
 export const StatsSchema = z.object({
-	// The publisher's snapshot track name.
+	/** The publisher's snapshot track name. */
 	track: z.string(),
 });
 

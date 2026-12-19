@@ -33,6 +33,11 @@ fn auth_round_trips() {
 fn auth_ok_round_trips() {
 	for (publish, subscribe, expires) in [
 		(prefixes(&[""]), prefixes(&[]), None),
+		(
+			prefixes(&[&"é".repeat(crate::Path::MAX_BYTES / 2)]),
+			prefixes(&[]),
+			None,
+		),
 		(prefixes(&["room"]), prefixes(&["lobby", r"a\/b"]), None),
 		(
 			prefixes(&["room/alice", "room-b", "demo.hang"]),
@@ -47,6 +52,16 @@ fn auth_ok_round_trips() {
 		});
 		assert_eq!(round_trip(&msg), msg);
 	}
+}
+
+#[test]
+fn auth_ok_refuses_oversized_prefix() {
+	let msg = AuthReply::Ok(AuthOk {
+		publish: prefixes(&[&format!("{}a", "é".repeat(crate::Path::MAX_BYTES / 2))]),
+		subscribe: prefixes(&[]),
+		expires: None,
+	});
+	assert!(encode(&msg, Version::Lite07).is_err());
 }
 
 /// The exact bytes, shared with `js/net/src/lite/auth.test.ts` so both encoders agree.
@@ -86,6 +101,7 @@ fn invalid_prefixes_are_refused() {
 		"room/",
 		"room//a",
 		r"a\b",
+		&format!("{}a", "é".repeat(crate::Path::MAX_BYTES / 2)),
 	] {
 		let mut buf = Vec::new();
 		let mut w = Encoder::new(&mut buf, Version::Lite07.into());

@@ -2,11 +2,6 @@ import * as Catalog from "@moq/hang/catalog";
 import { base64ToBytes } from "../base64.ts";
 import { displayAspect, hardwareAcceleration } from "./config.ts";
 
-/** Whether the WebCodecs video decoder can play this config. */
-export async function supported(config: Catalog.VideoConfig): Promise<boolean> {
-	return (await accepted(config)) !== undefined;
-}
-
 /**
  * The codec string WebCodecs accepts for this config, or undefined when none fits. It never rewrites
  * the config, so the catalog keeps the publisher's string while the decoder configures with this one.

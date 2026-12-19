@@ -13,12 +13,7 @@ export function closeViolation(quic: WebTransport, cause: unknown): ProtocolViol
 	return err;
 }
 
-/**
- * A served track's or group's error as its subscriber reads it. A violation it carries is another
- * session's, which leaves this one open: a reset saying SESSION_CLOSED would send a viewer waiting
- * on a route change, so it reads as a malformed track instead.
- */
-export function servedError<E>(err: E): E | StreamError {
-	if (!(err instanceof ProtocolViolation)) return err;
-	return new StreamError(StreamCode.MalformedTrack, { message: err.message, cause: err });
+/** Refuse an unnegotiated stream without closing the session. */
+export function unsupported(what: string): StreamError {
+	return new StreamError(StreamCode.NotSupported, { message: `${what} is not supported on this session` });
 }

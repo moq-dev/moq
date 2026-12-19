@@ -7,7 +7,7 @@ Complete the following steps yourself by running the commands directly. Do not a
 This works for Claude Code, Cursor, Codex, OpenCode, Windsurf, GitHub Copilot, and any other agent supported by the skills CLI. Run it from the root of the user's project:
 
 ```
-npx -y skills add moq-dev/moq --yes
+npx -y skills add https://doc.moq.dev --yes
 ```
 
 Notes:

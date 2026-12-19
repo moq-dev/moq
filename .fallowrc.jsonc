@@ -15,14 +15,16 @@
 		"bench/browser/page/*.ts",
 		"test/{datagram-tracks,max-age,stream-limits}/client.ts",
 		"test/{drain/drain,receive-credit/sender,relay-fill/relay,stream-credit/driver,worklet/matrix}.ts",
-		"test/video/renderer.browser.ts",
-		"test/interop/{auth-unsupported,bare-fin,ietf-compression,ietf-datagram,ietf-range-updates,lite-varint,meta,track-status,tracks,varint}.ts",
+		"test/video/*.browser.ts",
+		"test/audio-properties.ts",
+		"test/interop/{auth-unsupported,bare-fin,ietf-compression,ietf-datagram,ietf-range-updates,lite-varint,meta,track-status,tracks,varint,watch}.ts",
 		"test/interop/compat/*.ts",
-		"test/audio-quality/clients/js/{analyze,driver,grade,native,ptt-analyze,ptt,record,replay}.ts",
+		"test/audio-quality/clients/js/{analyze,driver,grade,listen,native,ptt-analyze,ptt,record,replay}.ts",
 		"test/audio-quality/clients/js/src/{mic,ptt,page,recorder,tap-worklet}.ts",
-		"test/interop/clients/js/{cc608,close,driver,media,portrait}.ts",
+		"test/interop/clients/js/{cc608,close,driver,media,portrait,whip-whep}.ts",
 		"test/cc608/inject.ts",
 		"test/interop/clients/js/*.browser.ts",
+		"test/interop/clients/js/public/gap-worklet.js",
 		"test/interop/clients/js/*/main.ts",
 		"test/interop/clients/js/src/{main,capture-idle,capture-channel-count}.ts",
 		"test/interop/clients/js-native/*.ts"
@@ -51,7 +53,7 @@
 		"typedoc-plugin-markdown"
 	],
 	// Installed by the Nix dev shell or the OS.
-	"ignoreBinaries": ["nix", "top"],
+	"ignoreBinaries": ["nix", "parec", "safaridriver", "top"],
 	"usedClassMembers": [
 		// Called implicitly by coercion and JSON.stringify.
 		"valueOf",

@@ -4,7 +4,7 @@
 
 `moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kla` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/parked/rs2ts-js.md)); no new TLA+ models; coordinate with [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating its refactor.
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rust2-wasm](/quest/0.23/rust2-wasm/README.md)); no new TLA+ models; coordinate with [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating its refactor.
 
 ## Plan
 
@@ -36,10 +36,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Fix moq-net resume reader audit bugs (lock-held retry, unjudged time start, held recovery, expired copy)](/quest/0.22.0/resume-reader-audit-fixes.md) - fixes known `resume.rs`/`frame.rs` bugs before proving the pure state machines
-- [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/0.22.0/resume-owed-gap-fixes.md) - fixes known `resume.rs` owed-group ordering bugs before retiring `ResumeReader.tla`
 - [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
-- [Recover route switches after header-only payload stalls without handing out expired groups](/quest/0.22.0/resume-header-stall.md) - fixes header-only stall failover and checks `/verify-resume`/`/verify-failover` before they retire
 
 ## Closes
 

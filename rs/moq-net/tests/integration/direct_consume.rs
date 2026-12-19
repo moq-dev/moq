@@ -132,6 +132,34 @@ async fn single_session_direct_subscribe_and_fetch_without_announcements() {
 	}
 }
 
+/// A publish origin alone must still allow direct reads from the peer.
+#[kio::test]
+async fn publish_only_session_consumes_directly() {
+	for version in [
+		"moq-lite-07",
+		"moq-lite-06",
+		"moq-transport-18",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
+		let client = spawn_origin();
+		let server = spawn_origin();
+		let route = server.route("live/cam", Default::default()).unwrap();
+		let broadcast = route.broadcast();
+		let live = broadcast.create_track("live", timed()).unwrap();
+		let mut opts = MockConnectOptions::new(version.parse().unwrap());
+		opts.client_publish = Some(client.consume());
+		opts.server_publish = Some(server.consume());
+		let pair = connect_mock(opts).await;
+
+		let remote = pair.client.consume_broadcast("live/cam").unwrap();
+		let mut sub = remote.track("live").unwrap().subscribe(None).await.unwrap();
+		support::harness::subscribed(&live).await;
+		live.append_next(b"frame".to_vec()).unwrap().finish().unwrap();
+		assert_eq!(read_newest(&mut sub).await, b"frame", "{version}");
+	}
+}
+
 /// Without a subscriber origin the session itself must expire idle history.
 #[kio::test]
 async fn direct_consume_expires_idle_groups() {
@@ -277,5 +305,102 @@ async fn direct_consumes_share_one_broadcast_per_path() {
 		live.append_next(b"g0".to_vec()).unwrap().finish().unwrap();
 		assert_eq!(read_newest(&mut sub1).await, b"g0", "{version}");
 		assert_eq!(read_newest(&mut sub2).await, b"g0", "{version}");
+	}
+}
+
+/// An alias can change recordings between viewers, never between overlapping reads.
+#[kio::test]
+async fn unlisted_selection_lasts_for_one_sessions_active_reads() {
+	use moq_net::{Path, Prefix, auth::Grant};
+	use std::sync::{Arc, Mutex};
+
+	async fn next(sub: &mut track::Subscriber) -> Vec<u8> {
+		let mut group = sub.recv_group().await.unwrap().unwrap();
+		group.read_frame().await.unwrap().unwrap().payload.to_vec()
+	}
+
+	for &version in Version::ALL {
+		let recording = |payload: u8| {
+			let broadcast = broadcast::Info::new().produce();
+			let tracks = ["catalog", "audio", "history"].map(|name| {
+				let track = broadcast.create_track(name, timed()).unwrap();
+				track.append_next(vec![payload]).unwrap().finish().unwrap();
+				if name == "history" {
+					track.append_next(b"edge".to_vec()).unwrap().finish().unwrap();
+				}
+				track
+			});
+			(broadcast, tracks)
+		};
+		let (a, [mut catalog, mut audio, _history]) = recording(b'A');
+		let (b, other) = recording(b'B');
+		let current = Arc::new(Mutex::new(origin::Unlisted::new(Path::from_static("source/a"), &a)));
+		let server = spawn_origin();
+		let index = current.clone();
+		let serving = server.consume().with_unlisted(move |request| {
+			assert_eq!(request.path().as_str(), "alias");
+			request.serve_unlisted(index.lock().unwrap().clone());
+		});
+		let connect = async || {
+			let mut opts = MockConnectOptions::new(version);
+			// Reopen before the old streams' FIN acknowledgements arrive.
+			opts.latency = Duration::from_millis(10);
+			opts.server_publish = Some(serving.clone());
+			connect_mock(opts).await
+		};
+		let first = connect().await;
+		let second = connect().await;
+		let direct = first.client.consume_broadcast("alias").unwrap();
+		let mut listing = direct.track("catalog").unwrap().subscribe(None).await.unwrap();
+		assert_eq!(next(&mut listing).await, b"A", "{version}");
+		assert!(catalog.subscription_changed().await.unwrap().is_some());
+
+		*current.lock().unwrap() = origin::Unlisted::new(Path::from_static("source/b"), &b);
+		let mut media = direct.track("audio").unwrap().subscribe(None).await.unwrap();
+		assert_eq!(next(&mut media).await, b"A", "{version}");
+		assert!(audio.subscription_changed().await.unwrap().is_some());
+		// Before lite-05 a client can only read what its live subscription delivers.
+		if !matches!(
+			version.as_str(),
+			"moq-lite-01" | "moq-lite-02" | "moq-lite-03" | "moq-lite-04"
+		) {
+			let mut past = direct.track("history").unwrap().fetch_group(0, None).await.unwrap();
+			assert_eq!(
+				past.read_frame().await.unwrap().unwrap().payload.as_ref(),
+				b"A",
+				"{version}"
+			);
+			assert!(past.read_frame().await.unwrap().is_none());
+		}
+		let fresh = second.client.consume_broadcast("alias").unwrap();
+		let mut independent = fresh.track("catalog").unwrap().subscribe(None).await.unwrap();
+		assert_eq!(next(&mut independent).await, b"B", "{version}");
+		assert!(
+			serving
+				.clone()
+				.with_hidden(true)
+				.routes()
+				.poll_next(&kio::Waiter::noop())
+				.is_pending()
+		);
+
+		drop((listing, media, direct));
+		while catalog.subscription_changed().await.unwrap().is_some() {}
+		while audio.subscription_changed().await.unwrap().is_some() {}
+		let reopened = first.client.consume_broadcast("alias").unwrap();
+		let mut sub = reopened.track("catalog").unwrap().subscribe(None).await.unwrap();
+		assert_eq!(next(&mut sub).await, b"B", "{version}");
+
+		// The alias remains allowed, but the selected source no longer is.
+		let mut grant = Grant::default();
+		grant.subscribe = [Prefix::try_from("alias").unwrap()].into_iter().collect();
+		first.server.auth().authorize(&grant);
+		assert!(sub.recv_group().await.is_err(), "{version}");
+		// Older drafts can return a subscriber before the peer refuses it.
+		let audio = reopened.track("audio").unwrap();
+		let read = async { audio.subscribe(None).await?.recv_group().await };
+		assert!(read.await.is_err(), "{version}");
+		other[0].append_next(b"still live".to_vec()).unwrap().finish().unwrap();
+		assert_eq!(next(&mut independent).await, b"still live", "{version}");
 	}
 }

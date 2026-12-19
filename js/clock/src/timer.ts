@@ -39,12 +39,28 @@ export function now(): Instant {
 }
 
 /** Complete when the installed clock reaches an instant, or reject on abort; `ref: false` won't hold the process open. */
-export function sleepUntil(at: Instant, options?: { signal?: AbortSignal; ref?: boolean }): Promise<void> {
+export function sleepUntil(
+	at: Instant,
+	options?: {
+		/** Abort the wait, rejecting with the signal's reason. */
+		signal?: AbortSignal;
+		/** Whether the pending timer keeps a Node or Bun process alive; defaults to true. Browsers ignore it. */
+		ref?: boolean;
+	},
+): Promise<void> {
 	return wait(backend(), instantNanos(at), options).promise;
 }
 
 /** Complete after a duration on the installed clock, or reject on abort; `ref: false` won't hold the process open. */
-export function sleep(duration: Duration, options?: { signal?: AbortSignal; ref?: boolean }): Promise<void> {
+export function sleep(
+	duration: Duration,
+	options?: {
+		/** Abort the wait, rejecting with the signal's reason. */
+		signal?: AbortSignal;
+		/** Whether the pending timer keeps a Node or Bun process alive; defaults to true. Browsers ignore it. */
+		ref?: boolean;
+	},
+): Promise<void> {
 	const clock = backend();
 	return wait(clock, clock.now() + duration.asNanos(), options).promise;
 }
@@ -89,7 +105,15 @@ export function timeout<T>(duration: Duration, operation: PromiseLike<T>): Promi
 }
 
 /** An `AbortSignal` that aborts with a `TimeoutError` after a duration on the installed clock, or with `signal`'s reason once it aborts first, cancelling the timer. */
-export function timeoutSignal(duration: Duration, options: { signal?: AbortSignal; ref?: boolean } = {}): AbortSignal {
+export function timeoutSignal(
+	duration: Duration,
+	options: {
+		/** A parent signal whose abort aborts this one first, with its reason. */
+		signal?: AbortSignal;
+		/** Whether the pending timer keeps a Node or Bun process alive; defaults to true. Browsers ignore it. */
+		ref?: boolean;
+	} = {},
+): AbortSignal {
 	const { signal: parent, ref = true } = options;
 	const controller = new AbortController();
 	if (parent?.aborted) {

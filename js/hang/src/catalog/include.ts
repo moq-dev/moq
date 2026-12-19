@@ -13,7 +13,7 @@ import { RelativeBroadcastSchema } from "./path.ts";
  * listing catalog.
  */
 export const IncludeSchema = z.object({
-	// The include's broadcast, relative to the broadcast serving this catalog.
+	/** The include's broadcast, relative to the broadcast serving this catalog. */
 	broadcast: RelativeBroadcastSchema,
 });
 

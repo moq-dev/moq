@@ -2,383 +2,677 @@
 	{
 		"name": "an active announce with no hops",
 		"version": "moq-lite-05",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0d010a726f6f6d2f616c69636500",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 14,
+			"reencoded": "0d010a726f6f6d2f616c69636500"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_START carries its cost and the retired second field at the ceiling",
 		"version": "moq-lite-06",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "00150a726f6f6d2f616c6963650000ffffffffffffffff",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 23,
+			"reencoded": "00150a726f6f6d2f616c6963650000ffffffffffffffff"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_END retracts by id",
 		"version": "moq-lite-06",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "010103",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 3,
+			"reencoded": "010103"
+		}
 	},
 	{
 		"name": "a body too short for its fields is malformed, not a wait for more (fuzz regression)",
 		"version": "moq-lite-05",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0101",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-06 body too short for its path is malformed, not a wait for more (fuzz regression)",
 		"version": "moq-lite-06",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000105",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-07 body too short for its path base is malformed, not a wait for more (fuzz regression)",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000105",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a ROUTE carries a path of hops, each a Node ID, its Marked, and a session, then flags, priority, and cost",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070a02070000090003018005",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 12,
+			"reencoded": "070a02070000090003018005"
+		}
 	},
 	{
 		"name": "a ROUTE's 0x2 flag marks a path through a draining node",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070701090000027f03",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 9,
+			"reencoded": "070701090000027f03"
+		}
 	},
 	{
 		"name": "a ROUTE flag no version defines is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070701090000088003",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE with more than 32 hops is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "074067210100000200000300000400000500000600000700000800000900000a00000b00000c00000d00000e00000f00001000001100001200001300001400001500001600001700001800001900001a00001b00001c00001d00001e00001f0000200000210000008001",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE with no hops is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070400008001",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE missing a hop it counts is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070703070000008003",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE hop naming Node ID 0 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070701000000008001",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE's first hop may name a marked Node ID, the node's own identity with its Marked set",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070a02070100070000017f00",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 12,
+			"reencoded": "070a02070100070000017f00"
+		}
 	},
 	{
 		"name": "a ROUTE naming a marked Node ID past its first hop is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070a02070000090103008005",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a Node ID whose Marked is neither 0 nor 1 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "070701090200008003",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a ROUTE_END references its Route ID",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "080101",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 3,
+			"reencoded": "080101"
+		}
 	},
 	{
 		"name": "a DEAD names the hop whose session closed and the node at its far end",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "09050700020900",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 7,
+			"reencoded": "09050700020900"
+		}
 	},
 	{
 		"name": "a DEAD naming Far Node ID 0 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "09050700020000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a DEAD naming a marked Node ID, which holds no session, is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "09050700020901",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a DRAIN names the node that sent GOAWAY",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0a020700",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 4,
+			"reencoded": "0a020700"
+		}
 	},
 	{
 		"name": "a DRAIN naming Node ID 0 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0a020000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "a DRAIN naming a marked Node ID is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0a020701",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "routing",
+		"result": null
 	},
 	{
 		"name": "an ANNOUNCE_REQUEST continues its edit, removes Prefix IDs, and adds prefixes, each with its Hidden",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "050d010200070204726f6f6d010000",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 15,
+			"reencoded": "050d010200070204726f6f6d010000"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_REQUEST ending its edit may be empty",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0503000000",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 5,
+			"reencoded": "0503000000"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_REQUEST whose More is neither 0 nor 1 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0503020000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "an ANNOUNCE_REQUEST whose Hidden is neither 0 nor 1 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "05050000010002",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "an ANNOUNCE_OK is empty",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0600",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 2,
+			"reencoded": "0600"
+		}
 	},
 	{
 		"name": "a SYNCED names its Prefix ID",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "040103",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 3,
+			"reencoded": "040103"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_FLOOR names its Route ID and the Revision its batch is complete as of",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "03020105",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "routing",
+		"result": {
+			"consumed": 4,
+			"reencoded": "03020105"
+		}
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_START names its identity, epoch, cost, how far above it was claimed, flags, priority, and the relays it crossed",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000f000001780161000103000080020709",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 17,
+			"reencoded": "000f000001780161000103000080020709"
+		}
 	},
 	{
 		"name": "a claim's 0x1 flag says no route reaches it, and its 0x2 flag that a node on the way is draining",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000d00000178016100010300038000",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 15,
+			"reencoded": "000d00000178016100010300038000"
+		}
 	},
 	{
 		"name": "a claim's 0x4 flag says a marked session lies on the way to it",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000d00000178016100010300078000",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 15,
+			"reencoded": "000d00000178016100010300078000"
+		}
 	},
 	{
 		"name": "a claim flag no version defines is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000d00000178016100010300088000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a claim whose chain names Node ID 0 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000e0000017801610001030000800100",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a claim whose chain names a relay twice decodes: a routing node only declines to take it",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000f000001780161000103000080020707",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 17,
+			"reencoded": "000f000001780161000103000080020707"
+		}
 	},
 	{
 		"name": "a claim whose chain names more than 32 relays is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "002e00000178016100010300008021070707070707070707070707070707070707070707070707070707070707070707",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_START with an invalid path is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000f0000032f2f78016100010300008000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_START with an invalid identity is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "000c000001780000010300008000",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_START cut short is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "0003000003",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_UPDATE references its announce id and carries the claim as it now stands",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "020701020500018000",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 9,
+			"reencoded": "020701020500018000"
+		}
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_END says its publisher withdrew the claim",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "01020100",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 4,
+			"reencoded": "01020100"
+		}
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_END with Lost says only the sender's way to the claim is gone",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "01020101",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 4,
+			"reencoded": "01020101"
+		}
 	},
 	{
 		"name": "a lite-07 ANNOUNCE_END whose Lost is neither 0 nor 1 is refused",
 		"version": "moq-lite-07",
-		"message": "announce",
+		"message": "AnnounceBroadcast",
 		"hex": "01020102",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "an ANNOUNCE_INIT within the announce budget",
 		"version": "moq-lite-02",
-		"message": "announce_init",
+		"message": "AnnounceInit",
 		"budget": 2,
 		"hex": "050201610162",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 6,
+			"reencoded": "050201610162"
+		}
 	},
 	{
 		"name": "an ANNOUNCE_INIT listing more broadcasts than the budget is refused before its paths decode",
 		"version": "moq-lite-02",
-		"message": "announce_init",
+		"message": "AnnounceInit",
 		"budget": 1,
 		"hex": "050201610162",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "an ANNOUNCE_INIT one byte past one storage segment is refused at its length prefix",
 		"version": "moq-lite-02",
-		"message": "announce_init",
+		"message": "AnnounceInit",
 		"hex": "800ffff1",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a group sequence at 2^62-1, the largest a QUIC varint holds",
 		"version": "moq-lite-06",
-		"message": "group",
+		"message": "Group",
 		"hex": "0a00ffffffffffffffff00",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 11,
+			"reencoded": "0a00ffffffffffffffff00"
+		}
 	},
 	{
 		"name": "a group sequence at 2^64-1, the largest a u64 holds",
 		"version": "moq-lite-07",
-		"message": "group",
+		"message": "Group",
 		"hex": "0b00ffffffffffffffffff00",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 12,
+			"reencoded": "0b00ffffffffffffffffff00"
+		}
 	},
 	{
 		"name": "a lite-07 group starting partway through, at a Frame Start",
 		"version": "moq-lite-07",
-		"message": "group",
+		"message": "Group",
 		"hex": "03010704",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 4,
+			"reencoded": "03010704"
+		}
 	},
 	{
 		"name": "a server pinned to a version the client offered selects it",
 		"version": "moq-lite-02",
-		"message": "client_setup",
+		"message": "ClientSetup",
 		"server": "moq-lite-05",
 		"hex": "20001202c0000000ff0dad06c0000000ff0dad0500",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 21,
+			"reencoded": "20001202c0000000ff0dad06c0000000ff0dad0500"
+		}
 	},
 	{
 		"name": "a server pinned to a version the client did not offer refuses",
 		"version": "moq-lite-02",
-		"message": "client_setup",
+		"message": "ClientSetup",
 		"server": "moq-lite-05",
 		"hex": "20001202c0000000ff0dad07c0000000ff0dad0600",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
 	},
 	{
 		"name": "a metadata SUBSCRIBE ends with a Meta of 1 after its ranges",
 		"version": "moq-lite-07",
-		"message": "subscribe",
+		"message": "Subscribe",
 		"hex": "190104726f6f6d00000005766964656f018300020700020a0001",
-		"expect": "decoded"
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 26,
+			"reencoded": "190104726f6f6d00000005766964656f018300020700020a0001"
+		}
 	},
 	{
 		"name": "a SUBSCRIBE whose Meta is neither 0 nor 1 is malformed",
 		"version": "moq-lite-07",
-		"message": "subscribe",
+		"message": "Subscribe",
 		"hex": "190104726f6f6d00000005766964656f018300020700020a0002",
-		"expect": "refused"
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "SubscribeStart is refused on this draft",
+		"target": "wire",
+		"version": "moq-lite-01",
+		"message": "SubscribeStart",
+		"hex": "0100",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "SubscribeEnd is refused on this draft",
+		"target": "wire",
+		"version": "moq-lite-01",
+		"message": "SubscribeEnd",
+		"hex": "0100",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "SubscribeUpdate is refused on this draft",
+		"target": "wire",
+		"version": "moq-lite-01",
+		"message": "SubscribeUpdate",
+		"hex": "0100",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "SubscribeDrop is refused on this draft",
+		"target": "wire",
+		"version": "moq-lite-01",
+		"message": "SubscribeDrop",
+		"hex": "03000000",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "SubscribeOk ignores the retired Ordered byte",
+		"target": "wire",
+		"version": "moq-lite-03",
+		"message": "SubscribeOk",
+		"hex": "050202020202",
+		"comparison": "exact",
+		"result": {
+			"consumed": 6,
+			"reencoded": "050200020202"
+		}
+	},
+	{
+		"name": "SubscribeUpdate ignores the retired Ordered byte",
+		"target": "wire",
+		"version": "moq-lite-03",
+		"message": "SubscribeUpdate",
+		"hex": "050202020202",
+		"comparison": "exact",
+		"result": {
+			"consumed": 6,
+			"reencoded": "050200020202"
+		}
+	},
+	{
+		"name": "TrackInfo ignores the retired Ordered byte",
+		"target": "wire",
+		"version": "moq-lite-05",
+		"message": "TrackInfo",
+		"hex": "0402020202",
+		"comparison": "exact",
+		"result": {
+			"consumed": 5,
+			"reencoded": "0502000243e8"
+		}
+	},
+	{
+		"name": "RequestOk refuses trailing properties",
+		"target": "wire",
+		"version": "moq-transport-18",
+		"message": "RequestOk",
+		"hex": "0003000000",
+		"comparison": "exact",
+		"result": null
+	},
+	{
+		"name": "Fetch omits the default filter",
+		"target": "wire",
+		"version": "moq-transport-20",
+		"message": "Fetch",
+		"hex": "000400000000",
+		"comparison": "exact",
+		"result": {
+			"consumed": 6,
+			"reencoded": "0006000000012080"
+		}
+	},
+	{
+		"name": "Fetch omits the default filter on draft-23",
+		"target": "wire",
+		"version": "moq-transport-23",
+		"message": "Fetch",
+		"hex": "0400000000",
+		"comparison": "exact",
+		"result": {
+			"consumed": 5,
+			"reencoded": "06000000012080"
+		}
 	}
 ]

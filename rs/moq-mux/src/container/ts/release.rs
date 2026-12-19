@@ -404,6 +404,12 @@ impl Release {
 		self.jitter.len()
 	}
 
+	/// Whether the release clock heard of an upstream gap.
+	#[cfg(test)]
+	pub(super) fn gapped(&self) -> bool {
+		self.jitter.gapped()
+	}
+
 	/// The clock counter of the run last returned. It changes where the runs' timestamps start
 	/// a new clock (a PCR clock break, or a switch to another publisher identity), so a pacer
 	/// downstream re-anchors there.
@@ -643,6 +649,7 @@ impl Release {
 				read,
 				restart,
 				after_loss,
+				delivered,
 				provisional,
 				pcr_pid,
 			}) = ready
@@ -660,6 +667,7 @@ impl Release {
 					sync: frame.keyframe || (self.released && self.discontinuity >= self.joined),
 					leading: false,
 					bytes: frame.payload.len(),
+					delivered,
 					item: Held {
 						frame,
 						after_loss: after_loss || lost,
@@ -682,7 +690,7 @@ impl Release {
 					let skipped = track.source.skips();
 					let after_loss = skipped != self.skipped;
 					self.skipped = skipped;
-					self.clock.push(frame, arrived, after_loss)?;
+					self.clock.push(frame, arrived, after_loss, track.source.take_heard())?;
 				}
 				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
 				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
@@ -738,12 +746,15 @@ impl Release {
 		base: &moq_net::Path,
 	) -> crate::Result<Option<Target>> {
 		match format {
-			CatalogFormat::Hang => Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
-				path: base.clone(),
-				name: track.track.clone(),
-				pcr_pid: track.pcr_pid,
-				program: None,
-			})),
+			CatalogFormat::Hang => {
+				catalog.ext.mpegts.validate_catalog(catalog, base)?;
+				Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
+					path: base.clone(),
+					name: track.track.clone(),
+					pcr_pid: track.pcr_pid,
+					program: None,
+				}))
+			}
 			CatalogFormat::Msf => {
 				let track = msfts.iter().find(|track| {
 					track.mpeg2ts_packet_size == Some(188)
@@ -839,7 +850,7 @@ impl Release {
 			first,
 			..
 		} = pending;
-		let (Some(track), Some((frame, arrived))) = (track, first) else {
+		let (Some(mut track), Some((frame, arrived))) = (track, first) else {
 			unreachable!("only a pending identity that delivered a group start takes over");
 		};
 		tracing::info!(track = %track.name, identity = ?identity, "the replacement took over the release");
@@ -855,8 +866,9 @@ impl Release {
 		}
 		self.skipped = track.source.skips();
 		self.subscribed = subscribed;
+		let delivered = track.source.take_heard();
 		self.track = Some(track);
-		self.clock.push(frame, arrived, false)
+		self.clock.push(frame, arrived, false, delivered)
 	}
 }
 

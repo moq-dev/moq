@@ -94,7 +94,7 @@ pub enum Mode {
 }
 
 /// Rendition selection flags for the stdout container sinks that honor them and
-/// native playback. With no flags set, every rendition is kept.
+/// native playback. MP4 and Matroska default to codecs they can write.
 #[derive(usage_rs::Args, Clone, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct SelectArgs {
@@ -221,6 +221,9 @@ pub struct SubscribeArgs {
 	/// Pad MPEG-TS output with null packets to this rate, in bits per second,
 	/// overriding the catalog's recorded multiplex rate.
 	pub mux_rate: Option<u64>,
+
+	/// Any of these elementary stream filters, or every stream when empty (TS only).
+	pub tracks: Vec<moq_mux::container::ts::TrackFilter>,
 
 	/// Write the passthrough track back out instead of muxing the media (TS only).
 	pub passthrough: bool,
@@ -503,6 +506,88 @@ fn rtp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket
 	Ok(socket)
 }
 
+/// Apply container restrictions after the user's filters, while we still know
+/// which roles were explicitly requested. Keep filtering later snapshots so
+/// an unsupported track cannot become a replacement for a failed one.
+struct ExportCatalog {
+	inner: catalog::Select<catalog::Consumer>,
+	format: SubscribeFormat,
+	explicit_audio: bool,
+	explicit_video: bool,
+	started: bool,
+}
+
+impl Stream for ExportCatalog {
+	type Ext = ();
+
+	fn poll_next(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> std::task::Poll<moq_mux::Result<Option<moq_json::Timed<hang::Catalog>>>> {
+		use hang::catalog::{AudioCodec, Container, VideoCodec};
+		use moq_mux::container::{fmp4, mkv};
+		use std::task::{Poll, ready};
+
+		let Some(mut snapshot) = ready!(self.inner.poll_next(waiter))? else {
+			return Poll::Ready(Ok(None));
+		};
+		let mkv = match self.format {
+			SubscribeFormat::Mkv => true,
+			SubscribeFormat::Mp4 | SubscribeFormat::Fmp4 => false,
+			_ => return Poll::Ready(Ok(Some(snapshot))),
+		};
+
+		// MP4 copies a CMAF track's existing sample entry without synthesizing one.
+		let passthrough = |container: &Container| !mkv && matches!(container, Container::Cmaf { .. });
+		let catalog = &mut snapshot.value;
+		let mut rejected = None;
+		for (_, config) in catalog.audio.renditions.extract_if(.., |_, config| {
+			!(passthrough(&config.container)
+				|| matches!(config.codec, AudioCodec::AAC(_) | AudioCodec::Opus | AudioCodec::Flac)
+				|| mkv && matches!(config.codec, AudioCodec::Mp3))
+		}) {
+			let err = if mkv {
+				moq_mux::Error::from(mkv::Error::UnsupportedAudioExport(format!("{:?}", config.codec)))
+			} else {
+				fmp4::Error::UnsupportedSynthesis(format!("audio codec {:?}", config.codec)).into()
+			};
+			if self.explicit_audio {
+				return Poll::Ready(Err(err));
+			}
+			rejected = Some(err);
+		}
+		for (_, config) in catalog.video.renditions.extract_if(.., |_, config| {
+			!passthrough(&config.container)
+				&& !matches!(
+					config.codec,
+					VideoCodec::H264(_)
+						| VideoCodec::H265(_)
+						| VideoCodec::VP8 | VideoCodec::VP9(_)
+						| VideoCodec::AV1(_)
+				)
+		}) {
+			let err = if mkv {
+				moq_mux::Error::from(mkv::Error::UnsupportedVideoExport(format!("{:?}", config.codec)))
+			} else {
+				fmp4::Error::UnsupportedSynthesis(format!("video codec {:?}", config.codec)).into()
+			};
+			if self.explicit_video {
+				return Poll::Ready(Err(err));
+			}
+			rejected = Some(err);
+		}
+		// An empty update can retire tracks that are still draining.
+		if !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty() {
+			self.started = true;
+		} else if !self.started
+			&& let Some(err) = rejected
+		{
+			return Poll::Ready(Err(err));
+		}
+		Poll::Ready(Ok(Some(snapshot)))
+	}
+}
+
 impl Subscribe {
 	/// Export the resolved broadcast `source` with the resolved settings; [`run`](Self::run)
 	/// drives it.
@@ -535,9 +620,16 @@ impl Subscribe {
 
 	/// Build the catalog stream, narrowed by the rendition selection flags. The
 	/// catalog source honors the requested format (e.g. `Msf`).
-	async fn stream(&self) -> anyhow::Result<catalog::Select<catalog::Consumer>> {
+	async fn stream(&self) -> anyhow::Result<ExportCatalog> {
 		let consumer = self.source.catalog(self.catalog).await?;
-		Ok(consumer.select(self.args.selection()?))
+		let select = &self.args.select;
+		Ok(ExportCatalog {
+			inner: consumer.select(self.args.selection()?),
+			format: self.args.format,
+			explicit_audio: select.audio_name.is_some() || select.audio_codec.is_some(),
+			explicit_video: select.video_name.is_some() || select.video_codec.is_some(),
+			started: false,
+		})
 	}
 
 	/// Write the broadcast until it ends.
@@ -709,7 +801,8 @@ impl Subscribe {
 		// selects the `mpegts` catalog extension so undecoded elementary streams
 		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
-		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay);
+		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay)
+			.with_tracks(self.args.tracks);
 		if let Some(mux_rate) = self.args.mux_rate {
 			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
 		}
@@ -942,3 +1035,6 @@ mod tests {
 		assert!(sender.queue.len() >= 490, "{}", sender.queue.len());
 	}
 }
+
+#[cfg(test)]
+mod test;

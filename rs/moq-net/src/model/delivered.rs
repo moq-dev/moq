@@ -51,6 +51,11 @@ impl Delivered {
 				.is_some_and(|(_, last)| groups.end - 1 <= *last)
 	}
 
+	/// Whether a new time range can skip placement without overlooking folded history.
+	pub fn judged(&self, groups: std::ops::Range<u64>) -> bool {
+		groups.is_empty() || (self.covers(groups.clone()) && !self.unjudged.overlaps(&groups))
+	}
+
 	/// Record `key` as handed out; `false` when it already was.
 	pub fn insert(&mut self, key: u64) -> bool {
 		if self.contains(key) {
@@ -330,6 +335,16 @@ impl Delivered {
 		} else if self.unreported.start < floor {
 			self.unreported.start = floor;
 		}
+	}
+
+	/// Count every key below `floor` as handed out and judged, as an ordered read handing out
+	/// `floor` passes them: it never goes back, so no range added later owes one again.
+	pub fn pass_below(&mut self, floor: u64) {
+		if floor == 0 {
+			return;
+		}
+		self.forget_below(floor);
+		self.unjudged.remove(0..floor);
 	}
 
 	/// Count every key below `floor` as handed out.

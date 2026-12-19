@@ -1,7 +1,7 @@
 //! A test binary that makes a `kio::clock::sim::Replay` without invoking
 //! `kio::clock::sim::replayable!()` fails at setup, rather than running cases whose hash
 //! order it cannot replay.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(all(feature = "unsafe", target_os = "linux", target_env = "gnu"))]
 
 #[test]
 fn a_binary_without_replayable_fails_at_setup() {

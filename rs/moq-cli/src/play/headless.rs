@@ -12,9 +12,9 @@ use moq_audio::playback::Observer;
 use super::args::Args;
 use super::media::Media;
 use super::metrics::Metrics;
+use super::output::Event;
 use super::output::Output;
 use super::timeline::Playhead;
-use super::window::Event;
 use moq_mux::sync::Producer as Presentation;
 
 /// The speaker and the run loop's events, plus `--metrics`' observer feed.
@@ -53,7 +53,7 @@ pub(crate) async fn run(
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let (events, mut received) = mpsc::unbounded_channel();
-	let presentation = Presentation::new(args.video_delay());
+	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
 	let playhead = Playhead::default();
 	let (mut metrics, observe) = match &args.metrics {
 		Some(path) => {
@@ -153,6 +153,7 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: None,
+			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
@@ -180,6 +181,7 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: Some(path.clone()),
+			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
@@ -210,6 +212,7 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: None,
+			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,

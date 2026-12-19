@@ -66,8 +66,10 @@ The compression level is a publisher choice.
 
 # Declaring Compression {#declare}
 Compression is declared at the transport layer, alongside each object's inflated size.
-{{moql}} carries a Compression codec id in TRACK_INFO and (for payload subscriptions) an Inflated Size on each FRAME from moq-lite-07.
+From moq-lite-07, {{moql}} carries a Compression codec id in TRACK_INFO.
+On payload subscriptions, each FRAME carries an Inflated Size if and only if `Compression != none`.
 A consumer MUST NOT infer compression from payload bytes, and MUST treat an object whose inflated length differs from its declared inflated size as malformed and abandon the subgroup.
+On {{moql}}, if the Group Stream is still open when the receiver detects the mismatch, it MUST reset that stream with `WRONG_SIZE` (`0x37`).
 
 A relay forwards compressed objects unchanged to peers whose transport negotiated compression.
 For any other peer, it inflates each subgroup once and forwards the original objects without the compression declarations.
@@ -138,7 +140,7 @@ All three values are even (bare varints) and sit outside the Mandatory Track Pro
 - Compression is declared by the transport instead of the application: {{moql}} carries a Compression codec in TRACK_INFO and each object's Inflated Size on FRAME.
 - A relay inflates for a peer whose transport does not declare compression.
 - Datagram tracks are not compressed and carry no Inflated Size.
-- A consumer rejects an object that inflates to other than its declared size, or that ends in a final block.
+- A consumer rejects an object that inflates to other than its declared size, or that ends in a final block. A size mismatch on {{moql}} resets the Group Stream with `WRONG_SIZE` (`0x37`).
 - A FETCH from partway through a compressed subgroup returns its objects as compressed; a consumer lacking the earlier objects fetches from the first.
 
 # Acknowledgments

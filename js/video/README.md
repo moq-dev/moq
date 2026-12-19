@@ -28,8 +28,11 @@ const renderer = new Video.Renderer({
 frame.set(decoded);
 ```
 
-`backend: "auto"` probes WebGPU once per canvas, before touching it, and logs which API it
-picked. A lost GPU device is replaced; with no replacement, drawing stops and `out.error` is an
+`backend: "auto"` picks the API once per canvas, before touching it, and logs which one it
+picked. Every renderer on the page draws through one shared GPU device, probed when first needed
+and again only after a failed probe or a loss; closing a renderer releases its canvas and frames
+but leaves the device for the others. A lost device is
+replaced for every renderer; with no replacement, drawing stops and `out.error` is an
 `InvalidStateError` until the `canvas` input gets a fresh canvas. An explicit `"webgpu"` where it
 is missing reports a `NotSupportedError`.
 

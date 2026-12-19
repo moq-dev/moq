@@ -14,6 +14,7 @@ fn show(event: TracksEvent) -> String {
 		TracksEvent::Removed { kind, name } => format!("-{}", named(kind, name)),
 		TracksEvent::Finished { kind, name } => format!("~{}", named(kind, name)),
 		TracksEvent::Synced => "synced".into(),
+		TracksEvent::Incomplete => "incomplete".into(),
 	}
 }
 
@@ -357,6 +358,20 @@ fn a_track_leaving_the_table_is_removed() {
 	assert_eq!(drain(&mut tracks), ["-a", "-b"]);
 }
 
+/// A track dropped unfinished stays listed while its fill handler still serves its history.
+#[test]
+fn a_dropped_track_is_listed_while_its_history_is_served() {
+	let broadcast = Info::new().produce();
+	let a = broadcast.create_track("a", None).unwrap();
+	let fills = a.requests();
+	let mut tracks = broadcast.consume().tracks().unwrap();
+	assert_eq!(drain(&mut tracks), ["+a", "synced"]);
+	drop(a);
+	assert_eq!(drain(&mut tracks), NONE);
+	drop(fills);
+	assert_eq!(drain(&mut tracks), ["-a"]);
+}
+
 /// A track whose producer declared its end leaves as finished; one dropped or aborted
 /// without an end leaves unfinished.
 #[test]
@@ -540,7 +555,9 @@ fn a_track_served_on_request_is_never_listed() {
 	// Listing asks the handler for nothing.
 	dynamic.assert_no_request();
 
-	let _resolved = consumer.resolve_track(&"x".into(), None).unwrap();
+	let _resolved = consumer
+		.resolve_track(&"x".into(), crate::model::track::Read::Info)
+		.unwrap();
 	let _x = dynamic.assert_request().accept(None);
 	assert_eq!(drain(&mut tracks), NONE);
 }
@@ -814,3 +831,42 @@ fn a_lister_sees_the_broadcast_end() {
 	));
 	assert!(matches!(lister.add("a", track::Info::default()), Err(Error::Closed)));
 }
+
+#[test]
+fn stalled_readers_see_one_loss_before_reconciliation() {
+	fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	unwind_safe::<Tracks>();
+	unwind_safe::<TracksEvent>();
+	let broadcast = Info::new().produce();
+	let lister = broadcast.requests().lister().unwrap();
+	let mut updates = broadcast.consume().tracks().unwrap();
+	let mut legacy = broadcast.consume().tracks().unwrap();
+	let read = |reader: &mut Tracks| match reader.poll_next_update(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(event))) => show(event),
+		other => panic!("expected an update, got {other:?}"),
+	};
+	lister.synced();
+	assert_eq!(read(&mut updates), "synced");
+	assert_eq!(drain(&mut legacy), ["synced"]);
+	for _ in 0..3 {
+		lister.unsync();
+		lister.synced();
+	}
+	lister.unsync();
+	lister.add("a", track::Info::default()).unwrap();
+	lister.synced();
+	lister.add("b", track::Info::default()).unwrap();
+	for expected in ["incomplete", "+a", "synced", "+b"] {
+		assert_eq!(read(&mut updates), expected);
+	}
+	assert_eq!(drain(&mut legacy), ["+a", "+b"]);
+	lister.unsync();
+	lister.abort(Error::Stream(crate::StreamError::Unauthorized));
+	assert!(matches!(
+		updates.poll_next_update(&kio::Waiter::noop()),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)))
+	));
+}
+
+#[path = "lifecycle_model.rs"]
+mod lifecycle_model;

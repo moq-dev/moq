@@ -5,6 +5,7 @@ import { type Getter, Signal } from "@moq/signals";
 import type { RouteOptions } from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { GrantView, Tally } from "../auth_tally.ts";
 import { Viewers } from "../bandwidth.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { answered } from "../demand.ts";
@@ -18,18 +19,23 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
+	TimestampMismatch,
 	toTransport,
 } from "../error.ts";
+import { Encoder } from "../flate/encoder.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import type { Producer } from "../track.ts";
+import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { fakeTransport } from "../transport.test-util.ts";
+import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
@@ -105,6 +111,51 @@ test("a join range retuned wider before its answer is probed", () => {
 	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
 });
 
+// A wider probe and a narrower demand range asking one live join, both answered in one burst, each
+// keep their answer: the narrower one processed last places no reader waiting with the wider max,
+// which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no
+// fresh one. The burst is recorded as `#reportStarts` records it, in Range ID order. Mirrors the Rust
+// `a_narrower_answer_in_the_same_burst_keeps_the_wider_probes`.
+test("a narrower answer in the same burst keeps the wider probe's", () => {
+	const asked = (max: number) => ({ start: { live: { min: 0, max } } });
+	const [wide, narrow] = [asked(100), asked(0)];
+	const producer = new TrackProducer("video", { maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.answersJoins(producer);
+	try {
+		const reader = producer.subscribe({
+			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(100) } } }],
+		});
+		const [{ since }] = hooks.requested(producer).joins();
+		// The widened probe goes first, then the demand range asking the join under 0 ms.
+		const entry = {
+			live: new LiveRanges(Version.DRAFT_07, [wide, narrow]),
+			joinBudgets: new Map<bigint, number>(),
+			joinTicks: new Map<bigint, number>(),
+			starts: new Map([
+				[0n, 10n],
+				[1n, 20n],
+			]),
+			fillIds: new Set(),
+			probeIds: new Set([0n]),
+		};
+		for (const [id, at] of entry.starts) {
+			const budget = id === 0n ? 100 : 0;
+			entry.joinBudgets.set(id, budget);
+			entry.joinTicks.set(id, hooks.answerJoin(producer, id, 0, undefined, at, budget));
+		}
+		const join = { min: 0, end: undefined, budget: 100, since };
+		const probes = joinProbes(entry as unknown as Parameters<typeof joinProbes>[0], [join], [narrow]);
+		// The probe counts as answered, so none is asked afresh.
+		expect(probes.reasked).toEqual([]);
+		// Placed by the probe's answer.
+		expect(hooks.servingResolved(reader).map((range) => range?.start)).toEqual([10n]);
+		reader.close();
+	} finally {
+		producer.close();
+	}
+});
+
 // A flood of time starts the copy's readers wait on leaves room for a live join's probe, so a reader
 // joining live is not held behind history readers, nor they behind joins. Mirrors the Rust
 // `time_probes_leave_room_for_a_join`.
@@ -127,12 +178,12 @@ test("time probes leave room for a join", () => {
 
 test("closing the subscriber suppresses probe stream warnings", async () => {
 	let readable!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readable = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_03, toHop(1n), new Signal<ProbeStats>({}));
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 
@@ -154,7 +205,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
+function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -166,7 +217,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 	// protocol violation: a stream reset alone would let the peer repeat it on the next one.
 	let onSessionClose!: (info?: WebTransportCloseInfo) => void;
 	const sessionClosed = new Promise<WebTransportCloseInfo | undefined>((resolve) => (onSessionClose = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			// A pull with no read-ahead means the request writes have finished.
 			readable: new ReadableStream<Uint8Array>(
@@ -189,7 +240,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 			}
 			onSessionClose(info);
 		},
-	} as unknown as WebTransport;
+	});
 
 	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
@@ -291,7 +342,7 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 	const opening = Promise.withResolvers<void>();
 	let written = 0;
 	let closed = false;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => {
 			await opening.promise;
 			return {
@@ -304,10 +355,10 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 				}),
 			};
 		},
-	} as unknown as WebTransport;
+	});
 	const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
 
-	const announced = subscriber.routes(Path.from("room"));
+	const announced = subscriber.wireRoutes(Path.from("room"));
 	announced.close();
 	// The slot frees up only after the consumer left.
 	opening.resolve();
@@ -323,7 +374,7 @@ test("a local empty hop chain is not anonymous", () => {
 
 test("a max-length chain plus withheld responder is dropped", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const hops = Array.from({ length: MAX_HOPS }, (_, i) => toHop(BigInt(i + 1)));
@@ -350,7 +401,7 @@ test("a max-length chain plus withheld responder is dropped", async () => {
 
 test("an unidentified responder keeps hop 0 on a nonempty chain", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(UNKNOWN_HOP, 0).encode(w, Version.DRAFT_06));
@@ -373,7 +424,7 @@ test("an unidentified responder keeps hop 0 on a nonempty chain", async () => {
 
 test("a received hop list naming no publisher stays anonymous", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(UNKNOWN_HOP, 0).encode(w, Version.DRAFT_06));
@@ -390,7 +441,7 @@ test("a received hop list naming no publisher stays anonymous", async () => {
 
 test("a received chain starting with hop 0 is forwarded unchanged", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -411,7 +462,7 @@ test("a received chain starting with hop 0 is forwarded unchanged", async () => 
 
 test("an update moves the route in place, even from another publisher", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -468,7 +519,7 @@ for (const [name, v] of [
 ] as const) {
 	test(`a starred claim is kept on record but never listed on ${name}`, async () => {
 		const { subscriber, send, ok, settle } = announceHarness(v);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 		await ok();
 
@@ -488,7 +539,7 @@ for (const [name, v] of [
 
 test("a lite-07 restart replaces the identity, and the next consume subscribes fresh", async () => {
 	const { subscriber, send, ok, settle } = announceHarness(Version.DRAFT_07);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -529,8 +580,8 @@ test("a lite-07 restart replaces the identity, and the next consume subscribes f
 
 test("lite-07 sends a burst of sibling watches in one request", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
-	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	await ok();
 	await subscriber.announce({ status: "synced", prefix: 0n });
@@ -545,14 +596,14 @@ test("lite-07 sends a burst of sibling watches in one request", async () => {
 
 test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
-	const c = subscriber.routes(Path.from("c"));
+	const c = subscriber.wireRoutes(Path.from("c"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(a.synced.peek()).toBe(true);
-	const child = subscriber.routes(Path.from("a/child"));
+	const child = subscriber.wireRoutes(Path.from("a/child"));
 	await settle();
 	expect(child.synced.peek()).toBe(true);
 	for (const reader of [b, c]) expect(reader.synced.peek()).toBe(false);
@@ -566,11 +617,11 @@ test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
 
 test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
-	const hidden = subscriber.routes(Path.from("a/.private"));
+	const hidden = subscriber.wireRoutes(Path.from("a/.private"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(hidden.synced.peek()).toBe(false);
 	expect(a.synced.peek()).toBe(false);
@@ -585,12 +636,12 @@ test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", as
 
 test("lite-07 a retiring parent cannot sync a replacement child", async () => {
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
-	const parent = subscriber.routes(Path.from("a"));
-	const child = subscriber.routes(Path.from("a/x"));
+	const parent = subscriber.wireRoutes(Path.from("a"));
+	const child = subscriber.wireRoutes(Path.from("a/x"));
 	await ok();
 	parent.close();
 	await settle();
-	const again = subscriber.routes(Path.from("a"));
+	const again = subscriber.wireRoutes(Path.from("a"));
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	for (const reader of [child, again]) expect(reader.synced.peek()).toBe(false);
 	await ok();
@@ -609,17 +660,17 @@ test("lite-07 waits for the replacement prefix and releases siblings independent
 	const v = Version.DRAFT_07;
 	const { subscriber, ok, settle } = announceHarness(v);
 	const synced = (prefix: bigint) => subscriber.announce({ status: "synced", prefix });
-	const child = subscriber.routes(Path.from("room/a/x"));
+	const child = subscriber.wireRoutes(Path.from("room/a/x"));
 	await ok();
-	const parent = subscriber.routes(Path.from("room/a"));
+	const parent = subscriber.wireRoutes(Path.from("room/a"));
 	await settle();
-	const sibling = subscriber.routes(Path.from("room/a!"));
+	const sibling = subscriber.wireRoutes(Path.from("room/a!"));
 	// The first snapshot ends while the peer is replacing it with its parent.
 	await synced(0n);
 	expect(child.synced.peek()).toBe(false);
 	await ok();
 	await ok();
-	const duplicate = subscriber.routes(Path.from("room/a/x"));
+	const duplicate = subscriber.wireRoutes(Path.from("room/a/x"));
 	await synced(2n);
 	expect(sibling.synced.peek()).toBe(true);
 	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(false);
@@ -635,16 +686,41 @@ test("a grant widened during an edit waits for a subsequent acknowledgement", as
 		subscribe: Path.Prefixes.parse(["a"]),
 	});
 	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
-	const all = subscriber.routes();
+	const all = subscriber.wireRoutes();
 	await settle();
 	grant.set({ publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a", "b"]) });
-	const b = subscriber.routes(Path.from("b"));
-	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.wireRoutes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await ok();
 	await subscriber.announce({ status: "synced", prefix: 0n });
 	expect(a.synced.peek()).toBe(true);
 	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
 	await ok();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
+test("a grant narrowed back during an edit releases the readers its widening held", async () => {
+	const subscribe = (...paths: string[]): Grant => ({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(paths),
+	});
+	const grant = new Signal<Grant | undefined>(subscribe("a"));
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.wireRoutes();
+	await settle();
+	grant.set(subscribe("a", "b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
+	const a = subscriber.wireRoutes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	// Nothing new can arrive once `b` is gone again, so they sync before the edit in flight answers.
+	grant.set(subscribe("a"));
+	await settle();
 	for (const reader of [all, a, b]) {
 		expect(reader.synced.peek()).toBe(true);
 		reader.close();
@@ -664,8 +740,8 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	});
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
-	const everything = subscriber.routes();
-	const a = subscriber.routes(Path.from("a"));
+	const everything = subscriber.wireRoutes();
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
 	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
@@ -674,7 +750,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(a.synced.peek()).toBe(true);
 
 	grant.set(subscribe("a", "b"));
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	// The whole tree holds `b`, which may already be in the peer's answer; `a` cannot gain from it.
@@ -697,7 +773,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(everything.synced.peek()).toBe(true);
 	expect(a.synced.peek()).toBe(true);
 
-	const duplicate = subscriber.routes(Path.from("a"));
+	const duplicate = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	expect(duplicate.synced.peek()).toBe(true);
 	duplicate.close();
@@ -715,14 +791,14 @@ test("a lite-07 grant gaining a prefix too long for a path keeps every reader sy
 	});
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
-	const everything = subscriber.routes();
+	const everything = subscriber.wireRoutes();
 	await settle();
 	await ok();
 	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 
-	// Like Rust's `Permit::beyond`, a prefix no path can name covers nothing the peer could answer.
+	// A prefix no path can name covers nothing the peer could answer.
 	grant.set(subscribe("a", `b${"x".repeat(Path.MAX_BYTES)}`));
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
@@ -742,7 +818,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	});
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
-	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
+	const readers = Array.from({ length: 17 }, (_, i) => subscriber.wireRoutes(Path.from(`a/${i}${"x".repeat(4000)}`)));
 	// The burst is coarsened to one request for the root.
 	await settle();
 	await ok();
@@ -753,7 +829,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	signal.set(grant("a", "b"));
 	// Noticed before the reader arrives, while no reader's prefix holds `b`.
 	await settle();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	await ok();
@@ -770,10 +846,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 test("a lite-07 unresolved claim outlives another prefix's removal", async () => {
 	const v = Version.DRAFT_07;
 	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v);
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
-	const b = subscriber.routes(Path.from("b"));
+	const b = subscriber.wireRoutes(Path.from("b"));
 	await settle();
 	await ok();
 
@@ -812,7 +888,7 @@ test("a lite-07 claim is charged the bytes of its resolved path", async () => {
 		...LIMITS,
 		announceBytes: 100,
 	});
-	const a = subscriber.routes(Path.from("a"));
+	const a = subscriber.wireRoutes(Path.from("a"));
 	await settle();
 	await ok();
 
@@ -846,7 +922,7 @@ test.each([
 	["an end then a start", Version.DRAFT_06],
 ] as const)("%s of a prefix stops sharing what was consumed beneath it", async (_, version) => {
 	const { subscriber, send, ok, settle } = announceHarness(version);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const pool = Path.from("pool");
 	const job = Path.from("pool/job");
@@ -881,7 +957,7 @@ test.each([
 
 test("an update that re-prices the same publisher emits the new route", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -914,7 +990,7 @@ test("an update that re-prices the same publisher emits the new route", async ()
 
 test("a lite-05 duplicate announce follows the same update rule", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_05);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_05));
@@ -938,7 +1014,7 @@ test("a lite-05 duplicate announce follows the same update rule", async () => {
 // that updates in place and keeps the shared broadcast, as does one that names a publisher.
 test("an update from an unidentified publisher updates in place", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	const room = Path.from("room");
 
@@ -992,12 +1068,12 @@ async function probeBytes(probes: Probe[], version: Version): Promise<Uint8Array
  */
 async function runProbeScript(version: Version, probes: Probe[], initial: ProbeStats = {}): Promise<ProbeStats> {
 	let readableController!: ReadableStreamDefaultController<Uint8Array>;
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (readableController = controller) }),
 			writable: new WritableStream<Uint8Array>(),
 		}),
-	} as unknown as WebTransport;
+	});
 
 	const signal = new Signal<ProbeStats>(initial);
 	const subscriber = new Subscriber(quic, version, toHop(1n), signal);
@@ -1045,7 +1121,7 @@ test("an announce skipped as a reflected loop still holds its path", async () =>
 	// The subscriber's own origin, so a chain naming it reflects back through us.
 	const SELF = 1n;
 	const { subscriber, send, abortReason, sessionEnded, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1087,7 +1163,7 @@ test("an announce skipped as a reflected loop still holds its path", async () =>
 test("an update replaces an announce that was skipped as a reflected loop", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1117,7 +1193,7 @@ test("an update replaces an announce that was skipped as a reflected loop", asyn
 test("retiring an id whose announce was skipped ends nothing", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1152,7 +1228,7 @@ test("retiring an id whose announce was skipped ends nothing", async () => {
 
 test("a draft-02 initial announcement can still be retracted", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	// ANNOUNCE_INIT carries the initial set. These are advertisements like any other, so
@@ -1170,7 +1246,7 @@ test("a draft-02 initial announcement can still be retracted", async () => {
 test("a duplicate start is reported even when its own route reflects", async () => {
 	const SELF = 1n;
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1204,7 +1280,7 @@ test("a duplicate start is reported even when its own route reflects", async () 
 
 test("a draft-02 initial set naming a path twice is refused", async () => {
 	const { subscriber, send, abortReason, sessionEnded, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	// One advertisement per path, and the initial set is advertisements. Two entries for
@@ -1228,7 +1304,7 @@ test("a draft-02 initial set naming a path twice is refused", async () => {
 test("a violation on a very long path still ends the session", async () => {
 	const SELF = 1n;
 	const { subscriber, send, sessionEnded, settle } = announceHarness(Version.DRAFT_06, SELF);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_06));
@@ -1255,7 +1331,7 @@ test.each([Version.DRAFT_02, Version.DRAFT_06])(
 		const { subscriber, send, sessionEnded, settle } = announceHarness(version);
 		// Each half fits on the wire alone; the joined path is one byte over.
 		const half = Path.from("x".repeat(Path.MAX_BYTES / 2));
-		const announced = subscriber.routes(half);
+		const announced = subscriber.wireRoutes(half);
 		await settle();
 
 		if (version === Version.DRAFT_02) {
@@ -1280,7 +1356,7 @@ test("a draft-04 duplicate start is a violation, not an update", async () => {
 	// update, is exempt. The Rust loop routes every other version through `start_announce`,
 	// which rejects it.
 	const { subscriber, send, sessionEnded, settle } = announceHarness(Version.DRAFT_04);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const active: AnnounceBroadcast = { status: "active", suffix: Path.from("room"), hops: [PUBLISHER_A] };
@@ -1297,7 +1373,7 @@ test("a draft-04 duplicate start is a violation, not an update", async () => {
 
 test("a draft-05 duplicate start is still an update", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_05);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 0).encode(w, Version.DRAFT_05));
@@ -1321,7 +1397,7 @@ test("a draft-05 duplicate start is still an update", async () => {
 // Mirrors the Rust `an_unknown_announce_type_keeps_the_stream`.
 test("an unknown announce type between starts keeps the stream", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	const start = (suffix: string) => (w: Writer) =>
@@ -1371,7 +1447,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 		return streams[index];
 	}
 	const closes: (WebTransportCloseInfo | undefined)[] = [];
-	const quic = {
+	const quic = fakeTransport({
 		close: (info?: WebTransportCloseInfo) => void closes.push(info),
 		createBidirectionalStream: () => {
 			let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -1433,7 +1509,9 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 					onAbort(reason);
 				},
 			});
-			const opened = new Promise((resolve) => (release = () => resolve({ readable, writable })));
+			const opened = new Promise<WebTransportBidirectionalStream>(
+				(resolve) => (release = () => resolve({ readable, writable })),
+			);
 			if (!park.includes(streams.length)) release();
 			const stop = (reason: unknown) =>
 				new Promise<void>((refused) => {
@@ -1443,7 +1521,7 @@ function fakeSession(park: number[] = [], stall: number[] = []) {
 			count.set(streams.length);
 			return opened;
 		},
-	} as unknown as WebTransport;
+	});
 	return { quic, streams, opened, closes };
 }
 
@@ -1856,12 +1934,17 @@ function liteFrame(payload: Uint8Array, sent = payload.byteLength): Promise<Uint
 // A group stream the test feeds by hand, and resets with a code of its choosing.
 function handStream(version: Version) {
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
+	let stopped: Error | undefined;
 	const readable = new ReadableStream<Uint8Array>({
 		start: (c) => {
 			controller = c;
 		},
+		cancel: (reason) => {
+			stopped = fromTransport(reason);
+		},
 	});
 	return {
+		stopped: () => stopped,
 		reader: new Reader(readable, undefined, version),
 		write: (chunk: Uint8Array) => controller.enqueue(chunk),
 		finish: () => controller.close(),
@@ -1873,7 +1956,7 @@ function handStream(version: Version) {
 // Answers a lite-07 one-shot fetch's SUBSCRIBE `id` on `request` at group `key`, and opens the Group
 // Stream carrying it, which the test feeds by hand. `stopped` settles with what the subscriber stops it
 // with.
-async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n) {
+async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n, frameStart = 0) {
 	const version = Version.DRAFT_07;
 	await respond(request, version, [{ start: answer(version, key) }]);
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -1884,7 +1967,10 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 		},
 		cancel: (reason) => stopped.resolve(fromTransport(reason)),
 	});
-	const running = subscriber.runGroup(new Group({ subscribe: id, key }), new Reader(readable, undefined, version));
+	const running = subscriber.runGroup(
+		new Group({ subscribe: id, key, frameStart }),
+		new Reader(readable, undefined, version),
+	);
 	return {
 		frame: async (payload: Uint8Array, sent?: number) => controller.enqueue(await liteFrame(payload, sent)),
 		write: (chunk: Uint8Array) => controller.enqueue(chunk),
@@ -1894,13 +1980,56 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 	};
 }
 
-// A Group Stream the publisher reset to make room for a higher-priority one is a final drop on every
-// version: the group ends with TOO_FAR_BEHIND, keeping what arrived, and the drop that follows the
-// reset changes nothing. Mirrors the Rust `a_group_reset_to_make_room_ends`.
 test.each([
-	{ name: "lite-06", version: Version.DRAFT_06 },
-	{ name: "lite-07", version: Version.DRAFT_07 },
-])("$name: a group reset to make room ends", async ({ version }) => {
+	{ declared: 1, end: false },
+	{ declared: 3, end: true },
+])(
+	"lazy inflation stops the open Group Stream with WRONG_SIZE (declared $declared, GROUP_END $end)",
+	async ({ declared, end }) => {
+		const version = Version.DRAFT_07;
+		const { quic, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const track = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe({ ranges: [{}] });
+		try {
+			const info = await opened(0);
+			info.inbound.enqueue(
+				await Writer.collect(version, (w) => new TrackInfo({ compress: true }).encode(w, version)),
+			);
+			info.inbound.close();
+			const stream = await deliver(subscriber, await opened(1));
+			const slice = new Encoder().frame(new Uint8Array([1, 2]));
+			stream.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(slice.length + 1);
+					await w.u53(declared);
+					await w.write(slice);
+					if (end) {
+						await w.u53(0);
+						await w.u53(1);
+					}
+				}),
+			);
+			const group = await track.recvGroup();
+			await expect(group?.readFrame()).rejects.toMatchObject({ code: StreamCode.WrongSize });
+			await stream.running;
+			expect(await stream.stopped).toMatchObject({ code: StreamCode.WrongSize });
+			group?.close();
+		} finally {
+			track.close();
+			subscriber.close();
+		}
+	},
+);
+
+// A bare reader keeps the first verdict. A legacy drop carries no reset code.
+test.each([
+	{ name: "lite-06", version: Version.DRAFT_06, dropFirst: false },
+	{ name: "lite-07", version: Version.DRAFT_07, dropFirst: false },
+	{ name: "lite-06 drop first", version: Version.DRAFT_06, dropFirst: true },
+])("$name: a group reset to make room ends", async ({ version, dropFirst }) => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const track = subscriber
@@ -1928,12 +2057,17 @@ test.each([
 		expect(group?.start).toBe(3n);
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
+		const drop = async () => {
+			await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
+			await drainReactions();
+		};
+		if (dropFirst) await drop();
 		first.reset(StreamCode.TooFarBehind);
 		await running;
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
-		await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
-		await drainReactions();
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
+		const code = dropFirst ? StreamCode.Old : StreamCode.TooFarBehind;
+		expect(await group?.closed).toMatchObject({ code });
+		if (!dropFirst) await drop();
+		expect(await group?.closed).toMatchObject({ code });
 	} finally {
 		track.close();
 		subscriber.close();
@@ -2026,13 +2160,9 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 		expect(err).toMatchObject({ code: StreamCode.DeliveryTimeout });
 		expect(await track.recvGroup()).toBeUndefined();
 
-		// The reader that still wants the group asks upstream again, on a new copy whose fill asks
-		// the group on a SUBSCRIBE of its own, and gets it whole.
+		// The reader that still wants the group asks upstream again, on the finished copy, and gets it whole.
 		const fetch = consumer.fetchGroup(0n);
-		await opened(2);
-		await answerTrackInfo(streams[2], version, 1000);
-		await opened(3);
-		const recovery = await opened(4);
+		const recovery = await opened(2);
 		const sent = new Reader(recovery.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
 		const asked = await Subscribe.decode(sent, version);
@@ -2140,34 +2270,109 @@ test("lite-06: a group stream still delivering after the end finishes whole", as
 	}
 });
 
-// Lite-07: Firefox reports a reset that lands before the page read the stream's data as a bare
-// TypeError, dropping its code. The group ends with it, as with any other reset; the drop that
-// follows names the reason.
-test("a reset without its code ends the group", async () => {
+// Firefox loses the reset code even after the header. Only the subscription can say why.
+test.each(["before data", "after data", "after our FIN", "no verdict"] as const)(
+	"a code-less reset waits for OLD (%s)",
+	async (order) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const track = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version, 1000);
+			const request = await opened(1);
+			await request.reading;
+			await respond(request, version, [{ start: answer(version, 0n) }]);
+
+			const first = handStream(version);
+			if (order !== "before data") first.write(await liteFrame(new Uint8Array([1])));
+			const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
+			const group = await track.recvGroup();
+			if (order !== "before data") expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+			const lost = new TypeError("Error in input stream");
+			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n);
+			expect(canShare()).toBe(true);
+			first.error(lost);
+			await running;
+			expect(group?.closed.peek()).toBeUndefined();
+			expect(canShare()).toBe(false);
+			if (order === "no verdict") {
+				await respond(request, version, [{ end: new SubscribeEnd(1n) }], true);
+				await drainReactions();
+				expect(group?.closed.peek()).toBe(lost);
+			} else {
+				if (order === "after our FIN") {
+					await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
+					await request.finished;
+					expect(group?.closed.peek()).toBeUndefined();
+				}
+				await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
+				await drainReactions();
+				expect(group?.closed.peek()).toMatchObject({ code: StreamCode.Old });
+			}
+		} finally {
+			track.close();
+			subscriber.close();
+		}
+	},
+);
+
+// The upstream judged the copy at the live edge. A wider routed reader can recover
+// the unread suffix only if the decoded stream's bare reset takes the OLD verdict.
+test("a wider reader recovers a code-less reset after the GROUP header", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const track = subscriber
-		.consume(Path.from("room"))
-		.track("video")
-		.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+	const source = subscriber.consume(Path.from("room"));
+	const narrow = source.track("video").subscribe(withMax({ delay: { max: Duration.ZERO } }));
+	const front = new Front();
+	front.serve(source);
 	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
+		await answerTrackInfo(await opened(0), version, 1000);
 		const request = await opened(1);
 		await request.reading;
 		await respond(request, version, [{ start: answer(version, 0n) }]);
-
+		const wide = front.consumer.track("video").subscribe({ ranges: [{}] });
+		const sentLive = new Reader(request.outbound, undefined, version);
+		expect(await sentLive.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sentLive, version);
+		const update = await SubscribeUpdate.decode(sentLive, version);
+		expect(update.ranges).toHaveLength(1);
+		await respond(request, version, [{ start: answer(version, 0n, 1n) }]);
 		const first = handStream(version);
+		const header = new Group({ subscribe: 0n, key: 0n });
+		first.write(await Writer.collect(version, (writer) => header.encode(writer, version)));
+		const running = subscriber.runGroup(await Group.decode(first.reader, version), first.reader);
 		first.write(await liteFrame(new Uint8Array([1])));
-		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 3n }), first.reader);
-		const group = await track.recvGroup();
+		const group = await wide.recvGroup();
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 		first.error(new TypeError("Error in input stream"));
 		await running;
-		expect(await group?.closed).toBeInstanceOf(Error);
+		const next = group?.readFrame();
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 0 }) }]);
+		await drainReactions();
+		expect(streams).toHaveLength(4);
+		await answerTrackInfo(streams[2], version, 1000);
+		const recovery = streams[3];
+		const sent = new Reader(recovery.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const ask = await Subscribe.decode(sent, version);
+		expect(ask.ranges?.[0].start).toEqual({ absolute: 0n, frame: 1 });
+		const rest = await deliver(subscriber, recovery, ask.id, 0n, 1);
+		rest.write(new Uint8Array([2, 0, 2])); // Length plus one, timestamp delta, payload.
+		rest.finish();
+		recovery.inbound.close();
+		await rest.running;
+		expect((await next)?.payload).toEqual(new Uint8Array([2]));
+		wide.close();
 	} finally {
-		track.close();
+		narrow.close();
+		front.consumer.close();
+		source.close();
 		subscriber.close();
 	}
 });
@@ -2176,8 +2381,8 @@ test("a reset without its code ends the group", async () => {
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
 // whose header the drop overtook.
-test.each(["before", "after", "without", "overtaking"] as const)(
-	"a fetch whose reset lost its code ends as not found by its drop (drop %s the reset)",
+test.each(["before", "after", "without", "overtaking", "skip"] as const)(
+	"a fetch whose reset lost its code ends with the control verdict (%s)",
 	async (order) => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
@@ -2190,7 +2395,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			await request.reading;
 			await respond(request, version, [{ start: answer(version, 0n) }]);
 
-			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
+			const range = { start: 0n, end: 1n };
+			const drop = order === "skip" ? { skip: new SubscribeSkip(range) } : { drop: new SubscribeDrop(range) };
 			if (order === "overtaking") {
 				await respond(request, version, [drop]);
 				await drainReactions();
@@ -2208,11 +2414,15 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 			if (order !== "after") await respond(request, version, [drop]);
-			if (order !== "without") stream.error(new TypeError("Error in input stream"));
-			if (order !== "without") await running;
+			if (order !== "without" && order !== "skip") {
+				stream.error(new TypeError("Error in input stream"));
+				await running;
+			}
 			if (order === "after") await respond(request, version, [drop]);
 			request.inbound.close();
-			expect(await group.closed).toMatchObject({ code: StreamCode.NotFound });
+			expect(await group.closed).toMatchObject({
+				code: order === "skip" ? StreamCode.Skip : StreamCode.NotFound,
+			});
 			await running;
 		} finally {
 			subscriber.close();
@@ -2223,9 +2433,7 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
-// no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
-// up for now through the track at once; a stale one leaves it arriving until the stream's own
-// end or the original feed closes.
+// no longer, before or after its header. The drop also stops the stream before SUBSCRIBE_END.
 test.each([
 	["stale", "before"],
 	["stale", "after"],
@@ -2264,10 +2472,13 @@ test.each([
 			group = await track.recvGroup();
 			expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			await respond(request, version, [drop]);
-			await drainReactions();
-			if (kind === "final") expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
-			else expect(group?.closed.peek()).toBeUndefined();
 		}
+		await drainReactions();
+		const code = kind === "stale" ? StreamCode.Old : StreamCode.Cancel;
+		expect(lost.stopped()).toMatchObject({ code });
+		expect(ended).toBe(true);
+		if (order === "after") expect(group?.closed.peek()).toMatchObject({ code });
+		else expect(hooks.holdsGroup(track, 0n)).toBe(false);
 
 		let fin = false;
 		void request.finished.then(() => {
@@ -2277,14 +2488,8 @@ test.each([
 		await drainReactions();
 		expect(fin).toBe(true);
 
-		// The publisher's FIN ends the original streams while this reader can still recover a
-		// scoped drop from the copy.
 		request.inbound.close();
-		await drainReactions();
-		expect(ended).toBe(true);
 		await running;
-		if (kind === "stale" && order === "after")
-			expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
 	} finally {
 		track.close();
 		subscriber.close();
@@ -2482,6 +2687,12 @@ test("a malformed lite-07 group stream ends only its group", async () => {
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
 
+		// A reserved Group Start fails before opening a group. The next stream still delivers.
+		const reserved = new Group({ subscribe: 0n, key: RESERVED });
+		await expect(subscriber.runGroup(reserved, await groupStream(0))).rejects.toMatchObject({
+			code: StreamCode.MalformedTrack,
+		});
+
 		const zero = new TextEncoder().encode("zero");
 		const first = handStream(version);
 		first.write(await liteFrame(zero));
@@ -2552,6 +2763,58 @@ test("a lite-07 GROUP_END accounts for the starts inside its group's span", asyn
 		expect(hooks.holeEnd(track, 1200n, false)).toBe(1500n);
 	} finally {
 		responses.mockRestore();
+		track.close();
+		subscriber.close();
+	}
+});
+
+// Lite-07: a GROUP_END past the next group's start would hold that start inside the group's span,
+// so it fails only its group with TimestampMismatch; an end at that start is adjacent, and taken.
+// Mirrors the Rust `a_group_end_past_the_next_start_is_refused`.
+test.each([
+	[1001n, false],
+	[1000n, true],
+])("a lite-07 GROUP_END %p past its start fails its group unless the next starts there", async (end, taken) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await (await opened(1)).reading;
+
+		// Each frame 0 at its group's start, the higher group's first.
+		for (const [key, delta] of [
+			[2000n, undefined],
+			[1000n, end],
+		] as const) {
+			const stream = handStream(version);
+			stream.write(await liteFrame(new Uint8Array([1])));
+			if (delta !== undefined) {
+				stream.write(
+					await Writer.collect(version, async (w) => {
+						await w.u53(0);
+						await w.u62(delta);
+					}),
+				);
+			}
+			stream.finish();
+			await subscriber.runGroup(new Group({ subscribe: 0n, key }), stream.reader);
+		}
+		const groups = new Map<bigint, Awaited<ReturnType<typeof track.recvGroup>>>();
+		for (let i = 0; i < 2; i++) {
+			const group = await track.recvGroup();
+			if (group) groups.set(group.start, group);
+		}
+		const lower = groups.get(1000n);
+		expect((await lower?.readFrame())?.timestamp?.value).toBe(1000);
+		if (taken) expect(lower?.end).toBe(2000n);
+		else expect(await lower?.closed).toBeInstanceOf(TimestampMismatch);
+	} finally {
 		track.close();
 		subscriber.close();
 	}
@@ -2655,6 +2918,22 @@ test("a fetch's SUBSCRIBE goes out before TRACK_INFO answers", async () => {
 	subscriber.close();
 });
 
+test.each([undefined, 1n])("a fetch honors OLD after START at %p", async (start) => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+		await answerTrackInfo(await opened(0), version);
+		const request = await opened(1);
+		await respond(request, version, [{ start: answer(version, start) }]);
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }], true);
+		await expect(fetch).rejects.toMatchObject({ code: StreamCode.Old });
+	} finally {
+		subscriber.close();
+	}
+});
+
 test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
@@ -2669,6 +2948,38 @@ test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	await streams[1].cancelled;
 
 	subscriber.close();
+});
+
+test("a recovery requests its suffix separately from a concurrent whole-group fetch", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const path = Path.from("room");
+		const suffix = subscriber.fetchGroup(path, "video", 3n, { frameStart: 2, priority: 7 });
+		await answerTrackInfo(await opened(0), version);
+		const stream = await opened(1);
+		await stream.finished;
+		const sent = new Reader(stream.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const request = await Subscribe.decode(sent, version);
+		expect(request.ranges).toMatchObject([
+			{ start: { absolute: 3n, frame: 2 }, end: { absolute: 4n, frame: 0 }, priority: 7 },
+		]);
+		const whole = subscriber.fetchGroup(path, "video", 3n);
+		await answerTrackInfo(await opened(2), version);
+		const other = await opened(3);
+		const rest = await deliver(subscriber, stream, 0n, 3n, 2);
+		await rest.frame(Uint8Array.of(2));
+		rest.finish();
+		const all = await deliver(subscriber, other, 1n, 3n);
+		for (const frame of [0, 1, 2]) await all.frame(Uint8Array.of(frame));
+		all.finish();
+		expect((await (await suffix).readFrame())?.payload).toEqual(Uint8Array.of(2));
+		expect((await (await whole).readFrame())?.payload).toEqual(Uint8Array.of(0));
+	} finally {
+		subscriber.close();
+	}
 });
 
 // Coalesced fetches share one SUBSCRIBE. An abort releases only that caller's share; the stream is
@@ -2903,7 +3214,7 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	async (version) => {
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await opened(0);
 		const send = async (encode: (writer: Writer) => Promise<void>) => {
 			const writer = new Writer(
@@ -3015,7 +3326,7 @@ test.each([
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	try {
 		await opened(0);
 		const pool = await unpinnedPool(version, streams, announced);
@@ -3061,7 +3372,7 @@ test("a withdrawal while the subscribe opens closes the answered track", async (
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([2]);
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	try {
 		await opened(0);
 		const pool = await unpinnedPool(version, streams, announced);
@@ -3236,7 +3547,7 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])(
 	"a more specific start replaces an existing consume on %s",
 	async (version) => {
 		const { subscriber, send, ok, settle } = announceHarness(version);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 		await ok();
 		const pool = Path.from("pool");
@@ -3264,7 +3575,7 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	async (version) => {
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await opened(0);
 		const peer = new Writer(
 			new WritableStream<Uint8Array>({
@@ -4030,7 +4341,17 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		track.update(withMax({ priority: 1, delay: { max: Duration.millis(500) } }));
 		await drainReactions();
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
-		// Neither the drop nor the update aborts a group still arriving.
+		// A stream of our subscription parked on another copy stops on OLD without
+		// taking that copy over or aborting it.
+		const other = arrive(5n);
+		const parked = handStream(version);
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
+		await send(old(5n));
+		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
+		await running;
+		expect(other.group.closed.peek()).toBeUndefined();
+		other.group.finish();
+		other.read.done();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();
@@ -4736,7 +5057,7 @@ const announceStart = (suffix: string) => (w: Writer) =>
 
 test("a counted initial set syncs once the reader is past its last announce", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceOk(PEER, 2).encode(w, Version.DRAFT_06));
@@ -4760,7 +5081,7 @@ test("a counted initial set syncs once the reader is past its last announce", as
 
 test("an empty initial set syncs on the answer", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_06);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 	expect(announced.synced.peek()).toBe(false);
 
@@ -4775,7 +5096,7 @@ test("an empty initial set syncs on the answer", async () => {
 test("a counted initial set cut short is a protocol violation", async () => {
 	for (const cut of ["ended", "fin"] as const) {
 		const { subscriber, send, finish, sessionEnded, settle } = announceHarness(Version.DRAFT_06);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await settle();
 
 		await send((w) => new AnnounceOk(PEER, 2).encode(w, Version.DRAFT_06));
@@ -4798,7 +5119,7 @@ test.each([Version.DRAFT_03, Version.DRAFT_04])(
 	async (version) => {
 		const yielding = spyOn(Budget.prototype, "poll").mockImplementation(() => yieldNow());
 		const { subscriber, settle } = announceHarness(version);
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		try {
 			expect(announced.synced.peek()).toBe(false);
 			await settle();
@@ -4813,7 +5134,7 @@ test.each([Version.DRAFT_03, Version.DRAFT_04])(
 
 test("announce init is the initial set", async () => {
 	const { subscriber, send, settle } = announceHarness(Version.DRAFT_02);
-	const announced = subscriber.routes();
+	const announced = subscriber.wireRoutes();
 	await settle();
 
 	await send((w) => new AnnounceInit([Path.from("room")]).encode(w, Version.DRAFT_02));
@@ -4888,7 +5209,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 	const released = new Promise<void>((resolve) => (release = resolve));
 	let reset!: (reason: unknown) => void;
 	const aborted = new Promise<unknown>((resolve) => (reset = resolve));
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
 			readable: new ReadableStream<Uint8Array>({ start: (controller) => (inbound = controller) }),
 			writable: new WritableStream<Uint8Array>({
@@ -4914,7 +5235,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 				close: () => written.close(),
 			}),
 		}),
-	} as unknown as WebTransport;
+	});
 	const peerSetup = new Signal<Setup | undefined>(new Setup({ probe: level }));
 	const subscriber = new Subscriber(quic, version, toHop(1n), new Signal<ProbeStats>({}), peerSetup);
 	return {
@@ -5215,11 +5536,11 @@ async function routedStream(options?: RouteOptions, scope?: Path.Valid) {
 	};
 
 	const another = async (scope?: Path.Valid, more?: RouteOptions) => {
-		const announced = subscriber.routes(scope, more ?? options);
+		const announced = subscriber.wireRoutes(scope, more ?? options);
 		await settled();
 		return { announced };
 	};
-	const announced = subscriber.routes(scope, options);
+	const announced = subscriber.wireRoutes(scope, options);
 	while (edits.length === 0) await yieldNow();
 	await settled();
 	// The TRACK request a consume of `path` opens as the session's `index`th bidirectional stream.
@@ -5426,8 +5747,6 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 	expect(edits).toHaveLength(1);
 	const [broad, exact] = [Identity.parse("broad"), Identity.parse("exact")];
 	await send({ status: "start", suffix: x, identity: broad, claim: claimOf() });
-	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
-	await settled();
 	// The broader claim shows first, one segment above the reader's prefix, until the exact one
 	// arrives, which outranks it whatever it costs.
 	expect(await narrow.announced.next()).toMatchObject({
@@ -5435,6 +5754,8 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 		kind: "start",
 		route: { identity: broad, above: 1n },
 	});
+	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
+	await settled();
 	expect(await narrow.announced.next()).toMatchObject({ prefix: xa, route: { identity: exact, above: 0n } });
 
 	narrow.announced.close();
@@ -5497,7 +5818,7 @@ test("a lite-07 edit drops the claims within a prefix it removed", async () => {
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "start" });
 
 	// A wider reader moves the request up, which removes the narrower prefix.
-	const wide = subscriber.routes(Path.from("a"));
+	const wide = subscriber.wireRoutes(Path.from("a"));
 	await settled();
 	expect(edits[1]).toEqual({ remove: [0n], add: [{ prefix: Path.from("a"), hidden: false }] });
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "offline" });
@@ -5620,6 +5941,35 @@ test("a lite-07 copy coalesces joins its unanswered probe already asks", async (
 	} finally {
 		for (const reader of readers) reader.close();
 		broadcast.close();
+		subscriber.close();
+	}
+});
+
+test("an old OK cannot release a region revoked and granted again", async () => {
+	const tally = new Tally();
+	const grant = new GrantView(() => tally);
+	const region = { publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a"]) };
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.wireRoutes();
+	try {
+		await ok();
+		await subscriber.announce({ status: "synced", prefix: 0n });
+		const change = async (before?: Grant, after?: Grant) => {
+			tally.replace(before, after);
+			grant.revision.update((n) => n + 1);
+			await settle();
+		};
+		await change(undefined, region);
+		expect(all.synced.peek()).toBe(false);
+		await change(region);
+		expect(all.synced.peek()).toBe(true);
+		await change(undefined, region);
+		await ok();
+		expect(all.synced.peek()).toBe(false);
+		await ok();
+		expect(all.synced.peek()).toBe(true);
+	} finally {
+		all.close();
 		subscriber.close();
 	}
 });

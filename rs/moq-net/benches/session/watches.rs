@@ -64,6 +64,7 @@ pub(crate) struct Watches {
 	scopes: Vec<origin::Consumer>,
 	case: Case,
 	watches: Vec<origin::Routes>,
+	report: bool,
 }
 
 pub(crate) fn connect(case: Case) -> Running<Watches> {
@@ -95,6 +96,7 @@ pub(crate) fn connect(case: Case) -> Running<Watches> {
 			scopes,
 			case,
 			watches: Vec::new(),
+			report: std::env::var_os("MOQ_WATCH_REPORT").is_some(),
 		}
 	})
 }
@@ -129,7 +131,7 @@ pub(crate) fn open(room: &mut Running<Watches>) {
 /// simulated latencies and Announce Stream traffic separately on a single run.
 async fn stagger(room: &mut Watches) {
 	let case = room.case;
-	let report = std::env::var_os("MOQ_WATCH_REPORT").is_some();
+	let report = room.report;
 	let groups = room.scopes.iter().enumerate().map(|(i, scope)| async move {
 		if i != 0 {
 			kio::clock::sleep(Duration::from_millis(i as u64 * case.spacing)).await;

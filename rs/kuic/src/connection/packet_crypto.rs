@@ -2,7 +2,7 @@ use tracing::{debug, trace};
 
 use crate::Instant;
 use crate::connection::route::Route;
-use crate::connection::spaces::{NumberSpaces, PacketSpace};
+use crate::connection::spaces::{PacketSpaces, Spaces};
 use crate::crypto::{CryptoError, KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
 use crate::path::Id as PathId;
@@ -15,7 +15,7 @@ use crate::{RESET_TOKEN_SIZE, TransportError};
 #[inline(always)]
 pub(super) fn unprotect_header(
 	partial_decode: PartialDecode,
-	spaces: &[PacketSpace; 3],
+	spaces: &PacketSpaces,
 	stateless_reset_token: Option<ResetToken>,
 ) -> Option<UnprotectHeaderResult> {
 	let header_crypto = if let Some(space) = partial_decode.space() {
@@ -36,7 +36,9 @@ pub(super) fn unprotect_header(
 
 	let packet = partial_decode.data();
 	let stateless_reset = packet.len() >= RESET_TOKEN_SIZE + 5
-		&& stateless_reset_token.as_deref() == Some(&packet[packet.len() - RESET_TOKEN_SIZE..]);
+		&& stateless_reset_token.is_some_and(|token| {
+			rind::constant_time::verify(&token, &packet[packet.len() - RESET_TOKEN_SIZE..]).is_ok()
+		});
 
 	match partial_decode.finish(header_crypto) {
 		Ok(packet) => Some(UnprotectHeaderResult {
@@ -73,8 +75,8 @@ pub(super) struct UnprotectHeaderResult {
 pub(super) fn decrypt_packet_body<R: Route>(
 	packet: &mut Packet,
 	path: R::Path,
-	spaces: &[PacketSpace; 3],
-	numbers: &R::Spaces,
+	spaces: &PacketSpaces,
+	numbers: &Spaces,
 	conn_key_phase: bool,
 	prev_crypto: Option<&PrevCrypto<R::Path>>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,

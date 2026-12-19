@@ -10,6 +10,13 @@
 //! - `m=request`: re-mux a broadcast from the origin back to MPEG-TS and stream
 //!   it to the caller, so a plain SRT player (VLC, ffmpeg) can watch it.
 //!
+//! [`Server::feed`] serves SRT on a QUIC listener's port, from its
+//! [`moq_tokio::quic::demux::Demux::srt`] feed, instead of binding a socket of its own.
+//!
+//! Set [`Import::passthrough`] and [`Export::passthrough`] to carry whole multiplexes
+//! verbatim. A single-broadcast listener can use [`Server::accept_publish`] or
+//! [`Server::accept_play`] to accept callers without a stream ID.
+//!
 //! Loop on [`Server::accept`], inspect [`Request::resource`] /
 //! [`Request::stream_id`] (treat the stream id as a token if you like), then match
 //! on the [`Request`]: accept a [`Publish`] into an origin with an [`Import`], or accept a
@@ -29,6 +36,12 @@
 //! the session runs, [`Publish::handshake`] or [`Play::handshake`] first, then `serve` the
 //! handle it returns.
 //!
+//! An embedder caps a publisher's bitrate with the [`Import::rate`] it was accepted with, a
+//! [`moq_net::bandwidth::Limit`] whose cap may change while the session runs. SRT has no
+//! receiver backpressure, so an ingest past the cap plus its burst closes with
+//! [`Error::RateLimited`], a reason for the embedder to log, since an established SRT session
+//! carries none on the wire. Refuse a caller outright with [`Reject::Forbidden`] instead.
+//!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
 //! out to a remote SRT ingest) or [`Client::pull`] a
@@ -45,7 +58,10 @@
 
 mod dial;
 mod error;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 mod passphrase;
+mod rate;
 mod server;
 mod srt;
 mod ts;
@@ -55,3 +71,6 @@ pub use error::{Error, Refused, Result};
 pub use passphrase::Passphrase;
 pub use server::{Config, Export, Import, Play, Played, Publish, Published, Reject, Request, Server};
 pub use ts::Program;
+
+#[cfg(test)]
+mod libsrt;

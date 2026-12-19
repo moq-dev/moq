@@ -1,6 +1,8 @@
 import { Duration, Instant, now } from "@moq/clock";
 import type * as Moq from "@moq/net";
+import { Time } from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Once, race, Signal } from "@moq/signals";
+import { Format as CtsFormat } from "./cts.ts";
 import type { Format } from "./format.ts";
 import { Jitter } from "./jitter.ts";
 import type { BufferedRanges, Frame, ReceivedFrame } from "./types.ts";
@@ -153,12 +155,33 @@ export interface ConsumerProps {
 	 * long a hole is waited for, so size it to what the player can still play late.
 	 */
 	ordered?: Moq.Track.Ordered;
+	/**
+	 * Optional arrival-order observer subscription for the jitter estimate, toggled dynamically while
+	 * `track` keeps delivering in key order. The caller owns the lifecycle of each emitted subscriber.
+	 * When provided, delivery reads never feed the estimate and an undefined value disables observation.
+	 * @internal
+	 */
+	observer?: Getter<Moq.Track.Subscriber | undefined>;
+	/** On a drained range, widen it and resume reading, or return false at the track end. @internal */
+	refill?: {
+		open: (start: bigint) => void;
+		next: (media: boolean) => Promise<boolean>;
+		/** The reader clears this once it has usable input for startup. */
+		priming?: boolean;
+	};
 }
 
 /** One item of a {@link Consumer.next} read, in delivery order. Mirrors Rust's `container::Read`. */
 export type Read =
 	/** A media frame from `group`. Only group equality means anything: numbers may skip. */
-	| { kind: "frame"; group: bigint; frame: ReceivedFrame }
+	| {
+			/** A media frame. */
+			kind: "frame";
+			/** The frame's group; only equality means anything, as numbers may skip. */
+			group: bigint;
+			/** The frame. */
+			frame: ReceivedFrame;
+	  }
 	/**
 	 * Media after an item already read will never reach this reader: a group was skipped, evicted,
 	 * truncated, or never arrived. A decoder resumes without the references or state that media
@@ -168,13 +191,27 @@ export type Read =
 	 * per-frame duration that is the last frame's timestamp, one frame early. `duration` runs to
 	 * where the next item resumes, so it also covers any declared pause in between.
 	 */
-	| { kind: "gap"; timestamp: Duration; duration: Duration }
+	| {
+			/** Media was lost before the next item. */
+			kind: "gap";
+			/** The furthest point already read, where the gap starts. */
+			timestamp: Duration;
+			/** How long the gap runs, to where the next item resumes. */
+			duration: Duration;
+	  }
 	/**
 	 * The publisher declared that its media stops at `end`: it paused, switched source, or finished.
 	 * Frames that follow from the same `group` are the stopped encoder's final packets (an audio
 	 * codec's drain), whose output at or past `end` is padding. The next group starts fresh.
 	 */
-	| { kind: "end"; group: bigint; end: Duration };
+	| {
+			/** The publisher declared its media stops. */
+			kind: "end";
+			/** The group whose media stops. */
+			group: bigint;
+			/** Where the media stops; output at or past it is padding. */
+			end: Duration;
+	  };
 
 // The default max buffer: one group at the transport's size cap. Mirrors Rust's.
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
@@ -195,6 +232,7 @@ interface Group {
 	// Timestamps in microseconds, kept as numbers since every frame updates them.
 	start?: number; // First decoded timestamp
 	minMedia?: number; // Lowest decodable timestamp
+	scale?: Time.Timescale; // Transport ticks per second, from the rescaled wire frame.
 	latest?: number; // The timestamp of the latest known frame
 	end?: number; // The furthest presentation point so far, i.e. max(timestamp + duration)
 	fault?: Error; // The payload that failed to decode, an error after the buffered frames are delivered.
@@ -260,8 +298,9 @@ export class Consumer {
 	#track: Moq.Track.Subscriber;
 	// The read that decides every hole and delivers the media.
 	#ordered: Moq.Track.Ordered;
-	// `#track` is a second subscription read in arrival order, which alone feeds the estimate.
-	#observing: boolean;
+	// The estimate learns from ordered delivery, an owned arrival subscription,
+	// or the caller's live observer, which may be disabled between updates.
+	#observation: "delivery" | "owned" | "external";
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
@@ -326,6 +365,10 @@ export class Consumer {
 	 */
 	readonly finished: Getter<boolean> = this.#finished;
 
+	#drained = new Signal(false);
+	/** All media in a bounded window has arrived, even if shorter than the startup floor. @internal */
+	readonly drained: Getter<boolean> = this.#drained;
+
 	#jitter: Jitter;
 	// The publisher's largest group when the subscription began: one at or below it was produced
 	// before, so dropping it unread skips the join's backlog.
@@ -352,11 +395,13 @@ export class Consumer {
 	/** Start consuming the given track, decoding frames with `props.format`. */
 	constructor(track: Moq.Track.Subscriber, props: ConsumerProps) {
 		this.#track = track;
-		this.#observing = props.ordered !== undefined;
+		this.#observation = props.ordered ? "owned" : props.observer ? "external" : "delivery";
 		const ordered = props.ordered ?? track.ordered();
 		this.#ordered = ordered;
 		this.#format = props.format;
-		this.#delay = getter(props.delay ?? {});
+		// A bounded history reader controls its own horizon. A burst of groups
+		// inside it says nothing about the age of its oldest frame.
+		this.#delay = getter(props.refill ? { max: null } : (props.delay ?? {}));
 		this.#maxBuffer = props.maxBuffer ?? DEFAULT_MAX_BUFFER;
 		this.#warmup = (props.warmup ?? Duration.ZERO).min(DELAY_MAX);
 		this.#jitter = props.predecessor ? props.predecessor.#jitter.fork() : new Jitter();
@@ -372,10 +417,27 @@ export class Consumer {
 			this.#joined = (await ordered.largest())?.group;
 			this.#joinBacklog();
 		});
-		this.#signals.spawn(this.#run.bind(this, ordered));
-		if (this.#observing) this.#signals.spawn(this.#observe.bind(this));
+		this.#signals.spawn(this.#run.bind(this, ordered, props.refill));
+		if (this.#observation === "owned") {
+			this.#signals.spawn(() => this.#observe(this.#track, this.#signals.abort));
+		} else if (props.observer) {
+			const observer = props.observer;
+			let observed = false;
+			this.#signals.run((effect) => {
+				const sub = effect.get(observer);
+				if (!sub) return;
+				// A fixed-delay interval says nothing about the path. As on a same-path
+				// resume, carry the learned histogram into a fresh arrival window.
+				if (observed) {
+					this.#jitter = this.#jitter.fork();
+					this.#spread.set(Duration.millis(this.#jitter.measured));
+				}
+				observed = true;
+				effect.spawn(() => this.#observe(sub, effect.abort));
+			});
+		}
 		this.#signals.cleanup(() => {
-			if (this.#observing) this.#track.close();
+			if (this.#observation === "owned") this.#track.close();
 			this.#ordered.close();
 			for (const group of this.#groups) {
 				group.consumer.close();
@@ -393,7 +455,8 @@ export class Consumer {
 	}
 
 	// Read groups in key order from `ordered`, noting each gap it reports on the group after it.
-	async #run(ordered: Moq.Track.Ordered) {
+	async #run(ordered: Moq.Track.Ordered, refill: ConsumerProps["refill"]) {
+		let opening = true;
 		try {
 			for (;;) {
 				// Past the max buffer, later groups wait in the transport's cache.
@@ -401,7 +464,15 @@ export class Consumer {
 				if (this.#signals.abort.aborted) break;
 
 				const item = await ordered.nextItem();
-				if (!item) break;
+				if (!item) {
+					if (!refill) break;
+					const media: boolean = !opening || (await this.#opening(refill));
+					if (this.#signals.abort.aborted) break;
+					if (!(await refill.next(media))) break;
+					if (media) this.#drained.set(false);
+					opening = !media;
+					continue;
+				}
 				// Closed while the read waited: cleanup already ran, so nothing would release it.
 				if (this.#signals.abort.aborted) {
 					item.group?.close();
@@ -416,6 +487,7 @@ export class Consumer {
 				// Delivery starts at the first group: the reader already skipped what is too stale to
 				// play, and waited for the groups below it that its feed owed.
 				if (this.#active === undefined) this.#active = item.group.start;
+				if (opening) refill?.open(item.group.start);
 				this.#add(item.group, this.#gap);
 				this.#gap = false;
 			}
@@ -429,13 +501,27 @@ export class Consumer {
 		}
 	}
 
+	// A cursor can drain while the group's frames are still in flight. Only a
+	// settled window distinguishes silence from a late stream.
+	async #opening(refill: NonNullable<ConsumerProps["refill"]>): Promise<boolean> {
+		const signal = this.#signals.abort;
+		while (!signal.aborted && !this.#settled()) await this.#park();
+		if (signal.aborted || this.#mediaStart === undefined) return false;
+		this.#drained.set(true);
+
+		// Only probe past a nonempty window when the reader consumed it
+		// entirely for priming and is waiting for more input.
+		while (!signal.aborted && refill.priming && (this.#groups.length || !this.#notify)) await this.#park();
+		return !signal.aborted && !refill.priming;
+	}
+
 	// Tell the estimate when the groups the ordered read gave up below `end` landed, if the publisher's
 	// largest as the subscription began reached them all: they were produced before it, a join's
 	// backlog, so the estimate learns when the backlog finished arriving though nothing of it was read.
 	// One produced since, such as an outage's, is no backlog, and a gap reaching past the join may
 	// land as one, so it folds nothing. The estimate observes every arrival itself when `#track` feeds it.
 	#backlog(end: bigint, landed: Instant): void {
-		if (this.#observing) return;
+		if (this.#observation !== "delivery") return;
 		if (this.#joined === undefined) {
 			// Only gaps ahead of the first group wait for it, which bounds the list a peer can grow.
 			if (this.#active === undefined) this.#unjoined?.push({ end, landed });
@@ -476,31 +562,34 @@ export class Consumer {
 		this.#signals.spawn(this.#watch.bind(this, group));
 	}
 
-	// Feed the arrival estimate from every frame of `#track` as it lands, while the ordered read
+	// Feed the arrival estimate from every frame of `track` as it lands, while the ordered read
 	// delivers: late media that read gives up on must still move the estimate, or it could never rise.
-	async #observe() {
+	async #observe(track: Moq.Track.Subscriber, abort: AbortSignal) {
 		try {
 			for (;;) {
-				const group = await this.#track.recvGroup();
+				const group = await track.recvGroup();
 				if (!group) return;
 				// Closed while the read waited: cleanup already ran, so nothing would release it.
-				if (this.#signals.abort.aborted) {
+				if (abort.aborted) {
 					group.close();
 					return;
 				}
-				this.#signals.spawn(this.#observeGroup.bind(this, group));
+				this.#signals.spawn(() => this.#observeGroup(group, abort));
 			}
 		} catch {
 			// The ordered reader reports how the track ended.
 		}
 	}
 
-	async #observeGroup(group: Moq.Group.Consumer) {
+	async #observeGroup(group: Moq.Group.Consumer, abort: AbortSignal) {
+		// The observer effect closes with the consumer. Wake even a stalled last frame.
+		const close = () => group.close();
+		abort.addEventListener("abort", close);
 		let media = false;
 		try {
 			for (;;) {
 				const wire = await group.readFrame();
-				if (!wire || this.#signals.abort.aborted) return;
+				if (!wire || abort.aborted) return;
 				// A payload that fails to decode is the ordered read's to raise.
 				let decoded: Frame[];
 				try {
@@ -519,12 +608,13 @@ export class Consumer {
 		} catch {
 			// A group cut short has no more frames to observe.
 		} finally {
+			abort.removeEventListener("abort", close);
 			group.close();
 		}
 	}
 
 	// Observe one decoded sample of the group keyed `start` for the arrival estimate: media is observed,
-	// and a marker ahead of any media (`media` false) declares an end.
+	// and an audio marker or a marker ahead of any media declares an end.
 	#note(start: bigint, marker: boolean, media: boolean, timestamp: Duration, arrived: number): void {
 		// Observed before any gap handling or age budget: a target derived from what survives the
 		// budget would only ever confirm the budget it was cut to.
@@ -537,8 +627,7 @@ export class Consumer {
 			this.#jitter.observe(arrived, timestamp.asMillis());
 			const spread = this.#jitter.measured;
 			if (spread !== this.#spread.peek().asMillis()) this.#spread.set(Duration.millis(spread));
-		} else if (!media) {
-			// Only a marker ahead of any media declares an end; one after it is a frame's endpoint.
+		} else if (!media || this.#format.kind === "audio") {
 			this.#declare(start);
 		}
 	}
@@ -564,6 +653,7 @@ export class Consumer {
 			// However the watch ends, the reader looks at the group again: it may have ended or failed.
 			this.#notify?.();
 			this.#notify = undefined;
+			this.#wake();
 			this.#settle();
 		}
 	}
@@ -572,7 +662,11 @@ export class Consumer {
 	#settle(): void {
 		// A closed consumer abandoned whatever was still arriving.
 		if (!this.#delivered || this.#finished.peek() || this.#signals.abort.aborted) return;
-		if (this.#groups.every((group) => group.fault !== undefined || group.consumer.done)) this.#finished.set(true);
+		if (this.#settled()) this.#finished.set(true);
+	}
+
+	#settled(): boolean {
+		return this.#groups.every((group) => group.fault !== undefined || group.consumer.done);
 	}
 
 	// Take and decode every wire frame the transport already holds, oldest group first, each only while
@@ -643,7 +737,7 @@ export class Consumer {
 				return;
 			}
 			group.bare = decoded.length === 0;
-			if (group.bare && !this.#observing) this.#declare(group.consumer.start);
+			if (group.bare && this.#observation === "delivery") this.#declare(group.consumer.start);
 		}
 
 		// Decoded payloads are views of the wire payload, which stays allocated until the last of them is
@@ -652,7 +746,8 @@ export class Consumer {
 		for (const sample of decoded) {
 			const marker = this.#format.end?.(sample) !== undefined;
 			// Observed here, as it comes off the transport, unless #observe sees every arrival instead.
-			if (!this.#observing) this.#note(group.consumer.start, marker, group.media, sample.timestamp, arrived);
+			if (this.#observation === "delivery")
+				this.#note(group.consumer.start, marker, group.media, sample.timestamp, arrived);
 			const frame: ReceivedFrame = {
 				arrival,
 				payload: sample.payload,
@@ -693,6 +788,7 @@ export class Consumer {
 				group.end = end;
 			}
 		}
+		group.scale = wire.timestamp.scale;
 		const rest = wire.payload.byteLength - views;
 		if (decoded.length > 0 && rest > 0) {
 			group.costs[group.costs.length - 1] += rest;
@@ -705,6 +801,23 @@ export class Consumer {
 	#ended(group: Group): Error | null | undefined {
 		if (!group.consumer.done) return undefined;
 		return group.consumer.closed.peek() ?? null;
+	}
+
+	// The end can arrive after the final frame has already been delivered live.
+	#timeEnd(group: Group, tail?: ReceivedFrame): void {
+		const end = group.consumer.end;
+		if (end === undefined || !group.scale) return;
+		// CTS carries a decode boundary. Only a presentation boundary can time a picture.
+		if (this.#format instanceof CtsFormat) return;
+		// The tick count can exceed the safe integer range even when the presentation time fits.
+		const scale = BigInt(group.scale);
+		const micros = end * BigInt(Time.Timescale.MICRO);
+		const at = Number(micros / scale) + Number(micros % scale) / group.scale;
+		if (at > Number.MAX_SAFE_INTEGER) return;
+		if (group.end === undefined || group.end < at) group.end = at;
+		if (tail && !tail.duration && tail.timestamp.asMicros() === group.latest && at > group.latest) {
+			tail.duration = Duration.micros(at - group.latest);
+		}
 	}
 
 	// Move the cursor past `group` to `next`, recording where the group's content ends. next()'s
@@ -833,6 +946,9 @@ export class Consumer {
 				if (successor === undefined || max - successor < threshold) break;
 			}
 
+			// A live tail may have finished since its last picture was delivered.
+			const ended = this.#ended(first);
+			if (ended === null && first.media && this.#format.kind === "video") this.#timeEnd(first);
 			this.#groups.shift();
 			stamped--;
 			this.#pass(first, this.#groups[0]?.consumer.start);
@@ -845,7 +961,6 @@ export class Consumer {
 			const discarded = first.frames.some((frame) => this.#format.end?.(frame) === undefined);
 			// Adjacency proves nothing is missing only once the group finished cleanly: a truncated
 			// or still-open group may have lost its tail.
-			const ended = this.#ended(first);
 			const truncated = ended instanceof Error;
 			// The publisher declares the starts it never produced, so a run it skipped holds no group.
 			const declared =
@@ -1016,7 +1131,7 @@ export class Consumer {
 		if (this.#error) return;
 		this.#error = error;
 		this.#finish(error);
-		if (this.#observing) this.#track.close(error);
+		if (this.#observation === "owned") this.#track.close(error);
 		this.#ordered.close(error);
 		this.#notify?.();
 		this.#notify = undefined;
@@ -1104,12 +1219,18 @@ export class Consumer {
 					const end = this.#format.end?.(frame);
 					if (end !== undefined) {
 						this.#updateBuffered();
-						// A trailing endpoint is the last frame's duration: it moves the edge, nothing else.
-						if (key === this.#mediaGroup) {
+						// Only video uses a trailing endpoint for duration. Audio can drain
+						// padded packets after a marker in a group that already carried media.
+						if (key === this.#mediaGroup && this.#format.kind !== "audio") {
 							this.#advance(end.asMicros());
 							continue;
 						}
 						return this.#emit({ kind: "end", group: key, end });
+					}
+					// Only a complete group times its final picture. A reordered tail may
+					// present before another picture we already read.
+					if (this.#format.kind === "video" && head.frames.length === 0 && this.#ended(head) === null) {
+						this.#timeEnd(head, frame);
 					}
 					this.#mediaGroup = key;
 
@@ -1147,6 +1268,15 @@ export class Consumer {
 					// between skipped or its first frame continues this group's timeline, as Rust's
 					// `poll_continues` does, and otherwise waits for the hole like any other.
 					if (key === this.#active) {
+						if (
+							settled === null &&
+							head.media &&
+							head.consumer.end !== undefined &&
+							this.#format.kind === "video"
+						) {
+							this.#timeEnd(head);
+							if (head.end !== undefined) this.#advance(head.end);
+						}
 						this.#pass(head, key + 1n);
 						if (settled === null && head.end !== undefined && this.#start?.group === key)
 							this.#reachedEnd(head.end);

@@ -282,6 +282,21 @@ class Fill:
         return self._inner.start()
 
     @property
+    def floor(self) -> int:
+        """The oldest group the first group may start at.
+
+        :attr:`start`'s group, unless that is a reader's time start no cached group places: then
+        the first group is the one containing the time, the newest starting at or before it, from
+        the floor up. A handler with an index may :meth:`accept` that group, or drop the start's
+        key when none from the floor does; one knowing groups only by key serves the start as
+        any other. A drop starts the reader at the group just below the floor, at its end once
+        that group ended whole at or before the time, or past the time when the floor is 0.
+        Readers still want the start's key, not the group answering it, so watch
+        :meth:`is_wanted` and :meth:`unwanted` on the start's key while serving that group.
+        """
+        return self._inner.floor()
+
+    @property
     def end(self) -> int:
         """The exclusive end group."""
         return self._inner.end()
@@ -365,10 +380,11 @@ class TrackRequests(_Stream[Fill]):
     async def requested_fill(self) -> Fill | None:
         """Wait for the next fill.
 
-        Raises the abort's error once the track is aborted. ``None`` once the track ends: when
-        its producer closes unfinished, or for a finished track, which its broadcast keeps for
-        late readers, when the broadcast closes. This handler doesn't keep the track open, so a
-        fill loop ends with it. Call :meth:`cancel` to stop serving it sooner.
+        Returns ``None`` when the broadcast closes, or when a reader still on the track renews it,
+        whose next producer's own handler serves it. Raises the track's error on abort and
+        ``Error.Cancelled`` on explicit :meth:`cancel`. This handler doesn't keep the track live:
+        once the track closes, finished or not, it goes on serving the groups below where the
+        track ended until then.
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)

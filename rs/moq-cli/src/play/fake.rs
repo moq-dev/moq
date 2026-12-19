@@ -10,8 +10,8 @@ use kio::clock::Instant;
 use moq_audio::Error;
 use moq_audio::playout::{Sink, Stream};
 
+use super::output::Event;
 use super::output::Output;
-use super::window::Event;
 
 /// One write, as the speaker plays it.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,8 @@ pub(super) struct Played {
 #[derive(Clone, Default)]
 pub(super) struct Recorder {
 	state: Arc<Mutex<State>>,
+	/// Signalled on every event, as the window wakes.
+	woken: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -50,12 +52,17 @@ impl Recorder {
 
 	/// Present the newest due frame, just as the window does on a redraw.
 	pub fn present(&self, media: &super::media::Media<Self>) -> Option<moq_net::Timestamp> {
+		self.present_at(media, kio::clock::now())
+	}
+
+	/// Present the newest frame due by `now`, independent of the ambient clock.
+	pub fn present_at(&self, media: &super::media::Media<Self>, now: Instant) -> Option<moq_net::Timestamp> {
 		let mut video = media.video.lock().unwrap();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
-		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp), kio::clock::now()) {
+		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp()), now) {
 			for _ in 0..=index {
-				shown = video.pop_front().map(|frame| frame.timestamp);
+				shown = video.pop_front().map(|frame| frame.timestamp());
 			}
 		}
 		if shown.is_some() {
@@ -71,6 +78,11 @@ impl Recorder {
 
 	pub fn latencies(&self) -> Vec<Duration> {
 		self.state.lock().unwrap().latencies.clone()
+	}
+
+	/// Wait for the next event the window is sent.
+	pub async fn woken(&self) {
+		self.woken.notified().await;
 	}
 
 	/// Take the events the window has been sent so far.
@@ -89,6 +101,7 @@ impl Output for Recorder {
 
 	fn send(&self, event: Event) {
 		self.state.lock().unwrap().events.push(event);
+		self.woken.notify_one();
 	}
 
 	async fn render(&self) -> moq_video::Output {
@@ -312,7 +325,7 @@ impl Drop for FakeSink {
 }
 
 #[cfg(test)]
-/// Create `frame`'s group on `track` after a group the source lost just past the newest: the
+/// Create `frame`'s group on `track` after a group the source lost just before it: the
 /// starts below it read as lost to a reader, where a created group alone would leave them to
 /// the next append to skip.
 pub(super) fn create_after_loss(
@@ -324,7 +337,8 @@ pub(super) fn create_after_loss(
 	let group = writer.create_group(frame).unwrap();
 	if from < group.start {
 		let scale = track.info().timescale.expect("a timed track");
-		let lost = moq_net::Timestamp::new(from, scale).unwrap();
+		// The preceding group may contain many frames past its start.
+		let lost = moq_net::Timestamp::new(group.start - 1, scale).unwrap();
 		let lost = writer
 			.create_group(moq_net::frame::Frame::new(lost, bytes::Bytes::new()))
 			.unwrap();

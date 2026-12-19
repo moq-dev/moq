@@ -13,7 +13,11 @@ keywords = ["hls", "dash", "moq", "media", "cmaf"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# Enable the in-flight fetch probe only in test and benchmark builds.
+_bench = []
 default = ["server"]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = ["async", "moq-mux/_fuzz", "dep:tempfile"]
 # The import and export gateways, which drive HTTP fetches and background watchers as async code.
 async = ["kio/async", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider"]
 server = ["async", "dep:axum", "dep:http-body"]
@@ -38,6 +42,8 @@ reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"] }
 rind = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The fuzz harness's scratch directory (gated by `_fuzz`).
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -45,10 +51,14 @@ url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+kla = { workspace = true }
 moq-archive = { path = "../moq-archive" }
 # Compile the gateways for the tests, with or without the `server` feature.
-moq-hls = { path = ".", default-features = false, features = ["async"] }
+moq-hls = { path = ".", default-features = false, features = ["async", "_bench"] }
 moq-json = { path = "../moq-json" }
+moq-msf = { path = "../moq-msf" }
+# The fuzz tests replay each target under its heap bound.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # Mints an identity for a test through the `fuzz` module, and evicts a finished group as the
 # cache pool does.
 moq-net = { path = "../moq-net", features = ["_fuzz", "test-support"] }
@@ -62,10 +72,19 @@ tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
+
 [[bench]]
 name = "include"
 harness = false
 required-features = ["server"]
+
+[[bench]]
+name = "hls_export"
+harness = false
 
 [lints]
 workspace = true

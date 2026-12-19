@@ -16,17 +16,17 @@ with no second moq-ffi build for the Python wheels.
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns [cpp-ffi-reuse](/quest/0.22.0/cpp-ffi-reuse.md)'s four-host gates. Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.22.0/ci/release-checks.md).
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns the [C and C++ four-host gates](/.github/ffi.md). Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.22.0/ci/release-checks.md).
 
 Decided 2026-11-02 (maintainer, /quest-unblock): moq skips rust2's UniFFI fork and switches straight to the
 exporter. rust2 decided on 2026-10-25, from
 [kixel-ai/rust2#41](https://github.com/kixel-ai/rust2/pull/41), that the exporter
-replaces the fork, which stays in maintenance; publishing `rust2-uniffi` to
+replaces the fork, [since deleted](https://github.com/kixel-ai/rust2/pull/690). Publishing `rust2-uniffi` to
 crates.io would commit permanent names to code already slated for
 retirement, and switching moq to it would be churn on the way to the
 exporter. Until the switch, moq keeps building from its pinned
 `kixelated/uniffi-*` forks, checked each release cycle by
-[the vendor sync](/quest/0.22.x/vendor-sync/README.md).
+[the vendor sync](/quest/0.24/vendor-sync/README.md).
 Not chosen: publish the fork and switch to it first; decide later.
 
 The bullets below carried over from the fork plan; each still applies to the
@@ -45,6 +45,13 @@ the flake package moq pins, `github:kixel-ai/rust2/<rev>#ffi`, and
 child. rust2's README lists every generator moq ships. The package wraps
 rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
 
+- **Kotlin object lifetime** ([kixelated/uniffi-rs#2](https://github.com/kixelated/uniffi-rs/pull/2),
+  [GHSA-mrxp-mvfr-53r7](https://github.com/mozilla/uniffi-rs/security/advisories/GHSA-mrxp-mvfr-53r7)).
+  Neither GC nor concurrent close may free a handle while Rust borrows or
+  clones it. Recheck temporary, optional and nested arguments on the JVM
+  and Android, including API 26–27. The [exporter runtime](https://github.com/kixel-ai/rust2/blob/a0b3712048c57116d5e166dd9cb4c34f1ea00d23/ffi/kt/runtime/rt.kt#L233-L284)
+  holds encoded handles through the call and releases them in `finally`.
+  Its `__Keep.fence` uses a monitor below API 28 for borrowed memory.
 - **API diff across every language**: Kotlin package names, library symbol
   prefixes, and the hand-written wrapper surfaces keep their API except where
   the decisions below say so; generated names the wrappers re-export may change
@@ -80,6 +87,9 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   right after `user_data` (when set, `error` is NULL and `value` is empty; a
   Rust panic aborts). `c/moq/test/probe.c`'s callbacks take `cancelled` and
   release `user_data`.
+- Decided 2026-12-14 (afk, /quest-afk): include the generated C binding crate
+  in Nightly's `just rs tsan media` when the exporter replaces `rs/libmoq`.
+  Exercise callback delivery and teardown across the generated boundary.
 - **Route identity name**: the Identity rename
   ([moq-dev/moq#9720](https://github.com/moq-dev/moq/pull/9720)) renamed
   `Route::instance()` to `Route::identity()`, which also avoids the old C++
@@ -106,8 +116,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   `pyproject.toml`. `release-swift-lib.yml`, `release-py.yml`, and
   `sh/swift/{package,verify,publish}.sh` keep packaging the hand-written
   wrappers, against the new FFI package.
-  - ✅ Floors rise to Python 3.11 (the stable ABI's first with the buffer
-    protocol), macOS 13 and Swift 6.2, with iOS 16 unchanged, and moq-ffi
+  - ✅ Keep the Python 3.11 floor set by the
+    [maintainer decision](https://github.com/moq-dev/moq/pull/11817#issuecomment-7714900395)
+    (the stable ABI's first with the buffer protocol). Raise the floors to
+    macOS 13 and Swift 6.2, with iOS 16 unchanged. moq-ffi
     ships no sdist, since a source build needs the nightly exporter
     (rejected: keep Python 3.10; keep macOS 12.3 by gating `Swift.Duration`
     APIs; a pre-exported sdist).
@@ -158,8 +170,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     download, attestation, and upload lines directly (rejected: separate quest;
     Drop).
   - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ keep publishing Kotlin
-    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev` on
-    Backblaze B2 ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905)),
+    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev`
+    ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905); moves from
+    Backblaze B2 to Cloudflare R2 in
+    [retire-infra-nix](/quest/0.22.0/ci/retire-infra-nix.md)),
     waiting on `github-release` so `android-symbols.zip` is public before the
     stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
     template, which still exceeds Central's 78 MB monthly quota past one
@@ -168,14 +182,16 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     `--maven-group dev.moq` to `package.py init` so `bindings.yml` builds
     `<crate>-maven` and `<crate>-android-symbols`. Do not hand-edit the
     generated `release.yml` to swap out Central (a later `rust2` pin bump
-    re-running `package.py init` would restore the Central job and drop B2):
-    instead, add a B2/custom Maven publish mode to `rust2`'s `package.py init`
-    template (or make reapplying the B2 signing and upload jobs an automated
-    part of regeneration) so every `package.py init` run keeps Central off and
-    preserves B2. Because `rust2`'s `<crate>-maven` artifact carries checksums
+    re-running `package.py init` would restore the Central job and drop
+    `maven.moq.dev`):
+    instead, add an R2/custom Maven publish mode to `rust2`'s `package.py init`
+    template (or make reapplying the `maven.moq.dev` signing and R2 upload jobs
+    an automated part of regeneration) so every `package.py init` run keeps
+    Central off and preserves the self-hosted R2 `maven.moq.dev` publisher.
+    Because `rust2`'s `<crate>-maven` artifact carries checksums
     without detached `.asc` PGP signatures and `infra/maven/upload.py` rejects
     unsigned files (and refuses mismatched signatures on retry), sign and stage
-    `<crate>-maven` once into a signed staging artifact before the B2 upload
+    `<crate>-maven` once into a signed staging artifact before the R2 upload
     job, and have the upload job wait on `github-release` so retries reuse the
     same signed files and the stripped AAR publishes only once
     `android-symbols.zip` is live.
@@ -260,7 +276,7 @@ generated C type names become CamelCase, every generated C async callback gains
 `bool cancelled`, the generated record
 `MoqAudioEncoderFinished` becomes `MoqAudioEncoderFinish` in every language,
 the FFI Swift module
-becomes `MoqFfi`, moq-ffi's floors rise to Python 3.11, macOS 13, and Swift
+becomes `MoqFfi`, moq-ffi's floors rise to macOS 13 and Swift
 6.2 with no sdist, and any other generated name the wrappers
 re-export may change, each listed in the PR.
 Wire: none.

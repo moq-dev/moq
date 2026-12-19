@@ -11,11 +11,7 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far playback trails the live edge under `auto` while audio holds no
-/// estimate, as when there is none: video has no estimator of its own.
-const AUTO_VIDEO_DELAY: Duration = Duration::from_millis(100);
-
-/// How far past the shared delay audio is still waited on and observed: the
+/// How far past the shared delay auto playback observes late audio: the
 /// arrival estimate's 2 s ceiling, so every frame late enough to move the
 /// target is measured. `--stretch` does not size it.
 pub(super) const REACH: Duration = Duration::from_secs(2);
@@ -23,7 +19,7 @@ pub(super) const REACH: Duration = Duration::from_secs(2);
 /// How far playback trails the live edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delay {
-	/// Sized from how unevenly audio arrives, and following it as that changes.
+	/// Follow the larger of the audio and video estimates.
 	Auto,
 	/// Held at exactly this.
 	Fixed(Duration),
@@ -49,7 +45,17 @@ impl fmt::Display for Delay {
 	}
 }
 
-/// Play one MoQ broadcast through a native window or an audio-only speaker.
+/// Where to present decoded video.
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Render {
+	#[default]
+	Window,
+	Terminal,
+	Kitty,
+	Halfblock,
+}
+
+/// Play one MoQ broadcast in a window, in a terminal, or through a speaker alone.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Args {
@@ -62,11 +68,11 @@ pub struct Args {
 
 	/// How far playback trails the live edge: `auto`, or a fixed duration.
 	///
-	/// The playout delay: every frame is presented this long after the live edge, which is
-	/// how late one may arrive and still make its slot. `auto` measures how unevenly audio
-	/// arrives and follows it, so a publisher that flushes in bursts gets a buffer deep
-	/// enough to play through them. A duration fixes the delay instead, and doubles as the
-	/// staleness budget, since nothing older than the playhead is worth presenting. The
+	/// The first video picture appears immediately while the buffer fills. Paced playback
+	/// then trails the live edge by this delay. `auto` measures how unevenly audio and
+	/// video arrive and follows the larger target, giving bursty streams a buffer deep
+	/// enough to play through bursts. A duration fixes the delay and sets the video
+	/// staleness budget. Audio also waits for the configured stretch window. The
 	/// speaker holds the delay, with a 50ms floor under it, so a smaller value than that
 	/// does not reach the picture either.
 	#[usage(long, default = "auto")]
@@ -81,6 +87,10 @@ pub struct Args {
 	/// a small skip or pad. Video stays on the clock either way.
 	#[usage(long, default = "200ms")]
 	pub stretch: moq_tokio::cli::Duration,
+
+	/// Video output. Terminal detects Kitty graphics and otherwise draws truecolor half-blocks.
+	#[usage(long, value_enum, default = "window")]
+	pub render: Render,
 
 	/// Rendition selection by track name or codec.
 	#[usage(flatten)]
@@ -124,11 +134,13 @@ impl Args {
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped, while
-	/// the shared delay is still the configured one: the delay plus [`REACH`].
-	/// A shared delay past it grows the budget by the excess.
+	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
+	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
 	pub(super) fn max_delay(&self) -> Duration {
-		self.fixed_delay().unwrap_or_default() + REACH
+		match self.delay {
+			Delay::Auto => REACH,
+			Delay::Fixed(delay) => delay.saturating_add(self.stretch()),
+		}
 	}
 
 	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
@@ -136,9 +148,8 @@ impl Args {
 		self.stretch.into()
 	}
 
-	/// How far playback trails the live edge while no audio estimate sets it.
-	pub(super) fn video_delay(&self) -> Duration {
-		self.fixed_delay().unwrap_or(AUTO_VIDEO_DELAY)
+	pub(crate) fn terminal(&self) -> bool {
+		self.render != Render::Window && self.select.video != Some(Mode::Off)
 	}
 
 	/// Reject a codec the local decoders can't open.
@@ -151,6 +162,10 @@ impl Args {
 		use crate::subscribe::VideoCodecArg;
 
 		self.select.validate()?;
+		anyhow::ensure!(
+			self.render == Render::Window || self.select.video != Some(Mode::Off),
+			"terminal rendering conflicts with --video off"
+		);
 		anyhow::ensure!(
 			self.metrics.is_none() || self.select.video == Some(Mode::Off),
 			"--metrics needs audio-only playback: pass --video off"
@@ -171,129 +186,4 @@ impl Args {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	#[derive(usage_rs::Cli)]
-	struct Cli {
-		#[usage(flatten)]
-		args: Args,
-	}
-
-	fn parse(flags: &[&str]) -> Args {
-		let argv: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
-		Cli::parse_from(&argv).expect("parse the play flags").args
-	}
-
-	/// The selection flags are shared with the stdout exports, which pass every
-	/// codec through, so a codec the local decoders can't open is only caught
-	/// here. Missing it leaves a blank window rather than an error.
-	#[test]
-	fn undecodable_video_codecs_are_refused() {
-		parse(&[]).validate().unwrap();
-		parse(&["--video-codec", "h264"]).validate().unwrap();
-		parse(&["--video-codec", "av1"]).validate().unwrap();
-
-		// VP8 and VP9 decode only through the opt-in libvpx backend.
-		for codec in ["vp8", "vp9"] {
-			let result = parse(&["--video-codec", codec]).validate();
-			if cfg!(feature = "vpx") {
-				result.unwrap();
-			} else {
-				let err = result.unwrap_err().to_string();
-				assert!(err.contains("vp8 or vp9"), "{err}");
-			}
-		}
-	}
-
-	/// Playback can leave a role out, but not both, and not one it also narrows.
-	#[test]
-	fn a_role_can_be_left_out() {
-		let selection = parse(&["--video", "off"]).select.selection(None);
-		assert!(!selection.has_video());
-		assert!(selection.has_audio());
-
-		for refused in [
-			["--video", "off", "--audio", "off"].as_slice(),
-			&["--video", "off", "--video-codec", "h264"],
-			&["--audio", "off", "--audio-name", "stereo"],
-		] {
-			assert!(parse(refused).validate().is_err(), "{refused:?} must be refused");
-		}
-	}
-
-	/// The metrics count the speaker alone, so they need audio-only playback.
-	#[test]
-	fn metrics_need_audio_only_playback() {
-		let args = parse(&["--video", "off", "--metrics", "play.ndjson"]);
-		assert_eq!(args.metrics, Some(PathBuf::from("play.ndjson")));
-		args.validate().unwrap();
-		for flags in [
-			["--metrics", "play.ndjson"].as_slice(),
-			&["--video", "on", "--metrics", "play.ndjson"],
-			&["--video", "off", "--audio", "off", "--metrics", "play.ndjson"],
-		] {
-			assert!(parse(flags).validate().is_err(), "{flags:?}");
-		}
-	}
-
-	/// A fixed delay is the playout offset, and audio's staleness budget reaches
-	/// the estimator's ceiling past it, whatever the stretch.
-	#[test]
-	fn a_fixed_delay_sets_the_staleness_budget() {
-		let args = parse(&["--delay", "500ms"]);
-		assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
-		assert_eq!(args.max_delay(), Duration::from_millis(2500));
-		assert_eq!(args.video_delay(), Duration::from_millis(500));
-
-		for stretch in ["0", "200ms", "5s"] {
-			let args = parse(&["--delay", "500ms", "--stretch", stretch]);
-			assert_eq!(args.max_delay(), Duration::from_millis(2500), "{stretch}");
-		}
-	}
-
-	/// The default measures the delay, skips audio past 200 ms onto the clock,
-	/// and waits on a stalled audio group for the estimator's ceiling.
-	#[test]
-	fn the_delay_defaults_to_the_estimate() {
-		let args = parse(&[]);
-		assert_eq!(args.delay, Delay::Auto);
-		assert_eq!(args.fixed_delay(), None);
-		assert_eq!(args.stretch(), Duration::from_millis(200));
-		assert_eq!(args.max_delay(), Duration::from_secs(2));
-		assert_eq!(parse(&["--delay", "auto"]).delay, Delay::Auto);
-		assert_eq!(Delay::Auto.to_string(), "auto");
-		assert_eq!(Delay::Fixed(Duration::from_millis(250)).to_string(), "250ms");
-	}
-
-	/// The playout budget has one spelling because it always controls both
-	/// presentation delay and media staleness.
-	#[test]
-	fn the_playout_budget_has_one_flag() {
-		for removed in [["--max-age", "500ms"], ["--latency-max", "500ms"]] {
-			let argv: Vec<&std::ffi::OsStr> = removed.iter().map(std::ffi::OsStr::new).collect();
-			assert!(Cli::parse_from(&argv).is_err(), "{} still parsed", removed[0]);
-		}
-	}
-
-	/// A depth the speaker cannot hold is refused up front, rather than after the
-	/// pipeline has opened a device.
-	#[test]
-	fn the_delay_is_bounded_by_the_speakers_ring() {
-		let err = parse(&["--delay", "11s"]).validate().unwrap_err().to_string();
-		assert!(err.contains("--delay must be at most"), "{err}");
-		parse(&["--delay", "10s"]).validate().unwrap();
-		parse(&["--delay", "auto"]).validate().unwrap();
-	}
-
-	/// The suffix picks the format, and the flag overrides it.
-	#[test]
-	fn the_catalog_format_follows_the_broadcast_suffix() {
-		assert_eq!(parse(&[]).catalog_format("room.hang"), CatalogFormat::Hang);
-		assert_eq!(parse(&[]).catalog_format("room.msf"), CatalogFormat::Msf);
-		assert_eq!(parse(&[]).catalog_format("room"), CatalogFormat::DEFAULT);
-		assert_eq!(
-			parse(&["--catalog-format", "hang"]).catalog_format("room.msf"),
-			CatalogFormat::Hang
-		);
-	}
-}
+mod test;

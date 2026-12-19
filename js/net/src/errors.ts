@@ -15,6 +15,7 @@ export {
 	Session,
 	Skipped,
 	Stream,
+	StreamCredit,
 	type StreamOptions,
 	TimestampMismatch,
 	TooFarBehind,

@@ -46,6 +46,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
+	/// Compiled playback candidates for this catalog entry, before probing any device.
+	pub fn candidates(catalog: &hang::catalog::AudioConfig) -> Vec<&'static str> {
+		backend::available_names(catalog)
+	}
+
 	/// Build a decoder from a catalog [`AudioConfig`](hang::catalog::AudioConfig).
 	///
 	/// Opus decodes at 48 kHz with the pre-skip and gain its OpusHead
@@ -54,8 +59,9 @@ impl Decoder {
 	/// catalog fields directly and requires an absent `description`. AAC reads
 	/// its AudioSpecificConfig; without one, legacy and LOC packets carry ADTS headers,
 	/// while demuxed CMAF samples remain raw. Software decodes AAC-LC in mono or
-	/// stereo; on macOS and iOS, AudioToolbox also decodes HE-AAC, multichannel AAC,
-	/// AC-3, E-AC-3, MP3, and FLAC (whose `description` is its `fLaC` header).
+	/// stereo, and AC-3 and E-AC-3 one presentation period per packet; on macOS and iOS,
+	/// AudioToolbox also decodes HE-AAC, multichannel AAC, MP3, and FLAC (whose
+	/// `description` is its `fLaC` header).
 	pub fn new(catalog: &hang::catalog::AudioConfig, config: &Config) -> Result<Self, Error> {
 		let backend = backend::open(catalog, config)?;
 		let delay = backend.delay();
@@ -111,8 +117,9 @@ impl Decoder {
 	/// returns.
 	///
 	/// Every packet comes out as exactly one output, in order. A codec that
-	/// pipelines (Media Foundation) holds a packet's samples past later packets;
-	/// libopus, PCM, symphonia, and AudioToolbox ready each packet's at once. Call
+	/// pipelines (Media Foundation, and oxideav on an E-AC-3 period whose enhanced
+	/// coupling looks ahead) holds a packet's samples past later packets; libopus,
+	/// PCM, symphonia, and AudioToolbox ready each packet's at once. Call
 	/// [`flush`](Self::flush) after the last packet for whatever is still held.
 	///
 	/// A packet the codec rejects returns [`Error::Decode`] (or [`Error::Misaligned`] for a PCM

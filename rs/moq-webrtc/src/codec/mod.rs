@@ -182,6 +182,7 @@ impl<I: DeferredImport> DeferredVideo<I> {
 /// [`Writer::write`](str0m::media::Writer::write).
 #[derive(Clone, Debug)]
 pub struct PacketizedFrame {
+	pub group_start: bool,
 	pub timestamp_us: u64,
 	pub payload: Bytes,
 	/// The frame opens a group, so a peer can start decoding the rendition here.
@@ -198,6 +199,7 @@ pub struct PacketizedFrame {
 /// a pump task per track that polls [`Track::next`] and forwards frames to
 /// the session loop.
 pub struct Track {
+	group: Option<u64>,
 	consumer: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	convert: TrackConvert,
 	/// Counts each frame's payload once written, so what a switch or an unready peer drops counts nothing.
@@ -225,6 +227,7 @@ impl Track {
 		let bill = track.bill();
 		let consumer = moq_mux::container::Consumer::new(track, container);
 		Ok(Self {
+			group: None,
 			consumer,
 			convert: TrackConvert::Passthrough,
 			bill,
@@ -251,6 +254,7 @@ impl Track {
 		};
 
 		Ok(Self {
+			group: None,
 			consumer,
 			convert,
 			bill,
@@ -260,8 +264,8 @@ impl Track {
 	/// Pull the next RTP-ready frame. Returns `None` when the track ends.
 	pub async fn next(&mut self) -> Result<Option<PacketizedFrame>> {
 		loop {
-			let frame = match self.consumer.read().await? {
-				Some(moq_mux::container::Read::Frame { frame, .. }) => frame,
+			let (group, frame) = match self.consumer.read().await? {
+				Some(moq_mux::container::Read::Frame { group, frame, .. }) => (group, frame),
 				// RTP sequence numbers and timestamps already show a hole or an end to a receiver.
 				Some(_) => continue,
 				None => return Ok(None),
@@ -282,6 +286,7 @@ impl Track {
 				continue;
 			}
 			return Ok(Some(PacketizedFrame {
+				group_start: self.group.replace(group) != Some(group),
 				timestamp_us: frame.timestamp.as_micros().map_err(moq_mux::Error::from)? as u64,
 				payload,
 				keyframe: frame.keyframe,

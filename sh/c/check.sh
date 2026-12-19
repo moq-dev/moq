@@ -94,6 +94,7 @@ if [[ -z "$archive" && -z "$ffi_dir" && "$(uname -s)" != MINGW* && "$(uname -s)"
         exit 1
     }
     # A target directory named like a triple is still a host build, and reuses cargo's output.
+    # biome.jsonc force-ignores moq/build, since Biome's scanner would follow this link.
     target_dir=$(cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
     mkdir -p "$build/odd"
     ln -sfn "$target_dir" "$build/odd/aarch64-unknown-linux-gnu"

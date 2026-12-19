@@ -5,6 +5,7 @@ import * as Net from "@moq/net";
 import type * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
 import type * as Watch from "@moq/watch";
+import * as Chat from "./chat.ts";
 import { defined } from "./defined.test-util.ts";
 import { consume, type ExtendedCatalog, type Preview, serve, TRACK, userFields } from "./metadata.ts";
 
@@ -225,5 +226,73 @@ test("a malformed hang catalog section is refused as absent", async () => {
 		consumed.close();
 		warn.mockRestore();
 		net.close();
+	}
+});
+
+test("replacing the active broadcast with the same catalog drops old metadata and chat", async () => {
+	const clock = new Manual().install();
+	function publisher() {
+		const net = new Net.Broadcast.Producer();
+		const reader = net.consume();
+		const userTrack = defined(net.createTrack(TRACK.user, { timescale: Net.Time.Timescale.MILLI }));
+		const user = new Json.Snapshot.Producer({ track: userTrack });
+		const previewTrack = defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI }));
+		const preview = new Json.Snapshot.Producer({ track: previewTrack });
+		const chat = Chat.Producer.create(net);
+		return {
+			reader,
+			chat,
+			update(name: string, video: boolean) {
+				user.update({ name }, Json.next(userTrack, Net.Time.Timestamp.now()));
+				preview.update({ info: { video } }, Json.next(previewTrack, Net.Time.Timestamp.now()));
+			},
+			close() {
+				chat.close();
+				user.finish();
+				preview.finish();
+				reader.close();
+				net.close();
+			},
+		};
+	}
+	const old = publisher();
+	const replacement = publisher();
+	const active = new Signal(old.reader);
+	const catalog = new Signal({ hang: { user: { track: TRACK.user }, preview: { track: TRACK.preview } } });
+	const metadata = consume({ out: { active, catalog } } as unknown as Watch.Broadcast);
+	let chat = Chat.Consumer.subscribe(active.peek());
+	try {
+		old.update("Alice", true);
+		old.chat.send("old");
+		expect((await chat.next())?.value).toEqual({ push: { index: 0, value: "old" } });
+		await flush();
+		expect(metadata.user.name.peek()).toBe("Alice");
+		expect(metadata.preview.peek()).toEqual({ video: true });
+
+		active.set(replacement.reader);
+		// Chat subscriptions belong to the application, independently of consume().
+		chat.close();
+		chat = Chat.Consumer.subscribe(active.peek());
+		await flush();
+		expect(metadata.user.name.peek()).toBeUndefined();
+		expect(metadata.preview.peek()).toEqual({});
+		old.update("stale", true);
+		old.chat.send("stale");
+		await flush();
+		expect(metadata.user.name.peek()).toBeUndefined();
+		expect(metadata.preview.peek()).toEqual({});
+
+		replacement.update("Bob", false);
+		replacement.chat.send("new");
+		expect((await chat.next())?.value).toEqual({ push: { index: 0, value: "new" } });
+		await flush();
+		expect(metadata.user.name.peek()).toBe("Bob");
+		expect(metadata.preview.peek()).toEqual({ video: false });
+	} finally {
+		chat.close();
+		metadata.close();
+		old.close();
+		replacement.close();
+		clock.close();
 	}
 });

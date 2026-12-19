@@ -21,6 +21,8 @@ mod follow;
 mod front;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use front::StandbyBench;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use origin_impl::{RivalBench, VerdictBench};
 
 mod bytes;
 mod clock;
@@ -42,8 +44,12 @@ mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
+#[cfg(feature = "_fuzz")]
+pub use resume::bench::SkipSwitch;
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
+// What a front's rival compares: another identity at the path advancing while its own is silent.
+mod rival;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
@@ -70,16 +76,21 @@ pub mod origin {
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
 	#[cfg(feature = "async")]
-	// private: capability gap
-	pub(crate) use super::origin_impl::Lookup;
-	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::Mounted;
+	#[cfg(all(feature = "async", test))]
+	pub(crate) use super::origin_impl::filed;
+	#[cfg(feature = "async")]
+	// private: capability gap
+	pub(crate) use super::origin_impl::{Admission, Lookup};
+	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Link, Priority, Producer, Request, Requesting, Route, RouteInfo,
-		RouteOptions,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
+		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	#[cfg(feature = "_relay")]
+	pub use super::origin_impl::{Inspection, Provenance};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

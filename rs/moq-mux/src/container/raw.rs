@@ -33,19 +33,6 @@ impl Container for Wire {
 		true
 	}
 
-	fn finish_group(
-		&self,
-		group: &mut crate::container::Writer<'_>,
-		end: Option<moq_net::Timestamp>,
-	) -> Result<(), Self::Error> {
-		if self.0 == Kind::Video
-			&& let Some(timestamp) = end
-		{
-			group.write_frame(timestamp, bytes::Bytes::new())?;
-		}
-		Ok(())
-	}
-
 	fn check(&self, frame: &Frame) -> Result<(), Self::Error> {
 		// A data track's zero-byte object is its discontinuity marker, so an empty frame has no
 		// encoding.

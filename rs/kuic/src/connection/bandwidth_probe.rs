@@ -12,8 +12,8 @@
 //!
 //! An attempt that ends short of the target found the path's ceiling, and another would only
 //! spend the same duplicates finding it again. So each miss in a row doubles how long the probe
-//! sits out before retrying the target, up to a bound that finds capacity which returns within a
-//! few seconds. A miss shows within two rounds, as a round of duplicates that raised
+//! sits out before retrying the target. The controller can withhold headroom longer, as BBR3
+//! does after congestion. A miss shows within two rounds, as a round of duplicates that raised
 //! nothing, while the controller's probe lasts several rounds more before it sees the plateau
 //! itself, so an attempt stops there. Each raise restarts that count: an attempt that begins
 //! below the plateau, as once BBR3 has aged an application-limited estimate, climbs back to it
@@ -52,7 +52,7 @@ pub(super) fn report_target(controller: &mut dyn congestion::Controller, bytes_p
 /// How long the probe sits out after its first miss in a row, doubling with each further miss:
 /// the longest BBR3 waits between its own probes
 const BACKOFF: Duration = Duration::from_secs(3);
-/// The longest the probe sits out, which bounds how late it finds capacity that returns
+/// The longest the sender backs off before asking the controller for headroom again
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
 
 /// The probe's state on a connection
@@ -130,11 +130,7 @@ impl BandwidthProbe {
 			misses: 0,
 			resume: None,
 			// One packet of credit, resized to the target on first use
-			pacing: Bucket {
-				capacity: mtu,
-				tokens: mtu,
-				prev: now,
-			},
+			pacing: Bucket::full(mtu, now),
 			cursor: 0,
 			floor: 0,
 		}
@@ -201,12 +197,30 @@ impl BandwidthProbe {
 	/// What the probe kept counts packet numbers and estimates of the path it left, which number
 	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
 	pub(super) fn move_path(&mut self) {
+		self.restart();
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.credit = u128::from(self.pacing.capacity) * CREDIT_PER_BYTE;
+	}
+
+	/// Start a fresh attempt, keeping the target, as when another controller takes over: what
+	/// the probe judged was the old one's estimate, which the new one starts over from
+	pub(super) fn restart(&mut self) {
 		self.attempt = None;
 		self.misses = 0;
 		self.resume = None;
-		self.cursor = 0;
-		self.floor = 0;
-		self.pacing.tokens = self.pacing.capacity;
+	}
+
+	/// When the probe ends sitting out after a miss, which may find it free to probe again
+	pub(super) fn poll_timeout(&self) -> Option<Instant> {
+		self.resume
+	}
+
+	/// Stop sitting out once [`Self::poll_timeout`] passed
+	pub(super) fn handle_timeout(&mut self, now: Instant) {
+		if self.resume.is_some_and(|resume| resume <= now) {
+			self.resume = None;
+		}
 	}
 
 	/// Count a packet of `size` bytes in flight against the target
@@ -242,7 +256,7 @@ impl<R: Route> Conn<R> {
 		let target = self.bandwidth_probe.target;
 		if target == 0
 			|| !self.state.is_established()
-			|| self.spaces[SpaceId::Data].crypto.is_none()
+			|| self.spaces.data.crypto.is_none()
 			|| self.paths[path].data.challenge.is_some()
 		{
 			return Ready::Idle;
@@ -325,13 +339,19 @@ impl<R: Route> Conn<R> {
 		self.paths[R::data_path(self)].app_limited
 	}
 
+	/// Sit the probe out until `until`, as a missed attempt does
+	#[cfg(test)]
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		self.bandwidth_probe.resume = Some(until);
+	}
+
 	/// The bytes the probe may send now, its credit earned up to `now` as it would be
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
 		let mtu = self.paths[R::data_path(self)].data.current_mtu();
 		let probe = &mut self.bandwidth_probe;
 		probe.pacing.delay(probe.target, 0, mtu, now);
-		probe.pacing.tokens
+		probe.pacing.tokens()
 	}
 
 	#[cfg(test)]
@@ -346,47 +366,59 @@ impl<R: Route> Conn<R> {
 
 /// A token bucket refilled at the probe's target
 ///
-/// Mirrors the rate path of `kongest`'s pacer, which a controller owns and so cannot pace
-/// to a target of the transport's.
+/// Paces as `kongest`'s pacer does on a controller's rate, which a controller owns and so
+/// cannot pace to a target of the transport's. Its credit carries fractions of a byte as
+/// `kongest::Pacer` (the payload pacer) does.
 struct Bucket {
-	/// The most credit held, sized to the rate so bursts stay short
+	/// The most credit held, in bytes, sized to the rate so bursts stay short
 	capacity: u64,
-	/// Bytes that may be sent now
-	tokens: u64,
-	/// When `tokens` was last refilled
+	/// What may be sent now, in billionths of a byte, so a refill keeps the fraction of a byte
+	/// it earned: asking again before the instant [`Self::delay`] named names it again
+	credit: u128,
+	/// When `credit` was last refilled
 	prev: Instant,
 }
 
+/// Units of [`Bucket::credit`] in a byte, which a rate in bytes per second earns each nanosecond
+const CREDIT_PER_BYTE: u128 = 1_000_000_000;
+
 impl Bucket {
+	fn full(capacity: u64, now: Instant) -> Self {
+		Self {
+			capacity,
+			credit: u128::from(capacity) * CREDIT_PER_BYTE,
+			prev: now,
+		}
+	}
+
 	fn on_transmit(&mut self, size: u16) {
-		self.tokens = self.tokens.saturating_sub(size.into());
+		self.credit = self.credit.saturating_sub(u128::from(size) * CREDIT_PER_BYTE);
+	}
+
+	/// The whole bytes that may be sent now
+	#[cfg(test)]
+	fn tokens(&self) -> u64 {
+		u64::try_from(self.credit / CREDIT_PER_BYTE).unwrap_or(u64::MAX)
 	}
 
 	/// When `bytes` may be sent at `rate` bytes per second: `None` for now
 	fn delay(&mut self, rate: u64, bytes: u64, mtu: u16, now: Instant) -> Option<Instant> {
 		let rate = rate.max(1);
-		let capacity = burst_capacity(rate, mtu);
-		if capacity != self.capacity {
-			self.capacity = capacity;
-			self.tokens = self.tokens.min(capacity);
-		}
+		self.capacity = burst_capacity(rate, mtu);
+		let held = u128::from(self.capacity) * CREDIT_PER_BYTE;
 
 		let elapsed = now.saturating_duration_since(self.prev);
-		let earned = u64::try_from(u128::from(rate) * elapsed.as_nanos() / 1_000_000_000).unwrap_or(u64::MAX);
-		// Time too short to earn a whole byte carries over, so a slow rate polled often still
-		// accumulates credit
-		if earned > 0 {
-			self.tokens = self.tokens.saturating_add(earned).min(self.capacity);
-			self.prev = now;
-		}
+		self.prev = self.prev.max(now);
+		self.credit = self
+			.credit
+			.saturating_add(u128::from(rate).saturating_mul(elapsed.as_nanos()))
+			.min(held);
 
 		// A packet larger than the whole bucket still leaves once the bucket is full
-		let needed = Ord::min(bytes, self.capacity);
-		if self.tokens >= needed {
-			return None;
-		}
+		let needed = u128::from(bytes).saturating_mul(CREDIT_PER_BYTE).min(held);
+		let short = needed.checked_sub(self.credit).filter(|&short| short > 0)?;
 		// Rounded up, so the wait earns the whole shortfall rather than re-arming at `now`
-		let nanos = (u128::from(needed - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
+		let nanos = short.div_ceil(u128::from(rate));
 		Some(now.saturating_add(Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))))
 	}
 }
@@ -474,6 +506,50 @@ mod tests {
 			));
 			now = now.saturating_add(backoff);
 		}
+	}
+
+	/// Asking again before the instant the probe's pacing named, with nothing sent, names it
+	/// again, however little time passed: a driver's timer armed for it stays put
+	#[test]
+	fn pacing_keeps_its_release() {
+		let start = Instant::now();
+		let mtu = 1200;
+		// A byte every 1.6 µs, asked again every 700 ns
+		let rate = 625_000;
+		let mut bucket = Bucket::full(u64::from(mtu), start);
+		assert_eq!(bucket.delay(rate, u64::from(mtu), mtu, start), None);
+		bucket.on_transmit(mtu);
+		let release = bucket
+			.delay(rate, u64::from(mtu), mtu, start)
+			.expect("an empty bucket waits");
+		let mut now = start;
+		while now < release {
+			assert_eq!(
+				bucket.delay(rate, u64::from(mtu), mtu, now),
+				Some(release),
+				"at {now:?}"
+			);
+			now = now.saturating_add(Duration::from_nanos(700));
+		}
+		assert_eq!(bucket.delay(rate, u64::from(mtu), mtu, release), None);
+	}
+
+	/// Sitting out names when it ends, so a connection with nothing else due is woken to
+	/// probe again then
+	#[test]
+	fn sitting_out_wakes_when_it_ends() {
+		let start = Instant::now();
+		let mut probe = probe(start);
+		assert_eq!(probe.poll_timeout(), None);
+		let missed = stall(&mut probe, start);
+		let resume = missed.saturating_add(BACKOFF);
+		assert_eq!(probe.poll_timeout(), Some(resume));
+
+		probe.handle_timeout(resume.saturating_sub(MS));
+		assert_eq!(probe.poll_timeout(), Some(resume), "cleared early");
+		probe.handle_timeout(resume);
+		assert_eq!(probe.poll_timeout(), None, "still due once handled");
+		assert!(probe.judge(true, Some(PATH), round(2), resume));
 	}
 
 	/// A round that takes many round trips, as the controller's pacing or the peer's ACK delay

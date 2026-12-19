@@ -269,7 +269,7 @@ async fn ietf_ingress_stays_compressed_across_protocols() {
 						.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 						.unwrap();
 				}
-				group.finish().unwrap();
+				group.finish_at(8).unwrap();
 				let mut received = fixture.subscriber.recv_group().await.unwrap().unwrap();
 				for index in 0..3 {
 					assert_eq!(
@@ -278,6 +278,7 @@ async fn ietf_ingress_stays_compressed_across_protocols() {
 					);
 				}
 				assert!(received.read_frame().await.unwrap().is_none());
+				assert_eq!(received.end(), Some(8));
 			})
 			.await
 			.unwrap_or_else(|_| panic!("{upstream} -> {downstream}: timed out"));
@@ -303,7 +304,7 @@ async fn ietf_fetch_keeps_the_stored_form() {
 					.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 					.unwrap();
 			}
-			group.finish().unwrap();
+			group.finish_at(8).unwrap();
 			let _track = track.finish().unwrap();
 			broadcast.announce().unwrap();
 			let origin = produce_origin(2);
@@ -333,6 +334,7 @@ async fn ietf_fetch_keeps_the_stored_form() {
 				);
 			}
 			assert!(fetched.read_frame().await.unwrap().is_none());
+			assert_eq!(fetched.end(), Some(8));
 		})
 		.await
 		.unwrap_or_else(|_| panic!("{version}: timed out"));

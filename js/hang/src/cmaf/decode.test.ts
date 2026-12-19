@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Time } from "@moq/net";
 import { decodeDataSegment, decodeInitSegment, type InitSegment } from "./decode.ts";
+import { ASC, aacInit, box, words } from "./init.test-util.ts";
 
 // A scale-less track's timestamp, its group's key, which carries no time.
 const UNTIMED = Time.Timestamp.unscaled(0n);
@@ -40,27 +41,6 @@ describe("CMAF sample defaults", () => {
 		});
 	}
 });
-
-/** A box of `type` around `parts`, with a 32-bit size. */
-function box(type: string, ...parts: Uint8Array[]): Uint8Array {
-	const size = 8 + parts.reduce((sum, part) => sum + part.byteLength, 0);
-	const out = new Uint8Array(size);
-	new DataView(out.buffer).setUint32(0, size);
-	out.set(new TextEncoder().encode(type), 4);
-	let offset = 8;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.byteLength;
-	}
-	return out;
-}
-
-/** Big-endian 32-bit words. */
-function words(...values: number[]): Uint8Array {
-	const out = new Uint8Array(4 * values.length);
-	for (const [i, value] of values.entries()) new DataView(out.buffer).setUint32(4 * i, value);
-	return out;
-}
 
 const INIT: InitSegment = {
 	timescale: 90_000,
@@ -127,23 +107,6 @@ describe("CMAF untrusted counts and sizes", () => {
 });
 
 describe("esds AudioSpecificConfig", () => {
-	const ASC = [0x11, 0x90];
-
-	/** A descriptor of `tag` around `payload`, with a one-byte size. */
-	const desc = (tag: number, ...payload: number[]) => [tag, payload.length, ...payload];
-
-	/** An audio init segment whose mp4a entry carries an ES_Descriptor with `flags` and `optional` fields. */
-	function init(flags: number, optional: number[]): Uint8Array {
-		const config = desc(0x04, 0x40, 0x15, 0, 0, 0, ...new Array(8).fill(0), ...desc(0x05, ...ASC));
-		const es = desc(0x03, 0, 1, flags, ...optional, ...config, ...desc(0x06, 2));
-		const esds = box("esds", new Uint8Array([0, 0, 0, 0, ...es]));
-		const stsd = box("stsd", words(0, 1), box("mp4a", new Uint8Array(28), esds));
-		const mdhd = box("mdhd", words(0, 0, 0, 48_000, 0, 0));
-		const hdlr = box("hdlr", words(0, 0), new TextEncoder().encode("soun"), words(0, 0, 0));
-		const mdia = box("mdia", mdhd, hdlr, box("minf", box("stbl", stsd)));
-		return box("moov", box("trak", mdia));
-	}
-
 	test.each([
 		["no optional fields", 0x00, []],
 		["streamDependenceFlag", 0x80, [0, 2]],
@@ -151,11 +114,11 @@ describe("esds AudioSpecificConfig", () => {
 		["OCRstreamFlag", 0x20, [0, 3]],
 		["every flag", 0xe0, [0, 2, 1, 0x61, 0, 3]],
 	])("%s", (_, flags, optional) => {
-		expect(Array.from(decodeInitSegment(init(flags, optional)).description ?? [])).toEqual(ASC);
+		expect(Array.from(decodeInitSegment(aacInit(flags, optional)).description ?? [])).toEqual(ASC);
 	});
 
 	test("a truncated ES_Descriptor refuses the init segment", () => {
 		// The URL claims more bytes than the descriptor holds.
-		expect(() => decodeInitSegment(init(0x40, [200]))).toThrow();
+		expect(() => decodeInitSegment(aacInit(0x40, [200]))).toThrow();
 	});
 });

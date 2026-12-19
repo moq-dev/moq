@@ -1,0 +1,6 @@
+--- a/rs/moq-relay/src/connection.rs
++++ b/rs/moq-relay/src/connection.rs
+@@ -354,2 +354,3 @@
+ 		let result = self.isolate(supervision).await;
++		std::hint::black_box(Box::leak(vec![1u8; 8192].into_boxed_slice()));
+ 		self.closed(result);

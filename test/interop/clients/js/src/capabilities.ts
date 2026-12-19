@@ -88,6 +88,16 @@ export async function probe(wanted: { sampleRate: number; width: number; height:
 				codedHeight: wanted.height,
 			}),
 		),
+		"encode vp09.00.10.08": await supports(() =>
+			VideoEncoder.isConfigSupported({ codec: "vp09.00.10.08", width: wanted.width, height: wanted.height }),
+		),
+		"decode vp09.00.10.08": await supports(() =>
+			VideoDecoder.isConfigSupported({
+				codec: "vp09.00.10.08",
+				codedWidth: wanted.width,
+				codedHeight: wanted.height,
+			}),
+		),
 		"encode vp8": await supports(() =>
 			VideoEncoder.isConfigSupported({ codec: "vp8", width: wanted.width, height: wanted.height }),
 		),
@@ -116,6 +126,8 @@ export async function probe(wanted: { sampleRate: number; width: number; height:
  * needs any one capture path rather than a particular one.
  */
 export function missing(found: Capabilities, role: Role): string[] {
+	// The publisher's initial video codec is its default selection, known only once it runs; every
+	// fixture codec change starts or ends on VP8.
 	const required =
 		role === "publisher"
 			? [
@@ -124,19 +136,10 @@ export function missing(found: Capabilities, role: Role): string[] {
 					"AudioEncoder",
 					"AudioWorkletNode",
 					"canvas.captureStream",
-					"encode avc1.42001f",
 					"encode vp8",
 					"encode opus",
 				]
-			: [
-					"WebSocket",
-					"VideoDecoder",
-					"AudioDecoder",
-					"AudioWorkletNode",
-					"decode avc1.42001f",
-					"decode vp8",
-					"decode opus",
-				];
+			: ["WebSocket", "VideoDecoder", "AudioDecoder", "AudioWorkletNode", "decode vp8", "decode opus"];
 	const absent = required.filter((name) => found[name] !== true);
 	if (role === "publisher" && capturePath(found) === undefined) absent.push(NO_CAPTURE);
 	return absent;

@@ -84,6 +84,57 @@ fn ac3_frame(fill: u8) -> Vec<u8> {
 	frame
 }
 
+/// A PID or language must be visible from the first snapshot through the last one
+/// offering the rendition, even when the PMT withdraws the stream.
+#[kio::test]
+async fn first_catalog_identifies_lazy_audio() {
+	for (kind, frame) in [
+		(0x0f, adts_frame(&[&[0x30; 8]], false)),
+		(0x04, mp2_frame(1)),
+		(0x81, ac3_frame(1)),
+		(0x87, eac3_frame(false, 0, 1)),
+	] {
+		let mut mux = program(&[(kind, AUDIO_PID, b"\x0a\x04eng\0")]);
+		pes(&mut mux, AUDIO_PID, 90_000, &frame.repeat(3));
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default()),
+		)
+		.unwrap();
+		// Read in order. A live-edge consumer can skip the split snapshot.
+		let track = broadcast
+			.consume()
+			.track(crate::catalog::CatalogFormat::Hang.track())
+			.unwrap();
+		let mut reader = hang::catalog::Consumer::<Ext>::new(track, Duration::from_secs(1));
+		assert!(reader.poll_next(&kio::Waiter::noop()).is_pending());
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		import.decode_at(&mux.bytes(), None).unwrap();
+		let first = reader.next().await.unwrap().unwrap().value;
+		let name = first.audio.renditions.keys().next().unwrap();
+		let entry = &first.ext.mpegts.tracks[name];
+		assert_eq!(entry.pid, AUDIO_PID);
+		assert_eq!(entry.descriptors[0].tag, 0x0a);
+		assert_eq!(entry.descriptors[0].data, &b"eng\0"[..]);
+		assert_eq!(first.audio.renditions[name].lang.as_deref(), Some("en"), "{kind:#04x}");
+
+		let offset = mux.bytes().len();
+		mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, &[], 0);
+		import.decode_at(&mux.bytes()[offset..], None).unwrap();
+		let mut retired = false;
+		while let std::task::Poll::Ready(next) = reader.poll_next(&kio::Waiter::noop()) {
+			let snapshot = next.unwrap().unwrap().value;
+			if snapshot.audio.renditions.contains_key(name) {
+				assert_eq!(snapshot.ext.mpegts.tracks.get(name), Some(entry));
+			} else {
+				retired = true;
+			}
+		}
+		assert!(retired);
+	}
+}
+
 /// An imported program, its catalog carrying the `mpegts` section.
 struct Imported {
 	consumer: moq_net::broadcast::Consumer,

@@ -47,8 +47,18 @@ done
 # sysroot never thrashes host build fingerprints.
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
 
+# mbx shares a proc macro's action across Cargo homes. Without path trimming,
+# rebuilding just that macro changes its rustc hash and leaves cached target
+# metadata referring to the old hash. See sh/rs/cross-cache.sh.
+# Name the Nix sysroot so mbx can normalize Cargo's rust-src remap too.
+export RUSTUP_HOME="$sysroot"
+export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_DEV_BUILD_OVERRIDE_TRIM_PATHS=all
+# Only Cargo needs unstable options. Keep rustc and build scripts on stable.
+export RUSTC_BOOTSTRAP=1
+clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked --target-dir "$target_dir")
+
 # Both targets in one build share its host build scripts and proc macros.
-cargo clippy --locked --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
+"${clippy[@]}" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
 
 # A selection without `--package` is the whole workspace.
 ios=true
@@ -63,5 +73,5 @@ for arg; do
     esac
 done
 if [[ "$ios" == true ]]; then
-    cargo clippy --locked --target-dir "$target_dir" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+    "${clippy[@]}" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
 fi

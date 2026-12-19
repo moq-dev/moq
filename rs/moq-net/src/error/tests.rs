@@ -193,7 +193,7 @@ fn relaying_a_code_does_not_change_registries() {
 	);
 	assert_eq!(StreamError::from(&Error::IdleTimeout), StreamError::Unroutable);
 
-	// A producer dropped without an end is a bug, never given a meaning.
+	// A local drop has no dedicated wire code.
 	assert_eq!(StreamError::from(&Error::Dropped), StreamError::Internal);
 	assert_eq!(SessionError::from(&Error::Dropped), SessionError::Internal);
 }

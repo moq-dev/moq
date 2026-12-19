@@ -41,12 +41,26 @@ pub type moq_follow_callback = Option<extern "C" fn(user_data: *mut c_void, even
 pub type moq_meta_callback =
 	Option<extern "C" fn(user_data: *mut c_void, read: *const crate::moq_meta_read, code: i32)>;
 
+#[cfg(test)]
+static HOST_TIME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Select the real clock before a socket test starts the binding runtime.
+#[cfg(test)]
+pub(crate) fn start_host_clock() {
+	kio::clock::host_time();
+	assert!(*HOST_TIME.get_or_init(|| true), "run under nextest");
+}
+
 pub static RUNTIME: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()
 		.unwrap();
 	let handle = runtime.handle().clone();
+	#[cfg(test)]
+	if !*HOST_TIME.get_or_init(|| false) {
+		kio::clock::Manual::new().install(&handle);
+	}
 
 	std::thread::Builder::new()
 		.name("libmoq".into())

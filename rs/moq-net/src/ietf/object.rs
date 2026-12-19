@@ -24,6 +24,8 @@ const PRIOR_OBJECT_ID_GAP: u64 = 0x3e;
 /// Object property (draft-lcurley-moq-timestamp): subtracted from `Group ID + Object ID`
 /// when consecutive objects share a decode timestamp (`dts = Group ID + Object ID - tie`).
 pub(crate) const TIMESTAMP_TIE: u64 = 0x40B72;
+/// An empty normal object at the declared end of a timed group.
+const GROUP_FIN: u64 = 0x40B74;
 
 /// Compute the wire `(object_id, timestamp_tie)` for a frame at `dts` in group `group_id`
 /// following `prior` (the previous frame's Object ID, if any), per draft-lcurley-moq-timestamp.
@@ -64,6 +66,7 @@ pub(crate) struct Decoded {
 	pub inflated: Option<u64>,
 	/// The Timestamp Tie (`0x40B72`), which also stays in the block.
 	pub tie: Option<u64>,
+	pub group_fin: bool,
 }
 
 /// The largest properties block an object may carry, which a relay forwards unchanged.
@@ -77,6 +80,7 @@ struct List {
 	inflated: Option<u64>,
 	sealed_inflated: Option<u64>,
 	tie: Option<u64>,
+	group_fin: Option<u64>,
 	immutable: bool,
 }
 
@@ -90,6 +94,7 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 		inflated: None,
 		sealed_inflated: None,
 		tie: None,
+		group_fin: None,
 		immutable: false,
 	};
 	let mut previous = 0u64;
@@ -104,6 +109,7 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 				PRIOR_GROUP_ID_GAP => result.group_gap.replace(value).is_some(),
 				super::flate::INFLATED => result.inflated.replace(value).is_some(),
 				TIMESTAMP_TIE => result.tie.replace(value).is_some(),
+				GROUP_FIN => value != 0 || result.group_fin.replace(value).is_some(),
 				_ => false,
 			};
 			if repeated {
@@ -128,6 +134,7 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 					(&mut result.gap, nested.gap),
 					(&mut result.group_gap, nested.group_gap),
 					(&mut result.tie, nested.tie),
+					(&mut result.group_fin, nested.group_fin),
 				] {
 					if let Some(value) = inner
 						&& outer.replace(value).is_some()
@@ -161,6 +168,40 @@ fn serialize<'a>(values: impl IntoIterator<Item = &'a Property>, version: Versio
 	Ok(out)
 }
 
+/// A locally declared end uses the same Object ID assignment as the preceding frames.
+pub(crate) fn group_fin(
+	start: u64,
+	prior: Option<u64>,
+	end: u64,
+	version: Version,
+	gap: Option<u64>,
+) -> Result<crate::model::object::Fields, Error> {
+	let (id, tie) = timestamp_object_id(start, prior, end);
+	let mut values = Vec::with_capacity(3);
+	if let Some(gap) = gap {
+		values.push(Property {
+			id: PRIOR_GROUP_ID_GAP,
+			value: Value::Int(gap),
+		});
+	}
+	if tie > 0 {
+		values.push(Property {
+			id: TIMESTAMP_TIE,
+			value: Value::Int(tie),
+		});
+	}
+	values.push(Property {
+		id: GROUP_FIN,
+		value: Value::Int(0),
+	});
+	Ok(crate::model::object::Fields {
+		id,
+		properties: Properties {
+			block: block(&values, version)?,
+		},
+	})
+}
+
 /// The properties our own object carries: an optional Prior Group ID Gap and/or Timestamp Tie.
 pub(crate) fn own_properties(group_gap: Option<u64>, tie: Option<u64>, version: Version) -> Result<Vec<u8>, Error> {
 	let mut values = Vec::with_capacity(2);
@@ -170,7 +211,7 @@ pub(crate) fn own_properties(group_gap: Option<u64>, tie: Option<u64>, version: 
 			value: Value::Int(gap),
 		});
 	}
-	if let Some(tie) = tie {
+	if let Some(tie) = tie.filter(|&tie| tie > 0) {
 		values.push(Property {
 			id: TIMESTAMP_TIE,
 			value: Value::Int(tie),
@@ -199,6 +240,7 @@ pub(crate) fn block(values: &[Property], version: Version) -> Result<Option<crat
 
 /// What a received [`Block`](crate::model::object::Block) holds beside its bytes.
 pub(crate) struct Checked {
+	pub fin_tie: Option<u64>,
 	pub immutable: bool,
 	pub gap: Option<u64>,
 }
@@ -218,6 +260,7 @@ pub(crate) fn check(bytes: &Bytes, version: Version) -> Result<Checked, Error> {
 		return Err(Error::MalformedTrack);
 	}
 	Ok(Checked {
+		fin_tie: parsed.group_fin.map(|_| parsed.tie.unwrap_or(0)),
 		immutable: parsed.immutable,
 		gap: parsed.gap,
 	})
@@ -303,6 +346,7 @@ fn decode(data: &Bytes, version: Version, framed: bool) -> Result<Decoded, Error
 		group_gap: parsed.group_gap,
 		inflated: parsed.inflated,
 		tie: parsed.tie,
+		group_fin: parsed.group_fin.is_some(),
 	})
 }
 

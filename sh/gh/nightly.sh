@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Keep benchmark builds together while unrelated Nightly workloads run independently.
+# Keep benchmark builds together while unrelated weekly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-relay-burst|rust-relay-sim|rust-gateways|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
 fi
-# The measured groups write a report for the benchmark site; bindings only run, since
-# rust2 measures them (see bench/README.md).
+# The measured groups write a report for the benchmark site; bindings run as an
+# unmeasured smoke check (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-extra | rust-standalone | rust-uring) report=rust ;;
+    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-relay-burst | rust-relay-sim | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -21,7 +21,7 @@ case "$1" in
 esac
 
 # BENCH_BASE pairs every Rust benchmark with its build at that revision, timed on the same
-# machine; `previous-nightly` is the commit of the latest other scheduled Nightly on main.
+# machine; `previous-nightly` is the commit of the last scheduled run of this group on main.
 base=
 if [[ -n ${BENCH_BASE:-} ]]; then
     if [[ $report != rust ]]; then
@@ -32,7 +32,7 @@ if [[ -n ${BENCH_BASE:-} ]]; then
         BENCH_BASE=$(bash "$(dirname "${BASH_SOURCE[0]}")/previous-nightly.sh") || exit 1
     fi
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-        # Nightly builds and runs the base in a job holding `id-token: write`, whose OIDC token
+        # Weekly builds and runs the base in a job holding `id-token: write`, whose OIDC token
         # Kixel Quest's cache exchanges trust for a protected-`main` run, so only main's reviewed
         # history may run there. Its full checkout already holds that history, so the base
         # resolves without a fetch, which a crafted refspec could aim at origin/main itself.
@@ -78,7 +78,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 swole() {
     local label=$1
     shift
-    local bench=(nix run --inputs-from "$root" swole -- bench)
+    local bench=(nix run "$root#swole" -- bench)
     local args=(--report "$out/swole/$label.json" -- --locked "$@")
     if [[ -z $base ]]; then
         run "${bench[@]}" "${args[@]}"
@@ -159,14 +159,14 @@ case "$1" in
             --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
-            --bench edges --bench standby --bench fill
+            --bench edges --bench standby --bench fill --bench rivals
         swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
         swole net-session -p moq-net --features moq-net/_fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench track
+        swole net-track -p moq-net --features moq-net/_fuzz --bench track --bench contended
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
@@ -179,7 +179,22 @@ case "$1" in
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
-        swole relay -p moq-relay --features test-support --bench session --bench relay_endpoints
+        RECONNECT_BURST_CLIENTS=100 swole relay -p moq-relay --features test-support \
+            --bench session --bench relay_endpoints --bench relay_reconnect_burst
+        ;;
+    # The larger reconnect-burst fleets, timed alone: a 10,000-client call takes half a minute
+    # and 4 GiB, which a paired run's samples cannot fit in the hour.
+    rust-relay-burst)
+        RECONNECT_BURST_CLIENTS=1000,10000 swole relay-burst -p moq-relay --features test-support \
+            --bench relay_reconnect_burst
+        ;;
+    # Relays on simulated QUIC, every call a whole seeded run of seconds, so it takes its own
+    # hour and times its head alone: a paired run outgrows it.
+    rust-relay-sim)
+        swole relay-sim -p moq-relay --features test-support --bench relay_sim
+        ;;
+    rust-gateways)
+        swole hls -p moq-hls --bench hls_export
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
     # outgrew one hour, so it splits in two of about equal build time: rust-extra's
@@ -190,10 +205,10 @@ case "$1" in
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
-            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
+            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
+            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include \
             --bench crypto --bench frames --bench mux --bench dos \
-            --bench openh264
+            --bench openh264 --bench convert
         swole audio-capture -p moq-audio --features capture --bench capture
         ;;
     # qmux and moq-auth are selected by manifest, which swole finds in the base's worktree
@@ -219,10 +234,11 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims initial-listing watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench
+        javascript video-fanout just js video-fanout-bench
         javascript qmux-record just js qmux-record-bench
         javascript qmux-datagrams just js qmux-datagrams-bench
         javascript cmaf just js cmaf-bench
@@ -237,10 +253,12 @@ case "$1" in
         javascript audio-warmup just js audio-warmup-bench
         javascript audio-support just js audio-support-bench
         javascript clock just js clock-bench
+        javascript room just js room-bench
+        javascript auth just js auth-bench
+        javascript stats just js stats-bench
         ;;
-    # The binding benchmark's runners at a token budget, so they keep working at this
-    # commit; rust2's `just bench-ffi` measures them at its pinned moq revision. Swift
-    # runs on macOS in the Platform workflow.
+    # Unmeasured smoke check of the binding benchmark runners at a token budget so they
+    # keep working at this commit. Swift runs on macOS in a separate Weekly job.
     bindings)
         export MOQ_BENCH_SECONDS=0.05
         MOQ_BENCH_DIR=${BENCH_RESULTS:-$(git rev-parse --show-toplevel)/target/bench/nightly/bindings}

@@ -92,12 +92,13 @@ pub struct Internal {
 	timeout: Option<std::time::Duration>,
 	config: Config,
 	stats: moq_net::stats::Registry,
-	nodes: Option<crate::nodes::Nodes>,
+	nodes: Option<crate::cluster::Peers>,
 	refusals: Option<crate::refusals::Refusals>,
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	health: moq_tokio::accept::Health,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	shutdown: Option<crate::shutdown::Observer>,
@@ -108,11 +109,12 @@ pub struct Internal {
 #[derive(Clone)]
 struct InternalState {
 	stats: moq_net::stats::Registry,
-	nodes: Option<crate::nodes::Nodes>,
+	nodes: Option<crate::cluster::Peers>,
 	refusals: Option<crate::refusals::Refusals>,
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	shutdown: Option<crate::shutdown::Observer>,
@@ -142,12 +144,18 @@ impl Internal {
 			sessions: crate::session::Registry::new(),
 			health,
 			listeners,
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
 			listener: None,
 			addr: None,
 		}
+	}
+
+	pub(crate) fn with_tokio(mut self, workers: Vec<moq_tokio::quic::Metrics>) -> Self {
+		self.tokio = workers;
+		self
 	}
 
 	pub(crate) fn with_demux(mut self, counters: Option<moq_tokio::quic::demux::Counters>) -> Self {
@@ -247,7 +255,7 @@ impl Internal {
 	/// Attach the relay cluster used to serve the `/nodes` topology snapshot, and
 	/// the refused-session counts and its cache pool's usage at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
-		self.nodes = Some(cluster.shared.nodes.clone());
+		self.nodes = Some(cluster.peers());
 		self.refusals = Some(cluster.shared.refusals.clone());
 		// Weak: a strong pool keeps the headroom governor running past the cluster.
 		self.pool = Some(cluster.origin.config().pool.downgrade());
@@ -283,6 +291,7 @@ impl Internal {
 				pool: self.pool.clone(),
 				sessions: self.sessions.clone(),
 				listeners: self.listeners.clone(),
+				tokio: self.tokio.clone(),
 				uring: self.uring.clone(),
 				demux: self.demux.clone(),
 				shutdown: self.shutdown.clone(),
@@ -450,6 +459,7 @@ async fn serve_health() -> Response {
 /// counts (`open - closed`).
 async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	let mut scrape = Scrape::new(state.stats.snapshot(), &state.listeners, &state.uring);
+	scrape.tokio = state.tokio;
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
@@ -469,8 +479,8 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 
 /// Configured outbound cluster peers, their live sessions and connection history. Accepted
 /// peer sessions are omitted, since a peer declares no URL to list it under.
-async fn serve_nodes(State(state): State<InternalState>) -> Json<crate::nodes::Snapshot> {
-	Json(state.nodes.map(|nodes| nodes.snapshot()).unwrap_or_default())
+async fn serve_nodes(State(state): State<InternalState>) -> Json<crate::cluster::PeerSnapshot> {
+	Json(state.nodes.map(|mut nodes| nodes.snapshot()).unwrap_or_default())
 }
 
 /// Live sessions matching the query filter: the dry run for a selector.
@@ -586,6 +596,7 @@ pub(crate) fn single(
 struct Scrape {
 	stats: moq_net::stats::Snapshot,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	draining: Option<usize>,
@@ -639,9 +650,9 @@ impl CacheUsage {
 	}
 }
 
-/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
-/// one row per reason from zero. `unclaimed` is WebRTC traffic while no embedder
-/// takes the feed, which is every WebRTC datagram on a bare relay.
+/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC or SRT feed,
+/// one row per reason from zero. `unclaimed` is WebRTC or SRT traffic while no embedder
+/// takes its feed, which is every such datagram on a bare relay.
 fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::demux::Counters) -> std::fmt::Result {
 	counter(
 		encoder,
@@ -658,6 +669,7 @@ impl Scrape {
 		Self {
 			stats,
 			listeners: listeners.to_vec(),
+			tokio: Vec::new(),
 			uring: uring.to_vec(),
 			demux: None,
 			draining: None,
@@ -675,6 +687,17 @@ impl Scrape {
 		self.encode_traffic(encoder)?;
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
+		if !self.tokio.is_empty() {
+			counter(
+				encoder,
+				"moq_relay_tokio_tx_oversized",
+				"Data datagrams rejected as oversized by a Tokio QUIC socket, counting each GSO segment and excluding MTU probes.",
+				self.tokio
+					.iter()
+					.enumerate()
+					.map(|(worker, metrics)| ([("worker", worker)], metrics.tx_oversized())),
+			)?;
+		}
 		encode_uring(encoder, &self.uring)?;
 		if let Some(demux) = &self.demux {
 			encode_demux(encoder, demux)?;
@@ -1106,6 +1129,11 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 			|snap| snap.tx_stalls,
 		),
 		(
+			"moq_relay_uring_tx_oversized",
+			"Data datagrams refused with EMSGSIZE as too large for the route, counting each GSO segment; MTU probes are not counted.",
+			|snap| snap.tx_oversized,
+		),
+		(
 			"moq_relay_uring_submissions",
 			"Submission queue entries the kernel accepted.",
 			|snap| snap.submissions,
@@ -1451,6 +1479,7 @@ mod tests {
 				pool: None,
 				sessions: crate::session::Registry::new(),
 				listeners: Vec::new(),
+				tokio: Vec::new(),
 				uring: Vec::new(),
 				demux,
 				shutdown: None,
@@ -1685,13 +1714,14 @@ mod tests {
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
-		assert!(snapshot.nodes.is_empty());
+		assert!(snapshot.peers.is_empty());
 	}
 
 	#[tokio::test]
@@ -1700,18 +1730,20 @@ mod tests {
 		let _connection = nodes.dial(&crate::cluster::PeerKey::canonicalize("https://relay-b.example/"));
 		let state = InternalState {
 			stats: moq_net::stats::Registry::disabled(),
-			nodes: Some(nodes),
+			nodes: Some(nodes.observer()),
 			refusals: None,
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
-		assert_eq!(snapshot.nodes[0].node, "https://relay-b.example/");
+		assert_eq!(snapshot, nodes.observer().snapshot());
+		assert_eq!(snapshot.peers[0].url, "https://relay-b.example/");
 	}
 
 	/// The cluster's own pool is what `/metrics` reports, its capacity included.
@@ -1748,6 +1780,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
@@ -1895,10 +1928,29 @@ mod tests {
 	/// value, summed across broadcasts.
 	#[tokio::test(start_paused = true)]
 	async fn metrics_render_exposition() {
-		use moq_net::Timestamp;
-		use moq_net::stats::{Registry, Tier};
+		let body = media_exposition(moq_net::stats::Registry::new(Default::default())).await;
+		assert!(body.contains("moq_relay_bytes_total{tier=\"region/sjc\",role=\"subscriber\"} 56"));
+		assert!(body.contains("moq_relay_sessions_opened_total{tier=\"\"} 1"));
+	}
 
-		let stats = Registry::new(Default::default());
+	#[tokio::test(start_paused = true)]
+	async fn aggregate_exposition_without_a_publisher() {
+		let config = crate::stats::Config {
+			mode: Some(crate::stats::Mode::Aggregate),
+			..Default::default()
+		};
+		assert!(config.check(&Default::default()).unwrap().is_none());
+		let (producer, publisher) = config.build(moq_tokio::origin::spawn()).unwrap();
+		assert!(publisher.is_none());
+		let body = media_exposition(producer.registry().clone()).await;
+		assert!(!body.contains("region/sjc"));
+		assert!(body.contains("moq_relay_bytes_total{tier=\"\",role=\"subscriber\"} 56"));
+		assert!(body.contains("moq_relay_sessions_opened_total{tier=\"\"} 2"));
+	}
+
+	async fn media_exposition(stats: moq_net::stats::Registry) -> String {
+		use moq_net::Timestamp;
+		use moq_net::stats::Tier;
 
 		// Default-tier egress: an untagged local publisher writes, a tagged egress
 		// consumer reads it out, so publisher `bytes` advance on the default tier.
@@ -1986,10 +2038,6 @@ mod tests {
 			"default-tier egress bytes (empty tier label):\n{body}"
 		);
 		assert!(
-			body.contains("moq_relay_bytes_total{tier=\"region/sjc\",role=\"subscriber\"} 56"),
-			"named tier gets its own row:\n{body}"
-		);
-		assert!(
 			body.contains("moq_relay_stale_bytes_total{tier=\"\",role=\"publisher\"} 46"),
 			"stale egress bytes:\n{body}"
 		);
@@ -2001,10 +2049,7 @@ mod tests {
 			body.contains("moq_relay_stale_groups_total{tier=\"\",role=\"publisher\"} 1"),
 			"stale egress groups:\n{body}"
 		);
-		assert!(
-			body.contains("moq_relay_sessions_opened_total{tier=\"\"} 1"),
-			"session presence:\n{body}"
-		);
+		body
 	}
 
 	/// Two plain egress sessions reading one compressed group share a single inflate.
@@ -2131,7 +2176,10 @@ mod tests {
 		let _broadcast = origin.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
 		drop(edge.request(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("root"))));
 		let refusals = crate::refusals::Refusals::default();
-		refusals.record(crate::refusals::RefusalKind::Unavailable);
+		refusals.record(
+			crate::refusals::RefusalKind::Unavailable,
+			&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+		);
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
 		let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
@@ -2142,6 +2190,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
+			tokio: Vec::new(),
 			#[cfg(uring)]
 			uring: vec![moq_uring::metrics::Metrics::default()],
 			#[cfg(not(uring))]
@@ -2317,6 +2366,7 @@ gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1
 # TYPE moq_relay_uring_timers_fired_total counter
 # TYPE moq_relay_uring_turns_total counter
 # TYPE moq_relay_uring_tx_datagrams_total counter
+# TYPE moq_relay_uring_tx_oversized_total counter
 # TYPE moq_relay_uring_tx_pool_bytes gauge
 # TYPE moq_relay_uring_tx_pool_in_use_bytes gauge
 # TYPE moq_relay_uring_tx_sends_total counter
@@ -2337,6 +2387,7 @@ counter moq_relay_uring_timers_cancelled_total{worker="0"} 0
 counter moq_relay_uring_timers_fired_total{worker="0"} 0
 counter moq_relay_uring_turns_total{worker="0"} 0
 counter moq_relay_uring_tx_datagrams_total{worker="0"} 0
+counter moq_relay_uring_tx_oversized_total{worker="0"} 0
 counter moq_relay_uring_tx_sends_total{worker="0"} 0
 counter moq_relay_uring_tx_stalls_total{worker="0"} 0
 counter moq_relay_uring_wakes_total{worker="0"} 0

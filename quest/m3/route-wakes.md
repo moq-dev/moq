@@ -133,4 +133,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Cache-aware routing](/quest/m3/cache-routing/README.md) - adds the warm pick to how a relay chooses its source, so the index is built once on the final selection
+- [Cache-aware routing](/quest/0.23/cache-routing/README.md) - adds the warm pick to how a relay chooses its source, so the index is built once on the final selection

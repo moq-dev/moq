@@ -9,7 +9,7 @@ The head is this checkout's working tree; the base defaults to its merge-base wi
 when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
 pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction
 under `perf stat`, each against the A/A spread over copies of both sides' binaries, time per call
-from `swole bench`'s paired change against its noise floor, and the paired QUIC relay rounds
+from `swole bench`'s paired change, flagged past 2%, and the paired QUIC relay rounds
 against their A/A. It prints the Markdown table and exits 1 on a miss, or 2 on a number it
 refuses to stand behind.
 """
@@ -24,7 +24,6 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from fractions import Fraction
 from pathlib import Path
 
 import legacy_fuzz
@@ -33,27 +32,19 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
-# Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
-# Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
-# A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
-ROW_BOUND = Fraction(1, 100)
+# A counted row has no instruction bound against its base, rows that negotiate an opt-in
+# extension (multipath's `*_negotiated*`) included: the PR explains each row that rose and
+# reports how much it changed (rs/kuic/AGENTS.md).
+# Hardware pass bounds below come from bench/README.md.
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
 # `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
-# an idle backup, on its own budget rather than ROW_BOUND: it may cost at most this much more than
-# the one-path row of its workload at the head, the row named without the suffix. The maintainer set
-# 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208, 2026-12-09), 8% per
-# packet at either limit (moq-dev/moq#11206), and 8% per packet with the backup open
-# (moq-dev/moq#11395, 2026-12-12).
-NEGOTIATED_BOUND = Fraction(8, 100)
-# The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
-# for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
-# the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
-NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
-NEGOTIATED = "_negotiated"
-NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
+# an idle backup. Each is also shown against the one-path row of its workload at the head, the row
+# named without the suffix, for information only.
+NEGOTIATED_SUFFIX = re.compile(r"_negotiated4?(?:_backup)?(?=\[|$)")
+
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
-# then held to ROW_BOUND.
+# then reported like any other row.
 CONTROLS = {
     "streams.rs::schedule::": ("rs/kuic/src/connection/streams/schedule.rs",),
     "sent_packets.rs::": (
@@ -122,8 +113,7 @@ def change(base, head):
 
 
 def pct(value):
-    # A float only for printing: a Fraction formats with `.2f` from Python 3.12 alone
-    return f"{float(value) * 100:+.2f}%"
+    return f"{value * 100:+.2f}%"
 
 
 # ---- Inputs -----------------------------------------------------------------------------------
@@ -137,15 +127,14 @@ def environment():
     if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
         raise Refused("CARGO_ENCODED_RUSTFLAGS is set, which overrides the remapped RUSTFLAGS; set RUSTFLAGS instead")
     # One end's limit (`server:1`, `client:1`) leaves every connection on the one-path route; a
-    # limit on both would negotiate the one-path rows too, which the base and each `*_negotiated`
-    # row's pair are then compared against.
+    # limit on both would negotiate the one-path rows too, leaving no one-path route to count.
     paths = os.environ.get("KUIC_BENCH_MAX_PATHS", "")
     if paths:
         end, colon, count = paths.partition(":")
         if not colon:
             raise Refused(
                 f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
-                "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
+                "count; set `server:` or `client:` before it to advertise from one end, or unset it"
             )
         if end not in ("server", "client"):
             raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} names neither `server:` nor `client:`")
@@ -236,12 +225,17 @@ class Row:
     head: int | None
     bound: str = ""  # what the row is held to
     miss: bool = False
-    # A negotiated row's one-path row, whose count at the head it is compared with
+    # A negotiated row's one-path row at the head, shown beside it for information
     paired: "Row | None" = None
 
     @property
     def moved(self):
         return self.base is not None and self.head is not None and self.base != self.head
+
+    @property
+    def rose(self):
+        """The row costs more than its base, which the PR explains."""
+        return self.moved and self.head > self.base
 
 
 def count(sides, scratch, env):
@@ -302,46 +296,29 @@ def one_path(name):
     return None if paired == name else paired
 
 
-def negotiated_bound(name):
-    """The budget a negotiated row is held to against its one-path row: the handshake's at a limit
-    of four paths, or the one every other negotiated row shares."""
-    four = NEGOTIATED_SUFFIX.search(name).group(1) == "4"
-    handshake = local(name).startswith("endpoint.rs::endpoint_handshake::")
-    return NEGOTIATED_FOUR_HANDSHAKE_BOUND if four and handshake else NEGOTIATED_BOUND
-
-
 def rows(report, touched):
     """Each counted row's instructions both sides, judged against the bounds, and each negotiated
-    row paired with its one-path row at the head."""
+    row paired with its one-path row at the head, if both have one there."""
     result = []
     for name, sides in sorted(report["benchmarks"].items()):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
         control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
-        if one_path(name) and row.head is not None:
-            row.bound = "paired (below)"
-        elif row.base is None or row.head is None:
+        if row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"
         elif control and control not in touched:
             row.bound = "unmoved (control)"
             row.miss = row.moved
         else:
-            row.bound = f"≤ {pct(ROW_BOUND)}"
-            # Compared as a difference, so exactly the bound is inside it.
-            row.miss = row.head - row.base > ROW_BOUND * row.base
+            row.bound = "reported"
         result.append(row)
     if not result:
         raise Refused("the count reported no kuic rows")
     by_name = {row.name: row for row in result}
     for row in result:
-        paired = one_path(row.name)
-        if paired is None or row.head is None:
-            continue
-        row.paired = by_name.get(paired)
-        if row.paired is None or row.paired.head is None:
-            raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
-        # Compared as a difference, so exactly the budget is inside it.
-        row.miss = row.head - row.paired.head > negotiated_bound(row.name) * row.paired.head
+        paired = by_name.get(one_path(row.name))
+        if row.head is not None and paired is not None and paired.head is not None:
+            row.paired = paired
     return result
 
 
@@ -692,7 +669,7 @@ def side_figure(row, metric, sets, medians, judged, watch):
 
 @dataclass
 class Timed:
-    """One row's time per call, `swole bench`'s paired change judged against its noise floor."""
+    """One row's time per call, `swole bench`'s paired change, flagged past 2%."""
 
     row: str
     base: float  # median nanoseconds per call
@@ -713,11 +690,11 @@ def timing(sides, env, scratch):
     rows.write_text("".join(f"{name}\n" for name in TIMING_ROWS))
     report = scratch / "timing.json"
     targets = sorted({target(name) for name in TIMING_ROWS})
-    command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
+    command = ["nix", "run", f"{ROOT}#swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
     command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
     command += [arg for name in targets for arg in ("--bench", name)]
-    # swole leases its own core and times both sides in pairs; the head is this checkout.
+    # swole holds its host-wide bench lock, pins one CPU, and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))
 
@@ -820,6 +797,11 @@ def host():
     return f"{os.uname().nodename} ({model})"
 
 
+def row_verdict(row):
+    """A counted row's last column: a miss fails the run, and a rise is the PR's to explain."""
+    return "**miss**" if row.miss else "rose" if row.rose else "ok"
+
+
 def markdown(sides, counted, sizes, hardware, relays, attribution, command):
     lines = ["### kuic performance", ""]
     base = sides.base[:12] + (
@@ -844,7 +826,7 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             delta = pct(change(r.base, r.head)) if r.base and r.head is not None else ""
             lines.append(
                 f"| {target(r.name)}: {row_id(r.name)} | {r.base or ''} | {r.head or ''} | {delta} | "
-                f"{r.bound} | {'**miss**' if r.miss else 'ok'} |"
+                f"{r.bound} | {row_verdict(r)} |"
             )
     else:
         lines.append("No row moved.")
@@ -852,16 +834,15 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
     if negotiated:
         lines += [
             "",
-            "#### Negotiated multipath (head, against the one-path row)",
+            "#### Negotiated multipath (head, against the one-path row; information only)",
             "",
-            "| row | one-path | negotiated | ratio | bound | |",
-            "|---|---:|---:|---:|---|---|",
+            "| row | one-path | negotiated | ratio |",
+            "|---|---:|---:|---:|",
         ]
         for r in negotiated:
-            ratio = pct(change(r.paired.head, r.head))
             lines.append(
-                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
-                f"≤ {pct(negotiated_bound(r.name))} | {'**miss**' if r.miss else 'ok'} |"
+                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | "
+                f"{pct(change(r.paired.head, r.head))} |"
             )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]

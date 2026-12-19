@@ -27,6 +27,7 @@ async fn clustered(net: &Net, name: &str, peers: &[(&str, u64)]) -> cluster::Clu
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
+	options.stats.mode = Some(moq_relay::stats::Mode::Aggregate);
 	options.config.connect = (peers.iter())
 		.map(|(peer, cost)| cluster::Peer::new(format!("{}?cost={cost}", net.url(peer))))
 		.collect();
@@ -112,4 +113,70 @@ fn record(mut routes: moq_net::origin::Routes) -> Arc<Mutex<Vec<(String, bool)>>
 		}
 	}));
 	shown
+}
+
+/// Each direction of a single peer link carries one claim. Changing its cost keeps
+/// the same announcement open until withdrawal or loss of the session.
+#[test]
+fn routed_announce_metrics() {
+	memory::run(|| async {
+		let net = Net::new();
+		let a = clustered(&net, "a", &[]).await;
+		let b = clustered(&net, "b", &[("a", 1)]).await;
+		let left = a.origin.route("left", Default::default()).unwrap();
+		let right = b.origin.route("live", Default::default()).unwrap();
+		let mut at_b = b.origin.consume().routes();
+		let mut at_a = a.origin.consume().routes();
+		let next = async |routes: &mut moq_net::origin::Routes, path: &str| {
+			loop {
+				let event = kio::clock::timeout(TIMEOUT, routes.next()).await.unwrap().unwrap();
+				if event.announce.prefix.as_str() == path {
+					break event.kind;
+				}
+			}
+		};
+		assert_eq!(next(&mut at_b, "left").await, RouteKind::Start);
+		assert_eq!(next(&mut at_a, "live").await, RouteKind::Start);
+		for relay in [&a, &b] {
+			check_announces(relay, 0).await;
+		}
+
+		left.set_cost(2).unwrap();
+		assert_eq!(next(&mut at_b, "left").await, RouteKind::Update);
+		check_announces(&a, 0).await;
+
+		left.withdraw();
+		assert_eq!(next(&mut at_b, "left").await, RouteKind::End);
+		check_announces(&a, 1).await;
+		net.link_down("a", "b");
+		// Losing the only hop marks the route unavailable before the offline debounce.
+		assert_eq!(next(&mut at_a, "live").await, RouteKind::Update);
+		assert_eq!(next(&mut at_a, "live").await, RouteKind::Offline);
+		assert!(right.is_announced());
+		check_announces(&b, 1).await;
+	});
+}
+
+async fn check_announces(relay: &cluster::Cluster, ended: u64) {
+	use axum::{body, http::Request};
+	use tower_service::Service;
+
+	let mut router = moq_relay::internal::Internal::new(Default::default(), relay.stats.clone()).routes();
+	let request = Request::get("/metrics").body(body::Body::empty()).unwrap();
+	let response = router.call(request).await.unwrap();
+	assert!(response.status().is_success());
+	let bytes = body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+	let metrics = std::str::from_utf8(&bytes).unwrap();
+	for (event, count) in [("started", 1), ("ended", ended)] {
+		let line = format!(r#"moq_relay_announces_{event}_total{{tier="",role="publisher"}} {count}"#);
+		assert!(metrics.lines().any(|row| row == line), "missing {line}\n{metrics}");
+	}
+	let (_, _, traffic) = relay
+		.stats
+		.snapshot()
+		.traffic()
+		.into_iter()
+		.find(|(_, role, _)| *role == moq_net::stats::Role::Publisher)
+		.unwrap();
+	assert_eq!(traffic.announced_bytes, 4 * (1 + ended));
 }

@@ -138,10 +138,9 @@ async fn export(export: Export) -> usize {
 	chunks
 }
 
-/// A runtime whose clock stands still between setup and the measured drain. A finished track's
-/// last group ages out of a live-edge export once its span passes on the clock, so a host slow
-/// enough to spend that long between the two would export nothing. Static, since each call takes
-/// its broadcast by value.
+/// A runtime whose clock stands still between setup and the measured drain, so no wall-clock
+/// deadline fires differently on a slower host. Static, since each call takes its broadcast by
+/// value.
 static PAUSED: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 	tokio::runtime::Builder::new_current_thread()
 		.enable_all()
@@ -288,7 +287,7 @@ mod container_export_idle {
 	fn poll(idle: &mut Idle) {
 		let _runtime = idle.runtime.enter();
 		let cx = Context::from_waker(Waker::noop());
-		assert!(idle.opened.poll_next(idle.park.hold(&cx)).is_pending());
+		assert!(idle.park.poll(&cx, |waiter| idle.opened.poll_next(waiter)).is_pending());
 	}
 
 	const TRACKS: [usize; 3] = [1, 4, 16];
@@ -439,7 +438,7 @@ fn reordered(case: Reorder) -> Reordered {
 	}
 }
 
-/// Exporting video whose PTS run as the pattern says; MKV refuses any but the pyramid.
+/// Exporting video whose PTS run as the pattern says; MKV refuses backward PTS and advances ties by one tick.
 mod video_reorder {
 	use std::time::Duration;
 
@@ -472,7 +471,7 @@ mod video_reorder {
 				}
 			}
 		});
-		assert_eq!(refused, pattern != "pyramid");
+		assert_eq!(refused, pattern == "backward");
 		fixture
 	}
 

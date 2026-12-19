@@ -9,6 +9,7 @@ type CidData = (ConnectionId, Option<ResetToken>);
 ///
 /// May contain gaps due to packet loss or reordering
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 pub(crate) struct CidQueue {
 	/// Ring buffer indexed by `self.cursor`
 	buffer: [Option<CidData>; Self::LEN],
@@ -362,3 +363,6 @@ mod tests {
 		assert_eq!(q.active_seq(), 0);
 	}
 }
+
+#[cfg(test)]
+mod model;

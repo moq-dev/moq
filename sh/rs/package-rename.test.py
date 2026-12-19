@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+NOTICES = ("LICENSE-IJG", "LICENSE-OPUS")
 
 
 class PackageRenameTest(unittest.TestCase):
@@ -44,7 +45,10 @@ class PackageRenameTest(unittest.TestCase):
                         metadata = subprocess.check_output([*rpm_query, "-qp", flag, rpm], text=True)
                         self.assertIn(expected, metadata.splitlines())
                     payload = subprocess.check_output([*rpm_query, "-qpl", rpm], text=True)
-                    self.assertEqual(payload.splitlines(), [f"/usr/bin/{name}"])
+                    self.assertEqual(
+                        sorted(payload.splitlines()),
+                        [f"/usr/bin/{name}", *(f"/usr/share/doc/{name}/{notice}" for notice in NOTICES)],
+                    )
 
                     def field(config, key):
                         return subprocess.check_output(
@@ -77,8 +81,19 @@ class PackageRenameTest(unittest.TestCase):
                         if config == "transition":
                             self.assertEqual(files, [])
                         else:
-                            self.assertEqual(files, [destination / "usr/bin" / name])
-                            self.assertEqual(files[0].read_bytes(), binary.read_bytes())
+                            self.assertEqual(
+                                sorted(files),
+                                [
+                                    destination / "usr/bin" / name,
+                                    *(destination / "usr/share/doc" / name / notice for notice in NOTICES),
+                                ],
+                            )
+                            self.assertEqual((destination / "usr/bin" / name).read_bytes(), binary.read_bytes())
+                            for notice in NOTICES:
+                                self.assertEqual(
+                                    (destination / "usr/share/doc" / name / notice).read_bytes(),
+                                    (ROOT / notice).read_bytes(),
+                                )
 
 
 if __name__ == "__main__":

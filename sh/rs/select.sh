@@ -3,7 +3,7 @@
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, and `cross` lints for both from any host.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by. A
@@ -11,7 +11,7 @@
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -32,7 +32,7 @@ select_packages() {
     # The root manifest and lockfile seed the crates their change reaches
     # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
     # diffed from (sh/dispatch.sh sets it). Without one, every crate.
-    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # The workspace's own lints (bans, hakari) run only
     # beside a crate, so a root manifest or lockfile change that selects none
     # still selects every crate.
     local lock_seeds='' lockfile=''
@@ -54,7 +54,7 @@ select_packages() {
     metadata=$(cargo metadata --format-version 1 --no-deps)
 
     # The separator is normalized first so Windows paths split too.
-    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
+    metadata=$(jq --binary '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
 
     local seeds targets readers edges selected
     # A crate's `benches/`, `tests/`, and `examples/` build only its own
@@ -67,7 +67,7 @@ select_packages() {
     # targets. sh/rs/reads.sh lists the reads as globs, made regexes here. A
     # read is followed through the files it reads: a change to a module that an
     # included module includes in turn reaches the crate at the top.
-    readers=$(bash sh/rs/reads.sh | jq -nrR --rawfile list "$list" '
+    readers=$(bash sh/rs/reads.sh | jq --binary -nrR --rawfile list "$list" '
         def escape: gsub("(?<c>[.+?^$()\\[\\]{}|\\\\])"; "\\\(.c)");
         def regex: split("**/") | map(split("**") | map(split("*") | map(escape) | join("[^/]*")) | join(".*"))
             | "^\(join("(.*/)?"))(/.*)?$";
@@ -81,7 +81,7 @@ select_packages() {
     # directory is its deepest prefix, so a nested crate such as kio-macros (at
     # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
     local owned
-    owned=$(jq -r --rawfile list "$list" --arg readers "$readers" '
+    owned=$(jq --binary -r --rawfile list "$list" --arg readers "$readers" '
         (.workspace_root | sub("/?$"; "/")) as $root
         | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml"))}]
         | sort_by(-(.dir | length)) as $crates
@@ -101,8 +101,8 @@ select_packages() {
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
         [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
-        # The gate's Send-depth proof of moq-net's session driver is this script.
-        sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # Both checks run when moq-net is selected.
+        sed -nE 's#^sh/rs/(send-depth|net-tree)\.sh$#moq-net#p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
@@ -111,7 +111,7 @@ select_packages() {
         # and its manifest builds them all; the crate's lint checks and resolves them.
         sed -nE 's#^fuzz/fuzz_targets/([^/]+)/.*#\1#p' "$list"
         if grep -qx 'fuzz/Cargo\.toml' "$list"; then ls fuzz/fuzz_targets; fi
-        jq -r --rawfile list "$list" '
+        jq --binary -r --rawfile list "$list" '
             def resolve: gsub("\\\\"; "/") | reduce split("/")[] as $s ([];
                 if $s == ".." then .[:-1] elif $s == "." then . else . + [$s] end) | join("/");
             ($list | split("\n") | map(select(. != ""))) as $paths
@@ -123,7 +123,7 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    edges=$(jq -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+    edges=$(jq --binary -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency
@@ -158,7 +158,7 @@ select_packages() {
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
     # refuses before compiling anything.
     local pkg_flags
-    pkg_flags=$(jq -r --arg selected "$selected" '
+    pkg_flags=$(jq --binary -r --arg selected "$selected" '
 		($selected | split("\n")) as $want
 		| .packages[]
 		| select(.name as $name | $want | index($name) != null)
@@ -234,7 +234,7 @@ platform_crates() {
 # required features are off without a word. $2 is `tests` for tested targets
 # (`.test`), or `all` for `--all-targets`.
 required_features() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | .packages[]
         | select($all == "ALL" or (.name as $n | $want | index($n) != null))
@@ -256,7 +256,7 @@ required_features() {
 # Features are bare names, which Cargo enables on each selected package that has
 # them, since a qualified `moq-uring/_fuzz` is refused under `--package` on macOS.
 lint_target_args() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | [
             .packages[]
@@ -276,7 +276,7 @@ lint_target_args() {
 # has a library target, else `false`. `cargo clippy --lib` fails on a selection
 # of bin-only crates, such as moq-cli, rather than skipping them.
 has_lib() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | any(
             .packages[];
@@ -342,8 +342,9 @@ case "$action" in
         if [[ "$fail" -eq 0 && "$action" != lint ]] && wants '(moq-video|moq-audio)'; then
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
-        # moq-net without `async`, which every other build unifies back in.
-        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs no-async || fail=1; fi
+        # moq-net without `async`, which every other build unifies back in
+        # (rs/justfile keeps its `cargo doc` half behind CI_STRICT).
+        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
         if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
@@ -352,9 +353,9 @@ case "$action" in
         if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs frame-drop || fail=1
         fi
-        # The session driver's Send proof runs on nightly in its own target dir
+        # The Send checks run on nightly in its own target dir
         # (target/send-depth); keep it sequential so it never overlaps cargo doc.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay)'; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay|moq-hls)'; then
             just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
@@ -373,7 +374,7 @@ case "$action" in
     fix)
         just rs fix "${flags[@]}"
         ;;
-    test)
+    test | sweep)
         # One build for every selection: the whole workspace with the full
         # build's features, narrowed only in which tests run. Cargo names features
         # of selected crates alone, so a selection's dependencies otherwise
@@ -385,7 +386,7 @@ case "$action" in
         build=("${workspace[@]}")
         # moq-gst links GStreamer via pkg-config, which a host outside the dev
         # shell may lack; it adds no feature to any other crate.
-        wants moq-gst || build+=(--exclude moq-gst)
+        if [[ "$action" == sweep ]] || ! wants moq-gst; then build+=(--exclude moq-gst); fi
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
@@ -407,6 +408,16 @@ case "$action" in
             [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
         done
         build+=(--features "${features[*]}")
+        if [[ "$action" == sweep ]]; then
+            sim=$(python3 sh/rs/sweep.py)
+            # Keep both schedules and every reproducer in the log even on failure.
+            status=0
+            for schedule in random pct; do
+                echo "rs: KIO_SIM_SCHEDULE=$schedule KIO_SIM_PROBE=1"
+                KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test "${build[@]}" --no-fail-fast -E "$sim" || status=1
+            done
+            exit "$status"
+        fi
         run=()
         if [[ "$packages" != ALL ]]; then
             filter=
@@ -429,7 +440,7 @@ case "$action" in
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
         if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
             platform=" $(
                 set -e

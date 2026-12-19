@@ -337,7 +337,7 @@ impl Cache {
 		for track in (0..media.tracks).filter(|track| media.is_video(*track)) {
 			let groups = &mut self.groups[track];
 			for group in groups.drain(..keep.evict(groups.len())) {
-				group.evict();
+				self.tracks[track].evict(group.start);
 			}
 		}
 	}
@@ -414,6 +414,7 @@ fn backing(mut input: Receiving) -> Receiving {
 /// Runs the deferred frees the group log has queued, which it frees through epoch-based
 /// reclamation.
 fn reclaim() {
+	#[cfg(feature = "unsafe")]
 	for _ in 0..64 {
 		crossbeam_epoch::pin().flush();
 	}

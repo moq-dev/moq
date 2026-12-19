@@ -18,7 +18,7 @@ See [the epic's decisions](/quest/0.22.x/ll-hls/README.md#plan).
   playlist's lifetime (never changing mid-playlist or across a `Handoff`
   reconfigure that keeps the playlist URI, matching `EXT-X-TARGETDURATION`),
   bounding the part step plus frame-boundary overshoot from the
-  [per-part decode-time cut](/quest/0.22.x/ll-hls/parts.md). Derive the
+  per-part decode-time cut (`moq_mux` `Parts`). Derive the
   frame-duration bound from the catalog's declared frame rate (or sample rate
   for audio), falling back to the first cut part's duration when absent.
   Because constant-rate streams cut uniform non-final parts even at low frame
@@ -28,7 +28,8 @@ See [the epic's decisions](/quest/0.22.x/ll-hls/README.md#plan).
   classic HLS. `EXT-X-SERVER-CONTROL` carries `CAN-BLOCK-RELOAD=YES` and
   `PART-HOLD-BACK` of three part targets, identical across renditions.
   `EXT-X-PART:DURATION,URI,BYTERANGE` lists each part of the segments within
-  three target durations of the live edge, `INDEPENDENT=YES` on a part starting
+  three target durations of the live edge (`BYTERANGE` quoted, as RFC 8216bis
+  types it: AVPlayer rejects a playlist with `BYTERANGE=<len>@<offset>` bare), `INDEPENDENT=YES` on a part starting
   at a keyframe, and the open segment's parts so far (only once the grid has
   placed its group and proven `Open::whole`).
   `EXT-X-PRELOAD-HINT:TYPE=PART,URI,BYTERANGE-START` names the next part's
@@ -60,7 +61,10 @@ See [the epic's decisions](/quest/0.22.x/ll-hls/README.md#plan).
   `moq.pro`'s Worker) that authorizes every request before serving a hit.
 - **Validation.** Play through Safari (AVPlayer) and hls.js with
   `lowLatencyMode`, confirming end-to-end playback with the open-range preload
-  framing settled in `parts.md`, and record startup and glass-to-glass latency
+  framing `doc/bin/hls.md` documents (AVPlayer plays LL-HLS only over HTTP/2 with
+  TLS, else logging `Low Latency: Server must support http2 ECN and SACK` and
+  playing classic HLS, so put a TLS front such as a Cloudflare quick tunnel
+  before a local export), and record startup and glass-to-glass latency
   for classic and LL-HLS in the PR for both a grid-aligned publisher and an
   off-grid-keyframe publisher (documenting the pending-group placement delay on
   off-grid streams). Run Apple's `mediastreamvalidator` on a live playlist. Add
@@ -81,4 +85,4 @@ Public API: none beyond query handling in the server. Wire: none.
 
 ## Required
 
-- [Cut HLS segments into byte-range parts](/quest/0.22.x/ll-hls/parts.md) - parts to list and range-serve
+- [Cross-edge segment URLs](/quest/0.22.0/media-pipeline-rereview-fixes.md) - parts and preload hints share the segment URL, which must name the same bytes on every edge

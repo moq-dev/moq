@@ -926,13 +926,13 @@ pub struct moq_delay {
 	/// How far a non-latest group may fall behind the live edge before it is skipped, in
 	/// microseconds. Zero skips immediately. Enforced by the publisher's cache and by any
 	/// local buffering. It bounds only ranges with no start: a range with a start is history,
-	/// delivered in full and bounded only by the publisher's max age. It bounds lateness, never
-	/// the start.
+	/// delivered in full and bounded only by the publisher's max age. For `MOQ_DECODE_START_OLDEST`, it also sets
+	/// how far back decoding starts, plus any audio warmup.
 	/// Ignored when `max_unlimited` is set.
 	pub max_us: u64,
 	/// No subscriber max: wait on a stalled group as long as the publisher's max age allows.
 	pub max_unlimited: bool,
-	/// Whether `min_us` is stated. When false, a consumer starts its minimum as zero, so a range
+	/// Whether `min_us` is stated. When false, a raw track consumer uses zero, so a range
 	/// with no start joins at the latest group; give a range a time start to reach back.
 	pub min_stated: bool,
 }
@@ -1592,9 +1592,8 @@ fn micros(duration: std::time::Duration) -> u64 {
 /// Zero it (`memset`, or a `{0}` initializer) and set only what you need: a
 /// zeroed struct means the defaults throughout. That is why the knobs whose
 /// default is not zero carry a `has_*` flag rather than being read directly. The
-/// WebSocket fallback is on by default and the reconnect backoff starts at one
-/// second, so a caller who never touched them would otherwise silently turn them
-/// off.
+/// WebSocket fallback is on by default and the reconnect backoff starts at 200 ms.
+/// A zeroed struct without these flags would silently turn both off.
 ///
 /// New settings are appended to the end of this struct, and a zeroed one keeps
 /// the previous behavior, so adding one does not disturb existing callers.
@@ -2917,8 +2916,8 @@ pub extern "C" fn moq_origin_follow_cancel(task: u32) -> i32 {
 	})
 }
 
-/// Request a broadcast from an origin by path, resolving one publisher identity as soon as it
-/// can be served.
+/// Request a broadcast from an origin by path, resolving one publisher identity.
+/// Unless pinned, the request waits for covering sessions' initial announcements.
 ///
 /// Owns discovery of the path and retries route churn while resolving one publisher identity.
 /// It fails as unroutable once discovery has synced without a covering route, including a
@@ -3932,8 +3931,9 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 /// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
 /// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
 /// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
-/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
-/// negative code if the handle is unknown.
+/// the track keeps nothing live: it goes on serving the groups below where the track ended until
+/// the broadcast closes, or that next track request renews it, either ending it with code 0.
+/// Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -3997,8 +3997,9 @@ pub unsafe extern "C" fn moq_publish_requests(
 ///
 /// Without a live handler a fetch that misses the cache fails as not found. While one is
 /// live, `on_group` is invoked with a positive group-request handle for each miss, then
-/// exactly once more with a terminal code: `0` (the track ended, or
-/// [moq_publish_requests_cancel] was called) or a negative error. After the terminal
+/// exactly once more with a terminal code: `0` (the broadcast closed, a reader still on the track
+/// renewed it, or [moq_publish_requests_cancel] was called) or a negative error. A track freed or
+/// finished meanwhile keeps the handler serving the groups below where it ended. After the terminal
 /// (`<= 0`) callback, `user_data` is never touched again. Cached groups never reach the
 /// handler. Answer each request with [moq_group_request_accept] or [moq_group_request_abort].
 /// A request whose group nobody reads any more is withdrawn: answering it then fails as not

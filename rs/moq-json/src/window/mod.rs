@@ -57,6 +57,8 @@ pub mod producer;
 
 #[cfg(test)]
 mod properties;
+#[cfg(test)]
+mod rollover;
 
 pub use consumer::Consumer;
 pub use decoder::{Decoder, Event, Group};
@@ -747,9 +749,9 @@ mod test {
 		);
 	}
 
-	/// A refresh restates the window at the newest timestamp written.
+	/// A timed refresh starts one track tick past the last edit.
 	#[test]
-	fn a_refresh_reuses_the_newest_timestamp() {
+	fn a_refresh_starts_after_the_newest_timestamp() {
 		let waiter = kio::Waiter::noop();
 		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
 		let (mut producer, _track) = producer_on(
@@ -772,7 +774,7 @@ mod test {
 		let Poll::Ready(Ok(Some(header))) = fresh.poll_read_frame(&waiter) else {
 			panic!("expected the restating header");
 		};
-		assert_eq!(header.timestamp, ms(200));
+		assert_eq!(header.timestamp, ms(201));
 	}
 
 	/// A group's timestamps never decrease, so an edit below the newest one is refused.

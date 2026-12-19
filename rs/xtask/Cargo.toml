@@ -1,6 +1,7 @@
 [package]
 name = "xtask"
 description = "Shared MoQ development and test helpers"
+license = "MIT OR Apache-2.0"
 version = "0.0.0"
 edition = "2024"
 rust-version.workspace = true

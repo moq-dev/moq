@@ -73,6 +73,21 @@ pub(in super::super) fn settles(budget: &Budget, coverage: &Coverage, start: u64
 	budget <= stale && (above >= end || reads(above..end))
 }
 
+/// Where `hole` over `run` starts settling a reader judging under `budget` with `coverage`:
+/// the run's start, or else the start of one of the reader's ranges inside it, that piece
+/// judged as a run of its own, since the keys below it lie outside what the reader reads.
+/// `None` when no part of it settles the reader; see [`settles`].
+pub(super) fn settled_from(budget: &Budget, coverage: &Coverage, run: &ops::Range<u64>, hole: &Hole) -> Option<u64> {
+	if settles(budget, coverage, run.start, hole) {
+		return Some(run.start);
+	}
+	let (groups, _) = coverage.as_ref()?;
+	(groups.runs(run.start.saturating_add(1)))
+		.map(|held| *held.start())
+		.take_while(|start| *start < run.end)
+		.find(|start| settles(budget, coverage, *start, hole))
+}
+
 /// The exclusive end a reader of `groups` stops at: its own `cap`, or where its ranges end,
 /// whichever is lower, `None` when it reads on past the live edge.
 pub(super) fn bound(groups: &Cover, cap: Option<u64>) -> Option<u64> {
@@ -131,10 +146,6 @@ impl Drift {
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
 pub(super) struct GroupExpiry {
-	pub(super) state: kio::ConsumerPassive<TrackState>,
-	/// The track's cache account, whose wakes judge a group with nothing above it without
-	/// locking `state`.
-	pub(super) cache: Arc<cache::Track>,
 	pub(super) reading: Reading,
 	pub(super) subscription: kio::Consumer<demand::Prefs>,
 	/// The groups whose landing above supersedes this one.
@@ -155,9 +166,6 @@ pub(super) enum Successors {
 
 /// Keeps one fetched group tied to the publisher's max age.
 pub(super) struct FetchExpiry {
-	pub(super) state: kio::ConsumerPassive<TrackState>,
-	/// See [`GroupExpiry::cache`].
-	pub(super) cache: Arc<cache::Track>,
 	pub(super) reading: Reading,
 	pub(super) key: u64,
 	pub(super) priority: i8,
@@ -166,21 +174,70 @@ pub(super) struct FetchExpiry {
 
 /// The track demand a handed-out group holds for its readers, and the frames they take,
 /// until one of them reads the group's end: from then on the track owes it nothing.
-pub(super) struct Reading(pub(super) Mutex<Option<kio::Consumer<TrackState>>>);
+pub(super) struct Reading {
+	held: Mutex<Option<Active>>,
+	// A replacement may come through a nested front. It needs the demand, but
+	// only the cache that delivered the group can judge it, while that copy lives.
+	source: Option<kio::ConsumerPassive<TrackState>>,
+	cache: Arc<cache::Track>,
+}
 
 impl Reading {
-	pub(super) fn new(track: kio::Consumer<TrackState>) -> Self {
-		Self(Mutex::new(Some(track)))
+	pub(super) fn new(track: kio::Consumer<TrackState>, cache: Arc<cache::Track>) -> Self {
+		Self {
+			source: Some(track.passive()),
+			cache,
+			held: Mutex::new(Some(Backend::Cached(track))),
+		}
 	}
 
 	/// The same hold on the copy a reader moved to, unless the group already ended.
-	pub(super) fn moved(&self, track: &kio::ConsumerPassive<TrackState>) -> Self {
-		let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-		Self(Mutex::new(held.then(|| track.consume())))
+	fn moved(&self, replacement: &super::super::resume::Replacement) -> Self {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+		replacement.copy.with_backend(|track| {
+			let cache = replacement.group.source().clone();
+			let source = match track {
+				Some(Backend::Cached(copy)) => Some(copy.clone()),
+				Some(Backend::Routed(_)) | None => cache.track().map(|copy| copy.passive().consume_passive()),
+			};
+			Self {
+				held: Mutex::new(track.filter(|_| held).map(|track| track.join(None).0)),
+				source,
+				cache,
+			}
+		})
+	}
+
+	/// A group with nothing above it cannot expire. Park before taking the track lock.
+	fn watch_landing(&self, key: u64, waiter: &kio::Waiter) -> Option<&Self> {
+		self.cache.wakes().watch_landing(key, waiter).then_some(self)
+	}
+
+	/// Judge under the publisher's bound, but name a publisher expiry by the reader's
+	/// budget since the group is gone for every wider budget too.
+	fn expired(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		superseded: &Superseded,
+		waiter: &kio::Waiter,
+	) -> Option<Duration> {
+		let judge = |state: &TrackState| {
+			let judged = clamp_max_delay(budget, state.max_age_bound());
+			state
+				.poll_drifted(key, servable, judged, Some(superseded), waiter)
+				.then(|| state.stale_name(budget))
+		};
+		match &self.source {
+			Some(copy) => judge(&copy.read()),
+			// A nested front can hand out finished history after producer upgrades stop.
+			None => self.cache.read_track(judge)?,
+		}
 	}
 
 	pub(super) fn release(&self) {
-		let track = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+		let track = self.held.lock().unwrap_or_else(PoisonError::into_inner).take();
 		// Dropped outside the lock: the last reader leaving wakes the track's watchers.
 		drop(track);
 	}
@@ -200,20 +257,9 @@ pub(super) struct Successor {
 }
 
 impl group::Expiry for FetchExpiry {
-	fn for_track(&self, track: &Consumer) -> Arc<dyn group::Expiry> {
-		// A replacement copy is always one track instance; the fallback is never read.
-		let state = track.with_state(|state| state.cloned());
-		let (state, cache) = match state {
-			Some(state) => {
-				let cache = state.read().cache.clone();
-				(state, cache)
-			}
-			None => (self.state.clone(), self.cache.clone()),
-		};
+	fn for_replacement(&self, replacement: &super::super::resume::Replacement) -> Arc<dyn group::Expiry> {
 		Arc::new(Self {
-			reading: self.reading.moved(&state),
-			state,
-			cache,
+			reading: self.reading.moved(replacement),
 			key: self.key,
 			priority: self.priority,
 			superseded: Superseded::default(),
@@ -232,45 +278,26 @@ impl group::Expiry for FetchExpiry {
 	}
 
 	fn aged(&self, budget: Duration, _: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> bool {
-		if !self.cache.wakes().watch_landing(self.key, waiter) {
+		let Some(copy) = self.reading.watch_landing(self.key, waiter) else {
 			return false;
-		}
-		let state = self.state.read();
-		let budget = clamp_max_delay(budget, state.max_age_bound());
-		state.poll_drifted(self.key, &Servable::ALL, budget, Some(&self.superseded), waiter)
+		};
+		copy.expired(self.key, &Servable::ALL, budget, &self.superseded, waiter)
+			.is_some()
 	}
 
 	fn is_expired(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
-		if !self.cache.wakes().watch_landing(self.key, waiter) {
-			return None;
-		}
+		let copy = self.reading.watch_landing(self.key, waiter)?;
 		let route = recover.and_then(|recover| recover.poll_budget(waiter));
-		let state = self.state.read();
 		let budget = route.map_or(Duration::MAX, |route| route.at(self.key));
-		// Judged under the bound, but named by the budget where the publisher's max age decided:
-		// the group is gone for every budget above it. See `TrackState::stale_name`.
-		let judged = clamp_max_delay(budget, state.max_age_bound());
-		(state.poll_drifted(self.key, &Servable::ALL, judged, Some(&self.superseded), waiter))
-			.then(|| state.stale_name(budget))
+		copy.expired(self.key, &Servable::ALL, budget, &self.superseded, waiter)
 	}
 }
 
 impl group::Expiry for GroupExpiry {
-	fn for_track(&self, track: &Consumer) -> Arc<dyn group::Expiry> {
-		// A replacement copy is always one track instance; the fallback is never read.
-		let state = track.with_state(|state| state.cloned());
-		let (state, cache) = match state {
-			Some(state) => {
-				let cache = state.read().cache.clone();
-				(state, cache)
-			}
-			None => (self.state.clone(), self.cache.clone()),
-		};
+	fn for_replacement(&self, replacement: &super::super::resume::Replacement) -> Arc<dyn group::Expiry> {
 		Arc::new(Self {
-			reading: self.reading.moved(&state),
-			state,
-			cache,
+			reading: self.reading.moved(replacement),
 			subscription: self.subscription.clone(),
 			successors: Successors::Reader(Arc::default()),
 			key: self.key,
@@ -292,9 +319,9 @@ impl group::Expiry for GroupExpiry {
 
 	/// As [`Self::is_expired`], under `budget` rather than the subscription's.
 	fn aged(&self, budget: Duration, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> bool {
-		if !self.cache.wakes().watch_landing(self.key, waiter) {
+		let Some(copy) = self.reading.watch_landing(self.key, waiter) else {
 			return false;
-		}
+		};
 		let servable = match &self.successors {
 			Successors::Cursor(published) => {
 				let mut servable = Servable::ALL;
@@ -306,9 +333,8 @@ impl group::Expiry for GroupExpiry {
 			}
 			Successors::Reader(live) => Servable::within(recover.and_then(|recover| recover.window(waiter)), live),
 		};
-		let state = self.state.read();
-		let budget = clamp_max_delay(budget, state.max_age_bound());
-		state.poll_drifted(self.key, &servable, budget, Some(&self.superseded), waiter)
+		copy.expired(self.key, &servable, budget, &self.superseded, waiter)
+			.is_some()
 	}
 
 	/// A group nothing ever landed above has no successor, so neither clock can convict it:
@@ -318,9 +344,7 @@ impl group::Expiry for GroupExpiry {
 	/// without this poll, since every update mirrors them at once.
 	fn is_expired(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
-		if !self.cache.wakes().watch_landing(self.key, waiter) {
-			return None;
-		}
+		let copy = self.reading.watch_landing(self.key, waiter)?;
 		let mut budget = recover.and_then(|recover| recover.poll_budget(waiter));
 		let mut servable = Servable::ALL;
 		match &self.successors {
@@ -346,11 +370,6 @@ impl group::Expiry for GroupExpiry {
 			Budget::uniform(widest)
 		});
 
-		let state = self.state.read();
-		// Named as `FetchExpiry` names it.
-		let budget = budget.at(self.key);
-		let judged = clamp_max_delay(budget, state.max_age_bound());
-		(state.poll_drifted(self.key, &servable, judged, Some(&self.superseded), waiter))
-			.then(|| state.stale_name(budget))
+		copy.expired(self.key, &servable, budget.at(self.key), &self.superseded, waiter)
 	}
 }

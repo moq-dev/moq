@@ -43,12 +43,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import tslib
+from tslib import PCR_WRAP, adaptation, pcr, pid, section
+
 PACKET = 188
 # Matching packets a position needs before it is claimed.
 RUN = 16
 PCR_HZ = 27_000_000
-# A PCR's range in 27 MHz ticks: a 33-bit 90 kHz base times 300.
-PCR_WRAP = 2**33 * 300
 # The stream types the importer groups on: video as `psi::is_video_stream_type` lists it, less
 # the temporal subsets (0x25, 0x34) that `passthrough.rs` leaves out.
 VIDEO_STREAM_TYPES = (
@@ -82,10 +83,6 @@ def packets(data: bytes) -> list[bytes]:
     if len(data) % PACKET:
         raise Mismatch(f"{len(data)} bytes is not whole {PACKET}-byte packets")
     return [data[i : i + PACKET] for i in range(0, len(data), PACKET)]
-
-
-def pid(pkt: bytes) -> int:
-    return (pkt[1] & 0x1F) << 8 | pkt[2]
 
 
 def place(source: list[bytes], capture: list[bytes]) -> Placement:
@@ -124,31 +121,6 @@ def place(source: list[bytes], capture: list[bytes]) -> Placement:
     placement.tail = len(source) - j
     placement.missing_pids.update(pid(p) for p in source[j:])
     return placement
-
-
-def adaptation(pkt: bytes) -> bytes:
-    """The packet's adaptation field after its length byte, empty when it has none."""
-    if not pkt[3] & 0x20 or not pkt[4]:
-        return b""
-    return pkt[5 : 5 + pkt[4]]
-
-
-def pcr(pkt: bytes) -> int | None:
-    """The packet's PCR in 27 MHz ticks, or None."""
-    field = adaptation(pkt)
-    if len(field) < 7 or not field[0] & 0x10:
-        return None
-    base = int.from_bytes(field[1:5], "big") << 1 | field[5] >> 7
-    return base * 300 + ((field[5] & 1) << 8 | field[6])
-
-
-def section(pkt: bytes) -> bytes | None:
-    """The PSI section a packet starts, from its table_id on, or None."""
-    if not pkt[1] & 0x40 or not pkt[3] & 0x10:
-        return None
-    start = 4 + (1 + pkt[4] if pkt[3] & 0x20 else 0)
-    body = pkt[start:]
-    return body[1 + body[0] :] if body else None
 
 
 def sections(source: list[bytes]):
@@ -203,20 +175,13 @@ def layout(source: list[bytes]) -> Layout:
     pmt_pid = None
     for p, sec in sections(source):
         if pmt_pid is None and p == 0 and sec[0] == 0x00:
-            end = 3 + ((sec[1] & 0x0F) << 8 | sec[2]) - 4
-            programs = [(sec[i + 2] & 0x1F) << 8 | sec[i + 3] for i in range(8, end, 4) if sec[i] << 8 | sec[i + 1]]
+            programs = list(tslib.pat(sec).values())
             if len(programs) != 1:
                 raise Mismatch(f"the PAT lists {len(programs)} programs; --restart grades one")
             pmt_pid = programs[0]
         elif pmt_pid is not None and p == pmt_pid and sec[0] == 0x02:
-            end = 3 + ((sec[1] & 0x0F) << 8 | sec[2]) - 4
-            pcr_pid = (sec[8] & 0x1F) << 8 | sec[9]
-            i = 12 + ((sec[10] & 0x0F) << 8 | sec[11])
-            video = []
-            while i + 5 <= end:
-                if sec[i] in VIDEO_STREAM_TYPES:
-                    video.append((sec[i + 1] & 0x1F) << 8 | sec[i + 2])
-                i += 5 + ((sec[i + 3] & 0x0F) << 8 | sec[i + 4])
+            pcr_pid, entries = tslib.pmt(sec)
+            video = [route for kind, route, _ in entries if kind in VIDEO_STREAM_TYPES]
             if len(video) > 1:
                 raise Mismatch("the PMT lists several video streams; --restart grades one")
             return Layout(pmt_pid, pcr_pid, video[0] if video else pcr_pid)

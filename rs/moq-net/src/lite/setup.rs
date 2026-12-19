@@ -19,6 +19,8 @@ const PARAM_HOP: u64 = 0x5;
 const PARAM_IMPLEMENTATION: u64 = 0x6;
 /// Setup Parameter id for the client's connection credential (client-only, lite-07+).
 const PARAM_TOKEN: u64 = 0x7;
+/// An empty offer to report loss and recovery of a Tracks Stream's sync.
+const PARAM_TRACK_RESYNC: u64 = 0x8;
 /// Setup Parameter id offering the `ietf` extension (draft-lcurley-moq-ietf): "IETF" in ASCII.
 const PARAM_IETF: u64 = 0x4945_5446;
 
@@ -210,6 +212,8 @@ pub struct Setup {
 	/// Whether this endpoint offers the `ietf` extension (lite-07+). Negotiated only when
 	/// both endpoints offer it.
 	pub ietf: bool,
+	/// Whether this endpoint offers track resync (lite-07+).
+	pub track_resync: bool,
 	/// The sender's implementation, as space-separated `name/version` product tokens
 	/// (`moq-net-rs/0.3.10`). Opaque; `None` omits the parameter.
 	pub implementation: Option<String>,
@@ -230,6 +234,7 @@ impl std::fmt::Debug for Setup {
 			.field("node", &self.node)
 			.field("token", &self.token)
 			.field("ietf", &self.ietf)
+			.field("track_resync", &self.track_resync)
 			.field("implementation", &self.implementation)
 			.finish()
 	}
@@ -274,13 +279,12 @@ impl<'a> Message<'a> for Setup {
 			if !version.has_routes() {
 				return Err(EncodeError::Version);
 			}
-			if node.relay == 0 || node.marked {
+			if node.marked {
 				return Err(EncodeError::InvalidState);
 			}
 			let mut value = Vec::new();
 			let mut body = Encoder::new(&mut value, version.into());
-			body.varint(node.relay)?;
-			body.bool(false);
+			super::announce::encode_node(&mut body, node)?;
 			params.set_bytes(PARAM_HOP, value);
 		}
 		if let Some(implementation) = &self.implementation {
@@ -296,6 +300,12 @@ impl<'a> Message<'a> for Setup {
 			}
 			params.set_bytes(PARAM_TOKEN, token.value.clone());
 		}
+		if self.track_resync {
+			if !version.has_tracks() {
+				return Err(EncodeError::Version);
+			}
+			params.set_bytes(PARAM_TRACK_RESYNC, Vec::new());
+		}
 		if self.ietf {
 			// The framing it changes is unpublished, so a published version cannot offer it.
 			if !version.has_ietf() {
@@ -306,6 +316,51 @@ impl<'a> Message<'a> for Setup {
 
 		params.encode(w, version)
 	}
+}
+
+/// RFC 3986 pchar, '/', and '?' (the first '?' begins the query, which permits more).
+fn target_byte(bytes: &[u8], i: usize) -> bool {
+	let byte = bytes[i];
+	byte.is_ascii_alphanumeric()
+		|| b"-._~!$&'()*+,;=:@/?".contains(&byte)
+		|| (byte == b'%'
+			&& bytes
+				.get(i + 1..i + 3)
+				.is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)))
+}
+
+/// URL parsing leaves some delimiters raw, and a Unix target is form-decoded.
+/// Preserve existing percent escapes while quoting bytes outside the request-target grammar.
+#[cfg(feature = "async")]
+pub(crate) fn encode_target(target: String) -> String {
+	use std::fmt::Write as _;
+	let bytes = target.as_bytes();
+	let Some(first) = (0..bytes.len()).find(|&i| !target_byte(bytes, i)) else {
+		return target;
+	};
+	let mut out = target[..first].to_owned();
+	for i in first..bytes.len() {
+		if target_byte(bytes, i) {
+			out.push(char::from(bytes[i]));
+		} else {
+			write!(out, "%{:02X}", bytes[i]).unwrap();
+		}
+	}
+	out
+}
+
+/// RFC 3986 path-abempty [ "?" query ].
+fn request_target(bytes: &[u8]) -> Result<String, DecodeError> {
+	let target = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidValue)?;
+	// TEMPORARY MIGRATION: until the next relay bump, accept released Unix clients'
+	// relative ?path=room targets (path-noscheme excludes ':' in the first segment).
+	if target.split(['/', '?']).next().is_some_and(|first| first.contains(':')) {
+		return Err(DecodeError::InvalidValue);
+	}
+	if !(0..bytes.len()).all(|i| target_byte(bytes, i)) {
+		return Err(DecodeError::InvalidValue);
+	}
+	Ok(target.to_owned())
 }
 
 /// Raw presence is needed even when an unknown Role decodes as bidirectional.
@@ -329,14 +384,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 			.get_varint(PARAM_PROBE, version)?
 			.map(ProbeLevel::from_code)
 			.unwrap_or_default();
-		let path = match params.get_bytes(PARAM_PATH) {
-			Some(bytes) => Some(
-				std::str::from_utf8(bytes)
-					.map_err(|_| DecodeError::InvalidValue)?
-					.to_string(),
-			),
-			None => None,
-		};
+		let path = params.get_bytes(PARAM_PATH).map(request_target).transpose()?;
 		let role_code = params.get_varint(PARAM_ROLE, version)?;
 		let role = role_code.and_then(Role::from_code);
 		let cost = params.get_varint(PARAM_COST, version)?;
@@ -351,13 +399,11 @@ impl<'a> Message<'a> for ReceivedSetup {
 				None => (None, None),
 				Some(value) => {
 					let mut body = Decoder::new(value, version.into());
-					let relay = body.varint()?;
-					// A session's node is never a marked identity, which holds none.
-					let marked = body.bool()?;
-					if relay == 0 || marked || !body.is_empty() {
+					let node = super::announce::decode_session_node(&mut body)?;
+					if !body.is_empty() {
 						return Err(DecodeError::InvalidValue);
 					}
-					(None, Some(crate::route::NodeName::new(relay)))
+					(None, Some(node))
 				}
 			},
 			false => {
@@ -379,6 +425,11 @@ impl<'a> Message<'a> for ReceivedSetup {
 			}),
 			_ => None,
 		};
+		let track_resync = match params.get_bytes(PARAM_TRACK_RESYNC) {
+			Some([]) if version.has_tracks() => true,
+			Some(_) if version.has_tracks() => return Err(DecodeError::InvalidValue),
+			_ => false,
+		};
 		let ietf = match params.get_bytes(PARAM_IETF) {
 			Some(value) if version.has_ietf() => match value.is_empty() {
 				true => true,
@@ -398,6 +449,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 				node,
 				token,
 				ietf,
+				track_resync,
 				implementation,
 			},
 		})
@@ -421,6 +473,7 @@ struct PeerSetupState {
 	address: crate::transport::Address,
 	/// Whether our own SETUP offers the `ietf` extension.
 	ietf: bool,
+	track_resync: bool,
 	peer: Peer,
 	/// Where the peer's advertised implementation is published for the session handle.
 	implementation: crate::setup::PeerImplementation,
@@ -471,6 +524,7 @@ impl PeerSetup {
 			client,
 			address,
 			ietf: false,
+			track_resync: false,
 			peer: Peer::Waiting,
 			implementation: Default::default(),
 			accept: None,
@@ -515,6 +569,20 @@ impl PeerSetup {
 			link.accepted();
 		}
 		Ok(())
+	}
+
+	/// Note our track resync offer before either endpoint opens a listing.
+	pub fn offer_track_resync(self, offered: bool) -> Self {
+		self.0.lock().track_resync = offered;
+		self
+	}
+
+	/// Both endpoints must offer track resync before a listing can lose sync.
+	pub fn poll_track_resync(&self, waiter: &kio::Waiter) -> std::task::Poll<bool> {
+		if !self.0.read().track_resync {
+			return std::task::Poll::Ready(false);
+		}
+		self.poll_get(waiter, |setup| setup.track_resync)
 	}
 
 	/// Note whether our own SETUP offers the `ietf` extension, before any stream depends on it.

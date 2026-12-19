@@ -8,8 +8,9 @@
 //! Publishers push to an edge of one region, and readers sit on an edge of the other.
 //!
 //! A local mesh of two LAN relays, each with its own CDN uplink, covers partitions,
-//! overlapping claims, restarts, and a grant union crossing a scoped boundary. Last, a
-//! client listing one prefix of a relay holds routes only to the origins meeting it.
+//! overlapping claims, restarts, and a grant union crossing a scoped boundary. A client
+//! listing one prefix of a relay holds routes only to the origins meeting it. Last, a
+//! confined reader is refused a superseded epoch whose tier a newer one blocks.
 
 use crate::WithMax as _;
 use crate::path_routes::{DEBOUNCE, HOLD, land, lite07, quiesce};
@@ -1061,4 +1062,155 @@ async fn an_origin_leaving_the_interest_ends_its_route_by_its_floor() {
 			"scoped {scoped}: the route outlived the interest"
 		);
 	}
+}
+
+/// Claim `prefix` on `relay` through a handle granted only `granted`, under `identity` at
+/// `epoch`, answering each request with a `video` track. Yields each path requested.
+fn serve_claim(
+	relay: &origin::Producer,
+	granted: &str,
+	prefix: &str,
+	identity: &Identity,
+	epoch: u64,
+) -> (origin::Claim, mpsc::UnboundedReceiver<String>) {
+	let prefixes: Prefixes = [Prefix::try_from(granted).unwrap()].into_iter().collect();
+	let options = origin::RouteOptions::default().with_identity(identity.clone(), epoch);
+	let claim = relay.scope("", &prefixes).unwrap().claim(prefix, options).unwrap();
+	let handler = claim.clone();
+	let identity = identity.clone();
+	let (tx, rx) = mpsc::unbounded();
+	kio::clock::sim::spawn(async move {
+		let mut routes = Vec::new();
+		while let Some(request) = handler.requested().await {
+			_ = tx.unbounded_send(request.path().to_string());
+			let options = origin::RouteOptions::hidden().with_identity(identity.clone(), epoch);
+			let route = request.route(options).unwrap();
+			let track = route.broadcast().create_track("video", timed()).unwrap();
+			route.announce().unwrap();
+			routes.push((route, track));
+		}
+	});
+	(claim, rx)
+}
+
+/// Accept every token `requests` carries with a grant of `publish`.
+fn accept(mut requests: auth::Requests, publish: &'static [&'static str]) {
+	kio::clock::sim::spawn(async move {
+		let mut held = Vec::new();
+		while let Some(request) = requests.next().await {
+			held.push(request.accept(grant(publish, None)));
+		}
+	});
+}
+
+/// `C1` serves epoch 1 of a claim of `src`, granted only `src/a`, so it files the claim
+/// there. Epoch 2 reaches relay `Y` from a confined publisher, and `X` adopts it across a
+/// scoped grant from `Y`. The publisher drops: `Y` shows epoch 2 unavailable for the
+/// debounce, and `X` restates its copy unavailable. `C1` peers with `X` meanwhile, so its
+/// router holds epoch 2 only unavailable, which blocks the tier of `src/a/b`, while its
+/// origin, never handed a way to epoch 2, holds only epoch 1. A confined reader `D` of `C1`,
+/// told nothing of a run it first saw unavailable, asks for `src/a/b` pinning the identity
+/// and naming no node: `C1` refuses it rather than serve the superseded epoch. Once the
+/// debounce lets epoch 2 go, a request resolves epoch 1 again.
+#[kio::test]
+async fn a_blocked_tier_refuses_a_reader_naming_no_node() {
+	let [c1, x, y, d] = [30, 40, 41, 32].map(produce_origin);
+	let identity = Identity::random();
+	let (_older, mut asked) = serve_claim(&c1, "src/a", "src", &identity, 1);
+	let publisher = produce_origin(2);
+	let _newer = serve_claim(&publisher, "", "src", &identity, 2);
+	let (pushed, requests) = tokened_uplink(&publisher, &y).await;
+	pushed.server.auth().authorize(&grant(&["src"], None));
+	accept(requests, &["src"]);
+	let (adopted, requests) = tokened_uplink(&x, &y).await;
+	adopted.server.auth().authorize(&grant(&[], None));
+	accept(requests, &[]);
+	// Readers on both relays keep the claim asked for.
+	let _listings = [Listing::new(&y, "src").await, Listing::new(&x, "src").await];
+	quiesce().await;
+	let mut watch = Watch::new(&x, "src").await;
+	let shown = watch.seen();
+	assert!(
+		matches!(
+			shown.as_slice(),
+			[Seen {
+				kind: Kind::Start,
+				available: true,
+				..
+			}]
+		),
+		"{shown:?}"
+	);
+
+	cut(&pushed);
+	land().await;
+	let mut links = Links::default();
+	links.join(&c1, origin::Link::Peer, &x, 1, 0).await;
+	let (reader, requests) = tokened_uplink(&d, &c1).await;
+	reader.server.auth().authorize(&grant(&[], None));
+	accept(requests, &[]);
+	land().await;
+	let shown = watch.seen();
+	assert!(
+		matches!(
+			shown.as_slice(),
+			[Seen {
+				kind: Kind::Update,
+				available: false,
+				..
+			}]
+		),
+		"epoch 2 is held unavailable: {shown:?}"
+	);
+
+	let broadcast = (d.consume().request("src/a/b", identity.clone()).await).unwrap();
+	let track = broadcast.track("video").unwrap();
+	let subscribing = kio::clock::sim::spawn(async move { track.subscribe(None).await.map(drop) });
+	land().await;
+	assert!(watch.seen().is_empty(), "still within the debounce");
+	assert!(asked.try_recv().is_err(), "the superseded epoch served a blocked tier");
+	drop(subscribing);
+
+	quiesce().await;
+	let broadcast = (d.consume().request("src/a/c", identity.clone()).await).unwrap();
+	let subscribed = kio::clock::timeout(
+		Duration::from_secs(5),
+		broadcast.track("video").unwrap().subscribe(None),
+	);
+	subscribed
+		.await
+		.expect("hung")
+		.expect("epoch 1 serves once epoch 2 is gone");
+	assert_eq!(asked.try_recv().ok().as_deref(), Some("src/a/c"));
+	drop((links, reader, adopted));
+}
+
+/// C1 learns epoch 2 over an upstream link. Its other upstream D sees only the
+/// older local claim and asks without naming a node. C1 must not serve epoch 1.
+#[kio::test]
+async fn an_epoch_hidden_from_the_asker_blocks_a_request_naming_no_node() {
+	let [c1, x, d] = [30, 40, 32].map(produce_origin);
+	let identity = Identity::random();
+	let (_older, mut asked) = serve_claim(&c1, "src/a", "src", &identity, 1);
+	let (_newer, mut fresh) = serve_claim(&x, "", "src", &identity, 2);
+	let (reader, requests) = tokened_uplink(&c1, &d).await;
+	reader.server.auth().authorize(&grant(&["src"], None));
+	accept(requests, &["src"]);
+	let mut listing = Listing::new(&d, "").await;
+	assert_eq!(listing.seen(), [("src/a".into(), Kind::Start)]);
+	let _uplink = join(&c1, origin::Link::Upstream, &x, 1, 0).await;
+	quiesce().await;
+
+	let local = c1.consume().request("src/a/local", identity.clone()).await.unwrap();
+	local.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(fresh.try_recv().ok().as_deref(), Some("src/a/local"));
+
+	assert!(listing.seen().is_empty());
+	let broadcast = d.consume().request("src/a/b", identity).await.unwrap();
+	let track = broadcast.track("video").unwrap();
+	let subscribing = kio::clock::sim::spawn(async move { track.subscribe(None).await.map(drop) });
+	quiesce().await;
+	assert!(asked.try_recv().is_err(), "the superseded epoch served the asker");
+	assert!(fresh.try_recv().is_err(), "C1 forwarded between upstreams");
+	drop(subscribing);
 }

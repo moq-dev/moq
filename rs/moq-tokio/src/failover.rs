@@ -191,6 +191,7 @@ fn collapse<E: Aggregate>(mut failures: Vec<Attempt<E>>) -> E {
 
 #[cfg(test)]
 mod tests {
+	mod invariants;
 	use super::*;
 	use crate::connect::DEFAULT_RACE;
 	use std::sync::Arc;

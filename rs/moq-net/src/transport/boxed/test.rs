@@ -19,25 +19,26 @@ fn paused_streams_hold_at_most_half_the_connection_window() {
 			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
 	);
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
-	assert!(streams[0].pause());
-	assert!(streams[0].pause(), "a paused stream reserves once");
-	assert!(streams[1].pause());
-	assert!(!streams[2].pause(), "a third would hold 60 of 100");
+	assert!(streams[0].pause(false));
+	assert!(streams[0].pause(false), "a paused stream reserves once");
+	assert!(streams[1].pause(false));
+	assert!(!streams[2].pause(false), "a third would hold 60 of 100");
 
 	streams[0].resume();
-	assert!(streams[2].pause(), "a resumed stream returned its share");
+	assert!(streams[2].pause(false), "a resumed stream returned its share");
 	drop(streams.remove(1));
-	assert!(accept(&session).pause(), "so did a dropped one");
+	assert!(accept(&session).pause(false), "so did a dropped one");
 
 	// Without a connection window nothing is shared, so every stream may pause.
 	let session =
 		Session::new(SinkSession::accepted_bi(gate.consume()).with_receive_window(ReceiveWindow::new(None, u64::MAX)));
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
-	assert!(streams.iter_mut().all(|stream| stream.pause()));
+	assert!(streams.iter_mut().all(|stream| stream.pause(false)));
 }
 
 /// A stream that records each window it is set to, and holds that much credit once set.
 struct Shaping {
+	granted: Arc<AtomicU64>,
 	windows: Arc<Mutex<Vec<u64>>>,
 }
 
@@ -55,7 +56,7 @@ impl poll::RecvStream for Shaping {
 
 	fn set_window(&mut self, window: u64) -> Option<u64> {
 		self.windows.lock().unwrap().push(window);
-		Some(window)
+		Some(window.max(self.granted.load(Ordering::Relaxed)))
 	}
 }
 
@@ -75,6 +76,7 @@ fn shaping_session() -> Session {
 fn shaping(session: &Session) -> (RecvStream, Arc<Mutex<Vec<u64>>>) {
 	let windows = Arc::new(Mutex::new(Vec::new()));
 	let stream = Shaping {
+		granted: Arc::default(),
 		windows: windows.clone(),
 	};
 	(RecvStream::budgeted(stream, session.budget()), windows)
@@ -108,12 +110,61 @@ fn a_shaped_stream_pauses_at_the_credit_it_holds() {
 	);
 
 	// Each pauses at its allowance: the first a half of the cap, the second a sixth.
-	assert!(first.pause());
-	assert!(stream.pause());
+	assert!(first.pause(false));
+	assert!(stream.pause(false));
 	assert_eq!(*first_windows.lock().unwrap(), [CAP / 2]);
 	assert_eq!(windows.lock().unwrap().last(), Some(&allowance));
 	first.resume();
 	stream.resume();
+}
+
+/// A larger next frame can close an ordinary gate before the initial grant drains.
+/// Once nobody is owed the group, a new reader must not reserve that much again.
+#[test]
+fn a_reopened_gate_cannot_spend_another_slots_allowance() {
+	let session = shaping_session();
+	let granted = Arc::new(AtomicU64::new(STREAM));
+	let stream = Shaping {
+		granted: granted.clone(),
+		windows: Arc::default(),
+	};
+	let stream = RecvStream::budgeted(stream, session.budget());
+	let mut reader = crate::coding::Reader::new(stream, crate::lite::Version::Lite05);
+	let mut writer = crate::group::Info { start: 0 }.produce();
+	let idle = writer.consume();
+	writer
+		.write_frame(crate::frame::Frame::new(
+			crate::Timestamp::ZERO,
+			Bytes::from_static(b"x"),
+		))
+		.unwrap();
+	let group = crate::recv::Group::new(writer);
+	let header = crate::frame::Header::from(crate::frame::Info {
+		size: 2 * STREAM,
+		timestamp: crate::Timestamp::ZERO,
+	});
+	let waiter = &kio::Waiter::noop();
+	assert!(
+		reader.poll_admit(waiter, &group, &header).is_pending(),
+		"protect the idle reader"
+	);
+	drop(idle);
+	assert!(matches!(
+		reader.poll_admit(waiter, &group, &header),
+		Poll::Ready(Ok(()))
+	));
+	let _new = group.consume();
+	assert!(matches!(
+		reader.poll_admit(waiter, &group, &header),
+		Poll::Ready(Ok(()))
+	));
+	let (mut later, _) = shaping(&session);
+	assert!(later.pause(false), "the next slot still fits");
+	granted.store(0, Ordering::Relaxed);
+	assert!(
+		reader.poll_admit(waiter, &group, &header).is_pending(),
+		"the grant drained"
+	);
 }
 
 /// However many streams pause at once, and however they arrive, every one fits: the
@@ -124,7 +175,7 @@ fn any_number_of_shaped_streams_pause() {
 	let session = shaping_session();
 	let mut streams: Vec<_> = (0..1000).map(|_| shaping(&session)).collect();
 	for (stream, _) in &mut streams {
-		assert!(stream.pause(), "every stream fits");
+		assert!(stream.pause(false), "every stream fits");
 	}
 	let held = streams.iter().map(|(_, w)| *w.lock().unwrap().last().unwrap());
 	assert!(held.sum::<u64>() <= CAP, "within the cap");
@@ -133,7 +184,7 @@ fn any_number_of_shaped_streams_pause() {
 	let (_, windows) = streams.remove(2);
 	let allowance = *windows.lock().unwrap().last().unwrap();
 	let (mut stream, windows) = shaping(&session);
-	assert!(stream.pause());
+	assert!(stream.pause(false));
 	assert_eq!(*windows.lock().unwrap(), [allowance]);
 }
 
@@ -310,7 +361,7 @@ fn a_held_stream_resets_after_what_it_held() {
 			Poll::Ready(Ok(6))
 		));
 		match preempt {
-			true => session.open_streams()[0].1.preempt(),
+			true => assert!(session.open_streams()[0].1.preempt()),
 			false => poll::SendStream::reset(&mut stream, 2),
 		}
 		assert!(!stream.held_acked());
@@ -413,7 +464,7 @@ fn a_stream_paces_at_the_window_widened_after_it_arrived() {
 fn an_unbounded_stream_never_pauses() {
 	let gate = kio::Producer::new(true);
 	let session = Session::new(SinkSession::accepted_bi(gate.consume()));
-	assert!(!accept(&session).pause());
+	assert!(!accept(&session).pause(false));
 
 	let session = Session::new(
 		SinkSession::accepted_bi(gate.consume())
@@ -421,5 +472,77 @@ fn an_unbounded_stream_never_pauses() {
 	);
 	let mut stream = accept(&session);
 	drop(session);
-	assert!(!stream.pause());
+	assert!(!stream.pause(false));
+}
+
+#[test]
+fn final_write_leaves_the_preemption_list_only_when_drained() {
+	use bytes::Buf;
+	let waiter = kio::Waiter::noop();
+	for interrupt in [true, false] {
+		let session = Session::new(SinkSession::default());
+		let mut send = open_group(&session, ungrouped(1));
+		let listed = session.open_streams().pop().unwrap().1;
+		let mut data = (&b"abc"[..]).chain(&b"def"[..]);
+		assert!(matches!(
+			poll::SendStream::poll_write_buf_fin(&mut send, &waiter, &mut data),
+			Poll::Ready(Ok(3))
+		));
+		assert_eq!(ranks(&session).len(), 1);
+		if interrupt {
+			assert!(listed.preempt());
+			assert!(send.preempted());
+		} else {
+			assert!(matches!(
+				poll::SendStream::poll_write_buf_fin(&mut send, &waiter, &mut data),
+				Poll::Ready(Ok(3))
+			));
+			assert!(ranks(&session).is_empty());
+			assert!(!listed.preempt(), "a stale scheduler snapshot cannot reset FIN");
+			assert!(!send.preempted());
+		}
+	}
+}
+
+#[test]
+fn lease_model_budget() {
+	use crate::model::pace::budget;
+	let session = shaping_session();
+	for connection in [2u8, 4, 8] {
+		for paused in 0..=connection / 2 {
+			for charge in 0..=connection {
+				session.inner.paused.store(paused.into(), Ordering::Release);
+				let fits = budget::fits(connection, paused, charge);
+				assert_eq!(session.inner.reserve(charge.into(), connection.into()), fits);
+				let expected = if fits { paused + charge } else { paused };
+				assert_eq!(session.inner.paused.load(Ordering::Acquire), u64::from(expected));
+			}
+		}
+		for stream in 1..=3u8 {
+			let pacing = Pacing::new(Some(ReceiveWindow::new(
+				std::num::NonZeroU64::new(connection.into()),
+				stream.into(),
+			)));
+			for slot in 0..3u8 {
+				let allowance = budget::allowance(connection, stream, slot);
+				assert_eq!(pacing.allowance(slot.into()), u64::from(allowance));
+				for current in 0..=stream {
+					let shaper = Shaper {
+						active: true,
+						stream: stream.into(),
+						allowance: allowance.into(),
+						current: current.into(),
+					};
+					for room in (0..=4u8).map(Some).chain([None]) {
+						for rest in 0..=3u8 {
+							assert_eq!(
+								shaper.window(room.map(u64::from), rest.into()),
+								budget::window(stream, current, allowance, room, rest).map(u64::from),
+							);
+						}
+					}
+				}
+			}
+		}
+	}
 }

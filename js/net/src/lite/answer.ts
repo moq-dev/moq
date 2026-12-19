@@ -12,9 +12,10 @@
 // the next edit.
 
 import { type GetPromise, type Getter, race } from "@moq/signals";
+import { affected, PathIndex, RouteCursor } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
+import { Cursor, changes, members } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
-import type * as Identity from "../identity.ts";
 import { coveringPrefixes, hiddenBelow, overlapping, presented, within } from "../internal.ts";
 import * as Path from "../path.ts";
 import { type Advertised, type Advertisements, type OriginConsumer, sameIdentity } from "../wire.ts";
@@ -65,6 +66,14 @@ export class Answer {
 	/** The claims the peer holds, by their path from the session's root. */
 	#live = new Map<Path.Valid, Sent>();
 	#nextAnnounce = 0n;
+	#grant = new Cursor();
+	#matching = overlapping(new Map<Path.Valid, Prefix>());
+	#cursor = new RouteCursor();
+	#claims = new PathIndex();
+	#regions = new PathIndex();
+	// Live names belonging to each disjoint read, so losing one never scans its siblings.
+	#byRead = new Map<Path.Valid, { prefix: Prefix; paths: Set<Path.Valid> }>();
+	#full = true;
 	/** The session is leaving: nothing more is sent. */
 	#withdrawn = false;
 	#closed = false;
@@ -104,6 +113,12 @@ export class Answer {
 			remove = [...this.#parts.remove, ...remove];
 			add = [...this.#parts.add, ...add];
 			this.#parts = undefined;
+		}
+		// An empty edit orders the peer's OK after a regrant. It touches no requests.
+		if (!more && !remove.length && !add.length) {
+			this.#request = { remove, add: [] };
+			this.#notify?.();
+			return this.#running;
 		}
 		const left = new Map(this.#prefixes);
 		// Parts that could never make a valid edit fail before more of them pile up: their Adds
@@ -153,7 +168,7 @@ export class Answer {
 	async #run(): Promise<void> {
 		const { advertised, grant, closing, ready } = this.#publish;
 		// Woken by the origin's claims or our grant.
-		const stops = [advertised, grant].map((source) => source?.subscribe(() => this.#poke()));
+		const stops = [advertised.subscribe(() => this.#poke()), changes(grant)?.subscribe(() => this.#poke())];
 		try {
 			const settled = ready.then(() => "ready" as const);
 			if ((await race([settled, closing])) !== "ready") return;
@@ -189,7 +204,12 @@ export class Answer {
 	// what the added ones cover, and close each added prefix's initial set.
 	async #edit(request: { remove: bigint[]; add: [bigint, Prefix][] }) {
 		// A grant change the peer may have seen before this edit is answered before it.
-		if (this.#dirty) await this.#sync();
+		await this.#sync();
+		if (!request.remove.length && !request.add.length) {
+			this.#request = undefined;
+			await this.#publish.stream.send({ status: "ok" });
+			return;
+		}
 		const removed: Path.Valid[] = [];
 		for (const id of request.remove) {
 			const prefix = this.#prefixes.get(id);
@@ -201,6 +221,8 @@ export class Answer {
 			if (removed.some((prefix) => Path.hasPrefix(prefix, path))) this.#live.delete(path);
 		}
 		for (const [id, prefix] of request.add) this.#prefixes.set(id, prefix);
+		this.#matching = overlapping(new Map(Array.from(this.#prefixes.values(), (prefix) => [prefix.path, prefix])));
+		this.#full = true;
 
 		// Held until now, so an edit sent before this answer is refused rather than checked
 		// against stale prefixes. Let go before the answer is written: the peer may send its
@@ -223,8 +245,28 @@ export class Answer {
 	#changes(): AnnounceBroadcast[] {
 		const { advertised, origin } = this.#publish;
 		const table = origin ? advertised.peek() : undefined;
-		const grant = this.#publish.grant?.peek();
-		const granted = grant && regions(grant.publish);
+		const { gone, came } = this.#grant.read(this.#publish.grant, "publish");
+		const grant = members(this.#publish.grant, "publish");
+		const changed = this.#cursor.read(table);
+		const full = this.#full || !changed;
+		this.#full = false;
+		if (!changed) {
+			this.#claims = new PathIndex();
+			for (const path of table?.keys() ?? []) this.#claims.set(path, true);
+		} else {
+			for (const path of changed) this.#claims.set(path, !!table?.has(path));
+		}
+		const previous = new Set<Path.Valid>();
+		if (full) {
+			this.#regions = new PathIndex();
+			this.#byRead.clear();
+		} else {
+			for (const read of this.#reads(gone).keys()) {
+				for (const path of this.#byRead.get(read)?.paths ?? []) previous.add(path);
+				this.#byRead.delete(read);
+				this.#regions.set(read, false);
+			}
+		}
 		// The claims the peer is shown, by their path from the session's root: the table under each
 		// prefix, less the hidden ones it did not ask for and whatever our grant does not let us publish.
 		const latest = new Map<Path.Valid, Advertised>();
@@ -234,50 +276,58 @@ export class Answer {
 		const shows = (_: Advertised, path: Path.Valid) => {
 			const served = within(path, [origin?.allowed]);
 			if (!grant) return served === undefined || served.size > 0;
-			if (served === undefined) return grant.publish.overlaps(path);
-			return served.toArray().some((prefix) => grant.publish.overlaps(prefix.text));
+			if (served === undefined) return grant.overlaps(path);
+			return served.toArray().some((prefix) => grant.overlaps(prefix.text));
 		};
 		// Whether the advertisement a claim the peer holds came from is still in the table, as when
 		// its presentation moved: the claim is lost to the peer rather than ended, since its publisher
 		// never withdrew it. Another path's advertisement of the same identity proves nothing.
-		// Indexed once per diff, and only when a claim leaves.
-		let advertisements: Map<object, Set<Identity.Valid | undefined>> | undefined;
-		const stillAdvertised = (sent: Sent) => {
-			if (!advertisements) {
-				advertisements = new Map();
-				for (const candidates of table?.values() ?? []) {
-					for (const snap of candidates) {
-						const identities = advertisements.get(snap.ref) ?? new Set();
-						identities.add(snap.route.identity);
-						advertisements.set(snap.ref, identities);
-					}
-				}
+		// A claim's filings are fixed, and only a covering filing could have supplied this path.
+		const stillAdvertised = (path: Path.Valid, sent: Sent) => {
+			for (const prefix of coveringPrefixes(path)) {
+				if (table?.get(prefix)?.some((snap) => snap.ref === sent.snap.ref && sameIdentity(snap, sent.snap)))
+					return true;
 			}
-			return advertisements.get(sent.snap.ref)?.has(sent.snap.route.identity) ?? false;
+			return false;
 		};
-		// A shared stream may carry thousands of disjoint prefixes. Partition
-		// the table once, preserving its order and copying covering claims to
-		// every affected prefix. A single watch can read the table directly.
-		const scoped = new Map<Path.Valid, Map<Path.Valid, readonly Advertised[]>>();
-		if (table?.size && this.#prefixes.size > 1) {
-			for (const prefix of this.#prefixes.values()) scoped.set(prefix.path, new Map());
-			const matching = overlapping(scoped);
-			for (const [path, claims] of table) {
-				for (const scope of matching(path)) scope.set(path, claims);
+		// New reads need every overlapping claim. Existing reads need just the affected suffixes.
+		const reads = this.#reads(full ? this.#grant.held.values() : came);
+		const touched = new Map<Path.Valid, Path.Valid[]>();
+		if (!full) {
+			for (const path of changed) {
+				for (const read of this.#regions.overlap(path)) {
+					const paths = touched.get(read);
+					if (paths) paths.push(path);
+					else touched.set(read, [path]);
+				}
 			}
 		}
-		for (const prefix of this.#prefixes.values()) {
-			if (!table?.size) break;
-			const carries = (covered: Path.Valid) => prefix.hidden || !hiddenBelow(prefix.path, covered);
-			for (const read of reads(prefix.path, granted)) {
-				// A claim covering what is read from above keeps how many segments broader than it it is.
-				for (const [suffix, snap] of presented(read, scoped.get(prefix.path) ?? table, carries, {
-					root: origin?.root,
-					keepAbove: true,
-					shows,
-				})) {
-					latest.set(Path.join(read, suffix), snap);
+		for (const [read, prefix] of reads) {
+			this.#regions.set(read, true);
+			this.#byRead.set(read, { prefix, paths: new Set() });
+		}
+		for (const read of [...reads.keys(), ...touched.keys()]) {
+			const region = this.#byRead.get(read);
+			if (!region || !table) continue;
+			const { prefix, paths } = region;
+			const delta = touched.get(read);
+			const { rows, suffixes } = affected(table, read, delta ?? this.#claims.overlap(read));
+			if (delta) {
+				for (const suffix of suffixes) {
+					const path = Path.join(read, suffix);
+					paths.delete(path);
+					previous.add(path);
 				}
+			}
+			const carries = (covered: Path.Valid) => prefix.hidden || !hiddenBelow(prefix.path, covered);
+			for (const [suffix, snap] of presented(read, rows, carries, {
+				root: origin?.root,
+				keepAbove: true,
+				shows,
+			})) {
+				const path = Path.join(read, suffix);
+				latest.set(path, snap);
+				paths.add(path);
 			}
 		}
 
@@ -287,9 +337,11 @@ export class Answer {
 			console.debug(`announce: broadcast=${path} active=false lost=${lost}`);
 			msgs.push({ status: "endedId", id: sent.id, lost });
 		};
-		for (const [path, sent] of [...this.#live]) {
+		for (const path of full ? this.#live.keys() : previous) {
+			const sent = this.#live.get(path);
+			if (!sent) continue;
 			// No longer granted, it is lost to the peer: its publisher never ended it.
-			if (!latest.has(path)) end(path, sent, !shows(sent.snap, path) || stillAdvertised(sent));
+			if (!latest.has(path)) end(path, sent, !shows(sent.snap, path) || stillAdvertised(path, sent));
 		}
 		for (const [path, snap] of latest) {
 			const { identity, epoch, cost } = snap.route;
@@ -307,7 +359,7 @@ export class Answer {
 				msgs.push({ status: "start", suffix: path, identity, claim });
 				// Another identity is another claim, started before the one it replaces ends, so
 				// the peer sees the broadcast restart rather than go.
-				if (sent) msgs.push({ status: "endedId", id: sent.id, lost: false });
+				if (sent) msgs.push({ status: "endedId", id: sent.id, lost: stillAdvertised(path, sent) });
 			} else if (!claimsEqual(sent.claim, claim)) {
 				this.#live.set(path, { id: sent.id, snap, claim });
 				msgs.push({ status: "change", id: sent.id, claim });
@@ -317,22 +369,17 @@ export class Answer {
 		}
 		return msgs;
 	}
-}
 
-// The regions `prefixes` confine the peer to, or undefined when they allow every path: the
-// prefixes themselves, already none within another. One too long or deep to be a path holds none.
-// Mirrors rs/moq-net's `Permit::regions`.
-function regions(prefixes: Path.Prefixes): Path.Valid[] | undefined {
-	if (prefixes.matches(Path.empty())) return undefined;
-	return prefixes
-		.toArray()
-		.map((prefix) => prefix.text as Path.Valid)
-		.filter((region) => Path.check(region) === undefined);
-}
-
-// What answers the requested `prefix`: the prefix itself when a region holds it or nothing confines
-// the peer, and otherwise each region inside it.
-function reads(prefix: Path.Valid, granted: Path.Valid[] | undefined): Path.Valid[] {
-	if (!granted || granted.some((region) => Path.hasPrefix(region, prefix))) return [prefix];
-	return granted.filter((region) => Path.hasPrefix(prefix, region));
+	#reads(regions: Iterable<Path.Prefix>): Map<Path.Valid, Prefix> {
+		const reads = new Map<Path.Valid, Prefix>();
+		if (!this.#prefixes.size) return reads;
+		for (const region of regions) {
+			const path = region.text as Path.Valid;
+			if (Path.check(path) !== undefined) continue;
+			for (const prefix of this.#matching(path)) {
+				reads.set(Path.hasPrefix(path, prefix.path) ? prefix.path : path, prefix);
+			}
+		}
+		return reads;
+	}
 }

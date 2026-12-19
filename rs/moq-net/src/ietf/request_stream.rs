@@ -101,11 +101,29 @@ impl<'a, T: Decode<'a, Version>> Decode<'a, Version> for Next<T> {
 /// The messages on one request stream, closing the session over one that breaks the protocol.
 pub(super) struct Messages {
 	session: Transport,
+	/// Only namespace admission and live renewals are local. Older relays can
+	/// forward upstream token errors on SUBSCRIBE, FETCH and TRACK_STATUS.
+	credential: Option<(crate::auth::Link, u64)>,
 }
 
 impl Messages {
 	pub fn new(session: Transport) -> Self {
-		Self { session }
+		Self {
+			session,
+			credential: None,
+		}
+	}
+
+	pub fn carrying(&mut self, auth: &crate::auth::Link, revision: Option<u64>) {
+		self.credential = revision.map(|revision| (auth.clone(), revision));
+	}
+
+	pub fn refused(&self, code: u64) {
+		if let Some((auth, revision)) = &self.credential
+			&& let Some(error) = super::error::request::token_refusal(code)
+		{
+			auth.refused_carried(*revision, error);
+		}
 	}
 
 	pub fn failed(&mut self, err: Error) -> Error {
@@ -242,7 +260,7 @@ impl Cancel {
 /// Deliver the last message buffered on a response: flush it, then finish the stream and
 /// wait for the peer's acknowledgement.
 ///
-/// Only the flush can fail: a peer dropping the response once it has read it is a normal
+/// Only the final write can fail: a peer dropping the response once it has read it is a normal
 /// end. The acknowledgement releases the stream, so dropping the writer resets nothing.
 pub(super) struct Deliver {
 	state: DeliverState,
@@ -261,12 +279,8 @@ impl Deliver {
 		waiter: &kio::Waiter,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Poll<Result<(), Error>> {
-		wait!(Flush => writer.poll_flush(waiter))?;
-		let finished: bool = writer.finish().is_ok();
-		let _ = wait!(Close => match *finished {
-			true => writer.poll_close(waiter),
-			false => Poll::Ready(Ok(())),
-		});
+		wait!(Flush => writer.poll_flush_and_finish(waiter))?;
+		let _ = wait!(Close => writer.poll_close(waiter));
 		Poll::Ready(Ok(()))
 	}
 }

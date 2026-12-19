@@ -32,7 +32,7 @@ limits (`rs/moq-relay/src/limits.rs`) bound each session, not a tenant's
 total across sessions.
 
 Decided 2026-10-28 (maintainer): measure first, then propose. Waits for
-[unbounded groups](/quest/m3/unbounded-groups/README.md), which bounds each
+[unbounded groups](/quest/0.22.x/unbounded-groups/README.md), which bounds each
 group copy at a 32 MB tail and lets front eviction shed a live latest group, so
 the measurement runs against the final eviction rules. Show with a test
 whether a heavy tenant (many sessions and tracks, or a stopped publisher)
@@ -45,6 +45,15 @@ Open, for the design: what keys a tenant, such as the grant root, which
 exists today (cluster broadcast fairness in
 [moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
 speculative until auth carries tenant identity).
+
+Decided 2026-12-14 (afk, /quest-afk): Fold the
+[relay audit](https://github.com/moq-dev/moq/pull/11621) observation into
+this measurement. Run `just rs test -p moq-relay --lib -E 'test(session_limits_do_not_add_up_to_a_tenant_limit)'`.
+Two tokens and two IPs on one root each pass a one-session limit and pin
+at least 2 KiB against a 1 KiB target. The sibling root still sees only its
+own route. This gives the measurement a reproducible starting point, but
+doesn't demonstrate a failed admission or eviction for another tenant.
+Keep the tenant key question here until that harm is measured.
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge
@@ -118,12 +127,8 @@ Wire: none.
 
 ## Required
 
-- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - waits for all children, including `dynamic-tail`'s two-relay measurement of the Tier 0-4 eviction order
+- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - the epic's last test; its two-relay measurement of the tier order is `just test mixed-cache` (`test/mixed-cache`), which this quest's measurement can extend
 
 ## Closes
 
 - [#11121](https://github.com/moq-dev/moq/issues/11121)
-
-## Related
-
-- [Two-relay mixed-workload measurement](/quest/m3/unbounded-groups/dynamic-tail.md) - measures the Tier 0-4 eviction order under bulk and live load

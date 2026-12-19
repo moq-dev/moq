@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { u53 } from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Fanout } from "../fanout.ts";
+import { Distributor } from "@moq/video";
 import { Estimator, Order } from "../order.ts";
 import { Encoder } from "./encoder.ts";
 
@@ -101,7 +101,7 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 	const clock = new Manual();
 	const installed = clock.install();
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const fanout = new Fanout(
+	const fanout = new Distributor(
 		new ReadableStream<VideoFrame>({
 			start: (stream) => {
 				controller = stream;

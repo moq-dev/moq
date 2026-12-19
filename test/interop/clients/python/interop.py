@@ -157,10 +157,9 @@ async def publish(
             await tone
         audio.finish()
         media.finish()
+        catalog.finish()
         if finish_ack is not None:
-            # Finishing the catalog ends the content; the broadcast stays up for the late readers
-            # until close() takes it offline. ACK never controls the linger.
-            catalog.finish()
+            # Keep the broadcast online for late readers. ACK never controls the linger.
             print(f"finish ready linger_us={LINGER // timedelta(microseconds=1)}", flush=True)
             await asyncio.sleep(LINGER.total_seconds())
             producer.close()

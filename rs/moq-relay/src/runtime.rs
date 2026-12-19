@@ -1,8 +1,8 @@
 //! Flags for serving QUIC from per-core workers.
 //!
 //! The workers themselves are [`moq_tokio::worker`]; this is the operator-facing
-//! half, which is the only part specific to the relay. Unset (the default) keeps
-//! QUIC on the shared runtime with everything else.
+//! half, which is the only part specific to the relay. By default, a dedicated thread reads UDP
+//! and the shared worker pool runs connections.
 
 use std::{fmt, num::NonZeroU16, str::FromStr};
 
@@ -62,7 +62,7 @@ pub struct Config {
 /// Where the relay serves QUIC, as `runtime.workers` spells it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Workers {
-	/// On the shared runtime with everything else.
+	/// One UDP receive thread and a shared worker pool for connections.
 	#[default]
 	Shared,
 	/// One worker per core this process may use.

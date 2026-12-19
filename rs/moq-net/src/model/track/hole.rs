@@ -65,11 +65,11 @@ impl Hole {
 		}
 	}
 
-	/// The error a reader waiting on the key ends with: a key never produced, or dropped, is
-	/// simply not found.
+	/// The stream error a reader waiting on the key ends with.
 	pub fn error(&self) -> StreamError {
 		match self {
-			Self::Skip | Self::Drop => StreamError::NotFound,
+			Self::Skip => StreamError::Skip,
+			Self::Drop => StreamError::NotFound,
 			Self::Old { .. } => StreamError::Old,
 		}
 	}

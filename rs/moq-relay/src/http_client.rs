@@ -40,12 +40,13 @@ pub(crate) fn build(tls: &rustls::ClientConfig, roots: &[std::path::PathBuf]) ->
 		.build())
 }
 
-/// Verify an HTTP server with its own roots, sharing only the dialer's client identity.
+/// Verify an HTTP server with its own roots, using the provider and client identity from the supplied TLS config.
 pub(crate) fn server_tls(
 	tls: &rustls::ClientConfig,
 	roots: &[std::path::PathBuf],
 ) -> anyhow::Result<rustls::ClientConfig> {
 	let mut config = moq_tokio::tls::Connect::default();
+	config.provider = Some(tls.crypto_provider().clone());
 	config.root = roots.to_vec();
 	let mut client = config.build().context("failed to build HTTP server trust")?;
 	// The mesh verifier, hostname override and pins do not apply to HTTP servers.
@@ -100,7 +101,9 @@ mod tests {
 		let (cert, key) = ca.leaf("127.0.0.1");
 		let root = dir.path().join("mesh.pem");
 		std::fs::write(&root, ca.cert.pem()).unwrap();
-		let server = rustls::ServerConfig::builder()
+		let server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_no_client_auth()
 			.with_single_cert(
 				vec![cert.der().clone()],
@@ -281,6 +284,7 @@ mod tests {
 			path
 		};
 		let mut config = moq_tokio::tls::Connect::default();
+		config.provider = Some(Arc::new(rind_rustls::default_provider()));
 		config.root = vec![write("mesh.pem", mesh.cert.pem())];
 		config.cert = Some(write("client.pem", identity.pem()));
 		config.key = Some(write(
@@ -291,10 +295,13 @@ mod tests {
 		let api_root = write("api.pem", api.cert.pem());
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(mesh.cert.der().clone()).unwrap();
-		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-			.build()
-			.unwrap();
-		let server = rustls::ServerConfig::builder()
+		let verifier =
+			rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), moq_tokio::crypto::provider())
+				.build()
+				.unwrap();
+		let server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(
 				vec![server_cert.der().clone()],
@@ -304,6 +311,7 @@ mod tests {
 
 		// This is the regression: the mesh CA cannot authenticate the API server.
 		let tls = server_tls(&mesh_tls, std::slice::from_ref(&api_root)).unwrap();
+		assert!(Arc::ptr_eq(tls.crypto_provider(), mesh_tls.crypto_provider()));
 		let (ok, peer) = request(tls.clone(), server.clone(), "api.test").await;
 		assert!(ok, "API CA must be independent from mesh roots");
 		assert_eq!(peer.unwrap(), vec![identity.der().clone()]);
@@ -325,10 +333,13 @@ mod tests {
 		// Rebuild the same mTLS listener with a mesh-issued server certificate.
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(mesh.cert.der().clone()).unwrap();
-		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-			.build()
-			.unwrap();
-		let mesh_server = rustls::ServerConfig::builder()
+		let verifier =
+			rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), moq_tokio::crypto::provider())
+				.build()
+				.unwrap();
+		let mesh_server = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(
 				vec![mesh_server_cert.der().clone()],

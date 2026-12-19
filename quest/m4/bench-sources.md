@@ -12,9 +12,10 @@ Split from the benchmark trend site on 2026-10-20, when that quest became
 the m0 table. The swole bench targets, the JS benchmarks, the Rust benchmark
 tests and the nightly shipping sizes feed it now
 ([moq-dev/moq#7510](https://github.com/moq-dev/moq/pull/7510) added the last
-two). The binding runners stay an unmeasured smoke run: rust2 measures them,
-and [moq-dev/moq#6629](https://github.com/moq-dev/moq/pull/6629) retired their
-series. The relay load benches left Nightly in
+two). The binding runners stay an unmeasured smoke check:
+[moq-dev/moq#6629](https://github.com/moq-dev/moq/pull/6629) retired their
+series, and [kixel-ai/rust2#690](https://github.com/kixel-ai/rust2/pull/690)
+retired rust2's UniFFI fork harness. The relay load benches left Nightly in
 [moq-dev/moq#7603](https://github.com/moq-dev/moq/pull/7603). What remains joins
 through the same input format; the sources decided with the maintainer on
 2026-10-15 left it for later:

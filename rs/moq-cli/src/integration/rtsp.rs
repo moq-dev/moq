@@ -54,9 +54,7 @@ fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
 		.expect("spawn moq")
 }
 
-/// Send `session` one RTP time on each track, then sender reports saying that time is now, as
-/// a camera with a set clock does: the import publishes once every stream reports, rather than
-/// waiting out its report interval.
+/// Advance both tracks at live pace so the importer can release its startup hold.
 async fn start(session: &mut fake::Session, rtptime: u32, audio: &[u8]) {
 	session.video(0, rtptime, &[fake::H264_IDR]).await;
 	session.aac(1, rtptime, audio).await;
@@ -66,6 +64,9 @@ async fn start(session: &mut fake::Session, rtptime: u32, audio: &[u8]) {
 	for track in 0..2 {
 		session.report(track, rtptime, ntp).await;
 	}
+	kio::clock::sleep(Duration::from_millis(300)).await;
+	session.video(0, rtptime + 9 * FRAME, &[fake::H264_SLICE]).await;
+	session.aac(1, rtptime + 14 * 1024, audio).await;
 }
 
 /// Wait for `camera` to be announced, then read its first catalog and video group.
@@ -178,7 +179,6 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 	let mut session = running(&mut child, "the first PLAY", server.accept(90_000)).await;
 	start(&mut session, 90_000, b"first").await;
 	let catalogs = next_broadcast(&mut child, &consumer, &mut announced).await;
-	session.video(0, 90_000 + FRAME, &[fake::H264_SLICE]).await;
 	session.video(0, 0, &[fake::H264_IDR]).await;
 	finished(&mut child, catalogs).await;
 

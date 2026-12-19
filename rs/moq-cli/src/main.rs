@@ -107,7 +107,11 @@ async fn spawn_server(
 	let (trigger, shutdown) = moq_relay::shutdown::Observer::new(window);
 	let server = net.server(moq.server_config(), shutdown.admission().clone())?;
 	let certificates = server.certificates();
-	let cluster = attach_lan(cluster.clone(), moq, &server)?;
+	let mut cluster = attach_lan(cluster.clone(), moq, &server)?;
+	// Cluster dials leave from the listening socket, the address peers reach this process at.
+	if let Some(dialer) = server.dialer() {
+		cluster = cluster.with_dialer(dialer);
+	}
 	// The auth server or public grant a `--listen` endpoint admits through. A
 	// LAN-mesh listener with neither admits its peers alone; any other config
 	// `init` refuses stops startup.
@@ -207,7 +211,7 @@ impl Serving {
 		let lease = match admitted {
 			Ok(lease) => lease,
 			Err(err) => {
-				request.reject(moq_net::SessionError::from(&err));
+				request.reject(self.auth.session_error(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));
 			}
 		};
@@ -342,7 +346,10 @@ async fn drain(shutdown: Shutdown, signals: &mut Signals) {
 	tracing::info!(window = ?shutdown.observer.drain_timeout, "shutdown requested; draining sessions (signal again to exit immediately)");
 	tokio::select! {
 		() = signals.recv() => tracing::warn!("second shutdown signal; exiting immediately"),
-		_ = shutdown.observer.drained() => {},
+		drained = shutdown.observer.drained() => match drained.forced {
+			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
+			forced => tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting"),
+		},
 	}
 }
 
@@ -371,7 +378,15 @@ async fn run() -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 
 	let mut cli = boxed(Invocation::parse).await;
-	cli.log.init()?;
+	// Tracing into the alternate screen corrupts both image placement and the cell diff.
+	#[cfg(feature = "play")]
+	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal())
+		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
+	#[cfg(not(feature = "play"))]
+	let drawing = false;
+	if !drawing {
+		cli.log.init()?;
+	}
 	cli.validate()?;
 
 	// The local verbs never touch the network, so answer them before binding any
@@ -572,6 +587,10 @@ struct Attached {
 async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()> {
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
+	anyhow::ensure!(
+		!args.terminal() || std::io::IsTerminal::is_terminal(&std::io::stdout()),
+		"terminal rendering requires a TTY on stdout"
+	);
 
 	let name = moq.broadcast.clone().unwrap_or_default();
 	anyhow::ensure!(
@@ -667,9 +686,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 
 /// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
 ///
-/// Those run on this thread instead of the JoinSet: the platform capture stream is not Send,
-/// so their futures cannot be spawned. Synchronous so its temporaries never sit in the poll
-/// frame the pipelines run under.
+/// Keep setup synchronous so its temporaries stay out of the poll frames of the pipelines.
 fn spawn_stages(
 	moq: &MoqSide,
 	stages: Vec<Command>,
@@ -776,7 +793,7 @@ async fn detach(
 	cluster.close().await;
 }
 
-/// Run the non-Send pipelines on `local`, reporting each into `tasks`.
+/// Run the pipelines on `local`, reporting each into `tasks`.
 ///
 /// The report is what makes a local pipeline end the process on the same terms as a
 /// spawned stage: it returns on stdin EOF, and a panic surfaces as an error instead
@@ -881,13 +898,11 @@ fn spawn_import(
 				}
 			}
 			ImportSource::Srt(srt) => {
-				let program = srt.program();
-				let srt = srt.endpoint;
-				if let Some(addr) = srt.listen {
+				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt.latency.into(), program));
-				} else if let Some(url) = srt.connect {
-					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
+					tasks.spawn(srt::listen_import(target(name), addr, srt));
+				} else if let Some(url) = srt.endpoint.connect.clone() {
+					tasks.spawn(srt::connect_import(target(name), url, srt));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
@@ -989,6 +1004,7 @@ fn spawn_export(
 			stitch: container.stitch,
 			fragment_duration: container.fragment_duration,
 			mux_rate: container.mux_rate,
+			tracks: container.tracks,
 			passthrough: container.passthrough,
 			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
 				ssrc: Some(rtp.ssrc.unwrap_or(ssrc)),
@@ -1010,7 +1026,8 @@ fn spawn_export(
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
-				tasks.spawn(hls::export(origin.consume(), args, name, stop));
+				let catalog = export.catalog_format.map(Into::into);
+				tasks.spawn(hls::export(origin.consume(), args, name, catalog, stop));
 			}
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.into();
@@ -1051,6 +1068,17 @@ fn spawn_export(
 			}
 			ExportSink::Report => {
 				tasks.spawn(report::print_report(origin.consume(), name, stop));
+			}
+			ExportSink::Preflight(args) => {
+				let mut config = moq_mux::preflight::Config::new(
+					moq_video::decode::Decoder::candidates,
+					moq_audio::decode::Decoder::candidates,
+				);
+				config.window = args.window.into();
+				config.max_skew = args.max_skew.into();
+				config.max_jump = args.max_jump.into();
+				config.catalog = export.catalog_format.map(Into::into);
+				tasks.spawn(report::preflight(origin.consume(), name, config, stop));
 			}
 			ExportSink::Health => {
 				tasks.spawn(report::print_health(origin.consume(), name, stop));

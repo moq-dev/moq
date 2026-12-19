@@ -34,7 +34,7 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
 | `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
 | `export` | `archive <url>` | Record every broadcast under the prefix into an object store. |
-| `play` | | Decode and play in a native window with sound. |
+| `play` | | Decode and play with sound, in a native window or the terminal. |
 | `transcode` | | Publish a just-in-time rendition ladder next to a broadcast. |
 | `announced` | `[prefix]` | Follow the broadcasts announced on a relay. |
 | `fetch` | `<track>` | Write one group of a track to stdout. |
@@ -106,9 +106,9 @@ MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 timing.
 
 `import mp4` splits a regular MP4's audio and video the same way, applying
-each track's edit list, and reads a fragmented one too. It extracts no
-captions and skips subtitle tracks, so a captioned or subtitled fragmented file
-goes through `import fmp4`. A file with its `moov` first
+each track's edit list, and reads a fragmented one too. It extracts CEA-608
+captions from H.264 and H.265 video. For separate subtitle tracks in a
+fragmented file, use `import fmp4`. A file with its `moov` first
 (`-movflags +faststart`) publishes as it streams in. One with its `moov` last,
 as most recorders write it, publishes nothing until the `moov` arrives. The
 import holds up to 64 MiB of media until then, and refuses a file with more.
@@ -132,8 +132,8 @@ moq --connect http://localhost:4443 --broadcast audio-languages.hang fetch catal
 ```
 
 The two tones stand in for English and Spanish audio. The source MP4 tags
-them `eng` and `spa`. The importer currently lists the audio renditions
-without `lang` and reports the WebVTT language as the ISO 639-2 code `eng`.
+them `eng` and `spa`, and the catalog lists them, with the WebVTT captions, as
+the BCP-47 tags browsers match: `en`, `es` and `en`.
 
 `import rtsp` pulls an IP camera's H.264 or H.265 video and AAC audio without
 re-encoding. RTP rides the RTSP connection, so run it on the camera's network
@@ -157,19 +157,35 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
-and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags.
+and `--audio <on|off>` (both default to `on`). `archive` and the gateways refuse
+these flags. MPEG-TS has its own repeatable `--track` after `ts`.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
 moq ... export --video-name hd --audio off mkv > hd.mkv
+moq ... export ts --track video --track audio:lang=eng --track scte35 > feed.ts
 ```
+
+`export ts` subscribes to every stream by default. Each `--track` adds matches
+by kind (`video`, `audio`, `teletext`, `scte35`), source PID (`pid=501` or
+`pid=0x1f5`), exact catalog name (`name=main`), or language (`lang=eng` or
+`audio:lang=eng`). Match the source's code ignoring case. TS language, teletext
+and subtitle descriptors use three letters. Audio renditions can also carry
+two-letter codes. `en` and `eng` are distinct.
+
+`video` and `audio` select the corresponding catalog renditions. For whole PES
+packets, `video` includes recognized video stream types and `audio` includes LATM
+AAC and DVB AC-3/E-AC-3. Use a PID or name for other private streams.
+Program SI always stays. The first catalog of each program must match an
+elementary stream. Later matches can come and go. A [selective export](/bin/ts#export) skips
+padding unless you specify `--mux-rate`. Passthrough carries the whole multiplex
+and refuses `--track`.
 
 Every export skips a disabled rendition (catalog `enabled: false`). `h264` and
 `h265` move to an enabled sibling when theirs is disabled, and back at its next
-keyframe when it re-enables. The muxed exports declare only enabled renditions
-in their header; one disabled afterwards keeps its track, idle until it
-re-enables.
+keyframe when it re-enables. `fmp4`, `mp4`, `mkv`, and `flv` declare only enabled
+renditions in their header. A rendition disabled afterwards keeps its track,
+idle until it re-enables.
 
 A rendition whose track fails ends alone while the export still reads another, with
 a warning: the muxed exports keep the other media, and the export fails only when
@@ -225,22 +241,30 @@ MPEG-TS export is covered in the [MPEG-TS guide](/bin/ts#export).
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms          # fix the delay instead of measuring it
 moq ... play --stretch 500ms        # let audio trail the clock by up to 500 ms before it skips
+moq ... play --render terminal --audio off   # video in an SSH session
 moq ... play --video off            # audio only, without a window
 moq ... play --video off --metrics play.ndjson   # log what the speaker played
 ```
 
-Decodes H.264, H.265, and AV1 video with the platform hardware decoder where
-available, and Opus, PCM, and AAC-LC audio in software. On macOS, AudioToolbox
-decodes AAC instead, HE-AAC and multichannel included, and adds AC-3, E-AC-3, MP3, and FLAC audio. The opt-in `openh264`
+Choose the video output with `--render <window|terminal|kitty|halfblock>`.
+The default opens a native window. `terminal` uses Kitty graphics when detected
+and truecolor half-blocks otherwise, including inside tmux. Use `kitty` or
+`halfblock` to skip detection. Terminal playback requires a TTY on stdout.
+Press **q**, **Esc**, or **Ctrl-C** to quit. Redirect stderr with `2>moq.log`
+to keep logs while watching.
+
+Playback decodes H.264, H.265, and AV1 video with the platform hardware decoder where
+available, and Opus, PCM, AAC-LC, AC-3, and E-AC-3 audio in software. On macOS, AudioToolbox
+decodes AAC, AC-3, and E-AC-3 instead, HE-AAC and multichannel AAC included, and adds MP3 and FLAC audio. The opt-in `openh264`
 feature adds software H.264, which a host without a hardware decoder needs, and
 the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
-libvpx. The log
-names the decoder each track opened.
+libvpx. The log names the decoder each track opened. During terminal playback,
+logs are available only when stderr is redirected.
 
-Playback starts at the newest group and trails the live edge by `--delay`. The
-default, `auto`, sizes the buffer to how unevenly audio arrives, with the same
-[algorithm](/concept/audio-jitter) as the browser player. A duration fixes the
-delay instead. Audio and video play from one clock and stay in sync while both
+Playback trails the live edge by `--delay`. The default, `auto`, measures how
+unevenly audio and video arrive with the browser player's
+[algorithm](/concept/audio-jitter) and follows the larger target. A duration
+fixes the delay. Audio and video play from one clock and stay in sync while both
 arrive on time. After a stall, video shows each late frame as it arrives, while
 audio slows down and falls behind the clock rather than dropping what arrives
 late, then speeds up until it is back on it. Audio that trails by more than
@@ -259,8 +283,8 @@ as a push-to-talk mute, plays as comfort noise at the level of the quietest audi
 heard before it, and counts as no gap or stall. The metrics total that comfort
 noise and name the media timestamp each utterance after it resumes from.
 
-The broadcast's announcement is its online signal, followed until the window
-closes. Playback starts when the name is announced. A
+The broadcast's announcement is its online signal, followed until the player
+exits. Playback starts when the name is announced. A
 [restarted publisher](#publisher-runs) starts it over on the new run, with a
 fresh catalog, decoders, and clock. When the announcement ends, what is playing
 finishes and the player waits for the name to return. The log names each run's
@@ -357,19 +381,43 @@ feature (links libpipewire).
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
+moq ... transcode --rung 1080:8000000:h264 --rung 720:2500000::30
+moq ... transcode --no-video-rungs --audio-rung opus:32000:1
 ```
 
-Rung sizes are the coded frame's short side. A 1080x1920 portrait source
+Use `--audio-rung opus` to make AAC stereo or mono available to Opus players,
+including on Linux and on audio-only broadcasts. Repeat the flag for more
+targets. Choose `mono` (1) or `stereo` (2), as in `opus:mono` or `opus:96000:stereo`.
+Each language and label keeps its originals. A source with the requested codec
+and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows.
+
+Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
 
+A rung is `size:bitrate[:codec[:fps]]`. The codec (`h264`, the default, or
+`h265`) and the frame rate cap, in whole frames per second, are optional. Naming
+a codec on any rung makes every rung in a codec other than the source's a
+fallback for players that can't decode the source, including rungs that name no
+codec when that is H.264. A fallback is kept at the source's size and any bitrate
+and ranked below the source, so `--rung 1080:8000000:h264` makes a 1080p60 HEVC source playable where
+only H.264 is. A ladder that names no codec keeps its rungs in the source's tier
+and under its bitrate. A faster source is divided down to the cap, keeping every other frame
+for 60 to 30 or 50 to 25 fps, with each group opening on its keyframe in place
+of the frame due next; a source that advertises no frame rate leaves a capped
+rung out, as does one whose declared longest group (`sync.interval`) spans fewer
+frames than the cap divides by. Video groups shorter than that interval, such as
+ones cut to an interval the audio sets, still run above the cap while they last.
+Leave a field empty for its default, as in `720:2500000::30`.
+
 Publishes `cam.hang/transcode.hang` whose catalog references the source's
-rendition and adds lower rungs that are decoded and encoded only while someone
-watches them. On NVIDIA the whole pipeline stays on the GPU. The source is the
+rendition and adds rungs only encoded while someone watches them. Interlaced
+sources can get a progressive rung at the same size. The source is the
 largest rendition this host can decode, so a software-only host transcodes
 from H.264 rather than a larger H.265 or AV1 one. When the source changes
 resolution, rungs are resolved again: one that no longer fits finishes, and
 one whose size changed comes back under a new name (`video/360p.2`). Requires
-the `transcode` feature, plus `openh264` on a host without a hardware encoder.
+the `transcode` feature, plus `openh264` for software H.264.
 A restarted source retires the old ladder and publishes a fresh derivative
 identity at the same output path. A clean end waits for the source to return;
 stop the command to finish following. A source catalog that fails, as a relay's
@@ -377,7 +425,7 @@ on-demand route refuses it before the publisher starts, waits for the next
 identity serving the source. An encoding failure ends the command.
 
 Hardware encoders cap open sessions per device, and a device shared with other work
-refuses one sooner. `--encoder-sessions N` lets at most N encoders serve at once, across
+refuses one sooner. `--encoder-sessions N` lets at most N video encoders serve at once, across
 live rungs and fetched groups, plus one that opens briefly to probe a new rung; past N, an
 encoder waits for one to close. Without it, every rung and fetch opens its own.
 
@@ -520,13 +568,22 @@ MoQ process and `moq-relay` on the LAN, with no other configuration. Without
 `--cluster-lan-secret`, anyone who can reach the listener joins, so leave it
 unset only on networks you trust. `--cluster-connect` is a MoQ side on its own,
 so it needs no `--connect`. `--connect-token` goes only to `--connect`, never to
-a cluster peer: give those `--cluster-token`. WAN cluster dials (`--cluster-connect`,
-`--cluster-api-url`) bind `--connect-bind`'s address. On port 0, each cluster
-session takes its own ephemeral port, so a redial leaves from a fresh one. A
-fixed port pins every WAN cluster dial to it, while LAN dials still take
-ephemeral ports. `--connect` binds it too, so a fixed `--connect-bind` port with
-both `--connect` and a WAN cluster peer is refused at startup: use port 0, or drop
-`--connect` (unset `MOQ_CONNECT` if it supplies the URL).
+a cluster peer: give those `--cluster-token`. Cluster QUIC dials leave from the
+listening socket (`--listen`, or the `--cluster-lan` listener), so a peer sees
+them come from the address it reaches this process at, and `--connect-bind` is
+refused beside them. With no listener, WAN cluster dials (`--cluster-connect`,
+`--cluster-api-url`) share a client on `--connect-bind`'s address. `--connect`
+binds it too, so a fixed `--connect-bind` port with both `--connect` and a WAN
+cluster peer is refused at startup: use port 0, or drop `--connect` (unset
+`MOQ_CONNECT` if it supplies the URL).
+
+A process dialing several peers keeps running while one is down, so its log is
+how a supervisor sees lost redundancy: each peer logs `state="down"` at warn when
+its last session ends and `state="up"` at info when one serves again, with the
+peer's URL (no credentials) and `reconnects`, how often it has come back.
+A drop and return too quick to see singly still logs one of each, except while
+a credential renewal overlaps two sessions. A renewal's replacement seen only
+after the old session ended logs `down` and `up` but counts no return.
 
 ## Auth
 
@@ -590,6 +647,20 @@ FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
+A feed more than 0.1% off real time is no clock: an importer starved of CPU, or a
+path narrower than the media draining its backlog oldest first. It costs latency
+instead. Once it leaves the frames the delay behind, the export drops what it made
+late and re-anchors the clock a delay behind them, as after a pause. It does so
+once per timeline, which a pause doesn't renew: falling that far behind again once
+a new group arrived fails the export, even after the rate settled between, as a
+path's backlog drains back ahead once it widens while a starved importer never
+catches up. Within a group, which the relay cannot expire before the next one
+starts, the lag only drops late frames, until a track's frames have missed every
+deadline for ten minutes: video whose group never ends, refreshed without
+keyframes, fails then.
+One running the delay ahead of where it ever lagged fails too,
+unless the relay skipped media in the last ten minutes, each skip renewing that:
+a backlog it trimmed drains ahead.
 A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
 as at startup rather than read the step as drift. A source that pauses for longer
@@ -641,6 +712,12 @@ of `--follow`.
 
 ## Reports and feedback
 
+`export preflight` prints one [media check](/bin/inspect#check-a-broadcast) as
+JSON. `--window` includes discovery (default `10s`). `--max-skew` limits the
+audio/video difference (default `125ms`) and `--max-jump` limits forward
+timestamp steps (default `1s`). Use `export --catalog-format hang` or
+`export --catalog-format msf` before `preflight` to override suffix detection.
+
 `import --report` names a track in the catalog's `stats` section and reports
 what each rendition has written, about once a second while someone subscribes,
 with the connection's RTT, estimated send rate, and loss. The stdin imports, capture, and
@@ -661,7 +738,7 @@ Both read feedback solicitations from a hang catalog.
 Archive imports replay the recorded tracks verbatim, including any publisher
 reports and catalog echo path. They refuse both `--report` and `--echo-path`.
 
-The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
+The continuous sinks print JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`
 prints the same follow as [health](/concept/stats#health) instead, each report graded
 against the one before it over the time their `uptime`s span (a report without one has

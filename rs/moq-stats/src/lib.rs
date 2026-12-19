@@ -26,6 +26,8 @@
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
 //! [`TOTALS_TRACK`], [`presence_track`], and [`prefix_track`].
+//! On the node broadcast, [`outcomes_track`] carries one [`Outcome`] per frame,
+//! using [`moq_json::stream`] records in a separate group per nonempty interval.
 //! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
 //! the time of the publish that opened it, so a presence or prefix track held again keeps its
 //! name and opens past every group an earlier hold wrote. A hold drops the keys below its first
@@ -52,6 +54,12 @@ pub mod produce;
 mod epoch;
 
 pub use consume::Consumer;
+pub use moq_net::stats::{Histogram, Outcome};
+
+/// Live session outcomes for one label on the node broadcast.
+pub fn outcomes_track(label: impl Into<Path>) -> String {
+	keyed_track(&label.into(), OUTCOMES)
+}
 pub use epoch::{Epoch, InvalidEpoch};
 pub use produce::{Producer, Publisher};
 
@@ -207,6 +215,9 @@ pub struct Bucket {
 
 /// The totals track name.
 pub const TOTALS_TRACK: &str = "totals.json";
+
+/// The last segment of an outcome track's name.
+const OUTCOMES: &str = "outcomes.json";
 
 /// The last segment of a presence track's name.
 const PRESENCE: &str = "presence.json";
@@ -401,6 +412,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn outcome_records_round_trip() {
+		let values: Vec<serde_json::Value> = serde_json::from_str(include_str!("../outcomes.json")).unwrap();
+		for value in values {
+			let event: Outcome = serde_json::from_value(value.clone()).unwrap();
+			assert_eq!(serde_json::to_value(event).unwrap(), value);
+		}
+	}
 
 	#[test]
 	fn bucket_epoch_wire_values() {

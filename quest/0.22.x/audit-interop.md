@@ -81,9 +81,8 @@ Previous runs: [moq-dev/moq#6538](https://github.com/moq-dev/moq/pull/6538),
   REQUEST_ERROR as `done` when the track has no reader.
 - Unsupported or down, not worth rechecking unless something changes:
   anything past the frozen moq-transport scope `doc/concept/standard.md`
-  states, including PUBLISH and SUBSCRIBE_TRACKS cases, FETCH cases with a moq-dev-js
-  publisher (it refuses moq-transport FETCH, and on draft 18 a subscription
-  carries its current group whole instead), relays without namespace discovery,
+  states, including PUBLISH and SUBSCRIBE_TRACKS cases, multi-group FETCH
+  requests to our publishers, relays without namespace discovery,
   peers speaking only moq-transport drafts 14 to 17, raw-QUIC-only relays
   from JS, quiche-moq, and xquic's docker relay.
 

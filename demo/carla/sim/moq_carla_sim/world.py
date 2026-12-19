@@ -10,8 +10,7 @@ here rather than in a process each. That is also the point of the demo: they
 share a world and can see each other.
 
 Autonomy is the resting state. A truck nobody is driving runs on Traffic
-Manager. Takeover keeps measured steering and gear, but starts with zero
-throttle and full brake until the driver supplies pedal input.
+Manager. The first active input takes over immediately.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from typing import Callable
 import carla
 
 from . import handback
-from .drive import Accepted, DriveState, Gear
+from .drive import DriveState, Gear
 from .publish import Collision, Motion, Pose, Telemetry
 from .watchdog import Heartbeat
 
@@ -438,44 +437,17 @@ class Truck:
     def _disengage_autonomy(self) -> None:
         if not self._autonomous:
             return
-        # Traffic Manager releases the vehicle where it is, still carrying its
-        # velocity. The takeover command preserves steering and gear, but brakes.
         self._vehicle.set_autopilot(False, self._tm_port)
         self._autonomous = False
         log.info("%s: autonomy disengaged, driver has control", self.name)
 
-    def actuate(self, accepted: Accepted, *, has_driver: bool) -> None:
-        """Apply accepted state to the vehicle, or return it to autonomy.
-
-        Only the gate's accepted state reaches CARLA. The three cases are
-        deliberately different, because they are not equally urgent:
-
-        - E-stop is the one hard latch: full brake, autonomy off, and it stays
-          that way until an explicit reset, or until the stuck watchdog
-          respawns the truck.
-        - No driver means autonomy resumes, once the truck is somewhere Traffic
-          Manager can take it (see `release`). A lapsed lease or a closed tab
-          is a truck nobody is steering, not an emergency.
-        - A claim carrying only the resting state leaves Traffic Manager in
-          control rather than braking the truck during takeover.
-        - A driver that supplied input drives the accepted command state.
-        """
-        if accepted.estopped:
-            self._disengage_autonomy()
-            self._vehicle.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, steer=0.0, hand_brake=True))
-            return
-
+    def actuate(self, state: DriveState, *, has_driver: bool) -> None:
+        """Apply the blend immediately, even if the drivers are requesting a full stop."""
         if not has_driver:
             self.release()
             return
 
-        # A neutral resting claim reserves the lease without replacing Traffic
-        # Manager's controls. Driving intent arrives in a non-resting state.
-        if self._autonomous and accepted.state == DriveState.stopped():
-            return
-
         self._disengage_autonomy()
-        state = accepted.state
         # CARLA has no neutral, so it is expressed as zero throttle: a truck in
         # neutral coasts and still brakes and steers, rather than driving.
         throttle = 0.0 if state.gear is Gear.NEUTRAL else state.throttle
@@ -578,6 +550,14 @@ class Clock:
         self._holds_lock = threading.Lock()
         self._wanted = threading.Event()
         self._wanted.set()
+        # Holds change on the event loop. Wake telemetry there alongside the tick thread.
+        self._running = asyncio.Event()
+        self._running.set()
+
+    async def wait_running(self) -> None:
+        """Wait until a holder needs the world to step."""
+        while not self.running:
+            await self._running.wait()
 
     @property
     def running(self) -> bool:
@@ -589,6 +569,7 @@ class Clock:
         with self._holds_lock:
             self._holds.add(reason)
             self._wanted.set()
+            self._running.set()
 
     def release(self, reason: str) -> None:
         """Drop one hold, parking the world once the last one goes. Idempotent."""
@@ -596,6 +577,7 @@ class Clock:
             self._holds.discard(reason)
             if not self._holds:
                 self._wanted.clear()
+                self._running.clear()
 
     def start(self) -> None:
         self._failure_loop = asyncio.get_running_loop()

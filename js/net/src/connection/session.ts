@@ -1,6 +1,6 @@
 import type { GetPromise, Getter } from "@moq/signals";
 import type * as announce from "../announce.ts";
-import type { RouteOptions, Routes } from "../announced.ts";
+import type { RouteOptions, WireRoutes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import type * as Path from "../path.ts";
@@ -67,8 +67,8 @@ export interface Session {
 	 */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer;
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: RouteOptions): Routes;
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
+	wireRoutes(prefix?: Path.Valid, options?: RouteOptions): WireRoutes;
 
 	/**
 	 * Consume a named broadcast directly over this session without waiting for prior

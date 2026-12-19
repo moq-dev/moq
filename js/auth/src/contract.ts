@@ -7,10 +7,11 @@
  * @module
  */
 
-import { Prefix } from "@moq/net/prefix";
+import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
+	MAX_SEGMENTS,
 	paths,
 	UnixSecondsSchema,
 	WireAccessSchema,
@@ -19,20 +20,29 @@ import {
 	writtenPublish,
 } from "./wire.ts";
 
-// A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
-const PathSchema = z.string().check(
-	z.refine(
-		(path) => {
-			try {
-				Prefix.parse(path);
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		{ message: "invalid path" },
-	),
-);
+function pathSchema(validate: (path: string) => void) {
+	return z.string().check(
+		z.refine(
+			(path) => {
+				try {
+					validate(path);
+					return true;
+				} catch {
+					return false;
+				}
+			},
+			{ message: "invalid path" },
+		),
+	);
+}
+
+const PathSchema = pathSchema(Prefix.parse);
+
+// Roots and mounts are literal paths, so a star is ordinary segment content.
+const GrantPathSchema = pathSchema((path) => {
+	Path.signable(path);
+	if (parts(path).length > MAX_SEGMENTS) throw new Error("too many path segments");
+});
 
 // A refusal's root, attribution only: read normalized, and as absent when no path can spell it, so
 // a server copying a legacy token's root never costs the reason, as `moq_auth::Refusal` reads it.
@@ -48,6 +58,9 @@ const RefusalRootSchema = z.pipe(
 		}
 	}),
 );
+
+/** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
+export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
 
 // A relay renders the tier as a metrics label; empty is the default tier.
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
@@ -118,6 +131,8 @@ export const PeerSchema = z.object({
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
+	/** Leaf certificate serial in lowercase hex without leading zeros, or "0" for zero. */
+	serial: z.optional(z.string()),
 });
 /** A value parsed by {@link PeerSchema}. */
 export type Peer = z.infer<typeof PeerSchema>;
@@ -241,6 +256,8 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
+		/** On a `forbidden` end, the detail of the refusal that ended it. Absent otherwise, and from a relay that predates it. */
+		detail: z.optional(RefusalDetailSchema),
 	}),
 ]);
 /** A value parsed by {@link RequestSchema}. */
@@ -257,9 +274,9 @@ const GrantWireSchema = z.strictObject({
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
 	subscribe: z.optional(WrittenAccessSchema),
 	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
-	root: z.optional(z.string()),
+	root: z.optional(GrantPathSchema),
 	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
-	mounts: z.optional(z.record(z.string(), z.string())),
+	mounts: z.optional(z.record(GrantPathSchema, GrantPathSchema)),
 	/** When the session closes, as whole unix seconds. */
 	expires: z.optional(UnixSecondsSchema),
 	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
@@ -335,6 +352,11 @@ export const RefusalSchema = z.object({
 	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
+	/**
+	 * The application's own name for why, which an embedding relay may map to the code a client
+	 * sees. One that {@link RefusalDetailSchema} refuses reads as absent, keeping the reason.
+	 */
+	detail: z.optional(z.catch(z.optional(RefusalDetailSchema), undefined)),
 });
 /** A typed refusal returned by an admission decider. */
 export type Refusal = z.infer<typeof RefusalSchema>;

@@ -8,20 +8,32 @@ use crate::StreamError;
 use crate::transport::poll::{Buffered, Chunks};
 
 /// Records the STOP_SENDING code so a test can assert which registry it came from.
-#[derive(Default)]
+/// Shared with the test, so the codes outlive a dropped reader.
+#[derive(Default, Clone)]
 struct StopLog {
-	stops: Vec<u32>,
+	stops: Arc<std::sync::Mutex<Vec<u32>>>,
+	/// Whether the peer finished the stream; otherwise it parks.
+	fin: bool,
+}
+
+impl StopLog {
+	fn stops(&self) -> Vec<u32> {
+		self.stops.lock().unwrap().clone()
+	}
 }
 
 impl Chunks for StopLog {
 	type Error = crate::lite::test_transport::SinkError;
 
 	fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<Bytes>, Self::Error>> {
-		Poll::Ready(Ok(None))
+		match self.fin {
+			true => Poll::Ready(Ok(None)),
+			false => Poll::Pending,
+		}
 	}
 
 	fn stop(&mut self, code: u32) {
-		self.stops.push(code);
+		self.stops.lock().unwrap().push(code);
 	}
 }
 
@@ -137,7 +149,14 @@ fn a_read_tells_a_cut_stream_from_malformed_bytes() {
 	reader.stream.get_mut().fin = true;
 	assert!(matches!(
 		reader.poll_recv::<lite::Probe>(waiter),
-		Poll::Ready(Recv::Reset(_))
+		Poll::Ready(Recv::Truncated(_))
+	));
+
+	let mut reader = queue(&[&bytes[..2]], version);
+	reader.stream.get_mut().reset = true;
+	assert!(matches!(
+		reader.poll_recv::<lite::Probe>(waiter),
+		Poll::Ready(Recv::Reset(..))
 	));
 
 	// A body cut short inside its declared size is malformed.
@@ -166,7 +185,7 @@ fn abort_stops_with_a_stream_code() {
 		let mut reader = stop_log(VERSION);
 		reader.abort(&err);
 		assert_eq!(
-			reader.stream.get_ref().stops,
+			reader.stream.get_ref().stops(),
 			vec![expected],
 			"{err:?} used the wrong registry"
 		);
@@ -187,9 +206,52 @@ fn abort_stops_with_the_negotiated_protocols_code() {
 	let mut ietf = stop_log(crate::ietf::Version::Draft22);
 	ietf.abort(&Error::Stream(StreamError::Old));
 
-	assert_eq!(lite.stream.get_ref().stops, vec![StreamError::Old.to_code()]);
-	assert_eq!(ietf.stream.get_ref().stops, vec![crate::ietf::error::INTERNAL_ERROR]);
-	assert_ne!(lite.stream.get_ref().stops, ietf.stream.get_ref().stops);
+	assert_eq!(lite.stream.get_ref().stops(), vec![StreamError::Old.to_code()]);
+	assert_eq!(ietf.stream.get_ref().stops(), vec![crate::ietf::error::INTERNAL_ERROR]);
+	assert_ne!(lite.stream.get_ref().stops(), ietf.stream.get_ref().stops());
+}
+
+/// A requester that walks away by dropping its reader cancels, the same code a dropped
+/// [`Writer`](super::super::Writer) resets with, so the peer never reads it as a fault. Once
+/// per stream: an explicit abort keeps its own code, and a finished stream has nothing left
+/// to stop.
+#[test]
+fn drop_stops_with_cancel() {
+	for version in [
+		crate::Version::from(crate::lite::Version::Lite05),
+		crate::Version::from(crate::ietf::Version::Draft22),
+	] {
+		let log = StopLog::default();
+		drop(Reader::new(Buffered::new(log.clone()), version));
+		assert_eq!(
+			log.stops()
+				.iter()
+				.map(|&code| version.decode_stream_code(code))
+				.collect::<Vec<_>>(),
+			vec![StreamError::Cancel],
+			"{version:?}"
+		);
+	}
+
+	let log = StopLog::default();
+	let mut reader = Reader::new(Buffered::new(log.clone()), crate::lite::Version::Lite05);
+	reader.abort(StreamError::Unauthorized);
+	drop(reader);
+	assert_eq!(log.stops(), vec![StreamError::Unauthorized.to_code()]);
+
+	// Read to the FIN or not, a finished stream has nothing left to stop.
+	for read in [false, true] {
+		let log = StopLog {
+			fin: true,
+			..Default::default()
+		};
+		let mut reader = Reader::new(Buffered::new(log.clone()), crate::lite::Version::Lite05);
+		if read {
+			assert!(matches!(reader.poll_closed(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
+		}
+		drop(reader);
+		assert!(log.stops().is_empty(), "read: {read}");
+	}
 }
 
 /// Counts wakes delivered to a parked consumer.
@@ -248,6 +310,9 @@ impl Chunks for Queue {
 
 	fn poll_read_chunk(&mut self, _: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Self::Error>> {
 		let Some(chunk) = self.chunks.pop_front() else {
+			if self.reset {
+				return Poll::Ready(Err(Default::default()));
+			}
 			return match self.fin {
 				true => Poll::Ready(Ok(None)),
 				false => Poll::Pending,
@@ -322,7 +387,7 @@ fn only_a_local_eviction_marks_the_reader() {
 		kind: crate::transport::CloseKind::Transport,
 		stream: Some(crate::StreamError::Evicted.to_code()),
 	};
-	let err = read_error(&version, &mut evicted, peer);
+	let err = read_error(&version, &mut evicted, &Default::default(), peer);
 	assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
 	assert!(!evicted, "a peer's reset is not this side's eviction");
 
@@ -330,7 +395,7 @@ fn only_a_local_eviction_marks_the_reader() {
 		kind: crate::transport::CloseKind::Evicted,
 		stream: None,
 	};
-	let err = read_error(&version, &mut evicted, local);
+	let err = read_error(&version, &mut evicted, &Default::default(), local);
 	assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
 	assert!(evicted);
 }
@@ -344,13 +409,13 @@ fn a_message_across_chunks_waits_for_its_body() {
 	let waiter = &kio::Waiter::noop();
 	let version = crate::lite::Version::Lite05;
 	let mut goaway = |r: &mut Decoder<'_>| Ok(crate::lite::Goaway::decode(r, version)?.uri.into_owned());
-	assert!(reader.poll_decode_with(waiter, &mut goaway).is_pending());
+	assert!(reader.poll_recv_with(waiter, &mut goaway).is_pending());
 	assert_eq!(reader.want, 4, "the prefix declared the whole message");
 
 	reader.stream.get_mut().chunks.push_back(b"bnext");
 	assert!(matches!(
-		reader.poll_decode_with(waiter, &mut goaway),
-		Poll::Ready(Ok(uri)) if uri == "ab"
+		reader.poll_recv_with(waiter, &mut goaway),
+		Poll::Ready(Recv::Message(uri)) if uri == "ab"
 	));
 	assert_eq!(leased(&mut reader), 4, "what follows the message stays leased");
 	assert!(reader.scratch.is_empty() || reader.scratch.capacity() <= SCRATCH_KEEP);
@@ -404,18 +469,18 @@ fn refuses_frame_with<V: StreamCodes + Into<Form> + Copy>(
 ) {
 	let mut reader = queue(&[prefix, b"following bytes"], version);
 	let waiter = &kio::Waiter::noop();
-	let result = reader.poll_decode_with(waiter, decode);
+	let result = reader.poll_recv_with(waiter, decode);
 	if oversized {
 		assert!(
 			matches!(
 				result,
-				Poll::Ready(Err(Error::Decode(DecodeError::MessageTooLarge { .. })))
+				Poll::Ready(Recv::Malformed(DecodeError::MessageTooLarge { .. }))
 			),
 			"{result:?}"
 		);
 	} else {
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Decode(DecodeError::InvalidValue)))),
+			matches!(result, Poll::Ready(Recv::Malformed(DecodeError::InvalidValue))),
 			"{result:?}"
 		);
 	}
@@ -750,7 +815,7 @@ impl Pause for Credited {
 		}
 	}
 
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, _reopened: bool) -> bool {
 		self.paused.push(self.held);
 		true
 	}

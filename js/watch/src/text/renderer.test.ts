@@ -295,7 +295,7 @@ describe("sanitizeCue", () => {
 
 describe("Renderer", () => {
 	test("holds the selected rendition's catalog delay in the shared clock while it can render", async () => {
-		const config = new Signal<Catalog.TextConfig | undefined>({ delay: 300 } as Catalog.TextConfig);
+		const config = new Signal<Catalog.TextConfig | undefined>({ format: "vtt", delay: 300 } as Catalog.TextConfig);
 		const source = {
 			in: { broadcast: new Signal(undefined) },
 			out: { config, track: new Signal(undefined) },
@@ -321,6 +321,8 @@ describe("Renderer", () => {
 			container.set({} as HTMLElement);
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
+			config.set({ format: "ttml", delay: 500 } as Catalog.TextConfig);
+			await waitFor(sync.out.delay, (value) => value.isZero());
 			config.set(undefined);
 			await waitFor(sync.out.delay, (value) => value.isZero());
 			expect(sync.out.delay.peek()).toEqual(Duration.ZERO);

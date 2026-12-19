@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::task::Poll;
 
+#[cfg(test)]
 use kio::clock::Instant;
 use moq_mux::container::Read as Encoded;
 use std::time::Duration;
@@ -12,10 +13,10 @@ use bytes::Bytes;
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
 use super::{Rejected, Submitted};
-use crate::jitter::{self, Target};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
 pub use moq_mux::container::Delay;
+use moq_mux::estimate::{Mode, Target};
 
 /// The most lost media concealed per gap; the rest is a [`Read::Gap`]. libopus CELT turns to
 /// noise past five lost packets (100 ms at 20 ms), still about -20 dB below the speech it
@@ -65,7 +66,8 @@ pub enum Read {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Start {
-	/// Decode every cached group.
+	/// Start as far back as [`Delay::max`] (zero by default) plus the track's warmup allows.
+	/// To decode every cached group, leave [`Delay::min`] unset and set [`Delay::max`] to `None`.
 	#[default]
 	Oldest,
 	/// Start at the group covering the live edge less the playout delay and the catalog's
@@ -126,8 +128,8 @@ pub struct Options {
 	/// playhead, reported by [`Consumer::delay`], and where a cold join starts. With
 	/// [`estimate`](Self::estimate) it is a floor under the measured delay instead. A
 	/// [`Start::Latest`] subscription states whichever delay the player holds as its min,
-	/// following the estimate; a [`Start::Oldest`] one states none, reaching back to the oldest
-	/// group.
+	/// following the estimate; a [`Start::Oldest`] one states none, reaching back by [`Delay::max`]
+	/// plus the track's warmup.
 	/// A `min` beyond the track's max age is refused. [`Delay::max`] is how far a group may fall
 	/// behind the live edge before the subscription skips it, and how long a missing group is
 	/// waited for; it adds no buffering.
@@ -225,8 +227,6 @@ pub struct Consumer {
 	/// The playout delay the subscription states as its [`Delay::min`] in place of
 	/// [`Options::delay`]'s.
 	stated: Duration,
-	/// Where arrival times are measured from.
-	origin: Instant,
 	/// Packets read and observed but not yet decoded, held by the [`Backpressure`] gate,
 	/// each with when it arrived, and how many of them are gaps or ends.
 	pending: VecDeque<(Encoded, kio::clock::Instant)>,
@@ -243,8 +243,6 @@ pub struct Consumer {
 	boundary: Option<Duration>,
 	/// The duration of the latest decoded packet, which the next one is taken to match.
 	frame: Duration,
-	/// The group of the latest end read, until a later group or a loss arrives.
-	declared: Option<u64>,
 	/// What [`stats`](Self::stats) reports.
 	stats: Stats,
 	/// Whether the latest packet was rejected, so a run of rejections warns once.
@@ -266,6 +264,8 @@ enum Next {
 /// A packet the decoder was handed and has not readied output for.
 #[derive(Clone)]
 struct Held {
+	/// The last concealed packet before residual silence.
+	fade: bool,
 	timestamp: moq_net::Timestamp,
 	/// The group it arrived in, or `None` for a concealed loss.
 	group: Option<u64>,
@@ -298,11 +298,6 @@ struct ActivitySpan {
 	arrived: Option<kio::clock::Instant>,
 }
 
-/// A target in `f64` milliseconds as a [`Duration`].
-fn from_millis(millis: f64) -> Duration {
-	Duration::from_secs_f64(millis / 1000.0)
-}
-
 impl Consumer {
 	/// Subscribe to `name` in `broadcast`, using the catalog entry to pick the
 	/// codec.
@@ -323,6 +318,11 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
+		Self::prepare(catalog, options)?.subscribe(binding, name).await
+	}
+
+	/// Open the decoder before requesting the rendition's broadcast.
+	pub fn prepare(catalog: &hang::catalog::AudioConfig, options: Options) -> Result<Prepared<'_>, Error> {
 		// Only a codec, layout, or description the decoder refuses is a capability refusal.
 		// Codec faults and conditions learned from the subscription, such as retention,
 		// keep their original errors.
@@ -342,12 +342,50 @@ impl Consumer {
 			return Err(Error::Unsupported("output sample rate must be > 0".into()));
 		}
 
+		Ok(Prepared {
+			catalog,
+			options,
+			decoder,
+			sample_rate,
+			layout,
+			remix,
+		})
+	}
+}
+
+/// An open decoder ready to subscribe to its catalog rendition.
+pub struct Prepared<'a> {
+	catalog: &'a hang::catalog::AudioConfig,
+	options: Options,
+	decoder: Decoder,
+	sample_rate: u32,
+	layout: Layout,
+	remix: Option<Remix>,
+}
+
+impl Prepared<'_> {
+	/// Subscribe through the resolved binding, reusing the open decoder.
+	pub async fn subscribe(self, binding: &moq_mux::Binding, name: impl Into<String>) -> Result<Consumer, Error> {
+		let Self {
+			catalog,
+			options,
+			decoder,
+			sample_rate,
+			layout,
+			remix,
+		} = self;
 		let name = name.into();
 		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
-		let target = Target::new(options.delay.min.unwrap_or_default(), options.estimate, catalog.jitter);
+		let delay = options.delay.min.unwrap_or_default();
+		let mode = if options.estimate {
+			Mode::Auto(delay)
+		} else {
+			Mode::Fixed(delay)
+		};
+		let target = Target::new(mode, catalog.jitter);
 		// The subscription states the playout delay as its min from the start, the estimate's cold
 		// start included, so a live join reaches back by it (see `next`).
-		let stated = from_millis(target.millis());
+		let stated = target.delay();
 		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
 		// The whole delay from the start, as the container keeps it: the transport enforces the
 		// max too, so a narrower one while joining would drop the groups queued behind a reader
@@ -393,7 +431,7 @@ impl Consumer {
 		// the max delay alone.
 		let track = playout.consumer(track, container);
 
-		Ok(Self {
+		Ok(Consumer {
 			target,
 			stated,
 			decoder,
@@ -421,7 +459,6 @@ impl Consumer {
 			end: None,
 			end_group: 0,
 			terminal_start: None,
-			origin: now(),
 			pending: VecDeque::new(),
 			breaks: 0,
 			popped: None,
@@ -430,13 +467,14 @@ impl Consumer {
 			gate: None,
 			boundary: None,
 			frame: Duration::ZERO,
-			declared: None,
 			steps: VecDeque::new(),
 			stats: Stats::default(),
 			rejecting: false,
 		})
 	}
+}
 
+impl Consumer {
 	/// The decoder backend name in use, e.g. `"libopus"`, `"symphonia"`, or `"mediafoundation"`.
 	pub fn name(&self) -> &str {
 		self.decoder.name()
@@ -493,7 +531,7 @@ impl Consumer {
 	/// ([`moq_mux::container::Consumer::arrival`]), so neither a hole the container waits out nor
 	/// a late read holds the packets behind it as jitter.
 	pub fn delay(&self) -> Duration {
-		from_millis(self.target.millis())
+		self.target.delay()
 	}
 
 	// The delay the subscription carries; see [`subscribed`].
@@ -570,6 +608,7 @@ impl Consumer {
 					// carries no media.
 					let track_start = first && self.track.is_skipped(0..group);
 					let held = Held {
+						fade: false,
 						timestamp: frame.timestamp,
 						group: Some(group),
 						track_start,
@@ -876,6 +915,7 @@ impl Consumer {
 		let mut concealed = 0;
 		while concealed < packets {
 			let held = Held {
+				fade: concealed + 1 == packets && discontinuous(advance(start, packets * samples, rate)?, resume)?,
 				timestamp: advance(start, concealed * samples, rate)?,
 				group: None,
 				track_start: false,
@@ -917,13 +957,24 @@ impl Consumer {
 		self.delay_trimmed += trimmed;
 		let activity = decoded.activity;
 		let mut decoded = decoded.samples;
+		if packet.fade {
+			// Before resampling, while the end of the concealed packet is still known.
+			let channels = self.decoder.layout().channels() as usize;
+			let fade = (rate as usize / 500).min(decoded.len() / channels);
+			for (i, frame) in decoded.rchunks_exact_mut(channels).take(fade).enumerate() {
+				let gain = i as f32 / fade as f32;
+				for sample in frame {
+					*sample *= gain * gain * (3.0 - 2.0 * gain);
+				}
+			}
+		}
 		// The packet's duration as the codec states it, never read off the
 		// timestamps: those carry every tune-in and hole along with the spacing.
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
 		// Concealment is the same length as the packet before it, and primes nothing.
 		if covered > 0 && !concealed {
-			self.target.set_frame(covered as f64 * 1000.0 / rate as f64);
 			self.frame = Duration::from_secs_f64(covered as f64 / rate as f64);
+			self.target.set_frame(self.frame);
 			self.primed = self.primed.saturating_add(self.frame).min(self.warmup);
 		}
 		if let Some(end) = self.end {
@@ -1110,33 +1161,7 @@ impl Consumer {
 					));
 				}
 				Some(Ok(Some(read))) => {
-					// The estimator times arrivals, so it learns of a declared silence as the
-					// packets around it arrive rather than as they decode. The end's own group
-					// carries the stopped encoder's final packets, which end the speech before
-					// the silence, so only a later group, or a loss, says the silence it
-					// measures across was declared. A loss forgets the end, but the silence
-					// across it stays declared.
-					match &read {
-						Encoded::End { group, .. } => self.declared = Some(*group),
-						Encoded::Frame { group, .. } if self.declared.is_some_and(|end| end != *group) => {
-							self.declared = None;
-							self.target.end();
-						}
-						Encoded::Gap { .. } if self.declared.take().is_some() => self.target.end(),
-						_ => {}
-					}
-					// A backlog group the container dropped unread is never observed, so the
-					// estimator learns when it arrived instead: a join lasts until its skipped
-					// backlog has.
-					if let Some(backlog) = self.track.backlog() {
-						self.target.backlog(jitter::millis(backlog.duration_since(self.origin)));
-					}
-					// Every packet the container hands over is an arrival, including one the
-					// decoder will refuse, so it is observed before anything can fail.
-					// When the packet landed, not when it was read: a hole the container waits out
-					// holds the packets behind it, which arrived on time. The estimator and the
-					// gate's hold both count from it.
-					let landed = self.track.arrival().unwrap_or_else(now);
+					let landed = self.target.read(&self.track, &read);
 					match &read {
 						Encoded::Frame { frame, .. } => {
 							// Counted as read, not as the gate admits it, so a packet held encoded is
@@ -1144,11 +1169,6 @@ impl Consumer {
 							self.stats.frames += 1;
 							self.stats.bytes += frame.payload.len() as u64;
 							self.stats.arrival = Some(hang::echo::Arrival::new(frame.timestamp, kio::clock::wall()));
-							if let Some(scale) = frame.timestamp.scale() {
-								let arrival = jitter::millis(landed.duration_since(self.origin));
-								let media = frame.timestamp.value() as f64 * 1000.0 / scale.as_u64() as f64;
-								self.target.observe(arrival, media);
-							}
 						}
 						_ => self.breaks += 1,
 					}
@@ -1377,11 +1397,6 @@ impl Consumer {
 			activity,
 		})
 	}
-}
-
-/// The receiver's monotonic clock.
-fn now() -> Instant {
-	Instant::now()
 }
 
 /// Whether `timestamp` fails to continue `expected`, leaving a hole (or an
@@ -2877,10 +2892,10 @@ mod tests {
 		assert_eq!(stamps, [0, 20_000]);
 	}
 
-	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.
+	/// What [`opus_loss`] reads: frames as (start, samples, RMS, last sample) and gaps as (start, duration), in µs.
 	#[derive(Debug, PartialEq)]
 	enum Event {
-		Frame(u128, usize, f32),
+		Frame(u128, usize, f32, f32),
 		Gap(u128, u128),
 		End(u128),
 	}
@@ -2950,7 +2965,12 @@ mod tests {
 						.map(|b| f32::from_le_bytes(*b))
 						.collect();
 					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
-					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
+					Event::Frame(
+						frame.timestamp.as_micros().unwrap(),
+						pcm.len(),
+						rms,
+						*pcm.last().unwrap(),
+					)
 				}
 				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
 				Read::End { end } => Event::End(end.as_micros().unwrap()),
@@ -2974,7 +2994,7 @@ mod tests {
 		let frames: Vec<(u128, usize)> = events
 			.iter()
 			.filter_map(|event| match event {
-				Event::Frame(at, len, _) => Some((*at, *len)),
+				Event::Frame(at, len, _, _) => Some((*at, *len)),
 				_ => None,
 			})
 			.collect();
@@ -2988,7 +3008,7 @@ mod tests {
 		let mut total = 0;
 		let mut quietest = f32::MAX;
 		for event in events {
-			if let Event::Frame(at, len, rms) = event {
+			if let Event::Frame(at, len, rms, _) = event {
 				total += len;
 				if range.contains(at) {
 					quietest = quietest.min(*rms);
@@ -3025,6 +3045,21 @@ mod tests {
 		assert!(contiguous(&events), "{events:?}");
 		let (total, _) = heard(&events, 0..0);
 		assert_eq!(total, 20 * 120 - 312);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn only_fade_concealment_into_a_remaining_gap() {
+		for (ms, lost, fades) in [(20, 5..10, false), (20, 5..11, true), (60, 5..7, true)] {
+			let config = EncodeConfig {
+				frame_duration: Duration::from_millis(ms),
+				..EncodeConfig::new(48_000, Layout::Mono)
+			};
+			let events = opus_loss(config, lost, Loss::Stamps).await;
+			let Event::Frame(_, _, _, last) = events[5 + (100 / ms) as usize - 1] else {
+				panic!("{events:?}");
+			};
+			assert_eq!(last == 0.0, fades, "{events:?}");
+		}
 	}
 
 	/// A loss past [`CONCEAL_MAX`] conceals its first 100 ms and reads the rest as a gap.
@@ -3083,7 +3118,7 @@ mod tests {
 			let loudest = events
 				.iter()
 				.filter_map(|event| match event {
-					Event::Frame(at, _, rms) if (100_000..140_000).contains(at) => Some(*rms),
+					Event::Frame(at, _, rms, _) if (100_000..140_000).contains(at) => Some(*rms),
 					_ => None,
 				})
 				.fold(0f32, f32::max);
@@ -4353,14 +4388,17 @@ mod tests {
 		assert_eq!(delivered, PACED + 300);
 
 		// Every packet observed: the estimator fed the same arrivals directly, after each one.
-		let mut target = crate::jitter::Target::new(Duration::ZERO, true, None);
-		target.set_frame(20.0);
+		let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
+		target.set_frame(Duration::from_millis(20));
 		let mut direct = Vec::new();
 		let events = flushes();
 		for (index, &(at, media)) in events.iter().enumerate() {
-			target.observe(at as f64, media as f64);
+			target.observe(
+				Instant::ZERO.saturating_add(Duration::from_millis(at)),
+				Duration::from_millis(media),
+			);
 			if events.get(index + 1).is_none_or(|next| next.0 != at) {
-				direct.push(target.millis());
+				direct.push(crate::jitter::millis(target.delay()));
 			}
 		}
 		assert_eq!(series, direct);

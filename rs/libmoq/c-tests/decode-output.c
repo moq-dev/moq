@@ -118,7 +118,7 @@ typedef struct {
     int32_t catalog_snapshot; // first snapshot held for the decodes (0 until it arrives)
     // Current decode: what was requested and what arrived.
     uint32_t want_format, want_width, want_height, want_size;
-    int got_frame, done_frame;
+    int got_frame, done_frame, wanted, done_demand;
 } ctx_t;
 
 static void on_broadcast(void *ud, int32_t broadcast) {
@@ -150,6 +150,17 @@ static void on_catalog(void *ud, int32_t catalog) {
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
     if (catalog > 0) moq_consume_catalog_free((uint32_t)catalog);
+}
+
+static void on_demand(void *ud, int32_t status) {
+    ctx_t *c = (ctx_t *)ud;
+    pthread_mutex_lock(&c->mu);
+    if (status <= 0)
+        c->done_demand = 1;
+    else
+        c->wanted = status == MOQ_DEMAND_WANTED;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
 }
 
 static void on_read(void *ud, int32_t read_id) {
@@ -214,14 +225,26 @@ static void decode_once(ctx_t *c, int32_t catalog, const moq_video_decoder_outpu
     c->want_size = want_size;
     c->got_frame = 0;
     c->done_frame = 0;
+    c->wanted = 0;
+    c->done_demand = 0;
     pthread_mutex_unlock(&c->mu);
 
     int32_t consumer = moq_decode_video((uint32_t)catalog, 0, output, on_read, c);
 
     if (consumer <= 0) fail("error: moq_decode_video failed: %d (%s)\n", consumer, moq_error());
 
-    // Keep feeding the encoder so the subscriber has live frames whatever
-    // group boundary it landed on.
+    // Decoder setup is asynchronous, and writes before subscription are discarded.
+    int32_t watcher = moq_encode_video_demand((uint32_t)producer, on_demand, c);
+    if (watcher <= 0) fail("error: moq_encode_video_demand failed (%s)\n", moq_error());
+    pthread_mutex_lock(&c->mu);
+    wait_for(&c->mu, &c->cv, &c->wanted, 10.0);
+    pthread_mutex_unlock(&c->mu);
+    if (moq_publish_demand_cancel((uint32_t)watcher) < 0)
+        fail("error: moq_publish_demand_cancel failed (%s)\n", moq_error());
+    pthread_mutex_lock(&c->mu);
+    wait_for(&c->mu, &c->cv, &c->done_demand, 10.0);
+    pthread_mutex_unlock(&c->mu);
+
     publish_frames(producer, 15);
 
     pthread_mutex_lock(&c->mu);
@@ -261,10 +284,6 @@ int main(void) {
     moq_video_encoder_output output = {MOQ_VIDEO_CODEC_H264, 0, 0, MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE, NULL, 0};
     int32_t producer = moq_encode_video((uint32_t)broadcast, NULL, 0, &input, &output, NULL);
     if (producer <= 0) fail("error: moq_encode_video failed: %d (%s)\n", producer, moq_error());
-
-    if (moq_encode_video_cut((uint32_t)producer) < 0)
-        fail("error: moq_encode_video_cut failed (%s)\n", moq_error());
-    publish_frames(producer, 5);
 
     int32_t request = moq_origin_request((uint32_t)origin, path, strlen(path), 0, on_broadcast, &c);
     if (request <= 0) fail("error: moq_origin_request failed: %d\n", request);

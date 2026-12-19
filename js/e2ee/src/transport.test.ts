@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { type Broadcast, Connection, Identity, Origin, type Path, Time } from "@moq/net";
 // The in-memory WebTransport pair @moq/net tests with; not part of its published surface.
-import { createMockTransportPair } from "../../net/src/mock.ts";
+import { createMockTransportPair, manual } from "../../net/src/mock.ts";
 import * as Protected from "./broadcast.ts";
 import { Credential } from "./credential.ts";
 import { defined } from "./defined.test-util.ts";
@@ -138,6 +138,10 @@ for (const [name, protocol, routed] of [
 	["moq-lite-05", "moq-lite-05", false],
 ] as const)
 	test(`${name}: datagrams roundtrip encrypted`, async () => {
+		// Both ends' datagram tracks age what they hold for 20 ms on the clock current when the
+		// track is created, and a slow host can stall that long before `recv` reads it. A frozen
+		// clock keeps the datagram live for however long the host takes.
+		using _frozen = manual();
 		const { publisher, subscriber, close } = await session(protocol);
 		const cred = credential();
 		const generation = cred.produce("meeting.hang");

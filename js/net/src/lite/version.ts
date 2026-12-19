@@ -14,8 +14,6 @@ export const Version = {
 	/// Lite-07.
 	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
-	/// Work-in-progress lite-08, only negotiated when explicitly offered. Its wire is lite-07's so far.
-	DRAFT_08: 0xff0dad08,
 } as const;
 
 export type Version = (typeof Version)[keyof typeof Version];
@@ -69,6 +67,21 @@ export function hasTrackStream(version: Version): boolean {
 			return false;
 		default:
 			return true;
+	}
+}
+
+/**
+ * Whether the session serves the FETCH control stream (0x3).
+ *
+ * Present in lite-05 and lite-06; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
+ */
+export function hasFetch(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return true;
+		default:
+			return false;
 	}
 }
 
@@ -472,9 +485,6 @@ export const ALPN_06 = "moq-lite-06";
 /// The ALPN string for Draft07.
 export const ALPN_07 = "moq-lite-07";
 
-/// The ALPN string for the work-in-progress Draft08, offered only when a caller names it.
-export const ALPN_08_WIP = "moq-lite-08-wip";
-
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_01]: "moq-lite-01",
 	[Version.DRAFT_02]: "moq-lite-02",
@@ -483,7 +493,6 @@ const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_05]: "moq-lite-05",
 	[Version.DRAFT_06]: "moq-lite-06",
 	[Version.DRAFT_07]: "moq-lite-07",
-	[Version.DRAFT_08]: "moq-lite-08-wip",
 };
 
 export function versionName(v: Version): string {

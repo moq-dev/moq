@@ -40,6 +40,7 @@ crate::channel::handle_traits!(Consumer { state, counts });
 ///
 /// Zero-to-one transitions share the state lock with idle teardown. Existing
 /// demand can be incremented without relocking when closed-channel reads are allowed.
+#[cfg_attr(debug_assertions, track_caller)]
 fn mint<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>, only_open: bool) -> Option<Consumer<T>> {
 	let first = if !only_open && counts.join_consumers() {
 		// The successful increment keeps the count above zero, so an idle teardown
@@ -66,12 +67,15 @@ fn mint<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>, only_open: bool) -> Op
 }
 
 /// Mint a consumer, whether or not the channel is still open. A closed channel's
-/// consumer reads its final value and then reports the closure.
+/// consumer reads its final value, which only [`Producer::write_any`](crate::Producer::write_any)
+/// still changes, and then reports the closure.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn consume<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>) -> Consumer<T> {
 	mint(state, counts, false).expect("minting is infallible for an open-or-closed channel")
 }
 
 /// Mint a consumer only while the channel is open.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn consume_open<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>) -> Option<Consumer<T>> {
 	mint(state, counts, true)
 }
@@ -136,7 +140,7 @@ impl<T> Consumer<T> {
 	/// channel is still open, registers the [`Waiter`] for notification.
 	/// Returns `Err(`[`Ref`]`)` if the channel has been closed while the
 	/// condition returned by `f` is still pending.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
@@ -168,6 +172,7 @@ impl<T> Consumer<T> {
 	}
 
 	/// Get read-only access to the shared state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}

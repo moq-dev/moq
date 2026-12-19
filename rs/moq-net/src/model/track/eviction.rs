@@ -1,7 +1,7 @@
 use super::*;
 
 /// Cache eviction order, per-track byte debt, departure markers, reader eviction inboxes,
-/// evicted-group tracking, and unresolved cut spans.
+/// and unresolved cut spans.
 #[derive(Default)]
 pub(super) struct Eviction {
 	/// Eviction order under memory pressure as (key, stamp): every cached
@@ -17,11 +17,6 @@ pub(super) struct Eviction {
 	/// track's own oldest groups. Per track, so eviction lands proportionally to
 	/// what each track writes and never touches another track's cache.
 	pub(super) debt: u64,
-	/// The key and start of the highest-key group that left the cache holding a
-	/// checked start (see [`group::Origin::Bound`]). Eviction is not a key prefix, so a
-	/// group above it is checked against it as well as its cached neighbors; one at or below
-	/// it may have lost its lower bound. One entry, so nothing grows with the cache.
-	pub(super) evicted: Option<(u64, Timestamp)>,
 	/// The keys from the lowest through the highest whose live copy was given up unfinished
 	/// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
 	/// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
@@ -34,7 +29,10 @@ pub(super) struct Eviction {
 	/// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	/// so one at most per cached group and one below them all. It is still the immediate
 	/// successor of the group below it, which a read judges by and a time start past it is
-	/// not placed in (see [`TrackState::departed_above`]).
+	/// not placed in (see [`TrackState::departed_above`]). It keeps the lowest stamped group
+	/// gone up to the next cached one, so an empty departure cannot hide a stamped one above it.
+	/// A group landing again at a record's key drops that stamp with the record, which only
+	/// loosens media expiry below it until the wall clock catches up.
 	///
 	/// That bound is deliberate: keeping every departure a reader's disjoint ranges might
 	/// judge by would grow with eviction history rather than with the cache. A reader whose

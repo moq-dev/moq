@@ -16,8 +16,10 @@ declare global {
 		moqGpu: {
 			/** Lose every device and withhold every later adapter. */
 			lose(): void;
-			/** Devices still owned by renderers. */
+			/** Devices created and not destroyed. Renderers share one and never destroy it. */
 			readonly devices: number;
+			/** WebGPU canvases configured and not yet unconfigured. */
+			readonly surfaces: number;
 			/** What a WebGPU canvas showed after its latest submit, or undefined for any other canvas. */
 			copy(canvas: HTMLCanvasElement): OffscreenCanvas | undefined;
 		};
@@ -59,11 +61,19 @@ GPUAdapter.prototype.requestDevice = async function (
 // A WebGPU canvas reads back as transparent once its frame is presented, so copy every configured
 // canvas right after each submit, while the drawn texture is still current.
 const copies = new Map<HTMLCanvasElement, OffscreenCanvas>();
+const surfaces = new Set<GPUCanvasContext>();
 
 const configure = GPUCanvasContext.prototype.configure;
 GPUCanvasContext.prototype.configure = function (this: GPUCanvasContext, config: GPUCanvasConfiguration) {
 	if (this.canvas instanceof HTMLCanvasElement) copies.set(this.canvas, new OffscreenCanvas(1, 1));
+	surfaces.add(this);
 	return configure.call(this, config);
+};
+
+const unconfigure = GPUCanvasContext.prototype.unconfigure;
+GPUCanvasContext.prototype.unconfigure = function (this: GPUCanvasContext) {
+	surfaces.delete(this);
+	return unconfigure.call(this);
 };
 
 const submit = GPUQueue.prototype.submit;
@@ -79,6 +89,9 @@ GPUQueue.prototype.submit = function (this: GPUQueue, buffers: Iterable<GPUComma
 window.moqGpu = {
 	get devices() {
 		return devices;
+	},
+	get surfaces() {
+		return surfaces.size;
 	},
 	lose() {
 		withheld = true;

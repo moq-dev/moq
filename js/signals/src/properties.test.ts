@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { Effect, Signal } from "./index.ts";
+import { Computed, Derived, Effect, Once, race, Signal } from "./index.ts";
+
+const settings = { seed: Number(process.env.MOQ_SIGNALS_SEED ?? 0x7369676e), numRuns: 256 };
 
 // Class instances compare by identity, so two boxes holding the same value are never equal.
 class Box {
@@ -273,6 +275,133 @@ test("signal notifies listeners exactly when the value changes", async () => {
 				for (const dispose of real.dispose.values()) dispose();
 			}
 		}),
-		{ seed: 0x7369676e, numRuns: 256 },
+		settings,
+	);
+});
+
+// Signals batch on the microtask queue. A write made inside a subscriber
+// schedules another batch before the downstream effect runs.
+test("diamond joins see one consistent pair per nested batch", async () => {
+	await fc.assert(
+		fc.asyncProperty(
+			fc.boolean(),
+			fc.array(fc.array(fc.integer({ min: -8, max: 8 }), { minLength: 1 }), { minLength: 1 }),
+			async (computed, batches) => {
+				const input = new Signal(0);
+				const root = new Signal(0);
+				const stop = input.subscribe((n) => {
+					root.set(n + 1);
+					root.set(n);
+				});
+				const branch = (scale: number) =>
+					computed ? new Computed((e) => e.get(root) * scale) : new Derived([root], (n) => n * scale);
+				const left = branch(2),
+					right = branch(3);
+				const seen: unknown[] = [];
+				const join = new Effect((e) => {
+					seen.push([e.get(left), e.get(right)]);
+				});
+				const expected = [[0, 0]];
+				try {
+					await Promise.resolve();
+					for (const batch of batches) {
+						const before = input.peek();
+						for (const n of batch) input.set(n);
+						const n = input.peek();
+						if (n !== before) expected.push([2 * n, 3 * n]);
+						// input flush, root flush, branch runs and flushes, join
+						for (let i = 0; i < 5; i++) await Promise.resolve();
+						expect(seen).toEqual(expected);
+					}
+				} finally {
+					stop();
+					join.close();
+					if (left instanceof Computed) left.close();
+					if (right instanceof Computed) right.close();
+				}
+			},
+		),
+		settings,
+	);
+});
+
+test("Once settles exactly once and losing races stay settled", async () => {
+	await fc.assert(
+		fc.asyncProperty(fc.integer(), fc.integer(), fc.boolean(), fc.boolean(), async (a, b, reverse, early) => {
+			const first = new Once<number>(),
+				second = new Once<number>();
+			const seen: number[] = [];
+			const stop = first.subscribe((n) => {
+				if (n !== undefined) seen.push(n);
+			});
+			if (early) first.set(a);
+			const winner = race(reverse ? [second, first] : [first, second]);
+			if (!early) second.set(b);
+			expect(await winner).toBe(early ? a : b);
+			if (early) second.set(b);
+			else first.set(a);
+			expect(await first).toBe(a);
+			expect(await second).toBe(b);
+			expect(() => first.set(b)).toThrow();
+			expect(await race(reverse ? [second, first] : [first, second])).toBe(reverse ? b : a);
+			expect(seen).toEqual([a]);
+			stop();
+		}),
+		settings,
+	);
+});
+
+test("stale async cleanup, reentrant close and queued reruns", async () => {
+	await fc.assert(
+		fc.asyncProperty(
+			fc.constantFrom("cleanup", "pending", "resumed", "rerun"),
+			fc.array(fc.integer(), { minLength: 1 }),
+			async (when, writes) => {
+				const trigger = new Signal(0);
+				const release = Promise.withResolvers<void>();
+				const drained = Promise.withResolvers<void>();
+				const resumed = Promise.withResolvers<void>();
+				const reran = Promise.withResolvers<void>();
+				const log: string[] = [];
+				const effect = new Effect((e) => {
+					const n = e.get(trigger);
+					log.push(`run ${n}`);
+					if (n !== 0) {
+						reran.resolve();
+						return;
+					}
+					e.cleanup(() => log.push("dispose"));
+					e.cleanup(() => {
+						e.cleanup(() => log.push("nested"));
+						if (when === "cleanup") e.close();
+						drained.resolve();
+					});
+					e.spawn(async () => {
+						await release.promise;
+						e.cleanup(() => log.push("late"));
+						if (when === "resumed") e.close();
+						resumed.resolve();
+					});
+				});
+				try {
+					await Promise.resolve();
+					trigger.set(1);
+					await drained.promise;
+					if (when === "pending") effect.close();
+					for (const n of writes) trigger.set(n);
+					trigger.set(2);
+					expect(log).toEqual(["run 0", "nested", "dispose"]);
+					release.resolve();
+					await resumed.promise;
+					if (when === "rerun") await reran.promise;
+					effect.close();
+					expect(log).toEqual(["run 0", "nested", "dispose", "late", ...(when === "rerun" ? ["run 2"] : [])]);
+				} finally {
+					release.resolve();
+					effect.close();
+				}
+			},
+		),
+		settings,
 	);
 });

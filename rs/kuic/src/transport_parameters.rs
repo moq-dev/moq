@@ -98,6 +98,8 @@ macro_rules! make_struct {
             /// Frequency
             pub(crate) min_ack_delay: Option<VarInt>,
 
+            pub(crate) address_discovery: Option<AddressDiscovery>,
+
             /// The endpoint accepts RESET_STREAM_AT frames
             pub(crate) reset_stream_at: bool,
 
@@ -142,6 +144,7 @@ macro_rules! make_struct {
                     initial_src_cid: None,
                     grease_quic_bit: false,
                     min_ack_delay: None,
+                    address_discovery: None,
                     reset_stream_at: false,
                     initial_max_path_id: None,
 
@@ -178,6 +181,7 @@ impl TransportParameters {
 			initial_max_stream_data_uni: config.stream_receive_window(),
 			max_udp_payload_size: endpoint_config.max_udp_payload_size,
 			max_idle_timeout: config.max_idle_timeout().unwrap_or(VarInt(0)),
+			max_ack_delay: config.max_ack_delay_millis(),
 			disable_active_migration: server_config.is_some_and(|c| !c.migration),
 			active_connection_id_limit: if cid_gen.cid_len() == 0 {
 				2 // i.e. default, i.e. unsent
@@ -192,6 +196,7 @@ impl TransportParameters {
 			grease_quic_bit: endpoint_config.grease_quic_bit,
 			min_ack_delay: Some(VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap()),
 			reset_stream_at: config.reset_stream_at,
+			address_discovery: config.address_discovery.resolve(server_config.is_some()),
 			// A path is one more than the largest ID, starting from 0
 			initial_max_path_id: config
 				.max_paths
@@ -213,6 +218,27 @@ impl TransportParameters {
 	/// b) LOC_CID_COUNT used locally
 	pub(crate) fn issue_cids_limit(&self) -> u64 {
 		self.active_connection_id_limit.0.min(LOC_CID_COUNT)
+	}
+}
+
+/// draft-ietf-quic-address-discovery-01 §3, from the advertising endpoint's perspective.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum AddressDiscovery {
+	Send = 0,
+	Receive = 1,
+	Both = 2,
+}
+
+impl crate::transport::AddressDiscovery {
+	pub(crate) fn resolve(self, server: bool) -> Option<AddressDiscovery> {
+		Some(match self {
+			Self::Off => return None,
+			Self::Auto if server => AddressDiscovery::Send,
+			Self::Auto => AddressDiscovery::Receive,
+			Self::Send => AddressDiscovery::Send,
+			Self::Receive => AddressDiscovery::Receive,
+			Self::Both => AddressDiscovery::Both,
+		})
 	}
 }
 
@@ -377,6 +403,13 @@ impl TransportParameters {
 						w.write_var(0);
 					}
 				}
+				TransportParameterId::AddressDiscovery => {
+					if let Some(mode) = self.address_discovery {
+						w.write_var(id as u64);
+						w.write_var(1);
+						w.write_var(mode as u64);
+					}
+				}
 				TransportParameterId::MinAckDelayDraft07 => {
 					if let Some(x) = self.min_ack_delay {
 						w.write_var(id as u64);
@@ -498,6 +531,17 @@ impl TransportParameters {
 						return Err(Error::Malformed);
 					}
 					params.min_ack_delay = Some(r.get()?);
+				}
+				TransportParameterId::AddressDiscovery => {
+					if params.address_discovery.is_some() {
+						return Err(Error::Malformed);
+					}
+					params.address_discovery = Some(match r.take(len).get_var()? {
+						0 => AddressDiscovery::Send,
+						1 => AddressDiscovery::Receive,
+						2 => AddressDiscovery::Both,
+						_ => return Err(Error::IllegalValue),
+					});
 				}
 				TransportParameterId::ResetStreamAt => {
 					if len != 0 || params.reset_stream_at {
@@ -693,11 +737,12 @@ pub(crate) enum TransportParameterId {
 
 	// https://www.rfc-editor.org/rfc/rfc10069#section-2.1
 	InitialMaxPathId = 0x3E,
+	AddressDiscovery = 0x9f81a176,
 }
 
 impl TransportParameterId {
 	/// Array with all supported transport parameter IDs
-	const SUPPORTED: [Self; 25] = [
+	const SUPPORTED: [Self; 26] = [
 		Self::MaxIdleTimeout,
 		Self::MaxUdpPayloadSize,
 		Self::InitialMaxData,
@@ -723,6 +768,7 @@ impl TransportParameterId {
 		Self::MaxReceiveTimestampsPerAck,
 		Self::ReceiveTimestampsExponent,
 		Self::InitialMaxPathId,
+		Self::AddressDiscovery,
 	];
 }
 
@@ -762,6 +808,7 @@ impl TryFrom<u64> for TransportParameterId {
 			id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
 			id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
 			id if Self::InitialMaxPathId == id => Self::InitialMaxPathId,
+			id if Self::AddressDiscovery == id => Self::AddressDiscovery,
 			_ => return Err(()),
 		};
 		Ok(param)
@@ -807,6 +854,7 @@ mod test {
 			max_receive_timestamps_per_ack: 32u32.into(),
 			receive_timestamps_exponent: 3u32.into(),
 			initial_max_path_id: Some(crate::path::Id(3)),
+			address_discovery: Some(AddressDiscovery::Both),
 			..TransportParameters::default()
 		};
 		params.write(&mut buf);

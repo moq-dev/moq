@@ -1,4 +1,5 @@
 import { Duration, type Instant } from "@moq/clock";
+import { NO_MAX_DELAY } from "./internal.ts";
 import { max, min } from "./util/key.ts";
 import { Sorted } from "./util/sorted.ts";
 
@@ -24,7 +25,7 @@ export function grace(maxDelay: Duration): Duration {
 }
 
 // A budget of `NO_MAX_DELAY` milliseconds, which is no limit.
-const UNLIMITED = Duration.millis(Number.MAX_SAFE_INTEGER);
+const UNLIMITED = Duration.millis(NO_MAX_DELAY);
 
 /**
  * Maximum number of disjoint runs retained in a single {@link Ledger}, bounding memory even

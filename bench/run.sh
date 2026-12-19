@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.
+# BENCH_WORKLOAD=churn selects the publisher/viewer matrix on each requested transport.
 # The Cargo bench targets are swole's to time (see bench/README.md).
 # `--runtime` instead compares one multi-threaded Tokio
 # runtime with the same number of independent Tokio/epoll and io_uring workers
@@ -178,13 +179,28 @@ case $MODE in
         fi
         BASE=$MODE
         # Video stays on QUIC; chat (per-message cost) and fanout (per-byte cost) sweep the transports.
-        RELAY_CASES=(quic/video)
+        case ${BENCH_WORKLOAD:-default} in
+            default) RELAY_CASES=(quic/video) ;;
+            churn) RELAY_CASES=() ;;
+            *)
+                printf 'expected default or churn\n' >&2
+                exit 1
+                ;;
+        esac
         for value in ${BENCH_TRANSPORTS:-quic ws wss tcp tls}; do
             if [[ ! $value =~ ^(quic|ws|wss|tcp|tls)$ ]]; then
                 printf 'unknown transport %q; expected quic, ws, wss, tcp, or tls\n' "$value" >&2
                 exit 1
             fi
-            RELAY_CASES+=("$value/chat" "$value/fanout")
+            if [[ ${BENCH_WORKLOAD:-default} == churn ]]; then
+                for publishers in 8 32; do
+                    for subscribers in 32 128; do
+                        RELAY_CASES+=("$value/churn-$publishers-$subscribers")
+                    done
+                done
+            else
+                RELAY_CASES+=("$value/chat" "$value/fanout")
+            fi
         done
         ;;
 esac
@@ -290,11 +306,11 @@ checkout_base() {
 source "$ROOT/bench/relay.sh"
 
 print_current_relay() {
-    printf '\n%-12s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
+    printf '\n%-18s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
         case send-Mbps recv-Mbps send-fps recv-fps loss-% p99-ms CPU-cores CPU-us/frame cores/Gbps RSS-MiB
     for case in "${RELAY_CASES[@]}"; do
         # Host CPU and RSS exist only where the sampler ran (Linux).
-        jq -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
+        jq --binary -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
 			$case,
 			(.send_mbps | tostring),
 			(.recv_mbps | tostring),
@@ -308,7 +324,7 @@ print_current_relay() {
 			(.rss_bytes | if . then . / 1048576 else null end | fixed)
 		] | @tsv' "$RUN/relay/current/$case/summary.json" |
             while IFS=$'\t' read -r name send recv send_fps recv_fps loss p99 cpu per_frame per_gbps rss; do
-                printf '%-12s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
+                printf '%-18s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
                     "$name" "$send" "$recv" "$send_fps" "$recv_fps" "$loss" "$p99" "$cpu" "$per_frame" "$per_gbps" "$rss"
             done
     done
@@ -320,7 +336,7 @@ aggregate_runtime() {
     local output=$RUN/relay/$runtime/$workload.json
     local -a samples=("$RUN"/relay/"$runtime"/round-*/"$workload"/summary.json)
 
-    jq -s --arg runtime "$runtime" --arg workload "$workload" '
+    jq --binary -s --arg runtime "$runtime" --arg workload "$workload" '
 		def median:
 			sort as $values
 			| ($values | length) as $count
@@ -355,13 +371,13 @@ print_runtime_comparison() {
     done
 
     printf '\nRuntime comparison (%d workers, median of %d rounds)\n' "$RUNTIME_WORKERS" "$ROUNDS"
-    printf 'tokio-shared uses %d runtime threads; worker modes use %d data threads plus one control thread.\n' \
+    printf 'tokio-shared uses %d workers plus one QUIC I/O thread. Worker modes use %d data threads plus one control thread.\n' \
         "$RUNTIME_WORKERS" "$RUNTIME_WORKERS"
     printf '%-13s %-16s %10s %8s %7s %8s %8s %9s %9s %9s %9s %7s\n' \
         workload runtime recv-Mbps p99-ms loss-% CPU user-CPU sys-CPU vol-ctx/s invol/s RSS-MiB threads
     for workload in video fanout video-heavy fanout-heavy; do
         for runtime in tokio-shared tokio-workers io-uring-workers; do
-            jq -r '[
+            jq --binary -r '[
 				.workload,
 				.runtime,
 				.recv_mbps,
@@ -386,7 +402,7 @@ print_runtime_comparison() {
     printf '\nMedian deltas (negative CPU means the second mode used less)\n'
     printf '%-13s %-29s %12s %12s %12s\n' workload comparison CPU p99-ms sys-CPU
     for workload in video fanout video-heavy fanout-heavy; do
-        jq -r -s '
+        jq --binary -r -s '
 			def change($before; $after):
 				if $before == 0 then "n/a" else
 					((($after / $before - 1) * 10000 | round) / 100 | tostring) + "%"
@@ -441,7 +457,7 @@ run_audio_comparison() {
 print_audio_sample() {
     local label=$1
     local workload=$2
-    jq -r --arg shape "$label" '[
+    jq --binary -r --arg shape "$label" '[
         $shape, .recv_fps, .latency_p99_ms, (.cpu_cores // "n/a"),
         (if .rss_bytes then .rss_bytes / 1048576 else "n/a" end)
     ] | @tsv' "$RUN/relay/$label/$workload/summary.json"
@@ -568,7 +584,7 @@ run_shard_sweep() {
         done
     done
 
-    printf '\nShard sweep (0 shards is the shared runtime on %d threads)\n' "$cpus"
+    printf '\nShard sweep (0 shards uses %d shared workers plus one QUIC I/O thread)\n' "$cpus"
     # sock-drops: datagrams the kernel dropped at the relay's own UDP sockets
     # (full receive queues), and gen-drops at the load generator's; see the README.
     printf '%-8s %11s %7s %10s %10s %8s %7s %8s %9s %9s %10s %9s\n' \
@@ -576,7 +592,7 @@ run_shard_sweep() {
     for workload in video fanout; do
         for connections in $SHARD_CONNECTIONS; do
             for shards in $SHARD_COUNTS; do
-                jq -r --arg connections "$connections" --arg shards "$shards" '[
+                jq --binary -r --arg connections "$connections" --arg shards "$shards" '[
                     .workload, $connections, $shards, .recv_mbps, .recv_fps, .latency_p99_ms, .loss_pct,
                     .cpu_cores, (.cpu_cores / ($connections | tonumber)), (.rss_bytes / 1048576),
                     (.udp_drops // "n/a"), (.generator.udp_drops // "n/a")
@@ -864,11 +880,11 @@ run_profile() {
         profiled=$RUN/relay/$label/$mode-$workers/$PROFILE_WORKLOAD
         case $mode in
             instructions)
-                jq -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
+                jq --binary -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
                     "$profiled/instructions/instructions.json"
                 ;;
             lock)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, (.[2].idle | length),
                     ([.[2].workers[].switches] | min),
                     ([.[2].workers[].mutex_wait_ns] | add / 1000000),
@@ -880,7 +896,7 @@ run_profile() {
                     done
                 ;;
             cpu)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, .[2].samples, .[2].sampled_cores
                 ] | @tsv' "$control" "$profiled/summary.json" "$profiled/cpu/cpu.json" |
                     while IFS=$'\t' read -r control_fps profiled_fps control_cpu profiled_cpu samples sampled; do
@@ -889,7 +905,7 @@ run_profile() {
                     done
                 ;;
             heap)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores,
                     (.[0].rss_bytes / 1048576), (.[1].rss_bytes / 1048576),
                     (.[2].retained_bytes | .before, .["steady-end"], .teardown | . / 1048576),

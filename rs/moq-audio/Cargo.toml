@@ -78,12 +78,40 @@ pulseaudio = ["cpal?/pulseaudio"]
 # The out-of-process plugin host: `filter::plugin::serve` and the
 # `moq-audio-plugin-host` binary that loads CLAP and VST3 plugins. Off by default
 # because the chain only spawns the host; it never loads plugin code itself.
-plugin-host = ["dep:clack-host", "dep:clack-extensions", "dep:libc", "dep:libloading", "dep:vst3"]
+# A plugin's editor opens in a window of the host's own: Cocoa on macOS (the
+# objc2 deps are target-gated, so a no-op elsewhere), Win32 on Windows, and X11
+# on Linux through x11rb, which speaks the protocol itself and links nothing.
+plugin-host = [
+    "dep:clack-host",
+    "dep:clack-extensions",
+    "dep:libc",
+    "dep:libloading",
+    "dep:vst3",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:x11rb",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Security",
+    "windows/Win32_System_Threading",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
 
 [dependencies]
 bytes = { workspace = true }
 # CLAP plugin hosting, for the out-of-process plugin host only.
-clack-extensions = { version = "0.2.0", optional = true, features = ["audio-ports", "clack-host", "latency"] }
+clack-extensions = { version = "0.2.0", optional = true, features = [
+    "audio-ports",
+    "clack-host",
+    "gui",
+    "latency",
+    "params",
+    "posix-fd",
+    "state",
+    "timer",
+] }
 clack-host = { version = "0.2.0", optional = true }
 # Pure-Rust cross-platform audio I/O. Optional: only the `capture` and
 # `playback` features need it. Encode stays on kodecs-opus, so a build
@@ -105,12 +133,18 @@ moq-net = { workspace = true }
 # on recorded noise, behind sonora's statistical suppressor. Without the
 # default `bin`/`dasp` features, which only serve its command line tool.
 nnnoiseless = { version = "0.5.2", default-features = false }
+# Pure-Rust AC-3 and E-AC-3 decoder written from ATSC A/52 (MIT), the software
+# tier for broadcast Dolby audio on hosts without a platform decoder (Linux, and
+# Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
+# packet, and frame types it is driven with.
+oxideav-ac3 = "0.0.13"
+oxideav-core = "0.1.44"
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.
 ringbuf = "0.6.0"
-# Decoded and captured audio converts through the sinc resampler, and the PCM
-# rings through the cubic one, which an audio callback can afford. Capture at
+# Decoded and captured audio converts through the sinc resampler, with linear
+# interpolation only for sub-audio upsampling that an audio callback can afford. Capture at
 # the codec's rate follows the host clock through the slip, which 5.1 added.
 # None is the FFT resampler, so skip the default fft_resampler feature and its
 # RustFFT/realfft dependencies.
@@ -158,16 +192,30 @@ objc2-core-audio-types = "0.3.2"
 [target.'cfg(target_os="linux")'.dependencies]
 libc = { workspace = true, optional = true }
 pipewire = { version = "0.10", optional = true }
+x11rb = { workspace = true, optional = true }
 
-# macOS-only, and only pulled in by the `capture` feature (see above); a no-op on
-# other platforms. AVFoundation queries/requests the microphone TCC permission so
-# a denied mic fails fast instead of feeding silence into the capture loop.
+# macOS-only, and only pulled in by the `capture` feature (see above), or by
+# `plugin-host` for an editor's window (AppKit, with Foundation, blocks, and the
+# main dispatch queue to wake its event loop); a no-op on other platforms.
+# AVFoundation queries/requests the microphone TCC permission so a denied mic
+# fails fast instead of feeding silence into the capture loop.
 # ScreenCaptureKit (plus CoreMedia/CoreAudioTypes to read the PCM out of its
 # sample buffers) is how macOS exposes system audio.
 [target.'cfg(target_os="macos")'.dependencies]
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
+objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSView",
+    "NSWindow",
+] }
 objc2-av-foundation = { workspace = true, optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
@@ -193,7 +241,7 @@ windows-core = { version = "0.101", optional = true }
 
 [dev-dependencies]
 # Build the CLAP and VST3 test plugins in `examples/test_plugins/`.
-clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-plugin", "latency"] }
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-plugin", "gui", "latency", "params", "state"] }
 clack-plugin = "0.2.0"
 kio = { path = "../kio", features = ["sim"] }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:

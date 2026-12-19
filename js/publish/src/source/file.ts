@@ -10,7 +10,7 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {
-	// Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`.
+	/** Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`. */
 	enabled: Getter<boolean>;
 };
 
@@ -22,10 +22,15 @@ export interface FileProps extends Inputs<FileInput> {
 
 /** Signals the file source derives. */
 export type FileOutput = {
-	// The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded.
+	/** The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded. */
 	state: Getter<State>;
-	// The sources decoded from the file, otherwise undefined.
+	/** The sources decoded from the file, otherwise undefined. */
 	source: Getter<Media | undefined>;
+};
+
+/** @internal Lazy demuxer import, replaceable in teardown tests. */
+export const media = {
+	load: () => import("mediabunny"),
 };
 
 // Image, video, and audio files we know how to decode (see #decode).
@@ -145,7 +150,7 @@ export class File {
 	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 		// Keep the picker and image path available without downloading the media demuxers.
-		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await import("mediabunny");
+		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await media.load();
 		if (signal.aborted) return;
 
 		const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });

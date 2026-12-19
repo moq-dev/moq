@@ -271,7 +271,8 @@ test("a shared connection outlasts an outage longer than a finite retry window",
 	const handle = new Connection({ url });
 	try {
 		await relay.outage(handle);
-		await advance(500);
+		// Short of the first redial, which waits at least 50ms.
+		await advance(40);
 		expect(handle.status.peek()).toBe("disconnected");
 
 		// A pooled connection must recover even after a minute offline.
@@ -299,9 +300,10 @@ test("a publish through one handle resolves locally for another", async () => {
 	const broadcast = publish(origin, Path.from("mine"));
 	defined(broadcast.createTrack("chat", { timescale: Time.Timescale.MILLI }));
 
-	// Loopback: the shared origin serves the page's own publish with no round trip, so the
-	// request resolves synchronously instead of waiting on the relay to announce it back.
+	// Even loopback ranks the local publish against the relay's initial routes.
 	const request = watcher.origin.peek()?.request(Path.from("mine"));
+	expect(request?.active.peek()).toBeUndefined();
+	await advance();
 	expect(request?.active.peek()).toBeDefined();
 	request?.close();
 
@@ -795,7 +797,7 @@ test("a handle's announcements sync with the shared origin", async () => {
 	stubTransports();
 
 	const handle = new Connection({ url });
-	const watch = handle.routes();
+	const watch = handle.wireRoutes();
 	expect(watch.synced.peek()).toBe(false);
 
 	await advance();

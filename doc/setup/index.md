@@ -28,7 +28,8 @@ directory loads the shell and the command becomes `just`.
 ## Without Nix
 
 Install [Just](https://github.com/casey/just),
-[Rust](https://www.rust-lang.org/tools/install), [Bun](https://bun.sh/), and
+[Rust](https://www.rust-lang.org/tools/install), [Bun](https://bun.sh/),
+[uv](https://docs.astral.sh/uv/), and
 [FFmpeg](https://ffmpeg.org/download.html), then:
 
 ```bash
@@ -36,11 +37,11 @@ just install
 just
 ```
 
-Windows users should run `setup.bat` first; see [Development](/setup/dev#windows).
+Windows users should run `.\sh\setup.bat` from the repository root first; see [Development](/setup/dev#windows).
 
 ## What starts
 
-1. [moq-relay](/bin/relay/) on `localhost:4443` with a generated certificate and anonymous access.
+1. [moq-relay](/bin/relay/) on the first free port starting at `localhost:4443`, with a generated certificate and anonymous access.
 2. [moq-cli](/bin/cli) publishing Big Buck Bunny through the relay.
 3. The [web demo](/bin/demo) at [localhost:5173/watch.html](http://localhost:5173/watch.html), where you can watch the stream or publish your camera.
 
@@ -57,8 +58,8 @@ ffmpeg -re -i video.mp4 -c copy -f mpegts - | \
 ```
 
 Every client, in every language, connects the same way: a relay URL whose path
-scopes [authentication](/bin/relay/auth), plus a broadcast name. Media
-broadcasts end in `.hang`.
+scopes [authentication](/bin/relay/auth), plus a broadcast name. Use `.hang`
+for a hang catalog or `.msf` for [MSF](/concept/standard#msf).
 
 ## Next steps
 

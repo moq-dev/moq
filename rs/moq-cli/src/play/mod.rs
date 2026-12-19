@@ -34,6 +34,8 @@ mod metrics;
 #[cfg(feature = "play")]
 mod output;
 #[cfg(feature = "play")]
+mod terminal;
+#[cfg(feature = "play")]
 mod timeline;
 #[cfg(feature = "play")]
 mod video;
@@ -42,7 +44,7 @@ mod window;
 
 #[cfg(feature = "play")]
 pub use args::Args;
-/// Play a broadcast through a window or an audio-only speaker.
+/// Play a broadcast in a window, in a terminal, or through a speaker alone.
 #[cfg(feature = "play")]
 pub async fn run(
 	origin: moq_net::origin::Consumer,
@@ -53,6 +55,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
 	if args.select.video == Some(crate::subscribe::Mode::Off) {
 		headless::run(origin, broadcast, args, echo, network).await
+	} else if args.terminal() {
+		terminal::run(origin, broadcast, args, echo, network).await
 	} else {
 		window::run(origin, broadcast, args, echo, network)
 	}

@@ -21,7 +21,7 @@ import { withTimeout } from "../util/timeout.ts";
 import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
-import type { RequestKind } from "./error.ts";
+import { IetfSessionCode, type RequestKind } from "./error.ts";
 import { Fetch, FetchHeader } from "./fetch.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -36,7 +36,7 @@ import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace } from "./subscribe_namespace.t
 import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, versionName } from "./version.ts";
+import { type IetfVersion, Version, versionName } from "./version.ts";
 
 /** Shared by every session, so many reading GOAWAYs at once still yield. */
 const goawayBudget = new Budget();
@@ -90,6 +90,9 @@ export class Connection implements Session {
 	// Whether this side opened the session. Only a server may name a redirect, and only
 	// the dialing side fails loud on a publication its grant does not cover.
 	#client: boolean;
+
+	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
+	#nextServerId = 1n;
 
 	// Opens request streams and allocates request IDs.
 	#session: NativeSession;
@@ -217,7 +220,6 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		this.#client = client;
 
 		this.#auth.violated.subscribe((err) => {
 			if (err) this.#violated(err);
@@ -242,18 +244,29 @@ export class Connection implements Session {
 			cluster,
 			hidden,
 			goaway: this.#goaway,
+			liveness,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			link: { cost: linkCost ?? Cost.zero, priority },
 		});
 		registerWire(this, {
 			consume: (path) => this.#subscriber.consume(path),
-			// The drafts refuse overlapping SUBSCRIBE_NAMESPACEs (PREFIX_OVERLAP). A peer that
-			// declared MoQ Solicit is ours and holds both; any other may enforce it.
-			exclusive: solicit === undefined,
-			// Drained locally only: this compatibility layer sends no client GOAWAY.
+			// SOLICIT only governs unsolicited advertisements.
+			exclusive: true,
+			// No message ends the peer's routes before its close.
+			onPeerLeaving: () => () => {},
 			leave: () => {
-				if (this.#phase.kind === "open") this.#phase = { kind: "leaving" };
+				if (this.#phase.kind !== "open") return;
+				this.#phase = { kind: "leaving" };
+				if (!client) return;
+				const msg = new GoAway({
+					newSessionUri: "",
+					requestId: version === Version.DRAFT_18 ? this.#nextServerId : undefined,
+				});
+				// The session may close before the peer reads the drain signal.
+				Message.write(control.writer, GoAway.id, msg, version).catch((err: unknown) =>
+					console.debug("failed to send GOAWAY:", err),
+				);
 			},
 			auth: this.#auth,
 		});
@@ -353,12 +366,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.Options): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
+	wireRoutes(prefix?: Path.Valid, options?: announce.Options): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	/** Accepts request streams and dispatches them. */
@@ -411,7 +424,10 @@ export class Connection implements Session {
 					throw malformed(err, "subscribe_tracks");
 				});
 				await handed(
-					this.#refuseUnsupported(stream, "subscribe_namespace", "SUBSCRIBE_TRACKS is not supported"),
+					refuse(stream, this.#session.version, "subscribe_namespace", {
+						condition: "not_supported",
+						reasonPhrase: "SUBSCRIBE_TRACKS is not supported",
+					}),
 				);
 				break;
 			}
@@ -424,8 +440,7 @@ export class Connection implements Session {
 			case BigInt(Fetch.id): {
 				const decoded = Fetch.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "fetch", decoded);
-				// Only a relay answers a FETCH, from its cache.
-				if (msg) await handed(this.#refuseUnsupported(stream, "fetch", "FETCH is not supported"));
+				if (msg) await handed(this.#publisher.runFetch(msg, stream));
 				break;
 			}
 
@@ -470,12 +485,19 @@ export class Connection implements Session {
 			await this.#refuseToken(stream, kind);
 			return undefined;
 		}
+		if (this.#client && this.#session.version === Version.DRAFT_18) {
+			if (msg.requestId % 2n !== 1n || msg.requestId >= 1n << 62n) {
+				throw new ProtocolViolation("invalid server request ID", { code: IetfSessionCode.InvalidRequestId });
+			}
+			// A reordered request below the advertised cutoff can still finish.
+			if (msg.requestId < this.#nextServerId) return msg;
+			if (this.#phase.kind !== "open") {
+				await refuse(stream, this.#session.version, kind, { condition: "going_away", reasonPhrase: "leaving" });
+				return undefined;
+			}
+			this.#nextServerId = msg.requestId + 2n;
+		}
 		return msg;
-	}
-
-	/** Refuse a request we never serve NOT_SUPPORTED, ending its stream. */
-	async #refuseUnsupported(stream: Stream, kind: RequestKind, reasonPhrase: string) {
-		await refuse(stream, this.#session.version, kind, { condition: "not_supported", reasonPhrase });
 	}
 
 	/** Refuse a request MALFORMED_AUTH_TOKEN, ending its stream. Mirrors Rust's `token::reject`. */

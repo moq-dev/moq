@@ -22,18 +22,16 @@ export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 		const video = effect.get(watch.video.source.out.catalog) !== undefined;
 		const status = effect.get(watch.broadcast.out.status);
 		const online = status === "loading" || status === "live";
-		const supported = effect.get(watch.video.source.out.error)?.name !== "NotSupportedError";
+		const supported = !effect.get(watch.video.source.out.error);
 		// `never` is a deliberate choice, not a surprise worth explaining.
 		const chosen = effect.get(watch.controls.video.visible) === "never";
 		const show = gated && playing && video && online && supported && !chosen;
 		container.style.display = show ? "" : "none";
 		if (!show) return;
 
-		if (effect.get(hidden)) {
-			text.textContent = 'Video paused while the tab is hidden. Set visible="always" to keep downloading.';
-		} else {
-			text.textContent = 'Video paused while off-screen. Set visible="always" to keep downloading.';
-		}
+		text.textContent = effect.get(hidden)
+			? "Video paused while the tab is hidden."
+			: "Video paused while off-screen.";
 	});
 
 	return container;

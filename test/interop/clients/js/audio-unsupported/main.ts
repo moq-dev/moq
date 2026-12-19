@@ -4,6 +4,7 @@ import { Audio, type Broadcast, Signals, Video } from "@moq/watch";
 import type MoqWatch from "@moq/watch/element";
 import { centerPlay } from "../../../../../js/watch/src/ui/components/center-play.ts";
 import { unsupportedIndicator } from "../../../../../js/watch/src/ui/components/unsupported-indicator.ts";
+import { observeIndicators } from "../../../../../js/watch/src/ui/indicators.ts";
 
 // A well-formed config naming a codec no browser decodes, so `AudioDecoder.isConfigSupported` refuses it.
 const refused = Catalog.AudioConfigSchema.parse({
@@ -13,15 +14,24 @@ const refused = Catalog.AudioConfigSchema.parse({
 	container: { kind: "legacy" },
 });
 const catalog = new Signals.Signal<Catalog.Root>({ audio: { renditions: { mic: refused } } });
-const broadcast = { out: { catalog } } as unknown as Broadcast;
+const broadcast = {
+	out: { catalog },
+	origin: new Signals.Signal(undefined),
+	snapshot: new Signals.Signal(undefined),
+} as unknown as Broadcast;
 const audio = new Audio.Source({ broadcast });
 const video = new Video.Source({ broadcast, target: { width: 640, height: 360, bitrate: 1000000 } });
 
 // Only the element's wiring is a stand-in; the sources and both components are the shipped ones.
 const watch = {
+	connection: {
+		url: new Signals.Signal(new URL(location.href)),
+		status: new Signals.Signal("connected"),
+		error: new Signals.Signal(undefined),
+	},
 	controls: { paused: new Signals.Signal(true) },
-	audio: { source: audio },
-	video: { source: video },
+	audio: { source: audio, in: { enabled: new Signals.Signal(false) } },
+	video: { source: video, out: { stalled: new Signals.Signal(false) } },
 	broadcast: { out: { status: new Signals.Signal("live"), error: new Signals.Signal(undefined) } },
 } as unknown as MoqWatch;
 
@@ -31,7 +41,7 @@ effect.cleanup(() => {
 	video.close();
 });
 effect.event(window, "pagehide", () => effect.close());
-document.body.append(centerPlay(effect, watch), unsupportedIndicator(effect, watch));
+document.body.append(centerPlay(effect, watch), unsupportedIndicator(effect, observeIndicators(effect, watch)));
 effect.run((effect) => {
 	document.body.dataset.audioError = effect.get(audio.out.error)?.name ?? "";
 	document.body.dataset.video = effect.get(video.out.track) ?? "";

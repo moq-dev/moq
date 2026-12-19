@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
+import type { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
 import { Signal } from "@moq/signals";
 import type * as Announce from "./announced.ts";
@@ -14,7 +15,15 @@ import {
 	type Session,
 } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
-import { FrameTooLarge, SessionCode, SessionError, StreamCode, StreamError, TooFarBehind } from "./error.ts";
+import {
+	FrameTooLarge,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamCredit,
+	StreamError,
+	TooFarBehind,
+} from "./error.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -27,6 +36,7 @@ import { createMockTransportPair, frameText, manual, settlesWithin, textFrame, w
 import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+import { Front } from "./resume.ts";
 import { Stream } from "./stream.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -120,14 +130,14 @@ async function runPublishSubscribeFlow(protocol: string, versions?: string[]) {
 	})();
 
 	// Client discovers announced broadcast
-	const announced = client.routes();
+	const announced = client.wireRoutes();
 	const entry = await announced.next();
 	if (!entry) throw new Error("expected entry");
 	expect(entry.prefix).toBe("test" as Path.Valid);
 	expect(entry.kind).toBe("start");
 
 	// Scoped discovery only echoes the suffix on the wire, but presents the whole path.
-	const prefixed = client.routes(Path.from("root"));
+	const prefixed = client.wireRoutes(Path.from("root"));
 	const prefixedEntry = await prefixed.next();
 	if (!prefixedEntry) throw new Error("expected prefixed entry");
 	expect(prefixedEntry.prefix).toBe("root/child" as Path.Valid);
@@ -785,7 +795,7 @@ test("integration: lite draft-06 announce lifecycle", async () => {
 	// Announced before the client asks, so it can ride the initial set.
 	const first = publish(origin, Path.from("first"));
 
-	const announced = client.routes();
+	const announced = client.wireRoutes();
 	let entry = await announced.next();
 	if (!entry) throw new Error("expected announce");
 	expect(entry.prefix).toBe("first" as Path.Valid);
@@ -821,7 +831,7 @@ test("integration: lite draft-06 announce lifecycle", async () => {
 });
 
 /** Collect announced prefixes until `until` arrives. */
-async function announcedUntil(announced: Announce.Routes, until: string) {
+async function announcedUntil(announced: Announce.WireRoutes, until: string) {
 	const seen: string[] = [];
 	while (!seen.includes(until)) {
 		const entry = await withTimeout(announced.next(), Duration.millis(1000), `waiting for ${until}`);
@@ -850,17 +860,17 @@ for (const [protocol, carriesOptIn] of [
 		const hidden = publish(origin, Path.from(".x/y"));
 		const visible = publish(origin, Path.from("visible"));
 
-		const plain = client.routes();
+		const plain = client.wireRoutes();
 		expect(await announcedUntil(plain, "visible")).toEqual(["visible"]);
 
 		// An IETF reader shares the session's table, so `visible` may land before the
 		// opted-in request's own answer; wait on the hidden path itself where it is due.
-		const opted = client.routes(undefined, { hidden: true });
+		const opted = client.wireRoutes(undefined, { hidden: true });
 		if (carriesOptIn) await announcedUntil(opted, ".x/y");
 		else expect(await announcedUntil(opted, "visible")).toEqual(["visible"]);
 
 		if (carriesOptIn) {
-			const named = client.routes(Path.from(".x"));
+			const named = client.wireRoutes(Path.from(".x"));
 			expect(await announcedUntil(named, ".x/y")).toEqual([".x/y"]);
 			named.close();
 		}
@@ -2040,7 +2050,7 @@ async function runOriginFlow(protocol: string, versions?: string[]) {
 
 	// The announcement lands in the client's origin.
 	const reader = clientOrigin.consume();
-	const announced = reader.routes();
+	const announced = reader.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("test"), kind: "start" });
 
 	// Consuming through the origin reaches the wire.
@@ -2083,7 +2093,7 @@ test("origin: remote entries retract when the session dies, local ones survive",
 
 	const reader = clientOrigin.consume();
 	// Watching is what has the session discover the peer's routes.
-	const watching = reader.routes();
+	const watching = reader.wireRoutes();
 	await until(() => wireOf(reader).routes(Path.from("remote")));
 
 	client.abort();
@@ -2118,8 +2128,8 @@ test("origin: one origin on both directions consumes locally and never echoes", 
 	]);
 
 	// Both sides watch everything, so each session asks the other for announcements.
-	const watchingShared = shared.routes();
-	const watchingServer = serverSees.routes();
+	const watchingShared = shared.wireRoutes();
+	const watchingServer = serverSees.wireRoutes();
 
 	// The server announces a broadcast; it lands in the shared origin as a remote entry.
 	{
@@ -2250,7 +2260,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 
 		// Repeated watch cycles must each give their stream back, not pile up on the peer.
 		for (let i = 1; i <= 3; i++) {
-			const announced = client.routes(Path.from("room"));
+			const announced = client.wireRoutes(Path.from("room"));
 			expect((await announced.next())?.kind).toBe("start");
 			announced.close();
 			while (ended < i) await changed.promise;
@@ -2282,7 +2292,7 @@ test("moq-lite-07: closing an announce consumer before ANNOUNCE_OK removes its p
 		accept(pair.server, url, { publish: new OriginProducer().consume() }),
 	]);
 
-	const announced = client.routes(Path.from("room"));
+	const announced = client.wireRoutes(Path.from("room"));
 	await until(() => edits.length === 1);
 	announced.close();
 	for (let i = 0; i < 20; i++) await yieldNow();
@@ -2313,7 +2323,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.from("room"));
+		const announced = client.wireRoutes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2369,7 +2379,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 
 			// Browse, then play what the listing found.
 			const reader = clientOrigin.consume();
-			const listing = reader.routes(Path.from("room"));
+			const listing = reader.wireRoutes(Path.from("room"));
 			expect((await listing.next())?.kind).toBe("start");
 			const request = reader[method](Path.from("room/cam"));
 			await until(() => request.active.peek() !== undefined);
@@ -2450,7 +2460,7 @@ test.each([Ietf.ALPN.DRAFT_18])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.from("room"));
+		const announced = client.wireRoutes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2575,7 +2585,7 @@ test("origin: overlapping sessions carrying one path fail over", async () => {
 		return { client, server, serverOrigin, broadcast, serving };
 	};
 
-	const watching = clientOrigin.routes();
+	const watching = clientOrigin.wireRoutes();
 	const first = await setup();
 	const second = await setup();
 
@@ -2668,7 +2678,7 @@ test("create then announce is discoverable on the wire", async () => {
 		accept(pair.server, url, { publish: origin.consume() }),
 	]);
 
-	const announced = client.routes();
+	const announced = client.wireRoutes();
 	const broadcastRoute = origin.route(Path.from("later"), { hidden: true });
 	const broadcast = broadcastRoute.broadcast;
 	defined(broadcast.createTrack("chat", { timescale: Timescale.MILLI }));
@@ -3042,7 +3052,12 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 // A qmux session pair negotiating `protocol` over an in-memory socket at the `qmux` draft, the client
 // letting the server open `maxStreams` streams of each kind. The client opens every bidirectional
 // stream, so a small limit bounds only the server's group streams.
-function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
+function qmuxPair(
+	protocol: string,
+	maxStreams: number,
+	qmux = "qmux-01",
+	serverGrant?: number,
+): { client: Qmux; server: Qmux } {
 	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
 		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
 		return {
@@ -3058,17 +3073,139 @@ function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { cli
 	const up = pipe();
 	const down = pipe();
 	const client = new Qmux(socket(down.readable, up.writable), { config: { idleTimeout: null, maxStreams } });
-	const server = Qmux.accept(socket(up.readable, down.writable), { config: { idleTimeout: null } });
+	const server = Qmux.accept(socket(up.readable, down.writable), {
+		config: { idleTimeout: null, maxStreams: serverGrant },
+	});
 	return { client, server };
 }
 
-// On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
-// TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the
-// group's header, as a RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01. Mirrors the
-// Rust `a_reset_group_is_fetched_whole`.
-test.each(["qmux-01", "qmux-02"])(
-	"integration: lite-07 over %s ends a group reset to make room, and a fetch reads it whole",
-	async (qmux) => {
+// Shorter than lite-07 waits on credit that may still return.
+const WAITING = Duration.millis(1_000);
+// Longer than lite-07 waits on credit that stopped returning.
+const STALLED = Duration.millis(60_000);
+
+// A lite-07 viewer of tracks "0" onward over qmux, whose publisher grants `grant` bidirectional
+// streams. Mirrors the Rust `Lite07` fixture.
+async function lite07(grant: number, tracks: number) {
+	const pair = qmuxPair(Lite.ALPN_07, grant, "qmux-01", grant);
+	await Promise.all([pair.client.ready, pair.server.ready]);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const broadcast = publish(origin, Path.from("live"));
+	const producers = Array.from({ length: tracks }, (_, i) =>
+		defined(broadcast.createTrack(String(i), { timescale: Timescale.MILLI, maxAge: null })),
+	);
+	const remote = wireOf(client).consume(Path.from("live"));
+	const readers: ReturnType<ReturnType<typeof remote.track>["subscribe"]>[] = [];
+	return {
+		producers,
+		// Write a group to each track.
+		append() {
+			for (const producer of producers) producer.writeFrame(textFrame("hello"));
+		},
+		// Subscribe to track `i`, held until the fixture closes.
+		subscribe(i: number) {
+			const reader = remote.track(String(i)).subscribe();
+			readers.push(reader);
+			return reader;
+		},
+		[Symbol.dispose]() {
+			for (const reader of readers) reader.close();
+			remote.close();
+			broadcast.close();
+			client.abort();
+			server.abort();
+		},
+	};
+}
+
+// Whether `group`, a subscription's first, arrived or failed for stream credit within `within`.
+async function outcome(group: Promise<unknown>, clock: Manual, within = STALLED): Promise<"served" | "refused"> {
+	expect(await settlesWithin(group, clock, within)).toBe(true);
+	return group.then(
+		() => "served",
+		(err: unknown) => {
+			if (err instanceof StreamCredit) return "refused";
+			throw err;
+		},
+	);
+}
+
+// AUTH holds one of the peer's bidirectional streams and each subscription another, and a TRACK one
+// more until its SUBSCRIBE answers, so subscriptions past `grant - 2` fail. Each reads its first
+// group before the next asks, so its TRACK has retired. Mirrors the Rust
+// `lite07_subscription_grant_boundary`.
+test(
+	"integration: lite-07 subscription grant boundary",
+	async () => {
+		using clock = manual();
+		const grant = process.env.MOQ_FULL_STREAM_GRANT ? 10_000 : 4;
+		using lite = await lite07(grant, grant);
+		lite.append();
+		for (let i = 0; i < grant; i++) {
+			const result = await outcome(lite.subscribe(i).recvGroup(), clock);
+			expect(result).toBe(i < grant - 2 ? "served" : "refused");
+		}
+	},
+	process.env.MOQ_FULL_STREAM_GRANT ? { timeout: 3_600_000 } : {},
+);
+
+// A burst of lite-07 subscriptions takes returning credit in waves as each TRACK retires: as many as
+// the grant holds succeed, and only the rest fail. Mirrors the Rust `a_lite07_burst_fills_the_grant`.
+test.each([6, 8])("integration: a lite-07 burst of %i fills a grant of 8", async (burst) => {
+	using clock = manual();
+	const grant = 8;
+	using lite = await lite07(grant, burst);
+	lite.append();
+	const settled = Promise.allSettled(Array.from({ length: burst }, (_, i) => lite.subscribe(i).recvGroup()));
+	expect(await settlesWithin(settled, clock, STALLED)).toBe(true);
+	const results = await settled;
+	for (const result of results) if (result.status === "rejected") expect(result.reason).toBeInstanceOf(StreamCredit);
+	expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(grant - 2);
+});
+
+// A subscription taking the place of one just closed waits for its credit to return rather than
+// failing. Mirrors the Rust `an_abandoned_setup_returns_credit_with_the_publisher_still_live`.
+test("integration: a lite-07 subscription swapped in at the grant waits for returning credit", async () => {
+	using clock = manual();
+	using lite = await lite07(4, 3);
+	lite.append();
+	const first = lite.subscribe(0);
+	expect(await outcome(first.recvGroup(), clock, Duration.ZERO)).toBe("served");
+	expect(await outcome(lite.subscribe(1).recvGroup(), clock, Duration.ZERO)).toBe("served");
+	first.close();
+	expect(await outcome(lite.subscribe(2).recvGroup(), clock, WAITING)).toBe("served");
+});
+
+// A lite-07 subscription waiting on credit that stopped returning fails: a live join on an empty
+// track holds its TRACK open for the first group. That group retires the TRACK, whose credit serves
+// a later subscription. Mirrors the Rust `a_lite07_subscription_fails_once_credit_stops_returning`.
+test("integration: a lite-07 subscription fails once credit stops returning", async () => {
+	using clock = manual();
+	// AUTH, the first subscription's SUBSCRIBE and TRACK, and the second's TRACK.
+	using lite = await lite07(4, 3);
+	const first = lite.subscribe(0).recvGroup();
+	await clock.advance(WAITING);
+	expect(await outcome(lite.subscribe(1).recvGroup(), clock)).toBe("refused");
+	lite.append();
+	expect(await outcome(first, clock, Duration.ZERO)).toBe("served");
+	expect(await outcome(lite.subscribe(2).recvGroup(), clock, WAITING)).toBe("served");
+});
+
+// This bare wire subscriber sees TOO_FAR_BEHIND and fetches the group explicitly.
+// A routed Origin reader recovers on the original handle. The reset delivers the
+// header as RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01.
+test.each([
+	{ alpn: Lite.ALPN_07, qmux: "qmux-01", routed: false },
+	{ alpn: Lite.ALPN_07, qmux: "qmux-02", routed: false },
+	{ alpn: Lite.ALPN_07, qmux: "qmux-02", routed: true },
+	{ alpn: Lite.ALPN_06, qmux: "qmux-02", routed: true },
+])(
+	"integration: $alpn over $qmux recovers a group reset to make room (routed=$routed)",
+	async ({ alpn, qmux, routed }) => {
 		using clock = manual();
 		// Advance the clock until `work` settles: a waiting open makes room once it has waited about a
 		// round trip.
@@ -3077,10 +3214,11 @@ test.each(["qmux-01", "qmux-02"])(
 			throw new Error(`${what} never settled`);
 		};
 		// One unidirectional stream of credit, so a newer group's open must reset the older one.
-		const pair = qmuxPair(Lite.ALPN_07, 1, qmux);
+		const pair = qmuxPair(alpn, 1, qmux);
 		// The server learns the negotiated protocol once its socket opens.
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
+		const front = routed ? new Front() : undefined;
 		const [client, server] = await Promise.all([
 			connect(url, { transport: pair.client }),
 			accept(pair.server, url, { publish: origin.consume() }),
@@ -3088,30 +3226,41 @@ test.each(["qmux-01", "qmux-02"])(
 		const broadcast = publish(origin, Path.from("live"));
 		// Kept, so the older group is never too old for the subscription.
 		const producer = defined(broadcast.createTrack("0", { timescale: Timescale.MILLI, maxAge: null }));
-		const remote = wireOf(client).consume(Path.from("live"));
+		// Supply a stable route explicitly. Legacy announcements mint an identity
+		// that cannot be re-requested safely, and discovery itself uses credit.
+		const wire = wireOf(client).consume(Path.from("live"));
+		front?.serve(wire);
+		const remote = front?.consumer ?? wire;
 		const subscriber = remote
 			.track("0")
 			.subscribe(withMax({ order: "descending", delay: { max: Duration.millis(30_000) } }));
 		try {
 			// Unfinished, so its stream holds the only credit until the newer group resets it.
+			// Its frames stay below the newer group's start.
 			const older = hooks.appendNext(producer);
-			older.writeFrame(textFrame("a"));
+			older.writeFrame(textFrame("a", Timestamp.fromMillis(0)));
 			const reset = await settled(subscriber.recvGroup(), "the older group");
 			if (!reset) throw new Error("no older group");
 			expect(reset.start).toBe(0n);
 			expect(await settled(reset.readFrame().then(frameText), "its first frame")).toBe("a");
 
 			const newer = hooks.appendNext(producer);
-			newer.writeFrame(textFrame("new"));
+			newer.writeFrame(textFrame("new", Timestamp.fromMillis(1)));
 			newer.finish();
 			const group = await settled(subscriber.recvGroup(), "the newer group taking the older one's credit");
 			expect(group?.start).toBe(1n);
-			expect(await settled(Promise.resolve(reset.closed), "the older group's end")).toMatchObject({
-				code: StreamCode.TooFarBehind,
-			});
+			if (!routed)
+				expect(await settled(Promise.resolve(reset.closed), "the older group's end")).toMatchObject({
+					code: StreamCode.TooFarBehind,
+				});
 
-			older.writeFrame(textFrame("b"));
+			older.writeFrame(textFrame("b", Timestamp.fromMillis(0)));
 			older.finish();
+			if (routed) {
+				expect(await settled(reset.readFrame().then(frameText), "the missing suffix")).toBe("b");
+				expect(await settled(reset.readFrame(), "the recovered end")).toBeUndefined();
+				return;
+			}
 			const fetched = await settled(remote.track("0").fetchGroup(0n), "the fetch of the dropped group");
 			const frames: string[] = [];
 			for (;;) {
@@ -3122,7 +3271,8 @@ test.each(["qmux-01", "qmux-02"])(
 			expect(frames).toEqual(["a", "b"]);
 		} finally {
 			subscriber.close();
-			remote.close();
+			front?.consumer.close();
+			wire.close();
 			broadcast.close();
 			client.abort();
 			server.abort();

@@ -21,12 +21,13 @@ export type Visible = "never" | "always" | (string & {});
 
 /** Signals the renderer reads. */
 export type RendererInput = {
+	/** The canvas to draw into, or undefined to draw nothing. */
 	canvas: Getter<Video.Canvas | undefined>;
 
-	// When video is downloaded relative to the canvas position. See {@link Visible}. Defaults to "20%".
+	/** When video is downloaded relative to the canvas position. See {@link Visible}. Defaults to "20%". */
 	visible: Getter<Visible>;
 
-	// Which graphics API draws the frames. See {@link Video.Backend}. Defaults to "auto".
+	/** Which graphics API draws the frames. See {@link Video.Backend}. Defaults to "auto". */
 	backend: Getter<Video.Backend>;
 };
 
@@ -70,8 +71,7 @@ export class Renderer {
 	readonly out: Readonlys<RendererOutput>;
 
 	/**
-	 * The most recently painted frame, updated after each rAF paint. A paused poster stops
-	 * downloading once one is painted.
+	 * The most recently painted frame. A paused player stops downloading once it has a poster.
 	 *
 	 * @internal A `VideoFrame` cannot leave the thread that paints it.
 	 */
@@ -88,6 +88,7 @@ export class Renderer {
 		};
 
 		this.#video = new Video.Renderer({
+			timing: "media",
 			canvas: this.in.canvas,
 			frame: this.decoder.out.frame,
 			display: this.decoder.out.display,

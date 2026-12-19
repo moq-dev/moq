@@ -137,6 +137,7 @@ fn timestamp_object_id_and_tie_roundtrip() {
 	// Roundtrip TIMESTAMP_TIE alone, with PRIOR_GROUP_ID_GAP, inside Immutable Properties,
 	// and reject duplicates.
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		assert!(own_properties(None, Some(0), version).unwrap().is_empty());
 		let tie_only = Bytes::from(own_properties(None, Some(7), version).unwrap());
 		let decoded = read(&tie_only, version).unwrap();
 		assert_eq!(decoded.group_gap, None, "{version}");

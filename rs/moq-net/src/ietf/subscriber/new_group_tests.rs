@@ -329,7 +329,10 @@ async fn a_refused_resume_keeps_the_retry_interval() {
 		.await
 		.unwrap();
 	settle().await;
-	assert_eq!(resumed.retry(), Some(Duration::from_millis(5000)));
+	assert_eq!(
+		resumed.refusal().and_then(|refusal| refusal.retry()),
+		Some(Duration::from_millis(5000))
+	);
 	relay.serving.abort();
 }
 

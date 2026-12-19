@@ -9,7 +9,8 @@
  * Faults are injected here rather than at the subscriber, so the negative controls exercise the
  * same assertions the real cases do.
  *
- * The picture reaches the encoder as a {@link Publish.Video.FrameSource}, not a canvas capture track.
+ * Engines without a window processor use a canvas track to exercise worker or <video> capture.
+ * On Chromium the picture reaches the encoder as a {@link Publish.Video.FrameSource}.
  * Chromium's MediaStreamTrackProcessor discards a frame still in flight inside it when torn down, without
  * closing it, and the page then logs it as garbage collected unclosed: a stop would fail the console
  * check on a frame no script ever held. The publish page's camera still covers that capture path.
@@ -17,7 +18,7 @@
  * @module
  */
 
-import { Duration, Instant, now } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
@@ -109,6 +110,8 @@ export class Fixture {
 	readonly #audioEncoder: Publish.Audio.Encoder;
 	readonly #alt = new Signal<Publish.Audio.Encoder | undefined>(undefined);
 	#generation = 0;
+	// The codec family a pending codec change switches to.
+	#renameTo: "vp8" | "vp09" | undefined;
 
 	constructor(
 		host: HTMLElement,
@@ -119,6 +122,7 @@ export class Fixture {
 			versions,
 			generation = 0,
 			audioCodec = "opus",
+			echoPath,
 		}: {
 			url: string;
 			name: string;
@@ -126,6 +130,8 @@ export class Fixture {
 			versions?: string[];
 			generation?: number;
 			audioCodec?: AudioCodec;
+			/** The catalog's `echo` path, soliciting viewer feedback; none when absent. */
+			echoPath?: string;
 		},
 	) {
 		this.#generation = generation;
@@ -140,41 +146,11 @@ export class Fixture {
 		const ctx = canvas.getContext("2d");
 		if (!ctx) throw new Error("2d canvas context unavailable");
 
-		// Each frame is made off the canvas for a read already waiting, so none is ever queued where a
-		// cancel would drop it unclosed. A tick with no read waiting skips the frame, as a slow capture
-		// track would. The frames carry `now()` stamps, the epoch capture uses.
-		let waiting: (() => void) | undefined;
-		let deliver: ((frame: VideoFrame) => void) | undefined;
-		const frames = new ReadableStream<VideoFrame>(
-			{
-				start: (controller) => {
-					deliver = (frame) => controller.enqueue(frame);
-				},
-				pull: () =>
-					new Promise<void>((resolve) => {
-						waiting = resolve;
-					}),
-				cancel: () => {
-					waiting?.();
-					waiting = undefined;
-					deliver = undefined;
-				},
-			},
-			{ highWaterMark: 0 },
-		);
-		const take = () => {
-			const resolve = waiting;
-			if (!resolve || !deliver) return;
-			waiting = undefined;
-			deliver(new VideoFrame(canvas, { timestamp: Math.round(now().since(Instant.ZERO).asMicros()) }));
-			resolve();
-		};
-
 		this.#audio = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
 		this.#signals.cleanup(() => void this.#audio.close());
 
 		const destination = this.#audio.createMediaStreamDestination();
-		const gain = new GainNode(this.#audio, { gain: fault === "silent-audio" ? 0 : AMPLITUDE });
+		const gain = new GainNode(this.#audio, { gain: AMPLITUDE });
 		const oscillator = new OscillatorNode(this.#audio, { type: "sine" });
 		oscillator.connect(gain).connect(destination);
 		this.#signals.cleanup(() => oscillator.disconnect());
@@ -185,7 +161,18 @@ export class Fixture {
 		const connection = new Moq.Connection({ url: new URL(url), enabled: true, versions });
 		this.#signals.cleanup(() => connection.close());
 
-		const capture = new Publish.Video.Capture({ source: { frames, frameRate: Pattern.FPS } });
+		let source: Publish.Video.Source;
+		let take: (() => void) | undefined;
+		if ("MediaStreamTrackProcessor" in self) {
+			const frames = canvasFrames(canvas);
+			source = frames.source;
+			take = frames.take;
+		} else {
+			const track = canvas.captureStream(Pattern.FPS).getVideoTracks()[0] as Publish.Video.StreamTrack;
+			this.#signals.cleanup(() => track.stop());
+			source = track;
+		}
+		const capture = new Publish.Video.Capture({ source });
 		this.#signals.cleanup(() => capture.close());
 
 		const broadcast = new Publish.Broadcast({
@@ -193,6 +180,7 @@ export class Fixture {
 			enabled: true,
 			name: Moq.Path.from(name),
 			display: capture.out.display,
+			echoPath: echoPath === undefined ? undefined : Moq.Path.normalizeRelative(echoPath),
 		});
 		this.#broadcast = broadcast;
 		this.#signals.cleanup(() => broadcast.close());
@@ -202,7 +190,6 @@ export class Fixture {
 			capture,
 			enabled: this.#videoEnabled,
 			config: {
-				codec: "avc1",
 				frameRate: Pattern.FPS,
 				join: KEYFRAME_INTERVAL,
 				maxBitrate: MAX_BITRATE,
@@ -216,7 +203,10 @@ export class Fixture {
 		// Read the catalog before the generation check, so a rerun after marking still tracks a signal.
 		this.#signals.run((effect) => {
 			const codec = effect.get(video.out.catalog)?.codec;
-			if (this.#generation === 0 && codec?.startsWith("vp8")) this.#generation = 1;
+			if (this.#renameTo && codec?.startsWith(this.#renameTo)) {
+				this.#renameTo = undefined;
+				this.#generation++;
+			}
 		});
 
 		// Handed the source at page load, before any gesture, like a pre-granted microphone. Readiness
@@ -237,6 +227,8 @@ export class Fixture {
 			broadcast,
 			capture: audioCapture,
 			enabled: true,
+			// Firefox can elide a silent Web Audio input. Keep capturing and encode silence.
+			volume: fault === "silent-audio" ? 0 : 1,
 			config: { codec: audioCodec },
 		});
 		this.#audioEncoder = audio;
@@ -368,7 +360,7 @@ export class Fixture {
 
 	// Paint and hand the capture a frame per pattern tick. Encoding can finish later. The counter
 	// comes from the audio clock, so a coalesced tick skips a frame instead of drifting the two apart.
-	#runPicture(ctx: CanvasRenderingContext2D, take: () => void, start: number, fault: Fault): void {
+	#runPicture(ctx: CanvasRenderingContext2D, take: (() => void) | undefined, start: number, fault: Fault): void {
 		let painted = -1;
 
 		const tick = () => {
@@ -380,7 +372,7 @@ export class Fixture {
 			painted = frameId;
 
 			Pattern.paint(ctx, fault === "frozen-video" ? 0 : frameId, this.#generation);
-			take();
+			take?.();
 			this.#frameId.set(frameId);
 		};
 
@@ -398,14 +390,20 @@ export class Fixture {
 		this.#videoEnabled.set(enabled);
 	}
 
-	/** Switch codecs on the existing rendition, marking pictures once the catalog advertises VP8. */
+	/**
+	 * Switch codecs on the existing rendition, advancing the generation once the catalog advertises
+	 * the new one: VP8, or VP9 when the rendition already runs VP8, as Firefox's default does since its
+	 * AVC encoders reorder or buffer.
+	 */
 	changeVideoCodec(): void {
-		this.#video.config.update((config) => ({ ...config, codec: "vp8" }));
+		const target = this.#video.out.catalog.peek()?.codec.startsWith("vp8") ? "vp09" : "vp8";
+		this.#renameTo = target;
+		this.#video.config.update((config) => ({ ...config, codec: target }));
 	}
 
-	/** Grow past the accepted coded-size ceiling without changing the VP8 codec. */
+	/** Grow past the accepted coded-size ceiling without changing the VP8 codec, advancing the generation. */
 	resizeVideo(): void {
-		this.#generation = 2;
+		this.#generation++;
 		this.#canvas.width = Pattern.WIDTH * 2;
 		this.#canvas.height = Pattern.HEIGHT * 2;
 	}
@@ -453,4 +451,37 @@ export class Fixture {
 		this.host.replaceChildren();
 		console.debug(`${FIXTURE_EVENT}null`);
 	}
+}
+
+function canvasFrames(canvas: HTMLCanvasElement): { source: Publish.Video.FrameSource; take: () => void } {
+	// Each frame is made off the canvas for a read already waiting, so none is ever queued where a
+	// cancel would drop it unclosed. A tick with no read waiting skips the frame, as a slow capture
+	// track would.
+	let waiting: (() => void) | undefined;
+	let deliver: ((frame: VideoFrame) => void) | undefined;
+	const frames = new ReadableStream<VideoFrame>(
+		{
+			start: (controller) => {
+				deliver = (frame) => controller.enqueue(frame);
+			},
+			pull: () =>
+				new Promise<void>((resolve) => {
+					waiting = resolve;
+				}),
+			cancel: () => {
+				waiting?.();
+				waiting = undefined;
+				deliver = undefined;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	const take = () => {
+		const resolve = waiting;
+		if (!resolve || !deliver) return;
+		waiting = undefined;
+		deliver(new VideoFrame(canvas, { timestamp: Math.round(Publish.MediaClock.now().asMicros()) }));
+		resolve();
+	};
+	return { source: { frames, frameRate: Pattern.FPS }, take };
 }

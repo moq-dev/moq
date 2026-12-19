@@ -21,8 +21,6 @@ use super::{Address, CloseKind, Limits, LimitsError, Liveness, Probe, ReceiveWin
 #[derive(Clone)]
 pub(crate) struct Session {
 	inner: Arc<Shared<dyn ErasedSession>>,
-	/// Shared by every clone, so whichever task closes the transport first says why.
-	closing: std::sync::Arc<crate::session::Closing>,
 	/// Shared by every clone, so each task counts the subscriptions and fetches it carries.
 	work: crate::session::Work,
 	/// Shared by every clone, so every open waits for the peer's stream credit in one line.
@@ -32,6 +30,7 @@ pub(crate) struct Session {
 impl Session {
 	pub(crate) fn new<S: poll::Boxable>(session: S) -> Self {
 		let inner: Arc<Shared<dyn ErasedSession>> = Arc::new(Shared {
+			closing: Default::default(),
 			paused: AtomicU64::new(0),
 			slots: Mutex::default(),
 			liveness: OnceLock::new(),
@@ -40,7 +39,6 @@ impl Session {
 		Self {
 			opens: Default::default(),
 			inner,
-			closing: Default::default(),
 			work: Default::default(),
 		}
 	}
@@ -70,25 +68,27 @@ impl Session {
 		options: SendOptions<'_, Group>,
 		preempt: u32,
 	) -> Poll<Result<SendStream, Error>> {
-		let SendStream(Sender::Own(stream)) = ready!(self.poll_open_uni(open, waiter, options))? else {
-			unreachable!("a stream is listed only here");
-		};
-		let listed = Arc::new(Listed {
-			state: Mutex::new(ListedState {
-				stream,
-				group: options.group.map(|group| group.rank.clone()),
-				priority: options.priority,
-				preempt,
-				preempted: false,
-				waiters: Default::default(),
-			}),
-		});
-		let key = self.opens.list(&listed);
-		Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
-			listed,
-			lines: self.opens.clone(),
-			key: Some(key),
-		}))))
+		open.poll(&self.opens, Dir::Uni, waiter, &options, |waiter| {
+			let SendStream(Sender::Own(stream)) = ready!(self.inner.session.poll_open_uni(waiter, options))? else {
+				unreachable!("a stream is listed only here");
+			};
+			let listed = Arc::new(Listed {
+				state: Mutex::new(ListedState {
+					stream,
+					group: options.group.map(|group| group.rank.clone()),
+					priority: options.priority,
+					preempt,
+					status: Status::Open,
+					waiters: Default::default(),
+				}),
+			});
+			let key = self.opens.list(&listed);
+			Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
+				listed,
+				lines: self.opens.clone(),
+				key: Some(key),
+			}))))
+		})
 	}
 
 	/// The session's open group streams, the lowest ranked first.
@@ -144,9 +144,14 @@ impl Session {
 		watch.as_ref()
 	}
 
+	/// Observe control faults without keeping the session alive.
+	pub(crate) fn control_log(&self) -> ControlLog {
+		ControlLog(Some(self.budget()))
+	}
+
 	/// How this side closed the transport.
 	pub(crate) fn closing(&self) -> &std::sync::Arc<crate::session::Closing> {
-		&self.closing
+		&self.inner.closing
 	}
 
 	/// Resolve once the session is ending: this side closed the transport, or it closed.
@@ -154,7 +159,7 @@ impl Session {
 	/// Unlike `poll_closed`, which a backend holds until its close is on the wire, this sees a
 	/// local close the moment it is sent.
 	pub(crate) fn poll_ending(&self, waiter: &kio::Waiter) -> Poll<()> {
-		if self.closing.is_sent() {
+		if self.inner.closing.is_sent() {
 			return Poll::Ready(());
 		}
 		poll::Session::poll_closed(self, waiter).map(|_| ())
@@ -167,13 +172,30 @@ impl Session {
 
 	/// Close with `code` over `cause`, this side's reason for ending the session.
 	pub(crate) fn abort(&self, cause: &crate::Error, code: u32, reason: &str) {
-		self.closing.sent(code, Some(cause));
+		self.inner.closing.sent(code, Some(cause));
 		self.inner.session.close(code, reason);
+	}
+}
+
+/// Only Lite control streams report individual faults. The supervisor reports a
+/// failed connection once, however many streams it wakes.
+#[derive(Clone, Default)]
+pub(crate) struct ControlLog(Option<Budget>);
+
+impl ControlLog {
+	pub(crate) fn report(&self, err: &impl super::Error) {
+		if let Some(session) = self.0.as_ref().and_then(Weak::upgrade)
+			&& !session.closing.is_sent()
+			&& session.session.poll_closed(&kio::Waiter::noop()).is_pending()
+		{
+			tracing::warn!(%err, "control stream transport error");
+		}
 	}
 }
 
 /// A boxed transport and the receive credit its paused streams hold.
 pub(super) struct Shared<S: ?Sized> {
+	closing: Arc<crate::session::Closing>,
 	/// The connection credit held by streams this session stopped reading to pace a group's
 	/// writer, at most half the connection window; see [`ReceiveWindow`].
 	paused: AtomicU64,
@@ -197,19 +219,11 @@ impl Shared<dyn ErasedSession> {
 	/// half the `connection` window.
 	fn reserve(&self, charge: u64, connection: u64) -> bool {
 		let cap = connection / 2;
-		let mut paused = self.paused.load(Ordering::Acquire);
-		loop {
-			let Some(total) = paused.checked_add(charge).filter(|total| *total <= cap) else {
-				return false;
-			};
-			match self
-				.paused
-				.compare_exchange_weak(paused, total, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => return true,
-				Err(actual) => paused = actual,
-			}
-		}
+		self.paused
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |paused| {
+				paused.checked_add(charge).filter(|total| *total <= cap)
+			})
+			.is_ok()
 	}
 }
 
@@ -425,6 +439,15 @@ impl Held {
 		Self { stream, floor: None }
 	}
 
+	/// A FIN adds no bytes to the offset, so this can precede its acknowledgment.
+	fn acknowledged(&self) -> bool {
+		let offset = self.stream.offset();
+		matches!(
+			self.stream.poll_acked(&kio::Waiter::noop(), &offset),
+			Poll::Ready(Ok(()))
+		)
+	}
+
 	/// Reset with `code`, still delivering what precedes the floor.
 	fn reset(&mut self, code: u32) {
 		match &self.floor {
@@ -469,7 +492,9 @@ impl SendStream {
 					if let Some(err) = state.preempted() {
 						return Err(err);
 					}
-					f(&mut state.stream)
+					let result = f(&mut state.stream);
+					state.status = Status::Ended;
+					result
 				};
 				listing.unlist();
 				Ok(res)
@@ -501,7 +526,7 @@ impl SendStream {
 	pub(crate) fn preempted(&self) -> bool {
 		match &self.0 {
 			Sender::Own(_) => false,
-			Sender::Listed(listing) => listing.listed.lock().preempted,
+			Sender::Listed(listing) => listing.listed.lock().status == Status::Preempted,
 		}
 	}
 
@@ -510,6 +535,7 @@ impl SendStream {
 	fn poll_writing(
 		&mut self,
 		waiter: &kio::Waiter,
+		final_size: Option<usize>,
 		f: impl FnOnce(&mut dyn ErasedSend) -> Poll<Result<usize, Error>>,
 	) -> Poll<Result<usize, Error>> {
 		match &mut self.0 {
@@ -522,6 +548,10 @@ impl SendStream {
 				let res = f(state.stream.stream.as_mut());
 				if res.is_pending() {
 					state.waiters.register(waiter);
+				} else if matches!(res, Poll::Ready(Ok(n)) if Some(n) == final_size) {
+					state.status = Status::Ended;
+					drop(state);
+					listing.unlist();
 				}
 				res
 			}
@@ -541,16 +571,23 @@ struct ListedState {
 	priority: i64,
 	/// The stream code a reset to make room uses.
 	preempt: u32,
-	/// Whether the session reset the stream to make room, so its writer fails.
-	preempted: bool,
+	/// A scheduler snapshot may outlive the stream's membership in the list.
+	status: Status,
 	/// The writer's waits, woken once the stream is preempted.
 	waiters: kio::WaiterList,
+}
+
+#[derive(PartialEq)]
+enum Status {
+	Open,
+	Ended,
+	Preempted,
 }
 
 impl ListedState {
 	/// The writer's error once the session reset the stream to make room.
 	fn preempted(&self) -> Option<Error> {
-		self.preempted.then(|| Error::new(Preempted(self.preempt)))
+		(self.status == Status::Preempted).then(|| Error::new(Preempted(self.preempt)))
 	}
 }
 
@@ -583,25 +620,22 @@ impl Listed {
 	/// Whether the peer acknowledged everything written to it, always so for a transport that
 	/// cannot see acknowledgments.
 	pub(super) fn acknowledged(&self) -> bool {
-		let state = self.lock();
-		let offset = state.stream.stream.offset();
-		matches!(
-			state.stream.stream.poll_acked(&kio::Waiter::noop(), &offset),
-			Poll::Ready(Ok(()))
-		)
+		self.lock().stream.acknowledged()
 	}
 
 	/// Reset the stream to make room, failing its writer with the reset's code, still delivering
 	/// what it [held](SendStream::hold).
-	pub(super) fn preempt(&self) {
+	pub(super) fn preempt(&self) -> bool {
 		let mut state = self.lock();
-		if state.preempted {
-			return;
+		// The scheduler may have snapshotted this stream just before it left the list.
+		if state.status != Status::Open {
+			return false;
 		}
-		state.preempted = true;
+		state.status = Status::Preempted;
 		let code = state.preempt;
 		state.stream.reset(code);
 		state.waiters.wake();
+		true
 	}
 }
 
@@ -678,10 +712,10 @@ impl RecvStream {
 	}
 
 	/// Reserve the connection credit this stream holds while ingest stops reading it, returning
-	/// whether it may stop: not once the session's paused streams hold half its connection
-	/// window, nor on a transport that reports no window.
-	pub(crate) fn pause(&mut self) -> bool {
-		self.0.pause()
+	/// whether it may stop. A reopened shaped stream must fit its slot. All paused streams together
+	/// must fit half the connection window. A transport reporting no window cannot pause.
+	pub(crate) fn pause(&mut self, reopened: bool) -> bool {
+		self.0.pause(reopened)
 	}
 
 	/// Return the credit [`Self::pause`] reserved, as ingest reads the stream again.
@@ -867,6 +901,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn wire(&self) -> Option<Wire>;
 	fn probe(&self) -> Option<Probe>;
 	fn receive_window(&self) -> Option<ReceiveWindow>;
+	fn peer_acks(&self) -> bool;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
 	fn probes(&self) -> bool;
@@ -882,6 +917,7 @@ trait ErasedGroup: Send + Sync {
 trait ErasedSend: Send + Sync {
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>>;
 	fn poll_write_buf(&mut self, waiter: &kio::Waiter, buf: &mut dyn Buf) -> Poll<Result<usize, Error>>;
+	fn poll_write_buf_fin(&mut self, waiter: &kio::Waiter, buf: &mut dyn Buf) -> Poll<Result<usize, Error>>;
 	fn set_priority(&mut self, priority: i64);
 	fn set_group(&mut self, group: &Group);
 	fn finish(&mut self) -> Result<(), Error>;
@@ -905,7 +941,7 @@ trait ErasedRecv: Send + Sync {
 	fn shape(&mut self, room: Option<u64>, unsealed: u64);
 	fn shaper(&mut self) -> Shaper;
 	fn shaped(&mut self, window: u64);
-	fn pause(&mut self) -> bool;
+	fn pause(&mut self, reopened: bool) -> bool;
 	fn resume(&mut self);
 }
 
@@ -1016,6 +1052,10 @@ impl<S: poll::Boxable> ErasedSession for S {
 		poll::Session::receive_window(self)
 	}
 
+	fn peer_acks(&self) -> bool {
+		poll::Session::peer_acks(self)
+	}
+
 	fn reliable_reset(&self) -> bool {
 		poll::Session::reliable_reset(self)
 	}
@@ -1055,6 +1095,11 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 	fn poll_write_buf(&mut self, waiter: &kio::Waiter, mut buf: &mut dyn Buf) -> Poll<Result<usize, Error>> {
 		// `&mut dyn Buf` forwards `copy_to_bytes`, so a `Bytes` source stays zero-copy.
 		poll::SendStream::poll_write_buf(self, waiter, &mut buf).map_err(Error::new)
+	}
+
+	fn poll_write_buf_fin(&mut self, waiter: &kio::Waiter, mut buf: &mut dyn Buf) -> Poll<Result<usize, Error>> {
+		// `&mut dyn Buf` forwards `copy_to_bytes`, so a `Bytes` source stays zero-copy.
+		poll::SendStream::poll_write_buf_fin(self, waiter, &mut buf).map_err(Error::new)
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -1184,7 +1229,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		}
 	}
 
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, reopened: bool) -> bool {
 		if self.held.is_some() {
 			return true;
 		}
@@ -1210,17 +1255,13 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		if shared.paused.load(Ordering::Acquire).saturating_add(least) > pacing.cap {
 			return false;
 		}
-		// A transport that shapes says what the stream holds; any other holds its full credit.
-		let credit = match unshaped {
-			true => None,
-			false => {
-				let allowance = self.allowance(&pacing);
-				Budgeted::set_window(self, allowance)
-			}
+		// A gate can close again over credit granted while nobody was owed the group.
+		// Shrinking the window cannot revoke that grant. Read on until it fits this slot.
+		let allowance = self.allowance(&pacing);
+		let charge = match Budgeted::set_window(self, allowance) {
+			Some(credit) if reopened && credit > allowance => return false,
+			credit => credit.unwrap_or(receive.stream).min(connection),
 		};
-		let charge = credit.unwrap_or(receive.stream).min(connection);
-		// Refused, it reads on and sheds, still holding only its shaped credit, so it may pause
-		// once others resume.
 		if !shared.reserve(charge, connection) {
 			return false;
 		}
@@ -1306,7 +1347,7 @@ impl poll::Session for Session {
 	}
 
 	fn close(&self, code: u32, reason: &str) {
-		self.closing.sent(code, None);
+		self.inner.closing.sent(code, None);
 		self.inner.session.close(code, reason)
 	}
 
@@ -1328,6 +1369,10 @@ impl poll::Session for Session {
 
 	fn receive_window(&self) -> Option<ReceiveWindow> {
 		self.inner.session.receive_window()
+	}
+
+	fn peer_acks(&self) -> bool {
+		self.inner.session.peer_acks()
 	}
 
 	fn reliable_reset(&self) -> bool {
@@ -1369,11 +1414,17 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {
-		self.poll_writing(waiter, |stream| stream.poll_write(waiter, buf))
+		self.poll_writing(waiter, None, |stream| stream.poll_write(waiter, buf))
 	}
 
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
-		self.poll_writing(waiter, |stream| stream.poll_write_buf(waiter, buf))
+		self.poll_writing(waiter, None, |stream| stream.poll_write_buf(waiter, buf))
+	}
+
+	fn poll_write_buf_fin<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
+		self.poll_writing(waiter, Some(buf.remaining()), |stream| {
+			stream.poll_write_buf_fin(waiter, buf)
+		})
 	}
 
 	fn set_priority(&mut self, priority: i64) {

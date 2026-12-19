@@ -92,7 +92,8 @@ type DecoderOutput struct {
 	// decoder starts as zero, and Max zero.
 	Delay   moq.Delay
 	Surface bool
-	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
+	// Start defaults to media.DecodeStartOldest, reaching back by Delay.Max.
+	// To decode every cached group, set Delay.MaxUnlimited and leave Delay.Min nil.
 	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
 	// the playout delay, as far as the max delay and the track's max age keep groups, so a player
 	// switching renditions drops what it already showed.
@@ -103,7 +104,7 @@ type DecoderOutput struct {
 }
 
 func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
-	// Go's zero value is the native null: the oldest group.
+	// Go's zero value maps to the native default, DecodeStartOldest.
 	var start *media.DecodeStart
 	if o.Start != 0 {
 		start = &o.Start

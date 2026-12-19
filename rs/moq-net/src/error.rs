@@ -305,7 +305,7 @@ impl StreamError {
 /// `Stream(StreamError::Session(SessionError::Cancel))`: to the stream that is the session
 /// failing under it.
 /// The flat variants are conditions only this side can find, such as [`Self::Lagged`],
-/// which a reader can recover from where a peer's TOO_FAR_BEHIND is final.
+/// which is distinct from a peer’s TOO_FAR_BEHIND reset. A routed reader can recover either.
 /// [`Self::Remote`] is an unrecognized request-rejection code (the IETF request registry),
 /// not a session or stream unknown.
 ///
@@ -403,12 +403,12 @@ pub enum Error {
 	#[error("unknown ALPN: {0}")]
 	UnknownAlpn(String),
 
-	/// The producer was dropped without finishing or aborting, so the content is incomplete,
+	/// The producer was dropped without finishing, so the content is incomplete,
 	/// with no cause to report. A track's reader sees it only when no request handler can serve
 	/// the track again, when the producer that served such a request drops too before another
 	/// reader joins, or when the next producer could not continue it (a JSON log or window): a
 	/// track nobody wants ends cleanly when its last producer drops.
-	#[error("dropped without a finish or abort")]
+	#[error("dropped without finishing")]
 	Dropped,
 
 	/// The handle was already closed by this side.
@@ -445,6 +445,11 @@ pub enum Error {
 	/// The underlying connection reached its transport idle deadline.
 	#[error("transport idle timeout")]
 	IdleTimeout,
+
+	/// A lite-07 subscription could not open its streams: the peer stopped returning
+	/// bidirectional stream credit, which its open subscriptions hold. Other versions wait.
+	#[error("insufficient bidirectional stream credit")]
+	StreamCredit,
 }
 
 impl Error {
@@ -627,8 +632,8 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
-			// A producer dropped without an end is a bug here, so it is never given a meaning.
+			Error::StreamCredit | Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
+			// A local drop has no dedicated wire code.
 			Error::Dropped => Self::Internal,
 		}
 	}
@@ -676,8 +681,8 @@ impl From<&Error> for StreamError {
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
 			// No stream code says so: a fault on our own side.
-			Error::InvalidRange | Error::Encode(_) => Self::Internal,
-			// A producer dropped without an end is a bug here, so it is never given a meaning.
+			Error::StreamCredit | Error::InvalidRange | Error::Encode(_) => Self::Internal,
+			// A local drop has no dedicated wire code.
 			Error::Dropped => Self::Internal,
 		}
 	}

@@ -9,10 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("shared_version", ROOT / "sh/version.py")
@@ -137,6 +136,32 @@ class Versions(unittest.TestCase):
             if p.is_file() and not set(p.relative_to(self.root).parts) & {".git", ".tmp", "node_modules"}
         }
 
+    def test_sync_locks(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["rs/*", "rs/shared/macros"]\nresolver = "2"\n')
+        self.write(
+            "rs/shared/macros/Cargo.toml",
+            '[package]\nname = "shared-macros"\nversion = "0.4.2"\npublish = false\n',
+        )
+        self.write("rs/shared/macros/src/lib.rs", "")
+        self.call("cargo", "generate-lockfile", "--offline")
+        self.write("verify/Cargo.toml", "[workspace]\n")
+        self.write(
+            "verify/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "shared-macros"\nversion = "0.4.1"\n'
+            '\n[[package]]\nname = "promoted"\nversion = "0.0.0"\n',
+        )
+        self.commit("chore: stale standalone locks")
+        bridge = "demo/bridge/Cargo.lock"
+        self.write(bridge, (self.root / bridge).read_text().replace("0.21.3", "0.21.2").replace("0.0.1", "0.0.0"))
+        expected = self.snapshot()
+        expected[bridge] = expected[bridge].replace(b"0.21.2", b"0.21.3")
+        expected["verify/Cargo.lock"] = (
+            expected["verify/Cargo.lock"].replace(b"0.4.1", b"0.4.2").replace(b"0.0.0", b"0.0.1")
+        )
+        for _ in range(2):
+            self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "sync-locks")
+            self.assertEqual(self.snapshot(), expected)
+
     def test_disabled_before_cut_and_invalid_marker_fails(self):
         self.assertIn("disabled", self.check().stdout)
         # Disabled enforcement does not require Cargo, the lockfiles, or packages.
@@ -151,6 +176,28 @@ class Versions(unittest.TestCase):
         for value in ("", "Additive", "api", "wire"):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
+
+    def test_cut_stamps_only_unreleased_entries(self):
+        intro = "# Changelog\n\n## [Unreleased]\n\n"
+        entries = "### Added\n\n- New feature\n"
+        history = "\n## [0.21.2](https://example.org/compare) - 2026-01-01\n\n- Published\n"
+        headed = intro + entries + "\n## [0.22.0] - 2026-02-01\n"
+        self.write("rs/shared/CHANGELOG.md", intro + entries + history)
+        self.write("rs/promoted/CHANGELOG.md", intro + entries)
+        self.write("rs/transitive/CHANGELOG.md", headed)
+        self.write("rs/binary/CHANGELOG.md", intro + history)
+        self.cut()
+        link = "https://github.com/moq-dev/moq/compare/shared-v0.21.2...shared-v0.22.0"
+        shared = (self.root / "rs/shared/CHANGELOG.md").read_text()
+        heading = shared.splitlines()[4]
+        self.assertRegex(heading, r" - \d{4}-\d{2}-\d{2}$")
+        date = heading[-10:]
+        self.assertEqual(shared, intro + f"## [0.22.0]({link}) - {date}\n\n" + entries + history)
+        self.assertEqual(
+            (self.root / "rs/promoted/CHANGELOG.md").read_text(), intro + f"## [0.22.0] - {date}\n\n" + entries
+        )
+        self.assertEqual((self.root / "rs/transitive/CHANGELOG.md").read_text(), headed)
+        self.assertEqual((self.root / "rs/binary/CHANGELOG.md").read_text(), intro + history)
 
     def test_cut_promotes_only_published_library_dependencies_and_preserves_exemptions(self):
         before = self.snapshot()
@@ -243,6 +290,17 @@ class Versions(unittest.TestCase):
             self.write(path, text.replace("0.22.", "0.21.", 1))
             self.assertIn("lockfile version differs", self.check(ok=False).stderr)
             self.write(path, text)
+
+    def test_native_pin_tracks_shared_minor(self):
+        self.write("cpp/moq/FFI_VERSION", "0.21.3\n")
+        self.write("cpp/moq/FFI_SHA256.json", '{"old": "hash"}\n')
+        self.cut()
+        self.assertEqual((self.root / "cpp/moq/FFI_VERSION").read_text(), "")
+        self.assertEqual(json.loads((self.root / "cpp/moq/FFI_SHA256.json").read_text()), {})
+        self.write("cpp/moq/FFI_VERSION", "0.22.3\n")
+        self.check()
+        self.write("cpp/moq/FFI_VERSION", "0.21.3\n")
+        self.assertIn("FFI_VERSION", self.check(ok=False).stderr)
 
     def test_ffi_constraints_advance_and_reject_stale_ranges(self):
         self.cut()

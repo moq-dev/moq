@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import parallel_tests
 from test_env import dispatch_env
@@ -73,8 +73,8 @@ class QueryTests(unittest.TestCase):
         shell.chmod(0o755)
         for script in (
             "large-files.sh",
+            "license-notices.sh",
             "migrate.sh",
-            "opus-license.sh",
             "text.sh",
         ):
             path = self.repo / "sh" / script
@@ -155,7 +155,7 @@ class QueryTests(unittest.TestCase):
         self.change("quest/m1/example.md")
         self.expect(True, rust=True)
 
-    def test_quest_check_uses_the_checkout_pin(self):
+    def test_quest_check_uses_path(self):
         self.change("quest/m1/example.md")
         calls = self.run_ci()
         self.assertIn("pinned quest check", calls)
@@ -326,20 +326,21 @@ class QueryTests(unittest.TestCase):
         path.chmod(0o755)
         # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
         # dev-dependency of rs/dep, and rs/other is unrelated.
-        root = self.repo
-        bridge = {"packages": [{"dependencies": [{"kind": None, "path": f"{root}/rs/dep"}]}]}
+        # Exercise native Cargo paths even when the gate runs on Linux.
+        root = PureWindowsPath("C:/repo")
+        bridge = {"packages": [{"dependencies": [{"kind": None, "path": str(root / "rs/dep")}]}]}
         workspace = {
             "workspace_root": str(root),
             "packages": [
                 {
-                    "manifest_path": f"{root}/rs/dep/Cargo.toml",
+                    "manifest_path": str(root / "rs/dep/Cargo.toml"),
                     "dependencies": [
-                        {"kind": None, "path": f"{root}/rs/deep"},
-                        {"kind": "dev", "path": f"{root}/rs/dev"},
+                        {"kind": None, "path": str(root / "rs/deep")},
+                        {"kind": "dev", "path": str(root / "rs/dev")},
                     ],
                 },
-                {"manifest_path": f"{root}/rs/deep/Cargo.toml", "dependencies": []},
-                {"manifest_path": f"{root}/rs/other/Cargo.toml", "dependencies": []},
+                {"manifest_path": str(root / "rs/deep/Cargo.toml"), "dependencies": []},
+                {"manifest_path": str(root / "rs/other/Cargo.toml"), "dependencies": []},
             ],
         }
         cargo = self.bin / "cargo"
@@ -357,7 +358,7 @@ class QueryTests(unittest.TestCase):
         quest = self.bin / "quest"
         quest.write_text(QUEST.format(python=sys.executable))
         quest.chmod(0o755)
-        self.env.update(IN_MOQ_DEV_SHELL="1", DEV_SHELL_QUEST=str(quest), CALLS=str(self.root / "calls"))
+        self.env.update(IN_MOQ_DEV_SHELL="1", CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
 
     def run_ci(self, base="origin/main", just=""):
@@ -378,6 +379,7 @@ class QueryTests(unittest.TestCase):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
             ("demo/justfile", True),
+            ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
             ("clippy.toml", True),
@@ -407,13 +409,13 @@ class QueryTests(unittest.TestCase):
 
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
-            ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
-            ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
+            ("py/moq-rs/moq/__init__.py", {"carla check"}),
+            ("demo/python/python.sh", {"carla check"}),
             ("py/moq-ffi/README.md", set()),
         ):
             with self.subTest(path=path):
                 self.change(path)
-                self.assertEqual({call for call in self.run_ci() if call in ("carla check", "voice check")}, checked)
+                self.assertEqual({call for call in self.run_ci() if call in ("carla check",)}, checked)
                 (self.repo / path).unlink()
 
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
@@ -886,10 +888,10 @@ esac
                 self.change(path)
                 calls = self.run_ci()
                 (self.repo / path).unlink()
-                self.assertEqual(any(call.startswith("gh test ") for call in calls), expected)
+                self.assertEqual(any(call.startswith("pinned quest test --tag tooling ") for call in calls), expected)
                 # The workflow lints and repository-wide policy still gate every diff.
                 self.assertIn("gh check", calls)
-        self.assertIn("gh test --all", self.run_ci("--all"))
+        self.assertIn("pinned quest test --tag tooling --all", self.run_ci("--all"))
 
     def commit_base(self, *paths):
         for path in paths:
@@ -968,6 +970,12 @@ esac
         self.commit_base("sh/rs/select.sh", "rs/moq-net/src/lib.rs")
         self.change("sh/rs/select.sh")
         self.change("rs/moq-net/src/lib.rs")
+        calls = self.run_ci()
+        base = self.git("rev-parse", "origin/main").strip()
+        self.assertIn(f"pinned quest test --tag tooling --base {base}", calls)
+        self.env["CHECK_RERUN"] = "1"
+        self.assertIn(f"pinned quest test --tag tooling --no-cache --base {base}", self.run_ci())
+        self.env["GITHUB_ACTIONS"] = "true"
         self.assertIn("just gh test sh/rs/select.sh", self.run_lints())
         self.assertIn("just gh test --all", self.run_lints("--all"))
 
@@ -977,12 +985,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
+                # standalone_locks, cargo_nix, rs_cross, and deny run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
                     if call.startswith("rs ")
-                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                    and not call.startswith(("rs standalone-locks", "rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
@@ -1031,10 +1039,16 @@ esac
                 self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)
                 self.assertEqual("nix flake check --print-build-logs" in calls, nodes != ("quest",), calls)
                 # swole's binary must match its Cargo.lock pin, which a tooling test checks.
-                self.assertEqual(any(call.startswith("gh test ") for call in calls), nodes != ("quest",), calls)
+                self.assertEqual(
+                    any(call.startswith("pinned quest test --tag tooling ") for call in calls),
+                    nodes != ("quest",),
+                    calls,
+                )
                 if nodes == ("swole",):
                     (self.repo / "flake.lock").write_text(json.dumps(bumped))
+                    self.env["GITHUB_ACTIONS"] = "true"
                     self.assertIn("just gh test flake.lock", self.run_lints())
+                    del self.env["GITHUB_ACTIONS"]
                     (self.repo / "flake.lock").write_text(json.dumps(lock))
         # A bump that also moves the nixpkgs moq follows from quest is a nixpkgs bump.
         bumped = json.loads(json.dumps(lock))
@@ -1042,6 +1056,13 @@ esac
             bumped["nodes"][node]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
+
+    def test_standalone_locks_follow_manifests_outside_rs(self):
+        self.change("new/workspace/Cargo.toml")
+        self.assertIn("rs standalone-locks --check", self.run_ci())
+        self.stub_ci()
+        subprocess.run(["bash", "sh/dispatch.sh", "fix", "origin/main"], cwd=self.repo, env=self.env, check=True)
+        self.assertIn("rs standalone-locks", (self.root / "calls").read_text().splitlines())
 
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (

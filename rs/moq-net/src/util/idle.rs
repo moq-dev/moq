@@ -17,7 +17,7 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
-	task::{Context, Wake, Waker},
+	task::{Context, Poll, Wake, Waker},
 };
 
 /// A read's parked state, and the waiter it parked on.
@@ -93,9 +93,16 @@ impl<K: Copy + Eq> Idle<K> {
 		}
 	}
 
-	/// The waiter a full read parks on.
-	pub(crate) fn waiter(&mut self) -> &kio::Waiter {
-		self.park.hold(&Context::from_waker(&self.wake))
+	/// The gate watches across reads. Even a ready read can register for a change,
+	/// such as a range widening past the end it just returned. Only retire an
+	/// overflowed waiter between reads, never halfway through one.
+	pub(crate) fn with_waiter<T>(&mut self, read: impl FnOnce(&kio::Waiter) -> T) -> T {
+		let mut result = None;
+		let _ = self.park.poll(&Context::from_waker(&self.wake), |waiter| {
+			result = Some(read(waiter));
+			Poll::<()>::Pending
+		});
+		result.expect("Park::poll runs the read once")
 	}
 
 	/// Put the gate back after a full `read`, armed if it parked.

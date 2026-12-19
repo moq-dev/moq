@@ -534,63 +534,6 @@ relay-token: relay-key
 relay-free *args:
     just --justfile relay-free/justfile "$@"
 
-voice_dev := "uv run --project ../.. --isolated --only-group dev"
-
-# Run a local relay and the voice worker in offline fake mode.
-[working-directory("voice")]
-voice-default:
-    uv run --no-project python ../../sh/js/install.py update
-    bun run concurrently --kill-others --names relay,voice --prefix-colors auto \
-        "just relay" \
-        "just wait && just voice-worker --fake"
-
-# so secrets never appear on the command line.
-[working-directory("voice")]
-voice-worker *ARGS:
-    @./python.sh -m moq_voice_demo.main {{ ARGS }}
-
-# Run the opt-in billed prompt regression eval (needs OPENAI_API_KEY).
-[working-directory("voice")]
-voice-eval *ARGS:
-    @./python.sh -m moq_voice_demo.eval {{ ARGS }}
-
-# Build the worker's virtualenv, with moq's Python bindings from this checkout.
-[working-directory("voice")]
-voice-venv:
-    ./venv.sh
-
-# Install the worker as a rootless systemd user unit.
-[working-directory("voice")]
-voice-service-install:
-    systemd/install-user-service.sh
-
-# Start the unit now and at login (at boot with `loginctl enable-linger`).
-[working-directory("voice")]
-voice-service-enable:
-    systemctl --user enable --now voice-demo.service
-
-# Stop the unit and remove it from startup.
-[working-directory("voice")]
-voice-service-disable:
-    systemctl --user disable --now voice-demo.service
-
-# Show the unit's status.
-[working-directory("voice")]
-voice-service-status:
-    systemctl --user status voice-demo.service
-
-# Follow the unit's logs.
-[working-directory("voice")]
-voice-service-logs:
-    journalctl --user -u voice-demo.service -f
-
-# Check the voice demo and its service scripts.
-voice-check:
-    cd voice && {{ voice_dev }} --locked pyright
-    cd voice && {{ voice_dev }} --locked pytest -q
-    voice/python.test.sh
-    voice/systemd/install-user-service.test.sh
-
 # Run the web server targeting the default relay.
 [working-directory("web")]
 web-default:

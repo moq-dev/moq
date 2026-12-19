@@ -751,6 +751,8 @@ fn path_ack_receive_timestamps() {
 		let mut server_config = server_config();
 		with_paths(&mut server_config.transport, ONE);
 		server_config.transport.receive_timestamps = NonZeroU32::new(limit);
+		// The forged frame acknowledges every number below `next`, so none may be a skipped one.
+		server_config.transport.deterministic_packet_numbers = true;
 		let mut pair = Pair::new(Default::default(), server_config);
 		let mut config = client_config();
 		with_paths(&mut config.transport, ONE);

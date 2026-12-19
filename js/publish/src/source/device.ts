@@ -1,9 +1,11 @@
-import { type Dispose, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Derived, type Dispose, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
 /** Signals the device list reads. */
 export type DeviceInput = {
-	// Whether to discover devices. Defaults to true. When false the device and permission listeners
-	// are removed and the outputs keep their last values.
+	/**
+	 * Whether to discover devices. Defaults to true. When false the device and permission listeners
+	 * are removed and the outputs keep their last values.
+	 */
 	enabled: Getter<boolean>;
 };
 
@@ -15,17 +17,21 @@ export interface DeviceProps extends Inputs<DeviceInput> {
 
 /** Signals the device list derives. */
 export type DeviceOutput = {
-	// The enumerated devices, or undefined when their identities are unavailable.
-	// An empty inventory can be reported before capture permission is granted.
+	/**
+	 * The enumerated devices, or undefined when their identities are unavailable.
+	 * An empty inventory can be reported before capture permission is granted.
+	 */
 	available: Getter<MediaDeviceInfo[] | undefined>;
-	// The device the platform names as its default, or undefined when it names none.
-	// Informational only: it never pins a capture.
+	/**
+	 * The device the platform names as its default, or undefined when it names none.
+	 * Informational only: it never pins a capture.
+	 */
 	default: Getter<string | undefined>;
-	// The device to pin the next capture to, or undefined to let the browser choose.
+	/** The device to pin the next capture to, or undefined to let the browser choose. */
 	requested: Getter<string | undefined>;
-	// The device backing the live capture, as reported by the owner via capture().
+	/** The device backing the live capture, as reported by the owner via capture(). */
 	active: Getter<string | undefined>;
-	// Whether capture permission has been established.
+	/** Whether capture permission has been established. */
 	permission: Getter<boolean>;
 };
 
@@ -58,12 +64,11 @@ export class Device<Kind extends "audio" | "video"> {
 	readonly #out = {
 		available: new Signal<MediaDeviceInfo[] | undefined>(undefined),
 		default: new Signal<string | undefined>(undefined),
-		requested: new Signal<string | undefined>(undefined),
 		active: new Signal<string | undefined>(undefined),
 		permission: new Signal<boolean>(false),
 	};
 	/** The derived outputs, read-only. */
-	readonly out: Readonlys<DeviceOutput> = this.#out;
+	readonly out: Readonlys<DeviceOutput>;
 
 	#signals = new Effect();
 
@@ -73,14 +78,18 @@ export class Device<Kind extends "audio" | "video"> {
 			enabled: getter(props?.enabled ?? true),
 		};
 		this.preferred = Signal.from(props?.preferred);
+		this.out = {
+			...this.#out,
+			requested: new Requested([this.preferred, this.#out.available], (preferred, available) =>
+				available?.some((device) => device.deviceId === preferred) ? preferred : undefined,
+			),
+		};
 
 		this.#signals.run((effect) => {
 			if (!effect.get(this.in.enabled)) return;
 			effect.spawn(this.#run.bind(this, effect));
 			effect.event(navigator.mediaDevices, "devicechange", () => this.#out.permission.mutate(() => {}));
 		});
-
-		this.#signals.run(this.#runRequested.bind(this));
 
 		// A grant after an explicit denial is new information. The capture source listens to this
 		// permission signal while stopped and reopens without requiring a page reload.
@@ -152,16 +161,6 @@ export class Device<Kind extends "audio" | "video"> {
 		this.#out.default.set(defaultDevice?.deviceId);
 	}
 
-	#runRequested(effect: Effect) {
-		const preferred = effect.get(this.preferred);
-
-		// Pin only a device that was asked for and is still present. Without a preference the
-		// capture omits the constraint, which is the only way to follow the system default: a
-		// deviceId we picked ourselves would override it forever.
-		const known = effect.get(this.out.available)?.some((d) => d.deviceId === preferred) ?? false;
-		this.#out.requested.set(preferred && known ? preferred : undefined);
-	}
-
 	/** Manually request permission for the device, ignoring the result. */
 	// fallow-ignore-next-line unused-class-member
 	requestPermission() {
@@ -182,5 +181,17 @@ export class Device<Kind extends "audio" | "video"> {
 	/** Stop discovering devices. */
 	close() {
 		this.#signals.close();
+	}
+}
+
+// Read the preference synchronously, but never restart capture for an unrelated inventory change.
+class Requested extends Derived<[Getter<string | undefined>, DeviceOutput["available"]], string | undefined> {
+	override subscribe(fn: (id: string | undefined) => void): Dispose {
+		let previous = this.peek();
+		return super.subscribe((id) => {
+			if (id === previous) return;
+			previous = id;
+			fn(id);
+		});
 	}
 }

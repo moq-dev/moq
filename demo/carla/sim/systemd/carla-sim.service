@@ -8,7 +8,7 @@ Environment=CARLA_REPO=@CARLA_REPO@
 # Optional, and the same file the worker reads. CARLA_IMAGE belongs here rather
 # than in a systemd drop-in, so reinstalling the units cannot silently return
 # the simulator to the stock image and its idle game-thread spin.
-EnvironmentFile=-%E/moq/carla.env
+EnvironmentFile=-@ENV_FILE@
 ExecStart=@NIX_BIN@ develop --accept-flake-config ${CARLA_REPO} --command just --justfile ${CARLA_REPO}/justfile carla server
 # The server boots with rendering on and outlives every client, so a simulator
 # waiting for its worker draws frames nobody asked for: 174 W and 100% GPU on

@@ -5,8 +5,8 @@ import argparse
 from collections import deque
 from pathlib import Path
 
-import compliance
 import klv
+import tslib
 
 DATA = 0x100
 AUDIO = 0x101
@@ -16,14 +16,8 @@ HZ = 27_000_000
 CUE = bytes.fromhex("fc301b00000000000000fff00a0500002bb47fdf000100000000ad25e839")
 
 
-def section(table, body):
-    length = len(body) + 9
-    value = bytes([table, 0xB0 | length >> 8, length & 255, 0, 1, 0xC1, 0, 0]) + body
-    return value + compliance.crc32_mpeg(value).to_bytes(4, "big")
-
-
 def clock_packet(route, ticks, counter):
-    base, ext = divmod(ticks % klv.PCR_WRAP, 300)
+    base, ext = divmod(ticks % tslib.PCR_WRAP, 300)
     stamp = bytes(
         [base >> 25, base >> 17 & 255, base >> 9 & 255, base >> 1 & 255, (base & 1) << 7 | 0x7E | ext >> 8, ext & 255]
     )
@@ -41,8 +35,8 @@ def generate(kind, duration, bitrate, audio=b""):
     streams = bytes([0x06 if kind == "pes" else 0x86, 0xE0 | DATA >> 8, DATA & 255, 0xF0, 0])
     if with_audio:
         streams += bytes([0x03, 0xE0 | AUDIO >> 8, AUDIO & 255, 0xF0, 0])
-    pat = section(0, bytes([0, 1, 0xE0 | PMT >> 8, PMT & 255]))
-    pmt = section(2, bytes([0xE0 | clock >> 8, clock & 255, 0xF0, len(info)]) + info + streams)
+    pat = tslib.long_section(0, 1, bytes([0, 1, 0xE0 | PMT >> 8, PMT & 255]))
+    pmt = tslib.long_section(2, 1, bytes([0xE0 | clock >> 8, clock & 255, 0xF0, len(info)]) + info + streams)
     counters = {}
     queue = deque()
     out = bytearray()
@@ -67,13 +61,13 @@ def generate(kind, duration, bitrate, audio=b""):
             else:
                 cue = CUE[:-4]
                 cue = cue[:14] + (data_index + 1).to_bytes(4, "big") + cue[18:]
-                enqueue(DATA, b"\0" + cue + compliance.crc32_mpeg(cue).to_bytes(4, "big"))
+                enqueue(DATA, b"\0" + cue + tslib.crc32_mpeg(cue).to_bytes(4, "big"))
             next_data += HZ // 2
             data_index += 1
         if with_audio and elapsed >= next_audio and audio_index * 384 < len(audio):
             frame = audio[audio_index * 384 : (audio_index + 1) * 384]
             pts = 90_000 + audio_index * 2_160 + 9_000
-            enqueue(AUDIO, klv.pes_with(0xC0, 0x80, klv.clock_field(2, pts), frame))
+            enqueue(AUDIO, klv.pes_with(0xC0, 0x80, tslib.timestamp_field(2, pts), frame))
             audio_index += 1
             next_audio += HZ * 1152 // 48000
         # Put initial tables before the first PCR, and thereafter put its reference byte
@@ -94,9 +88,9 @@ def units(data, pes):
     if pes:
         return [(unit.at, unit.data) for unit in klv.private_pes(data, {DATA})[DATA]]
     return [
-        (index * 188 + 188 - len(klv.payload(packet)) + 1 + klv.payload(packet)[0], value)
-        for index, packet in enumerate(klv.packets(data))
-        if klv.pid(packet) == DATA and (value := klv.single_section(packet)) is not None
+        (index * 188 + 188 - len(tslib.payload(packet)) + 1 + tslib.payload(packet)[0], value)
+        for index, packet in enumerate(tslib.packets(data))
+        if tslib.pid(packet) == DATA and (value := tslib.single_section(packet)) is not None
     ]
 
 
@@ -110,13 +104,13 @@ def grade(source, capture, kind):
     elif after.pcr_pid in after.streams:
         raise ValueError("a data-only program must use a dedicated PCR PID")
     clocks = []
-    for packet in klv.packets(capture):
-        if klv.pid(packet) == after.pcr_pid:
+    for packet in tslib.packets(capture):
+        if tslib.pid(packet) == after.pcr_pid:
             if kind != "audio-scte35" and packet[3] & 0x30 != 0x20:
                 raise ValueError("a dedicated PCR PID carried a payload")
-            if (ticks := klv.pcr(packet)) is not None:
+            if (ticks := tslib.pcr(packet)) is not None:
                 clocks.append(ticks)
-    if len(clocks) < 2 or any((b - a) % klv.PCR_WRAP > HZ * 40 // 1000 for a, b in zip(clocks, clocks[1:])):
+    if len(clocks) < 2 or any((b - a) % tslib.PCR_WRAP > HZ * 40 // 1000 for a, b in zip(clocks, clocks[1:])):
         raise ValueError("PCR samples are missing or more than 40 ms apart")
     expected = units(source, kind == "pes")
     actual = units(capture, kind == "pes")

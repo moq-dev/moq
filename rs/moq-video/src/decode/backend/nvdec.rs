@@ -73,7 +73,7 @@ pub(crate) struct Nvdec {
 	/// [`Timestamp`] at its own scale.
 	submitted: Submitted,
 	/// Pictures mapped and copied out, waiting for `receive`.
-	ready: VecDeque<Frame>,
+	ready: VecDeque<super::Picture>,
 }
 
 /// State shared with the parser's C callbacks via the user-data pointer.
@@ -85,6 +85,7 @@ struct State {
 	stream: Arc<CudaStream>,
 	/// Requested output size; `None` decodes at the stream's display size.
 	resize: Option<crate::Size>,
+	deinterlace: crate::Deinterlace,
 	decoder: Option<Decoder>,
 	/// Pictures the display callback queued, in presentation order. Drained
 	/// (mapped and copied out) after each parse call.
@@ -106,6 +107,7 @@ struct Decoder {
 	/// The display crop (left, top, right, bottom) it was created for; a crop
 	/// change alone also requires a new decoder.
 	display_area: (i32, i32, i32, i32),
+	deinterlace_mode: cudaVideoDeinterlaceMode,
 	/// Output size: cuvid scales to this while writing the output surface.
 	width: u32,
 	height: u32,
@@ -135,6 +137,7 @@ impl Nvdec {
 
 	fn new(stream: &Stream, config: &super::Config) -> Result<Self, Error> {
 		let codec = stream.codec;
+		let deinterlace = config.deinterlace.for_stream(stream.interlaced);
 		// cudarc panics when libcuda is missing, so probe it and turn a missing
 		// driver into a recoverable error; the cuvid table already loads fallibly.
 		if !driver_libs_present() {
@@ -172,6 +175,7 @@ impl Nvdec {
 			stream,
 			ctx,
 			resize: config.scale_hint,
+			deinterlace,
 			decoder: None,
 			ready: Vec::new(),
 			error: None,
@@ -221,7 +225,10 @@ impl Nvdec {
 			let surface = self.state.map_frame(disp)?;
 			// Timestamps rode the parser from `decode` (microseconds, unsigned).
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
-			self.ready.push_back(Frame::new(timestamp, surface));
+			self.ready.push_back(super::Picture {
+				frame: Frame::new(timestamp, surface),
+				scan: super::Scan::Handled,
+			});
 			Ok(())
 		});
 		displayed.clear();
@@ -251,7 +258,7 @@ impl Backend for Nvdec {
 		self.parse(&mut packet)
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
 		Ok(self.ready.pop_front())
 	}
 
@@ -363,6 +370,10 @@ impl State {
 		);
 
 		let surfaces = c_int::from(format.min_num_decode_surfaces.max(1));
+		let deinterlace_mode = match self.deinterlace.for_stream(format.progressive_sequence == 0) {
+			crate::Deinterlace::Always => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Bob,
+			_ => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+		};
 
 		// A repeated sequence header with unchanged geometry (common at every
 		// keyframe) keeps the existing decoder. The display crop matters even at
@@ -371,6 +382,7 @@ impl State {
 		if let Some(decoder) = &self.decoder
 			&& decoder.coded == coded
 			&& decoder.display_area == display_area
+			&& decoder.deinterlace_mode == deinterlace_mode
 			&& (decoder.width, decoder.height) == (width, height)
 			&& decoder.surfaces >= surfaces
 		{
@@ -402,8 +414,8 @@ impl State {
 			ulMaxWidth: format.coded_width as c_ulong,
 			ulMaxHeight: format.coded_height as c_ulong,
 			OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
-			// moq sources are progressive; Weave passes frames through untouched.
-			DeinterlaceMode: cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+			// cuvid reconstructs the field before its built-in scaler runs.
+			DeinterlaceMode: deinterlace_mode,
 			ulTargetWidth: width as c_ulong,
 			ulTargetHeight: height as c_ulong,
 			// Each output surface is copied out and unmapped before the next map,
@@ -437,6 +449,7 @@ impl State {
 			handle,
 			coded,
 			display_area,
+			deinterlace_mode,
 			width,
 			height,
 			surfaces,
@@ -454,7 +467,14 @@ impl State {
 			.ok_or_else(|| codec_err("display callback fired before a decoder exists".into()))?;
 
 		let mut proc_params = CUVIDPROCPARAMS {
-			progressive_frame: disp.progressive_frame,
+			// Map exactly once, at the first field's presentation time. Force
+			// field processing even on mislabelled progressive input in Always.
+			progressive_frame: if self.deinterlace == crate::Deinterlace::Always {
+				0
+			} else {
+				disp.progressive_frame
+			},
+			second_field: 0,
 			top_field_first: disp.top_field_first,
 			output_stream: self.stream.cu_stream() as _,
 			..Default::default()

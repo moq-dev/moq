@@ -149,17 +149,9 @@ impl Content {
 	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
 	/// that frame's rather than a successor's.
 	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
-		let mut total = self.frame_charge.load(Ordering::Relaxed);
-		loop {
-			let left = total.checked_sub(charge).expect("canonical frame charge underflow");
-			match self
-				.frame_charge
-				.compare_exchange_weak(total, left, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => break,
-				Err(actual) => total = actual,
-			}
-		}
+		self.frame_charge
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
+			.expect("canonical frame charge underflow");
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
@@ -295,6 +287,15 @@ pub(crate) struct StorageBench {
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
+		Self::build(frames, views, false)
+	}
+
+	/// [`Self::new`] with one view, each frame streamed in two chunks rather than handed over whole.
+	pub(crate) fn chunked(frames: usize) -> Self {
+		Self::build(frames, 1, true)
+	}
+
+	fn build(frames: usize, views: usize, chunked: bool) -> Self {
 		let account = cache::Track::new(
 			cache::Pool::unbounded(),
 			Default::default(),
@@ -305,20 +306,26 @@ impl StorageBench {
 		let content = Content::new(&charge, None);
 		let mut owners = Vec::with_capacity(frames);
 		for index in 0..frames {
-			owners.push(
-				content
-					.row(
-						Spec {
-							key: Key::Frame(index as u64),
-							size: 64,
-							inflated: None,
-						},
-						Input::Whole(Bytes::from(vec![0; 64]).into()),
-						&charge,
-						None,
-					)
-					.unwrap(),
-			);
+			let spec = Spec {
+				key: Key::Frame(index as u64),
+				size: 64,
+				inflated: None,
+			};
+			let owner = match chunked {
+				false => content.row(spec, Input::Whole(Bytes::from(vec![0; 64]).into()), &charge, None),
+				true => {
+					let buf = FrameBuf::new(64);
+					let owner = content.row(spec, Input::Stream(Some(buf.clone())), &charge, None);
+					buf.append(&[0; 32]).unwrap();
+					buf.append(&[0; 32]).unwrap();
+					// Committing a frame freezes it, as `Producer::finish` and canonicalizing do.
+					if let Ok(owner) = &owner {
+						owner.freeze();
+					}
+					owner
+				}
+			};
+			owners.push(owner.unwrap());
 		}
 		let held = (0..views).map(|_| owners.clone()).collect();
 		Self {

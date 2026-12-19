@@ -176,6 +176,7 @@ pub enum Error {
 		/// The failure the importer reported.
 		source: moq_mux::Error,
 	},
+
 	/// A recording source closed without confirming its complete end.
 	#[error("recording closed before finishing")]
 	IncompleteRecording,

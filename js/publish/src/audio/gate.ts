@@ -74,6 +74,11 @@ export class Gate {
 		return this.#state.open;
 	}
 
+	/** A complete frame was gated, as distinct from still waiting for the first frame. */
+	get silent(): boolean {
+		return !this.#state.open && this.#state.held.length > 0;
+	}
+
 	/** Score one codec frame ending at `end`, returning the frames to encode now, in order. */
 	push(frame: AudioFrame, end: Duration): Gated[] {
 		if (this.#end !== undefined && !frame.timestamp.eq(this.#end)) this.reset();

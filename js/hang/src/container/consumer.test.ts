@@ -4,9 +4,11 @@ import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
+import { AudioConfigSchema } from "../catalog/audio.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
 import { Consumer, type Read } from "./consumer.ts";
+import { Format as CtsFormat } from "./cts.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import { Format as LegacyFormat, Producer as LegacyProducer } from "./legacy.ts";
 import * as Loc from "./loc.ts";
@@ -245,7 +247,7 @@ test("Legacy Producer drops a keyframe overlapping a closed group", () => {
 	producer.finish();
 });
 
-test("Legacy Producer writes a duration marker at the next keyframe", async () => {
+test("Legacy Producer ends the group at the next keyframe without a marker", async () => {
 	const track = micro("test");
 	const subscriber = track.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new LegacyProducer(track, new LegacyFormat("video"));
@@ -266,8 +268,8 @@ test("Legacy Producer writes a duration marker at the next keyframe", async () =
 	expect(frames).toEqual([
 		{ timestamp: 0, size: 2 },
 		{ timestamp: 10_000, size: 2 },
-		{ timestamp: 20_000, size: 0 },
 	]);
+	expect(group?.end).toBe(20_000n);
 });
 
 test("Legacy Producer omits a reordered group's presentation endpoint marker", async () => {
@@ -285,15 +287,12 @@ test("Legacy Producer omits a reordered group's presentation endpoint marker", a
 	let count = 0;
 	while (await group?.readFrame()) count++;
 	expect(count).toBe(4);
+	expect(group?.end).toBe(160_000n);
 	const next = await subscriber.recvGroup();
 	expect(next).toBeDefined();
 	await next?.readFrame();
-	const marker = await next?.readFrame();
-	expect(marker).toBeDefined();
-	if (!marker) throw new Error("expected a presentation endpoint marker");
-	const [timestamp, payload] = Varint.decode(marker.payload);
-	expect(timestamp).toBe(200_000);
-	expect(payload.byteLength).toBe(0);
+	expect(await next?.readFrame()).toBeUndefined();
+	expect(next?.end).toBe(200_000n);
 });
 
 test("Legacy Producer estimates the tail from the current cadence", async () => {
@@ -306,14 +305,8 @@ test("Legacy Producer estimates the tail from the current cadence", async () => 
 	producer.finish();
 	const group = await subscriber.recvGroup();
 	expect(group).toBeDefined();
-	let end = 0;
-	for (;;) {
-		const frame = await group?.readFrame();
-		if (!frame) break;
-		const [timestamp, payload] = Varint.decode(frame.payload);
-		if (!payload.byteLength) end = timestamp;
-	}
-	expect(end).toBe(131_000);
+	while (await group?.readFrame()) {}
+	expect(group?.end).toBe(131_000n);
 });
 
 test("Legacy Producer rejects a backwards discontinuity without closing the group", async () => {
@@ -332,7 +325,8 @@ test("Legacy Producer rejects a backwards discontinuity without closing the grou
 		if (!frame) break;
 		timestamps.push(Varint.decode(frame.payload)[0]);
 	}
-	expect(timestamps).toEqual([20_000, 30_000, 35_000]);
+	expect(timestamps).toEqual([20_000, 30_000]);
+	expect(group?.end).toBe(35_000n);
 });
 
 test("Legacy Producer keeps the cadence after rejecting a backwards discontinuity", async () => {
@@ -350,7 +344,8 @@ test("Legacy Producer keeps the cadence after rejecting a backwards discontinuit
 		if (!frame) break;
 		timestamps.push(Varint.decode(frame.payload)[0]);
 	}
-	expect(timestamps).toEqual([20_000, 30_000, 40_000]);
+	expect(timestamps).toEqual([20_000, 30_000]);
+	expect(group?.end).toBe(40_000n);
 });
 
 test("Legacy Producer refuses a keyframe that rewinds the timeline", () => {
@@ -410,16 +405,8 @@ test("Legacy Producer discontinuity marks the break at the caller's end", async 
 	producer.discontinuity(Duration.micros(33_000));
 	producer.finish();
 
-	// The marker never starts below a frame of the group it ends, here its end marker, so it starts
-	// at the caller's end, where that group ends whole.
 	expect(await readGroups(subscriber, 33_000n)).toEqual([
-		[
-			0n,
-			[
-				[0, 1],
-				[33_000, 0],
-			],
-		],
+		[0n, [[0, 1]]],
 		[33_000n, [[33_000, 0]]],
 	]);
 });
@@ -445,7 +432,7 @@ test("Legacy Producer discontinuity writes no end estimated from the cadence", a
 				[66_000, 1],
 			],
 		],
-		[66_000n, [[66_000, 0]]],
+		[66_001n, [[66_001, 0]]],
 		[80_000n, [[80_000, 1]]],
 	]);
 });
@@ -518,7 +505,7 @@ test("Legacy Producer discontinuity keeps pre-pause media from reading as live",
 	const subscriber = track.subscribe({
 		ranges: [{ start: { live: { min: null, max: Duration.millis(1_000) } }, order: "ascending" }],
 	});
-	expect((await readGroups(subscriber, 5_000_000n)).map(([start]) => start)).toEqual([33_000n, 5_000_000n]);
+	expect((await readGroups(subscriber, 5_000_000n)).map(([start]) => start)).toEqual([33_001n, 5_000_000n]);
 });
 
 test("LegacyFormat throws on truncated input", () => {
@@ -1184,6 +1171,39 @@ test("Consumer reads nothing after close, even the frame a gap was returned ahea
 	track.close();
 });
 
+test("LOC preserves Opus packet duration across pre-skip", () => {
+	const format = new Loc.Format(
+		AudioConfigSchema.parse({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1, container: { kind: "loc" } }),
+	);
+	const [packet] = format.decode(encodeLocFrame(0, new Uint8Array([0xf8, 0xff, 0xfe])));
+	expect(packet.duration).toEqual(Duration.millis(20));
+});
+
+test("Consumer reports an audio end between media and the codec drain", async () => {
+	const track = micro("audio");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat("audio") });
+	const group = hooks.createEmpty(track, 0n);
+	for (const [timestamp, payload] of [
+		[0, [1]],
+		[25_000, []],
+		[20_000, [2]],
+	] as const) {
+		group.writeFrame({
+			payload: encodeLegacyFrame(timestamp, new Uint8Array(payload)),
+			timestamp: Time.Timestamp.fromMicros(0),
+		});
+	}
+	group.finish();
+	track.finish();
+	track.close();
+	await flush();
+	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(0);
+	expect(await consumer.next()).toEqual({ kind: "end", group: 0n, end: Duration.micros(25_000) });
+	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(20_000);
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
+});
+
 test("Consumer keeps a trailing duration marker internal", async () => {
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(), {
@@ -1270,7 +1290,7 @@ test("Consumer passes over LOC duration markers", async () => {
 		[
 			[0, [0xde, 0xad]],
 			[10_000, [0xbe, 0xef]],
-			[20_000, []],
+			[19_999, []],
 		],
 		[
 			[20_000, [0xca, 0xfe]],
@@ -2212,7 +2232,83 @@ test("Consumer yields no gap across a PTS-contiguous group id jump (Legacy)", as
 	consumer.close();
 });
 
-test("a live video frame is delivered before its duration marker arrives", async () => {
+test("a complete group times its final video picture in track ticks", async () => {
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MILLI, maxAge: null });
+	const producer = new LegacyProducer(track, new LegacyFormat("video"));
+	producer.encode(new Uint8Array([1]), Duration.millis(100), true);
+	producer.encode(new Uint8Array([2]), Duration.millis(125), false);
+	producer.cut(Duration.millis(160));
+	producer.finish();
+
+	const consumer = new Consumer(replay(track), { format: new LegacyFormat("video") });
+	try {
+		expect(frameOf(await consumer.next()).duration).toBeUndefined();
+		expect(frameOf(await consumer.next()).duration?.asMicros()).toBe(35_000);
+		expect(await consumer.next()).toBeUndefined();
+	} finally {
+		consumer.close();
+	}
+});
+
+test("a nanosecond group end can exceed the safe integer range in track ticks", async () => {
+	const track = new Track.Producer("video", { timescale: Time.Timescale.NANO, maxAge: null });
+	const group = track.appendGroup({
+		timestamp: Time.Timestamp.fromNanos(0),
+		payload: encodeLegacyFrame(0, new Uint8Array([1])),
+	});
+	group.finishAt(9_007_199_254_741_000n);
+	track.finish();
+	const consumer = new Consumer(replay(track), { format: new LegacyFormat("video") });
+	try {
+		expect(frameOf(await consumer.next()).duration?.asMicros()).toBe(9_007_199_254_741);
+		expect(await consumer.next()).toBeUndefined();
+	} finally {
+		consumer.close();
+		track.close();
+	}
+});
+
+test("a CTS decode end does not time a presentation", async () => {
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MILLI, maxAge: null });
+	const group = track.appendGroup({ timestamp: Time.Timestamp.fromMillis(100), payload: new Uint8Array([40, 1]) });
+	group.finishAt(160n);
+	track.finish();
+	const consumer = new Consumer(replay(track), { format: new CtsFormat("video") });
+	try {
+		const frame = frameOf(await consumer.next());
+		expect(frame.timestamp.asMillis()).toBe(140);
+		expect(frame.duration).toBeUndefined();
+	} finally {
+		consumer.close();
+		track.close();
+	}
+});
+
+test("an age skip sees the live video's late end before judging a gap", async () => {
+	const track = micro("test");
+	const consumer = new Consumer(replay(track), { format: new LegacyFormat("video") });
+	const picture = (ms: number) => ({
+		timestamp: Time.Timestamp.fromMillis(ms),
+		payload: encodeLegacyFrame(ms * 1000, new Uint8Array([1])),
+	});
+	try {
+		const first = hooks.createEmpty(track, 0n);
+		first.writeFrame(picture(0));
+		first.writeFrame(picture(100));
+		expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(0);
+		expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(100);
+		first.finishAt(200_000n);
+		const next = hooks.createEmpty(track, 200_000n);
+		next.writeFrame(picture(200));
+		await flush();
+		expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(200);
+	} finally {
+		consumer.close();
+		track.close();
+	}
+});
+
+test("a live video frame is delivered before its group end arrives", async () => {
 	const track = micro("test");
 	const consumer = new Consumer(track.subscribe(), {
 		format: new LegacyFormat("video"),
@@ -2231,14 +2327,10 @@ test("a live video frame is delivered before its duration marker arrives", async
 	await flush();
 	expect(delivered).toBe(true);
 	expect(frameOf(await read).timestamp.asMicros()).toBe(0);
-	group.writeFrame({
-		payload: encodeLegacyFrame(15_000, new Uint8Array()),
-		timestamp: Time.Timestamp.fromMicros(15_000),
-	});
-	group.finish();
+	group.finishAt(15_000n);
 	track.finish();
 	track.close();
-	// The marker is the frame's duration, not an item.
+	// A late group end advances the timeline without declaring a pause.
 	expect(await consumer.next()).toBeUndefined();
 	consumer.close();
 	track.finish();

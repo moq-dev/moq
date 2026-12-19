@@ -307,4 +307,99 @@ jobs:
           name: ts-failure
           path: ${{ runner.temp }}/moq-test-runs
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
+
+  # Beside the job above, which fills most of its hour: other codecs, real captures, the clock's
+  # wrap, and real libsrt on both sides of moq-srt.
+  coverage:
+    name: TS codecs, captures and SRT
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: ./.github/actions/nix
+
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+
+      # The plain round-trip with each codec the importer decodes beyond H.264 and AAC, graded
+      # by FFmpeg's decode and GStreamer's demuxer as the default arm is.
+      - name: TS H.265 video
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --video hevc
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      - name: TS Opus audio
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --audio opus
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      - name: TS E-AC-3 audio
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --audio eac3
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      # Every PCR, PTS and DTS crosses the 33-bit wrap halfway through, as a broadcast does
+      # every 26.5 hours.
+      - name: TS clock wrap
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --wrap
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      # The hardware encoder captures, demultiplexed into tracks and muxed anew rather than
+      # carried whole.
+      - name: TS demuxed broadcast captures
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts-captures
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      # FFmpeg's libsrt publishes to `import srt` through moq-shaper (1.1x the mux rate behind a
+      # 250 ms queue) and reads `export srt`: the round-trip must come out whole.
+      - name: SRT through libsrt
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --srt
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      - name: SRT passthrough through libsrt
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --srt --passthrough
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      # The ingest halved for 1.5 s behind a 100 ms queue, more than SRT recovers inside its
+      # latency: media must be lost, and the source intact again once the path is restored.
+      - name: SRT squeezed ingest recovery
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --srt --squeeze
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      - name: SRT passthrough squeezed ingest recovery
+        if: ${{ !cancelled() }}
+        run: nix develop .#rs --command just test ts --srt --squeeze --passthrough
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+
+      - name: Upload failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ts-coverage-failure
+          path: ${{ runner.temp }}/moq-test-runs
+          retention-days: 7
+          if-no-files-found: ignore

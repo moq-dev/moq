@@ -73,7 +73,8 @@ fn the_declared_size_must_match() {
 		inflate(&mut Decoder::new(), &slice, 2048),
 		Err(Error::WrongSize)
 	));
-	assert!(matches!(inflate(&mut Decoder::new(), b"", 1), Err(Error::WrongSize)));
+	let error = inflate(&mut Decoder::new(), b"", 1).unwrap_err();
+	assert_eq!(crate::StreamError::from(&error).to_code(), 0x37);
 }
 
 /// A final block is malformed even when it inflates to the declared size.

@@ -1,6 +1,20 @@
 {
 	"fields": {
-		"root": ["audio", "binary", "echo", "include", "json", "stats", "sync", "text", "version", "video"],
+		"root": [
+			"audio",
+			"binary",
+			"echo",
+			"include",
+			"json",
+			"stats",
+			"sync",
+			"text",
+			"thumbnail",
+			"version",
+			"video"
+		],
+		"thumbnail": ["renditions"],
+		"thumbnailConfig": ["broadcast", "height", "mime", "track", "width"],
 		"video": ["display", "flip", "renditions", "rotation"],
 		"videoConfig": [
 			"bitrate",
@@ -74,6 +88,17 @@
 	},
 	"catalog": {
 		"version": 4,
+		"thumbnail": {
+			"renditions": {
+				"still": {
+					"broadcast": "./source",
+					"track": "still.png",
+					"mime": "image/png",
+					"width": 640,
+					"height": 360
+				}
+			}
+		},
 		"video": {
 			"renditions": { "hd": { "codec": "avc1.64001f", "container": { "kind": "legacy" } } }
 		},

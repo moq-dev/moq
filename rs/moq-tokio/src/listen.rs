@@ -107,7 +107,7 @@ pub struct Config {
 	#[usage(skip)]
 	pub(crate) listen: Option<String>,
 
-	/// Plaintext qmux TCP listener (`--listen-tcp-bind`, no TLS).
+	/// QMux TCP listener (`--listen-tcp-bind`), plaintext unless `--listen-tcp-tls` is set.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub tcp: crate::tcp::Config,
@@ -122,7 +122,7 @@ pub struct Config {
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
 	/// By default, the server accepts every supported version except the work-in-progress
-	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
+	/// the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,7 +140,6 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
-			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -530,6 +529,10 @@ impl Config {
 			(
 				!tcp_tls && identity,
 				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
+				!tcp_tls && self.tls.provider.is_some(),
+				"tls.provider needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
 				!tcp_tls && self.tls.resolver.is_some(),
@@ -929,7 +932,8 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 8] = [
+		let cases: [(&str, Set); 9] = [
+			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),

@@ -21,9 +21,37 @@ and `varint` targets split that byte between the two protocols, so their
 draft-23 selector is 47. Other selectors in those targets keep their original
 draft mapping so saved inputs replay the same draft.
 
-The Nightly workflow runs every codec target for five minutes and each session target for
+The Weekly workflow runs every codec target for five minutes and each session target for
 fifteen, with a 10 second per-input timeout. Each resumes from the previous run's minimized
 corpus and uploads failure inputs as workflow artifacts.
+
+## Cross-language replay
+
+Weekly replays each minimized `lite`, `ietf`, `varint`, `announce` and `path` corpus in Bun.
+From the repository root, after `just js install frozen`, replay a directory locally with
+
+```bash
+just rs fuzz-corpus lite fuzz/corpus/lite
+```
+
+Each line is one observation. A wire record's hex starts **after** the selectors.
+A null result means refusal. Otherwise compare the consumed prefix and canonical
+encoding (null if unencodable). A JS number field can refuse an exact integer above
+2^53 − 1. Bigint varints must agree through the full wire range. A projected encoding
+removes fields the endpoint drops, including authorization tokens and relay properties.
+Both codecs already discard draft-23 Error Details and subscription-only Track Status
+fields. Session reports, FETCH object headers and inline Setup Options have decode-only
+comparisons. Routing messages must be refused by JS. Private lite parameters and
+relay TrackProperties, and IETF PublishOk, PublishSkipped and SubscribeTracks have
+no standalone JS codec. An incomplete selector names no message.
+
+Announcement records compare resolved events through the last valid endpoint message.
+Path records compare UTF-8, both spellings, operations and the lite and namespace bytes.
+The other moq-net targets exercise incremental ingest, request stream state, or full
+sessions (`ingest`, `request`, `session_lite`, `session_ietf`), without a matching JS
+single-input codec. Commit a disagreement in `../fixtures/fuzz.json` with its target, selector bytes
+and the printed observation. Both languages replay those records. Complete messages
+with a specific budget or version selection go in `../fixtures/lite.json`.
 
 ## How it fits together
 
@@ -35,11 +63,9 @@ module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 - `just check` replays the same bodies on the pinned stable toolchain, so a crash found
   here becomes a regression test that CI runs without anyone installing cargo-fuzz.
 
-`just rs fuzz` regenerates `seeds/` from `moq_net::fuzz::seeds()` before each run, so
-the corpus follows the dispatch instead of rotting beside it. libFuzzer writes what it
-discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/`. `just rs fuzz --minimize <target>` shrinks
-the corpus once it has grown.
+`just rs fuzz` regenerates `fuzz/seeds/<target>/` from `moq_net::fuzz::seeds()`
+before each run. libFuzzer saves discoveries in `fuzz/corpus/<target>/`. Git ignores
+both directories. `just rs fuzz --minimize <target>` shrinks only the saved corpus.
 
 Every target is a binary of the one `fuzz/` package at the repository root, its own
 workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root
@@ -98,7 +124,7 @@ serve a group, subscribe, fetch) at every version, so the fuzzer starts past SET
 minute run makes about 25,000 executions at 50 to 90 a second, and coverage still climbs at
 the end: the next fifteen minutes add about 4% more edges.
 
-`seeds/` also holds length prefixes at and one past each cap (a moq-lite message's size,
+`fuzz/seeds/<target>/` also holds length prefixes at and one past each cap (a moq-lite message's size,
 a moq-transport length, a frame, a property or extension block), so every rejection path
 starts with an input beside it.
 

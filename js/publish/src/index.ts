@@ -15,6 +15,7 @@ export * as Hang from "@moq/hang";
 export * as Net from "@moq/net";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/signals | @moq/signals}, the reactive primitives used throughout this package. */
 export * as Signals from "@moq/signals";
+export { type Fanout, latestFrame } from "@moq/video";
 export { assets } from "./assets.ts";
 /** Audio capture and encoding. */
 export * as Audio from "./audio/index.ts";
@@ -26,12 +27,11 @@ export {
 	type OnDemand,
 } from "./broadcast.ts";
 export type { CatalogProducer } from "./catalog.ts";
-export type { Fanout } from "./fanout.ts";
 /** The page's media clock, which every timestamp this package publishes is stamped on. */
 export * as MediaClock from "./media-clock.ts";
 /** The local canvas preview. */
 export * as Preview from "./preview.ts";
-export { type Kind, Rendition } from "./rendition.ts";
+export { type Kind, Rendition, type RenditionInfo } from "./rendition.ts";
 /** Capture sources: camera, microphone, screen, and file. */
 export * as Source from "./source/index.ts";
 /** Video capture and encoding. */

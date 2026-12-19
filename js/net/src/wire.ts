@@ -14,12 +14,39 @@ import type * as datagram from "./datagram.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type { WireRoute } from "./hop.ts";
 import type * as Identity from "./identity.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import type { Lister, Tracks } from "./listing.ts";
 import type * as origin from "./origin.ts";
 import type * as Path from "./path.ts";
 import type { Timescale } from "./time.ts";
 import type * as track from "./track.ts";
 import { checkName } from "./util/utf8.ts";
+
+/** A routed recovery can skip a prefix already read from a known plain track. */
+export interface FetchOptions extends track.FetchGroupOptions {
+	frameStart?: number;
+	/** The last frame (inclusive) the caller serves, for a lite-05/06 FETCH that names one. */
+	frameEnd?: number;
+	/** Serve only a cached group, asking no fill. */
+	cached?: boolean;
+	/** Keep judging the group's Max Age through transport acknowledgement, until this aborts. */
+	drain?: AbortSignal;
+	/** Continue a delivery already held by this reader despite an untyped drop. */
+	recovering?: boolean;
+}
+
+/** What a publisher can prove about a FETCH without starting a live subscription. */
+export interface FetchState {
+	isLive: boolean;
+	finalKey?: bigint;
+	latestKey?: bigint;
+	/** Largest actual object in wire units, only when the copy proves its ID. */
+	largest?: { group: bigint; object: bigint };
+	/** A feed may report a group before its objects arrive. */
+	reported?: track.Position;
+	skippedBelow(key: bigint): bigint;
+	group(key: bigint): import("./group.ts").Producer | undefined;
+}
 
 /** The protocol-facing operations behind a broadcast handle. */
 export interface Broadcast {
@@ -39,13 +66,14 @@ export interface Broadcast {
 	requestedDatagrams(): Promise<datagram.Request | undefined>;
 	/** Subscribe `name`, counted in `audience` (a session's connection) while it lasts. */
 	subscribe(name: string, options?: track.Subscription, audience?: Audience): track.Subscriber;
-	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
-	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
 	/**
-	 * The newest frame the track's cache holds, read without subscribing; `undefined` while it holds
-	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
+	 * The track's properties, or `undefined` when its source has no track of the name; `hold` keeps
+	 * the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the
+	 * answer abandons the lookup.
 	 */
-	largest(name: string, timescale?: Timescale): track.Position | undefined;
+	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined>;
+	/** The largest cached wire object, including a timed group's end when known. */
+	largest(name: string, timescale?: Timescale): MessageLocation | undefined;
 	/**
 	 * The copy of track `name` the source holds now, read without subscribing or requesting it:
 	 * what a standby compares its reports with. Undefined while nothing serves it, and absent where
@@ -53,7 +81,7 @@ export interface Broadcast {
 	 */
 	cached?(name: string): track.Producer | undefined;
 	/** Fetch one group; absent when the session's version cannot fetch, so callers never ask. */
-	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
+	fetchGroup?(name: string, key: bigint, options?: FetchOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 	/** List the broadcast's tracks for `owner`, ending its older listing of this broadcast with CANCELLED. */
@@ -94,7 +122,7 @@ export interface OriginProducer {
 	 * Hold the origin's announcement streams overlapping `prefix` unsynced until
 	 * the returned dispose: a session holds one while its peer's initial set is in flight.
 	 */
-	snapshot(prefix: Path.Valid): Dispose;
+	snapshot(prefix: Path.Valid, kind?: "session" | "offline"): Dispose;
 	readonly requests: Getter<ReadonlyMap<Path.Valid, RequestSlot>>;
 	changed(): GetPromise<unknown>;
 	/** Whether sessions should answer the request with a blind subscription right now. */
@@ -192,6 +220,13 @@ export interface Established {
 	 * keeps serving.
 	 */
 	leave(): void;
+	/**
+	 * Call `fn` once the peer is leaving its Announce Stream, so its routes end before the
+	 * session's close does: `finished` when it finished the stream while the session stays up,
+	 * otherwise it reset or stopped it, as a server closing the session does first. Called
+	 * synchronously before those routes end, or at once if it already left.
+	 */
+	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.

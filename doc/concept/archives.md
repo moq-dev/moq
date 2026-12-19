@@ -75,9 +75,11 @@ Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
 and payloads survive storage.
-Run one recorder per prefix. The recorder writes `.info` and data objects
-create-only (`If-None-Match: *` on S3), so a write that would replace a `.info`
-or data object with different content fails instead.
+Run one recorder per prefix. Resuming needs read-after-write LIST consistency:
+before restarting, ensure LIST sees the previous recorder's writes, or record to a
+fresh prefix when you cannot. A finishing recorder infers the end from the media it can see.
+The recorder writes `.info`, data objects and inferred ends
+create-only (`If-None-Match: *` on S3), so a collision with different content fails.
 A store without conditional create, such as Backblaze B2, refuses those writes:
 there, a Rust host that guarantees each prefix has only one recorder at a time,
 with every write of an earlier one settled, sets `producer::Config::exclusive`,
@@ -111,6 +113,11 @@ until version 3 rolls out. Use an older reader for a version 1 recording. See th
 supported by your installed version.
 
 ## Serve from a host
+
+Older Hang recordings made before `GROUP_FIN` are unsupported if a video group ends
+with an empty duration frame at the next group’s start. Replay or a historical
+read can fail at that overlap. The archive preserves empty frames as recorded
+and provides no conversion.
 
 Create an output broadcast, call `archive::Consumer::open` with the stored
 prefix and that broadcast's producer, then announce its publication and run the
@@ -146,5 +153,5 @@ switch from a live broadcast to its archive at the original path.
 The archived catalog is an ordinary track. [HLS](/bin/hls) serves a recording
 from its media tracks, numbered on the catalog's `sync.interval`, just as
 it serves a live broadcast; a recording whose catalog declares no interval gets
-no playlists. The [join interval](/concept/hang#catalog) describes HLS
+no playlists unless the `moq-hls` export sets `Config::fallback_interval`. The [join interval](/concept/hang#catalog) describes HLS
 segmentation, not archive discovery. Protected broadcasts are outside this archive workflow.

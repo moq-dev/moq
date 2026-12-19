@@ -6,8 +6,9 @@ the file. Scenarios:
 
 - internal: a trailing comment, so the emitted `.d.ts` files stay the same.
 - dts: a new export from the internal track.ts, so its `.d.ts` changes but no API report does.
+- public: a fresh TSDoc comment on the public Item type, changing the rendered reference.
 - cold: the internal edit after deleting every package's dist/ (but the install's), TypeScript build
-  info, and the local API report and doc site caches. The doc site's machine-wide TypeDoc reference
+  info, and the local package, API report and doc site caches. The doc site's machine-wide TypeDoc reference
   cache stays, as a fresh checkout shares it.
 
 Wall time is the action's; CPU is the user and system time of every process it waited for.
@@ -31,6 +32,11 @@ TRACK = ROOT / "js/net/src/track.ts"
 
 def edit(scenario, original):
     nonce = uuid.uuid4().hex[:8]
+    if scenario == "public":
+        marker = "What {@link Ordered.nextItem} returns next."
+        if original.count(marker) != 1:
+            raise ValueError("public benchmark needs the Item TSDoc in track.ts")
+        return original.replace(marker, f"{marker} Benchmark probe {nonce}.")
     if scenario == "dts":
         return original + f"\n/** Benchmark probe. */\nexport const benchProbe{nonce} = 0;\n"
     return original + f"\n// bench {nonce}\n"
@@ -44,7 +50,8 @@ def cold():
     for info in ROOT.glob("js/*/**/*.tsbuildinfo"):
         if "node_modules" not in info.parts:
             info.unlink()
-    shutil.rmtree(ROOT / "node_modules/.cache/moq-api", ignore_errors=True)
+    for cache in ("moq-api", "moq-package", "moq-models", "moq-sphinx"):
+        shutil.rmtree(ROOT / "node_modules/.cache" / cache, ignore_errors=True)
     (ROOT / "node_modules/.cache/moq-doc-site").unlink(missing_ok=True)
 
 
@@ -78,7 +85,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--actions", nargs="+", default=["check", "test"], choices=["check", "test"])
     parser.add_argument(
-        "--scenarios", nargs="+", default=["internal", "dts", "cold"], choices=["internal", "dts", "cold"]
+        "--scenarios",
+        nargs="+",
+        default=["internal", "dts", "public", "cold"],
+        choices=["internal", "dts", "public", "cold"],
     )
     parser.add_argument("--samples", type=int, default=3)
     args = parser.parse_args()

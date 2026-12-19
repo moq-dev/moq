@@ -1,21 +1,49 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	copyFileSync,
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 import { syncDrafts } from "./drafts";
+import { brokenFragments } from "./fragments";
+import { deadSidebarLinks } from "./sidebar";
+import { publishSkill } from "./skill";
 
-// Generated before VitePress enumerates routes, so the pages and this sidebar
+// The JS API reference under lib/js/api/, generated before VitePress enumerates
+// routes from the packages' TSDoc. TypeDoc runs in its own process, since it
+// holds the whole program in memory and needs its own TypeScript. It reuses a
+// cached reference while none of its inputs has changed.
+const generatorPath = fileURLToPath(new URL("./api/index.ts", import.meta.url));
+const generator = spawn("bun", [generatorPath], { stdio: "inherit" });
+const generated = new Promise<void>((resolve, reject) => {
+	generator.on("error", reject);
+	generator.on("close", (code) => (code === 0 ? resolve() : reject(new Error("JS API reference failed"))));
+});
+
+// Generated the same way while TypeDoc runs, so the pages and this sidebar
 // list stay in sync with the kramdown-rfc sources under drafts/.
-const drafts = syncDrafts();
-
-// The JS API reference under lib/js/api/, generated the same way from the
-// packages' TSDoc. TypeDoc runs in its own process, since it holds the whole
-// program in memory and needs its own TypeScript. It reuses a cached reference
-// while none of its inputs has changed.
-const generator = fileURLToPath(new URL("./api/index.ts", import.meta.url));
-execFileSync("bun", [generator], { stdio: "inherit" });
+const drafts = (() => {
+	try {
+		return syncDrafts();
+	} catch (error) {
+		// A failed load stops the reference it no longer waits for.
+		generator.kill();
+		generated.catch(() => {});
+		throw error;
+	}
+})();
+await generated;
 const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultTheme.SidebarItem[] =>
 	items
 		// A package with several entrypoints lists its main one again under itself.
@@ -27,10 +55,68 @@ const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultT
 const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
 
 const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
-function buildPythonReference(output: string) {
-	rmSync(output, { recursive: true, force: true });
-	execFileSync("bash", [pythonGenerator, output], { stdio: "inherit" });
+const root = fileURLToPath(new URL("../../", import.meta.url));
+
+// Vite cleans outDir during bundling, and the dev server may be serving its
+// own copy. Render elsewhere and install only after both builds succeed.
+async function pythonReference() {
+	const cache = join(root, "node_modules/.cache/moq-sphinx");
+	const hash = createHash("sha256");
+	const files = execFileSync(
+		"git",
+		[
+			"ls-files",
+			"-co",
+			"--exclude-standard",
+			"-z",
+			"--",
+			"py",
+			"uv.lock",
+			"pyproject.toml",
+			"doc/lib/py/build-api.sh",
+		],
+		{ cwd: root, encoding: "utf8" },
+	);
+	for (const file of files.split("\0").filter(Boolean).sort()) {
+		const path = join(root, file);
+		if (existsSync(path)) hash.update(`${file}\0`).update(createHash("sha256").update(readFileSync(path)).digest());
+	}
+	const entry = process.env.GITHUB_ACTIONS === "true" ? undefined : join(cache, hash.digest("hex"));
+	if (entry && existsSync(join(entry, "index.html"))) {
+		console.log("Python API reference: inputs unchanged");
+		return entry;
+	}
+	mkdirSync(cache, { recursive: true });
+	const staging = mkdtempSync(join(cache, ".staging-"));
+	process.once("exit", () => rmSync(staging, { recursive: true, force: true }));
+	await new Promise<void>((resolve, reject) => {
+		const child = spawn("bash", [pythonGenerator, staging], { stdio: "inherit" });
+		child.on("error", reject);
+		child.on("close", (code) => (code === 0 ? resolve() : reject(new Error("Python API reference failed"))));
+	});
+	if (!entry) return staging;
+	try {
+		renameSync(staging, entry);
+	} catch (error) {
+		if (!existsSync(join(entry, "index.html"))) throw error;
+	}
+	return entry;
 }
+
+function installPythonReference(source: string, output: string) {
+	rmSync(output, { recursive: true, force: true });
+	cpSync(source, output, { recursive: true });
+	// Keep just this checkout's latest successful render. Concurrent staging
+	// directories belong to other builds and have a different name.
+	if (process.env.GITHUB_ACTIONS !== "true") {
+		for (const name of readdirSync(dirname(source))) {
+			if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
+				rmSync(join(dirname(source), name), { recursive: true, force: true });
+		}
+	}
+}
+
+let python: Promise<string> | undefined;
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -129,7 +215,9 @@ export default defineConfig({
 						{ text: "Overview", link: "/concept/" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
+						{ text: "Addressing by time", link: "/concept/time-addressing" },
 						{ text: "Identity and recovery", link: "/concept/identity" },
+						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
 						{ text: "Archives", link: "/concept/archives" },
 						{ text: "Audio jitter", link: "/concept/audio-jitter" },
@@ -140,9 +228,12 @@ export default defineConfig({
 							text: "Use cases",
 							link: "/concept/use-case/",
 							items: [
+								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
 								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
 								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
+								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
 								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
 								{ text: "For AI", link: "/concept/use-case/ai" },
 							],
 						},
@@ -286,9 +377,9 @@ export default defineConfig({
 			text: "Edit this page on GitHub",
 		},
 
-		search: {
-			provider: "local",
-		},
+		// A server-only build (`vitepress build --mpa`, which local checks run) ships no client app
+		// to load a search index, so it skips building one.
+		search: process.argv.includes("--mpa") ? undefined : { provider: "local" },
 
 		lastUpdated: {
 			text: "Last updated",
@@ -311,9 +402,18 @@ export default defineConfig({
 		plugins: [
 			{
 				name: "moq-python-reference",
-				apply: "serve",
-				config() {
-					buildPythonReference(fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)));
+				async config(_, { command }) {
+					// Client and SSR builds load this plugin separately.
+					python ??= pythonReference();
+					if (command === "serve") {
+						installPythonReference(
+							await python,
+							fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)),
+						);
+					} else {
+						// Observe an early failure immediately. buildEnd propagates it.
+						void python.catch(() => {});
+					}
 				},
 			},
 			llmstxt({
@@ -327,12 +427,22 @@ export default defineConfig({
 		],
 	},
 
-	// Agent instructions, not a page.
-	srcExclude: ["AGENTS.md"],
+	// Keep instructions and verbatim public assets out of the page tree.
+	srcExclude: ["AGENTS.md", "public/**"],
 
 	// A build writes into its own output so a running dev server keeps its reference.
-	buildEnd({ outDir }) {
-		buildPythonReference(join(outDir, "lib/py/api"));
+	async buildEnd(site) {
+		const { outDir, mpa } = site;
+		const dead = deadSidebarLinks(site);
+		if (dead.length) throw new Error(`sidebar links name no page: ${dead.join(", ")}`);
+		// The home page is a Vue layout. Its Markdown equivalent is the docs index, which the client
+		// build writes; a local check renders only on the server (`--mpa`), skipping it.
+		if (!mpa) copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
+		publishSkill(outDir);
+		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
+		// VitePress checks that a linked page exists, not the section within it.
+		const broken = brokenFragments(outDir);
+		if (broken.length > 0) throw new Error(`Links to missing sections:\n${broken.join("\n")}`);
 	},
 
 	ignoreDeadLinks: [

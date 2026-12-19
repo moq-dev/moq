@@ -130,22 +130,17 @@ go-package-ffi *args:
 go-package-wrapper *args:
     {{ quote(justfile_directory() / "sh/go/package-wrapper.sh") }} "$@"
 
+# Build and run a consumer of a packaged moq.dev/moq-ffi from a local module proxy, checking it downloads only this host's lib module and vendors.
+[no-cd]
+[positional-arguments]
+go-link-test *args:
+    {{ quote(justfile_directory() / "sh/go/link-test.sh") }} "$@"
+
 # Publish the staged moq.dev/moq-ffi module to the go.moq.dev module proxy.
 [no-cd]
 [positional-arguments]
 go-publish-ffi *args:
     {{ quote(justfile_directory() / "sh/go/publish-ffi.sh") }} "$@"
-
-# Push the staged moq.dev/moq-ffi module to the moq-dev/moq-go-ffi mirror, until go.moq.dev serves it.
-[no-cd]
-[positional-arguments]
-go-publish-ffi-mirror *args:
-    {{ quote(justfile_directory() / "sh/go/publish-ffi-mirror.sh") }} "$@"
-
-# Print where moq.dev sends moq.dev/moq-ffi: `git` (the mirror) or `mod` (go.moq.dev).
-[working-directory("go")]
-go-ffi-origin:
-    bash ../sh/go/ffi-origin.sh
 
 # Push the staged moq-go wrapper module to the moq-dev/moq-go mirror.
 [no-cd]
@@ -167,6 +162,13 @@ kt-default:
 [working-directory("kt")]
 kt-check:
     bash ../sh/kt/check.sh
+
+# Build kt/android-test's APKs and run them on the adb device (`--build-only` skips the run;
+# `--run-only` runs the pair an earlier `--build-only` left).
+[positional-arguments]
+[working-directory("kt")]
+kt-android-test *args:
+    bash ../sh/kt/android-test.sh "$@"
 
 # Format the handwritten Kotlin with ktfmt (kotlinlang style).
 [working-directory("kt")]
@@ -207,10 +209,14 @@ test_features := "--features testing,openh264"
 py-default:
     just sdk py-check
 
-# maturin's run finds it fresh. Adding `--package` would resolve other features.
+# Build moq-ffi (maturin cdylib + bindings) and install the pure-python moq-rs
+# wrapper, both editable into the workspace venv. `--no-deps` on the wrapper
+# keeps uv from fetching moq-ffi off PyPI; maturin just installed it locally.
+# The build uses target/ffi-testing, keeping py's cdylib, often built with
+# `testing,openh264`, apart from the default one the other bindings read.
 [working-directory("py")]
 py-_develop *args:
-    cd .. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/ffi-testing" bash sh/local.sh bash -euo pipefail -c 'cargo build --locked --bin uniffi-bindgen --features cli && exec uv run --no-sync maturin develop --locked --uv "$@"' _ {{ args }}
+    cd .. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/ffi-testing" bash sh/local.sh uv run --no-sync maturin develop --locked --uv {{ args }}
     uv pip install --no-deps -e moq-rs
 
 # Type-check, editable-build, check the doc samples, and render the docs.
@@ -241,11 +247,13 @@ py-test:
     just sdk py-_develop {{ test_features }}
     just sdk py-pytest
 
+# Run the unit tests on the editable build `check` or `test` installed. sh/dispatch.sh runs
 # this right after `check`, which already built and installed `test`'s features.
 [working-directory("py")]
 py-pytest:
     bash ../sh/local.sh uv run --no-sync pytest moq-rs/tests/ moq-ffi/tests/
 
+# Local dev build: editable install of moq-ffi (with the cdylib + uniffi
 # bindings) and the moq-rs wrapper into the workspace venv.
 [working-directory("py")]
 py-build:
@@ -260,15 +268,13 @@ py-bench:
     uv pip install --no-deps -e moq-rs
     uv run --no-sync python moq-rs/benches/ffi.py
 
+# Build the pure-python moq-rs wrapper sdist + wheel into py/dist (for release).
+# moq-ffi is built separately by maturin (see release-py-ffi.yml); the wrapper is
 # pure python so it needs no compilation, just a metadata-correct wheel.
-[working-directory("py")]
-py-package:
-    # `uv build` has no --locked, and this is the recipe release-py.yml
-    # publishes from, so validate the lock explicitly rather than inheriting it
-    # from a sync that never runs here.
-    uv lock --check
-    rm -rf dist
-    uv build --package moq-rs --out-dir dist
+# release-py.yml passes the moq-ffi version it ships against, which becomes the
+# wheel's `moq-ffi ~=` floor.
+py-package *ffi:
+    python3 {{ quote(justfile_directory() / "sh/py/package.py") }} {{ ffi }}
 
 # Build the Sphinx API docs for the `moq` wrapper into py/dist/docs.
 [working-directory("py")]

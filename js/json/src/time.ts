@@ -8,7 +8,7 @@ import * as Moq from "@moq/net";
  * in the track's timescale, and a scale-less one at the key its unscaled timestamp names. False
  * while the track's timescale is unknown. Mirrors the Rust `starts_past`.
  */
-export function startsPast(track: Moq.Track.Producer, at: Moq.Time.Timestamp): boolean {
+function startsPast(track: Moq.Track.Producer, at: Moq.Time.Timestamp): boolean {
 	const largest = track.largest();
 	if (largest === undefined) return true;
 	if (at.scale === undefined) return BigInt(at.value) > largest.group;
@@ -19,18 +19,38 @@ export function startsPast(track: Moq.Track.Producer, at: Moq.Time.Timestamp): b
 	return BigInt(Moq.Time.floorAt(at, scale)) > largest.group;
 }
 
+// Track.largest() gives a frame ordinal, so retain the timestamp of the latest JSON edit
+// for callers that ask for a clock stamp before knowing whether the encoder will roll.
+const edits = new WeakMap<Moq.Track.Producer, Moq.Time.Timestamp>();
+
+/** Record a successful snapshot or window edit for the next clock-stamped write. @internal */
+export function noteEdit(track: Moq.Track.Producer, at: Moq.Time.Timestamp): void {
+	if (at.scale !== undefined) edits.set(track, at);
+}
+
 /**
- * `at`, or one unit of the track's timescale past its newest start when `at` doesn't pass that: a
- * write stamped from a clock, such as a catalog or a chat message, can land twice in one unit, and
- * two groups never share a start. Compared and minted in the track's timescale; `at` as given while
- * that is unknown or `at` is a scale-less key. Mirrors the Rust `moq_mux::start::next`.
+ * `at`, moved past the latest group start and JSON edit in track ticks when necessary.
+ * Use this for clock-stamped updates that may open a new group in the same tick as a delta.
+ * Leaves scale-less keys and writes before the track's timescale is known unchanged.
  */
 export function next(track: Moq.Track.Producer, at: Moq.Time.Timestamp): Moq.Time.Timestamp {
 	const largest = track.largest();
 	const scale = track.timescale;
 	if (largest === undefined || !scale || at.scale === undefined) return at;
-	if (BigInt(Moq.Time.floorAt(at, scale)) > largest.group) return at;
-	return new Moq.Time.Timestamp(Number(largest.group + 1n), scale);
+	const edit = edits.get(track);
+	const tick = edit && BigInt(Moq.Time.floorAt(edit, scale));
+	const latest = tick !== undefined && tick > largest.group ? tick : largest.group;
+	if (BigInt(Moq.Time.floorAt(at, scale)) > latest) return at;
+	return new Moq.Time.Timestamp(Number(latest + 1n), scale);
+}
+
+/** A timed edit occupies its tick, while a scale-less op leaves the new key free. */
+export function refreshTime(track: Moq.Track.Producer, at?: Moq.Time.Timestamp): Moq.Time.Timestamp | undefined {
+	if (!at || !startsPast(track, at)) return undefined;
+	const scale = track.timescale;
+	if (!scale || at.scale === undefined) return at;
+	const tick = Moq.Time.floorAt(at, scale);
+	return tick < Number.MAX_SAFE_INTEGER ? new Moq.Time.Timestamp(tick + 1, scale) : undefined;
 }
 
 /**

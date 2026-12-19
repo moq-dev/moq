@@ -244,15 +244,16 @@ pub struct MoqAudioDecoderOutput {
 	/// beyond the track's max age is refused. `max` is the congestion-control
 	/// knob of [`MoqSubscription::delay`](crate::consumer::MoqSubscription::delay):
 	/// a stalled group more than this far behind a newer one is skipped, with no
-	/// buffering added. `None` keeps the moq-mux default of zero for both.
+	/// buffering added. `None` leaves `min` unset and sets `max` to zero.
 	#[uniffi(default = None)]
 	pub delay: Option<crate::consumer::MoqDelay>,
 	/// Measure the playout delay from arrival timing, never below `delay.min`.
 	/// `false` holds exactly `delay.min`.
 	#[uniffi(default = true)]
 	pub estimate: bool,
-	/// Where to start on a track that already holds groups, or `None` for the oldest. A live
-	/// player picks [`Latest`](crate::media::MoqDecodeStart::Latest), which skips the backlog
+	/// `None` selects `Oldest`, reaching back by `delay.max` plus audio warmup.
+	/// To decode every cached group, pass a delay with both `min` and `max` unset.
+	/// A live player picks [`Latest`](crate::media::MoqDecodeStart::Latest), which skips the backlog
 	/// but reaches back by the playout delay plus the warmup, as far as the max delay and the
 	/// track's max age keep groups, so a player switching renditions trims at the last media it
 	/// played.
@@ -273,10 +274,9 @@ pub struct MoqAudioTrackConfig {
 
 /// One audio frame: payload bytes plus a presentation timestamp.
 ///
-/// PCM layout is fixed by the producer / consumer config, so it is
-/// **not** carried per-frame. On the producer side `data` is raw PCM
-/// in the configured `input_format`; on the consumer side it is raw
-/// PCM in the configured `output_format`.
+/// The producer takes PCM in its configured input format. For playback use
+/// the requested sample format with [`MoqAudioConsumer::sample_rate`] and
+/// [`MoqAudioConsumer::channels`], which can differ from the catalog.
 #[derive(uniffi::Record)]
 pub struct MoqAudioFrame {
 	/// Presentation timestamp of the first sample.
@@ -741,6 +741,8 @@ fn nanos(duration: Duration) -> u64 {
 /// Consumer for a raw-audio track.
 #[derive(uniffi::Object)]
 pub struct MoqAudioConsumer {
+	sample_rate: u32,
+	channels: u32,
 	task: Task<ConsumerInner>,
 	/// Mirrors the decoder's delay after each read, so it stays readable while
 	/// [`Self::next`] holds the decoder.
@@ -753,6 +755,17 @@ impl MoqAudioConsumer {
 	/// codec rejects is dropped (and logged) rather than returned as an error.
 	pub async fn next(&self) -> Result<Option<MoqAudioRead>, MoqError> {
 		self.task.run(|mut state| async move { state.next().await }).await
+	}
+
+	/// Delivered PCM sample rate in Hz after resampling, resolved at subscribe time.
+	pub fn sample_rate(&self) -> u32 {
+		self.sample_rate
+	}
+
+	/// Delivered PCM channel count after remixing. A native count alone does
+	/// not identify speaker positions.
+	pub fn channels(&self) -> u32 {
+		self.channels
 	}
 
 	/// The playout delay to hold ahead of the playhead: the fixed
@@ -810,7 +823,7 @@ impl MoqAudioConsumer {
 	/// one encoded. The rendition comes from the catalog (see
 	/// [`MoqMediaCatalogConsumer::next`](crate::media::MoqMediaCatalogConsumer::next));
 	/// the codec is inferred from it. A codec, layout, or description the decoder cannot open
-	/// returns [`MoqError::UnsupportedConfig`], so a player can try another rendition.
+	/// returns [`MoqError::UnsupportedConfig`] before requesting the broadcast.
 	///
 	/// A [disabled](crate::media::MoqAudio::enabled) rendition returns [`MoqError::NotFound`]: no
 	/// frames are coming.
@@ -827,12 +840,8 @@ impl MoqAudioConsumer {
 			rendition: catalog_audio,
 			output,
 		} = config;
-		// Reject malformed or unknown codec names before resolving the broadcast reference.
-		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
 		let cfg = audio_config(catalog_audio)?;
-		// Through the binding, which follows a cold claim onto its job.
-		let binding = broadcast.binding(reference.as_deref())?;
 
 		let mut config = moq_audio::decode::Options::default();
 		config.output.format = output.format.as_ref().into();
@@ -851,20 +860,28 @@ impl MoqAudioConsumer {
 			crate::media::MoqDecodeStart::Latest => moq_audio::decode::Start::Latest,
 		};
 
-		let consumer = broadcast
+		// Only carry the Arc through the driver's poll frames. Returning the full
+		// consumer by value leaves too little stack for Opus on Swift workers.
+		broadcast
 			.driver
-			.watch(async { Ok(moq_audio::decode::Consumer::from_binding(&binding, &cfg, id, config).await?) })
-			.await?;
-
-		let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
-		Ok(Arc::new(MoqAudioConsumer {
-			task: Task::new(ConsumerInner {
-				consumer,
-				delay: delay.clone(),
+			.watch(async {
+				// Binding can immediately start an on-demand job for a sibling.
+				let prepared = moq_audio::decode::Consumer::prepare(&cfg, config)?;
+				let binding = broadcast.binding(reference.as_deref())?;
+				let consumer = prepared.subscribe(&binding, id).await?;
+				let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
+				Ok(Arc::new(MoqAudioConsumer {
+					sample_rate: consumer.sample_rate(),
+					channels: consumer.layout().channels(),
+					task: Task::new(ConsumerInner {
+						consumer,
+						delay: delay.clone(),
+					})
+					.supervised(broadcast.driver.clone()),
+					delay,
+				}))
 			})
-			.supervised(broadcast.driver.clone()),
-			delay,
-		}))
+			.await
 	}
 }
 
@@ -899,6 +916,40 @@ mod tests {
 			container: MoqContainer::Legacy,
 			jitter: None,
 			warmup: None,
+		}
+	}
+
+	#[tokio::test]
+	async fn unsupported_audio_before_sibling_resolution() {
+		let origin = crate::origin::MoqOriginProducer::new(Default::default());
+		let route = origin.route("catalog".into(), Default::default()).unwrap();
+		let _claim = origin.claim("missing".into(), Default::default()).unwrap();
+		let catalog = origin.consume().request("catalog".into(), None).await.unwrap();
+		// The sibling would wait on the claim. Without an origin even binding it would fail.
+		for broadcast in [catalog, route.broadcast().consume().unwrap()] {
+			let mut rendition = catalog_audio("flac");
+			rendition.broadcast = Some("./missing".into());
+			let result = MoqAudioConsumer::subscribe(
+				&broadcast,
+				MoqAudioTrackConfig {
+					id: "audio".into(),
+					rendition,
+					output: MoqAudioDecoderOutput {
+						format: MoqAudioSampleFormat::f32(),
+						sample_rate: None,
+						channels: None,
+						delay: None,
+						estimate: true,
+						start: None,
+					},
+				},
+			)
+			.await;
+			assert!(
+				matches!(result, Err(MoqError::UnsupportedConfig { .. })),
+				"{:?}",
+				result.err()
+			);
 		}
 	}
 

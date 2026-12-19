@@ -1,6 +1,6 @@
 ---
 name: quest-advice
-description: Use only when the user asks for advice on a PR decision, a stuck branch, or a quest plan critique (`quest advise --quest <path>`). Not for routine work or broken environments.
+description: Use for adversarial advice on a PR decision, review checkpoint, or stuck branch (auto-invoked in quest-run/yolo/iterate/review or standalone by the user). Not for routine work or broken environments.
 ---
 
 Run `quest skill advice` and follow its output.

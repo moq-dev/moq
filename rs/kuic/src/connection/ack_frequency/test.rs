@@ -21,7 +21,7 @@ fn peer_min_ack_delay_can_exceed_rtt() {
 	params.write(&mut encoded);
 	let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
 		.expect("peer parameters must pass wire-level validation");
-	let state = AckFrequencyState::new(Duration::from_millis(100));
+	let state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
 	assert_eq!(delay, Duration::from_millis(100));
 }
@@ -37,7 +37,7 @@ fn peer_min_ack_delay_can_exceed_rtt_with_large_max() {
 	params.write(&mut encoded);
 	let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
 		.expect("peer parameters must pass wire-level validation");
-	let state = AckFrequencyState::new(Duration::from_millis(100));
+	let state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
 	assert_eq!(delay, Duration::from_millis(100));
 }
@@ -45,7 +45,7 @@ fn peer_min_ack_delay_can_exceed_rtt_with_large_max() {
 /// A configured delay on a long RTT is requested just below the protocol limit
 #[test]
 fn configured_max_ack_delay_stays_below_limit() {
-	let state = AckFrequencyState::new(Duration::from_millis(25));
+	let state = AckFrequencyState::new(Duration::from_millis(25), Duration::from_millis(25));
 	let config = ack_frequency::Config {
 		max_ack_delay: Some(MAX_ACK_DELAY_LIMIT),
 		..ack_frequency::Config::default()
@@ -63,7 +63,7 @@ fn peer_min_ack_delay_of_25ms() {
 		max_ack_delay: 25u32.into(),
 		..TransportParameters::default()
 	};
-	let state = AckFrequencyState::new(Duration::from_millis(25));
+	let state = AckFrequencyState::new(Duration::from_millis(25), Duration::from_millis(25));
 	let ms = Duration::from_millis;
 	for (configured, rtt, requested) in [
 		(None, 0, 25),
@@ -93,7 +93,7 @@ fn request_grows_back_with_the_rtt() {
 		..TransportParameters::default()
 	};
 	let config = ack_frequency::Config::default();
-	let mut state = AckFrequencyState::new(Duration::from_millis(100));
+	let mut state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let short = state.candidate_max_ack_delay(Duration::from_millis(30), &config, &params);
 	assert_eq!(short, Duration::from_millis(30));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(short)), VarInt(0));
@@ -107,7 +107,7 @@ fn request_grows_back_with_the_rtt() {
 #[test]
 fn pto_counts_every_unacknowledged_request() {
 	let ms = Duration::from_millis;
-	let mut state = AckFrequencyState::new(ms(25));
+	let mut state = AckFrequencyState::new(ms(25), ms(25));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(ms(100))), VarInt(0));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 2, delay(ms(40))), VarInt(1));
 	assert_eq!(state.max_ack_delay_for_pto(), ms(100));
@@ -133,7 +133,7 @@ fn pto_counts_every_unacknowledged_request() {
 fn paths_number_packets_apart() {
 	let ms = Duration::from_millis;
 	let other = PathId(1);
-	let mut state = AckFrequencyState::new(ms(25));
+	let mut state = AckFrequencyState::new(ms(25), ms(25));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 7, delay(ms(100))), VarInt(0));
 	assert_eq!(state.ack_frequency_sent(other, 7, delay(ms(40))), VarInt(1));
 
@@ -198,5 +198,57 @@ fn adaptive_max_ack_delay_bounds() {
 			ms(requested),
 			"min {min:?} ms, max {max} ms, RTT {rtt} ms"
 		);
+	}
+}
+
+/// The peer can still be using any request after the latest confirmed one, including
+/// one whose packet was declared lost or whose path disappeared.
+#[test]
+fn pto_covers_every_possible_peer_delay() {
+	let ms = Duration::from_millis;
+	let requests = [
+		(PathId(0), 1, 90),
+		(PathId(1), 1, 10),
+		(PathId(0), 2, 60),
+		(PathId(1), 2, 15),
+	];
+	for mut schedule in 0..10u32.pow(4) {
+		let mut state = AckFrequencyState::new(ms(25), ms(25));
+		for (seq, &(path, pn, d)) in requests.iter().enumerate() {
+			assert_eq!(
+				state.ack_frequency_sent(path, pn, delay(ms(d))).into_inner(),
+				seq as u64
+			);
+		}
+		let mut confirmed = None;
+		let mut lost = [false; 4];
+		for _ in 0..4 {
+			let action = (schedule % 10) as usize;
+			schedule /= 10;
+			if action >= 8 {
+				let path = PathId((action - 8) as u32);
+				state.forget_path(path);
+				for (i, r) in requests.iter().enumerate() {
+					lost[i] |= r.0 == path;
+				}
+			} else {
+				let i = action / 2;
+				let (path, pn, _) = requests[i];
+				if action.is_multiple_of(2) {
+					state.on_acked(path, pn);
+					if !lost[i] {
+						confirmed = confirmed.max(Some(i));
+					}
+				} else {
+					state.on_lost(path, pn);
+					lost[i] = true;
+				}
+			}
+			let possible = requests[confirmed.unwrap_or(0)..].iter().map(|r| r.2).max().unwrap();
+			assert!(state.max_ack_delay_for_pto() >= ms(possible));
+			if confirmed == Some(3) {
+				assert_eq!(state.max_ack_delay_for_pto(), ms(15));
+			}
+		}
 	}
 }

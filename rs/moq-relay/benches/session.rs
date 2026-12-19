@@ -107,7 +107,7 @@ impl Backend for Relay {
 		let mut config = moq_relay::cache::Config::default();
 		// Only the swept capacity bounds the pool, not the machine's free memory.
 		config.headroom = Some(moq_relay::Size::NONE);
-		if std::env::var_os("SESSION_EXPIRY_ONLY").is_none() {
+		if !session::expiry_only() {
 			config.capacity = capacity.map(moq_relay::Size::from);
 		}
 		let cache = config.init().unwrap();

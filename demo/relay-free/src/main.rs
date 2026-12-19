@@ -6,9 +6,12 @@ use anyhow::Context;
 use kio::clock;
 use moq_net::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 const FPS: u32 = 25;
+// Each viewer owns a CPU renderer and software encoder.
+const MAX_VIEWERS: usize = 4;
+static VIEWERS: Semaphore = Semaphore::const_new(MAX_VIEWERS);
 const CONTROL: &str = "viewer/relay-free";
 const VIDEO: &str = "world.hang";
 const TIMING_FRAMES: usize = 8;
@@ -115,7 +118,12 @@ async fn main() -> anyhow::Result<()> {
 async fn accept(mut listener: moq_tokio::server::Listener) -> anyhow::Result<()> {
 	loop {
 		let request = listener.accept().await?;
+		let Ok(permit) = VIEWERS.try_acquire() else {
+			request.reject(moq_net::SessionError::TooManyRequests);
+			continue;
+		};
 		tokio::spawn(async move {
+			let _permit = permit;
 			if let Err(err) = serve(request).await {
 				eprintln!("Viewer session ended: {err:#}");
 			}
@@ -170,7 +178,7 @@ async fn read_control(
 
 async fn publish_video(
 	mut broadcast: moq_net::broadcast::Producer,
-	mut renderer: impl Renderer,
+	mut renderer: impl Renderer + Send + 'static,
 	mut input: watch::Receiver<(Control, clock::Instant)>,
 	session: &moq_net::Session,
 ) -> anyhow::Result<()> {
@@ -204,6 +212,7 @@ async fn publish_video(
 		},
 	};
 	let start = clock::now();
+	let mut previous = None;
 	let mut rate_sample = None;
 	let mut generated_frames = 0_u64;
 	let mut ticker = clock::interval_at(start, Duration::from_millis(1000 / u64::from(FPS)));
@@ -214,9 +223,20 @@ async fn publish_video(
 		let frame_start = clock::now();
 		let timestamp_us = frame_start.saturating_duration_since(start).as_micros() as u64;
 		let timestamp = Timestamp::from_micros(timestamp_us)?;
-		let changed = renderer.render(&control, 1.0 / FPS as f32, &mut pixels);
-		if changed && applied.is_none_or(|(sequence, _)| sequence != control.sequence) {
-			applied = Some((control.sequence, received_at));
+		let elapsed = previous
+			.replace(frame_start)
+			.map(|last| frame_start.saturating_duration_since(last));
+		let sequence = control.sequence;
+		// Await just one render at a time. Control reads continue during CPU work,
+		// and the next tick picks up the latest snapshot with its receipt time.
+		let changed;
+		(renderer, pixels, changed) = tokio::task::spawn_blocking(move || {
+			let changed = renderer.render(&control, step_seconds(elapsed), &mut pixels);
+			(renderer, pixels, changed)
+		})
+		.await?;
+		if changed && applied.is_none_or(|(applied, _)| applied != sequence) {
+			applied = Some((sequence, received_at));
 			remaining_samples = TIMING_FRAMES;
 		}
 		mark_frame(&mut pixels, applied.map_or(0, |(sequence, _)| sequence));
@@ -261,6 +281,11 @@ async fn publish_video(
 	}
 }
 
+// Advance by wall time at low frame rates, but don't replay a long suspension.
+fn step_seconds(elapsed: Option<Duration>) -> f32 {
+	elapsed.map_or(1.0 / FPS as f32, |dt| dt.min(Duration::from_millis(250)).as_secs_f32())
+}
+
 fn millis(duration: Duration) -> f64 {
 	duration.as_secs_f64() * 1_000.0
 }
@@ -281,5 +306,17 @@ fn mark_frame(pixels: &mut [u32], sequence: u32) {
 			let start = row * scene::WIDTH + x;
 			pixels[start..start + CELL].fill(color);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn movement_tracks_elapsed_time_and_bounds_pauses() {
+		assert_eq!(step_seconds(None), 0.04);
+		assert_eq!(step_seconds(Some(Duration::from_millis(80))), 0.08);
+		assert_eq!(step_seconds(Some(Duration::from_secs(10))), 0.25);
 	}
 }

@@ -19,6 +19,7 @@ import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
@@ -30,18 +31,18 @@ import type {
 	Live,
 	Position,
 	Producer,
+	Range,
 	Request,
 	Subscriber,
 	Subscription,
 	WireRecord,
 } from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
-import * as Varint from "./varint.ts";
 import type { Budget, Holdings, Resolved, Window } from "./window.ts";
-import type { Advertised, Advertisements } from "./wire.ts";
+import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
-/** A null {@link Live.max} in milliseconds, which the model holds as the largest value every peer can read. */
-export const NO_MAX_DELAY = Varint.MAX_U53;
+/** A null {@link Live.max}, one millisecond beyond every safe finite budget. */
+export const NO_MAX_DELAY = 2 ** 53;
 
 /** A datagram track's properties as the stream track info a wire answers with: no groups, so no age, refresh, or compression. */
 export function datagramTrackInfo(info: datagram.Info): Info {
@@ -60,6 +61,16 @@ export function datagramTrackInfo(info: datagram.Info): Info {
  * the largest, or a reader of the newest group reaching a frame its copy shed.
  */
 export type Ask = "join" | "refresh" | "shed";
+
+/**
+ * A read a released track kept for its history may answer (see `hooks.trackAnswers`): a
+ * subscription, by its ranges and the groups any were placed at, a fetch of one group, or a lookup
+ * of its info. Mirrors the Rust `track::Read`.
+ */
+export type KeptRead =
+	| { kind: "subscribe"; ranges: readonly Range[]; placed?: ReadonlyMap<number, bigint> }
+	| { kind: "fetch"; key: bigint }
+	| { kind: "info" };
 
 /**
  * `value` rounded up to a whole millisecond, as the wire carries it: callers derive one from
@@ -399,11 +410,18 @@ export function holeOf(error: Error): Hole {
 	}
 }
 
+/** An untyped drop ended an arriving group. Bare readers see OLD, routed readers can fill. */
+export class LegacyDrop extends StreamError {
+	constructor() {
+		super(StreamCode.Old);
+	}
+}
+
 /** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
 export function holeError(hole: Hole): Error {
 	switch (hole.reason) {
 		case "skip":
-			return new StreamError(StreamCode.NotFound, { message: "group never produced" });
+			return new StreamError(StreamCode.Skip, { message: "group was skipped" });
 		case "drop":
 			return new NotFound("group");
 		case "old":
@@ -434,6 +452,22 @@ export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): bo
 	if (above >= end) return true;
 	const held = coverage.runs.find((run) => run.start <= above && above < run.end);
 	return held !== undefined && held.end >= end;
+}
+
+/**
+ * Where `run` starts settling a reader judging under `budget` with `coverage`: its start, or else
+ * the start of one of the reader's ranges inside it, that piece judged as a run of its own, since the
+ * keys below it lie outside what the reader reads. Undefined when no part of it settles the reader;
+ * see {@link settles}. Mirrors the Rust `settled_from`.
+ */
+export function settledFrom(run: Run & Hole, budget: Budget, coverage: Coverage): bigint | undefined {
+	if (settles(run, budget, coverage)) return run.start;
+	for (const held of coverage?.runs ?? []) {
+		if (held.start <= run.start) continue;
+		if (held.start >= run.end) break;
+		if (settles({ ...run, start: held.start }, budget, coverage)) return held.start;
+	}
+	return undefined;
 }
 
 /** A run of keys given up, with why. */
@@ -610,6 +644,18 @@ export type Recv =
 	 */
 	| { kind: "error"; error: Error; refused?: true };
 
+/**
+ * A track's spans as one group it holds sees them, in raw counts of the track's timescale (a key on
+ * a scale-less track). Each check throws `TimestampMismatch`, or returns the commit to run once
+ * every track the group joined accepted the write. Mirrors the Rust `track::Neighbors`.
+ */
+export interface GroupSpans {
+	/** Check frame 0 at `start`: past the span below and before the start above. */
+	admit: (start: bigint) => () => void;
+	/** Check that the group reaches `next`, past a frame or at its end, without passing the start above. */
+	reach: (next: bigint) => () => void;
+}
+
 /** A package-internal frame read as the group stores it. */
 export interface ReadGroupFrame {
 	/** The frame's index within the group. */
@@ -640,7 +686,7 @@ export interface Within {
 /** Revision cursor for incremental skip reading across plain and nested front copies. */
 export interface SkipsSeenState {
 	revision: number;
-	copies?: WeakMap<Subscriber, SkipsSeenState>;
+	copies?: WeakMap<object, SkipsSeenState>;
 }
 
 /** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
@@ -655,6 +701,12 @@ export interface SkipRunCursor {
 
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
+	/** Whether a containing front judged this arrival stale on another copy. */
+	superseded(key: bigint): boolean;
+	/** Retain a copy's stale verdict even after the copy leaves. */
+	skipped(key: bigint, budget: number): void;
+	/** Reopen retained exceptions before choosing the route's backfill. */
+	reoffer(budget: () => Budget): boolean;
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
 	readonly subscription: Getter<Subscription | undefined>;
 	/**
@@ -678,6 +730,8 @@ export interface ResumeShell {
 	commit(info: Info): void;
 	/** End the logical track: cleanly, or with `abort`. */
 	close(abort?: Error): void;
+	/** End the logical track with a copy's `error` as a name its source has no track of. */
+	absent(error: Error): void;
 }
 
 /** A drift policy a handed-out group keeps applying; see `hooks.expireGroup`. */
@@ -781,11 +835,22 @@ export interface Land {
 	delivered?: Delivered;
 }
 
+/** Where the track's own publisher starts a range. Mirrors Rust `SourceStart`. */
+export type SourceStart =
+	// No group starts inside a whole group's span.
+	| { kind: "empty" }
+	// A key the reader is told of even below the first group held.
+	| { kind: "named"; at: bigint }
+	// No earlier than the end of an overlapping span. A fill handler can restore from there.
+	| { kind: "at"; floor: bigint; first?: bigint };
+
 /**
  * The reads a resumed {@link Subscriber} delegates: it reads its routes' copies rather than a
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Shared identity of the front's skip history across its subscribers. */
+	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
 	watchError(fn: (error: Error) => void): Dispose;
 	/** Ask the serving copy for a new group as `ask`, a request nobody withdraws. */
@@ -798,10 +863,10 @@ export interface ResumeSource {
 	 */
 	tryGroup(ordered: boolean, delivered: Delivered, dispositions: boolean, admit?: bigint): Recv;
 	/**
-	 * The next run no copy may still deliver, reported once as a `drop`, without taking a group.
+	 * Take one drop, or all reportable drops for a synchronous drain.
 	 * Below `passing`, which a key-order read is about to pass, no copy can deliver one later.
 	 */
-	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
+	takeDrops(delivered: Delivered, drain?: { passing?: bigint }): (Recv & { kind: "drop" })[];
 	/**
 	 * The next skip any copy of the track declared, one the front served before too, that `report`
 	 * has yet to report, as it reports it.
@@ -825,7 +890,7 @@ export interface ResumeSource {
 	 */
 	exhausted(delivered: Delivered, ordered: boolean): boolean;
 	/** Whether any copy holds a group in `[start, end)` that `delivered` lacks. Mirrors the Rust `Subscriber::has_unread_group`. */
-	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean;
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered, afterExpiry?: boolean): boolean;
 	/**
 	 * Whether every key of `gaps`, which the logical reader (`delivered`) lacks, is accounted for:
 	 * under the serving copy's resume point by the copies it replaced, and above it by the serving
@@ -856,10 +921,18 @@ export interface ResumeSource {
 	untell(start: bigint, end: bigint): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
+	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
+	fetches(fetches: boolean): void;
 	/** The newest key any copy has seen. */
 	latest(): bigint | undefined;
 	/** The serving copy's declared start, raised to its cursor floor, or `"pending"` until resolved. */
 	start(): bigint | "pending" | undefined;
+	/** Whether the serving copy belongs to the track's own publisher. */
+	readsSource(): boolean;
+	/** Where that publisher starts a range on the serving copy. */
+	sourceRangeStart(range: Resolved, reach: bigint): SourceStart;
+	/** Revisit drops on the serving copy after delivery widens. */
+	rescanDrops(): void;
 	/** Whether the serving copy places ranges as its publisher would; see `hooks.placesAsUpstream`. */
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
@@ -890,10 +963,12 @@ export interface ResumeSource {
 	window(): Window;
 	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
 	covering(key: bigint): [bigint, number][];
+	/** Changes whenever a copy may place one of the reader's ranges; see `hooks.placements`. */
+	readonly placements: Getter<unknown>;
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
-	/** Whether a route's copy serves the reader now. */
-	serving(): boolean;
+	/** The route's subscriber serving the reader now, if any. */
+	serving(): Subscriber | undefined;
 	/** The parts of `[start, end)` any copy held or let go says its publisher skipped; see `hooks.skippedIn`. */
 	skippedIn(start: bigint, end: bigint): Run[];
 	/** Ask the serving copy's fills for kept-out keys an outer front owes; see `hooks.askUnproven`. */
@@ -1021,15 +1096,19 @@ interface Hooks {
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
 	recvDatagramWire: (
 		consumer: datagram.Consumer,
-	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint; written: Instant } | undefined>;
+	/** Recheck a dequeued datagram on its track's clock after transport backpressure. */
+	datagramExpired: (consumer: datagram.Consumer, entry: { written: Instant }) => boolean;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
 	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
-	pendingTrack: (name: string) => Producer;
+	pendingTrack: (name: string, broadcastClosed?: GetPromise<null>) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
+	/** Associate a datagram producer with the broadcast whose closure makes it unroutable. */
+	bindDatagrams: (producer: datagram.Producer, broadcastClosed: GetPromise<null>) => void;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
@@ -1050,6 +1129,8 @@ interface Hooks {
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
+	/** Notify subscribers of a clean feed end while keeping the copy available for recovery. */
+	finishReaders: (producer: Producer) => void;
 	/**
 	 * End a wire subscription's copy cleanly without declaring an end, for a session closed
 	 * locally: a dead route, not finished content, so a resumed reader's replacement route
@@ -1062,8 +1143,20 @@ interface Hooks {
 	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
 	 */
 	abortTrack: (producer: Producer, error: Error) => void;
+	/**
+	 * Refuse a track as a name its broadcast has no track of: its readers fail with `error`, the
+	 * handler's `NotFound` or a generic one, and {@link trackAbsent} says so without reading the
+	 * error. Assigned by `track.ts`.
+	 */
+	absentTrack: (producer: Producer, error?: Error) => void;
+	/** Whether the track was refused as absent; see {@link absentTrack}. Assigned by `track.ts`. */
+	trackAbsent: (track: Producer | Subscriber) => boolean;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
+	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
+	producedRuns: (producer: Producer) => number;
+	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
+	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
 	 * Make a new track a metadata copy, before it holds any group: each group it creates holds
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.
@@ -1082,6 +1175,11 @@ interface Hooks {
 	 * Mirrors the Rust `Demand::asked`; assigned by `track.ts`.
 	 */
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
+	/**
+	 * {@link demandAsked} read without marking the request sent, so its callers keep waiting while a
+	 * relay holds it back. Mirrors the Rust `Producer::peek_asked`; assigned by `track.ts`.
+	 */
+	demandPending: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
 	/**
@@ -1101,6 +1199,36 @@ interface Hooks {
 	 */
 	onTrackRelease: (producer: Producer, listener: (finished: boolean) => void) => void;
 	/**
+	 * Home `producer` in the broadcast `closed` settles for, which keeps it for its history once it
+	 * is released: its fill handlers keep serving the groups below where it was cut until the last
+	 * of them or the broadcast closes. Mirrors the Rust `Alive::home`. Assigned by `track.ts`.
+	 */
+	homeTrack: (producer: Producer, closed: GetPromise<null>) => void;
+	/** Call `fn` once the released `producer`'s history ends, at once if it serves none. Assigned by `track.ts`. */
+	onHistoryEnd: (producer: Producer, fn: () => void) => void;
+	/**
+	 * Call `fn` once the released `producer` keeps nothing to read: its history is over and its cache
+	 * holds no group, whichever goes last. Assigned by `track.ts`.
+	 */
+	onUnkept: (producer: Producer, fn: () => void) => void;
+	/**
+	 * Whether the released `producer` answers `read` from what it kept, rather than a broadcast
+	 * handler serving the name anew (`handled` says one could): a fetch of a key below where it was
+	 * cut that it holds or its history serves, a read of its info, a subscription bounded below that
+	 * cut or its declared end, and, for its own publisher's track with no handler, one its history
+	 * still fills or reaching a group it holds, draining to its outcome. A read reaching nothing it
+	 * holds would only end there, so it is not answered. A relay's copy holds only what reached it:
+	 * it answers only reads of groups it holds whole. Kept at all, with no `read`, only while its history is served or its cache holds a
+	 * group. Mirrors the Rust `TrackWeak::answers`. Assigned by `track.ts`.
+	 */
+	trackAnswers: (producer: Producer, read: KeptRead | undefined, handled: boolean) => boolean;
+	/**
+	 * Where the released `producer`, its history still served, was cut, and the error a read reaching
+	 * past it ends with (none once it finished): undefined otherwise. Mirrors the Rust `Outcome::cut`.
+	 * Assigned by `track.ts`.
+	 */
+	trackCut: (producer: Producer) => { edge: bigint; error: Error | undefined } | undefined;
+	/**
 	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
 	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the
 	 * declared end does not wait for them, and a relay serving this track forwards the drop. A skip
@@ -1108,6 +1236,8 @@ interface Hooks {
 	 * Returns the runs recorded. Mirrors the Rust `give_up`; assigned by `track.ts`.
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
+	/** Record a legacy gap after its subscription ended its own writers. */
+	legacyGap: (producer: Producer, start: bigint, end: bigint) => void;
 	/**
 	 * A skip received from upstream, as `Requests.skipGroups` but superseding each cached copy
 	 * that has not finished the original group, returning the keys of those that did, which the
@@ -1139,6 +1269,8 @@ interface Hooks {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/** Create group `key` as a fill brings it: fetched, so it sets no live edge. Assigned by `track.ts`. */
+	createFetched: (producer: Producer, key: bigint) => GroupProducer;
 	/**
 	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
 	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
@@ -1258,25 +1390,30 @@ interface Hooks {
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
-	 * Record how the upstream publisher answered a range of a lite-07 copy asking the live join `min`
-	 * milliseconds behind the live edge through the time `end`: at group `start`, or undefined for
-	 * nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
-	 * limit). It replaces the join's earlier answer, and places every reader of that join that began
+	 * Record how the upstream publisher answered the range `id` of a lite-07 copy asking the live join
+	 * `min` milliseconds behind the live edge through the time `end`: at group `start`, or undefined
+	 * for nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
+	 * limit). It replaces that range's earlier answer, and places every reader of that join that began
 	 * waiting before now, within the budget. Returns the tick it was recorded at. Mirrors the Rust
 	 * `track::Producer::answer_join`; assigned by `track.ts`.
 	 */
 	answerJoin: (
 		producer: Producer,
+		id: bigint,
 		min: number | null,
 		end: bigint | undefined,
 		start: bigint | undefined,
 		budget: number,
 	) => number;
 	/**
-	 * Forget the answers of the live joins `keep` rejects: no live range asks them, so no reader waits
-	 * on them. Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
+	 * Forget the answers of the ranges `keep` rejects, by Range ID and the live join each answered: no
+	 * live range asks that join under that ID any more, so its answer is no subscriber's to judge.
+	 * Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
 	 */
-	retainJoins: (producer: Producer, keep: (min: number | null, end: bigint | undefined) => boolean) => void;
+	retainJoins: (
+		producer: Producer,
+		keep: (id: bigint, min: number | null, end: bigint | undefined) => boolean,
+	) => void;
 	/** Mint a track {@link Request}; assigned by `track.ts`. */
 	makeRequest: (options: TrackRequestOptions) => Request;
 	/**
@@ -1284,8 +1421,10 @@ interface Hooks {
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.
 	 */
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
-	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
-	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/** The largest wire object a producer's cache holds, read without subscribing; assigned by `track.ts`. */
+	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
+	/** Snapshot the publisher’s edge and read its cache without making a live request. */
+	fetchState: (producer: Producer) => FetchState;
 	/**
 	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
 	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
@@ -1343,6 +1482,12 @@ interface Hooks {
 	 * the upstream START that resolves it has yet to arrive; assigned by `track.ts`.
 	 */
 	sourceStart: (subscriber: Subscriber) => bigint | "pending" | undefined;
+	/** Whether this reader reads the track's own publisher, whose cache can answer for the source. */
+	readsSource: (subscriber: Subscriber) => boolean;
+	/** Where the source starts a range for a reader told of its misses from `reach`. */
+	sourceRangeStart: (subscriber: Subscriber, range: Resolved, reach: bigint) => SourceStart;
+	/** Revisit held drops that delivery now owes below its previous start. */
+	rescanDrops: (subscriber: Subscriber) => void;
 	/**
 	 * Whether the copy the subscriber reads places a range only where its publisher would, from
 	 * that publisher's answer for it or groups proving it, so `servingResolvedKeys` needs no other
@@ -1386,17 +1531,16 @@ interface Hooks {
 	 * From the first call on, the budget skips of {@link tryRecvGroup} without dispositions are
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
-	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
-	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
+	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
+	/** How many runs the subscriber holds for its fills: asked, given up, heads, adopted verdicts, and refusals. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
 	fillFloorSteps: (subscriber: Subscriber) => number;
 	/**
 	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
-	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
-	 * group it holds has yet to start, which may stop the walk lower.
+	 * not handed out, that media time judged alone does not put past its widest budget.
 	 */
-	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1441,6 +1585,12 @@ interface Hooks {
 	 * to its end. Mirrors the Rust `Subscriber::covering`; assigned by `track.ts`.
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
+	/**
+	 * Changes whenever {@link servingCovering} may report other ranges for a group, such as once a
+	 * live join waiting on its upstream's answer is placed. Mirrors the Rust
+	 * `Subscriber::placements`; assigned by `track.ts`.
+	 */
+	placements: (subscriber: Subscriber) => Getter<unknown>;
 	/**
 	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
 	 * passes an unlimited budget so only the serving copy's own bound limits the history it
@@ -1501,7 +1651,13 @@ interface Hooks {
 	 */
 	tryNextGroup: (subscriber: Subscriber, floor?: bigint, admit?: bigint) => Recv;
 	/** Whether a buffered group in `[start, end)` that `delivered` lacks still waits to be read. */
-	hasUnreadGroup: (subscriber: Subscriber, start: bigint, end: bigint | undefined, delivered: Delivered) => boolean;
+	hasUnreadGroup: (
+		subscriber: Subscriber,
+		start: bigint,
+		end: bigint | undefined,
+		delivered: Delivered,
+		afterExpiry?: boolean,
+	) => boolean;
 	/**
 	 * Whether a subscriber's track ended and it holds nothing left to read: no group in `[start, end)` that `delivered` lacks.
 	 */
@@ -1514,6 +1670,8 @@ interface Hooks {
 	 * crate-private `track::Subscriber::parked`. Returns the subscriber.
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
+	/** Judge arrivals against successors on a containing front's serving copy before hand-out. */
+	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean, skipped: ResumeShell["skipped"]) => void;
 	/**
 	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
 	 * track's own fill handler answers past the live edge too. Mirrors the Rust
@@ -1540,6 +1698,10 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/** What the serving feed has not permanently given up. */
+	fedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/** The shared revision source, a plain track's drops or a nested front's route. */
+	skipSource: (subscriber: Subscriber) => object;
 	/**
 	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
 	 * Mirrors the Rust `track::Consumer::skips_since`.
@@ -1572,9 +1734,9 @@ interface Hooks {
 	 */
 	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => void;
 	/**
-	 * The lowest group the subscriber holds unread that another reader's `delivered` lacks, in its
-	 * range and window, on any copy it reads. Mirrors the Rust `track::Subscriber::lowest_unread`
-	 * as a front's compaction reads it. With `fresh`, only one not stale even at the track's max age.
+	 * The lowest unread group another reader's `delivered` lacks on any copy, including one skipped
+	 * under a narrower budget. With `fresh`, only one still fresh at the track's max age.
+	 * Mirrors the Rust `track::Subscriber::lowest_owed`.
 	 */
 	lowestBuffered: (subscriber: Subscriber, delivered: Delivered, fresh?: boolean) => bigint | undefined;
 	/** The first key the subscriber holds unread past `key`, on any copy it reads. Mirrors the Rust `TrackState::key_after`. */
@@ -1596,11 +1758,13 @@ interface Hooks {
 	 * `within` when given, else within this subscriber's window below its cursor's cap.
 	 */
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
+	/** Whether a successor below the copy's cap starts this reader's wall clock for `key`. */
+	hasSuccessor: (subscriber: Subscriber, key: bigint, cap: bigint) => boolean;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
-	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
-	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * The last Object ID through frame `index` of the group cached at `key`, including GROUP_FIN
+	 * after the final frame. Read directly from {@link cachedGroup}'s copy without mirroring it:
 	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
 	 * prove it.
 	 */
@@ -1644,7 +1808,7 @@ interface Hooks {
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
-	givenUp: (subscriber: Subscriber, key: bigint) => { error?: Error; changed: Getter<unknown>[] };
+	givenUp: (subscriber: Subscriber, key: bigint, lost?: boolean) => { error?: Error; changed: Getter<unknown>[] };
 	/**
 	 * An upstream subscription feeding this copy asks a live join under `budget` milliseconds, before
 	 * it reaches the wire: that upstream may judge a group too old under it from then on. Mirrors
@@ -1689,21 +1853,24 @@ interface Hooks {
 	/** Wake once a subscriber's group cursor may read differently, including when the track declares its end; assigned by `track.ts`. */
 	groupChanged: (subscriber: Subscriber, fn: () => void) => Dispose;
 	/** Read one group for a fetch, bounded by the publisher's max age alone. */
-	asFetch: (subscriber: Subscriber) => void;
+	asFetch: (subscriber: Subscriber, recovering?: boolean) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
-	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
+	/** The aggregate across every reader, one-shot fetches included except those reading only reached history: what the wire asks for. */
 	requested: (producer: Producer) => Subscriptions;
 	/** Leave a wire copy serving its cache and fills without a live feed. */
 	cacheTrack: (producer: Producer) => void;
+	/** Mark a track a received copy that no subscription feeds yet, served by its fills alone. */
+	historyTrack: (producer: Producer) => void;
 	/** Fail subscriptions reaching beyond `edge`, keeping history readers and one-shot fetches. */
 	refuseLive: (producer: Producer, edge: bigint, error: Error) => void;
 	/**
 	 * A fetch's group `key`, before it reads: `true` once it is cached or asked of a fill,
 	 * written yet or not, as the Rust `fetch_group` queues one; `false` with no handler to ask;
-	 * `"pending"` while the track awaits its accept, which opens its handler.
+	 * `"pending"` while the track awaits its accept, which opens its handler. With `cached`, asks
+	 * no fill: `false` unless the cache holds the group.
 	 */
-	askFetch: (subscriber: Subscriber, key: bigint) => boolean | "pending";
+	askFetch: (subscriber: Subscriber, key: bigint, cached?: boolean) => boolean | "pending";
 	/**
 	 * Bind a group to its track's info, so a frame whose timestamp doesn't `rescale` to the track
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
@@ -1766,9 +1933,9 @@ interface Hooks {
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
-	 * The moq-timestamp Object ID of a group's last frame at `timescale`: a copy without frame 0
+	 * The group's last Object ID including GROUP_FIN at `timescale`: a copy without frame 0
 	 * answers its last timestamp's offset from the start, which the ID is never below. Undefined
-	 * before any frame. Assigned by `group.ts`.
+	 * before any object. Assigned by `group.ts`.
 	 */
 	groupLastTimedId: (group: GroupProducer, timescale: Timescale) => bigint | undefined;
 	/**
@@ -1777,19 +1944,15 @@ interface Hooks {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
-	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	/** As {@link cachedTimedId}, read from the group itself. Assigned by `group.ts`. */
 	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
 	 */
 	limitGroup: (group: GroupProducer, frames: number) => void;
-	/**
-	 * Check a group's first frame against a track it joined before the frame lands. `admit`
-	 * throws `TimestampMismatch` on a rewind, or returns the commit to run once every track
-	 * the group joined accepted it.
-	 */
-	admitGroupStart: (group: GroupProducer, admit: (start: Timestamp) => () => void) => void;
+	/** Check a group's frames and end against the spans of a track it joined; assigned by `group.ts`. */
+	spanGroup: (group: GroupProducer, spans: GroupSpans) => void;
 	/** Call `fn` as a group aborts, before its readers can look; assigned by `group.ts`. */
 	onGroupAbort: (group: GroupProducer, fn: (error: Error) => void) => void;
 	/**
@@ -1817,6 +1980,8 @@ interface Hooks {
 	groupClosed: (group: GroupConsumer) => GetPromise<Error | null>;
 	/** Settles once the group's producer closes it, read or not: when its {@link GroupConsumer.end} is known. Assigned by `group.ts`. */
 	groupFinished: (group: GroupConsumer) => GetPromise<Error | null>;
+	/** Wait for the logical group through route changes, leaving unread headers in place. */
+	finishGroupRead: (group: GroupConsumer) => Promise<void>;
 	/** Settles once the reader releases the group (`close` or an abort), however far it read. */
 	groupReleased: (group: GroupConsumer) => Promise<void>;
 	/** Whether a group reader still reads the copy it was mirrored from, not one its recovery moved it to. */
@@ -1826,6 +1991,7 @@ interface Hooks {
 	 * its source group wanted. Assigned by `group.ts`.
 	 */
 	groupReads: (group: GroupConsumer, reads: boolean) => void;
+	groupMinimum: (group: GroupConsumer) => Timestamp | undefined;
 	groupTimestamp: (group: GroupConsumer) => Timestamp | undefined;
 	groupLatest: (group: GroupConsumer) => Timestamp | undefined;
 	/** Return when a group joined its track at this hop, on the installed clock. */
@@ -1838,6 +2004,10 @@ interface Hooks {
 	 * from frame 0; undefined when it doesn't. Assigned by `group.ts`.
 	 */
 	groupTimedId: (group: GroupConsumer, index: number, timescale: Timescale) => bigint | undefined;
+	/** The first frame of this reader at or after a moq-timestamp Object ID. */
+	readerTimedFrame: (group: GroupConsumer, id: bigint, timescale: Timescale) => number | undefined;
+	/** Wake a FETCH waiting for a saved object boundary or a group end. */
+	readerChanged: (group: GroupConsumer) => GetPromise<unknown>;
 	groupSettledFrames: (group: GroupConsumer) => number | undefined;
 	groupStarted: (group: GroupConsumer) => boolean;
 	/** The first frame this copy begins at: past 0 for one missing its head. */
@@ -1899,7 +2069,11 @@ interface Hooks {
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.
 	 */
-	resolveHeld: (broadcast: BroadcastConsumer, name: string, hold?: AbortSignal) => Promise<Info> | undefined;
+	resolveHeld: (
+		broadcast: BroadcastConsumer,
+		name: string,
+		hold?: AbortSignal,
+	) => Promise<Info | undefined> | undefined;
 	/**
 	 * Serve a broadcast's metadata lookups from a metadata copy apart from the payload one, which
 	 * its request handler fills with frame headers alone: set only by a handler that can, a lite-07
@@ -1914,7 +2088,7 @@ interface Hooks {
 	/** Name a broadcast handle by the path an origin created or resolved it at. */
 	stampPath: (target: BroadcastProducer | BroadcastConsumer, path: Path.Valid) => void;
 	/** Name the identity of the route an origin resolved a broadcast handle through. */
-	stampIdentity: (target: BroadcastConsumer, identity: Identity.Valid | undefined) => void;
+	stampIdentity: (target: BroadcastConsumer, identity: Identity.Valid | undefined, epoch: bigint | undefined) => void;
 	/** Mark a broadcast handle served through a route claiming a shorter prefix: it lists nothing. */
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
@@ -2119,7 +2293,7 @@ export function routeHops(route: WireRoute): number {
 /** The hash a route ranks by beneath its prefix, each route keyed on its own: a lite-07 claim by
  * the rendezvous hash of its identity, a named identity by its spread hash, and one a session
  * minted by none, since no other node shares it. As `route_order` in rs/moq-net. */
-function routeKey(path: Path.Valid, route: WireRoute): bigint {
+export function routeKey(path: Path.Valid, route: WireRoute): bigint {
 	const identity = route.identity;
 	if (route.claimed) return rendezvousHash(path, identity ? Identity.text(identity) : "");
 	if (identity !== undefined && Identity.isMinted(identity)) return 0n;

@@ -65,6 +65,10 @@ pub(super) fn supports(catalog: &AudioConfig) -> bool {
 	)
 }
 
+pub(super) fn configured(catalog: &AudioConfig) -> bool {
+	AudioToolbox::configuration(catalog).is_ok()
+}
+
 pub(super) struct AudioToolbox {
 	converter: Converter,
 	input: Box<Input>,
@@ -106,9 +110,10 @@ struct Input {
 	description: AudioStreamPacketDescription,
 }
 
+type Configuration = (AudioFormatID, Option<Vec<u8>>, Option<aac::Description>);
+
 impl AudioToolbox {
-	/// Opens the codec the catalog describes, refusing what this OS's AudioToolbox has no decoder for.
-	pub(super) fn open(catalog: &AudioConfig) -> Result<Box<dyn Backend>, Error> {
+	fn configuration(catalog: &AudioConfig) -> Result<Configuration, Error> {
 		let (format, cookie, aac) = match &catalog.codec {
 			AudioCodec::AAC(codec) => {
 				let description = aac::description(catalog, codec.profile)?;
@@ -130,6 +135,12 @@ impl AudioToolbox {
 			AudioCodec::Mp3 => (kAudioFormatMPEGLayer3, None, None),
 			codec => return Err(Error::Unsupported(format!("audiotoolbox cannot decode {codec}"))),
 		};
+		Ok((format, cookie, aac))
+	}
+
+	/// Opens the codec the catalog describes, refusing what this OS's AudioToolbox has no decoder for.
+	pub(super) fn open(catalog: &AudioConfig) -> Result<Box<dyn Backend>, Error> {
+		let (format, cookie, aac) = Self::configuration(catalog)?;
 		let cookie = cookie.as_deref();
 		if cookie.is_none() && (catalog.sample_rate == 0 || catalog.channel_count == 0) {
 			return Err(Error::Unsupported(format!(

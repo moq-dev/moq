@@ -20,7 +20,12 @@ pub struct Limits {
 	/// Max concurrent streams the peer may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
 	pub max_streams: Option<NonZeroU64>,
-	/// Connection-wide receive window, in bytes
+	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
+	/// 1 MiB on kuic's mux
+	///
+	/// Bounds what one peer can make this side buffer across all of its streams. A window as
+	/// large as a QUIC varint allows ([`VarInt::MAX`]) leaves the connection unbounded, so only
+	/// `max_streams * stream_receive_window` limits it.
 	pub receive_window: Option<NonZeroU64>,
 	/// Receive window of each stream, in bytes
 	///
@@ -47,7 +52,7 @@ pub struct Limits {
 	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
-	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC connection
+	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC or QMux connection
 	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.

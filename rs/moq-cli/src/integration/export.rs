@@ -22,6 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::task::JoinHandle;
 
+use crate::publish::tests::AV1;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Five seconds of CBR HEVC and Opus, which leaves media to come once an export has waited out
 /// the PCR-rate window and its delay (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate 400000 -f mpegts
@@ -29,8 +31,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const LONG: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
 /// The first 771 packets (about 2.9 s) of [`LONG`].
 const CLIP: &[u8] = LONG.split_at(144_948).0;
-/// Fragmented AV1, which the TS export does not carry.
-const AV1: &[u8] = include_bytes!("../../../moq-mux/src/container/fmp4/test_data/av1.mp4");
 
 type Output = Arc<Mutex<Vec<u8>>>;
 type Arrivals = Arc<Mutex<Vec<(Instant, usize)>>>;
@@ -1064,6 +1064,129 @@ async fn redundant_failover(bufferbloat: bool) {
 	}
 }
 
+/// Feed `input` the live source until `stall` fires, then hold it open without writing: an
+/// importer whose source froze, its session and announcement still up.
+fn stalling_feed(mut input: ChildStdin, mut stall: tokio::sync::oneshot::Receiver<()>) -> JoinHandle<ChildStdin> {
+	tokio::spawn(async move {
+		let source = redundant_source();
+		let mut pace = kio::clock::interval(Duration::from_micros(30_080));
+		for chunk in source.chunks(8 * 188) {
+			tokio::select! {
+				_ = &mut stall => break,
+				_ = pace.tick() => {}
+			}
+			if input.write_all(chunk).await.is_err() {
+				break;
+			}
+		}
+		input
+	})
+}
+
+/// Wait until `export` wrote a PAT of `version`, failing if it exits first.
+async fn switched(export: &mut Export, version: u8) {
+	let found = kio::clock::timeout(TIMEOUT, async {
+		loop {
+			if export.child.try_wait().unwrap().is_some() {
+				let errors = (&mut export.stderr).await.expect("collect exporter stderr");
+				panic!("stitching export exited: {errors}");
+			}
+			if packets(&export.output.lock().unwrap()).any(|packet| pat_version(packet) == Some(version)) {
+				return;
+			}
+			kio::clock::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await;
+	if found.is_err() {
+		let _ = export.child.kill().await;
+		let errors = (&mut export.stderr).await.expect("collect exporter stderr");
+		panic!("export never switched to program {version}; exporter stderr: {errors}");
+	}
+}
+
+/// A publisher whose source freezes while its session stays up yields, for an export run with
+/// `--cluster-standby`, to the other publisher at the path once its frames stop for the readers'
+/// budget while the other's advance: one program switch back. An export without it stays on the
+/// silent publisher.
+#[tokio::test]
+#[ignore = "real-time process test: just rs cli-export"]
+async fn a_silent_publisher_yields_to_a_live_one_with_cluster_standby() {
+	let relay = relay().await;
+	let demo = moq_net::Prefixes::from(moq_net::Prefix::try_from("demo").unwrap());
+	let mut announced = relay.origin.scope("", &demo).unwrap().routes();
+	let (feed, feeding) = redundant_feed();
+	let mut live = redundant_import(&relay, &feed, &[]);
+	let first = next_identity(&mut announced).await;
+	let flags = ["--stitch", "--follow", "10s", "--delay", "3s"];
+	let mut standby = export_with(&relay, &["--cluster-standby", "--connect-version", LITE_07], &flags);
+	let mut plain = export_with(&relay, &["--connect-version", LITE_07], &flags);
+	for export in [&mut standby, &mut plain] {
+		export.output_past(0).await;
+	}
+	// A publisher that starts after the exports, announced for exactly the path, is the newest
+	// route at every node, so it takes the path from the first: this one, until its source freezes.
+	// Started before the exports instead, it would reach each in either order.
+	let mut silent = moq(
+		&relay,
+		&[
+			"--connect-version",
+			LITE_07,
+			"--quic-idle-timeout",
+			"2s",
+			"--quic-ping-interval",
+			"500ms",
+		],
+	)
+	.args(["import", "--max-age", "10s", "--linger", "10s", "ts"])
+	.stdin(Stdio::piped())
+	.spawn()
+	.expect("spawn the importer that stalls");
+	let (stall, stalling) = tokio::sync::oneshot::channel();
+	let held = stalling_feed(silent.stdin.take().unwrap(), stalling);
+	let second = next_identity(&mut announced).await;
+	assert_ne!(first, second);
+	for export in [&mut standby, &mut plain] {
+		switched(export, 1).await;
+	}
+	// Both exports read the newcomer a while before its source freezes.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	for export in [&standby, &plain] {
+		let output = export.output.lock().unwrap();
+		assert!(
+			packets(&output).all(|packet| pat_version(packet).is_none_or(|v| v <= 1)),
+			"no switch back before the stall"
+		);
+	}
+	stall.send(()).unwrap();
+	let stalled = Instant::now();
+	switched(&mut standby, 2).await;
+	let after = stalled.elapsed();
+	eprintln!("silent publisher: the standby export switched {after:?} after the stall");
+	// The plain export saw the same silence and stays on the silent publisher.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	assert!(
+		plain.child.try_wait().unwrap().is_none(),
+		"the plain export keeps following"
+	);
+	assert!(
+		packets(&plain.output.lock().unwrap()).all(|packet| pat_version(packet).is_none_or(|v| v <= 1)),
+		"the plain export never switched back"
+	);
+
+	live.kill().await.unwrap();
+	silent.kill().await.unwrap();
+	feeding.abort();
+	drop(held.await.unwrap());
+	for export in [standby, plain] {
+		let mut export = export;
+		export.child.kill().await.unwrap();
+		let (status, errors) = export.wait().await;
+		assert!(!status.success(), "test terminates the export");
+		assert!(!errors.contains("rewind"), "{errors}");
+	}
+}
+
 /// The identity of the next route announced for the path.
 async fn next_identity(announced: &mut moq_net::origin::Routes) -> moq_net::Identity {
 	kio::clock::timeout(TIMEOUT, async {
@@ -1366,4 +1489,87 @@ async fn an_interrupted_mp4_recording_is_finished() {
 
 	drop(stdin);
 	assert!(wait(&mut publisher).await.success());
+}
+
+/// A real publisher and transcoder on the relay, watched through the native Opus decoder.
+#[cfg(feature = "transcode")]
+#[tokio::test]
+async fn audio_only_transcode() {
+	use moq_mux::catalog::Stream as _;
+	kio::clock::host_time(); // loopback QUIC and child processes
+	let relay = relay().await;
+	let mut source = relay.origin.follow("demo", None).unwrap();
+	let mut publisher = moq(&relay, &["import", "fmp4"]).stdin(Stdio::piped()).spawn().unwrap();
+	let mut stdin = publisher.stdin.take().unwrap();
+	let clip = include_bytes!("../../../moq-audio/src/decode/test_data/aac-44100-stereo.mp4");
+	let split = clip
+		.windows(4)
+		.enumerate()
+		.filter(|(_, tag)| *tag == b"moof")
+		.nth(4)
+		.unwrap()
+		.0 - 4;
+	stdin.write_all(&clip[..split]).await.unwrap();
+	let mut routes = relay.origin.routes();
+	kio::clock::timeout(TIMEOUT, async {
+		while source.available().await.unwrap().is_none() {}
+		let mut child = moq(
+			&relay,
+			&[
+				"transcode",
+				"--no-video-rungs",
+				"--audio-rung",
+				"opus:96000:2",
+				"--audio-rung",
+				"opus:mono",
+			],
+		)
+		.spawn()
+		.unwrap();
+		let watch = async {
+			// The demo prefix also routes paths below it before the derivative exists.
+			while routes.next().await.unwrap().announce.prefix.as_str() != "demo/transcode.hang" {}
+			let mut derived = relay.origin.follow("demo/transcode.hang", None).unwrap();
+			let output = derived.available().await.unwrap().unwrap();
+			let mut catalogs =
+				moq_mux::catalog::Consumer::<()>::hang(output.track(hang::Catalog::DEFAULT_NAME).unwrap());
+			let catalog = catalogs.next().await.unwrap().unwrap().value;
+			let audio = &catalog.audio;
+			assert_eq!(audio.renditions.len(), 3);
+			assert!(audio.enabled().any(
+				|(_, entry)| entry.broadcast.is_some() && matches!(entry.codec, hang::catalog::AudioCodec::AAC(_))
+			));
+			let (name, opus) = audio
+				.enabled()
+				.find(|(_, entry)| entry.broadcast.is_none() && entry.channel_count == 2)
+				.unwrap();
+			assert_eq!(opus.codec, hang::catalog::AudioCodec::Opus);
+			assert_eq!(opus.bitrate, Some(96_000));
+			let mut player = moq_audio::decode::Consumer::new(&output, opus, name, Default::default())
+				.await
+				.unwrap();
+			// Wait for the subscription to reach the live encoder before completing the clip.
+			let mut probe = output.track(name).unwrap().subscribe(None).await.unwrap();
+			assert_eq!(probe.recv_group().await.unwrap().unwrap().start, 0);
+			stdin.write_all(&clip[split..]).await.unwrap();
+			loop {
+				let Some(event) = player.read().await.unwrap() else {
+					panic!("no audio")
+				};
+				if let moq_audio::decode::Read::Frame(frame) = event
+					&& frame.data.iter().any(|&sample| sample != 0)
+				{
+					break;
+				}
+			}
+		};
+		tokio::select! {
+			status = child.wait() => panic!("transcoder exited before playback: {status:?}"),
+			() = watch => {}
+		}
+		child.kill().await.unwrap();
+	})
+	.await
+	.expect("no transcoded audio over QUIC");
+	publisher.kill().await.unwrap();
 }

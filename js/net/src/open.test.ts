@@ -2,10 +2,12 @@ import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
+import { StreamCredit } from "./error.ts";
 import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { lines } from "./open.ts";
 import { Writer } from "./stream.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 
 const version = Version.DRAFT_07;
 const never = new Promise<void>(() => {});
@@ -217,6 +219,48 @@ test("an RTT of 0 reads as no sample, so an open still waits 100 ms", async () =
 	} finally {
 		client.close();
 		server.close();
+		installed.close();
+	}
+});
+
+// A transport whose bidirectional creates wait until `grant` admits the oldest.
+function granted(): { quic: WebTransport; grant: () => void } {
+	const waiting: (() => void)[] = [];
+	const stream = () => ({ readable: new ReadableStream(), writable: new WritableStream() });
+	const quic = fakeTransport({
+		closed: new Promise(() => {}),
+		createBidirectionalStream: () => new Promise((resolve) => waiting.push(() => resolve(stream()))),
+	});
+	return { quic, grant: () => waiting.shift()?.() };
+}
+
+test("an open watching for a stall waits while credit returns, and fails once it stops", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const { quic, grant } = granted();
+	const cancel = new AbortController();
+	const bi = lines(quic).bi;
+	try {
+		const ahead = bi.open(0, cancel.signal);
+		let failure: unknown;
+		const watching = bi.open(0, cancel.signal, true).catch((err: unknown) => {
+			failure = err;
+		});
+		const plain = bi.open(0, cancel.signal);
+		// Credit returning every four seconds keeps it waiting past five.
+		await clock.advance(Duration.millis(4_000));
+		grant();
+		expect(await ahead).toBeDefined();
+		await clock.advance(Duration.millis(4_000));
+		expect(failure).toBeUndefined();
+		// Five seconds after it saw that stream admitted, it gives up and leaves the line.
+		await clock.advance(Duration.millis(2_000));
+		await watching;
+		expect(failure).toBeInstanceOf(StreamCredit);
+		grant();
+		expect(await plain).toBeDefined();
+	} finally {
+		cancel.abort();
 		installed.close();
 	}
 });

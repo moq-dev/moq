@@ -3,6 +3,8 @@
 ```ts
 import { Audio } from "@moq/publish";
 import { Bandwidth } from "@moq/net";
+import { Connection } from "@moq/net";
+import { Duration } from "@moq/clock";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
 import { Inputs } from "@moq/signals";
@@ -26,7 +28,7 @@ export namespace Chat {
 		static subscribe(broadcast: import("@moq/net").Broadcast.Consumer): Chat.Consumer;
 	}
 	export type Event = Window.Event<string>;
-	export const HISTORY: Clock.Duration;
+	export const HISTORY: Duration;
 	export const PRIORITY: 10;
 	export class Producer {
 		constructor(track: Track.Producer);
@@ -89,8 +91,12 @@ export class Local {
 
 export type LocalInput = {
 	bandwidth: Getter<Bandwidth.Handle | undefined>;
+	echoPath?: Getter<Path.Relative | undefined>;
 	identity: Getter<Path.Valid>;
 	origin: Getter<Origin.Table | undefined>;
+	probe?: Getter<Connection.Probe | undefined>;
+	sample?: Getter<Connection.Sample | undefined>;
+	stats?: Getter<boolean>;
 };
 
 export type LocalOutput = {
@@ -269,6 +275,15 @@ export type RoomOutput = {
 };
 
 export type RoomProps = Inputs<RoomInput>;
+
+export class Roster {
+	constructor(props?: Omit<RoomProps, "viewers">);
+	close(): void;
+	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
+	readonly out: {
+		readonly participants: Getter<ReadonlyMap<Path.Valid, Readonlys<Pick<RemoteInput, Paths.Kind>>>>;
+	};
+}
 
 export function claims(room: string, identity: string): Claims;
 ```

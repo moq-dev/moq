@@ -35,7 +35,7 @@
 
 use std::{
 	cell::RefCell,
-	collections::VecDeque,
+	collections::{BTreeMap, VecDeque},
 	sync::Arc,
 	task::{Poll, ready},
 	time::Duration,
@@ -189,6 +189,8 @@ struct State {
 	producers: usize,
 	// Each live consumer's priority, or None for passive forwarding over an existing stream.
 	priorities: super::slots::Slots<Option<i8>>,
+	// Only opted-in readers, keyed by their priority slot. Pending until info arrives.
+	activity: BTreeMap<u64, stats::DatagramActivity>,
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
 }
@@ -251,6 +253,22 @@ impl Held {
 }
 
 impl State {
+	fn start_activity(&mut self, slot: u64, stats: &stats::Scope) {
+		if let Some(mut reader) = stats.datagram_activity()
+			&& (self.info.is_none() || reader.open())
+		{
+			self.activity.insert(slot, reader);
+		}
+	}
+
+	fn stop_activity(&mut self, slot: u64) {
+		if let Some(reader) = self.activity.remove(&slot)
+			&& self.info.is_some()
+		{
+			reader.close();
+		}
+	}
+
 	fn has_next(&self, cursor: u64, now: Instant) -> bool {
 		self.held.borrow().has_next(cursor, now)
 	}
@@ -364,6 +382,7 @@ impl Producer {
 			end: None,
 			producers: 1,
 			priorities: Default::default(),
+			activity: Default::default(),
 			listed: None,
 		};
 		Self {
@@ -624,7 +643,11 @@ impl Request {
 	/// Serve the track with `info`, returning its producer.
 	pub fn accept(self, info: Info) -> Producer {
 		let mut producer = self.producer;
-		producer.state.lock().info = Some(info);
+		{
+			let mut state = producer.state.lock();
+			state.info = Some(info);
+			state.activity.retain(|_, reader| reader.open());
+		}
 		producer.info = info;
 		producer.home = self.home;
 		producer
@@ -672,6 +695,9 @@ impl Consumer {
 			return None;
 		}
 		let slot = guard.priorities.insert(priority);
+		if counted {
+			guard.start_activity(slot, &stats);
+		}
 		let cursor = guard.held.get_mut().end();
 		drop(guard);
 		Some(Self {
@@ -705,13 +731,6 @@ impl Consumer {
 	pub(crate) fn delegate(&mut self) -> stats::Scope {
 		self.delegated = true;
 		self.stats.clone()
-	}
-
-	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
-		// Counted on the new scope's track instead.
-		self.reading = self.reading.take().map(|_| scope.read_datagrams());
-		self.stats = scope;
-		self
 	}
 
 	/// The track's name within its broadcast.
@@ -808,8 +827,10 @@ impl Consumer {
 	/// Set this consumer's subscriber priority, higher first.
 	pub fn set_priority(&mut self, priority: i8) {
 		if let Some(slot) = self.slot {
-			self.state.lock().priorities[slot] = Some(priority);
+			let mut state = self.state.lock();
+			state.priorities[slot] = Some(priority);
 			if self.reading.is_none() {
+				state.start_activity(slot, &self.stats);
 				self.reading = Some(self.stats.read_datagrams());
 			}
 		}
@@ -847,7 +868,11 @@ impl Clone for Consumer {
 			let mut state = self.state.lock();
 			state.held.get_mut().count_unread(self.cursor, true);
 			let priority = state.priorities[slot];
-			state.priorities.insert(priority)
+			let slot = state.priorities.insert(priority);
+			if self.reading.is_some() {
+				state.start_activity(slot, &self.stats);
+			}
+			slot
 		});
 		Self {
 			name: self.name.clone(),
@@ -866,6 +891,7 @@ impl Drop for Consumer {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();
 			state.priorities.remove(slot);
+			state.stop_activity(slot);
 			let now = state.clock.now();
 			let held = state.held.get_mut();
 			held.count_unread(self.cursor, false);

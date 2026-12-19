@@ -58,6 +58,9 @@ use super::psi;
 use super::release::{Spread, poll_deadline};
 use super::schedule::{self, Buffer, Pace, Schedule};
 
+mod select;
+pub use select::{TrackFilter, TrackKind};
+
 /// PID of the single program's PMT.
 const PMT_PID: u16 = 0x1000;
 /// First elementary-stream PID; each track gets the next one.
@@ -75,6 +78,11 @@ const SI_REVISION_INTERVAL: Duration = Duration::from_secs(1);
 /// Emit a PCR on every crossing of this media-time grid ([`Schedule`]).
 /// TR 101 290 V1.4.1 flags a gap over 100 ms; broadcast muxes emit every 25-40 ms.
 pub(super) const PCR_INTERVAL: Duration = Duration::from_millis(25);
+// Every leading frame a declared clock steps back from its group fits the schedule's lead.
+const _: () = assert!(schedule::LEAD.as_nanos() * 90_000 / 1_000_000_000 >= MAX_REORDER as u128);
+/// The earliest DTS the schedule carries, in signed 90 kHz ticks: the longest reorder span before
+/// the timeline's zero, where a declared group's leading frames may decode.
+const EARLIEST_DTS: Floor = Floor::At(-(MAX_REORDER as i128));
 /// A null packet: PID 0x1FFF, payload only, all stuffing. Its continuity counter
 /// is don't-care (ISO 13818-1), so one template serves every one.
 pub(super) const NULL_PACKET: [u8; TsPacket::SIZE] = {
@@ -110,7 +118,8 @@ fn audio_floor(catalog: &Catalog<impl catalog::Catalog>) -> u64 {
 		.filter_map(|(name, config)| {
 			// The catalog is untrusted: no frame outgrows the decoder buffer that holds it.
 			let size = audio_buffer(config, &audio_kind(config, name).ok()?).size?;
-			let frame = (config.bitrate? / 8 * 1024 / u64::from(config.sample_rate.max(1))).min(size as u64);
+			let frame =
+				((config.bitrate? / 8).saturating_mul(1024) / u64::from(config.sample_rate.max(1))).min(size as u64);
 			let pes = 2 * frame + (adts::MIN_HEADER_LEN + PES_PREFIX_LEN + PES_OPTIONAL_LEN) as u64;
 			Some(pes.div_ceil(schedule::PAYLOAD as u64))
 		})
@@ -156,6 +165,20 @@ where
 	spread: Option<(Spread, Tally)>,
 }
 
+#[derive(Clone, Copy)]
+enum RateHandoff {
+	Settled,
+	/// The clock must show fresh headroom before we can key audio earlier.
+	WaitingForSpare {
+		next_epoch: u64,
+		stalled_windows: u8,
+	},
+	/// Tables can switch in this wire slot, after all old keys are due.
+	Draining {
+		from: u128,
+	},
+}
+
 /// Input and mux state belonging to one publisher identity. The release clock
 /// stays on the export so a replacement cannot discard the program still playing.
 struct Program<S: Stream>
@@ -171,6 +194,7 @@ where
 	catalog: Option<S>,
 	/// A snapshot arrived on `catalog` since it was subscribed.
 	cataloged: bool,
+	filters: Vec<TrackFilter>,
 	feed: Feed,
 	/// The identity of the broadcast being exported, `None` for one not resolved through an
 	/// origin.
@@ -213,7 +237,8 @@ where
 	/// The last video PTS. The importer stamps SI on the video clock even when audio follows it,
 	/// and on the audio or PCR clock only in a program without video.
 	video_pts: Option<Timestamp>,
-	/// Timestamp of the last returned run, shared by its trailing SI frame.
+	/// The schedule's clock at the last returned run ([`Export::clock`]), shared by its trailing SI
+	/// frame.
 	last_output: Option<Timestamp>,
 	/// The trailing SI flush ran (once, just before end of stream).
 	si_flushed: bool,
@@ -244,16 +269,11 @@ where
 	mux_rate_override: Option<u64>,
 	/// The rate the last program tables carried to the schedule, which pads to it from there.
 	led_rate: Option<u64>,
-	/// The decode time, in nanoseconds, from which the tables carry [`Self::mux_rate`] rather
-	/// than [`Self::led_rate`]: a rate that sends audio further ahead waits for the frames keyed
-	/// for it.
-	rate_from: Option<u128>,
+	handoff: RateHandoff,
 	/// The newest catalog snapshot while the export waits for the rate a TS import has yet to
 	/// measure: the tracks are subscribed once it ends, so the export joins the media as it is
 	/// then, not on frames that went stale during the wait.
 	held_catalog: Option<Catalog<S::Ext>>,
-	/// Until when that wait lasts, set by the first snapshot that records no rate.
-	rate_until: Option<kio::clock::Instant>,
 	rate_wait: Duration,
 	rate_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// Tune-in point: the first video keyframe's timestamp, captured when the program
@@ -278,10 +298,17 @@ where
 	/// Each elementary stream's access units and silence on the PCR returned ([`Export::stats`]).
 	liveness: super::import::Liveness,
 }
+
+struct Loss {
+	tracks: Vec<(String, crate::Error)>,
+	since: kio::clock::Instant,
+	timer: std::pin::Pin<Box<kio::clock::Sleep>>,
+}
+
 /// Where a program's input stands.
 enum Feed {
-	/// Reading catalog updates.
-	Live,
+	/// Reading catalog updates, possibly awaiting withdrawal of the last reader.
+	Live(Option<Loss>),
 	/// The publisher ended the catalog.
 	Ended,
 	/// The input stopped ([`Export::retire`]), with why the publisher left if it did, reported
@@ -308,6 +335,25 @@ struct Tally {
 /// A video frame waiting on a decode clock, with the codec config it was read under.
 type Held = (Pending, Option<Bytes>);
 
+/// What a track checks of the frames its inferred decode clock gives out after a return
+/// mid-group.
+///
+/// Leaving flushes the clock, settling a DTS for every frame it held before the rest of the group
+/// showed how far it reorders, so a frame read on after the return can be given a DTS past its
+/// PTS. The first such frame cuts the rest of the group, counted as a cut group is. The check runs
+/// on the DTS the clock actually gives out, so no prediction of the clock's settling can miss one.
+/// The next keyframe drains the group before it, so the cut is settled by then, and a cut arms
+/// recovery there: its leading pictures may reference what the cut dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Returned {
+	/// Nothing to check.
+	Settled,
+	/// Each frame must decode no later than it presents, until a keyframe.
+	Following,
+	/// A frame did not: the rest of its group drops, until a keyframe, across returns too.
+	Cut,
+}
+
 /// A frame read from its source.
 struct Pending {
 	frame: Frame,
@@ -324,12 +370,14 @@ struct Pending {
 	arrived: kio::clock::Instant,
 	/// When it was read.
 	read: kio::clock::Instant,
+	/// What its upstream delivery said of it, for the release clock.
+	delivered: jitter::Delivered,
 }
 
 /// A frame waiting in the jitter buffer, with what it needs from the moment it was read.
 struct Queued {
 	frame: Frame,
-	/// When the frame decodes: its DTS, else its PTS.
+	/// When the frame decodes on the schedule's timeline ([`on_schedule`]): its DTS, else its PTS.
 	decode: Timestamp,
 	/// Where the jitter buffer orders it ([`Track::release_key`]).
 	key: Timestamp,
@@ -403,6 +451,8 @@ struct Track {
 	declared: Option<DeclaredClock<Option<Held>>>,
 	/// The source group that clock runs for.
 	declared_group: Option<u64>,
+	/// What the inferred clock's frames are checked for after a return mid-group.
+	returned: Returned,
 	/// Loss counter at the last read, excluding declared ends.
 	recovery_gap: Option<u64>,
 	/// Leading pictures below the recovery keyframe have unavailable references, and whether
@@ -433,6 +483,8 @@ struct Track {
 	/// The earliest next video DTS, inherited from the previous PID holder
 	/// until this track queues its first video frame.
 	decode_floor: Floor,
+	/// How far its program's schedule runs ahead of the media's timeline ([`Schedule::origin`]).
+	origin: Duration,
 }
 
 /// Whether a track still reads its source.
@@ -442,8 +494,10 @@ enum Read {
 	/// Read to its end: the source ended, the program retired, or a track listed on its PID
 	/// replaced it.
 	Ended,
-	/// The catalog withdrew it before the PMT listed it. A return under the same name reads it on.
+	/// The catalog withdrew it before listing. A return under the same name reads it on.
 	Withdrawn,
+	/// It no longer matches. A return must subscribe again after the buffered tail.
+	Unselected,
 	/// [`Export::follow`] left it on the ended broadcast. The returned catalog resubscribes it.
 	Stale,
 }
@@ -459,8 +513,9 @@ struct Input<'a> {
 }
 
 impl Track {
-	/// A track reading `source`, its PID filled in by the catalog.
-	fn new(source: ExportSource, kind: Kind) -> Self {
+	/// A track reading `source` onto a schedule `origin` ahead of the media's timeline, its PID
+	/// filled in by the catalog.
+	fn new(source: ExportSource, kind: Kind, origin: Duration) -> Self {
 		Self {
 			key: TrackKey::default(),
 			source,
@@ -481,6 +536,7 @@ impl Track {
 			clock: DecodeClock::default(),
 			declared: None,
 			declared_group: None,
+			returned: Returned::Settled,
 			recovery_gap: None,
 			leading_floor: None,
 			held: None,
@@ -491,7 +547,8 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
-			decode_floor: Floor::At(0),
+			decode_floor: EARLIEST_DTS,
+			origin,
 		}
 	}
 
@@ -511,21 +568,29 @@ impl Track {
 			// on the timeline left behind, no longer marks what leads it.
 			self.release(name, jitter, true)?;
 			self.restart = pending.restart;
-			self.decode_floor = Floor::At(0);
+			self.decode_floor = EARLIEST_DTS;
 			self.clock = DecodeClock::default();
 			// The step changes the timeline, not the group's declared reorder bound.
 			self.declared = self.declared.take().map(DeclaredClock::restart);
 			self.keyframe = None;
 			self.leading_floor = None;
+			self.returned = Returned::Settled;
 		}
 		let Kind::Video(stream_type) = self.kind else {
 			return self.push(name, pending, None, None, jitter);
 		};
-		// A declared endpoint increments both counters; only delivery loss arms recovery.
+		// The group a return read on in ends here, so whether it was cut is settled first.
+		let mut cut = false;
+		if pending.frame.keyframe && self.returned != Returned::Settled {
+			self.release(name, jitter, true)?;
+			cut = std::mem::replace(&mut self.returned, Returned::Settled) == Returned::Cut;
+		}
+		// A declared endpoint increments both counters; only delivery loss arms recovery, as does
+		// a cut, whose skip the frames it dropped were read under.
 		let gap = pending.skip.saturating_sub(pending.restart);
-		let recover = self.recovery_gap.replace(gap).is_none_or(|previous| previous != gap);
+		let recover = self.recovery_gap.replace(gap).is_none_or(|previous| previous != gap) || cut;
 		if pending.frame.keyframe {
-			let ahead = self.held == Some(pending.cut);
+			let ahead = self.held == Some(pending.cut) || cut;
 			self.leading_floor = recover.then_some((pending.frame.timestamp, ahead));
 		}
 		let leading = self
@@ -675,6 +740,7 @@ impl Track {
 						cut: self.base.2 + self.source.cuts(),
 						arrived,
 						read: kio::clock::now(),
+						delivered: self.source.take_heard(),
 					};
 					self.steps_back(&mut pending);
 					// A new timeline must reach the reset before tune-in alignment can drop it.
@@ -696,8 +762,9 @@ impl Track {
 				Poll::Ready(Some(Event::Cut { observed })) => {
 					self.latest = self.latest.max(observed);
 					self.settle = input.waiting_for_header;
+					// The source may return to read on in the group it cut, as a departure would.
 					if !input.waiting_for_header {
-						self.release(name, input.jitter, true)?;
+						self.depart(name, input.jitter)?;
 					}
 				}
 				Poll::Ready(Some(Event::GroupEnd)) => self.settle = true,
@@ -714,9 +781,13 @@ impl Track {
 				}
 			}
 		}
-		// Nothing more can come in below the frames still held for their DTS.
+		// Nothing more can come in below the frames still held for their DTS. A lost source may
+		// still return mid-group.
 		if self.read == Read::Ended && !input.waiting_for_header {
-			self.release(name, input.jitter, true)?;
+			match lost {
+				Some(_) => self.depart(name, input.jitter)?,
+				None => self.release(name, input.jitter, true)?,
+			}
 		}
 		Ok(lost)
 	}
@@ -828,30 +899,36 @@ impl Track {
 	/// arrive in. A send-ahead that grew (a new SPS declaring a larger CPB) releases no frame
 	/// before the one ahead of it.
 	///
-	/// An audio frame that shares a PES with the frame released before it takes that frame's
-	/// key, so the whole PES is in hand when its first slot is laid; the first frame released
-	/// of a PES (a joiner's may not be the PES's first) keeps its own. That costs no latency.
-	/// A TS source sends a PES's frames together, so they lose nothing. One that sends audio
-	/// at its decode time sends the later frames behind their key, so the clock still anchors
-	/// on the first, and they have that much less of the delay to arrive in.
+	/// A packed frame can take the first frame's key only while it can still meet it.
+	/// Source and export PES boundaries need not coincide. Even the least spare seen
+	/// over a second can overstate what the next source PES has left.
 	fn release_key(
 		&mut self,
 		decode: Timestamp,
-		delay: Duration,
-		frame: &Frame,
+		jitter: &jitter::Buffer<TrackKey, Queued>,
+		pending: &Pending,
 	) -> Result<(Timestamp, Option<PesStart>)> {
-		let lead = delay.saturating_sub(self.ahead(delay));
-		let key = Duration::try_from(decode)?
-			.checked_add(lead)
+		let delay = jitter.delay();
+		let ahead = self.ahead(delay);
+		let release = Duration::try_from(decode)?
+			.checked_add(delay.saturating_sub(ahead))
 			.context("MPEG-TS decode time past the end of the timeline")?;
-		let mut key = Timestamp::try_from(key)?;
+		let mut key = Timestamp::try_from(release)?;
+		let frame = &pending.frame;
 		let start = self.pack_start(&frame.payload, frame.timestamp, delay);
 		if let Some((last, previous, shared)) = self.released
 			&& decode >= last
 		{
-			key = match start.is_some() && shared == start {
-				true => previous,
-				false => crate::container::later(key, previous),
+			key = if start.is_some()
+				&& shared == start
+				&& (jitter.replaying()
+					|| jitter
+						.placement(&self.key, pending.restart, previous.try_into()?)
+						.is_none_or(|at| pending.arrived <= at))
+			{
+				previous
+			} else {
+				crate::container::later(key, previous)
 			};
 		}
 		self.released = Some((decode, key, start));
@@ -869,7 +946,7 @@ impl Track {
 	/// track ends, so they keep their own arrival and go out late if they must.
 	fn release(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>, flush: bool) -> Result<()> {
 		if let Some(mut clock) = self.declared.take() {
-			// Leading frames fit at or past zero, which the schedule starts from, and after the
+			// Leading frames fit at or past the earliest DTS the schedule carries, and after the
 			// last DTS on this timeline.
 			clock.floor(self.decode_floor);
 			let released = (|| {
@@ -906,19 +983,50 @@ impl Track {
 			let Some(((mut pending, description), dts)) = self.clock.pop(lookahead, delay, settle) else {
 				break;
 			};
+			if !self.returns(&pending, dts) {
+				jitter.lose(&self.key, true);
+				continue;
+			}
 			if self.read == Read::Live {
 				pending.arrived = pending.arrived.max(self.latest);
 			}
-			self.push(name, pending, Some(dts.into()), description, jitter)?;
+			self.push(name, pending, Some(dts), description, jitter)?;
 		}
 		Ok(())
+	}
+
+	/// Flush what the clocks hold as the source stops or cuts, perhaps mid-group, to return later. The flush
+	/// settles the inferred clock's held frames before the rest of the group shows how far it
+	/// reorders, so each DTS it gives out is checked from here on ([`Returned`]).
+	fn depart(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>) -> Result<()> {
+		// Only video reads through the inferred clock.
+		if matches!(self.kind, Kind::Video(_)) && self.declared.is_none() && self.returned == Returned::Settled {
+			self.returned = Returned::Following;
+		}
+		self.release(name, jitter, true)
+	}
+
+	/// Whether a frame the inferred clock gave `dts` goes out, as [`Returned`] decides after a
+	/// return mid-group.
+	fn returns(&mut self, pending: &Pending, dts: i128) -> bool {
+		match self.returned {
+			Returned::Settled => true,
+			Returned::Following if dts <= i128::from(to_ticks(pending.frame.timestamp)) => true,
+			Returned::Following => {
+				self.base.1 += 1;
+				self.base.2 += 1;
+				self.returned = Returned::Cut;
+				false
+			}
+			Returned::Cut => false,
+		}
 	}
 
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
 	///
 	/// A DTS before the timeline's zero, a declared group's leading frames at its start, wraps
-	/// into the 33-bit wire field like any other, and is scheduled from zero: the clock's floor
-	/// keeps them to a tick apart there, below anything the T-STD resolves.
+	/// into the 33-bit wire field like any other, and is scheduled at its own time, no earlier
+	/// than the clock's floor ([`EARLIEST_DTS`]).
 	fn push(
 		&mut self,
 		name: &str,
@@ -927,24 +1035,32 @@ impl Track {
 		description: Option<Bytes>,
 		jitter: &mut jitter::Buffer<TrackKey, Queued>,
 	) -> Result<()> {
+		let frame = &pending.frame;
+		if matches!(self.kind, Kind::Video(_)) {
+			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
+			self.decode_floor = Floor::At(ticks + 1);
+		}
+		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
+		let decode = match dts {
+			Some(ticks) => {
+				let origin = (self.origin.as_nanos() * 90_000 / 1_000_000_000) as i128;
+				let ticks = u64::try_from(ticks + origin)
+					.map_err(|_| malformed!("MPEG-TS DTS before the earliest the schedule carries"))?;
+				Timestamp::from_scale(ticks, 90_000)?
+			}
+			None => on_schedule(frame.timestamp, self.origin)?,
+		};
+		// Two's complement, so the 33-bit mask wraps a DTS before zero as it would a later one.
+		let dts = dts.map(|ticks| ticks as u64);
+		let (key, pes) = self.release_key(decode, jitter, &pending)?;
 		let Pending {
 			frame,
 			restart,
 			arrived,
 			read,
+			delivered,
 			..
 		} = pending;
-		if matches!(self.kind, Kind::Video(_)) {
-			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
-			self.decode_floor = Floor::At((ticks + 1).max(0));
-		}
-		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
-		let decode = dts
-			.and_then(|ticks| Timestamp::from_scale(u64::try_from(ticks.max(0)).ok()?, 90_000).ok())
-			.unwrap_or(frame.timestamp);
-		// Two's complement, so the 33-bit mask wraps a DTS before zero as it would a later one.
-		let dts = dts.map(|ticks| ticks as u64);
-		let (key, pes) = self.release_key(decode, jitter.delay(), &frame)?;
 		let video = matches!(self.kind, Kind::Video(_));
 		let leading = match self.kind {
 			Kind::Video(stream_type) => {
@@ -995,6 +1111,7 @@ impl Track {
 			sync,
 			leading,
 			bytes: frame.payload.len() + self.key.name.len(),
+			delivered,
 			item: Queued {
 				frame,
 				decode,
@@ -1690,6 +1807,13 @@ where
 		std::mem::replace(&mut self.led_rate, rate) != rate
 	}
 
+	/// A time on the schedule's clock as a media timestamp: its origin back, the media's zero
+	/// for a time before it.
+	fn media(&self, clock: Timestamp) -> Timestamp {
+		// No smaller than the clock, so it stamps as the clock did.
+		stamp(nanos(clock).saturating_sub(self.schedule.origin().as_nanos())).unwrap_or(clock)
+	}
+
 	fn new(mut source: crate::Source, catalog: S, delay: Duration) -> Self {
 		source.isolate();
 		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
@@ -1702,7 +1826,8 @@ where
 			source,
 			catalog: Some(catalog),
 			cataloged: false,
-			feed: Feed::Live,
+			filters: Vec::new(),
+			feed: Feed::Live(None),
 			identity,
 			version: VersionNumber::default(),
 			pat_version: VersionNumber::default(),
@@ -1737,9 +1862,8 @@ where
 			mux_rate: None,
 			mux_rate_override: None,
 			led_rate: None,
-			rate_from: None,
+			handoff: RateHandoff::Settled,
 			held_catalog: None,
-			rate_until: None,
 			rate_wait: super::mux_rate::WAIT,
 			rate_timer: None,
 		}
@@ -1777,13 +1901,19 @@ where
 	/// upcoming splice can go out up to one PCR interval late. A video track that dropped a
 	/// frame resumes at its next keyframe. A source whose clock runs
 	/// further off ours than 13818-1 lets the PCR follow fails the export once it has used half
-	/// the delay, where a brief network stall only drops what it made late. Track subscriptions
-	/// use the delay as their max age, plus one PCR interval for sections with a nonzero delay.
-	/// A live export joins at the edge, and a replay reaches back the whole delay. The export
-	/// skips a stalled group once it falls its subscription's max age behind the
-	/// newest content (see [`Consumer`](crate::container::Consumer)), so a stall shorter than the
-	/// delay loses nothing, while a group whose tail never arrives makes the start of the next one
-	/// late.
+	/// the delay, where a brief network stall only drops what it made late. A feed more than
+	/// 0.1 % off real time, as an importer starved of CPU or a path narrower than the media
+	/// drained oldest first, is no clock: once it leaves the frames the delay behind, what it made
+	/// late drops and the clock re-acquires a delay behind them, as after a pause, once per
+	/// timeline, which a pause does not renew: the export fails if they fall that far behind
+	/// again once a new upstream group arrived, even after the rate settled between, or once a
+	/// track's frames have missed every deadline for ten minutes, as video whose group never
+	/// ends. Track subscriptions use the delay as their max age, plus one PCR interval for
+	/// sections with a nonzero delay. A live export joins at the edge, and a replay reaches back
+	/// the whole delay. The export skips a stalled group once it falls its
+	/// subscription's max age behind the newest content (see
+	/// [`Consumer`](crate::container::Consumer)), so a stall shorter than the delay loses nothing,
+	/// while a group whose tail never arrives makes the start of the next one late.
 	///
 	/// With a multiplex rate, a frame that cannot arrive by its decode time fails the export,
 	/// as does video whose HRD declares a buffer delay past the delay.
@@ -1805,8 +1935,18 @@ where
 		}
 	}
 
-	/// Pad the output with null packets to `mux_rate` bits per second, whatever the
-	/// catalog records, which is used as given. Without this the catalog's `mpegts.muxRate`
+	/// Subscribe only to elementary streams matching any of `filters`, plus all program SI.
+	///
+	/// An empty list keeps everything. Otherwise the first catalog of each program must
+	/// match at least one elementary stream. Later updates may remove all matches and
+	/// add new ones. The output is unpadded unless [`Self::with_mux_rate`] sets a rate.
+	pub fn with_tracks(mut self, filters: impl IntoIterator<Item = TrackFilter>) -> Self {
+		self.program.filters = filters.into_iter().collect();
+		self
+	}
+
+	/// Pad the output with null packets to `rate` bits per second, whatever the
+	/// catalog records. Without this or a track selection the catalog's `mpegts.muxRate`
 	/// decides, a packet a slot faster for the export's own clock and framing, and a catalog
 	/// without one leaves the output unpadded.
 	///
@@ -1847,8 +1987,9 @@ where
 	///
 	/// With a [delay](Self::new), each PCR slot is spread across its interval, seven
 	/// packets at a time. Write each [`Frame`]'s `payload` on arrival. Its timestamp is
-	/// its first packet's media time and `keyframe` marks the first run of a slot that
-	/// carries a video keyframe. Overdue runs retain their own timestamps. With no
+	/// its first packet's media time, zero for one before the media's zero (pace on
+	/// [`Self::clock`], which keeps counting through those), and `keyframe` marks the
+	/// first run of a slot that carries a video keyframe. Overdue runs retain their own timestamps. With no
 	/// delay or no adjacent slot, a slot goes out whole.
 	/// Returns `None` when the broadcast ends. `duration` is always `None`: the
 	/// muxer has no use for it.
@@ -1857,6 +1998,11 @@ where
 		let poll = self.poll_frame(waiter);
 		if poll.is_pending() {
 			self.caught_up = Some(kio::clock::now());
+		} else if matches!(poll, Poll::Ready(Ok(Some(_))))
+			&& let Feed::Live(Some(loss)) = &mut self.program.feed
+		{
+			// Playing buffered output does not spend the follow window.
+			loss.since = kio::clock::now();
 		}
 		poll
 	}
@@ -2034,7 +2180,7 @@ where
 					},
 				);
 				let ended = live && track.read != Read::Live;
-				if let Err(err) = filled.and_then(|lost| lost.map_or(Ok(()), |err| self.survive(&name, err))) {
+				if let Err(err) = filled.and_then(|lost| lost.map_or(Ok(()), |err| self.survive(&name, err, waiter))) {
 					self.leave(err)?;
 				}
 				if ended || matches!(self.program.feed, Feed::Retired(_)) {
@@ -2063,7 +2209,8 @@ where
 		// they go out: at their times on the clock, or at once without one. That's
 		// independent of the catalog: a retained track finishes while the broadcast stays
 		// live, and holding its tail until the catalog closed would strand it indefinitely.
-		let drained = !self.program.tracks.is_empty()
+		// A program that lost its last stream still owes its final PMT and clock slots.
+		let drained = (self.program.psi.is_some() || !self.program.tracks.is_empty())
 			&& self
 				.program
 				.tracks
@@ -2083,7 +2230,7 @@ where
 			}
 			// SI emission rides media frames, so a snapshot that arrived behind the
 			// last one gets one trailing flush before the stream ends.
-			if !matches!(self.program.feed, Feed::Live) && !self.program.si_flushed {
+			if !matches!(self.program.feed, Feed::Live(_)) && !self.program.si_flushed {
 				self.program.si_flushed = true;
 				if let Some(out) = self.write_si_tail()? {
 					return Poll::Ready(Ok(Some(out)));
@@ -2093,7 +2240,7 @@ where
 
 		let pending_ended = !self.jitter.is_committed()
 			&& self.pending.as_ref().is_some_and(|pending| {
-				let finished = !matches!(pending.feed, Feed::Live)
+				let finished = !matches!(pending.feed, Feed::Live(_))
 					&& (pending.tracks.is_empty() || pending.tracks.values().all(|track| track.read != Read::Live));
 				finished && self.jitter.pending_empty()
 			});
@@ -2107,12 +2254,12 @@ where
 
 		// End of stream once the catalog is closed too: nothing more can appear.
 		if self.pending.is_none()
-			&& !matches!(self.program.feed, Feed::Live)
+			&& !matches!(self.program.feed, Feed::Live(_))
 			&& (drained || self.program.tracks.is_empty())
 		{
 			return Poll::Ready(match &mut self.program.feed {
 				Feed::Retired(left) => left.take().map_or(Ok(None), Err),
-				Feed::Live | Feed::Ended => Ok(None),
+				Feed::Live(_) | Feed::Ended => Ok(None),
 			});
 		}
 
@@ -2141,7 +2288,7 @@ where
 					let start = self.output_at(index, tally.pace).unwrap_or(at);
 					let next = following
 						.filter(|&(next, pace)| next == index + 1 && pace == tally.pace)
-						.and_then(|(next, pace)| self.output_at(next, pace).zip(slot_stamp(next, pace).ok()));
+						.and_then(|(next, pace)| self.output_at(next, pace).zip(slot_clock(next, pace).ok()));
 					(start, next)
 				}
 				// A forced drain can lay a slot before it would have run on the clock.
@@ -2168,6 +2315,10 @@ where
 			}
 		}
 		self.program.last_output = Some(run.timestamp);
+		let run = Frame {
+			timestamp: self.program.media(run.timestamp),
+			..run
+		};
 		if spread.deadline().is_some() {
 			return Poll::Ready(Some(run));
 		}
@@ -2220,7 +2371,10 @@ where
 		}
 		self.number(&mut out);
 		Ok(Some(Frame {
-			timestamp: self.program.last_output.unwrap_or(Timestamp::ZERO),
+			timestamp: self
+				.program
+				.last_output
+				.map_or(Timestamp::ZERO, |clock| self.program.media(clock)),
 			decode: None,
 			duration: None,
 			payload: Bytes::from(out),
@@ -2259,13 +2413,23 @@ where
 			return Ok(true);
 		}
 		// 1. Drain catalog updates, discovering the track layout.
-		while matches!(self.program.feed, Feed::Live)
+		let loss = match &mut self.program.feed {
+			Feed::Live(loss) => loss.take(),
+			_ => None,
+		};
+		while matches!(self.program.feed, Feed::Live(_))
 			&& let Some(catalog) = self.program.catalog.as_mut()
 		{
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
+					if self.program.filters.is_empty() || self.program.cataloged {
+						self.program.held_catalog = Some(snapshot.value);
+					} else {
+						// Selection never waits for the source rate. Check the first snapshot
+						// before a queued revision can supersede it.
+						self.update_catalog(snapshot.value)?;
+					}
 					self.program.cataloged = true;
-					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
 					self.program.feed = Feed::Ended;
@@ -2279,6 +2443,26 @@ where
 				self.program.held_catalog = Some(snapshot);
 			} else {
 				self.update_catalog(snapshot)?;
+			}
+		}
+
+		// The source edit and the ladder it rebuilds can arrive in separate snapshots.
+		// An intermediate snapshot still naming the failed source settles nothing.
+		if let Some(mut loss) = loss
+			&& !self.program.tracks.values().any(|track| track.read == Read::Live)
+		{
+			loss.tracks.retain(|(name, _)| {
+				self.program
+					.tracks
+					.get(name)
+					.is_some_and(|track| track.cataloged && track.failed())
+			});
+			if !loss.tracks.is_empty() {
+				if matches!(self.program.feed, Feed::Live(_)) && waiter.poll_future(loss.timer.as_mut()).is_pending() {
+					self.program.feed = Feed::Live(Some(loss));
+				} else if let Some((_, err)) = loss.tracks.pop() {
+					return Err(err);
+				}
 			}
 		}
 
@@ -2297,6 +2481,14 @@ where
 		}
 
 		self.expect_tracks();
+
+		if let RateHandoff::WaitingForSpare { next_epoch, .. } = self.program.handoff
+			&& self
+				.program_engine()
+				.is_some_and(|engine| engine.margin_epoch() >= next_epoch)
+		{
+			self.advance_audio_lead(false)?;
+		}
 
 		// 2. Read each source within its jitter window, or before the program tables
 		// are built, hold one per track.
@@ -2367,9 +2559,10 @@ where
 		let program = &mut self.program;
 		// A catalog that ended gains no rate.
 		if program.mux_rate_override.is_some()
+			|| !program.filters.is_empty()
 			|| program.psi.is_some()
 			|| !program.tracks.is_empty()
-			|| !matches!(program.feed, Feed::Live)
+			|| !matches!(program.feed, Feed::Live(_))
 		{
 			return false;
 		}
@@ -2382,16 +2575,9 @@ where
 			program.rate_timer = None;
 			return false;
 		}
-		let until = *program
-			.rate_until
-			.get_or_insert_with(|| kio::clock::now().saturating_add(program.rate_wait));
-		if kio::clock::now() >= until {
-			program.rate_timer = None;
-			return false;
-		}
 		let timer = program
 			.rate_timer
-			.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(until)));
+			.get_or_insert_with(|| Box::pin(kio::clock::sleep(program.rate_wait)));
 		// An elapsed deadline is ready on this first poll, so a wait never ends without a waker.
 		if waiter.poll_future(timer.as_mut()).is_ready() {
 			program.rate_timer = None;
@@ -2451,7 +2637,7 @@ where
 		for (name, track) in &mut self.program.tracks {
 			if track.read == Read::Live {
 				if !self.jitter.is_committed() {
-					track.release(name, &mut self.jitter, true)?;
+					track.depart(name, &mut self.jitter)?;
 				}
 				track.source.stop();
 				track.read = Read::Ended;
@@ -2481,6 +2667,8 @@ where
 		(next.version, next.pat_version) = out.unwrap_or((self.program.version, self.program.pat_version));
 		next.epoch = self.program.epoch;
 		next.emitted_epoch = self.program.emitted_epoch;
+		// The clock of the last frame returned, until the adopted program returns its own.
+		next.last_output = self.program.last_output;
 		if out.is_some() {
 			next.version.increment();
 			next.pat_version.increment();
@@ -2544,21 +2732,39 @@ where
 				lost.push((name.clone(), err));
 			}
 		}
-		lost.into_iter().try_for_each(|(name, err)| self.survive(&name, err))
+		lost.into_iter()
+			.try_for_each(|(name, err)| self.survive(&name, err, waiter))
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Track::fill`] ended.
 	///
 	/// While another track still reads, only that rendition ends: a publisher that loses a
 	/// source, such as a microphone, may list a replacement, which joins like any new rendition.
-	/// With nothing left reading, the failure is the program's, as before.
-	fn survive(&mut self, name: &str, err: crate::Error) -> crate::Result<()> {
-		if !self.program.tracks.values().any(|track| track.read == Read::Live) {
-			return Err(err);
-		}
+	/// The last reader can end before the catalog withdrawing it arrives on its own stream.
+	fn survive(&mut self, name: &str, err: crate::Error, waiter: &kio::Waiter) -> crate::Result<()> {
 		self.program.expected.retain(|key| key.name != name);
 		self.program.expected_changed = true;
 		self.expect_tracks();
+		if !self.program.tracks[name].cataloged {
+			return Ok(());
+		}
+		if !self.program.tracks.values().any(|track| track.read == Read::Live) {
+			let Feed::Live(loss) = &mut self.program.feed else {
+				return Err(err);
+			};
+			// A static catalog may never publish again. Give the update the playout
+			// budget, with one output slot for an unpaced export.
+			let pending = loss.get_or_insert_with(|| Loss {
+				tracks: Vec::new(),
+				since: kio::clock::now(),
+				timer: Box::pin(kio::clock::sleep(self.program.delay.max(PCR_INTERVAL))),
+			});
+			if waiter.poll_future(pending.timer.as_mut()).is_ready() {
+				return Err(err);
+			}
+			pending.tracks.push((name.to_owned(), err));
+			return Ok(());
+		}
 		tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
 		Ok(())
 	}
@@ -2581,19 +2787,30 @@ where
 	}
 
 	fn update_catalog(&mut self, mut catalog: Catalog<S::Ext>) -> Result<()> {
-		// The MPEG-TS section lives in the extension. The trait only exposes
-		// `mpegts_mut`, and this snapshot is owned, so clone it out (`()` yields the
-		// empty default: no verbatim streams, no preserved PIDs/descriptors).
-		let mpegts = catalog.ext.mpegts_mut().cloned().unwrap_or_default();
+		let mut mpegts = catalog.ext.mpegts_mut().map(std::mem::take).unwrap_or_default();
+		mpegts.validate_catalog(&catalog, self.program.source.path())?;
+		self.program.source.retain_selectable(&mut catalog);
+		let excluded = if self.program.filters.is_empty() {
+			HashSet::new()
+		} else {
+			let excluded = select::retain(&self.program.filters, &mut catalog, &mut mpegts);
+			let matched = !catalog.video.renditions.is_empty()
+				|| !catalog.audio.renditions.is_empty()
+				|| !mpegts.tracks.is_empty();
+			ensure_supported!(
+				matched || self.program.cataloged || self.program.psi.is_some(),
+				"TS track selection matched no elementary stream in the first catalog"
+			);
+			// The source rate describes the entire multiplex.
+			mpegts.mux_rate = None;
+			excluded
+		};
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
 		ensure_supported!(
 			self.program.mux_rate_override.is_some() || catalog_rate <= MAX_MUX_RATE - schedule::PACKET,
 			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
 			MAX_MUX_RATE - schedule::PACKET
 		);
-		reject_ambiguous_tracks(&catalog, &mpegts)?;
-		self.program.source.retain_selectable(&mut catalog);
-
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
 		let mux_rate = match self.program.mux_rate_override {
@@ -2607,16 +2824,8 @@ where
 					false => rate,
 				}),
 		};
-		// A revision is one boundary: the rate rides the next tables out.
-		let previous = self.program.mux_rate;
-		if mux_rate != previous {
-			self.program.mux_rate = mux_rate;
-			self.program.revised = true;
-		}
-		// Unpadded output sends audio no further ahead than any rate does, so it waits for no frames.
-		if mux_rate.is_none() {
-			self.program.rate_from = None;
-		}
+		let rate_changed = self.program.mux_rate != mux_rate;
+		self.program.mux_rate = mux_rate;
 		if self.program.psi.is_none() {
 			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
@@ -2635,10 +2844,7 @@ where
 			kept
 		});
 		for pid in mpegts.si.keys() {
-			ensure!(
-				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
-				"mpegts.si PID {pid} collides with PAT, PMT, or null"
-			);
+			ensure!(*pid != self.pmt_pid(), "mpegts.si PID {pid} collides with the PMT");
 		}
 		for (pid, tables) in mpegts.si.iter() {
 			for (table_id, entry) in tables.iter() {
@@ -2708,11 +2914,11 @@ where
 			}
 		}
 
-		if self.program.psi.is_some() {
-			self.resubscribe(&catalog, &mpegts)?;
-		}
+		// A returning rendition may have moved. Check its announced configuration
+		// before resubscribing could replace the old target and hide that move.
 		self.rebind(&catalog)?;
 		if self.program.psi.is_some() {
+			self.resubscribe(&catalog, &mpegts)?;
 			// A listed track keeps its PID, kind and descriptors, which its packets went out
 			// under, even when the catalog moves it to another track: a stream the source
 			// revises comes under a new name. The timing is not fixed: a `jitter` or
@@ -2722,19 +2928,24 @@ where
 					track.timing.configure(config, name)?;
 				}
 			}
-			// A track that leaves the catalog is read to its own end. A publisher retires a
-			// rendition as its track finishes or drops, and the catalog update races that end
-			// on another stream, so the leaving cannot say which it was. The track's end does:
-			// a finish ends it cleanly, and a drop is the error the export reports. One the PMT
-			// does not list yet is read no further, so a publisher that never ends what it
-			// withdraws leaves nothing behind but what it already sent, which still goes out. A
-			// name that returns before that is gone is the same stream, so it is read on.
+			// A listed track drains to its own end. Once withdrawn, either a finish or a
+			// drop ends it cleanly. One the PMT does not list yet is read no further,
+			// so only its buffered media goes out. A name that returns before that is
+			// gone is the same stream, so it is read on.
 			for (name, track) in self.program.tracks.iter_mut() {
 				track.cataloged = active.contains_key(name);
 				match track.read {
+					// A language or PID can stop matching while its source keeps publishing.
+					// Drop demand now and let only already buffered frames drain.
+					// Either may be selected or listed again and read on mid-group ([`Track::depart`]).
+					Read::Live | Read::Stale | Read::Withdrawn if !track.cataloged && excluded.contains(name) => {
+						track.depart(name, &mut self.jitter)?;
+						track.source.stop();
+						track.read = Read::Unselected;
+					}
 					Read::Withdrawn if track.cataloged => track.read = Read::Live,
 					Read::Live if !track.cataloged && !track.listed => {
-						track.release(name, &mut self.jitter, true)?;
+						track.depart(name, &mut self.jitter)?;
 						track.read = Read::Withdrawn;
 					}
 					_ => {}
@@ -2839,7 +3050,7 @@ where
 					match ExportSource::for_video(&self.program.source, name, config, subscribed(self.program.delay))?
 						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
 					{
-						Some(source) => Track::new(source, kind.clone()),
+						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
 					}
 				}
@@ -2862,16 +3073,21 @@ where
 					match ExportSource::for_audio(&self.program.source, name, config, subscribed(self.program.delay))?
 						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
 					{
-						Some(source) => Track::new(source, kind.clone()),
+						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
 					}
 				}
 			};
 			let descriptors = track_descriptors(&mpegts, name);
-			track.buffer = Some(match kind {
+			let mut buffer = match kind {
 				Kind::Ac3 | Kind::Eac3 if dvb_dolby(&descriptors) => DVB_DOLBY_BUFFER,
 				_ => audio_buffer(config, &kind),
-			});
+			};
+			// Refresh the receiver model without forgetting how far ahead we keyed the track.
+			if let Some(previous) = track.buffer {
+				buffer.reach = previous.reach;
+			}
+			track.buffer = Some(buffer);
 			track.kind = kind;
 			self.refresh(name, track, pid, descriptors);
 		}
@@ -2897,117 +3113,14 @@ where
 						self.program.replay,
 					),
 					kind.clone(),
+					self.program.schedule.origin(),
 				),
 			};
 			track.buffer = verbatim_buffer(&kind, &entry.descriptors);
 			track.kind = kind;
 			self.refresh(name, track, pid, entry.descriptors.clone());
 		}
-		// Every audio track follows the rate, a listed one too. Once the clock is anchored, a frame
-		// keyed further ahead has that much less of the delay to arrive in, so the send-ahead grows
-		// by no more than the frames have had to spare over the last second (or since the anchor,
-		// in the first), less a slot. Until then it grows freely, as before the tables: what it
-		// takes comes out of the delay, and no send-ahead reaches past half of it.
-		//
-		// Frames already keyed for less send-ahead would reach the new rate with too little of
-		// it, so a rate that sends audio further ahead waits twice that send-ahead past the
-		// newest frame keyed: the frames keyed after it catch up to the new send-ahead within it
-		// ([`Track::release_key`]), and the frames keyed before it are due by the time the first
-		// of those goes out.
-		let window = schedule::slot(self.program.delay.as_nanos());
-		// A replacement acquires its own clock beside the one playing, so it reads its own engine.
-		let engine = match self.program.id == self.active_program {
-			true => Some(&*self.jitter),
-			false => self.jitter.replacement_engine(),
-		};
-		let engine = engine.filter(|_| self.program.psi.is_some());
-		// The least spare that lasted over a whole second and since below a slot: the delay is
-		// shorter than the source sends its audio ahead, not a moment's late arrival in either.
-		let slot = PCR_INTERVAL.as_secs_f64();
-		let lasting = engine.and_then(|engine| engine.lasting_margin());
-		let short = lasting.filter(|&margin| margin < slot);
-		// A moment's late arrival that left too little to spare, but did not last, holds the
-		// send-ahead back no more than it refuses the rate: the frames around it had what lasted.
-		let seen = engine.and_then(|engine| engine.spare_seen()).map(|seen| match lasting {
-			Some(lasting) if seen < slot && lasting >= slot => lasting,
-			_ => seen,
-		});
-		let spare = match seen {
-			None => self.program.delay,
-			Some(seen) => {
-				Duration::try_from_secs_f64(seen).map_or(Duration::ZERO, |seen| seen.saturating_sub(PCR_INTERVAL))
-			}
-		};
-		let mut grown = Duration::ZERO;
-		for (name, track) in self.program.tracks.iter_mut() {
-			// A new track packs for the rate the tables lead, as the others do.
-			track.padded = self.program.led_rate.is_some();
-			if let Some(buffer) = track
-				.buffer
-				.as_mut()
-				.filter(|_| track.kind.class() == super::stats::Class::Audio)
-			{
-				// Only a new rate or a new track moves it, so the margin is spent once.
-				let fresh = buffer.reach == audio_reach(buffer, None, self.program.delay);
-				if self.program.mux_rate == previous && !fresh {
-					continue;
-				}
-				let before = audio_reach(buffer, previous, self.program.delay).min(buffer.reach);
-				let reach = audio_reach(buffer, self.program.mux_rate, self.program.delay);
-				let before = Buffer {
-					reach: before,
-					..*buffer
-				};
-				// A rate that needs the audio further ahead than such a delay lets it go would miss its
-				// deadlines.
-				let wanted = Buffer { reach, ..*buffer };
-				if let Some(margin) = short.filter(|_| self.program.mux_rate != previous)
-					&& schedule::ahead(Some(&wanted), window) > schedule::ahead(Some(&before), window)
-				{
-					bail_unsupported!(
-						"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames had {:.0} ms to spare over the last second, less than the {:?} slot sending it ahead for the rate takes; raise the delay",
-						self.program.mux_rate.unwrap_or_default(),
-						self.program.delay,
-						margin * 1e3,
-						PCR_INTERVAL,
-					);
-				}
-				buffer.reach = reach.min(before.reach + spare);
-				if schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&before), window) {
-					grown = grown.max(buffer.reach);
-				}
-			}
-		}
-		if !grown.is_zero() && self.program.psi.is_some() {
-			let newest = self
-				.program
-				.tracks
-				.values()
-				.filter_map(|track| track.released)
-				.map(|(decode, ..)| nanos(decode))
-				.max();
-			self.program.rate_from = newest.map(|decode| decode + 2 * grown.as_nanos() + PCR_INTERVAL.as_nanos());
-		} else if self.program.mux_rate != previous {
-			// A rate that sends audio no further ahead than the one the tables carry waits for no
-			// frames, so one replacing a slower rate still waiting takes over at once.
-			let (led, delay) = (self.program.led_rate, self.program.delay);
-			let waits = self
-				.program
-				.tracks
-				.values()
-				.filter(|track| track.kind.class() == super::stats::Class::Audio)
-				.filter_map(|track| track.buffer.as_ref())
-				.any(|buffer| {
-					let carried = Buffer {
-						reach: audio_reach(buffer, led, delay).min(buffer.reach),
-						..*buffer
-					};
-					schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&carried), window)
-				});
-			if !waits {
-				self.program.rate_from = None;
-			}
-		}
+		self.advance_audio_lead(rate_changed)?;
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
 		// from each continuous one: audio, video, and the passthrough streams the schedule
@@ -3021,6 +3134,116 @@ where
 			.filter(|(_, track)| track.kind.class() != super::stats::Class::Data || track.buffer.is_some());
 		self.program.expected = continuous.map(|(_, track)| track.key.clone()).collect();
 		self.program.expected_changed = true;
+		Ok(())
+	}
+
+	/// A replacement acquires its own clock beside the one playing.
+	fn program_engine(&self) -> Option<&jitter::Engine<TrackKey, Queued>> {
+		if self.program.id == self.active_program {
+			Some(&self.jitter)
+		} else {
+			self.jitter.replacement_engine()
+		}
+	}
+
+	fn advance_audio_lead(&mut self, rate_changed: bool) -> Result<()> {
+		let engine = self.program_engine().filter(|_| self.program.psi.is_some());
+		let epoch = engine.map_or(0, |engine| engine.margin_epoch());
+		let short = engine
+			.and_then(|engine| engine.lasting_margin())
+			.filter(|&margin| margin < 0.0);
+		let spare = engine.and_then(|engine| engine.spare_seen()).map(|seen| {
+			Duration::try_from_secs_f64(seen)
+				.unwrap_or_default()
+				.saturating_sub(PCR_INTERVAL)
+		});
+		let program = &mut self.program;
+		let window = schedule::slot(program.delay.as_nanos());
+		let (retry, stalled_windows) = match program.handoff {
+			RateHandoff::WaitingForSpare {
+				next_epoch,
+				stalled_windows,
+			} => (epoch >= next_epoch, stalled_windows),
+			_ => (false, 0),
+		};
+		let mut newest = None;
+		let mut waiting = false;
+		let mut without_lead = false;
+		let mut grew = false;
+		for (name, track) in &mut program.tracks {
+			track.padded = program.led_rate.is_some();
+			let Some(buffer) = track
+				.buffer
+				.as_mut()
+				.filter(|_| track.kind.class() == super::stats::Class::Audio)
+			else {
+				continue;
+			};
+			let wanted = audio_reach(buffer, program.mux_rate, program.delay);
+			let Some((decode, ..)) = track.released else {
+				buffer.reach = wanted;
+				continue;
+			};
+			if !rate_changed && !retry {
+				continue;
+			}
+			let slots = |reach| schedule::ahead(Some(&Buffer { reach, ..*buffer }), window);
+			let carried = slots(audio_reach(buffer, program.led_rate, program.delay).min(buffer.reach));
+			let target = slots(wanted);
+			if target <= carried {
+				buffer.reach = wanted;
+				continue;
+			}
+			if let Some(margin) = short.filter(|_| rate_changed) {
+				bail_unsupported!(
+					"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames missed their deadlines by {:.0} ms over the last second; raise the delay",
+					program.mux_rate.unwrap_or_default(),
+					program.delay,
+					-margin * 1e3,
+				);
+			}
+			let before = slots(buffer.reach);
+			let reach = match (spare, program.handoff) {
+				(Some(_), RateHandoff::WaitingForSpare { .. }) if !retry => buffer.reach.min(wanted),
+				(Some(spare), _) => wanted.min(buffer.reach.saturating_add(spare)),
+				_ => wanted,
+			};
+			let after = slots(reach);
+			grew |= after > before;
+			waiting |= after < target;
+			without_lead |= after == carried;
+			buffer.reach = reach;
+			newest = newest.max(Some(nanos(decode)));
+		}
+		if !rate_changed && !retry {
+			return Ok(());
+		}
+		// A window already underway includes old keys. Only the following whole
+		// window measures the spare left after moving the keys.
+		let stalled_windows = if grew {
+			0
+		} else {
+			stalled_windows.saturating_add(u8::from(retry))
+		};
+		// Two windows without progress can straddle a stall. Settle for partial
+		// lead only if every affected track has gained a usable slot.
+		program.handoff = if waiting && (without_lead || stalled_windows < 2) {
+			let next_epoch = match program.handoff {
+				RateHandoff::WaitingForSpare { next_epoch, .. } if !retry => next_epoch,
+				_ => epoch + if grew { 2 } else { 1 },
+			};
+			RateHandoff::WaitingForSpare {
+				next_epoch,
+				stalled_windows,
+			}
+		} else if let Some(decode) = newest {
+			RateHandoff::Draining {
+				from: schedule::slot(decode) + 1,
+			}
+		} else {
+			program.revised |= program.led_rate != program.mux_rate;
+			RateHandoff::Settled
+		};
 		Ok(())
 	}
 
@@ -3045,7 +3268,7 @@ where
 		let delay = self.program.delay;
 		let replay = self.program.replay;
 		for (name, track) in self.program.tracks.iter_mut() {
-			if track.read != Read::Stale {
+			if !matches!(track.read, Read::Stale | Read::Unselected) {
 				continue;
 			}
 			let mut resume = track.source.resume();
@@ -3151,6 +3374,12 @@ where
 	#[cfg(test)]
 	pub(super) fn dropped(&self) -> u64 {
 		self.jitter.dropped()
+	}
+
+	/// Whether the release clock heard of an upstream gap.
+	#[cfg(test)]
+	pub(super) fn gapped(&self) -> bool {
+		self.jitter.gapped()
 	}
 
 	/// Snapshot the access units each elementary stream has written, how long each has been
@@ -3270,6 +3499,14 @@ where
 		self.jitter.next_deadline().into_iter().chain(slot).min()
 	}
 
+	/// The program clock at the most recently returned output frame's first packet, for pacing
+	/// output: the frame's timestamp, but on a timeline running ahead of the media's, so it keeps
+	/// counting through the packets that go out before the media's zero, where the timestamp
+	/// stays at zero. Only differences within one [`discontinuity`](Self::discontinuity) count.
+	pub fn clock(&self) -> Option<Timestamp> {
+		self.program.last_output
+	}
+
 	/// The discontinuity counter of the most recently returned output frame.
 	/// Compare across reads and re-anchor pacing when it changes. Renditions have
 	/// independent source counters; this counter describes the emitted program.
@@ -3306,12 +3543,20 @@ where
 		Ok(self)
 	}
 
+	/// Time already spent awaiting a catalog withdrawal counts toward the follow.
+	pub(super) fn lost_at(&self) -> Option<kio::clock::Instant> {
+		match &self.program.feed {
+			Feed::Live(Some(loss)) => Some(loss.since),
+			_ => None,
+		}
+	}
+
 	/// Why the publisher of the program playing left, while what it buffered still goes out
 	/// before the export reports it ([`Self::leave`]).
 	pub(super) fn departed(&self) -> Option<&crate::Error> {
 		match &self.program.feed {
 			Feed::Retired(left) if self.pending.is_none() => left.as_ref(),
-			Feed::Live | Feed::Ended | Feed::Retired(_) => None,
+			Feed::Live(_) | Feed::Ended | Feed::Retired(_) => None,
 		}
 	}
 
@@ -3422,6 +3667,7 @@ where
 		next.id = self.next_program;
 		self.next_program += 1;
 		next.replay = self.program.replay;
+		next.filters = self.program.filters.clone();
 		next.mux_rate_override = self.program.mux_rate_override;
 		next.rate_wait = self.program.rate_wait;
 		next
@@ -3430,13 +3676,13 @@ where
 	fn resume(&mut self, catalog: S) -> Result<(), crate::Error> {
 		self.program.catalog = Some(catalog);
 		self.program.cataloged = false;
-		self.program.feed = Feed::Live;
+		self.program.feed = Feed::Live(None);
 		self.program.si_flushed = false;
 		for si in self.program.si.values_mut() {
 			si.track.clear();
 		}
 		for (name, track) in &mut self.program.tracks {
-			track.release(name, &mut self.jitter, true)?;
+			track.depart(name, &mut self.jitter)?;
 			track.read = Read::Stale;
 		}
 		Ok(())
@@ -3524,6 +3770,7 @@ where
 			}
 		}
 		self.program.schedule.clear();
+		self.program.handoff = RateHandoff::Settled;
 		// A break flag queued on a PID that has not gone out yet was just dropped with it.
 		if let Some(flagged) = &mut self.program.flagged {
 			flagged.clear();
@@ -3606,19 +3853,14 @@ where
 	}
 
 	/// PID the PMT rides on: the source's original (preserved in the service record),
-	/// or the synthesized [`PMT_PID`] for a media-only source or an invalid (zero) value.
+	/// or the synthesized [`PMT_PID`] for a media-only source.
 	/// Once the tables are built they move only behind a PAT naming the new PID
 	/// ([`Self::move_pmt`]).
 	fn pmt_pid(&self) -> u16 {
 		if let Some(psi) = &self.program.psi {
 			return psi.pmt_pid;
 		}
-		self.program
-			.program
-			.as_ref()
-			.map(|s| s.pmt_pid)
-			.filter(|&pid| pid != 0)
-			.unwrap_or(PMT_PID)
+		self.program.program.as_ref().map(|s| s.pmt_pid).unwrap_or(PMT_PID)
 	}
 
 	/// The PIDs no stream takes for the PMT's sake: the one it rides, the one it is moving to,
@@ -3639,7 +3881,7 @@ where
 	/// that gives the PID to a stream while the move waits. A catalog that records no PID keeps
 	/// the PMT where it is.
 	fn move_pmt(&mut self, mpegts: &catalog::Mpegts) -> Result<()> {
-		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid).filter(|&pid| pid != 0) else {
+		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid) else {
 			// The catalog no longer asks for a move, so drop one that is still waiting.
 			if let Some(psi) = self.program.psi.as_mut() {
 				psi.moving = None;
@@ -3654,7 +3896,6 @@ where
 			return Ok(());
 		}
 		let psi = &*psi;
-		ensure_supported!(pid < 0x1fff, "TS export cannot move the PMT to PID {pid:#06x}");
 		let taken = psi.own_clock() == Some(pid)
 			|| mpegts.si.contains_key(&pid)
 			|| self
@@ -3851,7 +4092,8 @@ where
 			return Ok(());
 		};
 		let current = psi.pcr_pid().context("PMT without a clock")?;
-		let kept = psi.own_clock() == Some(current)
+		let kept = (psi.own_clock() == Some(current)
+			&& (self.program.filters.is_empty() || !psi.pmt.streams.is_empty()))
 			|| self
 				.program
 				.tracks
@@ -3864,9 +4106,15 @@ where
 		let pmt = self.program_map(pcr_pid)?;
 		let psi = self.program.psi.as_mut().expect("checked above");
 		if pmt != psi.pmt {
+			let empty = !self.program.filters.is_empty() && pmt.streams.is_empty() && !psi.pmt.streams.is_empty();
 			psi.pmt = pmt;
 			self.program.revised = true;
 			self.restate()?;
+			// No next elementary stream can lead this revision. Send it at the next
+			// clock slot, behind any copy already in flight.
+			if empty {
+				self.program.schedule.clock_only()?;
+			}
 		}
 		Ok(())
 	}
@@ -3915,7 +4163,7 @@ where
 			.filter(|(_, track)| {
 				// A track the same identity's return has yet to resubscribe stays, silent on its PID.
 				(!track.cataloged || (track.listed && track.failed()))
-					&& matches!(track.read, Read::Ended | Read::Withdrawn)
+					&& matches!(track.read, Read::Ended | Read::Withdrawn | Read::Unselected)
 					&& track.pack.is_none()
 					&& track.parked.is_empty()
 					&& !self.jitter.holds(&track.key)
@@ -3985,7 +4233,7 @@ where
 
 	/// The buffers the schedule holds `track`'s PID to: audio reaches as far ahead as the rate the
 	/// tables last carried lets it, which is what the schedule pads to, while the frames are keyed
-	/// for a rate still waiting on them ([`Program::rate_from`]).
+	/// for a rate still waiting on them ([`Program::handoff`]).
 	fn scheduled(&self, track: &Track) -> Option<Buffer> {
 		let mut buffer = track.buffer()?;
 		if track.kind.class() == super::stats::Class::Audio {
@@ -3994,16 +4242,18 @@ where
 		Some(buffer)
 	}
 
-	/// Hand the program tables to the schedule ahead of the next unit, decoding at `decode`, if
-	/// they are due.
-	fn lead_tables(&mut self, decode: Timestamp) -> Result<()> {
+	/// Hand the program tables to the schedule ahead of the next unit if they are due.
+	fn lead_tables(&mut self, by: u128, buffer: Option<Buffer>) -> Result<()> {
 		if !std::mem::take(&mut self.program.psi_due) {
 			return Ok(());
 		}
-		let rate = match self.program.rate_from {
-			Some(from) if nanos(decode) < from => self.program.led_rate,
+		let rate = match self.program.handoff {
+			RateHandoff::WaitingForSpare { .. } => self.program.led_rate,
+			RateHandoff::Draining { from } if self.program.schedule.tables_slot(by, buffer.as_ref()) < from => {
+				self.program.led_rate
+			}
 			_ => {
-				self.program.rate_from = None;
+				self.program.handoff = RateHandoff::Settled;
 				self.program.mux_rate
 			}
 		};
@@ -4095,12 +4345,16 @@ where
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
 		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
-		// The revision that brought a rate waiting for the frames keyed before it went out with
-		// the rate before, so the first frame past them leads the tables again as a revision,
-		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
-		// already due takes it instead of the frames after leading again.
-		if !self.program.psi_due && self.program.rate_from.is_some_and(|from| nanos(decode) >= from) {
-			self.program.revised = true;
+		// A keyframe may lead its tables well before its decode time.
+		if !self.program.psi_due
+			&& let RateHandoff::Draining { from } = self.program.handoff
+		{
+			let by = if kind.placed() {
+				scheduled_nanos(frame.timestamp, self.program.schedule.origin())
+			} else {
+				nanos(decode).saturating_sub(track.drain().as_nanos())
+			};
+			self.program.revised |= self.program.schedule.tables_slot(by, track.buffer().as_ref()) >= from;
 		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
 		if psi {
@@ -4224,7 +4478,8 @@ where
 			_ => unreachable!("a placed track"),
 		};
 		let pid = track.pid;
-		let place = nanos(frame.timestamp);
+		let origin = self.program.schedule.origin();
+		let place = scheduled_nanos(frame.timestamp, origin);
 		if track.kind.class() == super::stats::Class::Video
 			&& let Some(pts) = pes.as_ref().and_then(|pes| pes.pts)
 		{
@@ -4237,7 +4492,7 @@ where
 		let decode = pes
 			.as_ref()
 			.and_then(|pes| pes.dts.or(pes.pts))
-			.map(|ticks| unwrap_pts(ticks, frame.timestamp) * 1_000_000_000 / 90_000);
+			.map(|ticks| unwrap_pts(ticks, frame.timestamp) * 1_000_000_000 / 90_000 + origin.as_nanos());
 		let dolby = Dolby::described(&track.descriptors)
 			.filter(|_| matches!(track.kind, Kind::PesPacket { stream_type: 0x06 }));
 		let frames = match (&pes, decode, dolby) {
@@ -4263,7 +4518,7 @@ where
 		if let Some(buffer) = buffer {
 			self.program.schedule.set_buffer(pid, buffer);
 		}
-		self.lead_tables(frame.timestamp)?;
+		self.lead_tables(place, buffer)?;
 		self.program.schedule.push_placed(
 			pid,
 			(place, decode.unwrap_or(place)),
@@ -4414,7 +4669,7 @@ where
 			);
 		}
 		let by = nanos(decode).saturating_sub(track.drain().as_nanos());
-		self.lead_tables(decode)?;
+		self.lead_tables(by, track.buffer())?;
 		let track = self.program.tracks.get(name).context("missing track")?;
 		if let Some(buffer) = self.scheduled(track) {
 			self.program.schedule.set_buffer(pid, buffer);
@@ -4491,9 +4746,13 @@ where
 	}
 
 	fn clock_running(&self) -> bool {
-		!self.program.delay.is_zero()
-			&& !self.program.schedule.ended()
-			&& self.program.tracks.values().any(|track| track.read == Read::Live)
+		if self.program.delay.is_zero() {
+			return false;
+		}
+		if self.program.tracks.is_empty() {
+			return !self.program.filters.is_empty() && matches!(self.program.feed, Feed::Live(_));
+		}
+		!self.program.schedule.ended() && self.program.tracks.values().any(|track| track.read == Read::Live)
 	}
 
 	/// Whether a track holds frames packed for a PES still to go out.
@@ -4630,7 +4889,10 @@ where
 			let Some(mut slot) = self.program.schedule.advance(known, continuous)? else {
 				break;
 			};
-			let clock = pcr_packet(slot.clock.context("a slot without a clock PID")?, slot.pcr)?;
+			let clock = pcr_packet(
+				slot.clock.context("a slot without a clock PID")?,
+				self.program.schedule.on_wire(slot.pcr),
+			)?;
 			let pmt_pid = self.pmt_pid();
 			let (mut payload, charges) = slot.layout(&clock, pmt_pid, &NULL_PACKET);
 			// The slot opens with its PCR, in the clock packet or the clock PID's packet that
@@ -4641,7 +4903,7 @@ where
 			}
 			self.number(&mut payload);
 			let frame = Frame {
-				timestamp: slot_stamp(slot.index, slot.pace)?,
+				timestamp: slot_clock(slot.index, slot.pace)?,
 				decode: None,
 				duration: None,
 				payload: Bytes::from(payload),
@@ -5123,8 +5385,8 @@ fn slot(timestamp: Timestamp, interval: Duration) -> u128 {
 	nanos(timestamp) / interval.as_nanos()
 }
 
-/// A repetition slot's boundary as a media timestamp.
-fn slot_stamp(index: u128, pace: Option<Pace>) -> Result<Timestamp> {
+/// A grid slot's boundary on the schedule's timeline, as [`Export::clock`] reports it.
+fn slot_clock(index: u128, pace: Option<Pace>) -> Result<Timestamp> {
 	stamp(pace.map_or_else(|| index * PCR_INTERVAL.as_nanos(), |pace| pace.opens(index)))
 }
 
@@ -5184,6 +5446,19 @@ const TICKS: moq_net::Timescale = match moq_net::Timescale::new(90_000) {
 	Err(_) => unreachable!(),
 };
 
+/// A media timestamp on a schedule's timeline, `origin` past the media's ([`Schedule::origin`]),
+/// so a DTS before the media's zero is laid at an unsigned time. In the timestamp's own scale, so
+/// it orders against another as the media timestamps did.
+fn on_schedule(timestamp: Timestamp, origin: Duration) -> Result<Timestamp> {
+	let scale = timestamp.scale().ok_or(moq_net::TimeOverflow)?;
+	Ok(timestamp.checked_add(Timestamp::try_from(origin)?.convert(scale)?)?)
+}
+
+/// A media timestamp in nanoseconds on a schedule's timeline ([`on_schedule`]).
+fn scheduled_nanos(timestamp: Timestamp, origin: Duration) -> u128 {
+	nanos(timestamp) + origin.as_nanos()
+}
+
 /// A media timestamp in nanoseconds.
 ///
 /// Every timestamp the exporter holds has a scale: a track refuses an unscaled frame as it reads
@@ -5223,7 +5498,14 @@ pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 /// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
 /// group rather than reach back the delay.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
-	source.skipping_at(crate::container::Delay::default().with_min(None).with_max(delay))
+	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first, a path
+	// narrower than the media feeds the release clock ever later frames; the clock now survives
+	// that at the cost of the pictures the relay expires, and whether oldest first then loses
+	// less is #12300.
+	source.delivery(
+		crate::container::Delay::default().with_min(None).with_max(delay),
+		moq_net::track::Order::Descending,
+	)
 }
 
 /// Give infrequent sections one more transport slot to arrive, without moving the join back.
@@ -5796,23 +6078,6 @@ fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
 	out
 }
 
-/// Refuse an `mpegts.tracks` entry that names both carriages, or carries a track the
-/// catalog also describes as a media rendition: either leaves two ways to write one PID.
-fn reject_ambiguous_tracks<E: catalog::Catalog>(catalog: &Catalog<E>, mpegts: &catalog::Mpegts) -> Result<()> {
-	for (name, track) in &mpegts.tracks {
-		ensure!(
-			track.verbatim.is_none() || track.pes_packet.is_none(),
-			"mpegts track '{name}' names both verbatim and pesPacket carriage"
-		);
-		ensure!(
-			(track.verbatim.is_none() && track.pes_packet.is_none())
-				|| !(catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)),
-			"mpegts track '{name}' is carried undecoded but also described as a media rendition"
-		);
-	}
-	Ok(())
-}
-
 /// The PMT descriptors recorded for `name` in the `mpegts` section, if any.
 fn track_descriptors(mpegts: &catalog::Mpegts, name: &str) -> Vec<catalog::Descriptor> {
 	mpegts
@@ -5877,6 +6142,9 @@ mod tests {
 		Buffer, DecodeClock, Dolby, Kind, Laid, PES_OPTIONAL_LEN, PSI_INTERVAL, PesPacket, PesUnit, Psi, Settle,
 		dolby_removals, due, is_complete_section, pes_packets, served, si_due, slot, unwrap_pts, verbatim_buffer,
 	};
+
+	/// The schedule origin the hand-built tracks here run on.
+	const ORIGIN: Duration = Duration::from_secs(2);
 
 	/// A timestamp converts straight to 90 kHz ticks, rounding once: through whole nanoseconds and
 	/// then whole microseconds, a 29.97 fps picture, a 48 kHz AAC frame, or a 90 kHz PTS lands a
@@ -5985,7 +6253,7 @@ mod tests {
 			crate::container::Delay::default().with_max(Duration::from_secs(2)),
 		)
 		.unwrap();
-		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264));
+		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
 		track.timing.reorder = reorder;
 		let arrived = kio::clock::now();
 		for (leg, frames) in legs.iter().enumerate() {
@@ -6007,6 +6275,7 @@ mod tests {
 					cut: 0,
 					arrived,
 					read: arrived,
+					delivered: Default::default(),
 				};
 				track.steps_back(&mut pending);
 				if pending.restart != track.restart {
@@ -6139,7 +6408,7 @@ mod tests {
 					crate::container::Delay::default().with_max(Duration::from_secs(2)),
 				)
 				.unwrap();
-				let mut track = super::Track::new(source, kind);
+				let mut track = super::Track::new(source, kind, ORIGIN);
 				track.pid = pid;
 				tracks.push(track);
 			}
@@ -6205,7 +6474,10 @@ mod tests {
 			assert!(jitter.poll_next(&waiter).is_pending());
 			// The last available audio frame, including its scheduling lead, anchors both orders.
 			let (decode, key, _) = tracks[1].released.unwrap();
-			assert_eq!(decode.as_micros().unwrap(), 800_000);
+			assert_eq!(
+				decode.as_nanos().unwrap(),
+				Duration::from_millis(800).as_nanos() + ORIGIN.as_nanos()
+			);
 			assert_eq!(
 				jitter.at(0, key.try_into().unwrap()),
 				Some(start.saturating_add(Duration::from_millis(500))),
@@ -6220,6 +6492,79 @@ mod tests {
 			.expect("a video start");
 			assert_eq!(video.item.frame.timestamp.as_micros().unwrap(), 600_000, "{order:?}");
 		}
+	}
+
+	/// The first group after the timeline restarts at zero steps its leading frames at the declared
+	/// clock's cadence before the restart, below the zero, where the zero would leave a tick apart.
+	#[tokio::test(start_paused = true)]
+	async fn a_restart_to_zero_steps_leading_frames_at_the_cadence() {
+		use crate::catalog::hang::Wire;
+		use crate::container::{Kind as MediaKind, Producer};
+
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
+		let _publisher = Producer::new(publisher, Wire::legacy(MediaKind::Video));
+		let source = crate::source::announced(&broadcast.consume()).await;
+		let source = super::ExportSource::for_stream(
+			&source,
+			"video",
+			crate::container::Delay::default().with_max(Duration::from_secs(2)),
+		)
+		.unwrap();
+		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
+		track.key = super::TrackKey::new(0, "video");
+		track.timing.reorder = Some(2);
+		let mut jitter = super::jitter::Buffer::new(Duration::ZERO);
+		let arrived = kio::clock::now();
+		// Restarted by a marker, as a followed broadcast presenting from zero restarts it.
+		for (restart, start) in [(0, 10_000), (1, 0)] {
+			for (at, keyframe) in [(0, true), (160, false), (80, false), (40, false), (120, false)] {
+				let pending = super::Pending {
+					frame: super::Frame {
+						timestamp: ms(start + at),
+						decode: None,
+						duration: None,
+						payload: bytes::Bytes::new(),
+						keyframe,
+					},
+					restart,
+					skip: restart,
+					cut: 0,
+					arrived,
+					read: arrived,
+					delivered: Default::default(),
+				};
+				track.queue("video", pending, &mut jitter).unwrap();
+			}
+		}
+		track.release("video", &mut jitter, true).unwrap();
+		let waiter = kio::Waiter::noop();
+		let dts: Vec<i64> = std::iter::from_fn(|| match jitter.poll_next(&waiter) {
+			std::task::Poll::Ready(ready) => Some(ready.unwrap()),
+			std::task::Poll::Pending => None,
+		})
+		.map(|ready| {
+			let pts = super::to_ticks(ready.item.frame.timestamp);
+			let dts = ready.item.dts.unwrap_or(pts);
+			((dts << 31) as i64) >> 31
+		})
+		.collect();
+		let ticks = |ms: i64| ms * 90;
+		assert_eq!(
+			dts,
+			[
+				ticks(10_000 - 160),
+				ticks(10_000 - 80),
+				ticks(10_000),
+				ticks(10_040),
+				ticks(10_080),
+				ticks(-80),
+				ticks(-40),
+				0,
+				ticks(40),
+				ticks(80),
+			]
+		);
 	}
 
 	fn ms(value: u64) -> Timestamp {
@@ -6336,10 +6681,38 @@ mod tests {
 		assert_eq!(verbatim_buffer(&kind, &[descriptor(0x0a)]), None);
 	}
 
+	/// A publisher's timestamps can reach the end of the tick range; the clock holds there
+	/// rather than overflowing.
+	#[test]
+	fn the_decode_clock_holds_at_the_end_of_the_tick_range() {
+		assert_eq!(
+			run_clock(&[u64::MAX, u64::MAX], 0, 0),
+			[i128::from(u64::MAX), i128::from(u64::MAX)]
+		);
+		assert_eq!(
+			run_clock(&[u64::MAX, 0], 0, 0),
+			[i128::from(u64::MAX), i128::from(u64::MAX)]
+		);
+	}
+
+	/// An untrusted catalog's AAC bitrate can be anything; the audio floor saturates at the
+	/// decoder buffer's frame cap, as any bitrate past it does.
+	#[test]
+	fn an_absurd_aac_bitrate_saturates_the_audio_floor() {
+		let floor = |bitrate| {
+			let mut catalog = crate::catalog::hang::Catalog::<crate::container::ts::catalog::Ext>::default();
+			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.bitrate = Some(bitrate);
+			catalog.audio.renditions.insert("audio".into(), config);
+			super::audio_floor(&catalog)
+		};
+		assert_eq!(floor(u64::MAX), floor(1 << 40));
+	}
+
 	/// Push a decode-order PTS stream (90 kHz) through the decode clock under a catalog
 	/// `jitter` and a declared reorder `floor`, flushing at the end, and return the DTS per
 	/// frame.
-	fn run_clock(pts: &[u64], jitter: u64, floor: u64) -> Vec<u64> {
+	fn run_clock(pts: &[u64], jitter: u64, floor: u64) -> Vec<i128> {
 		let mut clock = DecodeClock::default();
 		let mut dts = vec![0; pts.len()];
 		for (i, &p) in pts.iter().enumerate() {
@@ -6352,6 +6725,11 @@ mod tests {
 			dts[i] = d;
 		}
 		dts
+	}
+
+	#[test]
+	fn an_inferred_clock_keeps_leading_dts_signed() {
+		assert_eq!(run_clock(&[0, 3_600, 1_800], 3_600, 3_600), [-3_600, -1_800, 0]);
 	}
 
 	/// A burst sharing one PTS, read at once, never settles by time or by a later PTS, so the
@@ -6479,7 +6857,7 @@ mod tests {
 			}
 			let settled = 2 * (b + 1);
 			for (i, (&d, &p)) in dts.iter().zip(pts.iter()).enumerate().skip(settled) {
-				assert!(d <= p, "b={b}: DTS {d} after PTS {p} at {i}");
+				assert!(d <= i128::from(p), "b={b}: DTS {d} after PTS {p} at {i}");
 			}
 		}
 	}
@@ -6487,7 +6865,10 @@ mod tests {
 	#[test]
 	fn dts_without_reorder_is_the_pts() {
 		let pts: Vec<u64> = (0..40).map(|i| 10_000_000 + i * 3_600).collect();
-		assert_eq!(run_clock(&pts, 0, 0), pts);
+		assert_eq!(
+			run_clock(&pts, 0, 0),
+			pts.into_iter().map(i128::from).collect::<Vec<_>>()
+		);
 	}
 
 	/// Given the catalog `jitter` and the SPS's reorder depth, a reordered stream decodes
@@ -6498,7 +6879,11 @@ mod tests {
 		for b in [1, 2, 3] {
 			let pts = decode_order(40, b, dur, 10_000_000);
 			let (source, jitter) = source_dts(&pts, dur);
-			assert_eq!(run_clock(&pts, jitter, dur), source, "b={b}");
+			assert_eq!(
+				run_clock(&pts, jitter, dur),
+				source.into_iter().map(i128::from).collect::<Vec<_>>(),
+				"b={b}"
+			);
 		}
 	}
 
@@ -6518,7 +6903,10 @@ mod tests {
 			pts.extend(pair(reference - frame));
 		}
 		let (source, jitter) = source_dts(&pts, frame);
-		assert_eq!(run_clock(&pts, jitter, frame), source);
+		assert_eq!(
+			run_clock(&pts, jitter, frame),
+			source.into_iter().map(i128::from).collect::<Vec<_>>()
+		);
 	}
 
 	/// An open GOP's leading pictures, read after the keyframe they precede in presentation,
@@ -6532,9 +6920,12 @@ mod tests {
 		pts.extend(decode_order(10, 2, frame, base + 3 * frame).into_iter().skip(1));
 		let (source, jitter) = source_dts(&pts, frame);
 		let dts = run_clock(&pts, jitter, frame);
-		assert_eq!(dts, source);
+		assert_eq!(dts, source.into_iter().map(i128::from).collect::<Vec<_>>());
 		for (i, win) in dts.windows(2).enumerate() {
-			assert!(win[1] - win[0] >= frame, "DTS less than a frame apart at {i}: {dts:?}");
+			assert!(
+				win[1] - win[0] >= i128::from(frame),
+				"DTS less than a frame apart at {i}: {dts:?}"
+			);
 		}
 	}
 
@@ -6837,6 +7228,7 @@ mod tests {
 					sync: true,
 					leading: false,
 					bytes: 0,
+					delivered: Default::default(),
 					item: super::Queued {
 						frame: super::Frame {
 							timestamp: Timestamp::ZERO,
@@ -6998,3 +7390,6 @@ mod tests {
 		assert_eq!(removals, vec![(1_000_000_000, 1_536), (1_032_000_000, 612)]);
 	}
 }
+
+#[cfg(test)]
+mod test;

@@ -3,52 +3,91 @@
 #[cfg(feature = "watch")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 
-/// Holds a file watch open; dropping it stops the callbacks without waiting for one in progress.
-#[cfg(feature = "watch")]
-#[derive(Debug)]
-pub(super) struct Handle {
-	// Closed first, so an event the watcher reports while it stops starts nothing.
-	_worker: Worker,
-	_watcher: notify::RecommendedWatcher,
-}
-/// Without the `watch` feature files are read once, so there is no watch to hold.
-#[cfg(not(feature = "watch"))]
-#[derive(Debug)]
-pub(super) struct Handle;
-
-/// Call `changed` after one of `paths` changes, for as long as the returned [`Handle`] lives.
+/// A group of TLS reloads driven explicitly, without filesystem watches or a runtime.
 ///
-/// Without the `watch` feature this registers nothing and never calls `changed`.
-pub(super) fn watch(paths: &[PathBuf], changed: impl FnMut() + Send + 'static) -> super::Result<Handle> {
-	#[cfg(feature = "watch")]
-	return callback(paths, changed).map_err(|err| super::Error::Watch(super::message(err)));
-	#[cfg(not(feature = "watch"))]
-	{
-		let _ = (paths, changed);
-		Ok(Handle)
+/// Create an independent group with `ReloadTrigger::default()`. Clones trigger the same
+/// group. Register callbacks with [`Watcher::manual`] and TLS files with
+/// [`super::Listen::load_manual`] or [`super::Connect::build_manual`].
+#[derive(Clone, Default, Debug)]
+pub struct ReloadTrigger {
+	callbacks: Arc<Mutex<Vec<Weak<Registration>>>>,
+}
+
+struct Registration {
+	changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ReloadTrigger {
+	/// Run each live callback on this thread, returning after all attempts finish.
+	///
+	/// TLS reloads log invalid replacements and retain the last good material.
+	/// Registrations added during this call wait for the next one. Concurrent calls
+	/// may overlap, so standalone callbacks must be thread-safe.
+	pub fn reload(&self) {
+		// No registry lock across user code or file reads. Keep only the callback
+		// alive during a call, so a dropped watcher can't be called again meanwhile.
+		let callbacks = self.callbacks.lock().unwrap().clone();
+		for callback in callbacks {
+			if let Some(changed) = callback.upgrade().map(|entry| entry.changed.clone()) {
+				changed();
+			}
+		}
 	}
 }
 
-/// Calls back whenever a watched file is written or replaced, until dropped.
-///
-/// Reacting to the filesystem (rather than a SIGHUP/SIGUSR1) is what lets
-/// cert-manager, Kubernetes secret mounts, and `mv`-into-place rotate files with
-/// no extra signalling: they rewrite the file and the watcher fires.
-///
-/// Watches each file's *parent directory*, not the file itself. Editors,
-/// cert-manager, and K8s secret mounts replace files by atomic rename or symlink
-/// swap, which changes the inode (and, for the K8s `..data` symlink, fires on the
-/// directory without ever naming the file), so a watch set directly on the path
-/// would be missed. Events for anything else in those directories are ignored.
-#[cfg(feature = "watch")]
-#[derive(Debug)]
-pub struct Watcher(#[expect(dead_code, reason = "held for its drop, which stops the watch")] Handle);
+/// Keeps a callback registered until dropped, without waiting for a call in progress.
+#[must_use = "dropping the watcher stops callbacks"]
+pub struct Watcher {
+	_handle: Handle,
+}
 
-#[cfg(feature = "watch")]
+// This guard can only unregister the callback. It never calls it or exposes
+// callback state, even after a manual reload unwinds.
+impl std::panic::UnwindSafe for Watcher {}
+impl std::panic::RefUnwindSafe for Watcher {}
+
+enum Handle {
+	Manual {
+		_registration: Arc<Registration>,
+	},
+	#[cfg(feature = "watch")]
+	Files {
+		_worker: Worker,
+	},
+}
+
+impl std::fmt::Debug for Watcher {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Watcher").finish_non_exhaustive()
+	}
+}
+
 impl Watcher {
+	/// Call `changed` on each [`ReloadTrigger::reload`], without watching the filesystem.
+	pub fn manual(trigger: &ReloadTrigger, changed: impl Fn() + Send + Sync + 'static) -> Self {
+		let entry = Arc::new(Registration {
+			changed: Arc::new(changed),
+		});
+		let mut callbacks = trigger.callbacks.lock().unwrap();
+		callbacks.retain(|callback| callback.strong_count() != 0);
+		callbacks.push(Arc::downgrade(&entry));
+		Self {
+			_handle: Handle::Manual { _registration: entry },
+		}
+	}
+
 	/// Watch `paths`, calling `changed` on a thread of its own after each write or
 	/// atomic replacement.
+	///
+	/// Watches each file's *parent directory*, not the file itself. Editors,
+	/// cert-manager, and K8s secret mounts replace files by atomic rename or symlink
+	/// swap, which changes the inode (and, for the K8s `..data` symlink, fires on the
+	/// directory without ever naming the file), so a watch set directly on the path
+	/// would be missed. A file that is a symlink also has the directory it resolves
+	/// to watched, moving as the link is repointed, so a target rewritten in place
+	/// elsewhere still reloads. Events for anything else in those directories are ignored.
 	///
 	/// `changed` may block, as on a stalled file read: changes reported meanwhile
 	/// coalesce into one more call once it returns, and dropping the watcher never
@@ -57,49 +96,164 @@ impl Watcher {
 	/// Errors if the OS watcher or that thread can't be created, or a directory can't
 	/// be watched (e.g. the inotify watch limit is hit). A spurious call costs the
 	/// caller only a redundant reload.
+	#[cfg(feature = "watch")]
 	pub fn new(paths: &[PathBuf], changed: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
-		callback(paths, changed).map(Self).map_err(std::io::Error::other)
+		callback(paths, changed).map_err(std::io::Error::other)
+	}
+}
+
+/// How a TLS builder subscribes all of its file-backed material.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+	Default,
+	Manual(&'a ReloadTrigger),
+}
+
+impl Source<'_> {
+	pub(super) fn enabled(self) -> bool {
+		cfg!(feature = "watch") || matches!(self, Self::Manual(_))
+	}
+
+	/// Only filesystem watches need to close the gap between loading and subscribing.
+	pub(super) fn resync(self) -> bool {
+		cfg!(feature = "watch") && matches!(self, Self::Default)
+	}
+
+	pub(super) fn watch(
+		self,
+		paths: &[PathBuf],
+		changed: impl Fn() + Send + Sync + 'static,
+	) -> super::Result<Option<Watcher>> {
+		match self {
+			Self::Manual(trigger) => Ok(Some(Watcher::manual(trigger, changed))),
+			#[cfg(feature = "watch")]
+			Self::Default => callback(paths, changed)
+				.map(Some)
+				.map_err(|err| super::Error::Watch(super::message(err))),
+			#[cfg(not(feature = "watch"))]
+			Self::Default => {
+				let _ = paths;
+				Ok(None)
+			}
+		}
 	}
 }
 
 /// Watch `paths` and invoke `changed` on a [`Worker`] after a write or atomic replacement.
 #[cfg(feature = "watch")]
-fn callback(paths: &[PathBuf], changed: impl FnMut() + Send + 'static) -> notify::Result<Handle> {
-	use notify::Watcher as _;
-
-	let worker = Worker::spawn(changed).map_err(notify::Error::io)?;
-	let signal = worker.0.clone();
+fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> notify::Result<Watcher> {
+	let signal = std::sync::Arc::new(Signal::default());
+	let raise = signal.clone();
 	let mut filter = Filter::new(paths);
-	let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+	let mut watches = Watches::new(paths, move |res: notify::Result<notify::Event>| {
 		let reload = match res {
 			Ok(event) => filter.matches(&event),
 			// A watcher error may mean we missed a real change, so reload to be safe.
 			Err(_) => true,
 		};
 		if reload {
-			signal.raise();
+			raise.raise();
 		}
 	})?;
 
-	// Watch each distinct parent directory once. A bare filename like
-	// `cert.pem` has an empty-string parent (`Some("")`, not `None`), which the
-	// OS watcher rejects with "No path was found", so map that to the current
-	// directory.
-	let mut dirs: Vec<&Path> = paths
-		.iter()
-		.filter_map(|p| p.parent())
-		.map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
-		.collect();
-	dirs.sort_unstable();
-	dirs.dedup();
-	for dir in dirs {
-		watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+	// The worker owns the OS watcher: moving a watch can't happen on notify's own
+	// thread (registering waits on that thread), and the worker runs before each
+	// reload anyway. Moving the watches first means a write landing after the reload
+	// started still raises an event, so the reload never misses the latest bytes.
+	let worker = Worker::spawn(signal, move || {
+		if let Err(err) = watches.sync() {
+			tracing::warn!(%err, "failed to watch a file's new symlink target directory");
+		}
+		changed();
+	})
+	.map_err(notify::Error::io)?;
+	Ok(Watcher {
+		_handle: Handle::Files { _worker: worker },
+	})
+}
+
+/// The OS watches covering a set of files: each file's own directory, and the
+/// directory it currently resolves to through its symlinks.
+///
+/// The configured directory catches renames and symlink swaps there; the target's
+/// directory catches a write in place to a target that lives elsewhere, which
+/// raises no event in the configured directory at all.
+#[cfg(feature = "watch")]
+struct Watches {
+	watcher: notify::RecommendedWatcher,
+	paths: Vec<PathBuf>,
+	/// Each path's last known target directory, kept while the path stops resolving
+	/// so a rotation that briefly moves the target away still sees its replacement.
+	targets: Vec<Option<PathBuf>>,
+	/// The directories currently watched.
+	dirs: std::collections::BTreeSet<PathBuf>,
+}
+
+#[cfg(feature = "watch")]
+impl Watches {
+	fn new(paths: &[PathBuf], handler: impl notify::EventHandler) -> notify::Result<Self> {
+		let mut watches = Self {
+			watcher: notify::recommended_watcher(handler)?,
+			paths: paths.to_vec(),
+			targets: vec![None; paths.len()],
+			dirs: Default::default(),
+		};
+		watches.sync()?;
+		Ok(watches)
 	}
 
-	Ok(Handle {
-		_worker: worker,
-		_watcher: watcher,
-	})
+	/// Watch the directories the files resolve to now, dropping those they left.
+	///
+	/// Tries every directory, returning the first failure; one that fails is
+	/// retried on the next sync.
+	fn sync(&mut self) -> notify::Result<()> {
+		use notify::Watcher as _;
+
+		for (target, resolved) in self.targets.iter_mut().zip(resolve(&self.paths)) {
+			if let Some(dir) = resolved.as_deref().and_then(Path::parent) {
+				*target = Some(dir.to_path_buf());
+			}
+		}
+		// A bare filename like `cert.pem` has an empty-string parent (`Some("")`, not
+		// `None`), which the OS watcher rejects with "No path was found", so map that
+		// to the current directory. Canonicalized like the targets, so one directory
+		// spelled two ways is watched once: inotify shares a single watch between them,
+		// and unwatching either spelling would silently drop the other.
+		let configured = self
+			.paths
+			.iter()
+			.filter_map(|p| p.parent())
+			.map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
+			.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+		let wanted: std::collections::BTreeSet<PathBuf> =
+			configured.chain(self.targets.iter().flatten().cloned()).collect();
+
+		self.dirs.retain(|dir| {
+			let keep = wanted.contains(dir);
+			if !keep {
+				// A directory deleted along with an old target already lost its watch.
+				let _ = self.watcher.unwatch(dir);
+			}
+			keep
+		});
+		let mut result = Ok(());
+		for dir in wanted {
+			if self.dirs.contains(&dir) {
+				continue;
+			}
+			match self.watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+				Ok(()) => {
+					self.dirs.insert(dir);
+				}
+				Err(err) => {
+					if result.is_ok() {
+						result = Err(err);
+					}
+				}
+			}
+		}
+		result
+	}
 }
 
 /// Runs a watch's callback on a thread of its own, off notify's.
@@ -114,8 +268,8 @@ struct Worker(std::sync::Arc<Signal>);
 
 #[cfg(feature = "watch")]
 impl Worker {
-	fn spawn(mut changed: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
-		let signal = std::sync::Arc::new(Signal::default());
+	/// Call `changed` once per batch of changes `signal` raises.
+	fn spawn(signal: std::sync::Arc<Signal>, mut changed: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
 		let next = signal.clone();
 		std::thread::Builder::new()
 			.name("moq-tls-watch".into())

@@ -56,15 +56,18 @@ pub(super) struct AckFrequencyState {
 }
 
 impl AckFrequencyState {
-	pub(super) fn new(default_max_ack_delay: Duration) -> Self {
+	/// Assume the peer delays by `peer_max_ack_delay`, RFC 9000's default until its transport
+	/// parameters say otherwise, and delay local ACKs by `max_ack_delay`, which this side
+	/// advertises
+	pub(super) fn new(peer_max_ack_delay: Duration, max_ack_delay: Duration) -> Self {
 		Self {
 			in_flight: VecDeque::new(),
 			lost: None,
 			latest: None,
-			peer_max_ack_delay: default_max_ack_delay,
+			peer_max_ack_delay,
 
 			last_ack_frequency_frame: None,
-			max_ack_delay: default_max_ack_delay,
+			max_ack_delay,
 		}
 	}
 
@@ -143,7 +146,7 @@ impl AckFrequencyState {
 		}
 		// Keep dense feedback during initial discovery. Once the peer has a request,
 		// even a fresh controller after migration adapts the policy it inherited.
-		if self.latest.is_none() && path.congestion.in_startup() {
+		if self.latest.is_none() && path.congestion.needs_dense_acks() {
 			return None;
 		}
 		let ack_eliciting_threshold = match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
@@ -170,7 +173,7 @@ impl AckFrequencyState {
 		peer_params: &TransportParameters,
 	) -> bool {
 		// A lost frame already queued its retransmission. Before the first send,
-		// a change of data path can put a queued request back behind the Startup gate.
+		// a change of data path can put a queued request back behind the dense ACK gate.
 		if pending && self.latest.is_some() {
 			return true;
 		}

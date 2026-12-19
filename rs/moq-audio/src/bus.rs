@@ -217,7 +217,8 @@ impl Feed {
 				let output = &mut output[lead..];
 				if !output.is_empty() {
 					let now = stretching.clock(position + (lead / channels) as u64);
-					stretching.ring.read_at_frame(output, now, output.len() / channels);
+					let demand = output.len() / channels;
+					stretching.ring.read_at_frame(output, now, demand, demand);
 				}
 			}
 			Queue::Positioned(queue) => {
@@ -1560,24 +1561,18 @@ impl Strip {
 		if !(-1.0..=1.0).contains(&pan) {
 			return Err(Error::Unsupported(format!("pan {pan} is outside -1.0..=1.0")));
 		}
-		let mut packed = self.shared.pan.load(Ordering::Relaxed);
-		loop {
-			let held = packed & !(CENTERED - 1);
-			if held != 0 && pan != 0.0 {
-				return Err(Error::Unsupported(format!(
+		self.shared
+			.pan
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
+				let held = packed & !(CENTERED - 1);
+				(held == 0 || pan == 0.0).then_some(held | u64::from(pan.to_bits()))
+			})
+			.map_err(|_| {
+				Error::Unsupported(format!(
 					"cannot pan to {pan} with a channel open on a bus that is not stereo"
-				)));
-			}
-			match self.shared.pan.compare_exchange_weak(
-				packed,
-				held | u64::from(pan.to_bits()),
-				Ordering::Relaxed,
-				Ordering::Relaxed,
-			) {
-				Ok(_) => return Ok(()),
-				Err(actual) => packed = actual,
-			}
-		}
+				))
+			})?;
+		Ok(())
 	}
 
 	/// This source's pan, from `-1.0` hard left to `1.0` hard right.
@@ -1617,23 +1612,16 @@ impl Strip {
 	/// Hold this strip at center while a channel is open on a `layout` bus,
 	/// which cannot pan, or refuse if it is already panned.
 	fn hold_center(&self, layout: Layout) -> Result<(), Error> {
-		let mut packed = self.shared.pan.load(Ordering::Relaxed);
-		loop {
-			let pan = f32::from_bits(packed as u32);
-			if pan != 0.0 {
-				return Err(Error::Unsupported(format!(
-					"a {layout:?} bus cannot pan, and the strip is at {pan}"
-				)));
-			}
-			match self
-				.shared
-				.pan
-				.compare_exchange_weak(packed, packed + CENTERED, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => return Ok(()),
-				Err(actual) => packed = actual,
-			}
-		}
+		self.shared
+			.pan
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
+				(f32::from_bits(packed as u32) == 0.0).then(|| packed + CENTERED)
+			})
+			.map_err(|packed| {
+				let pan = f32::from_bits(packed as u32);
+				Error::Unsupported(format!("a {layout:?} bus cannot pan, and the strip is at {pan}"))
+			})?;
+		Ok(())
 	}
 
 	/// Release a [`hold_center`](Self::hold_center) as its channel closes.

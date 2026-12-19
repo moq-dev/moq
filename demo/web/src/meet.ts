@@ -189,7 +189,6 @@ function join(): void {
 				const canvas = document.createElement("canvas");
 				tile(key, title, canvas);
 				member.canvas.set(canvas);
-				member.muted.set(false);
 			}
 		}
 

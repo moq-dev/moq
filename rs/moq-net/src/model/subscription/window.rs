@@ -11,7 +11,7 @@ use std::{
 	time::Duration,
 };
 
-use super::{Cover, Range, Start, widest};
+use super::{Cover, Policy, Range, Start, widest};
 
 /// One range resolved to groups: from `start` up to the exclusive `end`, `None` while it
 /// stays open.
@@ -59,7 +59,7 @@ pub(in crate::model) trait Holdings {
 
 	/// Whether a [`Requests`](crate::track::Requests) handler serving the track's history
 	/// may look up a time its groups can't resolve: a time start before every group held
-	/// then waits on that lookup.
+	/// then waits on that lookup, even before the first group arrives.
 	fn looks_up(&self) -> bool {
 		false
 	}
@@ -449,6 +449,65 @@ impl Default for Joining {
 	}
 }
 
+/// Ranges sharing a delivery order and priority. History has no freshness
+/// limit. For finite budgets, decompose each interval into aligned power-of-two
+/// blocks: at most two per size, and only one of each size can contain a key.
+/// Thus finding the widest budget never walks overlapping ranges or max ages.
+#[derive(Debug, Default)]
+pub(in crate::model) struct Ranked {
+	history: Cover,
+	blocks: BTreeMap<u32, BTreeMap<u64, BTreeMap<Duration, usize>>>,
+}
+
+impl Ranked {
+	fn change(&mut self, run: ops::RangeInclusive<u64>, budget: Duration, delta: i64) {
+		if budget == Duration::MAX {
+			self.history.add(run, delta);
+			return;
+		}
+		// The exclusive end of an open range needs one more bit.
+		let mut start = u128::from(*run.start());
+		let end = u128::from(*run.end()) + 1;
+		while start < end {
+			let shift = start.trailing_zeros().min((end - start).ilog2());
+			let base = start as u64;
+			let level = self.blocks.entry(shift).or_default();
+			let budgets = level.entry(base).or_default();
+			let count = budgets.entry(budget).or_default();
+			if delta > 0 {
+				*count += 1;
+			} else {
+				*count -= 1;
+				if *count == 0 {
+					budgets.remove(&budget);
+				}
+				if budgets.is_empty() {
+					level.remove(&base);
+				}
+				if level.is_empty() {
+					self.blocks.remove(&shift);
+				}
+			}
+			start += 1u128 << shift;
+		}
+	}
+
+	/// The widest budget covering this group, if the policy reads it.
+	#[cfg(feature = "async")]
+	pub fn at(&self, key: u64) -> Option<Duration> {
+		if self.history.contains(key) {
+			return Some(Duration::MAX);
+		}
+		self.blocks
+			.iter()
+			.filter_map(|(&shift, level)| {
+				let base = key & u64::MAX.checked_shl(shift).unwrap_or(0);
+				Some(*level.get(&base)?.last_key_value()?.0)
+			})
+			.max()
+	}
+}
+
 /// A subscriber's [`Range`]s resolved to the group starts it reads, each by the key its
 /// caller gave it, so an edit resolves only the ranges it adds and leaves every other where
 /// it resolved.
@@ -460,10 +519,14 @@ pub(in crate::model) struct Window {
 	budgets: BTreeMap<Duration, usize>,
 	/// The non-empty history ranges among [`Self::ranges`], placed or not.
 	histories: usize,
-	/// The groups the spans read, by the budget of their ranges.
+	/// The groups the spans read, or may come to read once a lookup answers, by the budget of
+	/// their ranges: see [`Span::layer`].
 	layers: BTreeMap<Duration, Cover>,
+	/// Readable groups by rank and freshness budget. Unlike layers, these include
+	/// provisional joins and exclude time starts waiting on a lookup.
+	ranked: BTreeMap<Policy, Ranked>,
 	/// Each non-empty range placed, by key.
-	spans: BTreeMap<u64, Span>,
+	spans: crate::util::ById<Span>,
 	/// The ranges waiting on a first group, by key: a live join with nothing to reach back
 	/// from. Everything is in range meanwhile.
 	pending: BTreeSet<u64>,
@@ -498,6 +561,12 @@ pub(in crate::model) struct Window {
 	/// The keys of the time-start ranges among those, so [`Self::unplaced_times`] visits no
 	/// other span.
 	reached_back: BTreeSet<u64>,
+	/// Moves each time a span is placed, so a reader of [`Self::coverage`] knows when to look
+	/// again: see [`Self::revision`].
+	revision: u64,
+	/// Range IDs whose placement may have changed since the publisher last checked.
+	/// None until watched or after a full rebuild, when every ID needs checking.
+	changed: Option<BTreeSet<u64>>,
 }
 
 /// One non-empty range, resolved.
@@ -516,16 +585,22 @@ struct Span {
 	floored: bool,
 	/// Its range's budget, which the groups it reads get.
 	budget: Duration,
-	/// A time start the groups held can't place, whose group a fill asks the track's history
-	/// for: the span reads nothing until it answers.
-	looking: Option<Looking>,
-	/// A time start the groups held can't place yet: the span reads only the groups from
-	/// that time until it can.
-	waiting: bool,
-	/// What it counts in [`Window::groups`] and [`Window::missable`], so taking it out
-	/// uncounts exactly that.
+	resolution: Resolution,
+	/// What it counts in [`Window::groups`], [`Window::missable`], and [`Window::layers`], so
+	/// taking it out uncounts exactly that.
 	groups: Option<ops::RangeInclusive<u64>>,
 	missable: Option<ops::RangeInclusive<u64>>,
+	layer: Option<ops::RangeInclusive<u64>>,
+}
+
+/// How a span resolves its start.
+#[derive(Clone, Copy, Debug)]
+enum Resolution {
+	Placed,
+	/// Read from the requested time until a group places it.
+	Waiting,
+	/// Read nothing until the track's history answers.
+	Looking(Looking),
 }
 
 /// A time start being looked up: its time, and the oldest key the group containing it may
@@ -574,7 +649,8 @@ impl Window {
 			budgets: BTreeMap::new(),
 			histories: 0,
 			layers: BTreeMap::new(),
-			spans: BTreeMap::new(),
+			ranked: BTreeMap::new(),
+			spans: Default::default(),
 			pending: BTreeSet::new(),
 			looking: BTreeSet::new(),
 			waiting: BTreeSet::new(),
@@ -587,6 +663,8 @@ impl Window {
 			named: BTreeMap::new(),
 			unnamed: 0,
 			reached_back: BTreeSet::new(),
+			revision: 0,
+			changed: None,
 		};
 		for range in ranges.values() {
 			window.count_budget(range);
@@ -645,12 +723,13 @@ impl Window {
 		}
 		for &(key, range) in added {
 			if retuned.contains(&key) {
-				let old = self.ranges.insert(key, range).expect("a retuned range");
+				let old = self.ranges[&key];
 				self.uncount_budget(&old);
 				self.count_budget(&range);
 				// Its groups take the new budget where it stands.
-				if let Some(span) = self.spans.remove(&key) {
-					self.uncount(key, &span);
+				let span = self.unplace(key);
+				self.ranges.insert(key, range);
+				if let Some(span) = span {
 					self.count(
 						key,
 						Span {
@@ -658,11 +737,16 @@ impl Window {
 							..span
 						},
 					);
+				} else if self.pending.contains(&key) || self.reaching.contains(&key) {
+					self.provisional(key, 1);
 				}
 				continue;
 			}
 			self.retire(key);
 			self.ranges.insert(key, range);
+			if let Some(changed) = &mut self.changed {
+				changed.insert(key);
+			}
 			self.count_budget(&range);
 			if range.join().is_some() || matches!(range.start, Start::Time(_)) {
 				let join = joining(key);
@@ -740,9 +824,28 @@ impl Window {
 		self.ranges.get(&key)
 	}
 
-	/// Each range with the groups it reads, as [`Self::covering`] counts them: a placed span's
+	/// Highest priority first, newest before oldest on a tie.
+	#[cfg(feature = "async")]
+	pub fn ranked(&self) -> impl Iterator<Item = (&Policy, &Ranked)> {
+		self.ranked.iter().rev()
+	}
+
+	fn provisional(&mut self, key: u64, delta: i64) {
+		self.rank(key, 0..=self.ranges[&key].end.unwrap_or(u64::MAX), delta);
+	}
+
+	fn rank(&mut self, key: u64, run: ops::RangeInclusive<u64>, delta: i64) {
+		let range = self.ranges[&key];
+		let layer = self.ranked.entry(range.policy()).or_default();
+		layer.change(run, range.budget(), delta);
+		if layer.history.is_empty() && layer.blocks.is_empty() {
+			self.ranked.remove(&range.policy());
+		}
+	}
+
+	/// Each range with the groups it reads, as [`Self::coverage`] counts them: a placed span's
 	/// run, or every group up to its end for a range not placed yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg(all(test, feature = "async"))]
 	pub fn reads(&self) -> impl Iterator<Item = (&Range, ops::RangeInclusive<u64>)> + '_ {
 		let placed = (self.spans.iter()).filter_map(|(id, span)| Some((self.ranges.get(id)?, span.groups.clone()?)));
 		let unplaced = (self.pending.iter().chain(&self.reaching)).filter_map(|id| {
@@ -772,20 +875,51 @@ impl Window {
 		covered
 	}
 
-	/// The ranges covering group `key`, by key, each with the budget `range` of its key gives: a
-	/// range not yet placed may cover any group up to its end, as in [`Self::budget`].
+	/// Look up each requested range once for all streaming groups. A pending join
+	/// provisionally covers everything through its end until its placement arrives.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn covering<'a>(&self, key: u64, range: impl Fn(u64) -> Option<&'a Range>) -> Vec<(u64, Duration)> {
-		let placed = (self.spans.iter())
-			.filter(|(_, span)| span.groups.as_ref().is_some_and(|run| run.contains(&key)))
-			.map(|(id, _)| *id);
-		let unplaced = (self.pending.iter().chain(&self.reaching))
-			.copied()
-			.filter(|id| range(*id).is_some_and(|range| !range.is_empty() && range.end.is_none_or(|last| last >= key)));
-		placed
-			.chain(unplaced)
-			.filter_map(|id| range(id).map(|range| (id, range.budget())))
-			.collect()
+	pub fn coverage<'a>(
+		&self,
+		ids: impl Iterator<Item = u64>,
+		range: impl Fn(u64) -> Option<&'a Range>,
+		mut visit: impl FnMut(u64, Option<ops::RangeInclusive<u64>>, bool),
+	) {
+		for id in ids {
+			let pending = self.pending.contains(&id) || self.reaching.contains(&id);
+			let span = self.spans.get(&id);
+			let groups = if pending {
+				range(id)
+					.filter(|range| !range.is_empty())
+					.map(|range| 0..=range.end.unwrap_or(u64::MAX))
+			} else {
+				span.and_then(|span| span.groups.clone())
+			};
+			// A join can also resolve through the archive. Keep its actual reads
+			// (none during a lookup) until the containing group is known.
+			let unresolved = pending || span.is_some_and(|span| !matches!(span.resolution, Resolution::Placed));
+			visit(id, groups, unresolved);
+		}
+	}
+
+	/// Changes whenever a span is placed or placed anew, by an edit or as what it waited on
+	/// arrives, so it changes whenever [`Self::coverage`] may report other groups.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn revision(&self) -> u64 {
+		self.revision
+	}
+
+	/// Drain placement changes for this window's subscriber. A fresh window has no baseline.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		self.changed.replace(BTreeSet::new())
+	}
+
+	/// Take `next`'s ranges and placements in place of these, moving [`Self::revision`] on
+	/// from this window's rather than restarting it.
+	pub fn replace(&mut self, next: Window) {
+		let revision = self.revision;
+		*self = next;
+		self.revision = self.revision.wrapping_add(revision).wrapping_add(1);
 	}
 
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than
@@ -797,8 +931,8 @@ impl Window {
 			return Budget::Uniform(widest);
 		}
 		let mut layers: BTreeMap<Duration, Cover> = BTreeMap::new();
-		for (key, span) in &self.spans {
-			if let (Some(run), Some(range)) = (&span.groups, ranges.get(key)) {
+		for (key, span) in self.spans.iter() {
+			if let (Some(run), Some(range)) = (&span.layer, ranges.get(key)) {
 				layers.entry(range.budget()).or_default().add(run.clone(), 1);
 			}
 		}
@@ -811,16 +945,29 @@ impl Window {
 
 	/// Take out the range keyed `key`, if any.
 	fn retire(&mut self, key: u64) {
-		let Some(range) = self.ranges.remove(&key) else {
+		let Some(&range) = self.ranges.get(&key) else {
 			return;
 		};
 		self.uncount_budget(&range);
+		if let Some(changed) = &mut self.changed {
+			changed.remove(&key);
+		}
+		self.unplace(key);
+		self.ranges.remove(&key);
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
 		self.joining.remove(&key);
-		if let Some(span) = self.spans.remove(&key) {
-			self.uncount(key, &span);
+	}
+
+	/// Remove the old placement before replacing its range or policy.
+	fn unplace(&mut self, key: u64) -> Option<Span> {
+		let span = self.spans.remove(&key);
+		if let Some(span) = &span {
+			self.uncount(key, span);
+		} else if self.pending.contains(&key) || self.reaching.contains(&key) {
+			self.provisional(key, -1);
 		}
+		span
 	}
 
 	/// Whether nothing is left to resolve as groups arrive.
@@ -910,6 +1057,7 @@ impl Window {
 		if !self.reaching.is_empty() {
 			let placed = self.spans.len();
 			for key in std::mem::take(&mut self.reaching) {
+				self.provisional(key, -1);
 				self.place_range(key, latest, holdings);
 			}
 			moved = self.spans.len() > placed;
@@ -959,10 +1107,10 @@ impl Window {
 	fn start_span(&mut self, key: u64, time: u64, start: u64, floored: bool, holdings: &impl Holdings) {
 		let mut span = self.spans.remove(&key).expect("a waiting span");
 		self.uncount(key, &span);
-		(span.start, span.floored, span.waiting) = (start, floored, false);
-		if let Some(floor) = unresolved(time, start, floored, holdings).filter(|_| span.asks) {
-			span.looking = Some(Looking { time, floor });
-		}
+		(span.start, span.floored) = (start, floored);
+		span.resolution = unresolved(time, start, floored, holdings)
+			.filter(|_| span.asks)
+			.map_or(Resolution::Placed, |floor| Resolution::Looking(Looking { time, floor }));
 		self.count(key, span);
 	}
 
@@ -1030,7 +1178,7 @@ impl Window {
 		let span = self
 			.spans
 			.get(&key)
-			.filter(|span| span.looking.is_none() && !span.waiting)?;
+			.filter(|span| matches!(span.resolution, Resolution::Placed))?;
 		Some(Resolved {
 			start: span.start,
 			end: span.end,
@@ -1235,9 +1383,16 @@ impl Window {
 	/// start at: past every group held below the time, which holds it if the track's history
 	/// has one.
 	pub fn lookups(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-		self.looking
-			.iter()
-			.filter_map(|(_, key)| self.spans[key].looking.map(|looking| (looking.time, looking.floor)))
+		self.looking.iter().map(|(_, key)| {
+			let looking = self.spans[key].lookup();
+			(looking.time, looking.floor)
+		})
+	}
+
+	/// A live group arrived while a lookup was out. Keep asking if an intervening gap
+	/// could still hold a closer group.
+	pub fn found_live(&mut self, time: u64, start: u64, holdings: &impl Holdings) -> bool {
+		unresolved(time, start, true, holdings).is_none() && self.found(time, Found::Group(start), holdings)
 	}
 
 	/// The lookup of time start `time` answered: its spans start where the answer says,
@@ -1259,15 +1414,17 @@ impl Window {
 		for key in keys {
 			let mut span = self.spans.remove(&key).expect("a span looking up its start");
 			self.uncount(key, &span);
-			let asked = span.looking.take().map(|looking| looking.floor);
-			(span.start, span.floored) = match found {
-				Found::Group(group) => (group, true),
+			let asked = span.lookup().floor;
+			(span.start, span.floored, span.resolution) = match found {
+				Found::Group(group) => (group, true, Resolution::Placed),
 				// A floor is one past where the groups held placed it, which then holds it; from 0,
 				// no group starts at or before it, so the span reads from the time on.
-				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true),
+				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true, Resolution::Placed),
 				Found::Unanswered => match holdings.containing(time, self.ranges[&key].budget()) {
-					Containing::At(start) => (start, true),
-					_ => (0, false),
+					Containing::At(start) => (start, true, Resolution::Placed),
+					// Still nothing held to place it: wait on a group again, as with no handler.
+					Containing::Unknown if !holdings.complete() => (0, false, Resolution::Waiting),
+					_ => (0, false, Resolution::Placed),
 				},
 			};
 			if let Found::Unanswered = found {
@@ -1277,9 +1434,9 @@ impl Window {
 					// containing it may start anywhere below the floor asked.
 					false => holdings.looks_up().then_some(0),
 				};
-				span.looking = floor
-					.filter(|floor| asked.is_some_and(|asked| *floor < asked))
-					.map(|floor| Looking { time, floor });
+				if let Some(floor) = floor.filter(|floor| *floor < asked) {
+					span.resolution = Resolution::Looking(Looking { time, floor });
+				}
 			}
 			self.count(key, span);
 		}
@@ -1290,14 +1447,16 @@ impl Window {
 	/// Resolve every range again from scratch.
 	fn place(&mut self, latest: Option<u64>, holdings: &impl Holdings) {
 		// A live join still waiting keeps the answers it may take.
+		self.changed = None;
 		self.reaching.clear();
-		self.spans.clear();
+		self.spans = Default::default();
 		self.pending.clear();
 		self.looking.clear();
 		self.waiting.clear();
 		self.groups = Cover::default();
 		self.missable = Cover::default();
 		self.layers.clear();
+		self.ranked.clear();
 		self.named.clear();
 		self.unnamed = 0;
 		self.reached_back.clear();
@@ -1331,6 +1490,7 @@ impl Window {
 			// A hop whose copies place the join waits on them, as one with no group yet does.
 			Start::Live { .. } if holdings.defers() => {
 				self.pending.insert(key);
+				self.provisional(key, 1);
 				return;
 			}
 			// Placed already, where a copy resolved it: one left with no start reached back.
@@ -1349,6 +1509,7 @@ impl Window {
 					(Join::Oldest, _) => (None, false),
 					(Join::Empty | Join::Unknown, _) => {
 						self.reaching.insert(key);
+						self.provisional(key, 1);
 						return;
 					}
 				}
@@ -1372,6 +1533,7 @@ impl Window {
 					// everything meanwhile.
 					(None, None) => {
 						self.pending.insert(key);
+						self.provisional(key, 1);
 						return;
 					}
 					// The latest group holds the live edge. One made before any group then starts at
@@ -1385,6 +1547,7 @@ impl Window {
 						// it resolves.
 						Join::Empty | Join::Unknown => {
 							self.reaching.insert(key);
+							self.provisional(key, 1);
 							return;
 						}
 					},
@@ -1400,23 +1563,27 @@ impl Window {
 			Placed::At(start, floored) => (start, floored),
 			Placed::Pending => {
 				self.pending.insert(key);
+				self.provisional(key, 1);
 				return;
 			}
-			// Reads only the groups from its time until the groups held place it; see
-			// [`Self::start_waiting`].
+			// With a history handler the lookup alone places the start, even on an empty track.
 			Placed::Waiting => {
-				let span = Span::new(anchor, asks, 0, end, false, budget, None);
-				self.count(key, Span { waiting: true, ..span });
+				let resolution = anchor
+					.filter(|_| asks && holdings.looks_up())
+					.map_or(Resolution::Waiting, |time| {
+						Resolution::Looking(Looking { time, floor: 0 })
+					});
+				self.count(key, Span::new(anchor, asks, 0, end, false, budget, resolution));
 				return;
 			}
 		};
 		// A time start the groups held can't place reads nothing until its lookup answers. A
 		// group a join measured is held, or an upstream reported it, so it looks nothing up.
-		let looking = match anchor.filter(|_| asks) {
-			Some(time) => unresolved(time, start, floored, holdings).map(|floor| Looking { time, floor }),
-			None => None,
-		};
-		self.count(key, Span::new(anchor, asks, start, end, floored, budget, looking));
+		let resolution = anchor
+			.filter(|_| asks)
+			.and_then(|time| unresolved(time, start, floored, holdings).map(|floor| Looking { time, floor }))
+			.map_or(Resolution::Placed, Resolution::Looking);
+		self.count(key, Span::new(anchor, asks, start, end, floored, budget, resolution));
 	}
 
 	/// Whether a time start or a join's reach back waits on the groups held to place it.
@@ -1426,9 +1593,17 @@ impl Window {
 
 	/// Hold `span` under `key`, counting the groups it reads and where it starts.
 	fn count(&mut self, key: u64, mut span: Span) {
+		self.revision = self.revision.wrapping_add(1);
+		if let Some(changed) = &mut self.changed {
+			changed.insert(key);
+		}
 		(span.groups, span.missable) = span.reads();
+		span.layer = span.budgeted();
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), 1);
+			self.rank(key, run.clone(), 1);
+		}
+		if let Some(run) = &span.layer {
 			self.layers.entry(span.budget).or_default().add(run.clone(), 1);
 		}
 		if let Some(run) = &span.missable {
@@ -1443,7 +1618,7 @@ impl Window {
 				}
 			}
 		}
-		if let Some(looking) = span.looking {
+		if let Resolution::Looking(looking) = span.resolution {
 			self.looking.insert((looking.time, key));
 		}
 		if let Some(time) = span.waits_on() {
@@ -1456,6 +1631,9 @@ impl Window {
 	fn uncount(&mut self, key: u64, span: &Span) {
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), -1);
+			self.rank(key, run.clone(), -1);
+		}
+		if let Some(run) = &span.layer {
 			let layer = self.layers.get_mut(&span.budget).expect("a counted layer");
 			layer.add(run.clone(), -1);
 			if layer.is_empty() {
@@ -1478,7 +1656,7 @@ impl Window {
 				self.reached_back.remove(&key);
 			}
 		}
-		if let Some(looking) = span.looking {
+		if let Resolution::Looking(looking) = span.resolution {
 			self.looking.remove(&(looking.time, key));
 		}
 		if let Some(time) = span.waits_on() {
@@ -1488,9 +1666,17 @@ impl Window {
 }
 
 impl Span {
+	/// Only spans in the lookup index reach this path.
+	fn lookup(&self) -> Looking {
+		let Resolution::Looking(looking) = self.resolution else {
+			unreachable!("a span indexed by lookup")
+		};
+		looking
+	}
+
 	/// The time start it waits on the groups held to place, if any.
 	fn waits_on(&self) -> Option<u64> {
-		self.anchor.filter(|_| self.waiting)
+		self.anchor.filter(|_| matches!(self.resolution, Resolution::Waiting))
 	}
 
 	fn new(
@@ -1500,7 +1686,7 @@ impl Span {
 		end: Option<u64>,
 		floored: bool,
 		budget: Duration,
-		looking: Option<Looking>,
+		resolution: Resolution,
 	) -> Self {
 		Self {
 			anchor,
@@ -1509,18 +1695,32 @@ impl Span {
 			end,
 			floored,
 			budget,
-			looking,
-			waiting: false,
+			resolution,
 			groups: None,
 			missable: None,
+			layer: None,
 		}
+	}
+
+	/// The groups its budget reaches: those it reads, or while it looks its start up, every
+	/// group the answer may start it at through its end: any from the floor asked, or the
+	/// group held just below it, which a lookup finding none from the floor places it at.
+	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
+	/// stale before the answer places it.
+	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
+		let Resolution::Looking(looking) = self.resolution else {
+			return self.groups.clone();
+		};
+		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
+		let first = looking.floor.saturating_sub(1);
+		(first <= last).then_some(first..=last)
 	}
 
 	/// The groups it reads, and those of them a miss may ask for: from its start through its
 	/// end once it knows where it starts, from its time while it waits on its time start, and
 	/// none while it looks its start up.
 	fn reads(&self) -> (Option<ops::RangeInclusive<u64>>, Option<ops::RangeInclusive<u64>>) {
-		if self.looking.is_some() {
+		if matches!(self.resolution, Resolution::Looking(_)) {
 			return (None, None);
 		}
 		let Some(last) = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1)) else {
@@ -1529,7 +1729,7 @@ impl Span {
 		// A span waiting on its time start reads from that time meanwhile, and may ask a miss
 		// there, as one reaching back past every group held does: whichever group contains
 		// it starts at or before it, so every group from there on is in range.
-		if self.waiting {
+		if matches!(self.resolution, Resolution::Waiting) {
 			return match self.anchor {
 				Some(time) if time <= last => (Some(time..=last), Some(time..=last)),
 				_ => (None, None),
@@ -1574,8 +1774,8 @@ enum Placed {
 	/// At this group, and whether it names that group rather than reaching back to the
 	/// oldest one.
 	At(u64, bool),
-	/// A time start the groups held can't place yet, so it reads only the groups from that
-	/// time.
+	/// A time start the groups held can't place yet. With a history handler it looks up
+	/// from zero and reads nothing meanwhile. Otherwise it reads from its time.
 	Waiting,
 	/// Waiting on a latest group, reading everything meanwhile.
 	Pending,
@@ -1596,9 +1796,8 @@ fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &
 			Containing::Unknown if latest.is_none() && !holdings.resolves() => Placed::Pending,
 			// Nothing can arrive any more, so nothing held reaches past it.
 			Containing::Unknown if holdings.complete() => Placed::At(0, false),
-			// The groups held can't place it, so wait for one that can rather than guess from the
-			// latest: a copy can see the live edge before the groups its publisher resolved the
-			// time to.
+			// Leave it to a lookup or a group. A copy can see the live edge before the
+			// groups its publisher resolved the time to.
 			Containing::Unknown => Placed::Waiting,
 		},
 	}

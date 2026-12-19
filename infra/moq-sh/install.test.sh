@@ -42,6 +42,14 @@ chmod +x "$tmp/fake/uname" "$tmp/fake/getconf" "$tmp/fake/sysctl"
 # Publish a fake moq-cli release with one tarball per target, laid out as
 # release-binary.yml does.
 releases="$tmp/releases"
+checksums() {
+    # Git Bash marks binary files with *, unlike the release manifest.
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum ./*.tar.gz
+    else
+        shasum -a 256 ./*.tar.gz
+    fi | sed 's| [ *]\./|  |' >SHA256SUMS
+}
 release() {
     version=$1
     tag="moq-cli-v$version"
@@ -55,15 +63,19 @@ release() {
     done
     (
         cd "$releases/$tag"
-        if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum ./*.tar.gz
-        else
-            shasum -a 256 ./*.tar.gz
-        fi | sed 's|  \./|  |' >SHA256SUMS
+        checksums
     )
 }
 release 1.0.0
 release 1.1.0
+
+# Native Windows curl needs a drive letter in file:///C:/... URLs.
+if command -v cygpath >/dev/null 2>&1; then
+    windows_path=$(cygpath -m "$releases")
+    releases_url="file:///$windows_path"
+else
+    releases_url="file://$releases"
+fi
 
 # The script as moq.sh serves it, with 1.1.0 as the default.
 sed 's/@MOQ_VERSION@/1.1.0/' "$script" >"$tmp/served.sh"
@@ -79,7 +91,7 @@ fail() {
 run() {
     file=$1
     shift
-    PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="${url:-file://$releases}" \
+    PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="${url:-$releases_url}" \
         $shell "$file" "$@" >"$tmp/out" 2>&1
 }
 
@@ -130,7 +142,7 @@ suite() {
 
     # The documented form: the script arrives on stdin.
     piped="$tmp/piped/bin"
-    PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="file://$releases" \
+    PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="$releases_url" \
         $shell -s -- --dir "$piped" <"$tmp/served.sh" >"$tmp/out" 2>&1 ||
         fail "piped install: $(cat "$tmp/out")"
     [ -x "$piped/moq" ] || fail "piped install: no binary"
@@ -141,7 +153,7 @@ suite() {
     n=1
     while [ "$n" -lt "$lines" ]; do
         head -n "$n" "$tmp/served.sh" |
-            PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="file://$releases" \
+            PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="$releases_url" \
                 $shell -s -- --dir "$cut" >/dev/null 2>&1 || true
         [ ! -e "$cut/moq" ] || fail "truncated to $n lines: installed anyway"
         n=$((n + 1))
@@ -196,11 +208,7 @@ suite() {
         chmod +x "$tmp/broken/$name/bin/moq"
         rm -f ./*.tar.gz
         tar -czf "$name.tar.gz" -C "$tmp/broken" "$name"
-        if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$name.tar.gz"
-        else
-            shasum -a 256 "$name.tar.gz"
-        fi >SHA256SUMS
+        checksums
     )
     refuse "binary fails to run" "fails to run" "$tmp/served.sh" --dir "$dir" --version 1.4.0
     installed 1.0.0
@@ -245,17 +253,23 @@ suite() {
     host Linux x86_64 2.35
     link="$tmp/link-$$"
     mkdir -p "$link"
-    ln -sf "$dir/moq" "$link/moq"
-    refuse "symlink destination" "is a symlink" "$tmp/served.sh" --dir "$link"
+    if MSYS=winsymlinks:nativestrict ln -sf "$dir/moq" "$link/moq"; then
+        refuse "symlink destination" "is a symlink" "$tmp/served.sh" --dir "$link"
+    elif command -v cygpath >/dev/null 2>&1; then
+        echo "Skipping symlink destination: Windows denied symlink creation" >&2
+    else
+        fail "cannot create symlink destination"
+    fi
     rm -rf "$link"
 
     # An unwritable directory fails before touching the old binary.
-    if [ "$(id -u)" != 0 ]; then
-        chmod 555 "$dir"
+    chmod 555 "$dir"
+    # Root and Git Bash can still write after chmod.
+    if [ ! -w "$dir" ]; then
         refuse "read-only directory" "cannot write" "$tmp/served.sh" --dir "$dir" --version 1.0.0
-        chmod 755 "$dir"
-        installed 1.1.0
     fi
+    chmod 755 "$dir"
+    installed 1.1.0
 }
 
 if [ $# -eq 0 ]; then

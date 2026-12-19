@@ -1,265 +1,191 @@
-#[cfg(test)]
-use std::cmp::Ordering;
-use std::{
-	cmp,
-	collections::{BTreeMap, btree_map},
-	ops::{
-		Bound::{Excluded, Included},
-		Range,
-	},
-};
+use std::{collections::BTreeMap, ops::Range};
 
-/// A set of u64 values optimized for long runs and random insert/delete/contains
+/// Sorted, disjoint, non-adjacent runs. A second run promotes the set until it drains.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct RangeSet(BTreeMap<u64, u64>);
+#[cfg_attr(test, derive(PartialEq, Eq, Hash))]
+pub(crate) enum RangeSet {
+	#[default]
+	Empty,
+	One(Range<u64>),
+	Tree(BTreeMap<u64, u64>),
+}
 
 impl RangeSet {
-	#[cfg(test)]
-	pub(crate) fn new() -> Self {
-		Default::default()
-	}
-
 	pub(crate) fn contains(&self, x: u64) -> bool {
-		self.pred(x).is_some_and(|(_, end)| end > x)
+		self.pred(x).is_some_and(|r| r.end > x)
 	}
 
-	#[cfg(test)]
-	pub(super) fn insert_one(&mut self, x: u64) -> bool {
-		if let Some((start, end)) = self.pred(x) {
-			match end.cmp(&x) {
-				// Wholly contained
-				Ordering::Greater => {
-					return false;
-				}
-				Ordering::Equal => {
-					// Extend existing
-					self.0.remove(&start);
-					let mut new_end = x + 1;
-					if let Some((next_start, next_end)) = self.succ(x)
-						&& next_start == new_end
-					{
-						self.0.remove(&next_start);
-						new_end = next_end;
-					}
-					self.0.insert(start, new_end);
-					return true;
-				}
-				_ => {}
+	/// Last run starting at or before x.
+	fn pred(&self, x: u64) -> Option<Range<u64>> {
+		match self {
+			Self::One(r) if r.start <= x => Some(r.clone()),
+			Self::Tree(tree) => tree.range(..=x).next_back().map(|(&start, &end)| start..end),
+			_ => None,
+		}
+	}
+
+	/// First run starting at or after x.
+	fn next(&self, x: u64) -> Option<Range<u64>> {
+		match self {
+			Self::One(r) if r.start >= x => Some(r.clone()),
+			Self::Tree(tree) => tree.range(x..).next().map(|(&start, &end)| start..end),
+			_ => None,
+		}
+	}
+
+	/// Store an already disjoint run.
+	fn put(&mut self, x: Range<u64>) {
+		match self {
+			Self::Empty => *self = Self::One(x),
+			Self::One(r) => *self = Self::Tree(BTreeMap::from([(r.start, r.end), (x.start, x.end)])),
+			Self::Tree(tree) => {
+				tree.insert(x.start, x.end);
 			}
 		}
-		let mut new_end = x + 1;
-		if let Some((next_start, next_end)) = self.succ(x)
-			&& next_start == new_end
-		{
-			self.0.remove(&next_start);
-			new_end = next_end;
+	}
+
+	fn erase(&mut self, start: u64) {
+		match self {
+			Self::Tree(tree) => {
+				tree.remove(&start);
+			}
+			Self::One(_) => *self = Self::Empty,
+			Self::Empty => unreachable!(),
 		}
-		self.0.insert(x, new_end);
-		true
+	}
+
+	/// A partial retransmit pops a run and reinserts its tail. Keep the leaf
+	/// across two-to-one transitions so that packet needs no new allocation.
+	fn compact(&mut self) {
+		if let Self::Tree(tree) = self
+			&& tree.is_empty()
+		{
+			*self = Self::Empty;
+		}
 	}
 
 	pub(crate) fn insert(&mut self, mut x: Range<u64>) -> bool {
 		if x.is_empty() {
 			return false;
 		}
-		if let Some((start, end)) = self.pred(x.start) {
-			if end >= x.end {
-				// Wholly contained
+		if let Some(r) = self.pred(x.start) {
+			if r.end >= x.end {
 				return false;
-			} else if end >= x.start {
-				// Extend overlapping predecessor
-				self.0.remove(&start);
-				x.start = start;
+			}
+			if r.end >= x.start {
+				self.erase(r.start);
+				x.start = r.start;
 			}
 		}
-		while let Some((next_start, next_end)) = self.succ(x.start) {
-			if next_start > x.end {
+		while let Some(r) = self.next(x.start) {
+			if r.start > x.end {
 				break;
 			}
-			// Overlaps with successor
-			self.0.remove(&next_start);
-			x.end = cmp::max(next_end, x.end);
+			self.erase(r.start);
+			x.end = x.end.max(r.end);
 		}
-		self.0.insert(x.start, x.end);
+		self.put(x);
 		true
-	}
-
-	/// Find closest range to `x` that begins at or before it
-	fn pred(&self, x: u64) -> Option<(u64, u64)> {
-		self.0
-			.range((Included(0), Included(x)))
-			.next_back()
-			.map(|(&x, &y)| (x, y))
-	}
-
-	/// Find the closest range to `x` that begins after it
-	fn succ(&self, x: u64) -> Option<(u64, u64)> {
-		self.0
-			.range((Excluded(x), Included(u64::MAX)))
-			.next()
-			.map(|(&x, &y)| (x, y))
 	}
 
 	pub(crate) fn remove(&mut self, x: Range<u64>) -> bool {
 		if x.is_empty() {
 			return false;
 		}
-
-		let before = match self.pred(x.start) {
-			Some((start, end)) if end > x.start => {
-				self.0.remove(&start);
-				if start < x.start {
-					self.0.insert(start, x.start);
-				}
-				if end > x.end {
-					self.0.insert(x.end, end);
-				}
-				// Short-circuit if we cannot possibly overlap with another range
-				if end >= x.end {
-					return true;
-				}
-				true
-			}
-			Some(_) | None => false,
-		};
-		let mut after = false;
-		while let Some((start, end)) = self.succ(x.start) {
-			if start >= x.end {
+		let mut changed = false;
+		let mut run = self
+			.pred(x.start)
+			.filter(|r| r.end > x.start)
+			.or_else(|| self.next(x.start));
+		while let Some(r) = run {
+			if r.start >= x.end {
 				break;
 			}
-			after = true;
-			self.0.remove(&start);
-			if end > x.end {
-				self.0.insert(x.end, end);
+			changed = true;
+			self.erase(r.start);
+			if r.start < x.start {
+				self.put(r.start..x.start);
+			}
+			if r.end > x.end {
+				self.put(x.end..r.end);
+			}
+			if r.end >= x.end {
 				break;
 			}
+			run = self.next(x.start);
 		}
-		before || after
-	}
-
-	#[cfg(test)]
-	pub(super) fn add(&mut self, other: &Self) {
-		for (&start, &end) in &other.0 {
-			self.insert(start..end);
-		}
-	}
-
-	#[cfg(test)]
-	pub(super) fn subtract(&mut self, other: &Self) {
-		for (&start, &end) in &other.0 {
-			self.remove(start..end);
-		}
+		self.compact();
+		changed
 	}
 
 	pub(crate) fn is_empty(&self) -> bool {
-		self.0.is_empty()
+		matches!(self, Self::Empty)
 	}
 
 	pub(crate) fn min(&self) -> Option<u64> {
-		self.0.first_key_value().map(|(&start, _)| start)
-	}
-
-	#[cfg(test)]
-	pub(super) fn max(&self) -> Option<u64> {
-		self.0.last_key_value().map(|(_, &end)| end - 1)
-	}
-
-	#[cfg(test)]
-	pub(super) fn len(&self) -> usize {
-		self.0.len()
-	}
-
-	pub(crate) fn iter(&self) -> Iter<'_> {
-		Iter(self.0.iter())
-	}
-
-	/// The ranges overlapping `x`, in order, without visiting those wholly before it
-	pub(crate) fn overlapping(&self, x: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
-		let first = self
-			.pred(x.start)
-			.filter(|&(_, end)| end > x.start)
-			.map_or(x.start, |(start, _)| start);
-		let end = if x.is_empty() { first } else { x.end };
-		self.0.range(first..end).map(|(&start, &end)| start..end)
-	}
-
-	#[cfg(test)]
-	pub(super) fn elts(&self) -> EltIter<'_> {
-		EltIter {
-			inner: self.0.iter(),
-			next: 0,
-			end: 0,
+		match self {
+			Self::Empty => None,
+			Self::One(r) => Some(r.start),
+			Self::Tree(tree) => tree.first_key_value().map(|(&start, _)| start),
 		}
-	}
-
-	pub(crate) fn peek_min(&self) -> Option<Range<u64>> {
-		let (&start, &end) = self.0.iter().next()?;
-		Some(start..end)
 	}
 
 	pub(crate) fn pop_min(&mut self) -> Option<Range<u64>> {
-		let result = self.peek_min()?;
-		self.0.remove(&result.start);
-		Some(result)
-	}
-}
-
-pub(crate) struct Iter<'a>(btree_map::Iter<'a, u64, u64>);
-
-impl Iterator for Iter<'_> {
-	type Item = Range<u64>;
-	fn next(&mut self) -> Option<Range<u64>> {
-		let (&start, &end) = self.0.next()?;
-		Some(start..end)
-	}
-}
-
-impl DoubleEndedIterator for Iter<'_> {
-	fn next_back(&mut self) -> Option<Range<u64>> {
-		let (&start, &end) = self.0.next_back()?;
-		Some(start..end)
-	}
-}
-
-impl<'a> IntoIterator for &'a RangeSet {
-	type Item = Range<u64>;
-	type IntoIter = Iter<'a>;
-	fn into_iter(self) -> Iter<'a> {
-		self.iter()
-	}
-}
-
-#[cfg(test)]
-pub(crate) struct EltIter<'a> {
-	inner: btree_map::Iter<'a, u64, u64>,
-	next: u64,
-	end: u64,
-}
-
-#[cfg(test)]
-impl Iterator for EltIter<'_> {
-	type Item = u64;
-	fn next(&mut self) -> Option<u64> {
-		if self.next == self.end {
-			let (&start, &end) = self.inner.next()?;
-			self.next = start;
-			self.end = end;
+		match self {
+			Self::Empty => None,
+			Self::One(r) => {
+				let result = r.clone();
+				*self = Self::Empty;
+				Some(result)
+			}
+			Self::Tree(tree) => {
+				let (start, end) = tree.pop_first()?;
+				self.compact();
+				Some(start..end)
+			}
 		}
-		let x = self.next;
-		self.next += 1;
-		Some(x)
+	}
+
+	/// Visit overlapping runs in order, seeking past those wholly before x.
+	pub(crate) fn overlapping(&self, x: Range<u64>) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
+		let mut one = None;
+		let mut many = std::collections::btree_map::Range::default();
+		if !x.is_empty() {
+			match self {
+				Self::Empty => {}
+				Self::One(r) => one = (r.start < x.end && r.end > x.start).then(|| r.clone()),
+				Self::Tree(tree) => {
+					let first = self
+						.pred(x.start)
+						.filter(|r| r.end > x.start)
+						.map_or(x.start, |r| r.start);
+					many = tree.range(first..x.end);
+				}
+			}
+		}
+		one.into_iter().chain(many.map(|(&start, &end)| start..end))
 	}
 }
 
 #[cfg(test)]
-impl DoubleEndedIterator for EltIter<'_> {
-	fn next_back(&mut self) -> Option<u64> {
-		if self.next == self.end {
-			let (&start, &end) = self.inner.next_back()?;
-			self.next = start;
-			self.end = end;
+impl RangeSet {
+	pub(super) fn new() -> Self {
+		Self::default()
+	}
+
+	pub(super) fn max(&self) -> Option<u64> {
+		self.overlapping(0..u64::MAX).next_back().map(|r| r.end - 1)
+	}
+
+	pub(super) fn len(&self) -> usize {
+		match self {
+			Self::Empty => 0,
+			Self::One(_) => 1,
+			Self::Tree(tree) => tree.len(),
 		}
-		self.end -= 1;
-		Some(self.end)
+	}
+
+	pub(super) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
+		self.overlapping(0..u64::MAX).flatten()
 	}
 }

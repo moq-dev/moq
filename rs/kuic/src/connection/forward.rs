@@ -47,6 +47,32 @@ fn replace_inner(inner: &mut Inner, f: impl FnOnce(Inner) -> Inner) {
 }
 
 impl Connection {
+	/// Our address as reported by the peer on the handshake path, if any. The peer may lie.
+	pub fn observed_address(&self) -> Option<SocketAddr> {
+		route!(&self.inner, c => c.observed.map(|report| report.address))
+	}
+
+	/// Return the latest handshake-path report whose address differs from `previous`.
+	///
+	/// Start each observer at `None`. Intermediate reports may coalesce. After the last
+	/// report, closing the connection fails this wait even if the peer never supported it.
+	pub fn poll_observed_address(
+		&mut self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Result<SocketAddr, Error>> {
+		route!(&mut self.inner, c => {
+			if let Some(report) = c.observed && previous != Some(report.address) {
+				Poll::Ready(Ok(report.address))
+			} else if let Some(err) = c.streams.waits.lost() {
+				Poll::Ready(Err(err.clone()))
+			} else {
+				waiter.register(&mut c.streams.waits.observed_address);
+				Poll::Pending
+			}
+		})
+	}
+
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
 		#[cfg(test)]
 		if args.transport_config.many_route {
@@ -181,7 +207,7 @@ impl Connection {
 	/// The value returned may change after:
 	/// - the application performed some I/O on the connection
 	/// - a call was made to `handle_event`
-	/// - a call to `poll_transmit` returned `Some`
+	/// - a call to `poll_transmit`, whatever it returned
 	/// - a call was made to `handle_timeout`
 	#[must_use]
 	pub fn poll_timeout(&self) -> Option<Instant> {
@@ -254,7 +280,9 @@ impl Connection {
 	/// stopped with `code`, as if the peer had stopped it, and its own reset is held with the
 	/// others. Ready once none is left open, or with the reason the connection was lost first. A
 	/// peer that keeps opening streams keeps this waiting, so bound the wait, and call
-	/// [`Self::abandon_quiesce`] when it runs out.
+	/// [`Self::abandon_quiesce`] when it runs out. A stream opened once a quiesce began, abandoned
+	/// or not, still opens, but its writer sees it stopped with `code` at once and only its reset
+	/// goes out.
 	///
 	/// Behind the private `_quiesce` feature, outside semver: a WebTransport close's workaround
 	/// for a Chromium crash, which any release may remove once a shipping Chrome carries the fix.
@@ -510,6 +538,20 @@ impl Connection {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))
 	}
 
+	/// Run congestion control with controllers `factory` builds, from `now` on
+	///
+	/// Each path, and each address a path still keeps from before a migration, gets a controller
+	/// built from what it measured (smoothed RTT and current MTU) with fresh delivery counters,
+	/// told the probe target and the ACK-frequency parameters in force. Paths opened or migrated
+	/// to later build from `factory` too. A new controller hears nothing of the packets sent
+	/// before it: their acknowledgements, losses, CE marks, and spurious losses go unreported,
+	/// and count toward no persistent congestion, though they still count in flight until
+	/// resolved. Whether the connection probes for bandwidth ([`Self::bandwidth_probes`]) follows
+	/// the new controller, and an attempt to reach the probe target starts over.
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		route!(&mut self.inner, c => c.set_congestion(now, factory))
+	}
+
 	/// Resets path-specific settings.
 	///
 	/// This will force-reset several subsystems related to a specific network path.
@@ -551,8 +593,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT. Otherwise it sends a RESET_STREAM once the prefix is acknowledged,
-	/// which lets the peer discard any of it not yet read. False until the peer's parameters arrive.
+	/// accepts RESET_STREAM_AT. Otherwise it sends a plain RESET_STREAM immediately.
+	/// False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		route!(&self.inner, c => c.reset_stream_at())
 	}
@@ -573,7 +615,7 @@ impl Connection {
 	///
 	/// A probe goes out once the peer has been unheard for the probe interval, the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
-	/// derived from that timeout ([`transport::ping_interval`]); QUIC probes up to an eighth of
+	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
 	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
 	/// closes it.
@@ -640,6 +682,12 @@ impl Connection {
 	#[cfg(test)]
 	pub(crate) fn set_reordering(&mut self, packets: u32) {
 		route!(&mut self.inner, c => c.set_reordering(packets))
+	}
+
+	/// The `max_ack_delay` transport parameter the peer advertised
+	#[cfg(test)]
+	pub(crate) fn peer_max_ack_delay(&self) -> VarInt {
+		route!(&self.inner, c => c.peer_max_ack_delay())
 	}
 
 	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer
@@ -827,10 +875,10 @@ impl Connection {
 		})
 	}
 
-	/// Whether path 0 still keeps the handshake's packet number spaces, which the many-path route
-	/// drops once both are discarded
+	/// Whether the connection or its path 0 still keeps a handshake space, which each drops once
+	/// both are discarded
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {
-		route!(&self.inner, c => c.paths[c.paths.lowest()].spaces.has(SpaceId::Initial))
+		route!(&self.inner, c => c.holds_handshake_spaces())
 	}
 
 	/// Whether this end keeps the arrival times it reports in receive timestamps
@@ -841,6 +889,11 @@ impl Connection {
 	/// Whether the last transmit reported the sender application-limited
 	pub(crate) fn app_limited(&self) -> bool {
 		route!(&self.inner, c => c.app_limited())
+	}
+
+	/// Sit the bandwidth probe out until `until`, as a missed attempt does
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		route!(&mut self.inner, c => c.sit_out_bandwidth_probe(until))
 	}
 
 	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be
@@ -912,6 +965,11 @@ impl Connection {
 		route!(&self.inner, c => c.queued_retirements())
 	}
 
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		route!(&self.inner, c => c.queued_new_cids())
+	}
+
 	/// Path `id`'s packet threshold
 	pub(crate) fn reordering(&self, id: crate::path::Id) -> Option<u32> {
 		route!(&self.inner, c => c.reordering(id))
@@ -946,8 +1004,20 @@ impl Connection {
 	}
 
 	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
-	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id) {
-		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id, sequence: u64) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id, sequence))
+	}
+
+	/// The newest sequence this end issued for path `id`, 0 before it issued any
+	pub(crate) fn newest_local_cid(&self, id: crate::path::Id) -> u64 {
+		route!(&self.inner, c => c.newest_local_cid(id))
+	}
+
+	/// The oldest of this end's connection IDs for path `id` that expired and the peer has yet to
+	/// retire
+	#[cfg(test)]
+	pub(crate) fn expired_unretired_cid(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.expired_unretired_cid(id))
 	}
 
 	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does

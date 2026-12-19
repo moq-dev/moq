@@ -18,10 +18,15 @@
  *     bun media.ts --url ... --fault silent-audio --cases none --expect-fail "audio tone"
  *     bun media.ts --url ... --lag --cases late-join --expect-fail "late join reaches live"
  *     bun media.ts --url ... --publisher native --broadcast B [--cases audio-switch]
+ *     bun media.ts --url ... --moq target/debug/moq --echo-check target/debug/interop-echo --cases feedback --focused
  *
  * `--publisher native` watches a broadcast someone else publishes with the same pattern (interop.sh
  * runs ffmpeg into the Rust CLI, see `src/native.ts`) instead of opening the fixture, so only the
  * cases that need nothing from the publisher's page run.
+ *
+ * The `feedback` case reads the player's viewer feedback back through the Rust CLI's `export echo`
+ * and checks it with `interop-echo`, so it needs `--moq` and `--echo-check`, the binaries to run.
+ * It runs by default, so the plain runs above need both too.
  *
  * The AAC cases need a publisher that can encode AAC, which Chromium does only through a platform
  * encoder. Where it has none, selecting them exits {@link SKIPPED} after the capability probe.
@@ -94,6 +99,7 @@ const CASES = [
 	"audio-format",
 	"audio-switch",
 	"mute-volume",
+	"feedback",
 ] as const;
 
 /** Cases that need the publisher to encode AAC, run only when selected. */
@@ -122,6 +128,8 @@ const { values } = parseArgs({
 		leak: { type: "boolean", default: false },
 		lag: { type: "boolean", default: false },
 		"expect-fail": { type: "string" },
+		moq: { type: "string" },
+		"echo-check": { type: "string" },
 	},
 });
 
@@ -155,16 +163,23 @@ if (
 	(values.focused && (values.cases === undefined || selected.size === 0)) ||
 	(values.publisher !== "fixture" && !native) ||
 	native !== (values.broadcast !== undefined) ||
-	(native && (fault !== "none" || values.leak || values.lag || requestedPublisher !== "chromium"))
+	(native && (fault !== "none" || values.leak || values.lag || requestedPublisher !== "chromium")) ||
+	(selected.has("feedback") && (values.moq === undefined || values["echo-check"] === undefined))
 ) {
 	console.error(
-		`usage: media.ts --url U [--publisher-engine ${ENGINES.join("|")}] [--player-engine ${ENGINES.join("|")}] [--timeout S>0] [--fault ${FAULTS.join("|")}] [--cases none|${KNOWN.join(",")}] [--focused] [--leak] [--lag] [--expect-fail TEXT]\n` +
+		`usage: media.ts --url U [--publisher-engine ${ENGINES.join("|")}] [--player-engine ${ENGINES.join("|")}] [--timeout S>0] [--fault ${FAULTS.join("|")}] [--cases none|${KNOWN.join(",")}] [--focused] [--leak] [--lag] [--expect-fail TEXT] [--moq PATH --echo-check PATH (required by feedback)]\n` +
 			`       media.ts --url U --publisher native --broadcast B [--player-engine ${ENGINES.join("|")}] [--cases none|${NATIVE_CASES.join(",")}] [--expect-fail TEXT]`,
 	);
 	process.exit(2);
 }
 const publisherEngine = requestedPublisher as Engine;
 const playerEngine = requestedPlayer as Engine;
+if (publisherEngine !== "chromium" && selected.delete("capture-denial")) {
+	console.error(
+		`SKIP capture-denial: Playwright cannot change camera and microphone grants mid-context in ${publisherEngine}`,
+	);
+	if (selected.size === 0) process.exit(SKIPPED);
+}
 const wants = (name: Case) => selected.has(name);
 
 // process.exit narrows `url` above, but not inside the function declarations below.
@@ -716,8 +731,7 @@ function assertMedia(samples: Sample[], label: string): void {
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
- * as any other. A format change mints a new rendition track, so following it at all is the check,
- * not how it switches. The longest gap is reported.
+ * as any other. A tap on the same graph counts every silent quantum across the handoff.
  */
 async function followAudio(
 	player: Page,
@@ -728,18 +742,62 @@ async function followAudio(
 ): Promise<void> {
 	console.error(`=== ${label} ===`);
 	const before = await readPlayerState(player);
-	await change();
-	const window = await observe(player, playerErrors, label);
+	const tap = await player.locator(SELECTORS.watch).evaluateHandle(async (el: MoqWatch, floor) => {
+		const root = el.audio.out.root.peek();
+		if (!root) throw new Error("missing player audio output");
+		await root.context.audioWorklet.addModule("/gap-worklet.js");
+		const node = new AudioWorkletNode(root.context, "gap", { numberOfOutputs: 0, processorOptions: { floor } });
+		const disconnect = () => {
+			root.disconnect(node);
+			node.port.close();
+		};
+		// Wait for the audio thread to start measuring before triggering the change.
+		const ready = Promise.withResolvers<void>();
+		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		node.onprocessorerror = () => {
+			ready.resolve();
+			report.resolve(undefined);
+		};
+		node.port.onmessage = ({ data }) => {
+			if (data === "ready") ready.resolve();
+			else report.resolve(data);
+		};
+		root.connect(node);
+		await ready.promise;
+		return {
+			disconnect,
+			async finish() {
+				if (el.audio.out.root.peek() !== root || root.context.state !== "running") return;
+				node.port.postMessage("finish");
+				return report.promise;
+			},
+		};
+	}, AUDIBLE_RMS);
+	let window: Awaited<ReturnType<typeof observe>>;
+	let report: { rendered: number; millis: number } | undefined;
+	try {
+		await change();
+		window = await observe(player, playerErrors, label);
+		report = await tap.evaluate((tap) => tap.finish());
+	} finally {
+		await tap.evaluate((tap) => tap.disconnect());
+		await tap.dispose();
+	}
 	const samples = window.samples;
 	const first = samples.findIndex((sample) => arrived(sample, before));
-	await window.grade(() => followed(samples, first, before, arrived, label));
 	const now = samples[samples.length - 1];
-	// Reported rather than gated: today's player rebuffers across a re-minted or swapped track, so
-	// the window above grades only the agreement the cold start is held to.
+	const gap = report?.millis ?? Number.NaN;
+	await window.grade(() => {
+		followed(samples, first, before, arrived, label);
+		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
+		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
+		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
+		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
+	});
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +
 			`-> ${now.audioRendition}:${now.audioTrack} ${now.audioCodec} ${now.audioSampleRate}Hz x${now.audioChannels}, ` +
-			`longest audio gap ${longestGap(samples)}ms`,
+			`longest audio gap ${gap.toFixed(2)}ms`,
 	);
 }
 
@@ -763,25 +821,6 @@ function followed(
 		label,
 		() => "the player went back to the audio it had before the change",
 	);
-}
-
-/**
- * The longest stretch of a window the player spent without the tone, in milliseconds: from the first
- * sample that lost it, stalled or silent, to the next that carried it again.
- */
-function longestGap(samples: Sample[]): number {
-	let longest = 0;
-	let since: number | undefined;
-	for (const sample of samples) {
-		const playing = sample.toneStep !== undefined && !sample.audioStalled;
-		if (!playing) since ??= sample.at;
-		else if (since !== undefined) {
-			longest = Math.max(longest, sample.at - since);
-			since = undefined;
-		}
-	}
-	if (since !== undefined) longest = Math.max(longest, (samples.at(-1)?.at ?? since) - since);
-	return Math.round(longest);
 }
 
 /** The audio renditions the player's catalog offers. Evaluates, so only after the player's gesture. */
@@ -901,16 +940,15 @@ const browsers: Browser[] = [];
 
 // One browser per role. Chromium's default autoplay behavior varies with engagement and when the
 // graph is built, so require a gesture in this QA run. Pages in one browser share a renderer
-// scheduler, and the one that is not frontmost is throttled and reported hidden. Chromium plays to
-// its fake output clock: on the private null sink interop.sh provides for Firefox, Chromium's graph
-// barely advances.
+// scheduler, and the one that is not frontmost is throttled and reported hidden.
 async function browserFor(role: Role, args: string[] = []): Promise<Browser> {
 	const engine = role === "publisher" ? publisherEngine : playerEngine;
 	console.error(`=== launching ${engine} ${role} ===`);
+	// Chromium barely advances on the private PulseAudio sink interop.sh starts for Firefox on
+	// Linux. Elsewhere leave output at its default. Headless Playwright already passes --mute-audio.
+	const output = process.platform === "linux" ? ["--disable-audio-output"] : [];
 	const browser = await launch(
-		engine === "chromium"
-			? ["--autoplay-policy=document-user-activation-required", "--disable-audio-output", ...args]
-			: [],
+		engine === "chromium" ? ["--autoplay-policy=document-user-activation-required", ...output, ...args] : [],
 		engine,
 	);
 	browsers.push(browser);
@@ -927,13 +965,15 @@ type SubscriberProps = {
 	delay?: string;
 	/** Pin the reader independently of the identity-aware publishers. */
 	versions?: string;
+	/** The player's `echo` attribute: the name it publishes feedback under where the catalog solicits it. */
+	echo?: string;
 };
 
 /** Open a subscriber page and wait for the player to start sampling. Never reloads. */
 async function subscriber(
 	broadcast: string,
 	label: string,
-	{ muted = false, trace = true, delay, versions }: SubscriberProps = {},
+	{ muted = false, trace = true, delay, versions, echo }: SubscriberProps = {},
 ): Promise<[Page, BrowserErrors]> {
 	// visible="always" because the window is never frontmost in a headless run, and the default
 	// policy would stop downloading video and leave the canvas black.
@@ -945,6 +985,7 @@ async function subscriber(
 	};
 	if (delay !== undefined) params.delay = delay;
 	if (versions !== undefined) params.versions = versions;
+	if (echo !== undefined) params.echo = echo;
 	const [page, errors] = await open(
 		await browserFor("player"),
 		pageUrl(server.origin, "subscribe", params),
@@ -953,6 +994,73 @@ async function subscriber(
 	);
 	await waitForWatch(page);
 	return [page, errors];
+}
+
+/** The name the cold-start player publishes its feedback under. */
+const ECHO_NAME = "player";
+
+/**
+ * Where the fixture solicits feedback for `broadcast`: a sibling path of its own, so concurrent runs
+ * against one relay never read each other's viewers. Resolved like a URL, so from a root-level
+ * broadcast this names a root-level prefix.
+ */
+const feedbackPath = (broadcast: string) => `${broadcast.replace(/\.hang$/, "")}-viewers`;
+
+/**
+ * Read the player's feedback back through the Rust CLI's `export echo`, piped into `interop-echo`,
+ * which parses each snapshot as `hang::echo::Snapshot`. So a break in either side's feedback
+ * format, the browser's writer or Rust's schema, fails here. Every rendition the player reads has
+ * to be reported under its catalog ID, with frames received and decoded advancing.
+ */
+async function checkFeedback(player: Page, prefix: string): Promise<void> {
+	console.error("=== viewer feedback ===");
+	const renditions = await player.locator(SELECTORS.watch).evaluate((el: MoqWatch) => {
+		const catalog = el.broadcast.out.catalog.peek();
+		return [...Object.keys(catalog?.video?.renditions ?? {}), ...Object.keys(catalog?.audio?.renditions ?? {})];
+	});
+	check(
+		renditions.length === 2,
+		"feedback renditions",
+		() => `expected one video and one audio rendition: ${renditions}`,
+	);
+
+	// moq-cli takes the token on its own flag, so it rides SETUP where the version carries one.
+	const address = new URL(relay);
+	const token = address.searchParams.get("jwt");
+	address.searchParams.delete("jwt");
+	const connect = ["--connect", address.toString(), ...(token ? ["--connect-token", token] : [])];
+	const expected = `${prefix}/${ECHO_NAME}.echo`;
+	const reader = Bun.spawn([values.moq as string, ...connect, "--broadcast", prefix, "export", "echo"], {
+		stdout: "pipe",
+		stderr: "inherit",
+	});
+	let checker: Bun.Subprocess<ReadableStream, "pipe", "pipe"> | undefined;
+	let timer: Timer | undefined;
+	const deadline = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	try {
+		const spawned = Bun.spawn([values["echo-check"] as string, expected, ...renditions], {
+			stdin: reader.stdout,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		checker = spawned;
+		const exited = await Promise.race([spawned.exited, deadline]);
+		check(exited === 0, "viewer feedback", () =>
+			exited === "timeout"
+				? `no two advancing snapshots from ${expected} reported every rendition (${renditions}) decoding within ${timeoutMs} ms`
+				: `interop-echo exited ${exited}`,
+		);
+		console.error(`  ${(await new Response(spawned.stdout).text()).trim()}`);
+	} finally {
+		clearTimeout(timer);
+		checker?.kill();
+		reader.kill();
+		await Promise.all([checker?.exited, reader.exited]);
+		const errors = checker ? (await new Response(checker.stderr).text()).trim() : "";
+		if (errors) console.error(errors);
+	}
 }
 
 // A real click, so the page carries user activation. Every audio path is gated on it.
@@ -1058,11 +1166,9 @@ try {
 			skipped = true;
 			throw new Error("skipped");
 		}
-		[publisher, publisherErrors] = await open(
-			browser,
-			pageUrl(server.origin, "fixture", { url: relayFor(publisherEngine), broadcast, fault }),
-			"fixture",
-		);
+		const params: Record<string, string> = { url: relayFor(publisherEngine), broadcast, fault };
+		if (wants("feedback")) params["echo-path"] = feedbackPath(broadcast);
+		[publisher, publisherErrors] = await open(browser, pageUrl(server.origin, "fixture", params), "fixture");
 		sourcePage = publisher;
 
 		console.error("=== publisher readiness ===");
@@ -1102,7 +1208,10 @@ try {
 	console.error("=== cold start ===");
 	// No trace yet. DOM snapshots evaluate with a user gesture, and the player's graph is built
 	// after the first of those, so Chromium would start it running and the gate below would fail.
-	let [player, playerErrors] = await subscriber(broadcast, "player", { trace: false });
+	let [player, playerErrors] = await subscriber(broadcast, "player", {
+		trace: false,
+		echo: wants("feedback") ? ECHO_NAME : undefined,
+	});
 
 	// Video has to reach the canvas with no gesture at all: only audio is ever gated.
 	const first = await waitForState(player, playerErrors, {
@@ -1166,60 +1275,94 @@ try {
 		await measurePlayback(player, playerErrors, "cold start");
 	}
 
+	// Before any lifecycle case changes what the player reads.
+	if (wants("feedback")) await checkFeedback(player, feedbackPath(broadcast));
+
 	// A codec changes decoder identity; a VP8 resize does not. Measure through each
 	// transition, then keep checking pixels after its first new-generation picture.
 	if (wants("rename")) {
 		console.error("=== codec identity and coded-size changes ===");
-		const before = await readPlayerState(player);
-		await command(publisher, "changeVideoCodec");
-		const change = await observe(player, playerErrors, "codec rename");
-		const changed = change.samples;
-		const first = changed.findIndex(
-			(sample) =>
-				sample.generation === 1 &&
-				sample.videoCodec?.startsWith("vp8") &&
-				sample.videoTrack !== before.videoTrack,
-		);
-		await change.grade(() => {
-			check(first >= 0, "codec rename", () => `no renamed VP8 picture: ${JSON.stringify(changed.at(-1))}`);
-			check(
-				changed.slice(first).every((sample) => sample.frameId === undefined || sample.generation === 1),
-				"old track picture",
-				() => "a pre-switch picture appeared after the new codec's first picture",
-			);
-		});
-		const renamed = changed[first].videoTrack;
-		await measurePlayback(player, playerErrors, "after codec rename");
+		// Each transition paints the next generation.
+		let generation = 0;
 
-		await command(publisher, "resizeVideo");
-		const resize = await observe(player, playerErrors, "coded-size growth");
-		const resized = resize.samples;
-		const grown = resized.findIndex(
-			(sample) =>
-				sample.generation === 2 &&
-				sample.frameWidth === Pattern.WIDTH * 2 &&
-				sample.frameHeight === Pattern.HEIGHT * 2 &&
-				sample.videoCodedWidth === Pattern.WIDTH * 2 &&
-				sample.videoCodedHeight === Pattern.HEIGHT * 2,
-		);
-		await resize.grade(() => {
-			check(
-				grown >= 0,
-				"coded-size growth",
-				() => `no larger presented picture: ${JSON.stringify(resized.at(-1))}`,
+		const rename = async () => {
+			const before = await readPlayerState(player);
+			const target = before.videoCodec?.startsWith("vp8") ? "vp09" : "vp8";
+			const marked = ++generation;
+			await command(publisher, "changeVideoCodec");
+			const change = await observe(player, playerErrors, "codec rename");
+			const changed = change.samples;
+			const first = changed.findIndex(
+				(sample) =>
+					sample.generation === marked &&
+					sample.videoCodec?.startsWith(target) &&
+					sample.videoTrack !== before.videoTrack,
 			);
-			check(
-				resized.every((sample) => sample.videoTrack === renamed && sample.videoCodec?.startsWith("vp8")),
-				"resize keeps identity",
-				() => `VP8 resize changed track: ${JSON.stringify(resized.at(-1))}`,
+			await change.grade(() => {
+				check(
+					first >= 0,
+					"codec rename",
+					() => `no renamed ${target} picture: ${JSON.stringify(changed.at(-1))}`,
+				);
+				check(
+					changed
+						.slice(first)
+						.every((sample) => sample.frameId === undefined || sample.generation === marked),
+					"old track picture",
+					() => "a pre-switch picture appeared after the new codec's first picture",
+				);
+			});
+			await measurePlayback(player, playerErrors, "after codec rename");
+		};
+
+		// VP8 has no level in its codec string, so growing past the ceiling keeps its track.
+		const resize = async () => {
+			const before = await readPlayerState(player);
+			const marked = ++generation;
+			await command(publisher, "resizeVideo");
+			const resize = await observe(player, playerErrors, "coded-size growth");
+			const resized = resize.samples;
+			const grown = resized.findIndex(
+				(sample) =>
+					sample.generation === marked &&
+					sample.frameWidth === Pattern.WIDTH * 2 &&
+					sample.frameHeight === Pattern.HEIGHT * 2 &&
+					sample.videoCodedWidth === Pattern.WIDTH * 2 &&
+					sample.videoCodedHeight === Pattern.HEIGHT * 2,
 			);
-			check(
-				resized.slice(grown).every((sample) => sample.frameId === undefined || sample.generation === 2),
-				"old track picture",
-				() => "a pre-resize picture appeared after the first larger picture",
-			);
-		});
-		await measurePlayback(player, playerErrors, "after coded-size growth");
+			await resize.grade(() => {
+				check(
+					grown >= 0,
+					"coded-size growth",
+					() => `no larger presented picture: ${JSON.stringify(resized.at(-1))}`,
+				);
+				check(
+					resized.every(
+						(sample) => sample.videoTrack === before.videoTrack && sample.videoCodec?.startsWith("vp8"),
+					),
+					"resize keeps identity",
+					() => `VP8 resize changed track: ${JSON.stringify(resized.at(-1))}`,
+				);
+				check(
+					resized
+						.slice(grown)
+						.every((sample) => sample.frameId === undefined || sample.generation === marked),
+					"old track picture",
+					() => "a pre-resize picture appeared after the first larger picture",
+				);
+			});
+			await measurePlayback(player, playerErrors, "after coded-size growth");
+		};
+
+		// Rename onto VP8 and resize it, or, when default selection already chose VP8 (Firefox), resize
+		// it first and then rename onto VP9.
+		if ((await readPlayerState(player)).videoCodec?.startsWith("vp8")) {
+			await resize();
+			await rename();
+		} else {
+			await rename();
+			await resize();
+		}
 	}
 
 	// ── pause and resume ─────────────────────────────────────────────────────

@@ -57,7 +57,3 @@ Add workspace-unique `swole::bench` targets:
 
 Public API: none (simulated UDP and spawner adapters stay behind
 `test-support`). Wire: none.
-
-## Required
-
-- [Build a shared seeded network-simulation swole benchmark harness](/quest/0.22.x/bench-coverage/sim-harness.md) - provides the protocol-agnostic seeded UDP network, `KIO_SIM_SEED` runner, and `swole::Counter` metrics

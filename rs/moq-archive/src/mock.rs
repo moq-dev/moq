@@ -17,6 +17,7 @@ use object_store::{
 /// One call made against a [`Mock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Op {
+	Delimiter(String),
 	Get(String),
 	Put(String),
 	Delete(String),
@@ -40,6 +41,10 @@ struct State {
 	fail_deletes: Vec<String>,
 	/// Streaming listings end with an error after every entry.
 	fail_lists: bool,
+	fail_delimiter: bool,
+	snapshot: Option<Arc<InMemory>>,
+	lose_reply: Option<String>,
+	stall_offset: Option<Path>,
 	/// Streaming listings yield entries in descending order, like a backend that promises none.
 	unordered: bool,
 	/// PUTs whose path contains any of these wait until [`Mock::release`].
@@ -50,7 +55,7 @@ struct State {
 	/// a prefix.
 	deny_missing: bool,
 	/// When each key was last PUT through this mock, which [`Mock::expire`] ages.
-	uploaded: HashMap<Path, kio::clock::Instant>,
+	uploaded: HashMap<Path, (kio::clock::Instant, Option<kio::clock::Wall>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +132,39 @@ impl Mock {
 		self
 	}
 
+	/// Freeze only LIST visibility. GETs continue to see the current bucket.
+	pub async fn snapshot(&self) {
+		let copy = Arc::new(InMemory::new());
+		let mut listing = self.inner.list(None);
+		while let Some(meta) = listing.try_next().await.unwrap() {
+			copy.put(&meta.location, PutPayload::new()).await.unwrap();
+		}
+		self.state().snapshot = Some(copy);
+	}
+
+	pub fn catch_up(&self) {
+		self.state().snapshot = None;
+	}
+
+	fn listing_store(&self) -> Arc<dyn ObjectStore> {
+		match self.state().snapshot.clone() {
+			Some(snapshot) => snapshot,
+			None => self.inner.clone(),
+		}
+	}
+
+	pub fn lose_reply(&self, pattern: &str) {
+		self.state().lose_reply = Some(pattern.into());
+	}
+
+	pub fn stall_offset(&self, offset: Path) {
+		self.state().stall_offset = Some(offset);
+	}
+
+	pub fn fail_delimiter(&self) {
+		self.state().fail_delimiter = true;
+	}
+
 	pub fn fail_lists(&self) -> &Self {
 		self.state().fail_lists = true;
 		self
@@ -186,7 +224,7 @@ impl Mock {
 			let expired: Vec<Path> = state
 				.uploaded
 				.iter()
-				.filter(|(_, at)| now.saturating_duration_since(**at) >= age)
+				.filter(|(_, (at, _))| now.saturating_duration_since(*at) >= age)
 				.map(|(path, _)| path.clone())
 				.collect();
 			for path in &expired {
@@ -219,11 +257,30 @@ impl Mock {
 			prefix: prefix.map(ToString::to_string).unwrap_or_default(),
 			offset: offset.map(ToString::to_string),
 		});
+		let store = self.listing_store();
 		let listed = match offset {
-			Some(offset) => self.inner.list_with_offset(prefix, offset),
-			None => self.inner.list(prefix),
+			Some(offset) => store.list_with_offset(prefix, offset),
+			None => store.list(prefix),
 		};
+		// InMemory uses the host wall clock. Date the listing by
+		// the mock PUT times so that hours of storage history take no real time.
+		let mock = self.clone();
+		let listed = listed
+			.map_ok(move |mut meta| {
+				if let Some(&(_, Some(wall))) = mock.state().uploaded.get(&meta.location) {
+					#[expect(clippy::disallowed_types, reason = "convert kio wall time to object_store metadata")]
+					let modified = std::time::SystemTime::from(wall);
+					meta.last_modified = modified.into();
+				}
+				meta
+			})
+			.boxed();
 		let state = self.state();
+		if let Some(blocked) = &state.stall_offset
+			&& Some(blocked) == offset
+		{
+			return futures::stream::pending().boxed();
+		}
 		let listed = match state.unordered {
 			true => futures::stream::once(async move {
 				let mut metas: Vec<ObjectMeta> = listed.try_collect().await?;
@@ -273,7 +330,21 @@ impl ObjectStore for Mock {
 		}
 		self.wait_held(location).await;
 		let put = self.inner.put_opts(location, payload, opts).await?;
-		self.state().uploaded.insert(location.clone(), kio::clock::now());
+		self.state().uploaded.insert(
+			location.clone(),
+			(
+				kio::clock::now(),
+				kio::clock::Installed::current().map(|clock| clock.wall()),
+			),
+		);
+		if self
+			.state()
+			.lose_reply
+			.take_if(|pattern| location.as_ref().contains(pattern.as_str()))
+			.is_some()
+		{
+			return Err(unsupported("lost PUT response"));
+		}
 		Ok(put)
 	}
 
@@ -342,7 +413,11 @@ impl ObjectStore for Mock {
 	}
 
 	async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-		self.inner.list_with_delimiter(prefix).await
+		self.log(Op::Delimiter(prefix.map(ToString::to_string).unwrap_or_default()));
+		if self.state().fail_delimiter {
+			return Err(unsupported("list_with_delimiter"));
+		}
+		self.listing_store().list_with_delimiter(prefix).await
 	}
 
 	async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {

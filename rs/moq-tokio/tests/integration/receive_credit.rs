@@ -152,7 +152,9 @@ pub(crate) async fn dial(
 	addr: std::net::SocketAddr,
 	transport: driver::transport::Config,
 ) -> (driver::endpoint::Endpoint, driver::connection::Connection) {
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -342,7 +344,10 @@ async fn bufferbloat_is_not_a_stuck_window() {
 	let payload = Bytes::from(vec![3u8; WINDOW / (2 * STREAMS)]);
 	let mut tasks = Vec::with_capacity(STREAMS);
 	for index in 0..STREAMS {
-		let (track, mut sub) = setup.subscribe(&index.to_string(), index as i8).await;
+		// One priority, so the link is shared and each group waits about one round. Strict
+		// priorities would leave the lowest stream's group waiting on every round of the others,
+		// which outlasts its timeout whenever the run's throughput sags.
+		let (track, mut sub) = setup.subscribe(&index.to_string(), 0).await;
 		let payload = payload.clone();
 		tasks.push(tokio::spawn(async move {
 			for _ in 0..ROUNDS {
@@ -459,7 +464,9 @@ async fn reversed(version: &str) -> Reversed {
 	})()
 	.expect("certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");
@@ -473,7 +480,9 @@ async fn reversed(version: &str) -> Reversed {
 	.expect("server endpoint");
 	let addr = server.local_addr();
 
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -853,17 +862,24 @@ async fn javascript_exhausts(
 	let mut partial = partial_frame(&mut low).await;
 	read_partial(&mut partial, window * 3 / 4).await;
 
-	// Half the window, which only fits once the low frame lets go.
-	commands.write_all(&b"high\n"[..]).await.unwrap();
-	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
-	let err = kio::clock::timeout(TIMEOUT, partial.read_chunk())
-		.await
+	// On the current-thread runtime the driver wakes this read before the next I/O
+	// turn. Park it before asking for another half-window. Waiting for high first
+	// lets the publisher answer STOP_SENDING with a lite-06 SUBSCRIBE_DROP, which
+	// can settle a subsequent refill as Old instead of exposing the local eviction.
+	let (stopped, sent) = tokio::join!(
+		biased;
+		kio::clock::timeout(TIMEOUT, partial.read_chunk()),
+		commands.write_all(b"high\n"),
+	);
+	sent.unwrap();
+	let err = stopped
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
 	assert!(
 		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
 		"{version}: {err}"
 	);
+	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
@@ -898,7 +914,9 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let pem = dir.path().join("cert.pem");
 	std::fs::write(&pem, cert.pem()).expect("write certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");

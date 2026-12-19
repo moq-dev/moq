@@ -30,26 +30,28 @@ if [[ ${#shims[@]} -ne 1 ]]; then
     echo "rs: expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
     exit 1
 fi
-# The shim's directory is named after its crate. Nightly's fuzz job finds the corpus
-# directory to cache the same way (.github/workflows/nightly.yml, Locate corpus).
-crate=$(basename "$(dirname "${shims[0]}")")
-dir=rs/$crate/fuzz
-
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "rs: cargo-fuzz is missing: cargo install --locked cargo-fuzz" >&2
     exit 1
 fi
 
-if ! rustup run nightly rustc --version >/dev/null 2>&1; then
-    echo "rs: the nightly toolchain is missing: rustup toolchain install nightly" >&2
-    exit 1
+if ! sysroot=$(rustup run nightly rustc --print sysroot 2>/dev/null); then
+    if command -v nix >/dev/null; then
+        sysroot=$(nix build --no-link --print-out-paths .#rust-nightly)
+    else
+        echo "rs: the nightly toolchain is missing: rustup toolchain install nightly" >&2
+        exit 1
+    fi
 fi
 
+corpora=("fuzz/corpus/$target")
+mkdir -p "${corpora[0]}"
 if [[ "$action" == run ]]; then
+    crate=$(basename "$(dirname "${shims[0]}")")
     # By manifest, since a crate may also depend on its own published release (qmux, moq-auth).
-    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features _fuzz --example fuzz-seeds -- "$dir"/seeds
+    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features _fuzz --example fuzz-seeds -- fuzz/seeds
+    corpora+=("fuzz/seeds/$target")
 fi
-mkdir -p "$dir"/corpus/"$target"
 
 # fuzz/ is its own workspace, so nothing building the root one compiles libFuzzer. Its
 # gitignored lockfile starts from the root's every time, so the crates under test resolve
@@ -64,15 +66,10 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 # Nix-provided cargo ahead of the rustup shim, so the `+` form is not
 # understood, and cargo-fuzz shells out to a bare `cargo` and `rustc` anyway.
 # Both have to be the nightly ones or the sanitizer flags are rejected.
-sysroot=$(rustup run nightly rustc --print sysroot)
 export PATH="$sysroot/bin:$PATH"
 
 # Nightly checks the trait solver's recursion depth while compiling the model.
 # Fail here before an overflow becomes a hard error on stable.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 
-corpora=("$dir"/corpus/"$target")
-if [[ "$action" == run ]]; then
-    corpora+=("$dir"/seeds/"$target")
-fi
 cargo fuzz "$action" --fuzz-dir fuzz "$target" "${corpora[@]}" "$@"

@@ -133,7 +133,7 @@ struct Shared {
 	/// stretch removed since: the level the stretch decides on.
 	level: AtomicUsize,
 	/// The writer's clock, once [`clocked`](Self::clocked): the writer's end
-	/// less the frames from [`Producer::base`] to when it is due, as an `i32`
+	/// less the frames from [`Producer::base`] to when it is due, modulo 2^32
 	/// in the low half, and how far the reader may trail it before it skips
 	/// ahead in the high half, zero turning the stretch off. One word, so the reader never pairs one anchor's
 	/// clock with another's bound. Adding the frames to now less `consumed` to
@@ -239,6 +239,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		refill: false,
 		prime: latency,
 		demand: 0,
+		period: 0,
 		position: 0,
 		cleared: 0,
 		cushioned: 0,
@@ -280,6 +281,10 @@ pub(crate) struct Producer {
 	shared: Arc<Shared>,
 }
 
+fn clock_frames(duration: Duration, rate: u32) -> usize {
+	((duration.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize
+}
+
 impl Producer {
 	/// Declare that what was pushed so far is followed by a silence the writer
 	/// announced. Once it has played, the reader fills with comfort noise rather
@@ -315,11 +320,17 @@ impl Producer {
 			self.written = self.written.wrapping_add((convert.emitted - before) as usize);
 		}
 		self.declared = false;
-		let queued = self.written.wrapping_sub(self.shared.consumed.load(Ordering::Relaxed));
-		let frames = self.shared.queue().saturating_sub(queued);
+
 		let ends = self.shared.ends.load(Ordering::Relaxed);
-		let mut state = self.shared.resume.load(Ordering::Acquire);
-		while state & PENDING != 0 {
+		// Snapshot the pending marker before the playhead. If the callback
+		// clears it during the update, recompute the remaining cushion.
+		let frames = loop {
+			let state = self.shared.resume.load(Ordering::Acquire);
+			let queued = self.written.wrapping_sub(self.shared.consumed.load(Ordering::Acquire));
+			let frames = self.shared.queue().saturating_sub(queued);
+			if state & PENDING == 0 {
+				break frames;
+			}
 			// The reader has yet to reach the previous resume, so two declared
 			// silences fall within one latency. That resume clears this end too,
 			// and it already topped the queue up to the latency, so only a target
@@ -335,9 +346,9 @@ impl Producer {
 					self.written = self.written.wrapping_add(samples / self.channels);
 					return;
 				}
-				Err(current) => state = current,
+				Err(_) => continue,
 			}
-		}
+		};
 		self.shared.resume_at.store(self.written, Ordering::Relaxed);
 		self.shared.resume_frames.store(frames, Ordering::Relaxed);
 		self.shared.resume.store(PENDING | ends, Ordering::Release);
@@ -349,11 +360,11 @@ impl Producer {
 	/// Input frames are admitted only while their output has room, so a full
 	/// queue drops the newest audio rather than overwriting what is queued.
 	pub(crate) fn push(&mut self, input: &[f32]) -> Push {
-		self.shared.pushed.store(true, Ordering::Relaxed);
 		if !self.shared.read.load(Ordering::Relaxed) {
 			return Push::NotReady;
 		}
 		let push = self.queue(input);
+		self.shared.pushed.store(true, Ordering::Release);
 		let level = self.head().wrapping_sub(self.shared.played.load(Ordering::Relaxed));
 		self.shared.level.store(level, Ordering::Relaxed);
 		push
@@ -412,7 +423,7 @@ impl Producer {
 	/// `stretch` turns the stretch off. Without an anchor, the latency is the
 	/// clock.
 	pub(crate) fn due(&mut self, at: Instant, stretch: Duration) {
-		let frames = |duration: Duration| (duration.as_secs_f64() * self.rate as f64).round() as usize;
+		let frames = |duration| clock_frames(duration, self.rate);
 		let at = match at.checked_duration_since(self.base) {
 			Some(since) => frames(since),
 			None => frames(self.base - at).wrapping_neg(),
@@ -425,12 +436,12 @@ impl Producer {
 	pub(crate) fn due_frame(&mut self, at: usize, stretch: usize) {
 		// Within a few seconds of the writer's end, unless the caller's clock is
 		// off by hours, which saturates rather than wraps.
-		let clock = (self.head().wrapping_sub(at) as isize).clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+		let clock = self.head().wrapping_sub(at) as u32;
 		let stretch = u32::try_from(stretch).unwrap_or(u32::MAX);
 		// Released, so a reader that sees it also sees the target set before it.
 		self.shared
 			.anchor
-			.store(u64::from(stretch) << 32 | u64::from(clock as u32), Ordering::Release);
+			.store(u64::from(stretch) << 32 | u64::from(clock), Ordering::Release);
 		self.shared.clocked.store(true, Ordering::Release);
 	}
 
@@ -496,8 +507,8 @@ impl Producer {
 	/// placed at the instant its first frame is heard.
 	pub(crate) fn heard_in(&self, now: Instant) -> Duration {
 		let drained = self.shared.drained.load(Ordering::Relaxed);
-		let queued = (self.written as u32).wrapping_sub(drained as u32);
-		let now = (now.saturating_duration_since(self.base).as_secs_f64() * self.rate as f64).round() as usize;
+		let queued = (self.head() as u32).wrapping_sub(drained as u32);
+		let now = clock_frames(now.saturating_duration_since(self.base), self.rate);
 		let sounding = ((drained >> 32) as u32).wrapping_sub(now as u32) as i32;
 		Duration::from_secs_f64((queued as f64 + sounding.max(0) as f64) / self.rate as f64)
 	}
@@ -528,14 +539,20 @@ impl Convert {
 		// At most 20 ms of input, so one chunk's output stays bounded by the
 		// reader's rate however low the input's rate is.
 		let chunk = (input_rate as usize / 50).clamp(1, CHUNK);
-		let resampler = Async::new_poly(
-			output_rate as f64 / input_rate as f64,
-			1.0,
-			PolynomialDegree::Cubic,
-			chunk,
-			channels,
-			FixedAsync::Input,
-		)
+		// At sub-audio rates a 128-tap filter can hold minutes of output.
+		// Interpolation alone suffices for those upsampling ratios.
+		let resampler = if chunk < crate::resample::SINC_LEN && input_rate < output_rate {
+			Async::new_poly(
+				output_rate as f64 / input_rate as f64,
+				1.0,
+				PolynomialDegree::Linear,
+				chunk,
+				channels,
+				FixedAsync::Input,
+			)
+		} else {
+			crate::resample::Resampler::sinc(input_rate, output_rate, channels as u32, chunk, 1.0)
+		}
 		.expect("nonzero rates and chunk");
 		let output = vec![0.0; resampler.output_frames_max() * channels];
 
@@ -655,6 +672,7 @@ pub(crate) struct Consumer {
 	prime: usize,
 	/// Frames left in the device's callback as of the current read.
 	demand: usize,
+	period: usize,
 	/// Frames taken off the ring plus the comfort noise of each resume played
 	/// out: the writer's `written`, as far as the reader has reached.
 	position: usize,
@@ -693,19 +711,23 @@ impl Consumer {
 	/// Fill `output` with queued interleaved frames, and silence past them.
 	pub(crate) fn read(&mut self, output: &mut [f32]) -> Read {
 		let demand = output.len() / self.channels;
-		self.read_at(output, host(), demand)
+		self.read_at(output, host(), demand, demand)
 	}
 
 	/// [`read`](Self::read), starting at `now`, with `demand` frames left in
 	/// the device's callback from there, which may outlast `output`: a refill
 	/// after an underrun waits until they are queued.
-	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize) -> Read {
-		let now = (now.saturating_duration_since(self.base).as_secs_f64() * self.rate as f64).round() as usize;
-		self.read_at_frame(output, now, demand)
+	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize, period: usize) -> Read {
+		let now = clock_frames(now.saturating_duration_since(self.base), self.rate);
+		self.read_at_frame(output, now, demand, period)
 	}
 
 	/// [`read_at`](Self::read_at) on the frame clock [`Producer::due_frame`] counts.
-	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
+	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize, period: usize) -> Read {
+		self.period = period;
+		self.read_period(output, now, demand)
+	}
+	fn read_period(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
 		let read = self.read_frames(output, now, demand);
 		// Published once the whole read is done: what it consumed sounds by its end.
 		let end = now.wrapping_add(output.len() / self.channels);
@@ -720,7 +742,7 @@ impl Consumer {
 		self.now = now;
 		let whole = output.len() - output.len() % self.channels;
 		output[whole..].fill(0.0);
-		if !self.shared.pushed.load(Ordering::Relaxed) {
+		if !self.shared.pushed.load(Ordering::Acquire) {
 			// A silence declared before any audio, as for a listener joining a muted talker.
 			if self.declared() {
 				self.comfort.fill(&mut output[..whole]);
@@ -735,7 +757,7 @@ impl Consumer {
 		let joined = self.joined;
 		let skipped = self.skip(joined);
 		let padded = self.pad(joined, &mut output[..whole]);
-		let read = padded + self.fill(&mut output[padded..whole]);
+		let read = padded + self.fill(&mut output[padded..whole], padded / self.channels);
 		if read < whole {
 			if self.declared() {
 				self.comfort.fill(&mut output[read..whole]);
@@ -787,8 +809,11 @@ impl Consumer {
 		let playhead = self.playhead();
 		if self.shared.clocked.load(Ordering::Acquire) {
 			let anchor = self.shared.anchor.load(Ordering::Acquire);
-			let clock = anchor as u32 as i32 as isize as usize;
-			let lag = clock.wrapping_add(self.now + elapsed).wrapping_sub(playhead) as isize;
+			// Only the difference is signed. Both absolute clocks can wrap many times.
+			let clock = anchor as u32;
+			let lag = clock
+				.wrapping_add(self.now.wrapping_add(elapsed) as u32)
+				.wrapping_sub(playhead as u32) as i32;
 			return (lag as i64, (anchor >> 32) as i64);
 		}
 		// The target counts the device's delay, which the queue does not hold,
@@ -928,6 +953,7 @@ impl Consumer {
 		if frames == left {
 			self.position = self.position.wrapping_add(self.cushioned);
 			self.cushioned = 0;
+			self.shared.consumed.store(self.position, Ordering::Release);
 			self.cleared = self.shared.resume.swap(0, Ordering::AcqRel) & !PENDING;
 			// The next utterance follows, which no splice reaches back across.
 			if let Some(stretch) = &mut self.stretch {
@@ -938,7 +964,7 @@ impl Consumer {
 	}
 
 	/// Fill `output` from the queue, returning the samples written.
-	fn fill(&mut self, output: &mut [f32]) -> usize {
+	fn fill(&mut self, output: &mut [f32], padded: usize) -> usize {
 		if self.refill && !self.shared.finished.load(Ordering::Relaxed) {
 			// One window for the stretch and what is left of the device's
 			// callback: the least that resumes without running dry again at
@@ -985,7 +1011,7 @@ impl Consumer {
 
 			self.feed((output.len() - done) / channels);
 			if self.stretch.as_ref().is_some_and(|stretch| stretch.due()) {
-				let decision = self.decision(done / channels);
+				let decision = self.decision(padded + done / channels);
 				let stretch = self.stretch.as_mut().expect("checked above");
 				self.accelerated += stretch.next(decision).max(0) as u64;
 			}
@@ -1035,7 +1061,7 @@ impl Consumer {
 				depth,
 				trough,
 				bound: bound as f64,
-				read: self.demand as f64,
+				read: self.period as f64,
 			},
 		)
 	}
@@ -1123,7 +1149,7 @@ impl Consumer {
 
 	/// Frames ready to read, or zero before the writer's first push.
 	pub(crate) fn available(&self) -> usize {
-		if !self.shared.pushed.load(Ordering::Relaxed) {
+		if !self.shared.pushed.load(Ordering::Acquire) {
 			return 0;
 		}
 		let buffered = self.ring.occupied_len() / self.channels;

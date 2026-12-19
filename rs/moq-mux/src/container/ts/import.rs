@@ -1075,6 +1075,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			None => {}
 		}
 
+		let rendition = Rendition {
+			container: self.container.clone(),
+			lang: language(descriptors),
+		};
 		let stream = match StreamType::from_u8(stream_type).ok() {
 			Some(StreamType::H264) => {
 				let track = self
@@ -1110,15 +1114,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			// Only ADTS-framed AAC (0x0F). 0x11 is LATM/LOAS, which uses a different
 			// framing and syncword, so it rides whole like any other undecoded stream.
-			Some(StreamType::AdtsAac) => Stream::Aac(self.framed(pid, Aac::default())),
+			Some(StreamType::AdtsAac) => Stream::Aac(self.framed(pid, rendition, Aac::default())),
 			// Legacy broadcast audio, carried verbatim. Both MP2 stream types
 			// (0x03 MPEG-1, 0x04 MPEG-2 half rate) share one parser; sample rate and
 			// channels always come from the frame header, not the PMT.
 			Some(StreamType::Mpeg1Audio | StreamType::Mpeg2HalvedSampleRateAudio) => {
-				self.legacy_stream(pid, &mp2::DESCRIPTOR)
+				self.legacy_stream(pid, rendition, &mp2::DESCRIPTOR)
 			}
-			Some(StreamType::DolbyDigitalUpToSixChannelAudio) => self.legacy_stream(pid, &ac3::DESCRIPTOR),
-			Some(StreamType::DolbyDigitalPlusUpTo16ChannelAudioForAtsc) => self.legacy_stream(pid, &eac3::DESCRIPTOR),
+			Some(StreamType::DolbyDigitalUpToSixChannelAudio) => self.legacy_stream(pid, rendition, &ac3::DESCRIPTOR),
+			Some(StreamType::DolbyDigitalPlusUpTo16ChannelAudioForAtsc) => {
+				self.legacy_stream(pid, rendition, &eac3::DESCRIPTOR)
+			}
 			// Opus rides private-data PES (0x06), distinguished from other private streams
 			// by an 'Opus' registration descriptor. Channels and the (always 48 kHz) rate
 			// come from the descriptors, so the importer is built up front. A channel code
@@ -1130,7 +1136,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							.broadcast
 							.unique_track(".opus", self.catalog.track_info(hang::catalog::PRIORITY.audio));
 						let mut config: hang::catalog::AudioConfig = config.into();
-						config.container = self.container.clone();
+						rendition.apply(&mut config);
 						Stream::Opus(Box::new(OpusStream {
 							import: opus::Import::new(track, self.reserve(), config)?,
 							last: None,
@@ -1147,7 +1153,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// DVB carries Dolby audio as private data, named by its descriptor rather than the
 			// ATSC stream types above; the frames are the same.
 			Some(StreamType::Mpeg2PacketizedData) if let Some(descriptor) = dvb_dolby(descriptors) => {
-				self.legacy_stream(pid, descriptor)
+				self.legacy_stream(pid, rendition, descriptor)
 			}
 			// 0x86 is ambiguous: DTS audio, or a non-conformant SCTE-35 mux without CUEI, which is
 			// sections a PES parse would abort on. Refuse it rather than guess.
@@ -1198,9 +1204,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
-	fn legacy_stream(&self, pid: Pid, descriptor: &'static legacy::Descriptor) -> Stream<E> {
+	fn legacy_stream(&self, pid: Pid, rendition: Rendition, descriptor: &'static legacy::Descriptor) -> Stream<E> {
 		Stream::Legacy(self.framed(
 			pid,
+			rendition,
 			Legacy {
 				descriptor,
 				format: (0, 0),
@@ -1208,7 +1215,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		))
 	}
 
-	fn framed<F: Framing>(&self, pid: Pid, codec: F) -> Box<FramedStream<E, F>> {
+	fn framed<F: Framing>(&self, pid: Pid, rendition: Rendition, codec: F) -> Box<FramedStream<E, F>> {
 		Box::new(FramedStream {
 			resync: Resync::new(pid.as_u16(), codec.suffix()),
 			skipped: 0,
@@ -1217,7 +1224,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			broadcast: self.broadcast.clone(),
 			reserved: Some(self.reserve()),
 			catalog: self.catalog.clone(),
-			container: self.container.clone(),
+			rendition,
 			tail: Vec::new(),
 			tail_pts: None,
 			tail_pes: PesStarts::default(),
@@ -1326,7 +1333,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.keep_stats(pid, Some(stats::Stream::new(".ts", stats::Class::Data)));
 			drop(section);
 		}
-		self.unclocked.remove(&pid);
 		if let Some(stream) = self.streams.get_mut(&pid)
 			&& let Stream::PesPacket(stream) = &mut *stream
 		{
@@ -1341,20 +1347,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			);
 		}
 		units += self.finish_stream(pid)?;
-		if let Some(stream) = self.streams.get(&pid) {
-			// A verbatim entry leaves with its stream; a decoded track's is recorded here.
-			if let Some(name) = self.recorded_media.remove(&pid)
-				&& stream.media_track_name().is_some()
-				&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
-			{
-				mpegts.tracks.remove(&name);
-			}
-		}
-		if let Some(stream) = self.streams.remove(&pid) {
-			// Finishing can publish a held frame, which its counters then include.
-			self.keep_stats(pid, stream.stats());
-			drop(stream);
-		}
+		// Retire the rendition first. A snapshot that still offers it without its PID
+		// or language would make a selective export cancel the track before its tail.
+		drop(self.retire_stream(pid));
+		self.remove_media_track(pid)?;
 		if unplaced > 0 {
 			*self.unplaced.entry(pid.as_u16()).or_default() += unplaced;
 		}
@@ -1529,6 +1525,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&& let Some(stream @ (Stream::H264 { .. } | Stream::H265 { .. })) = self.streams.get_mut(&pid)
 		{
 			// Video names no format it refuses.
+			let _record = self.catalog.reserve();
 			let units = stream.write(pending, false)?.units;
 			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
@@ -1564,6 +1561,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return self.damage(pid, &malformed!("PES payload truncated before its declared length"));
 		}
 
+		// Configuring lazy audio releases its own reservation inside write. Keep the first
+		// snapshot gated until record_media_track adds the PID and language alongside it.
+		let _record = (self.supports_mpegts
+			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
+			&& !self.recorded_media.contains_key(&pid))
+		.then(|| self.catalog.reserve());
 		let Wrote { units, refused } = stream.write(pending, batched)?;
 		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
@@ -1691,12 +1694,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// The refused stream may have been the last that moves the program clock, which the PCR
 		// then has to advance across a wrap for the streams left.
 		self.media_clock &= self.streams.values().any(Stream::media);
-		// A verbatim entry leaves with its stream; a decoded track's was recorded apart.
-		if let Some(name) = self.recorded_media.remove(&pid)
-			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
-		{
-			mpegts.tracks.remove(&name);
-		}
+		self.remove_media_track(pid)?;
 		*self.refused.entry(pid.as_u16()).or_default() += 1;
 		tracing::warn!(pid = pid.as_u16(), why, "refused a stream");
 		Ok(())
@@ -1842,6 +1840,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
+	/// Remove the metadata recorded separately for a decoded track. Verbatim streams own theirs.
+	fn remove_media_track(&mut self, pid: Pid) -> Result<()> {
+		if let Some(name) = self.recorded_media.remove(&pid)
+			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
+		{
+			mpegts.tracks.remove(&name);
+		}
+		Ok(())
+	}
+
 	/// Pick the imported program from a whole PAT and learn its PMT PID, so `decode_at`
 	/// reassembles that PMT and no other. A PAT naming another PID for the program moves the
 	/// reassembler there, and the catalog's `program.pmtPid` with it.
@@ -1854,6 +1862,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let Some((entry, alone)) = select(self.program, pat)? else {
 			return Ok(());
 		};
+		ensure!(
+			(1..=8190).contains(&entry.pmt_pid.as_u16()),
+			"invalid PMT PID {}",
+			entry.pmt_pid.as_u16()
+		);
 		let identity = (pat.transport_stream_id, entry.program_number);
 		if let Some((transport_stream_id, program_number)) = self.identity
 			&& (transport_stream_id, program_number) != identity
@@ -1968,7 +1981,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.streams.values().all(Stream::placed),
 			"TS private PES reached end of input without a media timestamp"
 		);
-		// EOF releases the decoder reservations of a short source.
+		// EOF can configure the last decoder too. Publish its PID with its rendition.
+		let _record = self.reserve();
 		self.initial_reservation = None;
 		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
 			let units = self.finish_stream(pid)?;
@@ -2196,16 +2210,10 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			let mut held = used.load(Ordering::Relaxed);
-			loop {
-				let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) else {
-					return false;
-				};
-				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
-					Ok(_) => return true,
-					Err(actual) => held = actual,
-				}
-			}
+			used.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+				held.checked_add(add).filter(|&sum| sum <= max)
+			})
+			.is_ok()
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),
@@ -3925,7 +3933,7 @@ trait Framing {
 		&mut self,
 		header: &Self::Header,
 		frame: &[u8],
-		container: &hang::catalog::Container,
+		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<Self::Import>>;
 
@@ -4066,7 +4074,7 @@ impl Framing for Aac {
 		&mut self,
 		header: &adts::Header,
 		frame: &[u8],
-		container: &hang::catalog::Container,
+		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<aac::Import>> {
 		let mut block = header.block(frame, 0)?;
@@ -4086,7 +4094,7 @@ impl Framing for Aac {
 			&mut block,
 		)?;
 		let mut config = aac::config(&asc)?;
-		config.container = container.clone();
+		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
 		let import = aac::Import::new(track, reserved, config)?;
 		self.asc = asc;
@@ -4166,16 +4174,16 @@ impl Framing for Legacy {
 		&mut self,
 		header: &legacy::Header,
 		_frame: &[u8],
-		container: &hang::catalog::Container,
+		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<legacy::Import>> {
-		let config = legacy::Config {
-			sample_rate: header.sample_rate,
-			channel_count: header.channel_count,
-			container: container.clone(),
-		};
+		// description stays None: legacy frames are self-describing and no in-repo consumer needs
+		// out-of-band config (TS export self-describes; WebCodecs cannot decode these codecs).
+		let mut config =
+			hang::catalog::AudioConfig::new(self.descriptor.codec.clone(), header.sample_rate, header.channel_count);
+		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
-		let import = legacy::Import::new(self.descriptor, track, reserved, config)?;
+		let import = legacy::Import::new(track, reserved, config)?;
 		self.format = (header.sample_rate, header.channel_count);
 		Ok(Some(import))
 	}
@@ -4198,8 +4206,7 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 	/// Reserves the rendition anew when `import` is built after `reserved` was released, or for the
 	/// next track after a config change.
 	catalog: crate::catalog::Producer<E>,
-	/// The container this importer publishes decoded renditions with.
-	container: hang::catalog::Container,
+	rendition: Rendition,
 	/// Partial frame left at the end of the previous PES. ISO 13818-1 doesn't require audio frames
 	/// to align with PES boundaries, so a legitimate mux can split one; it's reassembled here. A
 	/// lost or spliced PES makes the join garbage, which [`Resync`] then scans past.
@@ -4481,7 +4488,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					};
 					match self
 						.codec
-						.open(&frame.header, &data[offset..end], &self.container, track)?
+						.open(&frame.header, &data[offset..end], &self.rendition, track)?
 					{
 						Some(import) => self.import.insert(import),
 						// Skip the frame, and stop withholding the catalog for this track; it
@@ -4694,6 +4701,32 @@ impl OpusStream {
 
 /// The `stream_id` of a padding_stream PES (ISO 13818-1 Table 2-22).
 const PADDING_STREAM: u8 = 0xbe;
+
+/// What a stream's renditions carry beyond what their frames configure.
+#[derive(Clone)]
+struct Rendition {
+	/// The container this importer publishes decoded renditions with.
+	container: hang::catalog::Container,
+	/// The BCP-47 language of the stream's first `ISO_639_language_descriptor` record.
+	lang: Option<String>,
+}
+
+impl Rendition {
+	/// Stamp the container and language onto a rendition its first frame configured.
+	fn apply(&self, config: &mut hang::catalog::AudioConfig) {
+		config.container = self.container.clone();
+		config.lang = self.lang.clone();
+	}
+}
+
+/// The language of the first record of a stream's `ISO_639_language_descriptor` (ISO 13818-1
+/// 2.6.18), as a BCP-47 tag.
+fn language(descriptors: &[catalog::Descriptor]) -> Option<String> {
+	let descriptor = descriptors.iter().find(|d| d.tag == 0x0a)?;
+	// Each record is a 3-byte ISO_639_language_code and an audio_type byte.
+	let record: &[u8; 4] = descriptor.data.first_chunk()?;
+	crate::container::lang::iso639(&record[..3])
+}
 
 /// Whether any PMT registration descriptor (tag 0x05) names `format`, the 4-byte
 /// `format_identifier` identifying the codec of a private-data (0x06) stream. A stream can carry
@@ -5215,7 +5248,11 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		let pid = mpeg2ts::ts::Pid::new(0x61).unwrap();
-		let mut stream = import.legacy_stream(pid, &super::mp2::DESCRIPTOR);
+		let rendition = super::Rendition {
+			container: hang::catalog::Container::Legacy,
+			lang: None,
+		};
+		let mut stream = import.legacy_stream(pid, rendition, &super::mp2::DESCRIPTOR);
 		let super::Stream::Legacy(legacy) = &mut stream else {
 			unreachable!();
 		};
@@ -10597,7 +10634,7 @@ pub(super) mod test {
 		import.finish_in_place().unwrap();
 		assert_eq!(import.stats().streams[&VIDEO].damaged, 1);
 
-		// Each group as published, its empty end marker included.
+		// Read the declared end separately from the media frames.
 		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
@@ -10614,13 +10651,16 @@ pub(super) mod test {
 				let frame = hang::container::Frame::decode(frame.read_all().await.unwrap()).unwrap();
 				frames.push((frame.timestamp.as_micros().unwrap(), frame.payload.is_empty()));
 			}
+			if groups.is_empty() {
+				assert_eq!(group.end(), Some(1_080_000));
+			}
 			groups.push(frames);
 		}
 		let us = |ms: u64| u128::from(at(ms)) * 1_000_000 / 90_000;
 		assert_eq!(
 			groups,
 			[
-				vec![(us(0), false), (us(40), false), (us(80), true)],
+				vec![(us(0), false), (us(40), false)],
 				vec![(us(1200), false), (us(1040), false), (us(1280), false)],
 			],
 			"the first group ends at the break, one frame after its last picture"
@@ -11624,10 +11664,34 @@ pub(super) mod test {
 		assert!(err(&[0x80, 0x81, 4, 255, 0x60, 0x14, 0xc0]).contains("trailing"));
 	}
 
-	/// PAT/PMT for an MP2 PID plus an Opus PID whose extension body is `extension`.
+	/// A stream's language is its descriptor's first whole record, unless that record is `und` or
+	/// truncated; the descriptor itself is kept verbatim either way.
+	#[test]
+	fn language_reads_the_first_whole_record() {
+		let language = |data: &'static [u8]| {
+			super::language(&[
+				super::catalog::Descriptor {
+					tag: 0x05,
+					data: bytes::Bytes::from_static(b"eng\0"),
+				},
+				super::catalog::Descriptor {
+					tag: 0x0a,
+					data: bytes::Bytes::from_static(data),
+				},
+			])
+		};
+		assert_eq!(language(b"ger\0").as_deref(), Some("de"));
+		assert_eq!(language(b"spa\0eng\0").as_deref(), Some("es"));
+		assert_eq!(language(b"und\0eng\0"), None);
+		assert_eq!(language(b"eng"), None);
+		assert_eq!(language(b""), None);
+	}
+
+	/// PAT/PMT for an MP2 PID plus a German Opus PID whose extension body is `extension`.
 	fn opus_program(extension: &[u8]) -> Vec<u8> {
 		let mut descriptors = vec![0x05, 4, b'O', b'p', b'u', b's', 0x7f, extension.len() as u8];
 		descriptors.extend_from_slice(extension);
+		descriptors.extend_from_slice(&[0x0a, 4, b'g', b'e', b'r', 0]);
 		let mut data = psi_packets(0, &mut 0, &[], &pat_section(&[(1, 0x0100)]));
 		data.extend(psi_packets(
 			0x0100,
@@ -11670,6 +11734,7 @@ pub(super) mod test {
 			.find(|audio| audio.codec.to_string() == "opus")
 			.expect("the Opus track");
 		assert_eq!(opus.channel_count, 6);
+		assert_eq!(opus.lang.as_deref(), Some("de"));
 		let head = crate::codec::opus::Config::parse(&mut opus.description.as_deref().expect("an OpusHead")).unwrap();
 		assert_eq!(head.channel_count, 6);
 		let map = head.mapping.expect("family 255");
@@ -11924,9 +11989,10 @@ pub(super) mod test {
 		assert!(matches!(import.streams[&pid], super::Stream::H264 { .. }));
 	}
 
-	/// A PMT that changes a decoded stream's ES descriptors, here an audio language retag,
-	/// finishes its track: its rendition and `mpegts` entry leave the catalog, and the next PES
-	/// opens a rendition under a new name whose entry records the revised descriptors.
+	/// A PMT that changes a decoded stream's ES descriptors, here an audio language retag (which
+	/// also changes its BCP-47 `lang`), finishes its track: its rendition and `mpegts` entry leave
+	/// the catalog, and the next PES opens a rendition under a new name whose entry records the
+	/// revised descriptors.
 	#[test]
 	fn a_relabelled_decoded_stream_reopens_under_a_new_name() {
 		let _clock = crate::clock::mock();
@@ -11973,8 +12039,9 @@ pub(super) mod test {
 			.expect("the MP2 rendition")
 			.clone();
 		assert_eq!(language(&before, &old).as_ref(), b"eng\0");
+		assert_eq!(before.audio.renditions[&old].lang.as_deref(), Some("en"));
 
-		import.handle_pmt(pmt(b"fra\0")).unwrap();
+		import.handle_pmt(pmt(b"fre\0")).unwrap();
 		let between = catalog.snapshot();
 		assert!(
 			between.audio.renditions.is_empty(),
@@ -11997,7 +12064,8 @@ pub(super) mod test {
 			.expect("the relabelled rendition")
 			.clone();
 		assert_ne!(new, old);
-		assert_eq!(language(&after, &new).as_ref(), b"fra\0");
+		assert_eq!(language(&after, &new).as_ref(), b"fre\0");
+		assert_eq!(after.audio.renditions[&new].lang.as_deref(), Some("fr"));
 		let _finished = import.finish().unwrap();
 	}
 

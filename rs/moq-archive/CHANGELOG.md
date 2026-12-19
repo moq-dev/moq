@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A completed archive's track recorded without an end now drops just past its newest stored group rather than ending cleanly there: a read past it ends with `Error::Dropped`, while the track stays listed and its history stays served until the broadcast closes. A name the archive does not hold now fails its lookup with `NotFound`.
+
 ## [0.0.25](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.24...moq-archive-v0.0.25) - 2026-11-23
 
 ### Other

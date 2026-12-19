@@ -44,6 +44,11 @@ pub(super) mod sealed {
 		/// an origin.
 		fn identity(&self) -> Option<&moq_net::Identity>;
 
+		/// When the last reader failed, if the catalog may still withdraw it.
+		fn lost_at(&self) -> Option<Instant> {
+			None
+		}
+
 		/// Why the publisher left, while the export still plays out what it buffered before
 		/// reporting it.
 		fn departed(&self) -> Option<&crate::Error>;
@@ -86,6 +91,10 @@ pub(super) mod sealed {
 
 		fn identity(&self) -> Option<&moq_net::Identity> {
 			Export::identity(self)
+		}
+
+		fn lost_at(&self) -> Option<Instant> {
+			Export::lost_at(self)
 		}
 
 		fn departed(&self) -> Option<&crate::Error> {
@@ -280,6 +289,7 @@ impl<T: Followed> Follower<T> {
 					if let Some(missing) = self.poll_switch(waiter, &mut switching)? {
 						awaiting = Some(missing);
 					}
+					let lost = self.export.lost_at();
 					let next = self.export.poll_next(waiter);
 					awaiting = awaiting.filter(|_| !self.export.cataloged());
 					let end = match next {
@@ -341,7 +351,7 @@ impl<T: Followed> Follower<T> {
 					self.following(&end);
 					self.state = State::Settling {
 						end,
-						deadline: kio::clock::now().saturating_add(self.follow),
+						deadline: lost.unwrap_or_else(kio::clock::now).saturating_add(self.follow),
 					};
 				}
 				State::Settling { end, deadline } => {

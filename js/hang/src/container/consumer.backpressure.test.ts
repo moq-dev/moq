@@ -194,8 +194,11 @@ test("Consumer admits reads completing together one at a time against the max bu
 		const groups = Array.from({ length: 10 }, (_, sequence) => hooks.createEmpty(track, BigInt(sequence)));
 		await flush();
 		const large = new Uint8Array(2_000);
-		for (const group of groups) {
-			group.writeFrame({ payload: encodeFrame(large, Duration.micros(0)), timestamp: Time.Timestamp.now() });
+		for (const [i, group] of groups.entries()) {
+			group.writeFrame({
+				payload: encodeFrame(large, Duration.micros(0)),
+				timestamp: Time.Timestamp.fromMicros(i),
+			});
 		}
 		await flush();
 
@@ -231,7 +234,7 @@ test("Consumer charges a small view of a large wire frame the wire frame", async
 		for (let i = 0; i < 8; i++) {
 			padded.writeFrame({
 				payload: encodeFrame(padding, Duration.micros(10_000 + i)),
-				timestamp: Time.Timestamp.now(),
+				timestamp: Time.Timestamp.fromMicros(10_000 + i),
 			});
 		}
 		padded.finish();
@@ -404,13 +407,12 @@ test("Consumer reads what a promoted head already holds before skipping it under
 		// stamped on the wire before the later group's.
 		const between = hooks.createEmpty(track, 1n);
 		const later = hooks.createEmpty(track, 2n);
-		const early = Time.Timestamp.now();
 		later.writeFrame({
 			payload: encodeFrame(new Uint8Array(2_000), Duration.micros(20_000)),
-			timestamp: Time.Timestamp.now(),
+			timestamp: Time.Timestamp.fromMicros(20_000),
 		});
 		await flush();
-		between.writeFrame({ payload: encodeFrame(PAYLOAD, Duration.micros(10_000)), timestamp: early });
+		write(between, 10_000);
 
 		// Group 0 is skipped, but group 1 is read once promoted rather than skipped before its task runs.
 		expect(await consumer.next()).toMatchObject({ kind: "gap" });
@@ -452,13 +454,12 @@ test("Consumer raises a malformed frame in a head promoted under pressure", asyn
 		// A later group's large frame fills the max buffer, then a malformed frame lands in the open group between.
 		const between = hooks.createEmpty(track, 1n);
 		const later = hooks.createEmpty(track, 2n);
-		const early = Time.Timestamp.now();
 		later.writeFrame({
 			payload: encodeFrame(new Uint8Array(2_000), Duration.micros(20_000)),
-			timestamp: Time.Timestamp.now(),
+			timestamp: Time.Timestamp.fromMicros(20_000),
 		});
 		await flush();
-		between.writeFrame({ payload: new Uint8Array([0x80]), timestamp: early });
+		between.writeFrame({ payload: new Uint8Array([0x80]), timestamp: Time.Timestamp.fromMicros(10_000) });
 
 		// Group 0 is skipped, and group 1's decode error ends the reader rather than leaving it waiting.
 		await expect(within(consumer.next())).rejects.toThrow("buffer too short");
@@ -489,7 +490,7 @@ test("Consumer raises a malformed group an age skip passes after the track finis
 		// Group 1 holds a valid frame then a malformed one, and group 2 starts a whole max delay behind
 		// its own newest frame, so the next read's decode skips group 1 for its age.
 		write(malformed, 10_000);
-		malformed.writeFrame({ payload: new Uint8Array([0x80]), timestamp: Time.Timestamp.now() });
+		malformed.writeFrame({ payload: new Uint8Array([0x80]), timestamp: Time.Timestamp.fromMicros(20_000) });
 		write(later, 2_000_000);
 		write(later, 2_500_000);
 		await expect(within(consumer.next())).rejects.toThrow("buffer too short");
@@ -516,13 +517,12 @@ test("Consumer reads a finished marker group's end before skipping under pressur
 		// A later group's large frame fills the max buffer, then the group between finishes as a data marker.
 		const between = hooks.createEmpty(track, 1n);
 		const later = hooks.createEmpty(track, 2n);
-		const early = Time.Timestamp.now();
 		later.writeFrame({
 			payload: encodeFrame(new Uint8Array(2_000), Duration.micros(20_000)),
-			timestamp: Time.Timestamp.now(),
+			timestamp: Time.Timestamp.fromMicros(20_000),
 		});
 		await flush();
-		between.writeFrame({ payload: new Uint8Array(), timestamp: early });
+		between.writeFrame({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(10_000) });
 		between.finish();
 
 		// Group 0 is skipped, and group 1 declares its end before group 2 is read.
@@ -566,7 +566,7 @@ test("Consumer reads a group whose frame fails to read as cut short while the re
 				if (armed) throw new Error("the slice will not inflate");
 				return payload;
 			},
-			timestamp: Time.Timestamp.now(),
+			timestamp: Time.Timestamp.fromMicros(5_000),
 		});
 		armed = true;
 

@@ -18,8 +18,8 @@ import { type IetfVersion, Version } from "./version.ts";
  *
  * Draft 18 asks for a reset or STOP_SENDING (section 3.3.2) and names a FIN as a cancel only for
  * SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS (section 6.1), but our own draft-18 requesters cancel
- * by FIN, so we read one that way. TRACK_STATUS passes `false` instead: nothing can follow it, so
- * a requester may FIN right after it (moxygen does).
+ * by FIN, so we read one that way. TRACK_STATUS and FETCH pass `false`: a requester
+ * can finish its input immediately and still expect an answer.
  */
 function finCancels(version: IetfVersion): boolean {
 	return version === Version.DRAFT_18;

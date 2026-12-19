@@ -21,6 +21,27 @@ typealias ClientConfig = uniffi.moq.MoqClientConfig
 /** The credentials a [Client] presents, replaceable while it runs. */
 typealias Tokens = uniffi.moq.MoqTokens
 
+/** Follows a token across revocations and reconnects without presenting it. */
+typealias TokenWatch = uniffi.moq.MoqTokenWatch
+
+/** The latest verdict and this token's own grant on the live session. */
+typealias TokenStatus = uniffi.moq.MoqTokenStatus
+
+/** The peer's latest answer for one token. */
+typealias TokenVerdict = uniffi.moq.MoqTokenVerdict
+
+/** The token has no answer yet. */
+typealias TokenVerdictPending = uniffi.moq.MoqTokenVerdict.Pending
+
+/** The peer accepted the token. */
+typealias TokenVerdictGranted = uniffi.moq.MoqTokenVerdict.Granted
+
+/** The token was refused, revoked or ended with an error. */
+typealias TokenVerdictRefused = uniffi.moq.MoqTokenVerdict.Refused
+
+/** A verdict this version cannot name. */
+typealias TokenVerdictUnknown = uniffi.moq.MoqTokenVerdict.Unknown
+
 /**
  * A request token a session presents, which a [Route] or [Claim] names with `setAuth`. Suspend on
  * `answered()` for the peer's verdict; `cancel()` withdraws it unless a route or claim still names

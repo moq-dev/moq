@@ -40,9 +40,9 @@ pub(crate) struct Inner {
 	pub(crate) conn: RefCell<kuic::connection::Connection>,
 	/// Updated by packet ingress and egress, so readers never wake the worker to sample.
 	pub(crate) wire: moq_net::transport::Wire,
-	/// The session's probe target, read before every egress, or `None` when the congestion
-	/// controller cannot probe
-	pub(crate) probe: Option<moq_net::transport::Probe>,
+	/// The session's probe target, read before every egress and offered to moq-net while the
+	/// congestion controller probes
+	pub(crate) probe: moq_net::transport::Probe,
 	pub(crate) state: RefCell<State>,
 	/// The worker driving this connection, which anything layered on it
 	/// (the WebTransport handshake, say) runs on too.
@@ -177,6 +177,7 @@ impl Inner {
 	/// every handle parked in it; they then report `err`, which wins.
 	pub(crate) fn fail(&self, err: Error) {
 		let reason = err.to_string();
+		let _hold = kio::hold();
 		self.state.borrow_mut().kill(err);
 		self.conn
 			.borrow_mut()
@@ -196,6 +197,42 @@ impl Inner {
 			VarInt::from_u64(code).unwrap_or(VarInt::MAX),
 			reason.to_string(),
 		);
+	}
+}
+
+/// An incoming connection with negotiated TLS parameters. The peer may
+/// still be unauthenticated. Finish TLS with [`Self::establish`] or pass it to
+/// [`crate::quic::web::Request::accept_connecting`] to send SETTINGS early.
+pub struct Connecting(pub(crate) Connection);
+
+impl Connecting {
+	/// The SNI offered in the ClientHello.
+	pub fn server_name(&self) -> Option<&str> {
+		self.0.server_name()
+	}
+
+	/// The negotiated ALPN.
+	pub fn protocol(&self) -> Option<&str> {
+		self.0.protocol()
+	}
+
+	/// The peer's current UDP address.
+	pub fn remote_address(&self) -> SocketAddr {
+		self.0.remote_address()
+	}
+
+	/// The deadline measured from the first packet.
+	pub fn handshake(&self) -> &crate::quic::handshake::Info {
+		self.0.handshake()
+	}
+
+	/// Wait for TLS to authenticate the peer before exposing the connection.
+	pub async fn establish(self) -> Result<Connection, Error> {
+		kio::wait(|waiter| self.0.shared.conn.borrow_mut().poll_connected(waiter)).await?;
+		if self.handshake().deadline.is_some_and(|at| self.0.owner().now() >= at) {
+			return Err(Error::TimedOut);
+		}
+		Ok(self.0)
 	}
 }
 
@@ -307,6 +344,26 @@ impl Connection {
 		self.shared.conn.borrow().remote_address()
 	}
 
+	/// Our address as reported by the peer on the handshake path, if any.
+	pub fn observed_address(&self) -> Option<SocketAddr> {
+		self.shared.conn.borrow().observed_address()
+	}
+
+	/// Wait for the peer to report an address different from `previous`.
+	pub async fn observed_address_changed(&self, previous: Option<SocketAddr>) -> Result<SocketAddr, Error> {
+		kio::wait(|waiter| self.poll_observed_address(waiter, previous)).await
+	}
+
+	/// Poll for an address different from `previous`, draining the last change before close.
+	pub fn poll_observed_address(
+		&self,
+		waiter: &kio::Waiter,
+		previous: Option<SocketAddr>,
+	) -> Poll<Result<SocketAddr, Error>> {
+		let result = self.shared.conn.borrow_mut().poll_observed_address(waiter, previous);
+		result.map_err(|_| self.shared.lost())
+	}
+
 	/// The SNI the client presented, or `None` if it sent none. Always `None`
 	/// on a dialed connection.
 	pub fn server_name(&self) -> Option<&str> {
@@ -328,6 +385,17 @@ impl Connection {
 		self.shared.conn.borrow_mut().set_limits(limits)
 	}
 
+	/// Run congestion control with controllers `factory` builds from now on; see
+	/// [`kuic::connection::Connection::set_congestion`].
+	///
+	/// moq-net reads whether the connection probes once, when a session starts: a swap after
+	/// that leaves the probe level the session advertised unchanged, though kuic ignores the
+	/// peer's probe target under a controller that doesn't probe.
+	pub fn set_congestion(&self, factory: std::sync::Arc<dyn kongest::Factory + Send + Sync>) {
+		let now = self.shared.owner.now();
+		self.shared.conn.borrow_mut().set_congestion(now, factory);
+	}
+
 	/// Wait until the peer's stale signal differs from `stale`; see
 	/// [`kuic::connection::Connection::poll_stale`].
 	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> std::task::Poll<bool> {
@@ -339,9 +407,10 @@ impl Connection {
 		self.shared.wire.clone()
 	}
 
-	/// The target this connection probes up to, or `None` when its congestion controller cannot probe.
+	/// The target this connection probes up to, or `None` while its congestion controller cannot probe.
 	pub(crate) fn probe(&self) -> Option<moq_net::transport::Probe> {
-		self.shared.probe.clone()
+		let probes = self.shared.conn.borrow().bandwidth_probes();
+		probes.then(|| self.shared.probe.clone())
 	}
 
 	/// Whether a reset still delivers its prefix to the peer's reader: the peer accepts
@@ -385,10 +454,9 @@ pub(crate) fn launch(
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
 	record(&wire, &conn.stats());
-	let probe = conn.bandwidth_probes().then(moq_net::transport::Probe::new);
 	let shared = Rc::new(Inner {
 		wire,
-		probe,
+		probe: moq_net::transport::Probe::new(),
 		conn: RefCell::new(conn),
 		state: RefCell::new(State::new()),
 		owner: owner.clone(),
@@ -453,12 +521,14 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 		poll_closed(&shared, waiter).map(Err)
 	})
 	.await;
-	if result.is_err() {
-		// The driver already reached a terminal state.
-		guard.shared = None;
-	}
+	guard.shared = None;
 	result?;
+	Ok(handle(shared, deadline))
+}
 
+/// Cache only the facts known from ClientHello. An early handle stays
+/// wrapped in Connecting until authentication finishes.
+pub(super) fn handle(shared: Shared, deadline: Option<Instant>) -> Connection {
 	let (alpn, server_name) = {
 		let conn = shared.conn.borrow();
 		let (alpn, server_name) = match conn.handshake_data() {
@@ -472,14 +542,12 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 	};
 
 	shared.hold();
-	let conn = Connection {
+	Connection {
 		shared,
 		alpn,
 		server_name,
 		handshake: crate::quic::handshake::Info { deadline },
-	};
-	guard.shared = None;
-	Ok(conn)
+	}
 }
 
 impl Connection {
@@ -806,6 +874,7 @@ impl Driver {
 			&& !conn.owes_close()
 		{
 			drop(conn);
+			let _hold = kio::hold();
 			self.shared.state.borrow_mut().publish(reason.into());
 		}
 	}
@@ -820,6 +889,7 @@ impl Driver {
 	fn publish_close(&mut self) {
 		let reason = self.shared.conn.borrow().error().cloned();
 		if let Some(reason) = reason {
+			let _hold = kio::hold();
 			self.shared.state.borrow_mut().publish(reason.into());
 		}
 	}
@@ -862,7 +932,7 @@ impl Driver {
 			Poll::Pending => return Poll::Pending,
 		};
 
-		let (transmit, closing) = {
+		let (transmit, payload, closing) = {
 			let mut conn = self.shared.conn.borrow_mut();
 			// kuic packs every full datagram at the current MTU, which
 			// discovery can raise, so a train sized for any smaller one would
@@ -876,10 +946,9 @@ impl Driver {
 				))));
 			}
 			// A new target waits for the next egress: probing only resends data in flight, so it
-			// has nothing to send until a write or an ACK wakes the driver anyway.
-			if let Some(probe) = &self.shared.probe {
-				conn.set_probe_target(probe.target().as_bps() / 8);
-			}
+			// has nothing to send until a write or an ACK wakes the driver anyway. A controller
+			// that never probes ignores it.
+			conn.set_probe_target(self.shared.probe.target().as_bps() / 8);
 			// kuic encrypts the train straight into the socket's buffer.
 			// Nothing to send registers us until the application queues
 			// something; paced, the timer re-polls us. Either way the buffer
@@ -890,8 +959,14 @@ impl Driver {
 			};
 			// A transmit dates a wait and a held receive window.
 			record(&self.shared.wire, &conn.stats());
+			// kuic packs a train's every datagram within the confirmed MTU and sends a probe
+			// alone, padded past it, so a lone datagram larger than that is a probe.
+			let payload = match transmit.segment_size.unwrap_or(transmit.size) > usize::from(conn.current_mtu()) {
+				true => udp::Payload::MtuProbe,
+				false => udp::Payload::Data,
+			};
 			// This transmit carries the CONNECTION_CLOSE the loss owed.
-			(transmit, owed && !conn.owes_close())
+			(transmit, payload, owed && !conn.owes_close())
 		};
 		debug_assert_eq!(transmit.size, tx.len());
 
@@ -902,6 +977,7 @@ impl Driver {
 			segment: transmit.segment_size.unwrap_or(transmit.size),
 			ecn: transmit.ecn.map(super::ecn_from_quic),
 			src_ip: transmit.local_ip,
+			payload,
 		};
 		if let Err(err) = tx.send(transmit) {
 			return Poll::Ready(Err(Error::Io(err.to_string())));
@@ -926,6 +1002,9 @@ pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &kuic::connection::
 	wire.set_credit_held(held.readers, held.evicted);
 	wire.set_congestion_blocked(stats.path.cwnd_blocked, stats.path.pacing_blocked);
 }
+
+#[cfg(test)]
+mod invariants;
 
 #[cfg(test)]
 mod tests {

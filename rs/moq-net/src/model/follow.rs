@@ -54,6 +54,17 @@ impl Follow {
 		self.announced.poll_synced(waiter)
 	}
 
+	/// Whether every source feeding this follower has delivered its initial set to the
+	/// origin, read or not: a lookup then ranks every route they announced.
+	pub fn sources_synced(&self) -> bool {
+		self.announced.sources_synced()
+	}
+
+	/// Poll until [`Self::sources_synced`], registering `waiter` until then.
+	pub fn poll_sources_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.announced.poll_sources_synced(waiter)
+	}
+
 	/// The route serving the path, which is the one a request resolves.
 	fn serving(&self) -> Option<&Announce> {
 		self.serving.as_ref()
@@ -121,9 +132,11 @@ struct Last {
 	absorbed: bool,
 }
 
-/// Whether a [`Following`] owes the end of the broadcast it handed out.
+/// From initial discovery through delivery and the end owed for each broadcast.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handed {
+	/// The first lookup still needs the covering sessions' initial announcements.
+	Initial,
 	/// Nothing handed out, or its end already reported.
 	Nothing,
 	/// A broadcast was handed out and its end is not yet due, even if a refused takeover means
@@ -143,14 +156,30 @@ impl Following {
 			unseen: false,
 			resolving: None,
 			last: None,
-			handed: Handed::Nothing,
+			handed: Handed::Initial,
 			refused: false,
 		}
+	}
+
+	/// Ready once this follower has processed its sources' initial announcements.
+	///
+	/// Poll [`Self::poll_available`] first with the same waiter to drain changes and
+	/// drive any announced route to completion. See [`Routes::poll_synced`] for scope.
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		// Sources can sync between the two polls, before the initial route was ranked.
+		// A claim may also still be answering after its announcement was consumed.
+		if (self.handed == Handed::Initial && self.unseen)
+			|| self.resolving.as_ref().is_some_and(Requesting::awaiting_answer)
+		{
+			return Poll::Pending;
+		}
+		self.follow.poll_synced(waiter)
 	}
 
 	/// The next change to the identity serving the path; see
 	/// [`Consumer::follow`](crate::origin::Consumer::follow).
 	///
+	/// Unless pinned, the first lookup waits for covering sessions to finish announcing.
 	/// Returns the broadcast of each identity as it comes online or takes over, and `None`
 	/// once the path the one handed out last served goes offline, or, when pinned, another
 	/// identity takes it over. Returns [`Error::Closed`] once the origin closes, and any other
@@ -180,10 +209,9 @@ impl Following {
 			if !self.unseen
 				&& self.follow.serving().is_some()
 				&& let Some(last) = &mut self.last
-				&& let broadcast = last.broadcast.consume()
-				&& broadcast.poll_closed(waiter).is_ready()
+				&& let Poll::Ready(info) = last.broadcast.poll_closed(waiter)
 			{
-				let moved = match &broadcast.info().identity {
+				let moved = match &info.identity {
 					_ if last.absorbed => true,
 					Some(identity) => last
 						.moved
@@ -204,6 +232,14 @@ impl Following {
 				return Poll::Pending;
 			}
 
+			// A replayed local claim may lose to a peer still announcing its routes.
+			// A pin already names its identity, and later takeovers stay live.
+			if self.handed == Handed::Initial {
+				if self.identity.is_none() {
+					ready!(self.follow.poll_sources_synced(waiter));
+				}
+				self.handed = Handed::Nothing;
+			}
 			let resolving = self
 				.resolving
 				.get_or_insert_with(|| self.consumer.routing(self.path.clone(), self.identity.clone()));

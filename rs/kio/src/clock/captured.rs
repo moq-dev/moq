@@ -33,11 +33,15 @@ enum Source {
 impl Clock {
 	/// Capture the ambient clock, in the order [`now`](crate::clock::now) picks it.
 	///
+	/// [`LiveDeadlines`](crate::clock::LiveDeadlines) always captures the host clock.
 	/// An entered [`Deadlines`](crate::clock::Deadlines) queue with its own wall time is the
 	/// capture. Any other is a view of the clock it is advanced from, so the capture is that clock:
 	/// the installed or simulated one, else the host's.
 	pub fn current() -> Self {
 		let entered = super::deadline::entered();
+		if entered.as_ref().is_some_and(|queue| queue.live()) {
+			return Self(Source::Host);
+		}
 		if let Some(queue) = entered.as_ref().filter(|queue| queue.owns_wall()) {
 			return Self(Source::Queue(queue.clone()));
 		}
@@ -110,10 +114,10 @@ impl Clock {
 	/// How long the host has spent suspended, which [`now`](Self::now) does not count.
 	///
 	/// Its growth between two reads is how long the host slept between them, so adding it to the
-	/// instants' difference measures time as the wall clock does across a suspend. The host's reads
-	/// the platform where its monotonic clock stops while asleep (Linux, Android, Apple) and is zero
-	/// elsewhere, as on Windows, whose monotonic clock already counts sleep. A paused runtime reads
-	/// the host's too. Two reads taken within nanoseconds of each other can differ by that much.
+	/// instants' difference measures elapsed time across a suspend. Linux, Android and Apple
+	/// report how long the host slept. Other platforms report
+	/// zero for the host. A paused runtime also reads the host's suspend time. Two reads taken
+	/// within nanoseconds of each other can differ by that much.
 	///
 	/// # Panics
 	///

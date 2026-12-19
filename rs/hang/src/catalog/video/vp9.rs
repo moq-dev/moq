@@ -91,7 +91,11 @@ impl std::str::FromStr for VP9 {
 		vp9.color_primaries = parts[4];
 		vp9.transfer_characteristics = parts[5];
 		vp9.matrix_coefficients = parts[6];
-		vp9.full_range = parts[7] == 1;
+		vp9.full_range = match parts[7] {
+			0 => false,
+			1 => true,
+			_ => return Err(Error::InvalidCodec),
+		};
 
 		Ok(vp9)
 	}

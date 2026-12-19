@@ -21,7 +21,7 @@ pub struct Client {
 	setup_token: Option<setup::Token>,
 	/// A [`Dials`](crate::reconnect::Dials) signer made `setup_token` for this dial alone, so
 	/// it is presented once, in SETUP, and never on requests.
-	signed: bool,
+	signed: Option<Vec<crate::auth::Token>>,
 	cost: Option<u64>,
 	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
@@ -140,7 +140,13 @@ impl Client {
 
 		let target = match url.scheme() {
 			// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
-			"unix" => url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned(),
+			"unix" => {
+				let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
+				if !target.is_empty() && !target.starts_with('/') {
+					target.insert(0, '/');
+				}
+				target
+			}
 			// A trailing `?` parses as an empty query, which is not a query: appending it
 			// would spell one target two ways.
 			_ => match url.query().filter(|query| !query.is_empty()) {
@@ -149,7 +155,7 @@ impl Client {
 			},
 		};
 
-		(!target.is_empty()).then_some(target)
+		(!target.is_empty()).then(|| lite::encode_target(target))
 	}
 
 	/// The URI authority our SETUP carries, which a raw-QUIC `moqt://` client must send
@@ -183,15 +189,15 @@ impl Client {
 	/// [`Token::OUT_OF_BAND`](setup::Token::OUT_OF_BAND) reaches it; another type fails
 	/// the handshake.
 	pub fn with_token(mut self, token: setup::Token) -> Self {
-		self.signed = false;
+		self.signed = None;
 		self.setup_token = Some(token);
 		self
 	}
 
 	/// Mark this dial as one a [`Dials`](crate::reconnect::Dials) signer made: its SETUP token,
 	/// if any, is presented once, and requests carry no credential, not even the URL's own.
-	pub(crate) fn signed(mut self) -> Self {
-		self.signed = true;
+	pub(crate) fn signed(mut self, extras: Vec<crate::auth::Token>) -> Self {
+		self.signed = Some(extras);
 		self
 	}
 
@@ -298,7 +304,13 @@ impl Client {
 	/// or one of its own. `requests` for moq-transport, where a request carries a token.
 	fn link(&self, supported: bool, requests: bool) -> Result<crate::auth::Link, Error> {
 		match &self.auth {
-			Some(handle) => crate::auth::Link::attach(handle, supported, requests),
+			Some(handle) => {
+				let link = crate::auth::Link::attach(handle, supported, requests)?;
+				if let Some(extras) = &self.signed {
+					link.signed(extras);
+				}
+				Ok(link)
+			}
 			None if requests => Ok(crate::auth::Link::ietf()),
 			None => Ok(crate::auth::Link::new(supported)),
 		}
@@ -320,11 +332,17 @@ impl Client {
 		&self,
 		peer_node: crate::Hop,
 		allocator: &crate::bandwidth::Allocator,
+		session: &Transport,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
 			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
-		let egress = self.stats.clone().with_audience(allocator.audience());
+		let egress = self
+			.stats
+			.clone()
+			.with_audience(allocator.audience())
+			.with_wire(session.wire())
+			.with_peer_acks(session.peer_acks());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
@@ -346,7 +364,7 @@ impl Client {
 		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
-		let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+		let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -365,6 +383,7 @@ impl Client {
 				node: None,
 				// Older versions carry the credential in the URL query instead.
 				token: self.setup_token.clone().filter(|_| version.has_auth()),
+				track_resync: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}
@@ -468,7 +487,7 @@ impl Client {
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
 				let allocator = self.allocator();
-				let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
+				let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
@@ -479,7 +498,7 @@ impl Client {
 				// An anonymous dial carries none until a token change brings one. A signed dial's
 				// requests carry nothing, whatever its URL holds or a token change brings.
 				match &self.setup_token {
-					_ if self.signed => auth.carry(None, true),
+					_ if self.signed.is_some() => auth.carry(None, true),
 					Some(token) => auth.carry(Some(token.clone()), false),
 					None => {
 						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
@@ -521,7 +540,7 @@ impl Client {
 					session,
 					version,
 					None,
-					crate::driver::Protocol::Ietf(protocol),
+					crate::driver::Protocol::Ietf(Box::new(protocol)),
 					crate::session::Handles {
 						peer_node,
 						stats: self.stats.clone(),

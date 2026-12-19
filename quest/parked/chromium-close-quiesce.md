@@ -29,7 +29,9 @@ with `poll_quiesce`, `abandon_quiesce`, their `quiesce_poll` and
 diff skips `_` features, so dropping it is not a breaking change) and the moq-tokio and
 moq-uring dependencies enabling it, `reset_quiesced` and the drivers'
 wrappers and `quiesce_keep`s, `StreamsState::sending`, `resettable`,
-`quiesced`, `stop_for_writer`, and `release_quiesced_resets`, the `quiesced`
+`quiesced`, `stop_for_writer`, and `release_quiesced_resets`, the `quiesce`
+field with `begin_quiesce` and `open_quiesced`, which end a stream opened once
+the quiesce began (and the `pending` field `Streams` gained for them), the `quiesced`
 field on kuic's `Recv`, `Stop::Quiesce` and `Held::UntilQuiesced` on its
 `Send`, the reset of a quiesced stream on the peer's STOP_SENDING, the wakes of
 the `ended` list on an accept, an acknowledgment, and a reset dropping

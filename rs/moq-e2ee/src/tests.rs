@@ -1531,8 +1531,7 @@ impl Parked {
 
 	fn poll<T>(&mut self, poll: impl FnOnce(&kio::Waiter) -> Poll<T>) -> Poll<T> {
 		let cx = Context::from_waker(&self.waker);
-		let waiter = self.park.hold(&cx);
-		poll(waiter)
+		self.park.poll(&cx, poll)
 	}
 
 	fn woken(&self) -> bool {

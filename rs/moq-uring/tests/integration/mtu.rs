@@ -1,5 +1,5 @@
 //! Path MTU through the io_uring driver: a path that carries only the QUIC
-//! floor still connects, discovery stays off unless asked, and when on it
+//! floor still connects, discovery respects the transmit buffer and
 //! finds a larger MTU, keeps batching GSO trains at it, and falls back when
 //! the path shrinks.
 //!
@@ -164,10 +164,19 @@ fn endpoints(
 	transport: &quic::transport::Config,
 	mtu: usize,
 ) -> (quic::Endpoint, quic::Endpoint, quic::client::Config, Path) {
+	endpoints_with_udp(handle, transport, mtu, udp::Config::default())
+}
+
+fn endpoints_with_udp(
+	handle: &moq_uring::Handle,
+	transport: &quic::transport::Config,
+	mtu: usize,
+	udp: udp::Config,
+) -> (quic::Endpoint, quic::Endpoint, quic::client::Config, Path) {
 	let certs = support::certs().expect("certificates");
 	let socket = |handle: &moq_uring::Handle| {
 		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp.clone())
 			.expect("socket")
 	};
 	let mut server_config = quic::server::Config::new(certs.server(&[ALPN]));
@@ -243,10 +252,23 @@ fn a_path_at_the_ipv6_minimum_connects() {
 /// Without discovery, nothing either way exceeds the floor, however much the
 /// path would carry.
 #[test]
-fn discovery_stays_off_by_default() {
+fn without_discovery_datagrams_stay_at_the_floor() {
+	let mut transport = quic::transport::Config::default();
+	transport.mtu_discovery = false;
+	check_floor(transport, udp::Config::default());
+}
+
+#[test]
+fn discovery_respects_a_floor_sized_send_buffer() {
+	let mut udp = udp::Config::default();
+	udp.tx_buffer_len = FLOOR;
+	check_floor(quic::transport::Config::default(), udp);
+}
+
+fn check_floor(transport: quic::transport::Config, udp: udp::Config) {
 	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
-	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), ETHERNET);
+	let (server, client, dial, path) = endpoints_with_udp(&handle, &transport, ETHERNET, udp);
 	let remote = path.addr;
 
 	worker
@@ -275,15 +297,13 @@ async fn discover(handle: &moq_uring::Handle, from: &mut quic::Connection, to: &
 	panic!("discovery never sent past the floor");
 }
 
-/// With discovery on, a path that carries more than the floor gets it, and
+/// By default, a path that carries more than the floor gets it, and
 /// trains keep batching at the larger size.
 #[test]
 fn discovery_finds_a_larger_mtu() {
 	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
-	let mut transport = quic::transport::Config::default();
-	transport.mtu_discovery = true;
-	let (server, client, dial, path) = endpoints(&handle, &transport, ETHERNET);
+	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), ETHERNET);
 	let remote = path.addr;
 
 	let metrics = handle.metrics();
@@ -322,9 +342,7 @@ fn discovery_finds_a_larger_mtu() {
 fn a_shrinking_path_falls_back_to_the_floor() {
 	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
-	let mut transport = quic::transport::Config::default();
-	transport.mtu_discovery = true;
-	let (server, client, dial, path) = endpoints(&handle, &transport, ETHERNET);
+	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), ETHERNET);
 	let remote = path.addr;
 
 	worker

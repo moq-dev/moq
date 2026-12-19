@@ -51,6 +51,11 @@ impl Join {
 		None
 	}
 
+	/// The furthest end of the open group's media counted so far, if any.
+	pub(crate) fn reach(&self) -> Option<moq_net::Timestamp> {
+		self.reach
+	}
+
 	/// Whether media from `start` can't continue the open group, since it starts a whole span past
 	/// the group's start (a gap) or before it (a rewind), so the caller cuts before writing it.
 	pub fn opens(&self, start: moq_net::Timestamp) -> bool {

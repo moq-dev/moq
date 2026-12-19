@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
 	collections::HashMap,
 	fs::{self, File},
+	net::{Ipv4Addr, TcpListener, UdpSocket},
 	path::{Path, PathBuf},
 	process::Command,
 };
@@ -80,6 +81,12 @@ pub(crate) fn release(run: &Path, targets: impl IntoIterator<Item = PathBuf>) ->
 	Ok(())
 }
 
+/// Check that nothing already binds `port` on loopback TCP or UDP (such as a leaked harness child).
+fn available(port: u16) -> bool {
+	let addr = (Ipv4Addr::LOCALHOST, port);
+	TcpListener::bind(addr).is_ok() && UdpSocket::bind(addr).is_ok()
+}
+
 impl Reservation {
 	fn candidates(&self) -> impl Iterator<Item = u16> {
 		let base = self.wanted.unwrap_or(self.base);
@@ -88,14 +95,14 @@ impl Reservation {
 		(first..=last).chain(base..first)
 	}
 
-	fn reserve(&self, mut probe: impl FnMut(u16)) -> Result<Vec<u16>> {
+	fn reserve(&self, mut on_visit: impl FnMut(u16), mut available: impl FnMut(u16) -> bool) -> Result<Vec<u16>> {
 		ensure!(self.count > 0 && self.count <= 8192, "invalid batch size");
 		let start = identity(self.owner)?.context("reservation owner exited")?;
 		let mut owners = HashMap::new();
 		let mut ports = Vec::new();
 		let result = (|| {
 			for port in self.candidates() {
-				probe(port);
+				on_visit(port);
 				let _guard = lock(&self.root, port)?;
 				let target = self.root.join(port.to_string());
 				if target.try_exists()? {
@@ -124,6 +131,10 @@ impl Reservation {
 					}
 					retire(&target)?;
 				}
+				// Probe only after ruling out a live claim so we never race another harness's bind.
+				if !available(port) {
+					continue;
+				}
 				let claim = tempfile::tempdir_in(&self.root)?;
 				fs::write(claim.path().join("pid"), format!("{}\n", self.owner))?;
 				fs::write(claim.path().join("identity"), format!("{start}\n"))?;
@@ -148,7 +159,7 @@ impl Reservation {
 	}
 
 	pub(crate) fn run(self) -> Result<()> {
-		for port in self.reserve(|_| {})? {
+		for port in self.reserve(|_| {}, available)? {
 			println!("{port}");
 		}
 		Ok(())

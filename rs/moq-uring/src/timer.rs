@@ -16,6 +16,8 @@ use crate::metrics::Counters;
 /// A single re-armable timer on a worker's clock.
 ///
 /// Arm with [`Self::set`] and poll from this worker's thread.
+/// Only the worker advances its clock. A timer still pending when the
+/// worker stops cannot expire on its own.
 /// Created by [`crate::Handle::timer`].
 pub struct Timer {
 	deadline: Deadline,
@@ -107,3 +109,6 @@ impl Timer {
 		kio::wait(|waiter| self.poll(waiter)).await
 	}
 }
+
+#[cfg(test)]
+mod invariants;

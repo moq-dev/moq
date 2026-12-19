@@ -12,7 +12,7 @@ use crate::{ALPN_LITE_04, SessionError};
 use bytes::{BufMut, Bytes};
 
 #[derive(Debug, Clone, Default)]
-struct FakeError;
+struct FakeError(crate::transport::CloseKind);
 
 impl std::fmt::Display for FakeError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -22,10 +22,9 @@ impl std::fmt::Display for FakeError {
 
 impl std::error::Error for FakeError {}
 
-/// Only this side ever closes a fake session, and like QUIC it says only that.
 impl crate::transport::Error for FakeError {
 	fn close_kind(&self) -> crate::transport::CloseKind {
-		crate::transport::CloseKind::Closed
+		self.0
 	}
 	fn session_error(&self) -> Option<(u32, String)> {
 		None
@@ -41,6 +40,7 @@ struct FakeSession {
 
 #[derive(Default)]
 struct FakeSessionState {
+	failure: Option<crate::transport::CloseKind>,
 	panic_on_poll: std::sync::atomic::AtomicBool,
 	protocol: Option<&'static str>,
 	control_stream: Mutex<Option<(FakeSendStream, FakeRecvStream)>>,
@@ -65,6 +65,7 @@ impl FakeSession {
 			data: VecDeque::from(server_control_bytes),
 		});
 		let state = FakeSessionState {
+			failure: None,
 			panic_on_poll: Default::default(),
 			protocol,
 			control_stream: Mutex::new(Some((send, recv))),
@@ -126,7 +127,14 @@ impl crate::transport::poll::Session for FakeSession {
 		_waiter: &kio::Waiter,
 		_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
 	) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
-		Poll::Ready(self.state.control_stream.lock().unwrap().take().ok_or(FakeError))
+		Poll::Ready(
+			self.state
+				.control_stream
+				.lock()
+				.unwrap()
+				.take()
+				.ok_or(FakeError(crate::transport::CloseKind::Closed)),
+		)
 	}
 
 	fn poll_open_uni(
@@ -176,8 +184,11 @@ impl crate::transport::poll::Session for FakeSession {
 				.swap(false, std::sync::atomic::Ordering::Relaxed),
 			"injected driver poll panic"
 		);
+		if let Some(kind) = self.state.failure {
+			return Poll::Ready(FakeError(kind));
+		}
 		let _ = std::task::ready!(self.state.close_events.poll(waiter, any_close));
-		Poll::Ready(FakeError)
+		Poll::Ready(FakeError(crate::transport::CloseKind::Closed))
 	}
 
 	fn metrics(&self) -> impl crate::transport::Metrics {
@@ -365,6 +376,12 @@ fn setup_path_is_the_request_target() {
 	// neither. A peer on published lite-05 rejects an empty value outright.
 	let cases = [
 		("unix:///run/moq.sock?path=/room", Some("/room")),
+		("unix:///run/moq.sock?path=room", Some("/room")),
+		("unix:///run/moq.sock?path=/my+room", Some("/my%20room")),
+		("unix:///run/moq.sock?path=/caf%C3%A9", Some("/caf%C3%A9")),
+		("unix:///run/moq.sock?path=/a%252Fb%23", Some("/a%2Fb%23")),
+		("moqt://relay/room?user=auth0|abc", Some("/room?user=auth0%7Cabc")),
+		("moqt://relay/[room]/%2f?x=%zz", Some("/%5Broom%5D/%2f?x=%25zz")),
 		// The whole resource path is one form-encoded value, so a `?query` inside it
 		// arrives percent-encoded and comes back out whole.
 		("unix:///run/moq.sock?path=/room%3Fjwt%3Dabc", Some("/room?jwt=abc")),
@@ -437,6 +454,24 @@ async fn alpn_lite_falls_back_to_moql_setup_and_switches_version_post_setup() {
 #[kio::test]
 async fn no_alpn_falls_back_to_moql_setup_and_switches_version_post_setup() {
 	run_alpn_lite_fallback_case(None).await;
+}
+
+#[test]
+fn lite_session_warns_once_on_transport_failure() {
+	use crate::transport::CloseKind;
+	for (kind, expected) in [(CloseKind::Transport, 1), (CloseKind::IdleTimeout, 0)] {
+		let mut fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
+		Arc::get_mut(&mut fake.state).unwrap().failure = Some(kind);
+		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
+		let now = crate::clock::Instant::now();
+		let (session, mut driver) = futures::executor::block_on(client.connect(now, fake)).unwrap();
+		let warnings = crate::test_tracing::capture(tracing::Level::WARN, || {
+			let _ = driver.poll(now, &kio::Waiter::noop());
+			let _ = driver.poll(now, &kio::Waiter::noop());
+		});
+		assert!(session.poll_closed(&kio::Waiter::noop()).is_ready());
+		assert_eq!(warnings.len(), expected, "{kind:?}: {warnings:?}");
+	}
 }
 
 // No executor is running: only explicitly polling the driver may process
@@ -636,6 +671,26 @@ async fn stats_reads_prime_the_sampler() {
 	fake.set_send_rate(Some(2_000_000));
 	while session.stats().estimated_send_rate != Some(crate::bandwidth::Rate::from_bps(2_000_000)) {
 		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+	}
+}
+
+#[kio::test]
+async fn credit_only_stats_leave_byte_totals_unknown() {
+	for &version in Version::ALL {
+		let setup = if version.alpn() == ALPN_LITE {
+			mock_server_setup(version)
+		} else {
+			Vec::new()
+		};
+		let mut fake = FakeSession::new(Some(version.alpn()), setup);
+		let wire = crate::transport::Wire::without_bytes();
+		wire.set_credit_stalls(2, std::time::Duration::from_millis(3));
+		Arc::get_mut(&mut fake.state).unwrap().wire = wire;
+		let client = Client::new().with_versions(version.into());
+		let (session, _driver) = client.connect(kio::clock::now(), fake).await.unwrap();
+		let stats = session.stats();
+		assert_eq!(stats.credit_stalls, Some(2));
+		assert_eq!((stats.bytes_sent, stats.bytes_received), (None, None));
 	}
 }
 

@@ -1,5 +1,6 @@
 //! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
+//! untrusted publisher reaches (LOC frames included), for the exporters that serve its broadcast,
+//! and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
@@ -12,6 +13,9 @@
 
 use moq_net::frame::Frame;
 use std::task::Poll;
+
+mod export;
+pub use export::mux_export;
 
 use bytes::Bytes;
 
@@ -34,6 +38,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("catalog", catalog),
 	("mp4_repair", mp4_repair),
 	("loc", loc),
+	("mux_export", mux_export),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -367,8 +372,10 @@ pub fn seeds() -> Vec<Seed> {
 	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
 	for fmp4 in [
 		bbb,
-		include_bytes!("container/fmp4/test_data/av1.mp4"),
-		include_bytes!("container/fmp4/test_data/vp9.mp4"),
+		// Both fixtures end with a moof without media. AV1 has one complete fragment,
+		// VP9 only the initialization segment and index.
+		&include_bytes!("container/fmp4/test_data/av1.mp4")[..1160],
+		&include_bytes!("container/fmp4/test_data/vp9.mp4")[..834],
 	] {
 		add("fmp4", 0, fmp4);
 	}
@@ -476,6 +483,8 @@ pub fn seeds() -> Vec<Seed> {
 		target: "loc",
 		data: vec![6, 0x0d, 2, 0xaa, 0xbb, 3, 1, b'x'],
 	});
+
+	seeds.extend(export::seeds());
 
 	seeds
 }

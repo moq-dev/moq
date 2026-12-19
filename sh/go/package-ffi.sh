@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Assemble the moq-go-ffi Go module: copy the in-tree source skeleton, drop
-# in the uniffi-bindgen-go output, bundle per-target static libs into
-# moq/lib/<goos>_<goarch>/, and tar the result.
+# Assemble the moq.dev/moq-ffi Go module: copy the in-tree source skeleton, drop
+# in the uniffi-bindgen-go output, bundle each target's static lib into its own
+# nested module, lib/<goos>_<goarch>/ (moq.dev/moq-ffi/lib/<goos>_<goarch>), pin
+# those modules to this version, and tar the result.
 #
 # Designed to run after rs/moq-ffi/build.sh produces per-target outputs
 # in $LIB_DIR (one subdir per cargo target) and the uniffi-bindgen-go
@@ -14,8 +15,6 @@ set -euo pipefail
 #
 # Optional:
 #   --source-dir DIR   in-tree ffi module skeleton (default: go/ffi)
-#   --skip-size-check  don't enforce GitHub's 100 MiB per-file push limit, for
-#                      callers staging libs that are never pushed to the mirror
 #
 # Expected $LIB_DIR layout (per cargo target):
 #   $LIB_DIR/x86_64-unknown-linux-gnu/libmoq_ffi.a
@@ -33,7 +32,6 @@ BINDINGS_DIR=""
 OUTPUT_DIR=""
 SOURCE_DIR=""
 ARCHIVE=true
-SIZE_CHECK=true
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -59,10 +57,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-archive)
             ARCHIVE=false
-            shift
-            ;;
-        --skip-size-check)
-            SIZE_CHECK=false
             shift
             ;;
         -h | --help)
@@ -99,28 +93,30 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 PKG_NAME="moq-ffi-${VERSION}-go"
 PKG_STAGE="$OUTPUT_DIR/$PKG_NAME"
 rm -rf "$PKG_STAGE"
-mkdir -p "$PKG_STAGE/moq/lib"
+mkdir -p "$PKG_STAGE/moq"
 
 # --- 1. Copy in-tree source ---
 cp "$SOURCE_DIR/go.mod" "$PKG_STAGE/"
 cp "$SOURCE_DIR/README.md" "$PKG_STAGE/"
-# Copy hand-written .go files (cgo.go and anything else that lands later).
-# Skip the generated moq.go from the source tree (gitignored, shouldn't
+# Copy hand-written .go files (doc.go, the lib_<goos>_<goarch>.go imports, and
+# anything else that lands later). Skip the generated moq.go from the source tree (gitignored, shouldn't
 # exist there, but defensive).
 for f in "$SOURCE_DIR"/moq/*.go; do
     [[ "$(basename "$f")" == "moq.go" ]] && continue
     cp "$f" "$PKG_STAGE/moq/"
 done
 
-# Dual-license files lifted from the workspace root, plus the BSD notice of the
-# Opus (kodecs-opus) that moq-ffi links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS; do
-    src="$WORKSPACE_DIR/${license%%:*}"
-    [[ -f "$src" ]] || {
-        echo "Error: missing $src" >&2
+# Dual-license files lifted from the workspace root, plus the notices of Opus
+# (kodecs-opus) and jpeg-encoder's IJG code that moq-ffi links, which binary
+# redistributions must carry. Every lib module carries them too, since each is a
+# separate module zip.
+LICENSES=(LICENSE-MIT LICENSE-APACHE LICENSE-OPUS LICENSE-IJG)
+for license in "${LICENSES[@]}"; do
+    [[ -f "$WORKSPACE_DIR/$license" ]] || {
+        echo "Error: missing $WORKSPACE_DIR/$license" >&2
         exit 1
     }
-    cp "$src" "$PKG_STAGE/${license##*:}"
+    cp "$WORKSPACE_DIR/$license" "$PKG_STAGE/"
 done
 
 # --- 2. Generated uniffi-bindgen-go output ---
@@ -195,56 +191,51 @@ strip_lto() {
     fi
 }
 
-# Entries are "<cargo-target>:<goos>_<goarch>:<libname>"; the GOOS/GOARCH
-# subdir name matches the cgo build tags in moq/cgo.go.
+# Entries are "<cargo-target>:<goos>_<goarch>:<libname>"; the GOOS/GOARCH name
+# matches the lib module's directory under go/ffi/lib/ and its build tags.
+# Every lib module is staged, so the module's go.mod requirements all resolve.
+# A release tarball needs every archive; --no-archive staging (stage.sh, which
+# builds only the host) leaves a missing target's module without one.
 GO_LIBS=(
     "x86_64-unknown-linux-gnu:linux_amd64:libmoq_ffi.a"
     "aarch64-unknown-linux-gnu:linux_arm64:libmoq_ffi.a"
     "aarch64-apple-darwin:darwin_arm64:libmoq_ffi.a"
     "x86_64-pc-windows-msvc:windows_amd64:moq_ffi.lib"
 )
-# GitHub's pre-receive hook rejects any file >= 100 MiB. The mirror commits
-# these libs into git, so an oversized lib fails the publish push (GH001).
-# Catch it here, where the error names the file and points at the fix, rather
-# than after a multi-target build burns an hour to die at `git push`.
-#
-# Only meaningful for artifacts actually destined for the mirror. `go check`
-# reuses this script to stage a throwaway module against a debug staticlib,
-# which carries enough debug info to blow the limit and is never pushed, so it
-# passes --skip-size-check.
-GITHUB_FILE_LIMIT=$((100 * 1024 * 1024))
 STAGED_ANY=false
-OVERSIZED=()
 for entry in "${GO_LIBS[@]}"; do
     target="${entry%%:*}"
     rest="${entry#*:}"
     goarch="${rest%%:*}"
     libname="${rest##*:}"
+    dest="$PKG_STAGE/lib/$goarch"
+    mkdir -p "$dest"
+    cp "$SOURCE_DIR/lib/$goarch/go.mod" "$SOURCE_DIR/lib/$goarch/lib.go" "$dest/"
+    for license in "${LICENSES[@]}"; do
+        cp "$WORKSPACE_DIR/$license" "$dest/"
+    done
+    # Lockstep both ways: each module requires the other at this version, so
+    # upgrading either upgrades both.
+    (cd "$PKG_STAGE" && go mod edit -require="moq.dev/moq-ffi/lib/$goarch@v${VERSION}")
+    (cd "$dest" && go mod edit -require="moq.dev/moq-ffi@v${VERSION}")
     src="$LIB_DIR/$target/$libname"
     if [[ -f "$src" ]]; then
-        dest="$PKG_STAGE/moq/lib/$goarch"
-        mkdir -p "$dest"
         cp "$src" "$dest/"
         chmod u+w "$dest/$libname"
         strip_lto "$dest/$libname"
         size=$(wc -c <"$dest/$libname")
         echo "  go lib $goarch <- $target ($((size / 1024 / 1024)) MiB)"
-        [[ "$size" -ge "$GITHUB_FILE_LIMIT" ]] && OVERSIZED+=("$goarch/$libname: $((size / 1024 / 1024)) MiB")
         STAGED_ANY=true
+    elif [[ "$ARCHIVE" == true ]]; then
+        echo "Error: $src missing; a release ships every platform's library" >&2
+        exit 1
     else
-        echo "  go lib $goarch: skipped, $src missing"
+        echo "  go lib $goarch: no archive, $src missing"
     fi
 done
 
 if [[ "$STAGED_ANY" != true ]]; then
     echo "Error: no per-target libs were staged; check --lib-dir layout" >&2
-    exit 1
-fi
-
-if [[ "$SIZE_CHECK" == true && "${#OVERSIZED[@]}" -gt 0 ]]; then
-    echo "Error: staged libs exceed GitHub's 100 MiB push limit:" >&2
-    printf '  %s\n' "${OVERSIZED[@]}" >&2
-    echo "The mirror push would be rejected (GH001). Shrink the staticlib in rs/moq-ffi/build.sh (LTO)." >&2
     exit 1
 fi
 
@@ -264,7 +255,7 @@ Source, issues, and pull requests live in [moq-dev/moq](https://github.com/moq-d
 go get moq.dev/moq-ffi@v${VERSION}
 \`\`\`
 
-The module bundles prebuilt native libraries for \`linux/amd64\`, \`linux/arm64\`, \`darwin/arm64\` (\`libmoq_ffi.a\`), and \`windows/amd64\` (\`moq_ffi.lib\`); cgo selects the right one automatically.
+Prebuilt native libraries for \`linux/amd64\`, \`linux/arm64\`, \`darwin/arm64\` (\`libmoq_ffi.a\`), and \`windows/amd64\` (\`moq_ffi.lib\`) ship in nested modules, \`moq.dev/moq-ffi/lib/<goos>_<goarch>\`, required at this same version. A build downloads only its own platform's library. Windows is experimental: cgo's default MinGW toolchain doesn't yet link the MSVC-built library (https://github.com/moq-dev/moq/issues/12345).
 
 See [moq-dev/moq/go/ffi/README.md](https://github.com/moq-dev/moq/blob/main/go/ffi/README.md) for usage and the release process.
 

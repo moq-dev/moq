@@ -122,7 +122,7 @@ async fn a_session_token_joins_the_scope_and_outlives_its_request() {
 	let mut gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
 	assert!(!gate.allows(), "nothing granted yet");
 	let verdict = gate
-		.present(token(b"room", 0), None)
+		.present(token(b"room", 0), None, false)
 		.expect("an uncovered request waits");
 	let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
 	gate.admit(verdict.grant().await).unwrap();
@@ -161,7 +161,7 @@ async fn a_refused_session_token_refuses_only_what_nothing_covers() {
 
 	let covered = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
 	assert!(
-		covered.present(token(b"bad", 0), None).is_none(),
+		covered.present(token(b"bad", 0), None, false).is_none(),
 		"a covered request waited"
 	);
 	requests
@@ -173,7 +173,7 @@ async fn a_refused_session_token_refuses_only_what_nothing_covers() {
 
 	let mut uncovered = Gate::new(handle.clone(), crate::Path::from_static("other"), Direction::Publish);
 	let verdict = uncovered
-		.present(token(b"bad", 0), None)
+		.present(token(b"bad", 0), None, false)
 		.expect("an uncovered request waits");
 	requests
 		.next()
@@ -185,7 +185,7 @@ async fn a_refused_session_token_refuses_only_what_nothing_covers() {
 
 	// A grant that still does not cover the request refuses it as a tokenless one.
 	let verdict = uncovered
-		.present(token(b"narrow", 0), None)
+		.present(token(b"narrow", 0), None, false)
 		.expect("an uncovered request waits");
 	let _issued = requests.next().await.unwrap().accept(subscribe_only("room"));
 	let refusal = uncovered.admit(verdict.grant().await).unwrap_err();
@@ -200,16 +200,16 @@ async fn a_token_nothing_verifies_is_judged_as_none() {
 	let handle = Link::new(true);
 	handle.handle().authorize(&subscribe_only("room"));
 	let gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
-	assert!(gate.present(token(b"jwt", 0), None).is_none());
+	assert!(gate.present(token(b"jwt", 0), None, false).is_none());
 	let uncovered = Gate::new(handle.clone(), crate::Path::from_static("other"), Direction::Publish);
-	assert!(uncovered.present(token(b"jwt", 0), None).is_none());
+	assert!(uncovered.present(token(b"jwt", 0), None, false).is_none());
 	assert!(!uncovered.allows());
 
 	// Never limited, with an acceptor: everything is allowed, so the token waits on nothing.
 	let handle = Link::new(true);
 	let mut requests = handle.handle().requests();
 	let gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
-	assert!(gate.present(token(b"jwt", 0), None).is_none());
+	assert!(gate.present(token(b"jwt", 0), None, false).is_none());
 	assert!(gate.allows());
 	let _ = requests.next().await.unwrap();
 }

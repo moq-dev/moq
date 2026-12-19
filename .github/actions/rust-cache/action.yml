@@ -9,14 +9,32 @@ inputs:
 runs:
   using: composite
   steps:
-    # Only the merge queue, on `main` or `release`, builds on the self-hosted
-    # runner: a maintainer picked each group's PR, so nothing unreviewed writes
-    # its persistent caches.
+    # Only the merge queue (on `main` or `release`), Kixel Queue's `main`
+    # candidate, or the post-land NVIDIA suite on protected `main` builds on
+    # the self-hosted runner: every tree is reviewed, so nothing unreviewed
+    # writes its persistent caches.
     - name: Require the merge queue on self-hosted runners
-      if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/')))
+      if: runner.environment == 'self-hosted' && !((github.workflow == 'Queue' && ((github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/'))) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))) || (github.workflow == 'NVIDIA' && github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main'))
       shell: bash
       run: |
-        echo "::error::Persistent self-hosted caches require Queue on the merge queue." >&2
+        echo "::error::Persistent self-hosted caches require Queue (merge queue or main candidate) or NVIDIA (protected main)." >&2
+        exit 1
+
+    # Actions expressions compare strings case-insensitively, so enforce the
+    # exact workflow and protected push ref before touching persistent caches.
+    - name: Require exact push ref on self-hosted runners
+      if: runner.environment == 'self-hosted' && github.event_name == 'push'
+      shell: bash
+      env:
+        WORKFLOW: ${{ github.workflow }}
+        REF: ${{ github.ref }}
+      run: |
+        if [[ "$WORKFLOW" == 'Queue' && "$REF" == 'refs/heads/quest-queue/main/candidate' ]]; then
+          exit 0
+        elif [[ "$WORKFLOW" == 'NVIDIA' && "$REF" == 'refs/heads/main' ]]; then
+          exit 0
+        fi
+        echo "::error::Persistent self-hosted caches require Queue on refs/heads/quest-queue/main/candidate or NVIDIA on refs/heads/main, got $WORKFLOW on $REF." >&2
         exit 1
 
     # Linux self-hosted runners export MBX_REMOTE_URL, MBX_REMOTE_NAMESPACE,
@@ -25,7 +43,7 @@ runs:
     # public mbx cache; `local` would blank MBX_REMOTE_URL. Other self-hosted
     # OSes (such as Windows, which only sets MBX_CACHE_DIR) stay on `local`.
     - name: Set up mbx (self-hosted)
-      uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:
@@ -53,39 +71,19 @@ runs:
     # an unreachable or unpublishable cache, and puts the Cargo shim on PATH,
     # which is what routes release-plz's own Cargo spawns through mbx.
     #
-    # B2 throttles per account, and every Nightly job probes in the same
-    # second. mbx retries a 503 SlowDown 3 times over about 5 s by default,
-    # which the action's probe spent inside one throttled window. Six retries
-    # wait up to about 50 s in total. Only this step gets them: a build read
-    # that fails compiles locally, so waiting that long on each one would only
-    # slow the job. A rejected key (a 403) is never retried.
+    # Kixel Quest picks the mode, so a job that must not publish asks for a
+    # read-only key. A writer also needs Git history, which setup-mbx checks: a
+    # Cargo.lock change starts a new task manifest, which mbx seeds from earlier
+    # lockfile states in Git history only while none exists. A shallow writer
+    # would publish it unseeded, and every later job on the new lockfile would
+    # load that one instead of history and miss everything a different build
+    # compiled.
     - name: Set up mbx (hosted)
-      uses: kixel-ai/quest/.github/actions/setup-mbx@b6f5362be5da0d2953b8ec99f738c443d0e2fd0a # main
+      uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # main
       if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
-      env:
-        MBX_HTTP_RETRIES: "6"
       with:
         auth: oidc
-
-    # Kixel Quest picks the mode, so a job that must not publish lowers it here.
-    # A writer also needs Git history: a Cargo.lock change starts a new task
-    # manifest, which mbx seeds from earlier lockfile states in Git history only
-    # while none exists. A shallow writer publishes it unseeded, holding just
-    # its own build's predictions, and every later job on the new lockfile loads
-    # that one instead of history and misses everything a different build
-    # compiled.
-    - name: Settle the cache's write mode
-      if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
-      shell: bash
-      env:
-        WRITE: ${{ inputs.write }}
-      run: |
-        if [ "$MBX_REMOTE_MODE" = "read-write" ] && [ "$WRITE" != "true" ]; then
-          echo "MBX_REMOTE_MODE=read-only" >> "$GITHUB_ENV"
-        elif [ "$MBX_REMOTE_MODE" = "read-write" ] && [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
-          echo "::error::a cache writer needs Git history; check out with fetch-depth: 0 and filter: blob:none"
-          exit 1
-        fi
+        mbx-write: ${{ inputs.write != 'true' && 'false' || '' }}
 
     # A self-hosted runner keeps managed targets and learned incremental state
     # across jobs, and Cargo trusts whatever outputs it finds there. State

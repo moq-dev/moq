@@ -308,27 +308,35 @@ fn a_partition_heals_onto_the_local_route() {
 		.await;
 
 		let _cam = publish(&local2.origin, "tenant-a/cam");
-		let local = cost_when("the local route", &local1.origin, "tenant-a/cam", |cost| cost.is_some()).await;
+		// The CDN can announce first. Wait for the direct hop before cutting it.
+		cost_when("the local route", &local1.origin, "tenant-a/cam", |cost| {
+			cost == Some(1)
+		})
+		.await;
 		let mut reader = Reader::new(&local1.origin, "tenant-a/cam").await;
 		reader.next().await;
 
 		net.link_down("local1", "local2");
-		let through_cdn = cost_when("the route through the CDN", &local1.origin, "tenant-a/cam", |cost| {
-			cost.is_some_and(|cost| Some(cost) > local)
+		cost_when("the route through the CDN", &local1.origin, "tenant-a/cam", |cost| {
+			cost == Some(20)
 		})
 		.await;
+		// Both routes reach one identity, so the reader moves rather than restarting. Thirty
+		// groups outlast the 1 s live window, so a restart cannot hide behind buffered groups.
+		for _ in 0..30 {
+			reader.next().await;
+		}
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
 
 		net.link_up("local1", "local2");
 		cost_when("the local route again", &local1.origin, "tenant-a/cam", |cost| {
-			cost == local
+			cost == Some(1)
 		})
 		.await;
+		for _ in 0..30 {
+			reader.next().await;
+		}
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
-		assert!(
-			through_cdn > local,
-			"{through_cdn:?} through the CDN, {local:?} locally"
-		);
 	});
 }
 
@@ -377,6 +385,11 @@ fn one_copy_crosses_the_primary_uplink_and_fails_over() {
 			|cost| cost == Some(5),
 		)
 		.await;
+		// Readers already attached move to the backup uplink rather than restarting.
+		for _ in 0..30 {
+			at_backup.next().await;
+			at_primary.next().await;
+		}
 		Reader::new(&backup.origin, "tenant-a/live").await.next().await;
 		Reader::new(&primary.origin, "tenant-a/live").await.next().await;
 	});
@@ -504,7 +517,7 @@ fn two_uplinks_are_two_claims_of_one_instance() {
 		read(&cdn2.origin, "tenant-a/cam").await;
 
 		net.link_down("local", "cdn1");
-		for _ in 0..10 {
+		for _ in 0..30 {
 			reader.next().await;
 		}
 		assert!(

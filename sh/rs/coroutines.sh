@@ -26,13 +26,13 @@ cd "$(git rev-parse --show-toplevel)"
 mir=$(mktemp)
 trap 'rm -f "$mir"' EXIT
 
-# Only the final crate gets `--emit`, so its dependencies build as usual.
+# Only the final crate gets `--emit` and `-D warnings`, so its dependencies build as usual.
 if [[ $package == */Cargo.toml ]]; then
     select=(--manifest-path "$package")
 else
     select=(-p "$package")
 fi
-cargo rustc --locked "${select[@]}" --lib "$@" -- --emit "mir=$mir"
+cargo rustc --locked "${select[@]}" --lib "$@" -- --emit "mir=$mir" -D warnings
 
 # rustc names each coroutine by its body, as `{async fn body of queue::Queue<T>::pop()}`.
 found=$(grep -oE '\{async (fn body of [^{}]*|block@[^{}]*|closure@[^{}]*)\}' "$mir" | sort -u || true)

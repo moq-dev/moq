@@ -24,6 +24,15 @@ use crate::{
 pub struct Config {
 	/// Origin the stats broadcast is created on.
 	pub origin: origin::Producer,
+	/// Collection settings. The publisher always adds its own prefix exclusions.
+	///
+	/// Before calling [`Producer::new`], keep the handle returned by
+	/// [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
+	/// on this field to measure delivered frame bytes for a prefix and tier.
+	/// A registration for [`Self::prefix`] covers direct reads of the node and
+	/// root broadcasts. Reads through a root mount are counted under the
+	/// requested absolute path, so register `<root>/<prefix>` separately.
+	pub registry: moq_net::stats::Config,
 	/// Top-level path stats are published under (default `.stats`), never empty. The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
@@ -70,7 +79,7 @@ pub struct Config {
 	///
 	/// A root's view carries the traffic on paths at or under the root, named
 	/// relative to it, and the sessions scoped to the root or beneath it, in the
-	/// same tracks as the node's broadcast, bucketed where the node's are: by the
+	/// same counter tracks as the node's broadcast, bucketed where the node's are: by the
 	/// leading [`Self::depth`] segments of the full path. It is announced while a session scoped
 	/// to exactly that root is counted, plus the [`Self::linger`], and a root
 	/// returning after that is a new broadcast. The registry also stops counting
@@ -82,6 +91,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Config")
+			.field("registry", &self.registry)
 			.field("prefix", &self.prefix)
 			.field("node", &self.node)
 			.field("interval", &self.interval)
@@ -98,6 +108,7 @@ impl Config {
 	pub fn new(origin: origin::Producer) -> Self {
 		Self {
 			origin,
+			registry: Default::default(),
 			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
@@ -105,6 +116,12 @@ impl Config {
 			linger: DEFAULT_LINGER,
 			roots: false,
 		}
+	}
+
+	/// Set the collection settings used to build the registry. See [`Self::registry`].
+	pub fn with_registry(mut self, registry: moq_net::stats::Config) -> Self {
+		self.registry = registry;
+		self
 	}
 
 	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
@@ -164,8 +181,7 @@ struct Keepalive;
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// `None` for a [disabled](Self::disabled) producer: nothing publishes
-	/// and the registry is disabled.
+	/// Present only when this producer keeps a publisher alive.
 	_keepalive: Option<Arc<Keepalive>>,
 }
 
@@ -189,6 +205,7 @@ impl Producer {
 		}
 		let Config {
 			origin,
+			registry,
 			prefix,
 			node,
 			interval,
@@ -202,7 +219,7 @@ impl Producer {
 		let node = node.filter(|p| !p.is_empty());
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
-		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
+		let mut registry = registry.with_exclude(prefix.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
 			registry = registry.with_exclude_rooted(prefix);
@@ -234,8 +251,14 @@ impl Producer {
 	/// A producer that publishes nothing, for a relay with stats off: its registry is disabled
 	/// (bumps are dropped) and there is no [`Publisher`] to run.
 	pub fn disabled() -> Self {
+		Self::from_registry(Registry::disabled())
+	}
+
+	/// Wrap an existing registry without starting a publisher. Use [`Registry::aggregate`]
+	/// for node totals or arrange periodic [`Registry::report`] calls for a full registry.
+	pub fn from_registry(registry: Registry) -> Self {
 		Self {
-			registry: Registry::disabled(),
+			registry,
 			_keepalive: None,
 		}
 	}
@@ -331,7 +354,15 @@ impl Running {
 		loop {
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
-			let scheduled = ready!(self.ticker.poll_tick(&mut waiter.context()));
+			let tick = self.ticker.poll_tick(&mut waiter.context());
+			self.drain.node.outcomes.retain(|label, track| {
+				if let Err(error) = track.publish(waiter, tick.is_ready()) {
+					tracing::warn!(%error, %label, "failed to publish session outcome");
+					return false;
+				}
+				true
+			});
+			let scheduled = ready!(tick);
 			if self.weak.upgrade().is_none() {
 				return Poll::Ready(());
 			}
@@ -409,7 +440,8 @@ impl Drain {
 		let advertised = advertised_path(&task.prefix, task.node.as_ref())
 			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
 			.ok()?;
-		let node = NodePublisher::create(&task, &advertised)?;
+		let mut node = NodePublisher::create(&task, &advertised)?;
+		node.outcome_registry = Some(task.registry.clone());
 		let now = kio::clock::now();
 		Some(Self {
 			task,
@@ -843,6 +875,48 @@ impl RootView {
 	}
 }
 
+/// One independent stream per nonempty interval. The group's key is the
+/// interval start, so re-subscribing can never reuse an earlier hold's keys.
+struct OutcomeTrack {
+	receiver: moq_net::stats::Outcomes,
+	track: track::Producer,
+	group: Option<moq_net::group::Producer>,
+	at: moq_net::Timestamp,
+	first: bool,
+}
+
+impl OutcomeTrack {
+	fn publish(&mut self, waiter: &kio::Waiter, boundary: bool) -> moq_json::Result<()> {
+		while let Poll::Ready(event) = self.receiver.poll_next(waiter) {
+			self.write(&event)?;
+		}
+		if boundary {
+			if let Some(summary) = self.receiver.flush() {
+				self.write(&summary)?;
+			}
+			if let Some(group) = self.group.take() {
+				group.finish()?;
+			}
+		}
+		Ok(())
+	}
+
+	fn write(&mut self, event: &crate::Outcome) -> moq_json::Result<()> {
+		let payload = moq_json::stream::Encoder::new(Default::default()).encode(event)?;
+		let frame = moq_net::frame::Frame::new(self.at, payload);
+		if let Some(group) = &mut self.group {
+			group.write_frame(frame)?;
+		} else {
+			if self.first {
+				self.track.requests().drop_groups(0..self.at.value())?;
+				self.first = false;
+			}
+			self.group = Some(self.track.append_group(frame)?);
+		}
+		Ok(())
+	}
+}
+
 /// The node's stats broadcast and its change-detection state.
 struct NodePublisher {
 	/// The node's route, which owns its broadcast.
@@ -855,6 +929,9 @@ struct NodePublisher {
 	totals: TotalsTrack,
 	/// Held presence tracks, keyed by stats label.
 	presence: HashMap<Path, PresenceTrack>,
+	// Only the node sees dialed paths. An aliased grant can name an unrelated root.
+	outcome_registry: Option<Registry>,
+	outcomes: HashMap<Path, OutcomeTrack>,
 	/// Held prefix tracks, keyed by broadcast prefix. A `String` key, so a
 	/// drain looks each row's ancestors up by `&str` without allocating.
 	prefixes: HashMap<String, PrefixTrack>,
@@ -1167,7 +1244,7 @@ impl BucketTrack {
 			tier.paths.entries.push((
 				entry.path.clone(),
 				PathUsage {
-					publisher: publisher.then_some(entry.publisher),
+					publisher: publisher.then_some(path_row(entry.publisher)),
 					subscriber: subscriber.then_some(path_row(entry.subscriber)),
 					announced: crate::Announced {
 						publisher: entry.announced.publisher.map(unix_millis),
@@ -1245,9 +1322,11 @@ impl BucketTrack {
 	}
 }
 
-/// `traffic` as a bucket track's per-path row carries it: without the ingress timeliness
+/// `traffic` as a bucket track's per-path row carries it: without the viewer and ingress timeliness
 /// counters, which the totals and prefix tracks report, so a row per path stays small.
 fn path_row(mut traffic: Traffic) -> Traffic {
+	traffic.lag = Default::default();
+	traffic.dropped = Default::default();
 	traffic.drift = Default::default();
 	traffic.timestamp_regressions = 0;
 	traffic.stalls = 0;
@@ -1323,6 +1402,8 @@ impl NodePublisher {
 			local: HashMap::new(),
 			totals,
 			presence: HashMap::new(),
+			outcome_registry: None,
+			outcomes: HashMap::new(),
 			prefixes: HashMap::new(),
 			buckets,
 			retired: HashMap::new(),
@@ -1451,7 +1532,7 @@ impl NodePublisher {
 		});
 	}
 
-	/// Serve consumer requests for presence and prefix tracks.
+	/// Serve requests for outcomes, presence and prefix tracks.
 	///
 	/// A presence track is held only while requested, for any stats label, and
 	/// answered at once with the label's current counters from `report`. It is
@@ -1462,6 +1543,13 @@ impl NodePublisher {
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
 		// Drop the unwanted before adopting, so a reader that joined as one dropped is
 		// served again by this very drain.
+		self.outcomes.retain(|_, track| {
+			if !track.track.demand().wanted() {
+				return false;
+			}
+			track.at = stamp.timestamp;
+			true
+		});
 		self.retired.clear();
 		let presence = self.presence.extract_if(|_, track| track.output.unwanted());
 		let released = presence.map(|(_, track)| (track.name, track.output.snapshot.largest));
@@ -1476,6 +1564,27 @@ impl NodePublisher {
 		let mut paths: HashMap<Path, track::Request> = HashMap::new();
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(&noop) {
+			if let Some(registry) = &self.outcome_registry
+				&& let Some(label) = crate::parse_keyed_track(request.name(), crate::OUTCOMES)
+			{
+				self.outcomes.entry(label.clone()).or_insert_with(|| {
+					let receiver = registry.outcomes(label).expect("enabled stats registry");
+					let track = request.accept(
+						track::Info::default()
+							.with_timescale(moq_net::Timescale::MILLI)
+							.with_compression(track::Compression::Deflate)
+							.with_max_age(None),
+					);
+					OutcomeTrack {
+						receiver,
+						track,
+						group: None,
+						at: stamp.timestamp,
+						first: true,
+					}
+				});
+				continue;
+			}
 			let keyed = match parse_presence_track(request.name()) {
 				Some(label) => Some((&mut labels, label)),
 				None => parse_prefix_track(request.name())
@@ -1584,6 +1693,12 @@ impl Drop for NodePublisher {
 		}
 		for (_, track) in self.buckets.drain() {
 			track.finish();
+		}
+		for (_, track) in self.outcomes.drain() {
+			if let Some(group) = track.group {
+				let _ = group.finish();
+			}
+			let _ = track.track.finish();
 		}
 		self.route.broadcast().close();
 	}
@@ -1824,13 +1939,23 @@ mod tests {
 		downstream: &origin::Producer,
 		version: moq_net::Version,
 	) -> [moq_net::Session; 2] {
+		metered_link(upstream, downstream, version, Default::default()).await
+	}
+
+	async fn metered_link(
+		upstream: &origin::Producer,
+		downstream: &origin::Producer,
+		version: moq_net::Version,
+		session: moq_net::stats::Session,
+	) -> [moq_net::Session; 2] {
 		let mut config = moq_net::transport::memory::Config::default();
-		config.protocol = Some(version.to_string());
+		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(downstream.clone().with_link(origin::Link::Peer));
 		let server = moq_net::Server::new()
+			.with_stats(session)
 			.with_versions(version.into())
 			.with_publisher(upstream.consume().with_hidden(true));
 		let client = async {
@@ -1839,7 +1964,10 @@ mod tests {
 			session
 		};
 		let server = async {
-			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
+			let (session, driver) = server
+				.accept(kio::clock::now(), std::sync::Arc::new(server_transport))
+				.await
+				.unwrap();
 			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
@@ -2629,19 +2757,27 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn short_lived_sub_is_surfaced() {
+	async fn short_lived_sub_is_surfaced_alongside_activity_windows() {
 		// A subscription that opens AND closes within a single drain window
 		// must still surface as a complete broadcasts start/end cycle. The
 		// cumulative counters retain broadcasts_started=1/broadcasts_ended=1, and the
 		// entry surfaces because it moved, even though it's net-idle by drain time.
-		let (producer, origin) = test_producer(Some("sjc"));
+		let origin = produce_origin();
+		let registry = moq_net::stats::Config::new().with_activity_windows([Tier::default()], 1);
+		let producer = spawned(Producer::new(Config::new(origin.clone()).with_registry(registry)));
+		let activity = producer.registry().activity_windows().unwrap();
 		{
 			// Subscribe, read one 123-byte frame, then drop everything within the
 			// first interval so the open and close both land before the drain.
 			let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 123).await;
+			assert_eq!(activity.snapshot().unwrap().windows[0].end, None);
 		}
 
+		// A read between close and the publisher tick must leave the final traffic row intact.
+		let closed = activity.snapshot().unwrap();
+		assert_eq!(closed.windows[0].end, Some(Instant::now()));
 		drive_tick().await;
+		assert_eq!(activity.snapshot().unwrap().windows[0].end, closed.windows[0].end);
 
 		let (_, broadcast) = announced(&origin).await;
 		let frame = read_egress(&broadcast).await;
@@ -3016,6 +3152,59 @@ mod tests {
 		);
 		drive_tick().await;
 		reader
+	}
+
+	/// Compare the actual JSON record bytes with the same flood sent individually.
+	#[tokio::test(start_paused = true)]
+	async fn outcome_flood_matches_counters() {
+		use futures::FutureExt;
+		use moq_net::stats::{Endpoint, Outcome, Refusal, RefusalKind};
+		let (producer, origin) = test_producer(None);
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let label = Path::from_static("acme");
+		let mut reader = crate::Consumer::new(broadcast).outcomes(&label).unwrap();
+		drive_tick().await;
+		let handle = producer.registry().tier(Tier::default());
+		let endpoint = Endpoint::new("/live", "quic");
+		let refused = Refusal::new(&label, RefusalKind::Forbidden).with_endpoint(endpoint.clone());
+		handle.refuse(Refusal::new(Path::empty(), RefusalKind::Expired));
+		for _ in 0..10_000 {
+			handle.refuse(refused.clone());
+		}
+		let mut codec = moq_json::stream::Encoder::new(Default::default());
+		let mut bytes = 0;
+		let mut unbounded = 0;
+		for _ in 0..32 {
+			let event = reader.next().await.unwrap().unwrap();
+			assert!(
+				matches!(&event, Outcome::Refused { reason: RefusalKind::Forbidden, endpoint: Some(got), .. } if got == &endpoint)
+			);
+			let size = codec.encode(&event).unwrap().len();
+			bytes += size;
+			unbounded = size * 10_000;
+		}
+		assert!(reader.next().now_or_never().is_none());
+		drive_tick().await;
+		let summary = reader.next().await.unwrap().unwrap();
+		bytes += codec.encode(&summary).unwrap().len();
+		let Outcome::Summary { refused: counts, .. } = summary else {
+			panic!("expected overflow")
+		};
+		let total = producer.registry().snapshot().sessions()[0]
+			.1
+			.sessions_refused
+			.forbidden;
+		assert_eq!(total, 10_000);
+		assert_eq!(counts.forbidden + 32, total);
+		assert_eq!(counts.expired, 0);
+		eprintln!("10,000 refusals: {bytes} bytes bounded, {} bytes unbounded", unbounded);
+		assert!(bytes < unbounded);
+		handle.refuse(refused);
+		assert!(matches!(reader.next().await.unwrap(), Some(Outcome::Refused { .. })));
+		assert!(reader.next().now_or_never().is_none());
+		drop(producer);
+		assert_eq!(reader.next().await.unwrap(), None);
 	}
 
 	/// A held presence track is cumulative from when it was first held: it
@@ -3963,6 +4152,58 @@ mod tests {
 		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["acme", "acme/more"]);
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn viewer_lag_reaches_totals_and_prefixes_but_not_path_rows() {
+		for &version in moq_net::Version::ALL {
+			let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+			let (_, stats) = announced(&origin).await;
+			let session = producer
+				.registry()
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::empty()));
+			let source = produce_origin();
+			let route = source.route("demo/live", Default::default()).unwrap();
+			let video = route.broadcast().create_track("video", timed()).unwrap();
+			let (edge, _cache) = relay();
+			let _link = metered_link(&source, &edge, version, session).await;
+			let consumer = edge.consume();
+			let mut routes = consumer.routes();
+			let (_, active) = next_update(&mut routes).await.unwrap();
+			assert!(active);
+			let broadcast = consumer.request("demo/live", None).await.unwrap();
+			let mut viewer = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut open = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0; 10]))
+				.unwrap();
+			let mut group = viewer.recv_group().await.unwrap().unwrap();
+			for total in [10, 20] {
+				if total > 10 {
+					open.write_frame(moq_net::frame::Frame::new(
+						Timestamp::from_millis(100).unwrap(),
+						vec![0; 10],
+					))
+					.unwrap();
+				}
+				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 10);
+				drive_tick().await;
+				let traffic = default_totals(&stats).await.publisher;
+				assert_eq!(traffic.lag.total(), total, "{version}");
+				assert_eq!(traffic.lag.buckets()[0], total, "{version}");
+				assert_eq!(traffic.dropped.frames, 0);
+			}
+			let mut track = hold_prefix(&stats, "demo").await;
+			let frame = last_prefix(&mut track).unwrap();
+			assert_eq!(frame[""].publisher.lag.total(), 20);
+			assert_eq!(frame[""].children["live"].publisher.lag.total(), 20);
+			let bucket = read_bucket(&stats, "demo").await;
+			let tier = &bucket.tiers[""];
+			assert_eq!(tier.publisher.lag.total(), 20);
+			let row = &tier.paths["demo/live"].publisher;
+			assert_eq!(row.bytes, 20);
+			assert!(row.lag.is_empty());
+		}
+	}
+
 	/// The ingress timeliness counters reach the totals, the prefix tracks, and a bucket's
 	/// totals, while the bucket's per-path rows leave them out.
 	#[tokio::test(start_paused = true)]
@@ -3997,6 +4238,42 @@ mod tests {
 		let row = &tier.paths["acme/live"];
 		assert_eq!(row.subscriber.bytes, 10);
 		assert!(row.subscriber.drift.is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn bucket_counts_a_publisher_watching_two_broadcasts_once() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let (_, stats) = announced(&origin).await;
+		let tier = producer.registry().tier(Tier::default());
+		let session = || tier.session(moq_net::stats::SessionInfo::new(Path::from_static("room")));
+		let a = session();
+		let b = session();
+		let data = produce_origin().with_stats(a.clone());
+		let mut sources = Vec::new();
+		let mut readers = Vec::new();
+		for path in ["room/one", "room/two"] {
+			let source = data.route(path, Default::default()).unwrap();
+			let track = source.broadcast().create_track("audio", timed()).unwrap();
+			let broadcast = data.consume().with_stats(a.clone()).request(path, None).await.unwrap();
+			readers.push(broadcast.track("audio").unwrap().subscribe(None).await.unwrap());
+			sources.push((source, track));
+		}
+		let check = async |want| {
+			drive_tick().await;
+			let frame = read_bucket(&stats, "room").await;
+			let row = &frame.tiers[""];
+			assert_eq!(row.labels["room"].active(), 2);
+			assert_eq!(row.labels["room"].subscribers, Some(want));
+			assert_eq!(row.sessions.subscribers, Some(want));
+		};
+		check(1).await;
+		let broadcast = data.consume().with_stats(b).request("room/two", None).await.unwrap();
+		let second = broadcast.track("audio").unwrap().subscribe(None).await.unwrap();
+		check(2).await;
+		drop(readers);
+		check(1).await;
+		drop(second);
+		check(0).await;
 	}
 
 	/// A bucket's track carries only its own paths and labels, and there are no

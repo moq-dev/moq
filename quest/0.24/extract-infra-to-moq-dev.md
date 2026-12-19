@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Hand off infra/nix and infra/mbx to shared nix.kixel.quest and public B2 mbx cache](/quest/0.22.0/ci/retire-infra-nix.md) - removes `infra/nix` and `infra/mbx` first
+- [Hand off infra/nix and infra/mbx to shared R2 caches and move Maven to R2](/quest/0.22.0/ci/retire-infra-nix.md) - removes `infra/nix` and `infra/mbx` first

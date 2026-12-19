@@ -166,10 +166,7 @@ impl Forward {
 	) -> io::Result<Self> {
 		socket.set_nonblocking(true)?;
 		let send = socket.try_clone()?;
-		let socket = {
-			let _runtime = crate::runtime::enter();
-			tokio::net::UdpSocket::from_std(socket)?
-		};
+		let socket = crate::runtime::udp_socket(socket)?;
 		Ok(Self {
 			socket,
 			send,

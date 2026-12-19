@@ -37,7 +37,7 @@ fi
 
 # --slurpfile, not --argjson: the history outgrows the kernel's 128 KiB limit on
 # a single argument.
-jq --slurpfile previous "$previous" '
+jq --binary --slurpfile previous "$previous" '
     $previous[0] + [{
         generated,
         run_url,

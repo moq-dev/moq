@@ -629,6 +629,98 @@ async fn quic_client_close_reaches_server() {
 	assert!(!err.to_string().contains("timed out"), "{err}");
 }
 
+/// [`moq_tokio::Client::close`] closes when called, not when its wait is first polled, so
+/// its close stands over a session the caller drops while that session is still in setup.
+/// A relay shutting down drops its dial and queues the dial client's close in the same step,
+/// and the peer must hear the shutdown, not the dropped session's cancel.
+#[tokio::test]
+async fn quic_client_close_stands_over_a_dropped_dial() {
+	use moq_tokio::quic::driver;
+
+	let _ = rind_rustls::default_provider().install_default();
+	let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+
+	// A bare QUIC peer that never answers the MoQ session, so the dial stays in setup and
+	// the test reads the close reason the client sent.
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+	params.serial_number = Some(1u64.into());
+	let cert = params.self_signed(&key).expect("self-signed cert");
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![cert.der().clone()],
+			rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+		)
+		.expect("server tls");
+	tls.alpn_protocols = vec![version.alpn().as_bytes().to_vec()];
+	let mut transport = driver::transport::Config::default();
+	// Past TIMEOUT, so only a close ends the link in time.
+	transport.idle_timeout = Some(TIMEOUT * 3);
+	let mut config = driver::server::Config::new(std::sync::Arc::new(tls));
+	config.transport = transport;
+	let server = driver::endpoint::Endpoint::new(
+		driver::endpoint::Config::default().with_server(config),
+		std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+	)
+	.expect("server endpoint");
+	let url: url::Url = format!("moql://127.0.0.1:{}/", server.local_addr().port())
+		.parse()
+		.unwrap();
+
+	let (accepted, connected) = tokio::sync::oneshot::channel::<()>();
+	let (heard, closed) = tokio::sync::oneshot::channel::<()>();
+	let client = std::thread::spawn(move || {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("client runtime");
+		runtime.block_on(async move {
+			let mut quic = moq_tokio::quic::Config::default();
+			quic.idle_timeout = Some((TIMEOUT * 3).into());
+			let mut config = moq_tokio::connect::Config::default();
+			config.tls.insecure = Some(true);
+			config.version = vec![version];
+			config.bind = Some("127.0.0.1:0".parse().unwrap());
+			let client = config.init(quic).expect("failed to init client");
+			let connecting = client.clone().with_reconnect(false).connect(url);
+			connected.await.expect("server accepted the dial");
+
+			// The relay's order: the dial drops its session, then its client closes.
+			drop(connecting);
+			let close = client.close();
+			// The runtime runs whatever the dropped dial sends before the wait is first polled.
+			let _ = closed.await;
+			close.await;
+		});
+	});
+
+	let conn = kio::clock::timeout(TIMEOUT, server.accept())
+		.await
+		.expect("dial timeout")
+		.expect("incoming")
+		.accept()
+		.expect("accept")
+		.await
+		.expect("handshake");
+	accepted.send(()).expect("client waiting for the accept");
+	let err = kio::clock::timeout(TIMEOUT, conn.closed())
+		.await
+		.expect("the peer heard no close");
+	let _ = heard.send(());
+	tokio::task::spawn_blocking(move || client.join())
+		.await
+		.unwrap()
+		.expect("client thread panicked");
+
+	match err {
+		driver::connection::Error::ApplicationClosed(close) => assert_eq!(close.reason, "client shutdown"),
+		other => panic!("the link ended with {other:?}, not the client's close"),
+	}
+}
+
 /// A client that finishes its track and closes before its runtime stops still delivers
 /// the queued group and the track's finish, retaining its token-only grant through the drain.
 #[tokio::test]

@@ -38,15 +38,15 @@ fn dial_and_accept_share_one_socket() {
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
+	let mut dial = dial_config();
+	dial.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
 	let endpoint = |handle: &moq_uring::Handle| {
+		let mut server = server_config(&certs);
+		server.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
 		let sock = handle
 			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 			.expect("socket");
-		quic::Endpoint::new(
-			quic::endpoint::Config::default().with_server(server_config(&certs)),
-			sock,
-		)
-		.expect("endpoint")
+		quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint")
 	};
 	let a = endpoint(&handle);
 	let b = endpoint(&handle);
@@ -55,22 +55,24 @@ fn dial_and_accept_share_one_socket() {
 
 	worker
 		.block_on(async move {
-			let a_to_b = a
-				.connect(&dial_config(), b.local_addr(), "localhost")
-				.await
-				.expect("a dials b");
+			let a_to_b = a.connect(&dial, b.local_addr(), "localhost").await.expect("a dials b");
 			let b_in = b.accept().await.expect("b accepts a");
-			let b_to_a = b
-				.connect(&dial_config(), a.local_addr(), "localhost")
-				.await
-				.expect("b dials a");
+			let b_to_a = b.connect(&dial, a.local_addr(), "localhost").await.expect("b dials a");
 			let a_in = a.accept().await.expect("a accepts b");
 
 			for conn in [&a_to_b, &b_in, &b_to_a, &a_in] {
 				assert_eq!(conn.protocol(), Some(ALPN), "negotiated ALPN");
 			}
-			for (conn, peer) in [(&a_to_b, b_addr), (&b_in, a_addr), (&b_to_a, a_addr), (&a_in, b_addr)] {
+			for (conn, peer, local) in [
+				(&a_to_b, b_addr, a_addr),
+				(&b_in, a_addr, b_addr),
+				(&b_to_a, a_addr, b_addr),
+				(&a_in, b_addr, a_addr),
+			] {
 				assert_eq!(conn.remote_address(), peer, "peer address");
+				let observed = conn.observed_address_changed(None).await.unwrap();
+				assert_eq!(observed, local);
+				assert_eq!(conn.observed_address(), Some(local));
 			}
 			for conn in [&b_in, &a_in] {
 				assert_eq!(conn.server_name(), Some("localhost"), "accepted SNI");
@@ -198,6 +200,55 @@ fn dropping_the_last_connection_handle_closes_it() {
 			drop(send);
 			let error = peer.closed().await;
 			assert!(matches!(error, quic::Error::App { code: 0, .. }), "peer saw {error:?}");
+		})
+		.expect("worker");
+}
+
+/// An endpoint left at its defaults bounds each accepted handshake by moq-net's
+/// server timeout, handing the rest of it to the layers on top, so a peer that
+/// trickles its handshake cannot hold a connection slot forever; an explicit
+/// `None` opts out.
+#[test]
+fn accepted_handshakes_have_a_deadline_by_default() {
+	let Some(mut worker) = worker("endpoint") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+	let socket = || {
+		handle
+			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+			.expect("socket")
+	};
+	let bounded = quic::Endpoint::new(
+		quic::endpoint::Config::default().with_server(server_config(&certs)),
+		socket(),
+	)
+	.expect("bounded endpoint");
+	let mut unbounded_config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	unbounded_config.handshake.timeout = None;
+	let unbounded = quic::Endpoint::new(unbounded_config, socket()).expect("unbounded endpoint");
+	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
+	let timeout = moq_net::server::DEFAULT_TIMEOUT;
+	worker
+		.block_on(async move {
+			let before = kio::clock::now();
+			let _conn = client
+				.connect(&dial_config(), bounded.local_addr(), "localhost")
+				.await
+				.expect("dial");
+			let accepted = bounded.accept().await.expect("accept");
+			let after = kio::clock::now();
+			let deadline = accepted.handshake().deadline.expect("a default deadline");
+			assert!(
+				(before.checked_add(timeout)..=after.checked_add(timeout)).contains(&Some(deadline)),
+				"the deadline is the default timeout past the first packet"
+			);
+
+			let _conn = client
+				.connect(&dial_config(), unbounded.local_addr(), "localhost")
+				.await
+				.expect("dial");
+			let accepted = unbounded.accept().await.expect("accept");
+			assert_eq!(accepted.handshake().deadline, None, "an explicit None has no deadline");
 		})
 		.expect("worker");
 }

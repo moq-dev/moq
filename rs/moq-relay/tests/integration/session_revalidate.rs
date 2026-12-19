@@ -25,12 +25,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 enum Answer {
 	Grant(Box<Grant>),
 	Status(u16),
+	/// A 403 with this body.
+	Refused(moq_auth::Refusal),
 }
 
 #[derive(Clone)]
 struct Script {
 	connect: Arc<Mutex<Answer>>,
 	revalidate: Arc<Mutex<Answer>>,
+	/// The answer to an attached credential's re-check, when it differs from the connection's.
+	attached: Arc<Mutex<Option<Answer>>>,
 	seen: Arc<Mutex<Vec<Request>>>,
 	/// Bumped as each request arrives, so a test awaits one instead of sleeping.
 	arrived: Arc<tokio::sync::watch::Sender<()>>,
@@ -41,6 +45,7 @@ impl Script {
 		Self {
 			connect: Arc::new(Mutex::new(Answer::Grant(Box::new(grant.clone())))),
 			revalidate: Arc::new(Mutex::new(Answer::Grant(Box::new(grant)))),
+			attached: Arc::new(Mutex::new(None)),
 			seen: Arc::new(Mutex::new(Vec::new())),
 			arrived: Arc::new(tokio::sync::watch::Sender::new(())),
 		}
@@ -104,6 +109,7 @@ impl Script {
 		script.arrived.send_replace(());
 		let answer = match request.event {
 			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { auth: Some(_) } if let Some(answer) = script.attached.lock().unwrap().clone() => answer,
 			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
@@ -111,6 +117,7 @@ impl Script {
 		match answer {
 			Answer::Grant(grant) => Json(*grant).into_response(),
 			Answer::Status(code) => StatusCode::from_u16(code).unwrap().into_response(),
+			Answer::Refused(refusal) => (StatusCode::FORBIDDEN, Json(refusal)).into_response(),
 		}
 	}
 
@@ -136,8 +143,13 @@ fn grant() -> Grant {
 }
 
 fn build_auth(url: url::Url) -> moq_relay::auth::Auth {
+	build_auth_with(url, None)
+}
+
+fn build_auth_with(url: url::Url, codes: Option<auth::Codes>) -> moq_relay::auth::Auth {
 	let mut config = auth::Config::default();
 	config.url = Some(url);
+	config.codes = codes;
 	config
 		.init("test-relay", &moq_tokio::tls::Connect::default(), false)
 		.expect("auth init")
@@ -326,6 +338,153 @@ async fn push_by_id_refuses_inside_the_cadence() {
 
 	assert_eq!(script.end_of(&id).await, moq_auth::lease::Reason::Refused);
 	assert_eq!(script.ends().len(), 1);
+}
+
+/// A forbidding refusal whose detail the embedder recognizes closes the session under
+/// the application code it maps to, at admission and on a re-check, and `end` carries
+/// the detail; a detail it does not recognize closes the session `Unauthorized`.
+#[tokio::test]
+async fn a_forbidding_detail_closes_under_its_mapped_code() {
+	use moq_net::SessionError;
+	let _clock = crate::manual();
+	let codes = auth::Codes::new(|detail| (detail.as_str() == "plan-limit").then_some(4031));
+	let code_of = |err: &moq_tokio::Error| match err {
+		moq_tokio::Error::MoqNet(err) => err.session().cloned(),
+		_ => None,
+	};
+	let forbidden = |detail: &str| {
+		let mut refusal = moq_auth::Refusal::default();
+		refusal.reason = moq_auth::refusal::Reason::Forbidden;
+		refusal.detail = Some(detail.parse().unwrap());
+		Answer::Refused(refusal)
+	};
+	for (detail, code) in [
+		("plan-limit", SessionError::App(4031)),
+		("unknown", SessionError::Unauthorized),
+	] {
+		let script = Script::new(grant());
+		let fixture = Fixture::tcp(build_auth_with(script.spawn().await, Some(codes.clone()))).await;
+
+		// On a re-check.
+		let session = connect(fixture.path("/room"), "127.0.0.1:0").await;
+		let id = listed(&fixture, 1).await.sessions[0].id.clone();
+		script.on_revalidate(forbidden(detail));
+		let (status, _) = fixture.revalidate(&format!("?id={id}")).await;
+		assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+		let err = session.closed().await.expect_err("forbidden");
+		assert_eq!(code_of(&err), Some(code.clone()), "{detail}: {err}");
+		assert_eq!(script.end_of(&id).await, moq_auth::lease::Reason::Forbidden);
+		let end = script.ends().into_iter().find(|end| end.id == id).unwrap();
+		assert_eq!(end.detail.as_ref().map(|detail| detail.as_str()), Some(detail));
+
+		// At admission.
+		*script.connect.lock().unwrap() = forbidden(detail);
+		let err = kio::clock::timeout(
+			TIMEOUT,
+			client_at("127.0.0.1:0")
+				.with_subscriber(moq_tokio::origin::spawn())
+				.connect(fixture.path("/room")),
+		)
+		.await
+		.expect("connect timeout")
+		.expect_err("forbidden at admission");
+		assert_eq!(code_of(&err), Some(code), "{detail}: {err}");
+	}
+}
+
+/// After an in-band credential renews the session, the connection credential forbidden
+/// with one detail and the replacement later forbidden with a mapped one, or none, the
+/// session closes under the replacement's code and the connection's `end` carries its
+/// detail, never the connection credential's.
+#[tokio::test]
+async fn the_last_credential_forbidden_names_the_connection_end() {
+	let _clock = crate::manual();
+	for last in [Some("plan-limit"), None] {
+		renewed_then_forbidden(last).await;
+	}
+}
+
+async fn renewed_then_forbidden(last: Option<&str>) {
+	use moq_net::SessionError;
+	let codes = auth::Codes::new(|detail| (detail.as_str() == "plan-limit").then_some(4031));
+	let forbidden = |detail: Option<&str>| {
+		let mut refusal = moq_auth::Refusal::default();
+		refusal.reason = moq_auth::refusal::Reason::Forbidden;
+		refusal.detail = detail.map(|detail| detail.parse().unwrap());
+		Answer::Refused(refusal)
+	};
+	let mut initial = grant();
+	initial.subscribe = Prefixes::from_iter(["a".parse::<moq_auth::Prefix>().unwrap()]).into();
+	let mut replacement = grant();
+	replacement.subscribe = Prefixes::from_iter(["b".parse::<moq_auth::Prefix>().unwrap()]).into();
+	let script = Script::new(initial);
+	let fixture = Fixture::tcp(build_auth_with(script.spawn().await, Some(codes))).await;
+
+	let mut config = moq_tokio::connect::Config::default();
+	config.version = vec!["moq-lite-07".parse().unwrap()];
+	let session = kio::clock::timeout(
+		TIMEOUT,
+		config
+			.init(Default::default())
+			.unwrap()
+			.with_reconnect(false)
+			.with_subscriber(moq_tokio::origin::spawn())
+			.connect(fixture.path("/room")),
+	)
+	.await
+	.expect("connect timeout")
+	.expect("connect failed");
+	let id = listed(&fixture, 1).await.sessions[0].id.clone();
+	*script.connect.lock().unwrap() = Answer::Grant(Box::new(replacement.clone()));
+	let token = session.auth().add("replacement").unwrap();
+	kio::clock::timeout(TIMEOUT, token.answered()).await.unwrap().unwrap();
+
+	// The connection credential is forbidden; the replacement keeps the session.
+	let mut union = session.auth().grant();
+	script.on_revalidate(forbidden(Some("first")));
+	*script.attached.lock().unwrap() = Some(Answer::Grant(Box::new(replacement)));
+	fixture.revalidate(&format!("?id={id}")).await;
+	kio::clock::timeout(TIMEOUT, async {
+		while union.peek().is_some_and(|grant| grant.subscribe.matches("a/cam")) {
+			union.changed().await.unwrap();
+		}
+	})
+	.await
+	.expect("the connection credential was never withdrawn");
+
+	// Then the replacement is forbidden too.
+	*script.attached.lock().unwrap() = Some(forbidden(last));
+	fixture.revalidate(&format!("?id={id}")).await;
+	let err = kio::clock::timeout(TIMEOUT, session.closed())
+		.await
+		.expect("the session outlived its last credential")
+		.expect_err("forbidden");
+	let moq_tokio::Error::MoqNet(err) = err else {
+		panic!("{err}")
+	};
+	let code = match last {
+		Some(_) => SessionError::App(4031),
+		None => SessionError::Unauthorized,
+	};
+	assert_eq!(err.session(), Some(&code), "{err}");
+	let connection = |end: &&Request| end.event.auth().is_none();
+	script
+		.until("the connection ended", |script| {
+			script.ends().iter().any(|end| connection(&end))
+		})
+		.await;
+	let ends = script.ends();
+	let end = ends.iter().find(connection).unwrap();
+	assert!(
+		matches!(&end.event, Event::End { reason, .. } if *reason == moq_auth::lease::Reason::Forbidden),
+		"{end:?}"
+	);
+	assert_eq!(end.detail.as_ref().map(|detail| detail.as_str()), last, "{last:?}");
+	let attached = ends
+		.iter()
+		.find(|end| end.event.auth().is_some())
+		.expect("the attachment's end");
+	assert_eq!(attached.detail.as_ref().map(|detail| detail.as_str()), last, "{last:?}");
 }
 
 /// A path prefix and a CIDR each match the right subset of three sessions.

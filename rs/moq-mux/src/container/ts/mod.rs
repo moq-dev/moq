@@ -55,7 +55,7 @@ pub use catalog::{
 	Catalog, Descriptor, Ext, Framing, Mpegts, PassthroughTrack, PesPacket, Program, SiEntry, Track, Verbatim,
 };
 pub use error::Error;
-pub use export::Export;
+pub use export::{Export, TrackFilter, TrackKind};
 pub use follower::{Followed, Follower};
 pub use import::*;
 pub use passthrough::Passthrough;

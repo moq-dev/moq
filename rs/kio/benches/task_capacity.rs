@@ -47,7 +47,7 @@ impl fmt::Display for Case {
 
 fn cases() -> Vec<Case> {
 	let mut cases = Vec::new();
-	for peak in [1, 1024, 16_384, 65_536] {
+	for peak in [1, 2, 1024, 16_384, 65_536] {
 		let mut lives = vec![0, 1, peak / 64];
 		lives.sort();
 		lives.dedup();

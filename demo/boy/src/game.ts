@@ -116,6 +116,8 @@ export class Game {
 
 	/** The Game Boy buttons currently held down. */
 	readonly heldButtons = new Set<string>();
+	/** Snapshot of heldButtons at the last send, for immediate local feedback. */
+	readonly localButtons = new Moq.Signals.Signal<readonly string[]>([]);
 
 	// The newest command, which the command broadcast publishes once it is open.
 	#command = new Moq.Signals.Signal<Command | undefined>(undefined);
@@ -213,7 +215,9 @@ export class Game {
 
 	/** Send a button state update. */
 	sendButtons() {
-		this.sendCommand({ type: "buttons", buttons: [...this.heldButtons] });
+		const buttons = [...this.heldButtons];
+		this.localButtons.set(buttons);
+		this.sendCommand({ type: "buttons", buttons });
 	}
 
 	/** Send a command to the emulator. Dropped while disconnected, since it would land late and out of context. */

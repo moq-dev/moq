@@ -57,9 +57,9 @@ pub(super) fn decode_node(r: &mut Decoder<'_>, version: Version) -> Result<Optio
 	if !version.has_routes() {
 		return Ok(None);
 	}
-	Ok(match r.varint()? {
-		0 => None,
-		relay => Some(NodeName {
+	Ok(match crate::NodeId::new(r.varint()?) {
+		None => None,
+		Some(relay) => Some(NodeName {
 			relay,
 			marked: r.bool()?,
 		}),
@@ -98,7 +98,7 @@ fn encode(w: &mut Encoder<'_>, identity: &Identity) -> Result<(), EncodeError> {
 
 fn decode(bytes: &[u8], minted: bool) -> Result<Identity, DecodeError> {
 	// Checked before the UTF-8 scan, so an oversized one costs nothing to refuse.
-	if bytes.len() > crate::identity::MAX_LEN {
+	if bytes.len() > kixel_net::identity::MAX_LEN {
 		return Err(DecodeError::InvalidValue);
 	}
 	let text = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidValue)?;

@@ -101,7 +101,7 @@ fn the_request_roundtrips_on_lite07_only() {
 		broadcast: Path::from_static("room/alice"),
 		identity: None,
 		node: Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		}),
 		track: "audio".into(),
@@ -114,7 +114,7 @@ fn the_request_roundtrips_on_lite07_only() {
 	assert_eq!(
 		decoded.node,
 		Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		})
 	);

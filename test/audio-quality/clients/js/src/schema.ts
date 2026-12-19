@@ -124,6 +124,20 @@ export const METRICS = {
 		aggregations: ["total", "per_min"],
 		description: "The player's own count of media its time stretch removed by playing faster.",
 	},
+	clicks: {
+		unit: "count",
+		clock: "render",
+		aggregations: ["total", "per_min"],
+		description:
+			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Reported, not yet budgeted, until the playout fixes remove the known ones.",
+	},
+	buzz_ms: {
+		unit: "ms",
+		clock: "render",
+		aggregations: ["total"],
+		description:
+			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Reported, not yet budgeted.",
+	},
 	stalled: {
 		unit: "share",
 		clock: "viewer",
@@ -150,7 +164,7 @@ export const METRICS = {
 		clock: "viewer",
 		aggregations: ["max"],
 		description:
-			"The longest audio took to return after a disturbance: from the ring stalling, or audio more than one codec frame off the median lag of the 5 s before, to audio back within a frame of it.",
+			"The longest stall or excursion until audio plays within one codec frame of its preceding 5 s median lag or within half a stretch hop (5 ms) of the shared clock.",
 	},
 	target_ms: {
 		unit: "ms",
@@ -235,6 +249,23 @@ export const METRIC_KEYS: string[] = Object.entries(METRICS).flatMap(([name, spe
 
 /** A quantum whose RMS at the player's output is under this is quiet. About -60 dBFS. */
 export const SILENCE_RMS = 0.001;
+
+/** Channels a browser recording keeps, interleaved: the player's output mixed to stereo. */
+export const RECORD_CHANNELS = 2;
+
+/** The listening lane's push-to-talk row: each press talks this long, in ms... */
+export const PTT_TALK_MS = 3000;
+/** ...and is released this long before the next. */
+export const PTT_RELEASE_MS = 1500;
+
+/** How a recording's `<tag>.f32` is laid out: interleaved float32, little endian. */
+export type PcmLayout = {
+	/** Frames per second. */
+	rate: number;
+	channels: number;
+	/** The render frame its first frame played at, on the context's clock. Natively absent. */
+	frame?: number;
+};
 
 /** How often the page samples. */
 export const SAMPLE_INTERVAL_MS = 250;
@@ -358,9 +389,13 @@ export function parseRow(key: string): Row {
 
 /**
  * One audio frame reaching the viewer's container consumer: when, on the `viewer` clock; its
- * timestamp, on the `media` clock; the group that carried it; and its encoded duration.
+ * timestamp, on the `media` clock; the group that carried it; and its encoded duration. A fifth
+ * `true` marks the publisher's declared end at `timestamp` instead (the container's empty marker),
+ * whose duration is zero: what follows it is declared silence, not an outage.
  */
-export type Arrival = [at: Ms, timestamp: Ms, group: number, duration: Ms];
+export type Arrival =
+	| [at: Ms, timestamp: Ms, group: number, duration: Ms]
+	| [at: Ms, timestamp: Ms, group: number, duration: 0, end: true];
 
 /** A recorded arrival trace, as checked in under `traces/`. The file name is its profile. */
 export type Trace = {
@@ -533,6 +568,10 @@ export type Sample = {
 	quanta?: number;
 	/** The tap's cumulative quanta under {@link SILENCE_RMS}. */
 	quiet?: number;
+	/** The tap's cumulative clicks at the player's output. Unset natively. */
+	clicks?: number;
+	/** The tap's cumulative output inside buzzing blocks, in ms. Unset natively. */
+	buzz?: Ms;
 	/** Gaps the tap closed since the previous sample. */
 	gaps?: Gap[];
 	/** Stall changes since the previous sample. */
@@ -601,7 +640,7 @@ export type Void = {
 /** Everything one row produced: the graded numbers and what makes them trustworthy. */
 export type Summary = {
 	/** Bumped when a metric's meaning changes, not when one is added. */
-	version: 1;
+	version: 2;
 	row: Row;
 	/** Graded window, after the warmup. */
 	windowMs: Ms;

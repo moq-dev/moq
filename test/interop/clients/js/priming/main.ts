@@ -35,20 +35,19 @@ const LENGTH = 48_000;
 // The capture worklet's quantum, so frames reach the encoder's framer as they do live.
 const QUANTUM = 128;
 // With a gap, how much silence plays before the capture clock jumps, and how far, in samples.
-const BEFORE_GAP = 12_000;
+const BEFORE_GAP = 12 * 1024;
 const GAP = 48_000;
 
 /**
  * Encode an impulse with `codec`, decode it as a viewer does, and report where its peak lands. With
- * `gap`, the impulse follows a jump in the capture clock, which the encoder carries across without
- * restarting, and the viewer decodes from the jump with a fresh decoder, as it restarts on a gap.
+ * `gap`, a fresh decoder starts at the discontinuity marker. AAC must leave the tone before it.
  * `bitrate` overrides the codec's default.
  */
 export async function run(
 	mime: "opus" | "aac",
 	sampleRate: number,
 	channelCount: number,
-	gap = false,
+	gap: boolean | "mute" | "disable" = false,
 	bitrate?: number,
 ): Promise<Result> {
 	const codecString = mime === "opus" ? "opus" : "mp4a.40.2";
@@ -61,6 +60,7 @@ export async function run(
 	if (!support.supported) return { kind: "unsupported" };
 
 	const frames: { timestamp: number; payload: Uint8Array; group: bigint }[] = [];
+	let marker: number | undefined;
 	let wrote: (() => void) | undefined;
 	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
 	const appendGroup = track.appendGroup.bind(track);
@@ -72,6 +72,7 @@ export async function run(
 			const [timestamp, payload] = Moq.Varint.decode(frame.payload);
 			if (payload.byteLength > 0)
 				frames.push({ timestamp: Number(timestamp), payload: payload.slice(), group: sequence });
+			else marker = frames.length;
 			wrote?.();
 		};
 		record(first);
@@ -92,11 +93,17 @@ export async function run(
 	};
 
 	let enqueue!: (frame: AudioFrame) => void;
-	const stream = new ReadableStream<AudioFrame>({
-		start: (controller) => {
-			enqueue = (frame) => controller.enqueue(frame);
+	// With no read-ahead, a pull on an empty stream means capture processed the last quantum.
+	let drained: (() => void) | undefined;
+	const stream = new ReadableStream<AudioFrame>(
+		{
+			start: (controller) => {
+				enqueue = (frame) => controller.enqueue(frame);
+			},
+			pull: () => drained?.(),
 		},
-	});
+		{ highWaterMark: 0 },
+	);
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: {
@@ -107,6 +114,7 @@ export async function run(
 		blocked: new Signal(false),
 	};
 
+	const enabled = new Signal(true);
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
@@ -114,58 +122,101 @@ export async function run(
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture: capture as never,
-		enabled: true,
+		enabled,
 		config: { codec: (bitrate === undefined ? mime : { mime, bitrate }) satisfies Codec },
 	});
+	let cleanup = () => {};
 	try {
 		const catalog = await new Promise<Catalog.AudioConfig>((resolve, reject) => {
-			const dispose = encoder.out.catalog.subscribe((config) => {
-				if (config) resolve(config);
-			});
-			const disposeError = encoder.out.error.subscribe((error) => {
-				if (error) reject(error);
-			});
+			// A failed codec probe only logs and counts a failure, which settles the encoder without a
+			// catalog. Keep what it logged so the case reports the codec's error, not a timeout.
+			const logged: string[] = [];
+			const consoleError = console.error;
+			console.error = (...args: unknown[]) => {
+				logged.push(args.map(String).join(" "));
+				consoleError(...args);
+			};
+			const failed = (settled: boolean | undefined) => {
+				if (settled && !encoder.out.catalog.peek())
+					reject(new Error(`the encoder settled without a catalog: ${logged.join("; ") || "no error"}`));
+			};
+			const disposers = [
+				encoder.out.catalog.subscribe((config) => {
+					if (config) resolve(config);
+				}),
+				encoder.out.error.subscribe((error) => {
+					if (error) reject(error);
+				}),
+				encoder.settled.subscribe(failed),
+			];
 			const initial = encoder.out.catalog.peek();
 			if (initial) resolve(initial);
-			setTimeout(() => {
-				dispose();
-				disposeError();
-				reject(new Error("no catalog"));
-			}, 10_000);
-		});
+			failed(encoder.settled.peek());
+			const timer = setTimeout(() => reject(new Error("no catalog: the codec probe never finished")), 10_000);
+			cleanup = () => {
+				clearTimeout(timer);
+				console.error = consoleError;
+				for (const dispose of disposers) dispose();
+			};
+		}).finally(() => cleanup());
 
-		// The impulse lands at a known capture time; the rest is silence. A gap skips the capture
-		// clock ahead once the first stretch of silence is in.
+		// Keep the resumed capture silent until the impulse. Any earlier tone came across the gap.
 		const at = (sample: number) =>
 			ORIGIN.asMicros() + ((sample + (gap && sample >= BEFORE_GAP ? GAP : 0)) * 1_000_000) / sampleRate;
 		const impulse = gap ? BEFORE_GAP + IMPULSE : IMPULSE;
 		const impulseAt = at(impulse);
+		const waitForOutput = (ready: () => boolean) =>
+			new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => reject(new Error(`stalled at ${frames.at(-1)?.timestamp}`)), 10_000);
+				wrote = () => {
+					if (!ready()) return;
+					clearTimeout(timer);
+					wrote = undefined;
+					resolve();
+				};
+				wrote();
+			});
+		const packet = mime === "opus" ? sampleRate / 50 : 1024;
 		for (let start = 0; start < impulse + LENGTH; start += QUANTUM) {
+			// Install the drain listener before yielding to WebCodecs at the pause boundary.
+			if (start === BEFORE_GAP && (gap === "mute" || gap === "disable")) {
+				await new Promise<void>((resolve) => {
+					drained = resolve;
+				});
+				drained = undefined;
+				for (const pause of [true, false]) {
+					const changed = encoder.out.active.changed();
+					if (gap === "mute") encoder.muted.set(pause);
+					else enabled.set(!pause);
+					await changed;
+				}
+			}
+			// Pace synthetic capture on actual output while leaving room for AAC priming.
+			if (start >= (frames.length + 6) * packet) {
+				await waitForOutput(() => start < (frames.length + 6) * packet);
+			}
 			const channels = Array.from({ length: channelCount }, () => new Float32Array(QUANTUM));
-			if (impulse >= start && impulse < start + QUANTUM)
-				for (const channel of channels) channel[impulse - start] = 1;
+			if (mime === "aac" && gap && start < BEFORE_GAP) {
+				for (const channel of channels)
+					for (let i = 0; i < QUANTUM; i++) channel[i] = 0.5 * Math.sin((2 * Math.PI * (start + i)) / 48);
+			}
+			if (impulse >= start && impulse < start + QUANTUM) {
+				// The low-bitrate publish check needs a wider pulse to survive Opus's low-pass
+				// filter in Safari. Timing checks always use a single sample.
+				const offset = impulse - start;
+				for (const channel of channels) channel.fill(1, offset, offset + (bitrate === undefined ? 1 : 2));
+			}
 			enqueue({ timestamp: Duration.micros(at(start)), channels });
 		}
 
 		// Wait until the encoder has written well past the impulse.
 		const until = impulseAt + 500_000;
-		await new Promise<void>((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error(`stalled at ${frames.at(-1)?.timestamp}`)), 10_000);
-			wrote = () => {
-				const last = frames.at(-1);
-				if (last && last.timestamp >= until) {
-					clearTimeout(timer);
-					resolve();
-				}
-			};
-			wrote();
-		});
+		await waitForOutput(() => (frames.at(-1)?.timestamp ?? 0) >= until);
 
-		// Past the gap's midpoint, so after any frame the jump moved earlier.
-		const resumed = gap
-			? frames.filter((frame) => frame.timestamp >= at(BEFORE_GAP) - (GAP / 2 / sampleRate) * 1_000_000)
-			: frames;
-		return { kind: "measured", error: await decode(catalog, resumed, impulseAt), sampleRate, catalog };
+		if (gap && !marker) throw new Error("missing audio before the discontinuity marker");
+		const resumed = frames.slice(marker ?? 0);
+		const silentUntil = gap && mime === "aac" ? at(BEFORE_GAP + 4096) : undefined;
+		return { kind: "measured", error: await decode(catalog, resumed, impulseAt, silentUntil), sampleRate, catalog };
 	} finally {
 		encoder.close();
 	}
@@ -177,11 +228,13 @@ async function decode(
 	catalog: Catalog.AudioConfig,
 	frames: { timestamp: number; payload: Uint8Array; group: bigint }[],
 	impulseAt: number,
+	silentUntil?: number,
 ): Promise<number> {
 	const description = catalog.description ? Catalog.Hex.toBytes(catalog.description) : undefined;
 	const terminal = new Terminal();
 	terminal.clear(catalog.codec === "opus" && description ? Catalog.Opus.preSkip(description) : 0, 0);
 
+	let leaked = 0;
 	let peak = { value: 0, at: 0, rate: 0 };
 	let failure: Error | undefined;
 	const decoder = new AudioDecoder({
@@ -191,6 +244,8 @@ async function decode(
 			sample.copyTo(pcm, { planeIndex: 0, format: "f32-planar" });
 			for (let i = 0; i < count; i++) {
 				const value = Math.abs(pcm[frameOffset + i]);
+				if (silentUntil !== undefined && timestamp + (i * 1_000_000) / sample.sampleRate < silentUntil)
+					leaked = Math.max(leaked, value);
 				if (value > peak.value) {
 					peak = { value, at: timestamp + (i * 1_000_000) / sample.sampleRate, rate: sample.sampleRate };
 				}
@@ -218,6 +273,7 @@ async function decode(
 	await decoder.flush();
 	decoder.close();
 	if (failure) throw failure;
+	if (leaked !== 0) throw new Error(`pre-gap AAC tone after the marker: peak ${leaked}`);
 	if (peak.value < 0.1) throw new Error(`no impulse decoded: peak ${peak.value}`);
 	return ((peak.at - impulseAt) * peak.rate) / 1_000_000;
 }

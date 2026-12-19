@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use kodecs_srt::options::{KeySize, MediaDirection, StreamId};
 
-use crate::server::{options, serve_publish, serve_subscribe, settled, track};
+use crate::server::{options, serve_publish, serve_subscribe};
 use crate::srt::Connection;
 use crate::{Config, Export, Import, Passphrase, Result};
 
@@ -37,8 +37,7 @@ pub struct Client {
 	publish: StreamId,
 	/// The stream id [`pull`](Self::pull) sends.
 	request: StreamId,
-	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
-	/// release delay, but no less than a second.
+	/// The latency to request when dialing.
 	latency: Duration,
 }
 
@@ -70,17 +69,7 @@ impl Client {
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
 		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
-		let tracking = track(&socket, export.wire.clone());
-		let options = crate::ts::Options {
-			latency: self.latency,
-			follow: export.follow,
-			stitch: export.stitch,
-		};
-		settled(
-			tracking,
-			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
-		)
-		.await
+		serve_subscribe(socket, export).await
 	}
 
 	/// Pull a remote MPEG-TS stream into the [`Import`]'s broadcast, published as its ingest
@@ -89,21 +78,9 @@ impl Client {
 	/// The finished broadcast then stays up for the ingest's [linger](moq_mux::Ingest::linger),
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
-		let Import {
-			publisher,
-			broadcast,
-			ingest,
-			program,
-			wire,
-			passphrase,
-		} = import;
-		let socket = self.call(Mode::Request, passphrase.as_ref()).await?;
-		let tracking = track(&socket, wire);
-		settled(
-			tracking,
-			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
-		)
-		.await
+		import.selection()?;
+		let socket = self.call(Mode::Request, import.passphrase.as_ref()).await?;
+		serve_publish(socket, import).await
 	}
 
 	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
@@ -119,7 +96,7 @@ impl Client {
 			options.encryption.key_size = KeySize::AES128;
 			options.encryption.passphrase = Some(passphrase.options());
 		}
-		let socket = crate::srt::call(self.addr, stream_id.clone(), options).await?;
+		let socket = crate::srt::call(self.addr, Some(stream_id.clone()), options).await?;
 		let settings = socket.settings();
 		tracing::info!(
 			addr = %self.addr,
@@ -371,3 +348,6 @@ mod tests {
 		assert!(matches!(err, crate::Error::InvalidResource(_)), "{err}");
 	}
 }
+
+#[cfg(test)]
+mod libsrt;

@@ -97,7 +97,10 @@ class SelectTest(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import os, sys\n"
                 "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
-                "os.write(fd, (' '.join(sys.argv[1:]) + '\\n').encode())\n"
+                "args = sys.argv[1:]\n"
+                "if os.getenv('SELECT_SWEEP'):\n"
+                "    args += [os.environ['KIO_SIM_SCHEDULE'], os.environ['KIO_SIM_PROBE']]\n"
+                "os.write(fd, (' '.join(args) + '\\n').encode())\n"
             )
             just.chmod(0o755)
             if lock_seeds is not None:
@@ -118,6 +121,8 @@ class SelectTest(unittest.TestCase):
                 BASH_ENV=os.devnull,
                 GITHUB_ACTIONS=str(github_actions).lower(),
             )
+            if action == "sweep":
+                env["SELECT_SWEEP"] = "1"
             env.pop("CI_STRICT", None)
             # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
             env.pop("CHANGED_BASE", None)
@@ -242,10 +247,10 @@ class SelectTest(unittest.TestCase):
                 self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
         self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
-    def test_gate_proves_send_depth_for_net(self):
-        # moq-net and its dependencies can deepen the session driver's Send proof.
+    def test_gate_proves_send_depth_for_spawned_tasks(self):
+        # Changes to spawned tasks or their dependencies can deepen their Send proofs.
         # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertNotIn("rs send-depth", self.selected(path, strict=False))
                 calls = self.selected(path, strict=True)
@@ -254,7 +259,7 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
         self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-archive/src/lib.rs", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
         # The relay spawns cluster dials and accepted sessions, its deepest futures.
@@ -309,19 +314,23 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
 
     def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so the
-        # strict gate compiles moq-net without them, for moq-net and its dependencies.
+        # Every other build unifies `async` and `test-support` back in, so
+        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
+        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
+        # dependencies.
         recipes = ("rs no-async", "rs net-fuzz")
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
             ("rs/kio/src/lib.rs", "check-test"),
+            ("sh/rs/net-tree.sh", "check"),
             ("Cargo.lock", "lint"),
         ):
             with self.subTest(path=path, action=action):
                 non_strict = self.selected(path, action=action, strict=False)
                 calls = self.selected(path, action=action, strict=True)
+                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
+                self.assertNotIn("rs net-fuzz", non_strict)
                 for recipe in recipes:
-                    self.assertNotIn(recipe, non_strict)
                     self.assertEqual(calls.count(recipe), 1, calls)
         # A crate with no moq-net dependents needs no extra compile, and the
         # test and fix lanes build the default features only.
@@ -369,6 +378,21 @@ class SelectTest(unittest.TestCase):
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
         self.assertEqual(calls[0], "rs test-plugins", calls)
         self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
+
+    def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
+        path = "rs/moq-relay/tests/integration/drain.rs"
+        (normal,) = test_calls(self.selected(path, action="test"))
+        build = normal.split(" --no-tests=pass -E ", 1)[0]
+        random, pct = self.selected(path, action="sweep")
+        self.assertTrue(random.startswith(build + " --no-fail-fast -E "))
+        self.assertTrue(random.endswith(" random 1"))
+        self.assertEqual(pct, random.removesuffix(" random 1") + " pct 1")
+        self.assertIn("a_stalled_goaway_write_is_still_closed_at_the_deadline", random)
+        self.assertIn("a_close_behind_a_blocked_socket_is_bounded", random)
+        self.assertIn("ordered_span_yields", random)
+        self.assertIn("a_late_cursor_yields_across_missing_rows", random)
+        self.assertIn("sim_client", random)
+        self.assertNotIn("runtime_uring", random)
 
     def test_kuic_many_reruns_the_test_build(self):
         # The same packages and features, so Cargo compiles nothing again.
@@ -673,6 +697,18 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_shared_resume_regressions_select_net(self):
+        path = "vectors/resume-model/regressions.json"
+        self.assertRegex(path, dispatch_scope())
+        self.assertIn("moq-net", self.selected_crates(path))
+
+    def test_shared_json_regressions_select_the_codec(self):
+        for codec in ("snapshot", "window"):
+            path = f"vectors/json/{codec}-regressions.json"
+            with self.subTest(path=path):
+                self.assertRegex(path, dispatch_scope())
+                self.assertIn("moq-json", self.selected_crates(path))
+
     def test_a_fuzz_shim_selects_the_crate_it_fuzzes(self):
         # fuzz/ is outside the workspace, so its shims would otherwise select nothing.
         self.assertIn("moq-net", self.selected_crates("fuzz/fuzz_targets/moq-net/lite.rs"))
@@ -848,6 +884,28 @@ class MetadataTest(unittest.TestCase):
         self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
+    def test_windows_workspace_features_use_lf(self):
+        jq = self.scratch / "jq"
+        jq.write_text(
+            "#!/usr/bin/env bash\nset -eo pipefail\n"
+            f'real="{shutil.which("jq")}"\n'
+            'if [[ $1 == --binary || $1 == -b ]]; then exec "$real" "$@"; fi\n'
+            '"$real" "$@" | awk \'{printf "%s\\r\\n", $0}\'\n'
+        )
+        jq.chmod(0o755)
+        metadata = self.metadata()
+        for package in metadata["packages"]:
+            package["targets"][0]["required-features"] = ["play"]
+        self.fixture.write_text(json.dumps(metadata))
+        (self.scratch / "cargo").write_text(
+            '#!/bin/sh\nif [ "$1" = metadata ]; then cat "$TEST_METADATA"; else printf "%s\\n" "$@"; fi\n'
+        )
+        result = subprocess.run(
+            ["bash", "sh/rs/select.sh", "platform", "--all"], cwd=ROOT, env=self.env, capture_output=True, check=True
+        )
+        self.assertIn(b" dependent/play seed/play\n", result.stdout)
+        self.assertNotIn(b"\r", result.stdout)
+
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"
         jq.write_text(
@@ -993,29 +1051,36 @@ class FeatureTest(unittest.TestCase):
                 BASH_ENV=os.devnull,
             )
             result = subprocess.run(
-                ["bash", f"sh/rs/{owner}-features.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
+                ["bash", f"sh/rs/{owner}.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
             )
             self.assertEqual(result.returncode, expected_returncode, result.stdout + result.stderr)
             return calls.read_text().splitlines()
 
     def test_net_keeps_model_contracts(self):
-        boundary = self.trace("net")
-        exhaustive = self.trace("net", "--all")
+        boundary = self.trace("net-features")
+        exhaustive = self.trace("net-features", "--all")
         for calls in (boundary, exhaustive):
             self.assertTrue(any(" --lib " in call for call in calls if call.startswith("clippy ")))
             self.assertFalse(any(" --all-targets " in call for call in calls))
-            self.assertTrue(any(call.startswith("nextest run ") for call in calls))
+            suites = [call for call in calls if call.startswith("nextest run ")]
+            for package in ("kio", "kixel-net", "moq-net"):
+                runs = [call for call in suites if f"-p {package} " in call]
+                self.assertTrue(any("--no-default-features" not in call for call in runs))
+                self.assertTrue(
+                    any("--no-default-features" in call and "--features async" not in call for call in runs)
+                )
+            self.assertTrue(any("-p moq-net --no-default-features --features async" in call for call in suites))
             self.assertTrue(any(call.startswith("doc ") for call in calls))
 
-    def test_net_rejects_async_from_test_dependencies(self):
-        for feature in ("async", "default", "_fuzz"):
+    def test_net_rejects_features_from_test_dependencies(self):
+        for feature in ("async", "default", "_fuzz", "unsafe"):
             with self.subTest(feature=feature):
-                calls = self.trace("net", net_features=f'moq-net feature "{feature}"', expected_returncode=1)
+                calls = self.trace("net-tree", net_features=f"moq-net v1 [{feature}]", expected_returncode=1)
                 self.assertTrue(all(call.startswith("tree ") for call in calls), calls)
 
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
-        boundary = self.trace("media")
-        exhaustive = self.trace("media", "--all")
+        boundary = self.trace("media-features")
+        exhaustive = self.trace("media-features", "--all")
         self.assertEqual(sum(call.startswith("check ") for call in boundary), 4)
         self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 10)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
@@ -1028,9 +1093,16 @@ class FeatureTest(unittest.TestCase):
 
 CARGO_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FEATURE_CALLS"
-if [[ $1 == tree ]]; then
- if [[ "$*" == *'-i moq-net'* ]]; then
-  printf '%s\n' "${FEATURE_NET_FEATURES:-}"
+if [[ $1 == nextest && -n ${STORAGE_TRACE_DIR:-} ]]; then
+ printf 'log\n' > "$STORAGE_TRACE_DIR/log"
+ printf 'model\n' > "$STORAGE_TRACE_DIR/model"
+elif [[ $1 == tree ]]; then
+ if [[ "$*" == *'--format '* ]]; then
+  if [[ "$*" != *'--no-default-features'* ]]; then
+   printf 'kio v1 [default,unsafe]\ncrossbeam-epoch v1 []\n'
+  elif [[ "$*" != *'-e normal'* ]]; then
+   printf '%s\n' "${FEATURE_NET_FEATURES:-}"
+  fi
   exit 0
  fi
  echo 'root v1'

@@ -1,5 +1,5 @@
 import { race, Signal } from "@moq/signals";
-import { error, NotFound, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
+import { error, NotFound, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "../error.ts";
 import { type FillGroups, fillChanged, wantedRuns } from "../fill.ts";
 import type * as group from "../group.ts";
 import { hooks } from "../internal.ts";
@@ -29,7 +29,7 @@ export class RangeFetch {
 	readonly #stop = new AbortController();
 	readonly #done = Promise.withResolvers<void>();
 	#next: bigint;
-	#current?: { key: bigint; producer?: group.Producer };
+	#current?: { key: bigint; producer?: group.Producer; end?: bigint };
 	#taken = false;
 	#finished = false;
 
@@ -89,7 +89,9 @@ export class RangeFetch {
 	}
 
 	#closeGroup(): void {
-		this.#current?.producer?.finish();
+		const { producer, end } = this.#current ?? {};
+		if (end === undefined) producer?.finish();
+		else producer?.finishAt(end);
 		this.#current = undefined;
 		this.#changed.update((n) => n + 1);
 	}
@@ -116,6 +118,7 @@ export class RangeFetch {
 		const version = this.#version;
 		let prior: bigint | undefined;
 		let next = 0;
+		let frame = 0;
 		let first = true;
 		let trailing = false;
 		// The prior entry was draft-23's End of Group, so the group takes no more objects.
@@ -194,6 +197,8 @@ export class RangeFetch {
 					throw new ProtocolViolation("invalid FETCH Group ID");
 				if (this.#current?.key !== key) {
 					this.#open(key);
+					// FETCH sends the whole group. Count frames, since timed Object IDs can skip ticks.
+					frame = 0;
 					next = 0;
 					trailing = false;
 				}
@@ -212,8 +217,15 @@ export class RangeFetch {
 				if (key === this.last && this.bound !== undefined && id >= this.bound)
 					throw new ProtocolViolation("FETCH continued past FETCH_OK's End Location");
 				const producer = this.#current?.producer;
-				if (producer) {
+				if (object.groupFin) {
+					if (!this.#timescale)
+						throw new StreamError(StreamCode.MalformedTrack, { message: "untimed GROUP_FIN" });
+					const end = BigInt(objectTime(this.#timescale, key, BigInt(id), object.tie).value);
+					if (this.#current) this.#current.end = end;
+					ended = true;
+				} else if (producer && frame++ >= this.fill.frameStart(key)) {
 					const timestamp = objectTime(this.#timescale, producer.start, BigInt(id), object.tie ?? 0n);
+					if (this.#timescale && next === 0 && BigInt(timestamp.value) !== key) throw new TimestampMismatch();
 					if (object.payload) producer.writeFrame({ payload: object.payload, timestamp });
 					else if (
 						!(await untilAborted(
@@ -229,7 +241,7 @@ export class RangeFetch {
 			}
 			// A whole-group request may end at Largest Object before that group finishes.
 			// The end marker already closed the group if it arrived.
-			if (this.#requireGroupEnd && this.#current?.key === this.last)
+			if (this.#requireGroupEnd && this.#current?.key === this.last && this.#current.end === undefined)
 				throw new NotFound("FETCH reached Largest Object without a group end");
 			// End Location is the range covered, not the last object sent, on every draft: objects
 			// missing before it do not exist, as timestamp Object IDs skip ticks. A group bounded

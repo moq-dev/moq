@@ -287,6 +287,9 @@ impl Claims {
 }
 
 #[cfg(test)]
+mod algebra;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 

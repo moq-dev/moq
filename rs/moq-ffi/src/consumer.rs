@@ -38,7 +38,9 @@ pub struct MoqDelay {
 	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
 	/// far newer media may run past a missing group before it is given up, or null for no
 	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` skips immediately;
-	/// a larger value tolerates that much reordering. It bounds lateness only, never the start.
+	/// a larger value tolerates that much reordering. With no range start and no `min`,
+	/// the subscription starts this far behind live, or at the oldest cached group if `max`
+	/// is also null.
 	///
 	/// Each live join carries it as its [`Start::Live`](moq_net::track::Start::Live) `max`, and
 	/// any local buffering, such as [`MoqMediaTrackConsumer`]'s jitter buffer, applies it too. A
@@ -75,6 +77,8 @@ pub struct MoqSubscription {
 	/// The spans of the track to deliver, or null for one range with no start, which `delay`
 	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
 	/// considers fresh when `delay.min` is unstated. An empty list asks for nothing.
+	/// With null ranges, media readers request buffered or historical groups oldest first,
+	/// including decoder warmup. Live-edge joins and ordinary tracks default to newest first.
 	///
 	/// A request to the publisher, aggregated across every subscriber, and this
 	/// subscription's read filter: it reads only the groups its own ranges cover.
@@ -519,7 +523,7 @@ fn map_fetch_mux_error(err: moq_mux::Error) -> MoqError {
 
 pub(crate) fn map_fetch_error(err: moq_net::Error) -> MoqError {
 	match err {
-		moq_net::Error::Stream(moq_net::StreamError::NotFound) => MoqError::NotFound,
+		moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip) => MoqError::NotFound,
 		moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => MoqError::Unsupported,
 		err => err.into(),
 	}

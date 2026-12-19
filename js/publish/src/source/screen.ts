@@ -5,8 +5,10 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {
-	// Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
-	// so construct an enabled screen source during a user gesture or start it later with a live input.
+	/**
+	 * Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
+	 * so construct an enabled screen source during a user gesture or start it later with a live input.
+	 */
 	enabled: Getter<boolean>;
 };
 
@@ -14,15 +16,15 @@ export type ScreenInput = {
 export interface ScreenProps extends Inputs<ScreenInput> {
 	/** Seed the video constraints; also editable via `screen.video` for the next picker. */
 	video?: Video.Constraints | boolean | Signal<Video.Constraints | boolean | undefined>;
-	/** Seed the audio constraints; also editable via `screen.audio` for the next picker. */
+	/** Seed the audio constraints, true when omitted; also editable via `screen.audio` for the next picker. */
 	audio?: Audio.Constraints | boolean | Signal<Audio.Constraints | boolean | undefined>;
 }
 
 /** Signals the screen capture derives. */
 export type ScreenOutput = {
-	// The share's phase.
+	/** The share's phase. */
 	state: Getter<State>;
-	// The captured surface while live, otherwise undefined.
+	/** The captured surface while live, otherwise undefined. */
 	source: Getter<Media | undefined>;
 };
 
@@ -33,7 +35,7 @@ export class Screen {
 
 	/** The video constraints the next picker uses. Browsers require video, so false makes the picker fail. */
 	readonly video: Signal<Video.Constraints | boolean | undefined>;
-	/** The audio constraints the next picker uses, or false to capture video only. */
+	/** The audio constraints the next picker uses, or false (or undefined) to capture video only. */
 	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
 	readonly #state = new Phase();
@@ -51,7 +53,7 @@ export class Screen {
 			enabled: getter(props?.enabled ?? true),
 		};
 		this.video = Signal.from(props?.video);
-		this.audio = Signal.from(props?.audio);
+		this.audio = Signal.from(props?.audio ?? true);
 
 		this.#signals.run(this.#run.bind(this));
 	}
@@ -86,8 +88,9 @@ export class Screen {
 				preferCurrentTab: false,
 				selfBrowserSurface: "exclude",
 				surfaceSwitching: "include",
-				// TODO We should try to get system audio, but need to be careful about feedback.
-				// systemAudio: "exclude",
+				// Whole-screen audio would capture remote participants' voices and echo them back; tab and
+				// window audio stay available.
+				systemAudio: "exclude",
 			}))();
 
 		// The picker may outlive this run; its eventual stream still belongs to the run.

@@ -34,7 +34,9 @@
 //! a newer route serves, it continues from the serving route's copy of the same group at the
 //! same frame, found in that copy's cache or fetched from it, skipping the bytes of a frame
 //! already read. Once its copy fails, any other copy still holding the group continues it
-//! first, since a group's name fixes its content.
+//! first, since a group's name fixes its content. Once the track ended cleanly, no standby moves
+//! it off a stalled copy, so once the stall outlasts the reader's budget, another copy that
+//! gives the read progress continues it rather than the group going stale.
 //!
 //! A group is handed out once however many copies deliver it: the reader skips any
 //! key its [`track::Subscriber`] already handed out, the same record that keeps a
@@ -45,9 +47,9 @@
 //! former serving copy gave up and the reader had yet to report.
 //!
 //! A skip is the content's own, which every copy of the identity shares, so it outlives the copy
-//! that declared it: a reader keeps every skip of a copy it replaces or lets go of in the logical
-//! track's [`Skips`], which every reader reports and answers cache queries from, one joining
-//! later too.
+//! that declared it: the front keeps the outgoing copy's skips and readers add any later ones
+//! as they let go. Every reader reports and answers cache queries from the logical track's
+//! [`Skips`], one joining later too.
 
 use rangemap::{RangeMap, RangeSet};
 
@@ -72,11 +74,54 @@ use super::subscription::{
 use super::track::Failure;
 use crate::ledger;
 
+/// Shared by the front, its readers and their backfills until the last copy lets go.
+#[derive(Default)]
+struct Harvest(Mutex<Harvested>);
+
+#[derive(Default)]
+struct Harvested {
+	below: u64,
+	seen: track::SkipsSeen,
+	// A backfill can close while its generation still serves. Keep its full scan
+	// independent so later live skips above the floor stay out of the logical cache.
+	released: track::SkipsSeen,
+}
+
+impl Harvest {
+	fn release(&self, track: &track::Consumer, skips: &Skips) {
+		let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let runs = track.skips_since(&mut held.released, u64::MAX, &kio::Waiter::noop());
+		if !runs.is_empty() {
+			skips.learn(&runs);
+		}
+	}
+
+	fn keep(&self, track: &track::Consumer, skips: &Skips, below: u64, waiter: &kio::Waiter) {
+		let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let below = held.below.max(below);
+		// The first revision scan covers the whole prefix. A wider reader also needs older
+		// revisions in just the newly exposed span. Read it first so a racing skip is in
+		// that snapshot or the revision scan (possibly both).
+		let extra = (0 < held.below && held.below < below).then(|| track.skipped_in(held.below..below, waiter));
+		// Even at the latest revision, park each reader independently of who scanned first.
+		let mut runs = track.skips_since(&mut held.seen, below, waiter);
+		if let Some(extra) = extra {
+			runs.extend(extra);
+		}
+		if !runs.is_empty() {
+			skips.learn(&runs);
+		}
+		held.below = below;
+	}
+}
+
 /// What the front says about a logical track: the copy to read now, and how it ended.
 #[derive(Default)]
 struct Route {
 	/// Bumped whenever `copy` changes, so a reader can tell a replacement apart.
 	generation: u64,
+	/// Shared by every copy of this generation.
+	harvest: Arc<Harvest>,
 	/// The serving route's copy; `None` while nobody reads the track, between routes, or
 	/// once the front let go.
 	copy: Option<track::Consumer>,
@@ -93,6 +138,9 @@ struct Route {
 	spliced: Option<u64>,
 	/// The id the next stage takes.
 	next_stage: u64,
+	/// Bumped each time the table moves while the serving route still wins: the news a
+	/// fetched group its route withdrew waits for, as the copy it was asked of stays.
+	news: u64,
 }
 
 impl Route {
@@ -131,6 +179,7 @@ enum Phase {
 	/// fetches still holding the track, so they move off a route that dies.
 	Finished {
 		last: (u64, Option<track::Consumer>),
+		harvest: Arc<Harvest>,
 		routed: bool,
 	},
 	/// The front failed the track for good.
@@ -157,9 +206,12 @@ impl Phase {
 	}
 }
 
+// Check Send once here. A reader points back to its route and all of its readers.
+type ReaderLock = crate::util::SendCell<Mutex<Reader>>;
+
 /// Every reader of a logical track, so a new copy subscribes them all as it is served:
 /// one that is not reading right now still gets what that copy delivers.
-type Readers = Arc<Mutex<Vec<Weak<Mutex<Reader>>>>>;
+type Readers = Arc<Mutex<Vec<Weak<ReaderLock>>>>;
 
 /// The front's side of a logical track: which copy serves it, and how it ends.
 ///
@@ -187,7 +239,7 @@ impl Producer {
 
 	/// The readers, or `None` until every one of `subscribers` is here: a subscription not
 	/// yet polled has demand but no reader.
-	fn readers(&self, subscribers: usize) -> Option<Vec<Arc<Mutex<Reader>>>> {
+	fn readers(&self, subscribers: usize) -> Option<Vec<Arc<ReaderLock>>> {
 		let readers: Vec<_> = self
 			.readers
 			.lock()
@@ -366,13 +418,20 @@ impl Producer {
 		let mut outgoing = None;
 		if let Ok(mut route) = self.state.write() {
 			route.generation += 1;
-			outgoing = route.copy.replace(copy).or(route.parked.take());
+			let harvest = std::mem::take(&mut route.harvest);
+			outgoing = route
+				.copy
+				.replace(copy)
+				.or(route.parked.take())
+				.map(|track| (track, harvest));
 			route.spliced = stage;
 			if stage.is_some() && route.staged.as_ref().map(|(id, _)| *id) == stage {
 				route.staged = None;
 			}
 		}
-		self.keep_skips(outgoing);
+		if let Some((track, harvest)) = outgoing {
+			harvest.release(&track, &self.skips);
+		}
 		let readers = {
 			let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
 			readers.retain(|reader| reader.strong_count() > 0);
@@ -383,6 +442,13 @@ impl Producer {
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
 				.sync(&kio::Waiter::noop());
+		}
+	}
+
+	/// The table moved while the serving route still wins; see [`Route::news`].
+	pub(super) fn news(&self) {
+		if let Ok(mut route) = self.state.write() {
+			route.news += 1;
 		}
 	}
 
@@ -408,9 +474,7 @@ impl Producer {
 		self.keep_skips(parked);
 	}
 
-	/// Keep the skips `copy` declared, as the front lets go of it. The front does this for every
-	/// copy it serves, so a reader leaves the serving one to it. A reader may still hold a copy
-	/// let go of here, as a replaced one, and keeps what it declares later as it lets go too.
+	/// Keep even the skips a parked or released copy may lose before another reader comes.
 	fn keep_skips(&self, copy: Option<track::Consumer>) {
 		if let Some(copy) = copy {
 			self.skips.learn(&copy.skips());
@@ -437,6 +501,7 @@ impl Producer {
 			route.phase = match result {
 				Ok(()) => Phase::Finished {
 					last: (route.generation, route.copy.clone()),
+					harvest: route.harvest.clone(),
 					routed: !matches!(route.phase, Phase::Concluded),
 				},
 				Err(err) => Phase::Failed(err),
@@ -651,10 +716,8 @@ impl Consumer {
 		let (mirrored, revision) = {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
-			let mut mirrored = Mirrored {
-				history: prefs.history,
-				..Default::default()
-			};
+			let mut mirrored = Mirrored::default();
+			mirrored.history = prefs.history;
 			for (key, range) in prefs.ranges() {
 				mirrored.insert(key, range, prefs.joining(key));
 			}
@@ -662,16 +725,18 @@ impl Consumer {
 		};
 		let window = mirrored_window(&mirrored);
 		let reader = Arc::new_cyclic(|this| {
-			Mutex::new(Reader {
+			ReaderLock::new(Mutex::new(Reader {
 				id: Reader::next_id(),
 				this: this.clone(),
+				frontier: Weak::new(),
 				route: self.clone(),
 				subscription: subscription.clone(),
 				audience,
 				mirrored,
 				revision,
 				generation: None,
-				copies: Vec::new(),
+				// A reader normally follows just one route. Each spare slot holds an entire copy.
+				copies: Vec::with_capacity(1),
 				newest: None,
 				skipped: RangeSet::new(),
 				resumed: None,
@@ -680,16 +745,17 @@ impl Consumer {
 				groups: (0, None),
 				capped: kio::WaiterList::new(),
 				groups_read: false,
+				live: Arc::default(),
 				out: Vec::new(),
 				drops: RangeMap::new(),
 				received: RangeSet::new(),
 				received_checked: None,
+				fed: false,
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
-				floor_skips: None,
 				declared: None,
-			})
+			}))
 		});
 		// Subscribed to the serving copy at once, so groups it has now are the reader's
 		// even if the route changes before the first read, and to each copy after.
@@ -720,7 +786,7 @@ impl Consumer {
 		&self,
 		key: u64,
 		options: track::FetchOptions,
-		logical: kio::Consumer<track::TrackState>,
+		logical: kio::Consumer<track::RoutedState>,
 	) -> Fetching {
 		Fetching {
 			route: self.clone(),
@@ -818,7 +884,7 @@ mod reader;
 mod recover;
 mod subscriber;
 
-use copy::{Below, Copy, Retain, Retains, Span, Sub, copy_failed, raised, route_lost};
+use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
 pub(super) use fetch::Fetching;
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]
@@ -830,3 +896,6 @@ pub(super) use subscriber::{Candidate, Held, Mirror, Subscriber};
 
 #[cfg(test)]
 mod test;
+
+#[cfg(feature = "_fuzz")]
+pub(super) mod bench;

@@ -6,6 +6,7 @@
  * @module
  */
 
+import { Enabled, follow } from "@moq/browser";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
@@ -15,7 +16,7 @@ import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast
 import { formatDuration, parseDuration } from "./duration.ts";
 import { checkName, Echo } from "./echo.ts";
 import { Player } from "./player.ts";
-import { type Delay, STRETCH, type Sync } from "./sync.ts";
+import { type Delay, type Mode, STRETCH, type Sync } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import type * as Video from "./video/index.ts";
 
@@ -69,6 +70,8 @@ const OBSERVED = [
 	"captions",
 	"echo",
 ] as const;
+
+type Attribute = (typeof OBSERVED)[number] | "mode";
 
 // Parse visibility, with the default only when the attribute is absent.
 function parseVisible(value: string | null): Video.Visible {
@@ -134,6 +137,13 @@ function parseEcho(value: string | null): string | undefined {
 	}
 }
 
+/** Parse the playback mode, defaulting to live when omitted. @internal */
+export function parseMode(value: string | null): Mode {
+	if (value === null) return "live";
+	if (value === "live" || value === "dvr") return value;
+	throw invalidAttribute("mode", value, '"live" or "dvr"');
+}
+
 /** Parse the element's catalog-format attribute, refusing unknown formats. @internal Exported for its test. */
 export function parseCatalogFormat(value: string | null): CatalogFormat | undefined {
 	if (value === null) return undefined;
@@ -153,43 +163,20 @@ function parseBoolean(value: string | null, defaultValue: boolean): boolean {
 	return normalized !== "false" && normalized !== "0";
 }
 
-/**
- * The element's `connection.enabled`, which the page may also write. The page's writes set what it
- * wants and the element sets whether it can run (connected to a document, every attribute valid); it
- * reads as on only while both hold. Kept apart, a page's disable survives the element suspending and
- * resuming, whenever the page writes it: an explicit page choice wins.
- */
-class Enabled extends Signal<boolean> {
-	#wanted = true;
-	#running = false;
-
-	constructor() {
-		super(false);
-	}
-
-	override set(value: boolean, force?: true): void {
-		this.#wanted = value;
-		super.set(value && this.#running, force);
-	}
-
-	run(running: boolean): void {
-		this.#running = running;
-		super.set(this.#wanted && running);
-	}
-}
-
 /** The `<moq-watch>` element: plays a broadcast into a nested <canvas>. */
 export default class MoqWatch extends HTMLElement {
 	/** The attributes the browser reports changes to. */
 	static observedAttributes: typeof OBSERVED = OBSERVED;
 
-	/**
-	 * The relay connection, shared with every other element on the page pointing at the
-	 * same URL. Its `origin` is where the broadcasts live.
-	 */
-	readonly connection: Moq.Connection;
+	// The element's own connection, shared with every other element on the page pointing at the same URL.
+	readonly #internal: Moq.Connection;
+	// A page-owned connection lent via `connection`, which suspends the internal one.
+	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
+	/** @internal The connection in use, for the UI to follow a swap. */
+	readonly activeConnection: Getter<Moq.Connection>;
 
 	readonly #player: Player;
+	readonly #mode = new Signal<Mode>("live");
 
 	/** The broadcast being watched. */
 	readonly broadcast: Broadcast;
@@ -221,37 +208,44 @@ export default class MoqWatch extends HTMLElement {
 	 * the attribute/property accessors read and write these directly.
 	 */
 	readonly controls = {
+		/** Whether playback is paused, which also stops the download. */
 		paused: new Signal(false),
-		// How far playback trails the live edge.
+		/** How far playback trails the live edge. */
 		delay: new Signal<Delay>("auto"),
-		// Future-dated media held beyond the live edge before playback skips ahead.
+		/** Future-dated media held beyond the live edge before playback skips ahead. */
 		lookahead: new Signal<Duration>(Duration.ZERO),
-		// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
+		/** How far audio may trail the clock before it skips onto it; zero turns the time stretch off. */
 		stretch: new Signal<Duration>(STRETCH),
+		/** Video controls. */
 		video: {
-			// The desired video rendition (resolution/bitrate cap).
+			/** The desired video rendition: a rendition ID, or size and bitrate budgets to select by. */
 			target: new Signal<Video.Target | undefined>(undefined),
-			// When video is downloaded relative to the canvas position. See {@link Video.Visible}.
+			/** When video is downloaded relative to the canvas position. See {@link Video.Visible}. */
 			visible: new Signal<Video.Visible>("20%"),
-			// Which graphics API paints the canvas. See {@link Video.Backend}.
+			/** Which graphics API paints the canvas. See {@link Video.Backend}. */
 			backend: new Signal<Video.Backend>("auto"),
-			// Delivery priority of the video track against the connection's other subscriptions.
+			/** Delivery priority of the video track against the connection's other subscriptions. */
 			priority: new Signal<number>(Catalog.PRIORITY.video),
 		},
+		/** Audio controls. */
 		audio: {
-			// The desired audio rendition, or automatic selection when unset.
+			/** The desired audio rendition, or automatic selection when unset. */
 			target: new Signal<Audio.Target | undefined>(undefined),
+			/** The playback volume, from 0 to 1. */
 			volume: new Signal(0.5),
+			/** Whether to silence the audio, which also stops its download. */
 			muted: new Signal(false),
-			// Delivery priority of the audio track against the connection's other subscriptions.
+			/** Delivery priority of the audio track against the connection's other subscriptions. */
 			priority: new Signal<number>(Catalog.PRIORITY.audio),
 		},
+		/** The viewer's bandwidth controls. */
 		viewer: {
-			// The viewer ceiling in bits per second instead of the catalog's, or 0 to claim none.
+			/** The viewer ceiling in bits per second instead of the catalog's, or 0 to claim none. */
 			max: new Signal<number | undefined>(undefined),
 		},
+		/** Caption controls. */
 		text: {
-			// The selected caption track name, or undefined for off (the default; captions are opt-in).
+			/** The selected caption rendition ID, or undefined for off (the default; captions are opt-in). */
 			target: new Signal<string | undefined>(undefined),
 		},
 	};
@@ -259,6 +253,7 @@ export default class MoqWatch extends HTMLElement {
 	// Broadcast configuration owned here and wired into `broadcast` as inputs.
 	#name = new Signal<Moq.Path.Valid>(Moq.Path.empty());
 	#follow = new Signal(true);
+	#direct = new Signal(false);
 	#catalogFormat = new Signal<CatalogFormat | undefined>(undefined);
 	#catalog = new Signal<Catalog.Root | undefined>(undefined);
 	#echo = new Signal<string | undefined>(undefined);
@@ -276,7 +271,9 @@ export default class MoqWatch extends HTMLElement {
 	// The attributes holding a refused value, which suspend the element until corrected.
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and play: `#update` gates it on the element's state, and the page may turn it off.
-	#enabled = new Enabled();
+	#gate = new Enabled();
+	// Whether to connect and play, whichever connection is active.
+	#enabled = this.#gate.live;
 
 	/**
 	 * Use this effect for subscriptions that should survive removing and reattaching the element.
@@ -287,24 +284,35 @@ export default class MoqWatch extends HTMLElement {
 	#unmount?: () => void;
 	#closed = false;
 	// Each mirrored attribute's value as the property currently formats it.
-	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
+	#mirrors = new Map<Attribute, () => string | undefined>();
 
 	constructor() {
 		super();
 
-		this.connection = new Moq.Connection({
-			enabled: this.#enabled,
+		this.#internal = new Moq.Connection({
+			enabled: this.#gate,
 		});
-		this.signals.cleanup(() => this.connection.close());
+		// Only the internal connection: a lent one belongs to the page.
+		this.signals.cleanup(() => this.#internal.close());
+		this.signals.cleanup(() => this.#gate.close());
+
+		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
+		this.activeConnection = active;
+		const origin = follow(new Derived([active], (connection) => connection.origin));
+		const probe = follow(new Derived([active], (connection) => connection.probe));
+		const sample = follow(new Derived([active], (connection) => connection.sample));
+		const viewers = follow(new Derived([active], (connection) => connection.viewers));
 
 		this.#player = new Player({
-			origin: this.connection.origin,
+			origin,
 			enabled: this.#enabled,
 			name: this.#name,
 			follow: this.#follow,
+			direct: new Derived([this.#direct, active], (direct, connection) => (direct ? connection : undefined)),
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
 			...this.controls,
+			mode: this.#mode,
 			video: {
 				...this.controls.video,
 				canvas: this.signals.computed((effect) =>
@@ -319,7 +327,7 @@ export default class MoqWatch extends HTMLElement {
 					(muted, volume) => muted || volume === 0,
 				),
 			},
-			viewer: { ...this.controls.viewer, viewers: this.connection.viewers },
+			viewer: { ...this.controls.viewer, viewers },
 			text: { ...this.controls.text, container: this.#captionsOverlay },
 		});
 		this.signals.cleanup(() => this.#player.close());
@@ -327,11 +335,11 @@ export default class MoqWatch extends HTMLElement {
 		// Owned here rather than by the player, which only reads its origin: feedback publishes into it.
 		const echo = new Echo({
 			broadcast: this.#player.broadcast,
-			origin: this.connection.origin,
+			origin,
 			enabled: this.#enabled,
 			name: this.#echo,
-			probe: this.connection.probe,
-			sample: this.connection.sample,
+			probe,
+			sample,
 			sources: [this.#player.video, this.#player.audio],
 		});
 		this.signals.cleanup(() => echo.close());
@@ -345,8 +353,8 @@ export default class MoqWatch extends HTMLElement {
 		this.sync = this.#player.sync;
 
 		this.signals.cleanup(() => this.#mirrors.clear());
-		this.#mirror("url", this.connection.url, (value) => value?.toString());
-		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("url", this.#internal.url, (value) => value?.toString());
+		this.#mirror("versions", this.#internal.versions, (value) => value?.join(","));
 		this.#mirror("name", this.#name, (value) => value.toString());
 		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
 		this.#mirror("paused", this.controls.paused, (value) => (value ? "" : undefined));
@@ -359,6 +367,11 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
 		this.#mirror("captions", this.controls.text.target, (value) => value);
 		this.#mirror("echo", this.#echo, (value) => value);
+		// The published observedAttributes tuple is fixed until the next breaking cut.
+		// Then move mode into OBSERVED and remove this separate observer.
+		const observer = new MutationObserver(() => this.#attribute("mode", this.getAttribute("mode")));
+		observer.observe(this, { attributes: true, attributeFilter: ["mode"] });
+		this.signals.cleanup(() => observer.disconnect());
 		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
 		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
@@ -445,6 +458,8 @@ export default class MoqWatch extends HTMLElement {
 			this.#captionsOverlayEl = overlay;
 			this.#captionsOverlay.set(overlay);
 		}
+		// Parse after mounting so a later correction also has a complete element.
+		if (this.hasAttribute("mode")) this.#attribute("mode", this.getAttribute("mode"));
 	}
 
 	/** Called by the browser when the element leaves its document. */
@@ -457,7 +472,10 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (oldValue === newValue) return;
+		if (oldValue !== newValue) this.#attribute(name, newValue);
+	}
+
+	#attribute(name: Attribute, newValue: string | null) {
 		// Our own reflection, or a value the property already holds. Reflecting drains the element's
 		// queued callbacks (such as other attributes during upgrade), so this compares values rather
 		// than skipping every callback while a reflection runs.
@@ -478,6 +496,7 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
+			else if (name === "mode") this.mode = parseMode(newValue);
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -495,7 +514,7 @@ export default class MoqWatch extends HTMLElement {
 		}
 	}
 
-	#accept(name: (typeof OBSERVED)[number]) {
+	#accept(name: Attribute) {
 		if (this.#invalid.peek().has(name)) {
 			this.#invalid.update((previous) => {
 				const next = new Set(previous);
@@ -509,44 +528,63 @@ export default class MoqWatch extends HTMLElement {
 		queueMicrotask(() => this.#reconcile(name));
 	}
 
-	#reconcile(name: (typeof OBSERVED)[number]) {
+	#reconcile(name: Attribute) {
 		const current = this.#mirrors.get(name);
 		if (current) this.#reflect(name, current());
 	}
 
 	#update() {
-		this.#enabled.run(this.#connected && this.#invalid.peek().size === 0);
+		this.#gate.run(this.#connected && this.#invalid.peek().size === 0);
 	}
 
-	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+	#mirror<T>(name: Attribute, signal: Getter<T>, format: (value: T) => string | undefined) {
 		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
 		this.#mirrors.set(name, () => format(signal.peek()));
 		this.signals.cleanup(signal.subscribe(() => this.#reconcile(name)));
 	}
 
-	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
+	#reflect(name: Attribute, value: string | undefined) {
 		if (this.#invalid.peek().has(name)) return;
 		if (value === undefined) this.removeAttribute(name);
 		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
 
-	/** The relay URL, mirrored by the `url` attribute. */
+	/**
+	 * The relay connection: the element's own, shared with every other element on the page pointing
+	 * at the same URL, or a page-owned one assigned here. Its `origin` is where the broadcasts live.
+	 *
+	 * Assigning a connection suspends the element's own and plays over the assigned one, which the
+	 * element never dials, configures, or closes; assigning undefined resumes the element's own.
+	 */
+	get connection(): Moq.Connection {
+		return this.#borrowed.peek() ?? this.#internal;
+	}
+
+	set connection(value: Moq.Connection | undefined) {
+		// A closed element runs nothing, so it never observes a lent connection again.
+		if (this.#closed) return;
+		const borrowed = value === this.#internal ? undefined : value;
+		this.#borrowed.set(borrowed);
+		this.#gate.borrow(borrowed?.enabled);
+	}
+
+	/** The relay URL of the element's own connection, mirrored by the `url` attribute. */
 	get url(): URL | undefined {
-		return this.connection.url.peek();
+		return this.#internal.url.peek();
 	}
 
 	set url(value: string | URL | undefined) {
-		this.connection.url.set(parseUrl(value instanceof URL ? value.toString() : (value ?? null)));
+		this.#internal.url.set(parseUrl(value instanceof URL ? value.toString() : (value ?? null)));
 		this.#accept("url");
 	}
 
-	/** The protocol versions to offer, most preferred first, mirrored by the `versions` attribute; undefined offers the defaults. */
+	/** The protocol versions the element's own connection offers, most preferred first, mirrored by the `versions` attribute; undefined offers the defaults. */
 	get versions(): readonly string[] | undefined {
-		return this.connection.versions.peek();
+		return this.#internal.versions.peek();
 	}
 
 	set versions(value: readonly string[] | undefined) {
-		this.connection.versions.set(value === undefined ? undefined : Moq.Connection.checkVersions(value));
+		this.#internal.versions.set(value === undefined ? undefined : Moq.Connection.checkVersions(value));
 		this.#accept("versions");
 	}
 
@@ -558,6 +596,19 @@ export default class MoqWatch extends HTMLElement {
 	set name(value: string | Moq.Path.Valid) {
 		this.#name.set(Moq.Path.from(value));
 		this.#accept("name");
+	}
+
+	/** Join live (default) or play from the oldest retained media on timed tracks. */
+	get mode(): Mode {
+		return this.#mode.peek();
+	}
+
+	set mode(value: Mode) {
+		this.#mode.set(parseMode(value));
+		this.#accept("mode");
+		// Reflect immediately. A queued mirror could overwrite the next attribute
+		// edit before the mutation observer delivers it.
+		this.#reflect("mode", value === "live" ? undefined : value);
 	}
 
 	/** Whether playback is paused, mirrored by the `paused` attribute. */
@@ -642,6 +693,14 @@ export default class MoqWatch extends HTMLElement {
 		this.#accept("audio-priority");
 	}
 
+	/** Read a known unlisted path directly on this connection. Overrides `follow`. */
+	get direct(): boolean {
+		return this.#direct.peek();
+	}
+	set direct(value: boolean) {
+		this.#direct.set(value);
+	}
+
 	/** Whether to follow the broadcast's announcements, waiting for one before subscribing, mirrored by the `follow` attribute. */
 	get follow(): boolean {
 		return this.#follow.peek();
@@ -677,9 +736,9 @@ export default class MoqWatch extends HTMLElement {
 	 * once they would sit further than `delay + lookahead` past the playhead. Audio that falls
 	 * behind, as after a stall, catches up by playing faster, and skips onto the clock only past
 	 * the larger of the lookahead and the {@link stretch}. Call `reset()` at each utterance boundary. Not a jitter buffer: live
-	 * streams leave it at zero and tune `delay`. A nonzero lookahead joins audio and video
+	 * streams leave it at zero and tune `delay`. With lookahead, audio and video start
 	 * `delay + lookahead` behind the newest frame, so a reply written in one burst plays from its
-	 * opening, and asks for them oldest group first, so the opening never arrives after its live edge;
+	 * opening. Buffered video switches seek to the playhead on timed tracks. Groups are requested oldest first, but
 	 * a relay also serving live viewers at the same priority forwards newest first.
 	 */
 	get lookahead(): Duration {
@@ -718,6 +777,15 @@ export default class MoqWatch extends HTMLElement {
 		this.#player.reset();
 	}
 
+	/**
+	 * Play from `timestamp`, a media time, in `mode="dvr"`; throws in live mode. A `timestamp` in a gap
+	 * or before the oldest retained media plays from the next group. See `Player.seek`.
+	 */
+	seek(timestamp: Duration): void {
+		if (!Duration.is(timestamp)) throw new TypeError(`seek expects a Duration, got ${String(timestamp)}`);
+		this.#player.seek(timestamp);
+	}
+
 	/** The catalog format to read, mirrored by the `catalog-format` attribute; undefined detects it. */
 	get catalogFormat(): CatalogFormat | undefined {
 		return this.#catalogFormat.peek();
@@ -742,8 +810,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * The selected caption track name, or `undefined` for off (the default). Captions are opt-in:
-	 * assign a track name from `text.out.available` to turn them on. See the `text` source for the
+	 * The selected caption rendition ID, or `undefined` for off (the default). Captions are opt-in:
+	 * assign a rendition ID from the keys of `text.out.available` to turn them on. See the `text` source for the
 	 * list of renditions the broadcast publishes.
 	 */
 	get captions(): string | undefined {

@@ -38,13 +38,15 @@ const MESH_STEP: Duration = Duration::from_millis(100);
 /// Frames per group.
 const FRAMES: u64 = 5;
 
-/// One change a node showed at a path: how long after the start, its kind, and whether a
-/// usable route reached the publisher.
+/// One change a node showed at a path: how long after the start, its kind, whether a
+/// usable route reached the publisher, and the route's cost and next hop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
 	at: Duration,
 	kind: Kind,
 	available: bool,
+	cost: origin::Cost,
+	peer: Option<moq_net::NodeId>,
 }
 
 /// Every change a node shows at a path, from now on.
@@ -59,6 +61,10 @@ impl Watch {
 		let (tx, rx) = mpsc::unbounded();
 		kio::clock::sim::spawn(async move {
 			while let Some(event) = routes.next().await {
+				// Dropped, the watch stops, rather than walk every later path's events.
+				if tx.is_closed() {
+					break;
+				}
 				if event.announce.prefix.as_str() != path {
 					continue;
 				}
@@ -74,6 +80,8 @@ impl Watch {
 					at: kio::clock::now().saturating_duration_since(start),
 					kind,
 					available: event.announce.route.available(),
+					cost: event.announce.route.cost(),
+					peer: event.announce.route.peer_node(),
 				};
 				if tx.unbounded_send(seen).is_err() {
 					break;
@@ -546,8 +554,13 @@ const PUBLISHERS: [usize; 5] = [5, 13, 22, 26, 32];
 /// Ports moq-dev/moq#4644's `live_withdraw_retracts_once`, which accepted updates before
 /// the retraction while a relay stepped through paths it held. The path rule drops every
 /// route through the withdrawing node at once, so nothing steps: proves every relay shows
-/// the withdrawal as one retraction and nothing else. With the links' estimated latency,
-/// this is `mesh_withdraw::partial_mesh_withdraw_retracts_once`.
+/// the withdrawal as one retraction and nothing else. With no latency, a schedule may
+/// deliver a longer path first, so setup may step in place onto cheaper paths. A route can
+/// also arrive before the claim behind it, so a reader first follows another neighbour
+/// already holding the claim, then moves onto the chosen route's next hop at the same cost
+/// once its claim lands: never back onto a next hop it left. With the links' estimated
+/// latency, this is
+/// `mesh_withdraw::partial_mesh_withdraw_retracts_once`.
 #[kio::test]
 async fn live_mesh_withdraw_retracts_once_without_latency() {
 	let nodes: Vec<_> = (1..=34).map(crate::mesh_withdraw::produce_origin).collect();
@@ -555,24 +568,33 @@ async fn live_mesh_withdraw_retracts_once_without_latency() {
 	for &(a, b) in PRODUCTION {
 		pairs.push(peer_with_latency(lite07(), &nodes[a], &nodes[b], Duration::ZERO).await);
 	}
-	let mut watched: Vec<_> = nodes
-		.iter()
-		.map(|node| support::watch(node.consume().routes()))
-		.collect();
 
+	let start = kio::clock::now();
 	for publisher in PUBLISHERS {
 		let name = format!("room/{publisher}");
+		let mut watched: Vec<_> = nodes.iter().map(|node| Watch::new(node, &name, start)).collect();
 		let broadcast = nodes[publisher]
 			.route(name.clone(), origin::RouteOptions::hidden())
 			.unwrap();
 		broadcast.announce().unwrap();
 		kio::clock::sim::idle().await;
 		for (relay, watched) in watched.iter_mut().enumerate() {
-			let updates = support::drain(watched);
-			assert_eq!(
-				updates.get(&name).map(Vec::as_slice),
-				Some(&[Kind::Start][..]),
-				"publisher {publisher}, relay {relay}"
+			let seen = watched.seen();
+			assert!(
+				seen.first()
+					.is_some_and(|first| first.kind == Kind::Start && first.available),
+				"publisher {publisher}, relay {relay}: {seen:?}"
+			);
+			// Each update moves onto a cheaper path, or onto a next hop it never left at the
+			// same cost, available throughout.
+			assert!(
+				seen.windows(2).enumerate().all(|(i, pair)| {
+					let (was, now) = (pair[0], pair[1]);
+					let fresh = seen[..=i].iter().all(|earlier| earlier.peer != now.peer);
+					now.kind == Kind::Update
+						&& now.available && (now.cost < was.cost || (now.cost == was.cost && fresh))
+				}),
+				"publisher {publisher}, relay {relay}: {seen:?}"
 			);
 		}
 
@@ -580,10 +602,9 @@ async fn live_mesh_withdraw_retracts_once_without_latency() {
 		kio::clock::sim::idle().await;
 		let mut hunted = Vec::new();
 		for (relay, watched) in watched.iter_mut().enumerate() {
-			let updates = support::drain(watched);
-			match updates.get(&name) {
-				Some(kinds) if kinds == &[Kind::End] => {}
-				kinds => hunted.push((relay, kinds.cloned())),
+			let kinds: Vec<_> = watched.seen().iter().map(|seen| seen.kind).collect();
+			if kinds != [Kind::End] {
+				hunted.push((relay, kinds));
 			}
 		}
 		assert!(hunted.is_empty(), "publisher {publisher}: {hunted:?}");
@@ -1109,6 +1130,44 @@ async fn a_track_released_while_announced_ends_every_reader() {
 		|rx: &mut mpsc::UnboundedReceiver<Got>| std::iter::from_fn(|| rx.try_recv().ok()).find_map(|got| got.err());
 	assert!(ended(&mut at_p).is_some(), "the publisher's own reader ends");
 	assert!(ended(&mut at_r).is_some(), "the next relay's reader ends too");
+	drop(broadcast);
+}
+
+/// `P` releases its track unfinished while `live` stays announced. Readers arriving later, at
+/// `P` through its origin and at `R` over the link, still read what `P`'s cache holds, then
+/// end, as a reader of `P`'s broadcast itself does. A front asking again once a read failed
+/// gets that same content back, which reaches no further, so neither loops on the cut.
+#[kio::test]
+async fn a_track_released_while_announced_still_serves_late_readers() {
+	let links = Links::new();
+	let [p, r] = [1, 2].map(produce_origin);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let _p_r = links.link("p-r", &p, &r, 1).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let start = kio::clock::now();
+	let mut feed = Feed::new(track.clone(), start, STEP);
+	feed.run(2 * FRAMES).await;
+	drop((feed, track));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	for (node, at) in [(&p, "P"), (&r, "R")] {
+		let mut late = reader(node, "live", start).await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let got: Vec<Got> = std::iter::from_fn(|| late.try_recv().ok()).collect();
+		assert!(got.iter().any(Result::is_ok), "{at}: a late reader reads what was kept");
+		assert!(got.last().is_some_and(Result::is_err), "{at}: then ends: {got:?}");
+	}
+	let asked = links.subscriptions().get("p-r").copied().unwrap_or_default();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert_eq!(
+		links.subscriptions().get("p-r").copied().unwrap_or_default(),
+		asked,
+		"nothing asked again once the reads ended"
+	);
+	assert!(asked <= 2, "R asked P {asked} times");
 	drop(broadcast);
 }
 

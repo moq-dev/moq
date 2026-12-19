@@ -13,26 +13,38 @@ use std::ffi::c_void;
 use std::ptr;
 use std::slice;
 
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+	CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
+	CR_SUCCESS, MAX_DEVICE_ID_LEN,
+};
+use windows::Win32::Devices::Properties::{
+	DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
+	DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING, DEVPROPTYPE,
+};
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
-	IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaSource, IMFSample, IMFSourceReader,
+	IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaSource, IMFSample, IMFSourceReader, IMFSourceReaderEx,
 	MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
 	MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-	MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_D3D_MANAGER,
-	MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-	MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes, MFCreateMediaType,
-	MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_NV12,
+	MF_E_NO_MORE_TYPES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+	MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+	MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+	MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{HSTRING, Interface, PCWSTR};
 
 use super::channel::FrameChannel;
+use super::mode;
 use super::pump::{self, Geometry};
 use super::{Config, Stream};
 use crate::Error;
 use crate::frame::d3d11::Texture;
 use crate::frame::{I420, Surface};
+use crate::mf::{
+	ComGuard, Locked, allocated_string, create_attributes, create_d3d_device, mf_err, pack_2x32, unpack_2x32,
+};
 
 /// List Media Foundation capture devices by their stable symbolic links.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
@@ -78,7 +90,49 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		Box::new(guard),
 	))
 }
-use crate::mf::{ComGuard, Locked, create_d3d_device, mf_err, pack_2x32, unpack_2x32};
+
+/// Select the actual source format before asking the video processor for NV12.
+/// Setting only the output dimensions can upscale the default VGA input.
+fn select_native(reader: &IMFSourceReader, config: &Config) -> Result<(), Error> {
+	let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+	let mut modes = Vec::new();
+	for index in 0..=u32::MAX {
+		// SAFETY: the reader owns the stream and returns an owned media type.
+		let result = unsafe { reader.GetNativeMediaType(stream, index) };
+		if result.as_ref().is_err_and(|e| e.code() == MF_E_NO_MORE_TYPES) {
+			break;
+		}
+		let media = result.map_err(|e| mf_err("enumerate native camera modes", e))?;
+		// SAFETY: both attributes are packed UINT64s on a live media type.
+		let (size, rate) = unsafe { (media.GetUINT64(&MF_MT_FRAME_SIZE), media.GetUINT64(&MF_MT_FRAME_RATE)) };
+		let Ok(size) = size else { continue };
+		let (width, height) = unpack_2x32(size);
+		let framerate = rate.ok().and_then(|rate| {
+			let (num, den) = unpack_2x32(rate);
+			crate::FrameRate::new(num, den).ok()
+		});
+		modes.push((
+			media,
+			mode::Candidate {
+				size: crate::Size::new(width, height),
+				framerate,
+				cost: 0,
+			},
+		));
+	}
+	let request = mode::Request {
+		size: crate::Size::new(mode::DEFAULT_WIDTH, mode::DEFAULT_HEIGHT),
+		// USB cameras may advertise low-rate uncompressed modes before
+		// MJPEG at the same size. Prefer 30 fps without forcing resampling.
+		framerate: Some(config.framerate.unwrap_or(crate::FrameRate::integer(30))),
+	};
+	let (native, _) = mode::nearest(modes, request, |(_, candidate)| *candidate)
+		.ok_or_else(|| Error::SourceUnavailable("no usable native camera mode".into()))?;
+	let reader: IMFSourceReaderEx = reader.cast().map_err(|e| mf_err("query source reader", e))?;
+	// SAFETY: this exact type came from the same reader and stream.
+	unsafe { reader.SetNativeMediaType(stream, &native) }.map_err(|e| mf_err("set native camera mode", e))?;
+	Ok(())
+}
 
 /// An open camera, read frame-by-frame via [`read`](Self::read) on the pump thread.
 struct Camera {
@@ -140,6 +194,10 @@ impl Camera {
 			MFCreateSourceReaderFromMediaSource(&source, &reader_attrs)
 				.map_err(|e| mf_err("create source reader", e))?
 		};
+
+		if config.width.is_none() && config.height.is_none() {
+			select_native(&reader, config)?;
+		}
 
 		// Ask for NV12 at the requested geometry; the reader substitutes the
 		// nearest mode it can produce.
@@ -308,14 +366,6 @@ impl Drop for Camera {
 	}
 }
 
-fn create_attributes(capacity: u32) -> Result<IMFAttributes, Error> {
-	let mut attrs: Option<IMFAttributes> = None;
-	unsafe {
-		MFCreateAttributes(&mut attrs, capacity).map_err(|e| mf_err("create attributes", e))?;
-	}
-	attrs.ok_or_else(|| Error::codec(anyhow::anyhow!("MFCreateAttributes returned null")))
-}
-
 /// Which device to open.
 enum Selector {
 	Index(usize),
@@ -342,7 +392,10 @@ fn open_source(selector: Option<&str>) -> Result<(IMFMediaSource, String), Error
 		.find(|(index, source)| match &selector {
 			Selector::Index(want) => *index == *want,
 			Selector::IdOrName(want) => {
-				source.id.eq_ignore_ascii_case(want) || source.name.to_lowercase().contains(&want.to_lowercase())
+				let needle = want.to_lowercase();
+				source.id.eq_ignore_ascii_case(want)
+					|| source.name.to_lowercase().contains(&needle)
+					|| source.mf_name.to_lowercase().contains(&needle)
 			}
 		})
 		.map(|(_, source)| source);
@@ -374,6 +427,7 @@ struct SourceInfo {
 	activate: IMFActivate,
 	id: String,
 	name: String,
+	mf_name: String,
 }
 
 /// Enumerate every Media Foundation video-capture source on the current thread.
@@ -403,11 +457,22 @@ fn enumerate_sources() -> Result<Vec<SourceInfo>, Error> {
 	let mut sources = Vec::with_capacity(count as usize);
 	for (i, slot) in entries.iter_mut().enumerate() {
 		let Some(activate) = slot.take() else { continue };
-		let name = unsafe { allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) }
-			.unwrap_or_else(|_| format!("camera {i}"));
+		let mf_name = unsafe { allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) }.unwrap_or_default();
 		let id = unsafe { allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) }
 			.unwrap_or_else(|_| i.to_string());
-		sources.push(SourceInfo { activate, id, name });
+		let name = device_name(&id, &mf_name).unwrap_or_else(|| {
+			if mf_name.trim().is_empty() {
+				format!("camera {i}")
+			} else {
+				mf_name.clone()
+			}
+		});
+		sources.push(SourceInfo {
+			activate,
+			id,
+			name,
+			mf_name,
+		});
 	}
 	unsafe {
 		CoTaskMemFree(Some(activates as *const c_void));
@@ -415,18 +480,55 @@ fn enumerate_sources() -> Result<Vec<SourceInfo>, Error> {
 	Ok(sources)
 }
 
-/// Read an allocated string attribute, freeing the COM allocation afterward.
-unsafe fn allocated_string(activate: &IMFActivate, key: &GUID) -> Result<String, Error> {
-	let mut value = PWSTR::null();
-	let mut len: u32 = 0;
+/// USB class drivers may give every camera the same label. Resolve the MF
+/// symbolic link to its device node and prefer its friendly name, then the USB product string.
+fn device_name(id: &str, mf_name: &str) -> Option<String> {
+	let mut instance = [0u16; MAX_DEVICE_ID_LEN as usize];
+	let mut len = std::mem::size_of_val(&instance) as u32;
+	let mut kind = DEVPROPTYPE::default();
+	let mut node = 0;
+
+	// SAFETY: the link and instance ID are NUL terminated. Both property buffers
+	// are aligned for UTF-16 and their capacities are supplied in bytes.
 	unsafe {
-		activate
-			.GetAllocatedString(key, &mut value, &mut len)
-			.map_err(|e| mf_err("capture source attribute", e))?;
+		if CM_Get_Device_Interface_PropertyW(
+			&HSTRING::from(id),
+			&DEVPKEY_Device_InstanceId,
+			&mut kind,
+			Some(instance.as_mut_ptr().cast()),
+			&mut len,
+			0,
+		) != CR_SUCCESS
+			|| kind != DEVPROP_TYPE_STRING
+			|| !instance.contains(&0)
+			|| CM_Locate_DevNodeW(&mut node, PCWSTR(instance.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS
+		{
+			return None;
+		}
 	}
-	let name = unsafe { value.to_string() }.unwrap_or_default();
-	unsafe {
-		CoTaskMemFree(Some(value.0 as *const c_void));
+	let property = |key: &windows::Win32::Foundation::DEVPROPKEY| {
+		let mut name = [0u16; 256];
+		let mut len = std::mem::size_of_val(&name) as u32;
+		let mut kind = DEVPROPTYPE::default();
+		// SAFETY: the UTF-16 buffer is writable for len bytes.
+		if unsafe { CM_Get_DevNode_PropertyW(node, key, &mut kind, Some(name.as_mut_ptr().cast()), &mut len, 0) }
+			!= CR_SUCCESS
+			|| kind != DEVPROP_TYPE_STRING
+		{
+			return None;
+		}
+		let name = String::from_utf16_lossy(name.split(|v| *v == 0).next()?);
+		(!name.trim().is_empty()).then_some(name)
+	};
+	// The driver's generic description is localized by its INF.
+	let description = property(&DEVPKEY_Device_DeviceDesc);
+	let generic = |name: &str| {
+		name.trim().is_empty() || name.eq_ignore_ascii_case("USB Video Device") || description.as_deref() == Some(name)
+	};
+	if !generic(mf_name) {
+		return None;
 	}
-	Ok(name)
+	property(&DEVPKEY_Device_FriendlyName)
+		.filter(|name| !generic(name))
+		.or_else(|| property(&DEVPKEY_Device_BusReportedDeviceDesc))
 }

@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-08-wip and moq-transport-23.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
@@ -58,11 +58,11 @@ or any moq-transport draft) reaches the [auth server](/bin/relay/auth#the-contra
 with it as `implementation`, which is where to count client versions; older clients
 arrive without one.
 
-`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media for an
-[embedder](/bin/relay/#embed) that takes it; otherwise that traffic is dropped,
-as are STUN Binding queries and anything else. `/metrics` counts the drops in
-`moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC with no
-embedder), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
+`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media and SRT
+for an [embedder](/bin/relay/#embed) that takes each feed; otherwise that traffic
+is dropped, as are STUN Binding queries and anything else. `/metrics` counts the
+drops in `moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC or SRT
+with no embedder feed), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
 serves QUIC alone.
 
 `reset.secret` lets a relay restarted on the same address reset its
@@ -115,7 +115,7 @@ max_streams = 10000                  # Concurrent streams per connection, bidi a
 # idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
-mtu_discovery = false                # Path MTU discovery. Default.
+mtu_discovery = true                 # Path MTU discovery, falling back to 1200 B. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
 stream_receive_window = 4194304      # Per-stream window, in bytes. Default (4 MiB).
 send_window = 4194304                # Unacknowledged outgoing data, in bytes. Default (4 MiB).
@@ -143,7 +143,7 @@ A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
 wait behind TCP's retransmit backoff.
 
 `ping_interval` is how long a peer may go unheard before a PING probes it, on
-QUIC and QMux alike (each QUIC connection probes up to an eighth of it early, so
+QUIC and QMux alike (each connection probes up to an eighth of it early, so
 idle connections don't all probe at once); the peer counts as stale once unheard for twice it. Leave
 it unset to derive it from the effective idle timeout (the one both ends settle on,
 floored as below): 3/10 of it, so
@@ -178,6 +178,8 @@ Clients and peers share it, so a peer link carries one group stream as fast as
 a client connection does. It bounds no memory: the connection's `receive_window`
 caps what all of a peer's streams hold together.
 
+<a id="session-and-peer"></a>
+
 ## \[limits.client] and \[limits.peer]
 
 Session limits apply separately to each session on every transport. The relay
@@ -188,11 +190,13 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+tracks = 1000                        # Simultaneous tracks its listings hold.
 announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
 live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
+tracks = 100000
 announce_bytes = "16MiB"
 live_edges = "none"                  # No bound (the default).
 
@@ -233,6 +237,11 @@ removed `requests` limit is refused at startup. Size peer limits
 for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
+`tracks` bounds the tracks a session's track listings hold across every broadcast
+listed, apart from `announces`; a listing past it fails alone and the session
+stays. Listed tracks once counted against `announces`, so a relay that raised
+`announces` for a client listing many tracks should raise `tracks` with it.
+`tracks` has no session peak counter yet.
 Zero admits no entries of that kind, not unlimited entries.
 
 `announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
@@ -261,8 +270,8 @@ is bounded where it connects.
 
 ## \[runtime]
 
-By default one work-stealing runtime serves every connection off one UDP
-socket. On Linux, QUIC can instead run on single-threaded workers, each with
+By default one thread reads the UDP socket and a shared worker pool handles
+connections. On Linux, QUIC can instead run on single-threaded workers, each with
 its own socket on the listen address (`SO_REUSEPORT`), so a connection is
 handled start to finish by one worker thread and its packets never cross
 threads. `pin = true` also keeps that thread on one core, and needs `workers`.
@@ -302,7 +311,7 @@ cert = "cert.pem"                    # cert, key, and root need listen.
 key = "key.pem"
 
 [internal]
-listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private.
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, POST /sessions/revalidate. Keep private. Defaults stats.mode to aggregate.
 ```
 
 `listen.timeout` also closes HTTP connections with no complete request in flight,
@@ -334,7 +343,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
-standby = false                                       # Watch a second route per track and move off one that stalls.
+standby = false                                       # Watch a second route per track and move off one that stalls, or off a silent publisher.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
@@ -359,7 +368,9 @@ See [Clustering](/bin/relay/cluster).
 Settings for outbound dials (cluster peers, auth API). Where and with what
 credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
 `cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
-`tokens` key.
+`tokens` key. Cluster QUIC dials use the Tokio listener's address and port,
+so its address family must reach each peer. Set `connect.bind` only without a
+Tokio QUIC listener, such as on io\_uring workers without a cluster listener.
 
 ```toml
 [connect]
@@ -384,7 +395,7 @@ replacement is up and it carries no subscription or fetch.
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
-duration = "30s"                     # Set the cache idle window and cap every track's max age.
+duration = "30s"                     # Set the cache idle window.
 pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
@@ -417,9 +428,10 @@ stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
 A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
-waiting readers within the byte budget. Setting `duration` also caps how long
-a superseded group stays fresh. When it is unset, each track keeps its own max
-age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
+waiting readers within the byte budget. Tracks keep their advertised max age.
+If eviction interrupts a reader mid-group, the relay can fetch the remaining
+frames from upstream. The latest group of every track is kept past `capacity`:
+whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. A group the relay can replay
 mid-group (an uncompressed one arriving over moq-lite-07 or later, or published here by a
@@ -486,16 +498,22 @@ defaults that is two streams per client session and eight per peer link.
 
 ```toml
 [stats]
-enabled = true
+mode = "full"                        # Also selected by enabled = true.
 prefix = ".stats"                    # The broadcast appears at <prefix>/node/<node>.
 interval = "1s"                      # Time between snapshots. Default.
-node = "sjc/1"                       # Required with stats enabled on a clustered relay, so nodes do not overwrite each other.
+node = "sjc/1"                       # Required for clustered publishing.
 depth = 1                            # One bucket track per first N path segments (per tenant).
 linger = "5m"                        # Keep an empty bucket's track listed this long. Default.
 roots = true                         # Also give each root its own stats under <root>/<prefix>. Default false.
 ```
 
-Each node publishes its traffic and session counters as MoQ tracks, split by a
+For node totals on the internal [`/metrics`](./http#get-metrics) endpoint alone,
+set `mode = "aggregate"` (`--stats-mode=aggregate`). It combines all tiers under
+the empty label and publishes no broadcast. Omit `enabled` and `roots` in this mode.
+It is the default when [`internal.listen`](#web) is set and neither `mode` nor
+`enabled` is; only `mode = "off"` (`--stats-mode=off`) skips collection then.
+
+In full mode each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
 Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
@@ -506,12 +524,14 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
-The ingress side of the totals and prefix tracks also reports each publisher's
-[timeliness](/concept/stats#traffic): how late its live media arrives against
-the track's own clock, its stalls, and timestamps that go backwards, measured by
-the relay with no help from the publisher. A publisher connected over
-`moq-lite-06` or older reports none, since the relay's copy of its tracks keeps
-no timescale. The Prometheus `/metrics` endpoint does not export them yet.
+Node totals, bucket totals and prefix tracks report
+[publisher timing and viewer lag](/concept/stats#traffic). Ingress timing
+requires a timescale, absent on tracks received over `moq-lite-06` or older.
+On egress, `interval` sets how often the relay samples each viewer's lag.
+Route switches and subscription close also trigger a sample. A shorter
+interval captures briefer stalls. Only transports that observe
+peer acknowledgments report lag and dropped frames. Prometheus `/metrics`
+omits these measurements.
 With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
 under that root with a grant on the root alone, and sees nothing of other roots;
 leave it off when a root's members should not see its traffic.
@@ -594,9 +614,11 @@ steering its own connections by connection ID, so handoff needs
 `[runtime] workers` (tokio or io\_uring) and halves the most workers a relay
 runs to 128. The new relay serves the old one's worker count, logging a warning
 when the config asks for another. A relay still serving beside the one it
-replaced refuses a third until that one exits. A relay dialing static or API
-cluster peers needs `[connect] bind` on port 0: their shared dial socket on a
-fixed port is bound at startup and not handed on. Packets on the QUIC port that
+replaced refuses a third until that one exits. The QUIC listener is handed on.
+Handoff cannot transfer a separate fixed dial socket. Without a Tokio QUIC
+listener, including on io\_uring workers, use port 0 for `[connect] bind`.
+A fixed port prevents startup with static or API peers and makes
+`Cluster::connect` reject new peers. Packets on the QUIC port that
 are not QUIC, such as WebRTC, go to the newest relay, so a WebRTC session on the old
 relay ends at the handoff.
 

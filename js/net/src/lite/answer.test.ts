@@ -17,9 +17,11 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { type Getter, Once, Signal } from "@moq/signals";
 import fc from "fast-check";
+import { RouteTable } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
+import { GrantView, Tally } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
-import { WireRoute } from "../hop.ts";
+import { routesEqual, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
 import type { Advertised, Advertisements } from "../wire.ts";
@@ -122,14 +124,15 @@ class Watched<T> {
 	read: T;
 	getter: Getter<T>;
 
-	constructor(value: T) {
+	constructor(value: T, snapshot: (value: T) => T = (value) => value) {
 		this.signal = new Signal(value);
 		this.read = value;
 		const signal = this.signal;
 		this.getter = {
 			peek: () => {
-				this.read = signal.peek();
-				return this.read;
+				const current = signal.peek();
+				this.read = snapshot(current);
+				return current;
 			},
 			changed: signal.changed.bind(signal),
 			subscribe: signal.subscribe.bind(signal),
@@ -228,7 +231,8 @@ async function shown(
 async function run(c: Case) {
 	const members = HANDLES[c.handle];
 	const allowed = members && patterns(members);
-	const table = new Watched<Advertisements | undefined>(new Map());
+	const routes = new RouteTable();
+	const table = new Watched<Advertisements>(routes, (value) => new Map(value));
 	const granted = new Watched<Grant | undefined>(grant(c.initial));
 	const claims = new Map<number, { scope: number; route: WireRoute }>();
 	let nextIdentity = 0;
@@ -251,7 +255,19 @@ async function run(c: Case) {
 				out.set(at, [...(out.get(at) ?? []), snap]);
 			}
 		}
-		table.signal.set(out);
+		for (const path of new Set([...routes.keys(), ...out.keys()])) {
+			const before = routes.get(path);
+			const after = out.get(path);
+			if (
+				before &&
+				after &&
+				before.length === after.length &&
+				before.every((row, i) => row.ref === after[i].ref && routesEqual(row.route, after[i].route))
+			)
+				continue;
+			routes.write(path, after);
+		}
+		table.signal.set(routes, true);
 	};
 	const advertise = (path: number, scope: number) => {
 		if (claims.has(path)) return;
@@ -296,7 +312,7 @@ async function run(c: Case) {
 				case "synced": {
 					const asked = prefixes.get(msg.prefix);
 					if (!asked) throw new Error(`SYNCED for ${msg.prefix}, which is not in effect`);
-					const read = table.read ?? new Map();
+					const read = table.read;
 					const grant = granted.read;
 					const held = peer.holds();
 					checks.push(
@@ -368,6 +384,12 @@ async function run(c: Case) {
 			await settle();
 		}
 		await Promise.all(checks);
+		// Once all writes settle, the incremental answer must agree with a fresh snapshot.
+		const expected = new Set<string>();
+		for (const { path, hidden } of prefixes.values()) {
+			for (const claim of await shown(routes, granted.signal.peek(), allowed, path, hidden)) expected.add(claim);
+		}
+		expect(peer.holds()).toEqual(expected);
 	} finally {
 		subject.close();
 		for (const release of pending) release();
@@ -452,6 +474,105 @@ test("an edit sent before the last was answered is refused", async () => {
 			pending.shift()?.();
 			await settle();
 		}
+		await running;
+	}
+});
+
+test("a grant change and its acknowledgement leave unrelated reads alone", async () => {
+	const tally = new Tally();
+	const view = new GrantView(() => tally);
+	const snapshots = spyOn(tally, "union");
+	const grant = (path: string) => ({ publish: patterns([path]), subscribe: patterns([]) });
+	tally.replace(undefined, grant("a"));
+	const sent: AnnounceBroadcast[] = [];
+	const { stream: fake } = stream((msgs) => sent.push(...msgs), false);
+	const route = WireRoute.normalize({ identity: Identity.parse("i1"), epoch: 0n });
+	let visited = false;
+	const table = new Map([
+		[
+			Path.from("a"),
+			[
+				{
+					ref: {},
+					get route() {
+						visited = true;
+						return route;
+					},
+				},
+			],
+		],
+	]);
+	const subject = answer(new Signal<Advertisements | undefined>(table), view, undefined, fake);
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	try {
+		await settle();
+		expect(visited).toBe(true);
+		visited = false;
+		sent.length = 0;
+		tally.replace(undefined, grant("b"));
+		view.revision.update((n) => n + 1);
+		void subject.request(false, [], []);
+		await settle();
+		expect(sent).toEqual([{ status: "ok" }]);
+		expect(visited).toBe(false);
+		expect(snapshots).not.toHaveBeenCalled();
+		expect(view.peek()?.publish.toJSON()).toEqual(["a", "b"]);
+	} finally {
+		subject.close();
+		await running;
+		snapshots.mockRestore();
+	}
+});
+
+// Narrowing the grant from `a` to `a/live` ends only what lies beside `a/live` and presents the
+// claim of `a` there instead; widening it back undoes just that. Nothing beneath `a/live`, which
+// both grants show, is sent again: the same moves the Rust answer makes when it reshapes its reads
+// in place (`a_grant_moving_within_a_read_sends_only_what_moves`), in whatever order.
+test("a grant moving within a read sends only what moves", async () => {
+	const claim = (identity: string) => ({
+		ref: {},
+		route: WireRoute.normalize({ identity: Identity.parse(identity), epoch: 0n }),
+	});
+	const table: Advertisements = new Map([
+		[Path.from("a"), [claim("i1")]],
+		[Path.from("a/live/x"), [claim("i2")]],
+		[Path.from("a/other"), [claim("i3")]],
+	]);
+	const grant = (path: string) => ({ publish: patterns([path]), subscribe: patterns([]) });
+	const granted = new Signal<Grant | undefined>(grant("a"));
+	const peer = new Peer();
+	let moves: string[] = [];
+	const { stream: fake } = stream((msgs) => {
+		for (const msg of msgs) {
+			if (msg.status === "start") {
+				peer.start(msg.suffix, msg.identity);
+				moves.push(`+${msg.suffix}`);
+			} else if (msg.status === "endedId") {
+				const [path] = peer.end(msg.id);
+				expect(msg.lost).toBe(true);
+				moves.push(`-${path}`);
+			} else if (msg.status === "change") {
+				moves.push(`~${peer.live.get(msg.id)?.[0]}`);
+			}
+		}
+	}, false);
+	const subject = answer(new Signal<Advertisements | undefined>(table), granted, undefined, fake);
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	const regrant = async (path: string) => {
+		moves = [];
+		granted.set(grant(path));
+		await settle();
+		return moves;
+	};
+	try {
+		await settle();
+		expect(moves.sort()).toEqual(["+a", "+a/live/x", "+a/other"]);
+		// What goes, goes before what comes, as the Rust answer sends it.
+		expect(await regrant("a/live")).toEqual(["-a", "-a/other", "+a/live"]);
+		expect(await regrant("a")).toEqual(["-a/live", "+a", "+a/other"]);
+		expect(peer.holds()).toEqual(new Set(["a i1", "a/live/x i2", "a/other i3"]));
+	} finally {
+		subject.close();
 		await running;
 	}
 });

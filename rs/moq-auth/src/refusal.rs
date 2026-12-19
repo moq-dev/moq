@@ -59,6 +59,70 @@ pub struct Refusal {
 	/// tier that [`tier::validate`](crate::tier::validate) refuses does not parse.
 	#[serde(default, deserialize_with = "tier")]
 	pub tier: Option<String>,
+	/// The application's own name for why, which an embedding relay may map to the code
+	/// a client sees. A body's detail that [`Detail::new`] refuses reads as absent,
+	/// keeping the reason.
+	#[serde(default, deserialize_with = "detail")]
+	pub detail: Option<Detail>,
+}
+
+/// An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`.
+///
+/// Bounded so it can never carry prose or a credential, only a key an embedder recognizes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Detail(String);
+
+impl Detail {
+	/// The longest detail, in bytes.
+	pub const MAX: usize = 32;
+
+	/// Refuse a detail that is empty, longer than [`Self::MAX`], or spells anything but
+	/// `a-z`, `0-9`, `_`, and `-`.
+	pub fn new(detail: impl Into<String>) -> crate::Result<Self> {
+		let detail = detail.into();
+		let valid = (1..=Self::MAX).contains(&detail.len())
+			&& detail
+				.bytes()
+				.all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+		match valid {
+			true => Ok(Self(detail)),
+			false => Err(crate::Error::InvalidDetail(detail)),
+		}
+	}
+
+	/// The detail as spelled.
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::fmt::Display for Detail {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::str::FromStr for Detail {
+	type Err = crate::Error;
+
+	fn from_str(detail: &str) -> crate::Result<Self> {
+		Self::new(detail)
+	}
+}
+
+impl TryFrom<String> for Detail {
+	type Error = crate::Error;
+
+	fn try_from(detail: String) -> crate::Result<Self> {
+		Self::new(detail)
+	}
+}
+
+impl From<Detail> for String {
+	fn from(detail: Detail) -> Self {
+		detail.0
+	}
 }
 
 fn root<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -68,6 +132,13 @@ fn root<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Stri
 	Ok(root
 		.map(|root| crate::path::normalize(&root))
 		.filter(|root| crate::path::validate(root).is_ok()))
+}
+
+fn detail<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Detail>, D::Error> {
+	// Attribution only, like the root: a detail this reader refuses costs the detail, never
+	// the reason the relay acts on.
+	let detail = Option::<serde_json::Value>::deserialize(deserializer)?;
+	Ok(detail.and_then(|detail| serde_json::from_value(detail).ok()))
 }
 
 fn tier<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -110,5 +181,35 @@ mod tests {
 		}
 		assert_eq!(parse("a\\b"), None);
 		assert_eq!(parse(&"a".repeat(4097)), None);
+	}
+
+	#[test]
+	fn parsing_drops_an_invalid_detail_and_keeps_the_reason() {
+		let parse = |detail: serde_json::Value| {
+			let body = serde_json::json!({"reason": "forbidden", "detail": detail, "tier": "edge"});
+			let parsed: Refusal = serde_json::from_value(body).unwrap();
+			assert_eq!(parsed.reason, Reason::Forbidden, "{detail}");
+			assert_eq!(parsed.tier.as_deref(), Some("edge"), "{detail}");
+			parsed.detail.map(String::from)
+		};
+		assert_eq!(parse("quota_exceeded".into()).as_deref(), Some("quota_exceeded"));
+		assert_eq!(parse(serde_json::Value::Null), None);
+		for detail in [serde_json::json!("Quota"), serde_json::json!(""), serde_json::json!(42)] {
+			assert_eq!(parse(detail.clone()), None, "{detail}");
+		}
+		let parsed: Refusal = serde_json::from_value(serde_json::json!({"reason": "forbidden"})).unwrap();
+		assert_eq!(parsed.detail, None);
+	}
+
+	#[test]
+	fn a_refusal_round_trips_its_detail() {
+		let refusal = Refusal {
+			reason: Reason::Forbidden,
+			detail: Some(Detail::new("plan-limit").unwrap()),
+			..Default::default()
+		};
+		let body = serde_json::to_value(&refusal).unwrap();
+		assert_eq!(body, serde_json::json!({"reason": "forbidden", "detail": "plan-limit"}));
+		assert_eq!(serde_json::from_value::<Refusal>(body).unwrap(), refusal);
 	}
 }

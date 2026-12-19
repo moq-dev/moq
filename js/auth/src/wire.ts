@@ -15,8 +15,8 @@ import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import type { Claims } from "./claims.ts";
 
-// The most segments a path may have; a prefix this deep has nothing beneath it.
-const MAX_SEGMENTS = 32;
+/** The most segments a path may have. A prefix this deep has nothing beneath it. */
+export const MAX_SEGMENTS = 32;
 
 /**
  * A list of prefix texts, each validated by `Prefix.parse`. A member holding a `*` is refused
@@ -133,7 +133,12 @@ export type Access = z.output<typeof AccessSchema>;
  *
  * @internal
  */
-export const CappedWireSchema = z.strictObject({ path: WirePrefixListSchema, rate: RateSchema });
+export const CappedWireSchema = z.strictObject({
+	/** Prefixes the role reaches, relative to the root. */
+	path: WirePrefixListSchema,
+	/** The most the role may move, in bits per second. */
+	rate: RateSchema,
+});
 
 /** TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes. */
 export const WireAccessSchema = z.union([WirePrefixListSchema, CappedWireSchema]);

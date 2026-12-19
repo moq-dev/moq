@@ -111,7 +111,7 @@ test("a second group is reported while the first is still open", async () => {
 	expect(second.demand().wanted.peek()).toBe(false);
 
 	// Sticky: a later read must not report the rest of the first group as a whole log.
-	first.writeFrame({ payload: encode({ n: 2 }), timestamp: Time.Timestamp.fromMillis(3) });
+	first.writeFrame({ payload: encode({ n: 2 }), timestamp: Time.Timestamp.fromMillis(1) });
 	await expect(consumer.next()).rejects.toBeInstanceOf(Rolled);
 });
 

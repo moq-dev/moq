@@ -462,7 +462,8 @@ async fn cancelling_an_update_fill_does_not_park_the_live_tail() {
 		vec![
 			tail_stream(KEY, 0, &[b"initial"]),
 			tail_stream(KEY + 1, 1, &[b"tail"]),
-			tail_stream(KEY + 2, 0, &[b"next"]),
+			// Past the tail's object 1, which sits at KEY + 2 on the microsecond track.
+			tail_stream(KEY + 3, 0, &[b"next"]),
 		],
 	)
 	.with_update(UPDATE);
@@ -487,7 +488,7 @@ async fn cancelling_an_update_fill_does_not_park_the_live_tail() {
 	h.subscriber.clone().recv_group(&mut next).await.unwrap();
 	let mut reader = h.track.subscribe(None);
 	let (key, frames) = read_group(&mut reader).await;
-	assert_eq!(key, KEY + 2);
+	assert_eq!(key, KEY + 3);
 	assert_eq!(frames[0].1, b"next");
 	assert!(h.session.log.closes().is_empty());
 }
@@ -625,7 +626,7 @@ async fn relay_passthrough_via(
 	let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let track = broadcast
 		.broadcast()
-		.create_track(
+		.received_track(
 			"video",
 			accepted_info(
 				&ietf::Properties {
@@ -887,6 +888,101 @@ fn object_stream(version: Version, first: bool, objects: &[(u64, &[u8], Option<u
 		}
 	}
 	bytes
+}
+
+/// A standalone tail can end cleanly, but its GROUP_FIN cannot supply the missing head.
+#[kio::test]
+async fn group_fin_closes_a_standalone_tail_without_claiming_a_whole_group() {
+	let mut props = Vec::new();
+	let mut writer = Encoder::new(&mut props, VERSION.into());
+	writer.varint(0x40b74).unwrap();
+	writer.varint(0).unwrap();
+	let script = object_stream(VERSION, false, &[(3, &[], None), (40, &props, Some(0))]);
+	let h = Harness::new(Fill::Done, vec![script]);
+	let mut consumer = h.track.subscribe(None);
+	let mut stream = h.stream().await;
+	h.subscriber.clone().recv_group(&mut stream).await.unwrap();
+	let mut group = consumer.recv_group().await.unwrap().unwrap();
+	assert_eq!(group.read_frame().await.unwrap().unwrap().timestamp, key_time(KEY + 3));
+	assert!(group.read_frame().await.unwrap().is_none());
+	assert_eq!(group.end(), None);
+}
+
+#[kio::test]
+async fn a_marker_only_group_ends_the_track_after_its_key() {
+	let mut props = Vec::new();
+	let mut writer = Encoder::new(&mut props, VERSION.into());
+	writer.varint(0x40b74).unwrap();
+	writer.varint(0).unwrap();
+	for first in [false, true] {
+		let script = object_stream(VERSION, first, &[(40, &props, Some(0)), (41, &[], Some(END_OF_TRACK))]);
+		let h = Harness::new(Fill::Done, vec![script]);
+		let mut stream = h.stream().await;
+		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
+		assert_eq!(h.track.finished(), Some(track::Position::group(KEY + 1)));
+	}
+}
+
+/// A stock server caches the last normal object opaquely. Replay that same block on a
+/// subgroup and in FETCH, both directly and through a relay using lite object records.
+#[kio::test]
+async fn group_fin_survives_opaque_replay_and_cached_fetch() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let mut props = Vec::new();
+		let mut writer = Encoder::new(&mut props, version.into());
+		writer.varint(0x40b74).unwrap();
+		writer.varint(0).unwrap();
+		writer.varint(2).unwrap(); // An unrelated property must also survive.
+		writer.varint(42).unwrap();
+		let script = object_stream(
+			version,
+			true,
+			&[(0, &[], None), (1, &[], Some(0)), (40, &props, Some(0))],
+		);
+		for hop in [false, true] {
+			for fetch in [None, Some((0, 41)), Some((0, 2)), Some((40, 41))] {
+				let (bytes, log) =
+					relay_passthrough_via(script.clone(), version, version, fetch, Some(Timescale::MILLI), hop).await;
+				assert!(log.resets().is_empty(), "{version} {hop} {fetch:?}");
+				let mut r = Decoder::new(&bytes, version.into());
+				if let Some((start, end)) = fetch {
+					assert_eq!(r.varint().unwrap(), ietf::FetchOk::id(version));
+					let ok = ietf::FetchOk::decode(&mut r, version).unwrap();
+					if version == Version::Draft23 {
+						assert_eq!(ok.largest.map(|at| at.object), (end > 40).then_some(40));
+					}
+					assert_eq!(r.varint().unwrap(), ietf::FetchHeader::TYPE);
+					ietf::FetchHeader::decode(&mut r, version).unwrap();
+					for id in [0, 1, 40].into_iter().filter(|id| (start..end).contains(id)) {
+						let ietf::FetchObject::Object { properties, .. } =
+							ietf::FetchObject::decode(&mut r, version).unwrap()
+						else {
+							panic!("missing object {id}")
+						};
+						assert_eq!(properties.as_ref(), (id == 40).then_some(&props));
+						assert_eq!(r.bytes().unwrap(), if id == 0 { &[99][..] } else { &[] });
+					}
+					if version == Version::Draft23 && end > 40 {
+						assert!(matches!(
+							ietf::FetchObject::decode(&mut r, version).unwrap(),
+							ietf::FetchObject::EndOfGroup { .. }
+						));
+					}
+				} else {
+					ietf::GroupHeader::decode(&mut r, version).unwrap();
+					assert_eq!(r.varint().unwrap(), 0);
+					assert!(r.bytes().unwrap().is_empty());
+					assert_eq!(r.bytes().unwrap(), &[99]);
+					for (delta, block) in [(0, &[][..]), (38, &props[..])] {
+						assert_eq!(r.varint().unwrap(), delta);
+						assert_eq!(r.bytes().unwrap(), block);
+						assert_eq!((r.varint().unwrap(), r.varint().unwrap()), (0, 0));
+					}
+				}
+				assert!(r.is_empty());
+			}
+		}
+	}
 }
 
 #[kio::test]
@@ -1636,11 +1732,22 @@ async fn an_empty_tail_finishes_the_filled_group() {
 /// on the fill, rather than cached as a whole group starting at its first object.
 #[kio::test]
 async fn a_headless_tail_after_the_fill_settles_is_dropped() {
+	headless_tail_after_fill(tail_stream(KEY, 2, &[b"tail-2"])).await;
+}
+
+#[kio::test]
+async fn an_empty_headless_tail_after_the_fill_settles_is_dropped() {
+	for first in [false, true] {
+		headless_tail_after_fill(subgroup_stream(KEY, first, 2, &[])).await;
+	}
+}
+
+async fn headless_tail_after_fill(tail: Vec<u8>) {
 	let h = Harness::new(
 		Fill::Serving(Some(Timescale::MICRO)),
 		vec![
 			fill_stream_for::<&[u8]>(REQUEST, &[]),
-			tail_stream(KEY, 2, &[b"tail-2"]),
+			tail,
 			tail_stream(KEY + 1, 0, &[b"next-0"]),
 		],
 	)
@@ -1664,11 +1771,22 @@ async fn a_headless_tail_after_the_fill_settles_is_dropped() {
 /// ends without the head.
 #[kio::test]
 async fn a_headless_tail_before_the_fill_settles_is_dropped() {
+	headless_tail_before_fill(tail_stream(KEY, 2, &[b"tail-2"])).await;
+}
+
+#[kio::test]
+async fn an_empty_headless_tail_before_the_fill_settles_is_dropped() {
+	for first in [false, true] {
+		headless_tail_before_fill(subgroup_stream(KEY, first, 2, &[])).await;
+	}
+}
+
+async fn headless_tail_before_fill(tail: Vec<u8>) {
 	let h = Harness::new(
 		Fill::Serving(Some(Timescale::MICRO)),
 		vec![
 			fill_stream_for::<&[u8]>(REQUEST, &[]),
-			tail_stream(KEY, 2, &[b"tail-2"]),
+			tail,
 			tail_stream(KEY + 1, 0, &[b"next-0"]),
 		],
 	)
@@ -2976,6 +3094,46 @@ async fn an_end_of_track_on_a_fetch_stream_ends_the_track() {
 			track.then_some(KEY + 1),
 			"End of Track: {track}"
 		);
+	}
+}
+
+#[kio::test]
+async fn a_cached_fetch_still_observes_group_fin() {
+	let version = Version::Draft23;
+	for size in [0u64, 1] {
+		let fin = crate::ietf::object::group_fin(KEY, None, KEY + 40, version, None).unwrap();
+		let mut objects = Vec::new();
+		let mut encoder = Encoder::new(&mut objects, version.into());
+		ietf::FetchObject::Object {
+			subgroup: ietf::FetchSubgroup::Zero,
+			group: Some(KEY),
+			object: Some(fin.id),
+			priority: Some(0),
+			properties: Some(fin.properties.block.unwrap().bytes.to_vec()),
+		}
+		.encode(&mut encoder, version)
+		.unwrap();
+		encoder.varint(size).unwrap();
+		objects.resize(objects.len() + size as usize, 0);
+		let mut run = GroupFetchRun::new(version, objects).await;
+		run.track = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::timed().with_timescale(Timescale::MILLI).with_max_age(None),
+		);
+		let (slot, fetch) = run.slot(Some(Timescale::MILLI), Some(41)).await;
+		let fill = {
+			let Ok(mut state) = slot.write() else { unreachable!() };
+			let GroupFetch::Ready(range) = &mut *state else {
+				unreachable!()
+			};
+			range.require_group_end = true;
+			range.fill.clone()
+		};
+		fill.accept(KEY, None).unwrap().unwrap().finish_at(KEY + 40).unwrap();
+		assert_eq!(fetch.await.unwrap().end(), Some(KEY + 40));
+		let result = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
+		assert_eq!(result.is_ok(), size == 0, "{result:?}");
 	}
 }
 

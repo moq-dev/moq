@@ -17,7 +17,7 @@ capture or playback is enabled.
 | --- | --- |
 | `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows; with `pipewire`, system and application audio on Linux too |
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On macOS and iOS, AudioToolbox adds AAC-LC in mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
-| `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
+| `decode` | Opus (up to 7.1), PCM, AAC-LC (mono or stereo), and AC-3 and E-AC-3 (up to 5.1) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
 | `filter` | Per-source chains of noise suppression (WebRTC's, then RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
@@ -47,7 +47,12 @@ down while another chain's output (the microphone's) is active. Each plugin
 runs in its own `moq-audio-plugin-host` process (the `plugin-host` feature), and
 the capture never waits on it: a block the plugin answers late passes through
 unfiltered, and a plugin that crashes, hangs, or keeps missing is bypassed and
-reported as failed. Noise suppression and the limiter delay the source by 20 ms
+reported as failed. `Chain::editor` opens a plugin's own editor window in that
+host process, so a crashing editor costs only its plugin, and `Chain::state`
+asks that host for the plugin's settings, every edit included, as an opaque
+blob to keep in a scene file; a `filter::Plugin` whose `initial_state` carries
+the blob starts with it. Editors use Cocoa on macOS,
+Win32 on Windows, and X11 on Linux. Noise suppression and the limiter delay the source by 20 ms
 and 5 ms, and a plugin by at least 20 ms plus the delay it reports for its own
 processing; the capture timestamps account for it.
 
@@ -64,8 +69,8 @@ A tap reads one source's own samples, stamped on the same clock, as they
 enter the bus before its sync delay, pan, gain, and mute, so a caller can time an
 event in that source (a clap, for a sync calibration) against the clock.
 
-A capture encodes for the whole publish unless `encode::Capture::on_demand` is set. Then,
-without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
+A capture encodes on demand by default (`encode::Capture::on_demand`; set it `false` to
+encode for the whole publish): without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
 up to the track's `max_age`, then encodes the part of that history within the
 subscribers want, from a live join's lag (its playout delay plus the codec's warmup)
 bounded by its max delay, before continuing live when someone subscribes. A join with
@@ -146,10 +151,13 @@ cargo install moq-audio --version "=$MOQ_AUDIO_VERSION" --features plugin-host -
 
 Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()?)`
 with an argument such as `--plugin-host` at the app itself, and have its `main`
-call `filter::plugin::serve()` first thing when it sees that argument.
+call `filter::plugin::serve()` first thing when it sees that argument, on the
+main thread, which a plugin's editor window needs.
 
 `pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 
 API: [docs.rs/moq-audio](https://docs.rs/moq-audio). Pair with
-[`moq-video`](/lib/rs/moq-video). The playout target `moq play` and
-`<moq-watch>` share is [audio jitter](/concept/audio-jitter).
+[`moq-video`](/lib/rs/moq-video). `moq play` and `<moq-watch>` use the same
+[audio jitter](/concept/audio-jitter) target. The browser also reuses a sibling track’s estimate on the same path
+and slows video during small delay rises. Native `moq_mux::sync` and
+`moq_audio::playout` do not yet apply those two rules.

@@ -6,9 +6,8 @@ description: Carry a transport stream through MoQ, demultiplexed or whole, and w
 # MPEG-TS
 
 `moq import ts` reads a transport stream on stdin and `moq export ts` writes one
-to stdout. [SRT](/bin/srt) carries the semantic import and export over the
-network; it has no passthrough mode.
-There are two modes, and they make different promises.
+to stdout. [SRT](/bin/srt) carries either mode over the network. Use
+`import srt --passthrough` and `export srt --passthrough` for a whole multiplex.
 
 ```bash
 # Semantic (default): demultiplex into tracks, rebuild a TS on the way out
@@ -26,7 +25,7 @@ moq ... --broadcast event.hang export ts --passthrough > out.ts
 | --- | --- | --- |
 | On the wire | One track per elementary stream, plus the PSI and SI the import keeps, in the [`mpegts`](/draft/moq-mpegts) catalog section | One [passthrough](/concept/hang#transport-streams) track of raw 188-byte packets, listed in either catalog format |
 | Output | A rebuilt TS: same media, programs, descriptors and kept SI; new packetization, PCR and table cadence | The source's packets, byte for byte, from the first group on |
-| Browsers and `moq play` | Watch the video and AAC or Opus audio; MP2, AC-3 and E-AC-3 play only where the player has a decoder for them: `moq play` decodes AC-3 and E-AC-3 on macOS, and none of them elsewhere | Have nothing to decode |
+| Browsers and `moq play` | Watch the video and AAC or Opus audio; MP2, AC-3 and E-AC-3 play only where the player has a decoder for them: `moq play` decodes AC-3 and E-AC-3 on every host, and MP2 nowhere | Have nothing to decode |
 | A relay | Drops and prioritizes per track | Caches and drops whole runs of packets |
 | Scrambled services, CA, unlisted PIDs | Refused and counted | Carried |
 | Multi-program | One program per broadcast (`--program`) | The whole MPTS in one broadcast |
@@ -115,19 +114,21 @@ wrap (every 26.5 hours), so a jump of more than half a wrap reads as a rewind.
 
 ### Export
 
-The export rebuilds PES headers, packets, the PCR (on the first video PID, else
-audio, else a PCR-only PID), and PAT/PMT, every 100 ms while media flows and at
+[`export ts --track`](/bin/cli#export) subscribes only to the selected elementary
+streams and program SI. The PCR rides the first video rendition's PID, else
+an audio rendition's PID, else a PCR-only PID for whole PES packets or sections.
+The export rebuilds PES headers and packets and sends PAT/PMT every 100 ms while media flows and at
 each keyframe, with each SI table at half its DVB maximum, so the gaps an analyser
 measures stay inside TR 101 290's limits. Padded, a copy adds no packets while
 the same tables are still in the receiver's 1,536-byte system buffer, so frequent
 keyframes cost nothing extra; a PMT spanning several packets repeats too, as fast
-as that buffer takes it. It pads to the source's constant mux rate when the
+as that buffer takes it. Without `--track` it pads to the source's constant mux rate when the
 catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
 needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
-each PCR within 500 ns of its byte position. Variable-rate sources export
+each PCR within 500 ns of its byte position. Variable-rate and selective exports run
 unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 
 Each media frame is placed as early as the receiver's buffers admit, up to
@@ -154,12 +155,14 @@ nothing else past the adaptation field, so a scrambled multiplex groups and
 paces like its clear twin. It takes the whole stream, SPTS or MPTS: it never
 extracts a program, so it refuses `--program`. To carry programs separately,
 import each as its own SPTS into its own broadcast. 192- and 204-byte packets
-are refused rather than reframed. On import, `--pcr-pid` selects an alternate
+are refused rather than reframed. On stdin import, `--pcr-pid` selects an alternate
 clock PID and advertises it to exporters as the catalog's `pcrPid`. Without
 one, an exporter reads the clock PID from the first program's PAT and PMT in
 the groups it receives. A short capture whose delivered groups never repeat
 them needs `--pcr-pid`: an exporter with neither fails, naming the override,
 once the track ends or a group's worth of packets passes without them.
+SRT import uses the first program's PCR PID. SRT export uses the negotiated
+[latency](/bin/srt#timing-and-reconnects) for the delay.
 
 Each object is a run of whole 188-byte packets that ends at the next PCR on the clock PID or at
 the next group start, stamped with the PCR time of its first byte. A group
@@ -247,7 +250,7 @@ An importer joining a live feed waits for what it needs before publishing.
 - **Semantic:** the import waits for the PAT, PMT, and a PCR, and publishes the
   catalog with the first media. A constant mux rate follows as a catalog update
   once two seconds of PCR have measured it; a variable-rate source never records
-  one. An export without `--mux-rate` waits up to those two seconds for the rate
+  one. An export without `--track` or `--mux-rate` waits up to those two seconds for the rate
   before it starts, so a variable-rate source costs it one wait. A subscriber
   joins at a keyframe, and the export puts a PAT and PMT ahead of it. From
   there a late exporter writes the same packets as a running one, but for

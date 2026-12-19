@@ -42,9 +42,11 @@ session determines its redirect policy; unused pinned fallbacks do not restrict 
 To refresh DNS, resolve and apply your address policy again before creating a new
 connection. Address filtering belongs to the caller.
 
-Transport cryptography runs on rustls' process-default crypto provider, installing rind's when
-none is, so install yours before building any config. See `moq_tokio::crypto` for what stays on
-rind. A QUIC dial must run on its endpoint's provider handle. On rind, TLS setup checks support
+Set `listen.tls.provider` and `connect.tls.provider` in Rust to choose a rustls crypto provider
+per listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
+A client sharing a listener's socket inherits its provider. An explicit provider must be the
+same handle. Other unset fields use the process default, installing rind if needed. See `moq_tokio::crypto` for
+what stays on rind. On rind, TLS setup checks support
 before using crypto:
 x86\_64 needs no optional CPU extensions, aarch64 needs NEON, and armv7 is supported.
 Raspberry Pi 4, CM4, and Zero 2 W use rind's paths without aarch64 crypto extensions.

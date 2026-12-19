@@ -1,4 +1,4 @@
-use super::{AudioConfig, BinaryConfig, JsonConfig, TextConfig, VideoConfig};
+use super::{AudioConfig, BinaryConfig, JsonConfig, TextConfig, ThumbnailConfig, VideoConfig};
 
 /// Where a catalog entry's track lives: the broadcast that publishes it and its name there.
 ///
@@ -27,7 +27,14 @@ macro_rules! reference {
 	)*};
 }
 
-reference!(VideoConfig, AudioConfig, TextConfig, JsonConfig, BinaryConfig);
+reference!(
+	VideoConfig,
+	AudioConfig,
+	TextConfig,
+	ThumbnailConfig,
+	JsonConfig,
+	BinaryConfig
+);
 
 /// moq-hang-04 for a `track` other than the ID: a reader that ignores it subscribes to the ID, a
 /// different track.

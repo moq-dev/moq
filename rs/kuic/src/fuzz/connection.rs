@@ -1036,11 +1036,16 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 			return;
 		}
 		// Nothing was left before the reset, so the read freed the stream.
-		Poll::Ready(Err(recv::Error::Reset(_))) if read.want == 1 => {
+		Poll::Ready(Err(recv::Error::Reset(_))) => {
 			assert_eq!(conn.recv_stream(id).received_reset(), Err(recv::Error::Closed));
 			return;
 		}
 		// A smaller lease can still read the reliable prefix after a reset.
+		Poll::Ready(Err(recv::Error::Truncated(_))) => {
+			assert!(read.want > 1, "a lease of one byte has none left before the reset");
+			assert!(matches!(conn.recv_stream(id).received_reset(), Ok(Some(_))));
+			return;
+		}
 		_ => return,
 	};
 	let offset = peer.read.entry(id).or_default();

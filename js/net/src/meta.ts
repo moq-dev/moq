@@ -116,9 +116,27 @@ export class Subscriber {
 /** What {@link Ordered.nextItem} returns next, as `Track.Item` does. Mirrors the Rust `meta::Item`. */
 export type Item =
 	/** A group, with a higher key than any group or gap returned before. */
-	| { kind: "group"; group: Group }
+	| {
+			/** A group to read. */
+			kind: "group";
+			/** The group, with a higher key than any group or gap returned before. */
+			group: Group;
+	  }
 	/** Groups `[start, end)` this reader gave up on; see `Track.Item`. */
-	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+	| {
+			/** Groups this reader gave up on. */
+			kind: "gap";
+			/** The first skipped group key. */
+			start: bigint;
+			/** The group key after the last skipped one. */
+			end: bigint;
+			/** What a read of the skipped groups would have ended with. */
+			error: Error;
+			/** When the latest skipped group landed here; undefined when none did or the cache evicted it. */
+			landed?: Instant;
+			/** Always absent, so `item?.group` reads a group or nothing. */
+			group?: never;
+	  };
 
 /**
  * A metadata subscription read in key order: a `Track.Ordered` whose groups hold headers alone.
@@ -134,6 +152,22 @@ export class Ordered {
 
 	static {
 		makeOrdered = (inner) => new Ordered(inner);
+	}
+
+	/** The next group in key order, passing over gaps as `Track.Ordered.nextGroup` does. */
+	async nextGroup(): Promise<Group | undefined> {
+		const group = await this.#inner.nextGroup();
+		return group && makeGroup(group);
+	}
+
+	/** Whether the publisher declared the entire range [start, end) skipped. */
+	isSkipped(start: bigint, end: bigint): boolean {
+		return this.#inner.isSkipped(start, end);
+	}
+
+	/** The next declared skip, independent of group and gap reads. */
+	nextSkip(): Promise<track.Skip | undefined> {
+		return this.#inner.nextSkip();
 	}
 
 	/** The next group in key order, or a gap this reader gave up on, as `Track.Ordered.nextItem` does. */
@@ -180,6 +214,12 @@ export class Group {
 	/** The group's declared end in its track's timescale, or undefined until it finishes with one. */
 	get end(): bigint | undefined {
 		return this.#inner.end;
+	}
+
+	/** This reader's next frame index once the group ends, without consuming any headers. */
+	async finished(): Promise<number> {
+		await hooks.finishGroupRead(this.#inner);
+		return this.#index;
 	}
 
 	/**

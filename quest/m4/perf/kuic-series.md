@@ -13,7 +13,7 @@ same host.
 This is the hardware-benchmark half of measuring kuic, paired with pre-release
 hardware comparisons ([Performance audit](/quest/0.22.x/audit-perf.md) and
 `RELEASE.md`). Per-PR instruction counts stay in
-[its own epic](/quest/m3/kuic-perf/README.md).
+[its own epic](/quest/0.22.0/kuic-perf/README.md).
 
 ## Plan
 
@@ -32,7 +32,7 @@ Decided 2026-12-08 (maintainer, triggered by
 quest, once its dedicated runner is active) and before releases
 ([Performance audit](/quest/0.22.x/audit-perf.md) and `RELEASE.md`) instead
 (superseding the 2026-11-30 PR-time hardware rule in
-[kuic-perf](/quest/m3/kuic-perf/README.md)). Until the dedicated nightly runner
+[kuic-perf](/quest/0.22.0/kuic-perf/README.md)). Until the dedicated nightly runner
 exists, pre-release runs on the quiet measurement host provide kuic's hardware
 coverage. This quest stays in `m4` (blocked on the host wait below) and blocks
 nothing.
@@ -47,16 +47,17 @@ What exists, to build on and not beside:
   night's commit and keeps what it prints. It adds no second way to
   measure.
 - **Instructions, per landing and per batch.**
-  [kuic's landing count](/quest/m3/kuic-perf/landing.md) counts each
+  [kuic's landing count](/quest/0.22.0/kuic-perf/landing.md) counts each
   landing that can move kuic against its parent, and
-  [the batch count](/quest/m3/landing-counts/batch-count.md) counts every
+  [the batch count](/quest/0.22.0/landing-counts/batch-count.md) counts every
   other crate's range, and kuic for landings the landing count missed, and
   bisects it.
-  [Repeatable counts](/quest/0.22.0/repeatable-instruction-counts.md) owns
-  their determinism. Nothing here redoes those.
+  Their counts repeat at any load, `--jobs`, or checkout path. Nothing here
+  redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench
   on hosted runners and confirms a regression past 10%: right for a
-  shared VM, ten times too coarse for kuic's 1%.
+  shared VM, far too coarse for the fractions of a percent kuic's
+  exact counts resolve.
 - **A relay, by hand.** `just bench-relay BASE` and `just bench-profile
   instructions`. [Loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   makes the latter refuse a figure another process disturbed; use its
@@ -112,7 +113,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kuic's cost is measured before a change merges](/quest/m3/kuic-perf/README.md) - the per-PR instruction-count rule and epic
+- [kuic's cost is measured before a change merges](/quest/0.22.0/kuic-perf/README.md) - the per-PR instruction-count rule and epic
 - [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run
-- [Every counted bench repeats its instruction count](/quest/0.22.0/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside

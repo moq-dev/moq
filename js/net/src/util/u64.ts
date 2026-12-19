@@ -6,9 +6,12 @@ export const POW32 = 0x1_0000_0000;
 // An upper half at or above this is past `Number.MAX_SAFE_INTEGER`.
 const SAFE_HI = 2 ** 21;
 
+/** A wire integer outside the exact range of a JS number. @internal */
+export class UnsafeInteger extends RangeError {}
+
 /** Join two halves into a `number`, throwing if it is above `Number.MAX_SAFE_INTEGER` rather than rounding. */
 export function toNumber(hi: number, lo: number): number {
-	if (hi >= SAFE_HI) throw new RangeError(`value larger than 53-bits: ${toBigInt(hi, lo)}`);
+	if (hi >= SAFE_HI) throw new UnsafeInteger(`value larger than 53-bits: ${toBigInt(hi, lo)}`);
 	return hi * POW32 + lo;
 }
 

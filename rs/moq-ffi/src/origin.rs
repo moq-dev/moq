@@ -395,7 +395,8 @@ impl MoqOriginConsumer {
 		}))
 	}
 
-	/// Request the broadcast at `path`, resolving one publisher identity as soon as it can be served.
+	/// Request the broadcast at `path`, resolving one publisher identity.
+	/// Unless pinned, the request waits for covering sessions' initial announcements.
 	///
 	/// Resolves through the best announced route covering the path: an announced broadcast
 	/// on this origin, a route a session announced (served on demand by that session), or a
@@ -810,7 +811,7 @@ mod supervision_tests {
 		let broadcast = origin.route("retained".into(), hidden()).unwrap().broadcast();
 		// A dynamic handle outlives the consumed producer, so only an explicit close ends it.
 		let _dynamic = broadcast.requests().unwrap();
-		let consumer = broadcast.state.lock().unwrap().as_ref().unwrap().broadcast.consume();
+		let consumer = broadcast.consume_inner().unwrap();
 		let catalog = crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
 		*trigger
 			.write()

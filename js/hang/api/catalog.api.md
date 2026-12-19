@@ -5,7 +5,11 @@ import { $ZodTypeInternals } from "zod/v4/core";
 import { $brand } from "zod/mini";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
-import { Net } from "@moq/hang";
+import { Broadcast } from "@moq/net";
+import { Duration } from "@moq/clock";
+import { Path } from "@moq/net";
+import { Timed } from "@moq/net";
+import { Wall } from "@moq/clock";
 import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBase64 } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
@@ -470,6 +474,15 @@ export const RootSchema: ZodMiniObject<{
 			track?: string | undefined;
 		}>, Record<string, unknown>>>;
 	}, $strip>>;
+	thumbnail: ZodMiniOptional<ZodMiniObject<{
+		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+			broadcast?: RelativeBroadcast | undefined;
+			height: U53;
+			mime: string;
+			track?: string | undefined;
+			width: U53;
+		}>, Record<string, unknown>>>;
+	}, $strip>>;
 	version: ZodMiniOptional<ZodMiniNumber<number>>;
 	video: ZodMiniOptional<ZodMiniObject<{
 		display: ZodMiniOptional<ZodMiniObject<{
@@ -568,6 +581,7 @@ export interface Skipped {
 	include: Record<string, number>;
 	json: Record<string, number>;
 	text: Record<string, number>;
+	thumbnail?: Record<string, number>;
 	version: number;
 	video: Record<string, number>;
 }
@@ -654,6 +668,37 @@ export const TextSchema: ZodMiniObject<{
 		lang?: string | undefined;
 		role: string;
 		track?: string | undefined;
+	}>, Record<string, unknown>>>;
+}, $strip>;
+
+export const Thumbnail: {
+	select: (renditions: Record<string, ThumbnailConfig> | undefined, box: ThumbnailBox | undefined, supported: (mime: string) => boolean) => [string, ThumbnailConfig] | undefined;
+};
+
+export type Thumbnail = infer<typeof ThumbnailSchema>;
+
+export type ThumbnailBox = {
+	height?: number;
+	width?: number;
+};
+
+export type ThumbnailConfig = infer<typeof ThumbnailConfigSchema>;
+
+export const ThumbnailConfigSchema: ZodMiniObject<{
+	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
+	height: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+	mime: ZodMiniString<string>;
+	track: ZodMiniOptional<ZodMiniString<string>>;
+	width: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+}, $strip>;
+
+export const ThumbnailSchema: ZodMiniObject<{
+	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+		broadcast?: RelativeBroadcast | undefined;
+		height: U53;
+		mime: string;
+		track?: string | undefined;
+		width: U53;
 	}>, Record<string, unknown>>>;
 }, $strip>;
 
@@ -1002,12 +1047,12 @@ export const VideoSchema: ZodMiniObject<{
 }, $strip>;
 
 export type WatchConfig = {
-	delay?: Net.Clock.Duration;
+	delay?: Duration;
 };
 
 export function checkRenditions(root: Root): Root;
 
-export function checkResolvable(root: Root, base: Net.Path.Valid): Root;
+export function checkResolvable(root: Root, base: Path.Valid): Root;
 
 export function containerSupported(container: Container): boolean;
 
@@ -1027,7 +1072,7 @@ export function u53(value: number): U53;
 
 export function u8(value: number): U8;
 
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Net.Clock.Wall;
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Wall;
 
-export function watch(broadcast: Net.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Net.Timed<Root>>;
+export function watch(broadcast: Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Timed<Root>>;
 ```

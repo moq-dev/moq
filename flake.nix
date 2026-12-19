@@ -37,8 +37,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -62,6 +60,7 @@
       flake-utils,
       rust-overlay,
       quest,
+      swole,
       ...
     }:
     let
@@ -87,13 +86,9 @@
           overlays = [ (import rust-overlay) ];
         };
 
-        # Pinned build toolchain (not latest stable) so `nix develop` and CI
-        # compile against a fixed rustc and the relay's MSRV can't creep up
-        # unnoticed. The floor is 1.98, not the 1.95 relay MSRV: earlier rustc
-        # strips Mach-O debuginfo with an llvm-objcopy that leaves the LINKEDIT
-        # string pool 4-byte aligned, which macOS 27's dyld refuses to load, so
-        # release-profile proc macros and cdylibs are a coin flip there. The
-        # crates still declare their own lower floors (Cargo.toml rust-version).
+        # Keep the dev shell and CI on the rust-toolchain.toml pin. The
+        # workspace MSRV is 1.96, but macOS release builds need at least 1.98
+        # for dyld to load stripped proc macros and cdylibs reliably.
         rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
         rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
@@ -185,6 +180,7 @@
             cargo-semver-checks
             cargo-deny
             cargo-bloat
+            cargo-fuzz
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             # The generated per-crate Nix plan is formatted before release.
@@ -326,7 +322,7 @@
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # check skips: the formatter is not provisioned on aarch64-linux,
           # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
           # would compile the whole Swift toolchain for one formatter; macOS uses
           # Xcode's instead (sh/swift/format.sh).
@@ -470,7 +466,7 @@
             env ? { },
           }:
           pkgs.mkShell {
-            packages = baseDeps ++ [ quest-cli ] ++ packages;
+            packages = baseDeps ++ packages;
 
             # jemalloc's configure uses -O0 test builds, which conflict with
             # Nix's _FORTIFY_SOURCE hardening (requires -O).
@@ -492,10 +488,6 @@
               if [ -x "$shim" ]; then
                 export PATH="$(dirname "$shim"):$PATH"
               fi
-            ''
-            + ''
-              # Skills invoke quest directly, so keep it ahead of host installs.
-              export PATH="${quest-cli}/bin:$PATH"
             ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
@@ -526,12 +518,8 @@
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
-                  # different instructions (quest/0.22.0/repeatable-instruction-counts.md).
+                  # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
-
-                  # Local launchers need the exact build without evaluating the flake again.
-                  # QUEST_* belongs to quest itself.
-                  DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -566,6 +554,78 @@
               ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
               vars;
           };
+
+        # Two opt-in Android shells (legacyPackages.android and android-test),
+        # x86_64 Linux only: Google ships the NDK's host toolchain for no other
+        # Linux host. They share one SDK composition from their own nixpkgs
+        # instance, which accepts the Android SDK license and the SDK's unfree
+        # terms, so no other output evaluates with them.
+        androidShells = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            androidPkgs = import nixpkgs {
+              inherit system;
+              config = {
+                android_sdk.accept_license = true;
+                # Only the SDK evaluates here, and its packages and their
+                # source archives are all unfree.
+                allowUnfree = true;
+              };
+            };
+            # The NDK android.yml's ubuntu-24.04 runner exported as
+            # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+            ndkVersion = "27.3.13750724";
+            # A read-only SDK, so Gradle can't fetch what AGP asks for: the
+            # platform kt/'s compileSdk names, AGP's default build tools, and
+            # android.yml's API 34 x86_64 emulator image. `.#android` takes only
+            # its NDK, a derivation of its own.
+            sdk = androidPkgs.androidenv.composeAndroidPackages {
+              includeNDK = true;
+              inherit ndkVersion;
+              platformVersions = [
+                "34"
+                "35"
+              ];
+              buildToolsVersions = [ "36.0.0" ];
+              includeEmulator = true;
+              includeSystemImages = true;
+              systemImageTypes = [ "default" ];
+              abiVersions = [ "x86_64" ];
+            };
+            home = "${sdk.androidsdk}/libexec/android-sdk";
+            rust = [
+              (rust-stable.override {
+                extensions = [ "clippy" ];
+                # x86_64 for emulators.
+                targets = [
+                  "aarch64-linux-android"
+                  "x86_64-linux-android"
+                ];
+              })
+              pkgs.cargo-ndk
+            ];
+          in
+          {
+            android = mkDevShell {
+              rust = true;
+              packages = rust ++ [ pkgs.android-tools ];
+              env.ANDROID_NDK_HOME = "${sdk.ndk-bundle}/libexec/android-sdk/ndk/${ndkVersion}";
+            };
+            android-test = mkDevShell {
+              rust = true;
+              packages = rust ++ [
+                sdk.androidsdk
+                pkgs.jdk17
+                # AGP 9 needs Gradle 9; the default shell's Gradle 8 can't
+                # configure the Android target (quest/m4/kt-gradle-9.md).
+                pkgs.gradle_9
+              ];
+              env = {
+                ANDROID_HOME = home;
+                ANDROID_NDK_HOME = "${home}/ndk/${ndkVersion}";
+              };
+            };
+          }
+        );
       in
       {
         packages = (rec {
@@ -626,53 +686,27 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
+          # Run the pinned benchmark tool through this flake so Nix uses
+          # our substituters. --inputs-from alone only resolves the pin.
+          swole = swole.packages.${system}.default;
+
           # `nix develop .#android -c just rs android` cross-compiles and lints the
-          # Android backends locally, as android.yml does on its runner's NDK. Its
-          # own nixpkgs instance accepts the Android SDK license and the NDK's
-          # unfree terms, so no other output evaluates with them. Here rather than
-          # in devShells so cache-warm never publishes the NDK to nix.moq.dev and
-          # `nix flake check` never evaluates it. x86_64 Linux only: Google ships
-          # the NDK's host toolchain for no other Linux host.
-          android = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-            let
-              androidPkgs = import nixpkgs {
-                inherit system;
-                config = {
-                  android_sdk.accept_license = true;
-                  # androidenv evaluates platform-tools alongside the NDK.
-                  allowUnfreePredicate =
-                    pkg:
-                    builtins.elem (pkgs.lib.getName pkg) [
-                      "android-sdk-ndk"
-                      "android-sdk-platform-tools"
-                      "ndk"
-                      "platform-tools"
-                    ];
-                };
-              };
-              # The NDK android.yml's ubuntu-24.04 runner exported as
-              # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
-              ndkVersion = "27.3.13750724";
-              ndk =
-                (androidPkgs.androidenv.composeAndroidPackages {
-                  includeNDK = true;
-                  inherit ndkVersion;
-                  platformVersions = [ ];
-                  buildToolsVersions = [ ];
-                }).ndk-bundle;
-            in
-            mkDevShell {
-              rust = true;
-              packages = [
-                (rust-stable.override {
-                  extensions = [ "clippy" ];
-                  targets = [ "aarch64-linux-android" ];
-                })
-                pkgs.cargo-ndk
-              ];
-              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
-            }
-          );
+          # Android backends locally, as android.yml does on its runner's NDK,
+          # fetching only the NDK (plus `adb` for `just rs android-test` against
+          # a connected device). Here rather than in devShells so cache-warm
+          # never publishes the SDK to nix.moq.dev and `nix flake check` never
+          # evaluates it, as for android-test.
+          android = androidShells.android or { };
+
+          # `nix develop .#android-test -c just kt android-test` (or `just rs
+          # android-test`) builds and runs the device tests on a device or on
+          # the x86_64 emulator this shell carries: the full SDK, with about
+          # 1.5 GB of system images, a JDK, and Gradle 9.
+          android-test = androidShells.android-test or { };
+
+          # Only the Swift interop client needs the compiler on Linux.
+          # Avoid downloading it for every default or FFI shell.
+          interop-swift = pkgs.swift.out;
 
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
@@ -740,6 +774,32 @@
               "x86_64-pc-windows-msvc"
             ];
           };
+        };
+
+        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
+        # stale rs/Cargo.nix with this, run from the merged tree's root. It
+        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
+        # read, crate2nix included, so it runs no nested `nix build`.
+        apps.cargo-nix-land = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "cargo-nix-land";
+              runtimeInputs = with pkgs; [
+                bash
+                rust-stable
+                cargo-hakari
+                nixfmt
+                git
+                coreutils
+                diffutils
+                gnugrep
+                gnused
+              ];
+              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
+              text = "exec bash sh/rs/cargo-nix.sh --land";
+            }
+          );
         };
 
         devShells = {

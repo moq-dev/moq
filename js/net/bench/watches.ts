@@ -1,7 +1,7 @@
 /** Run with just js bench watches. Median of five fresh sessions after warmup. */
 import { chromium } from "playwright";
 import { ALPN_07 } from "../src/lite/version.ts";
-import type { Case, Measure } from "./watches-browser.ts";
+import type { Case } from "./watches-browser.ts";
 
 const build = await Bun.build({
 	entrypoints: [`${import.meta.dir}/watches-browser.ts`],
@@ -24,7 +24,10 @@ try {
 	await page.goto("https://bench.invalid/");
 	await page.addScriptTag({ content: await build.outputs[0].text() });
 	const run = (config: Case) =>
-		page.evaluate((config) => (globalThis as unknown as { measure: Measure }).measure(config), config);
+		page.evaluate((config) => {
+			if (!globalThis.measureWatches) throw new Error("the watches page has not loaded");
+			return globalThis.measureWatches(config);
+		}, config);
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send("Performance.enable", { timeDomain: "threadTicks" });
 	const cpu = async () => {
@@ -33,7 +36,7 @@ try {
 		return metric.value * 1000;
 	};
 	console.log(
-		"protocol,shape,prefixes,readers_per_prefix,spacing_ms,streams,wire_bytes,retained_bytes,first_claim_ms,first_miss_ms,first_sync_ms,p95_sync_ms,max_sync_ms,simulated_ms,cpu_ms",
+		"protocol,shape,prefixes,readers_per_prefix,spacing_millis,announce_streams,wire_bytes,retained_bytes,first_result_ms,first_sync_ms,p95_sync_ms,max_sync_ms,simulated_ms,cpu_ms",
 	);
 	for (const prefixes of [1, 64, 1024]) {
 		for (const shape of ["empty", "live", "parent"] as const) {
@@ -59,8 +62,7 @@ try {
 							result.streams,
 							result.bytes,
 							result.retained,
-							result.claims[0],
-							result.misses[0],
+							shape === "live" ? result.claims[0] : result.misses[0],
 							result.sync[0],
 							result.sync.sort((a, b) => a - b)[Math.ceil(result.sync.length * 0.95) - 1],
 							Math.max(...result.sync),

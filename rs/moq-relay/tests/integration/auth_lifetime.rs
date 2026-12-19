@@ -876,6 +876,17 @@ async fn a_moved_tier_retags_the_live_session() {
 	relay.abort();
 }
 
+/// A lost claim can first be advertised as unavailable while another route
+/// gets a chance to replace it.
+async fn wait_for_route(routes: &mut moq_net::origin::Routes, path: &str, available: bool) {
+	loop {
+		let (route, active) = next_update(routes).await.expect("the origin closed");
+		if route.prefix.as_str() == path && (active && route.route.available()) == available {
+			return;
+		}
+	}
+}
+
 /// A re-check resizes the live session in place, over TCP and WebSocket and on lite-06
 /// and lite-07: a narrower grant resets the deafened path with `Unauthorized` and takes it
 /// offline while a sibling under the same prefix keeps flowing, a wider one brings the path
@@ -955,16 +966,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			);
 		}
 		// Read past the path's announcement, so its loss is what comes next.
-		kio::clock::timeout(TIMEOUT, async {
-			loop {
-				let event = audio_routes.next().await.expect("the origin closed");
-				if event.announce.prefix.as_str() == "alice/audio" {
-					break;
-				}
-			}
-		})
-		.await
-		.expect("the path was never announced");
+		wait_for_route(&mut audio_routes, "alice/audio", true).await;
 		let send = |index: usize, sequence: u64| {
 			let group = tracks[index]
 				.1
@@ -1019,19 +1021,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		// claim unavailable for a moment, in case another route brings it back, and hands
 		// that out still: wait until it has, then move the clock past that moment (800 ms)
 		// but short of the next re-check, so the wider grant below is the one that runs.
-		use moq_net::origin::RouteKind;
-		kio::clock::timeout(TIMEOUT, async {
-			loop {
-				let event = audio_routes.next().await.expect("the origin closed");
-				let shown = event.announce.prefix.as_str() == "alice/audio";
-				let gone = matches!(event.kind, RouteKind::End | RouteKind::Offline);
-				if shown && (gone || !event.announce.route.available()) {
-					break;
-				}
-			}
-		})
-		.await
-		.expect("the deafened path stayed available");
+		wait_for_route(&mut audio_routes, "alice/audio", false).await;
 		let hold = CADENCE * 9 / 10;
 		clock.advance(hold);
 		let offline = kio::clock::timeout(TIMEOUT, following.available())
@@ -1126,6 +1116,104 @@ async fn a_refusal_closes_live_sessions() {
 
 		relay.abort();
 	}
+}
+
+#[tokio::test]
+async fn http_read_trace_context() {
+	let _clock = crate::manual();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	check_read_traces(listener, url).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_read_trace_context() {
+	let _clock = crate::manual();
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("auth.sock");
+	let listener = tokio::net::UnixListener::bind(&path).unwrap();
+	check_read_traces(listener, format!("unix://{}", path.display()).parse().unwrap()).await;
+}
+
+async fn check_read_traces(listener: impl axum::serve::Listener<Addr: std::fmt::Debug>, url: url::Url) {
+	use axum::http::HeaderMap;
+	use serde_json::Value;
+
+	// Hold both admissions open together. The raw query distinguishes two reads
+	// of the same path independently of the trace headers and arrival order.
+	let both = Arc::new(tokio::sync::Barrier::new(2));
+	let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+	let app = Router::new().route(
+		"/",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let both = both.clone();
+			let send = send.clone();
+			async move {
+				let connect = body["event"] == "connect";
+				send.send((headers, body)).unwrap();
+				if connect {
+					both.wait().await;
+				}
+				Json(Grant::new(all(), all()))
+			}
+		}),
+	);
+	let server = tokio::spawn(async move { axum::serve(listener, app).await });
+	let (port, relay) = spawn_ws_relay(build_auth(url)).await;
+	let http = reqwest::Client::new();
+	let read = |path| http.get(format!("http://127.0.0.1:{port}/{path}"));
+	let first = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+	let second = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-00";
+	let (announced, fetch) = tokio::join!(
+		read("announced/room?key=a%2Fb")
+			.header("traceparent", first)
+			.header("tracestate", "vendor=one")
+			.header("baggage", "private=value")
+			.send(),
+		read("fetch/room/video?key=b")
+			.header("traceparent", second)
+			.header("tracestate", "vendor=two")
+			.send(),
+	);
+	assert_eq!(announced.unwrap().status(), StatusCode::OK);
+	assert_eq!(fetch.unwrap().status(), StatusCode::NOT_FOUND);
+	let (missing, invalid) = tokio::join!(
+		read("announced/room?key=c").send(),
+		read("announced/room?key=d")
+			.header("traceparent", "invalid")
+			.header("tracestate", "vendor=orphan")
+			.send(),
+	);
+	assert_eq!(missing.unwrap().status(), StatusCode::OK);
+	assert_eq!(invalid.unwrap().status(), StatusCode::OK);
+
+	let mut events = std::collections::HashSet::new();
+	// One connect and one end per read, in any order across leases.
+	while events.len() < 8 {
+		let (headers, body) = seen.recv().await.unwrap();
+		assert_eq!(body["path"], "/room");
+		let query = body["query"].as_str().unwrap();
+		let (parent, state) = match query {
+			"key=a%2Fb" => (Some(first), Some("vendor=one")),
+			"key=b" => (Some(second), Some("vendor=two")),
+			"key=c" | "key=d" => (None, None),
+			_ => panic!("unexpected query {query}"),
+		};
+		let event = body["event"].as_str().unwrap();
+		assert!(matches!(event, "connect" | "end"));
+		assert!(events.insert((query.to_owned(), event.to_owned())));
+		for (name, expected) in [("traceparent", parent), ("tracestate", state), ("baggage", None)] {
+			assert_eq!(
+				headers.get(name).map(|v| v.to_str().unwrap()),
+				expected,
+				"{query} {name}"
+			);
+			assert!(body.get(name).is_none());
+		}
+	}
+	relay.abort();
+	server.abort();
 }
 
 /// The one-shot HTTP routes are sessions of their own: `/announced` is admitted
@@ -1409,6 +1497,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 /// with a client certificate, and over WebSocket where none can be presented.
 #[tokio::test]
 async fn a_certificate_admits_only_what_the_server_grants() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1437,6 +1526,19 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 			.expect("client init")
 			.with_reconnect(false)
 	};
+	// Inspect the connect request as received by an HTTP auth server.
+	let script = Script::new(grant(Duration::from_secs(3600)));
+	let (addr, relay) = spawn_quic_relay(build_auth(script.spawn().await), Some(root.clone())).await;
+	let url: url::Url = format!("moql://127.0.0.1:{}/room", addr.port()).parse().unwrap();
+	let session = mtls_client().connect(url).await.unwrap();
+	{
+		let seen = script.seen.lock().unwrap();
+		let connect = seen.iter().find(|r| r.event == Event::Connect).unwrap();
+		assert_eq!(connect.tls.as_ref().unwrap().serial.as_deref(), Some("abcd"));
+	}
+	drop(session);
+	relay.abort();
+
 	// No grant for certificates: refused, over QUIC with a certificate and over
 	// WebSocket without one.
 	let none = serve(policy(moq_auth::Permissions::default())).await;
@@ -1506,6 +1608,7 @@ async fn an_mtls_client_ingests_here() {
 /// asks nobody for a certificate, so the same peer dialing it arrives anonymous.
 #[tokio::test]
 async fn the_cluster_listener_requires_a_certificate() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1625,6 +1728,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 /// entering from, admitted by `moq auth serve` with the peer link role when requested,
 /// or `None` when it entered here.
 async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -2048,13 +2152,20 @@ async fn quic_and_webtransport_report_distinct_auth_transports() {
 	let _ = relay.await;
 }
 
-/// A token can reach a prefix outside the initial credential, and withdrawing it
-/// revokes only the streams that depended on it on both native and upgraded WS. Only
-/// lite-07 carries a token in band.
+/// Only the attachment covers b. Losing that coverage must reach the grant watch,
+/// the route and the running subscription, while a keeps flowing.
 #[tokio::test]
 async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
-	let _clock = crate::manual();
-	for scheme in ["tcp", "ws"] {
+	#[derive(Clone, Copy, Debug)]
+	enum Loss {
+		Withdraw,
+		Narrow,
+		Revoke,
+		Expire,
+	}
+	let clock = crate::manual();
+	let losses = [Loss::Withdraw, Loss::Narrow, Loss::Revoke, Loss::Expire];
+	for (scheme, loss) in ["tcp", "ws"].into_iter().flat_map(|s| losses.map(|loss| (s, loss))) {
 		let mut initial = Grant::new(all(), "a".parse::<moq_auth::Prefix>().unwrap());
 		initial.expires = Some(kio::clock::wall() + Duration::from_secs(3600));
 		let script = Script::new(initial);
@@ -2103,6 +2214,13 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		let mut a_sub = a_read.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut replacement = Grant::new(all(), "b".parse::<moq_auth::Prefix>().unwrap());
 		replacement.expires = Some(kio::clock::wall() + Duration::from_secs(3600));
+		// Only the attachment revalidates, so the decision cannot affect the
+		// initial grants on either session.
+		match loss {
+			Loss::Withdraw => {}
+			Loss::Narrow | Loss::Revoke => replacement.revalidate = Some(CADENCE),
+			Loss::Expire => replacement.expires = Some(kio::clock::wall() + CADENCE),
+		}
 		script.on_connect(Answer::Grant(replacement));
 		let token = subscriber.auth().add("replacement").unwrap();
 		kio::clock::timeout(TIMEOUT, token.answered()).await.unwrap().unwrap();
@@ -2124,6 +2242,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			)),
 			"{scheme}"
 		);
+		let mut routes = read.routes();
 		let b_read = kio::clock::timeout(TIMEOUT, read.follow("b/cam", None).unwrap().available())
 			.await
 			.expect("new prefix not announced")
@@ -2144,15 +2263,49 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 				.unwrap()
 				.is_some()
 		);
-		drop(token);
+		wait_for_route(&mut routes, "b/cam", true).await;
+		let mut union = subscriber.auth().grant();
+		assert!(union.peek().unwrap().subscribe.matches("b/cam"));
+		match loss {
+			Loss::Withdraw => drop(token),
+			Loss::Narrow => {
+				let mut narrow = grant(Duration::from_secs(3600));
+				narrow.subscribe.path = "b/other".parse::<moq_auth::Prefix>().unwrap().into();
+				let mut watch = token.grant();
+				script.on_revalidate(Answer::Grant(narrow));
+				clock.advance(CADENCE);
+				let fresh = watch.changed().await.unwrap().unwrap();
+				assert!(fresh.subscribe.matches("b/other"));
+				assert!(!fresh.subscribe.matches("b/cam"));
+			}
+			Loss::Revoke => {
+				script.on_revalidate(Answer::Refuse(moq_auth::refusal::Reason::Refused));
+				clock.advance(CADENCE);
+				assert!(matches!(
+					token.closed().await,
+					moq_net::Error::Session(moq_net::SessionError::Unauthorized)
+				));
+			}
+			Loss::Expire => {
+				clock.advance(CADENCE);
+				assert!(matches!(
+					token.closed().await,
+					moq_net::Error::Session(moq_net::SessionError::Expired)
+				));
+			}
+		}
+		let remaining = union.changed().await.unwrap().unwrap();
+		assert!(remaining.subscribe.matches("a/cam"));
+		assert!(!remaining.subscribe.matches("b/cam"), "{scheme} {loss:?}");
 		let ended = kio::clock::timeout(TIMEOUT, b_sub.recv_group())
 			.await
 			.expect("withdrawn prefix stayed authorized");
 		assert!(
 			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))),
-			"{scheme}: {:?}",
+			"{scheme} {loss:?}: {:?}",
 			ended.as_ref().err()
 		);
+		wait_for_route(&mut routes, "b/cam", false).await;
 		let group = a_track
 			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(a_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),

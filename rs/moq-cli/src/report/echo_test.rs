@@ -46,6 +46,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 		stitch: false,
 		fragment_duration: None,
 		mux_rate: None,
+		tracks: Vec::new(),
 		passthrough: false,
 		rtp: None,
 		output: None,

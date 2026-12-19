@@ -1,9 +1,73 @@
-//! The HTTP serve path and the export's lookups, for broadcasts that cross a session.
+//! The HTTP serve path and the export's lookups, through the public API.
+
+#[path = "../fixtures/avc.rs"]
+mod avc;
+
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use moq_hls::export::{Broadcaster, Route, renditions};
 
 use crate::support::*;
+
+/// The caller drives both HTTP export and publisher takeovers without a Tokio runtime.
+#[kio::test]
+async fn caller_drives_the_server() {
+	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+	kio::clock::sim::spawn(moq_net::clock::run(driver));
+	let mut publisher = Publisher::new(&origin, "live", Default::default());
+	publisher.write(0, 5, 1);
+	let server = moq_hls::Server::new(origin.consume(), Default::default());
+
+	let driving = kio::clock::sim::spawn(server.take_driver().unwrap().run());
+	assert!(server.clone().take_driver().is_none());
+	let app = server.router();
+	let media = media_uri(&app, "live").await;
+	let playlist = get(&app, &media).await;
+	assert_eq!(playlist.status(), StatusCode::OK);
+	let uri = media.replace("media.m3u8", &segment(std::str::from_utf8(playlist.body()).unwrap(), 0));
+	let first = get(&app, &uri).await;
+	assert_eq!(first.status(), StatusCode::OK);
+	assert!(!first.body().is_empty());
+
+	kio::clock::sleep(Duration::from_millis(1279)).await;
+	assert_eq!(get(&app, &media).await.status(), StatusCode::OK);
+	let warm = get(&app, &uri).await;
+	assert_eq!(warm.status(), StatusCode::OK);
+	assert_eq!(warm.body(), first.body());
+
+	// Observe eviction without renewing the lease. Demand must last a full window plus
+	// the idle grace from the warm GET, past the original deadline.
+	let used = kio::clock::now();
+	let mut demand = publisher.route.broadcast().demand();
+	assert!(demand.wanted_changed().await.unwrap());
+	assert!(!demand.wanted_changed().await.unwrap());
+	assert_eq!(
+		used.elapsed(),
+		moq_hls::export::Config::default().window + Duration::from_secs(30)
+	);
+	drop(app);
+
+	let current = server.broadcaster("live").await.expect("announced");
+	let mut events = current.renditions();
+	assert!(matches!(
+		events.next().await.unwrap(),
+		Some(renditions::Event::Added(_))
+	));
+	let mut replacement = Publisher::new(&origin, "live", Default::default());
+	while events.next().await.unwrap().is_some() {}
+
+	drop((events, current));
+
+	// A recording outlives the server. Its media still advances until the cursor drops.
+	let mut cursor = rendition(&server, "live").await.segments();
+	drop(server);
+	replacement.write(0, 5, 2);
+	let segment = cursor.next().await.unwrap().expect("recorded segment");
+	assert!(!segment.media.expect("media, not a gap").is_empty());
+	drop(cursor);
+	driving.await.unwrap();
+}
 
 /// An embedder parses the path, rewrites the broadcast into its own scope, and answers through
 /// `respond` with the query propagated to every child URL.
@@ -114,21 +178,66 @@ async fn a_publisher_dropping_its_tracks_first_serves_its_tail_until_idle() {
 	serves_its_tail_until_idle(End::TracksFirst).await;
 }
 
-/// A player trailing the live edge plays out what an ended broadcast listed, however its
-/// publisher went, until nothing requests the path for the window and its grace.
+// A payload subscription would warm both segments before the first GET.
+fn avc_frame(second: u64) -> moq_mux::container::Frame {
+	let key = second.is_multiple_of(2);
+	let nal = if key { 0x65 } else { 0x41 };
+	moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_secs(second).unwrap(),
+		vec![0, 0, 0, 2, nal, 0x88],
+	)
+	.with_keyframe(key)
+}
+
+/// Two listed segments, only the first of which was requested while the publisher was live.
+struct Tail {
+	cached: String,
+	bytes: bytes::Bytes,
+	cold: String,
+}
+
+impl Tail {
+	async fn load(app: &axum::Router, media: &str) -> Self {
+		let playlist = listed(app, media, ".1.m4s").await;
+		let cached = media.replace("media.m3u8", &segment(&playlist, 0));
+		let cold = media.replace("media.m3u8", &segment(&playlist, 1));
+		let response = get(app, &cached).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		assert!(!response.body().is_empty());
+		Self {
+			cached,
+			bytes: response.into_body(),
+			cold,
+		}
+	}
+
+	async fn assert_cached_only(&self, app: &axum::Router) {
+		let response = get(app, &self.cached).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		assert_eq!(response.body(), &self.bytes);
+		assert_missing(&get(app, &self.cold).await);
+	}
+}
+
+/// An ended broadcast serves cached media until the path goes idle.
 async fn serves_its_tail_until_idle(end: End) {
 	let pair = Pair::connect().await;
-	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
-	publisher.write(0, 5, 1);
+	let mut publisher = Publisher::with_video(&pair.publisher, "live", Default::default(), avc::avc1());
+	let video = publisher.media.as_mut().unwrap();
+	for second in 0..9 {
+		video.write(avc_frame(second)).unwrap();
+	}
 
 	let app = pair.server().router();
 	let media = media_uri(&app, "live").await;
-	let first = segment(&listed(&app, &media, ".0.m4s").await, 0);
+	let tail = Tail::load(&app, &media).await;
 
 	let remote = kio::clock::timeout(TIMEOUT, pair.subscriber.consume().request("live", None))
 		.await
 		.expect("remote resolve timed out")
 		.expect("remote broadcast");
+	// A cached segment asked for once the catalog emptied waits for the ended tail to serve it.
+	let mut waiting = None;
 	if let End::TracksFirst = end {
 		drop(publisher.media.take());
 		// The emptied catalog reaches the export before the route ends.
@@ -140,14 +249,23 @@ async fn serves_its_tail_until_idle(end: End) {
 			);
 			kio::clock::sleep(std::time::Duration::from_millis(50)).await;
 		}
+		let (app, cached) = (app.clone(), tail.cached.clone());
+		let request = tokio::spawn(async move { get(&app, &cached).await });
+		kio::clock::sleep(std::time::Duration::from_millis(100)).await;
+		assert!(!request.is_finished(), "the emptied rendition waits for the tail");
+		waiting = Some(request);
 	}
 	drop(publisher);
 	kio::clock::timeout(TIMEOUT, remote.closed())
 		.await
 		.expect("publisher close timed out");
+	if let Some(request) = waiting {
+		let response = request.await.unwrap();
+		assert_eq!(response.status(), StatusCode::OK, "the tail serves it");
+		assert_eq!(response.body(), &tail.bytes);
+	}
 
-	let first = media.replace("media.m3u8", &first);
-	assert_eq!(get(&app, &first).await.status(), StatusCode::OK);
+	tail.assert_cached_only(&app).await;
 	let master = listed(&app, "/live/master.m3u8", TRACK).await;
 	assert_eq!(
 		media_uri(&app, "live").await,
@@ -156,7 +274,7 @@ async fn serves_its_tail_until_idle(end: End) {
 	);
 
 	kio::clock::sleep(std::time::Duration::from_secs(60)).await;
-	assert_missing(&get(&app, &first).await);
+	assert_missing(&get(&app, &tail.cached).await);
 }
 
 /// The server watches its whole scope, so a lookup rides one request to the peer rather than
@@ -242,7 +360,7 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	let catalog =
 		moq_mux::catalog::Producer::new(&mut catalog_broadcast.broadcast().clone(), catalog_config()).unwrap();
 	let reserved = catalog.reserve();
-	let mut config = video_config();
+	let mut config = avc::avc1();
 	config.broadcast = Some(moq_net::path::Relative::new("./source").unwrap());
 	let track = media_broadcast.broadcast().create_track(TRACK, timed()).unwrap();
 	let mut media = reserved
@@ -253,13 +371,13 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		)
 		.unwrap();
 	drop(reserved);
-	for second in 0..5 {
-		media.write(frame(second, 1)).unwrap();
+	for second in 0..9 {
+		media.write(avc_frame(second)).unwrap();
 	}
 
 	let app = pair.server().router();
 	let uri = media_uri(&app, "room/live").await;
-	let first = segment(&listed(&app, &uri, ".0.m4s").await, 0);
+	let tail = Tail::load(&app, &uri).await;
 
 	// Waited on rather than requested once: a client only asks about what it watches.
 	let remote_media = kio::clock::timeout(
@@ -282,8 +400,55 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		.expect("sibling close timed out");
 
 	let playlist = listed(&app, &uri, "#EXT-X-ENDLIST").await;
-	assert!(playlist.contains(&first), "{playlist}");
-	let response = get(&app, &uri.replace("media.m3u8", &first)).await;
-	assert_eq!(response.status(), StatusCode::OK);
+	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 0)), tail.cached);
+	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 1)), tail.cold);
+	tail.assert_cached_only(&app).await;
 	drop((catalog, catalog_broadcast, media));
+}
+
+/// A fallback interval serves a catalog that declares no join interval yet over HTTP, and keeps
+/// that grid once the publisher declares the interval it measured, so no listed segment is
+/// renumbered.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_grid_outlives_a_later_declared_interval() {
+	let pair = Pair::connect().await;
+	let mut publisher = Publisher::measured(&pair.publisher, "live");
+	let mut config = moq_hls::export::Config::default();
+	config.fallback_interval = Some(Duration::from_secs(4));
+	let server = moq_hls::Server::new(pair.subscriber.consume(), config.into());
+	let app = server.router();
+
+	// Listed before any media measures an interval: on the fallback grid.
+	let listed = rendition(&server, "live").await;
+	assert_eq!(listed.target_duration(), 8, "4s segments");
+
+	// Two-second GOPs: the catalog declares a 2s interval once the first one closes.
+	publisher.write(0, 13, 1);
+	assert_eq!(publisher.catalog.snapshot().sync.interval, Some(Duration::from_secs(2)));
+	let media = media_uri(&app, "live").await;
+	let deadline = kio::clock::now().saturating_add(TIMEOUT);
+	let playlist = loop {
+		let playlist = get(&app, &media).await;
+		let body = String::from_utf8(playlist.body().to_vec()).unwrap();
+		if body.contains(".2.m4s\n") {
+			break body;
+		}
+		assert!(kio::clock::now() < deadline, "segment 2 was never listed: {body}");
+		kio::clock::sleep(Duration::from_millis(50)).await;
+	};
+	assert!(playlist.contains("#EXT-X-TARGETDURATION:8\n"), "{playlist}");
+	for n in 0..3 {
+		assert_eq!(
+			get(&app, &media.replace("media.m3u8", &segment(&playlist, n)))
+				.await
+				.status(),
+			StatusCode::OK
+		);
+	}
+	let current = server.broadcaster("live").await.expect("announced");
+	let kept = current.rendition(moq_hls::export::Kind::Video, TRACK).expect("listed");
+	assert!(
+		std::sync::Arc::ptr_eq(&listed, &kept),
+		"the rendition was rebuilt on another grid"
+	);
 }

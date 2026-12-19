@@ -167,6 +167,8 @@ proptest::proptest! {
 		};
 		let mut fast = Window::new(&ranges, None, &keys);
 		let mut full = Window::new(&ranges, None, &Blind(&keys));
+		let mut placed = fast.resolved_by_key();
+		assert!(fast.take_changes().is_none());
 		for (op, value) in ops {
 			let latest = keys.held.last().copied();
 			match op {
@@ -190,6 +192,7 @@ proptest::proptest! {
 					let added = [(next_key, range(time(value), None))];
 					next_key += 1;
 					let retired = [value % next_key];
+					placed.remove(&retired[0]);
 					fast.edit(retired, &added, latest, &keys);
 					full.edit(retired, &added, latest, &Blind(&keys));
 				}
@@ -199,6 +202,17 @@ proptest::proptest! {
 			let latest = keys.held.last().copied();
 			fast.settle(latest, &keys);
 			full.settle(latest, &Blind(&keys));
+			// A publisher revisiting only changed IDs must see every placement.
+			match fast.take_changes() {
+				None => placed = fast.resolved_by_key(),
+				Some(ids) => for id in ids {
+					placed.remove(&id);
+					if let Some(start) = fast.resolved_key(id) {
+						placed.insert(id, start);
+					}
+				},
+			}
+			proptest::prop_assert_eq!(&placed, &full.resolved_by_key());
 			proptest::prop_assert_eq!(seen(&fast), seen(&full));
 			proptest::prop_assert_eq!(unplaced_times(&fast), unplaced_by_scan(&fast));
 			proptest::prop_assert_eq!(unplaced_times(&full), unplaced_by_scan(&full));
@@ -581,6 +595,49 @@ fn a_pending_history_range_keeps_what_it_may_cover() {
 	}
 }
 
+/// A history range still looking its time start up keeps every group the answer may place
+/// it at through its end from going stale beside an overlapping live join judged by its
+/// `max`: any from the floor it asked, or the one held just below it, which a lookup
+/// finding none from the floor starts at. The reader must not pass them first.
+#[test]
+fn a_pending_history_lookup_keeps_what_it_may_answer() {
+	let keys = Keys {
+		looks_up: true,
+		join: Some(Join::Group(4000)),
+		..Keys::new([4000, 9000])
+	};
+	let max = Duration::from_millis(100);
+	let join = Range::from(Start::Live {
+		min: Some(Duration::from_secs(5)),
+		max: Some(max),
+	});
+	let history = range(time(8500), time(8800));
+	let ranges: BTreeMap<u64, Range> = [(0, join), (1, history)].into();
+	let mut window = Window::keyed(ranges.clone(), Some(9000), &keys);
+	assert_eq!(window.lookups().collect::<Vec<_>>(), [(8500, 4001)]);
+	for budget in [window.budget(), window.budget_of(&ranges)] {
+		assert_eq!(
+			budget.runs(4000..9001),
+			vec![(4000..8801, Duration::MAX), (8801..9001, max)],
+			"{budget:?}"
+		);
+	}
+	// Its pending lookup ranks no group: it reads none until the answer places it.
+	let mut coverage = Vec::new();
+	window.coverage(
+		[0, 1].into_iter(),
+		|id| ranges.get(&id),
+		|id, groups, unresolved| coverage.push((id, groups.is_some_and(|groups| groups.contains(&6000)), unresolved)),
+	);
+	assert_eq!(coverage, [(0, true, false), (1, false, true)]);
+	// Answered, it keeps only the groups it reads.
+	assert!(window.found(8500, Found::Group(8000), &keys));
+	assert_eq!(
+		window.budget().runs(4000..9001),
+		vec![(4000..8000, max), (8000..8801, Duration::MAX), (8801..9001, max)]
+	);
+}
+
 /// A hop whose copies place its ranges leaves a live join to them, reading everything
 /// meanwhile, and a range with no start reaches back as it would anywhere.
 #[test]
@@ -890,4 +947,85 @@ fn a_time_start_is_not_looked_up_without_a_history() {
 			}),
 		]
 	);
+}
+
+/// A time start with no group held yet looks its group up from 0 while it waits on one:
+/// the first group arriving places it instead, and a lookup left unanswered waits on a
+/// group again, as with no handler.
+#[test]
+fn a_time_start_before_any_group_looks_up_while_it_waits() {
+	for abandoned in [false, true] {
+		let mut keys = Keys {
+			looks_up: true,
+			..Keys::default()
+		};
+		let mut window = Window::new(&[range(time(500), None)], None, &keys);
+		assert_eq!(window.lookups().collect::<Vec<_>>(), [(500, 0)]);
+		if abandoned {
+			assert!(window.found(500, Found::Unanswered, &keys));
+			assert_eq!(window.lookups().count(), 0);
+		}
+		keys.held.insert(400);
+		if abandoned {
+			assert!(window.settle(Some(400), &keys));
+		} else {
+			assert!(!window.settle(Some(400), &keys));
+			assert!(window.found_live(500, 400, &keys));
+		}
+		assert_eq!(window.lookups().count(), 0, "abandoned: {abandoned}");
+		keys.held.insert(300);
+		window.settle(Some(400), &keys);
+		assert_eq!(
+			window.resolved(),
+			[Some(Resolved {
+				start: 400,
+				end: None,
+				floored: true
+			})],
+			"abandoned: {abandoned}"
+		);
+	}
+}
+
+#[test]
+fn a_placement_leaves_unrelated_waiters_asleep() {
+	let mut keys = Keys::default();
+	let mut window = Window::keyed((1..=512).map(|id| (id, range(time(id), None))), None, &keys);
+	assert!(window.take_changes().is_none());
+	keys.dropped = 2;
+	window.settle(None, &keys);
+	assert_eq!(window.take_changes(), Some(BTreeSet::from([1])));
+	window.settle(None, &keys);
+	assert_eq!(window.take_changes(), Some(BTreeSet::new()));
+}
+
+/// Compare the widest covering budget against a scan, including duplicate
+/// intervals and aligned blocks at both ends of the key space.
+#[cfg(feature = "async")]
+#[test]
+fn ranked_budgets_follow_overlaps_and_removals() {
+	let mut layer = Ranked::default();
+	let max = u64::MAX;
+	let runs = [
+		(0..=max, Duration::ZERO),
+		(3..=max - 2, Duration::from_secs(1)),
+		(4..=15, Duration::from_secs(2)),
+		(7..=23, Duration::from_secs(3)),
+		(7..=23, Duration::from_secs(3)),
+		(9..=12, Duration::MAX),
+	];
+	for (run, budget) in &runs {
+		layer.change(run.clone(), *budget, 1);
+	}
+	for (n, (run, budget)) in runs.iter().enumerate() {
+		for key in (0..32).chain(max - 4..=max) {
+			let expected = runs[n..]
+				.iter()
+				.filter_map(|(run, budget)| run.contains(&key).then_some(*budget))
+				.max();
+			assert_eq!(layer.at(key), expected);
+		}
+		layer.change(run.clone(), *budget, -1);
+	}
+	assert!(layer.history.is_empty() && layer.blocks.is_empty());
 }

@@ -14,15 +14,27 @@ pub enum Error {
 	/// The session ended with an application close: the peer's APPLICATION_CLOSE, or our
 	/// own [`close`](moq_net::transport::poll::Session::close).
 	#[error("application closed: {code}: {reason}")]
-	ApplicationClosed { code: u64, reason: String },
+	ApplicationClosed {
+		/// Application-defined close code.
+		code: u64,
+		/// Explanation supplied by the application that closed the session.
+		reason: String,
+	},
 
 	/// The peer sent a CONNECTION_CLOSE: it detected a protocol violation or transport
 	/// error. Unlike [`ApplicationClosed`](Self::ApplicationClosed), it does *not* surface as
 	/// an application close.
 	#[error("connection reset: {code}: {reason}")]
-	ConnectionReset { code: u64, reason: String },
+	ConnectionReset {
+		/// QUIC transport error code reported by the peer.
+		code: u64,
+		/// The peer's explanation of the transport error.
+		reason: String,
+	},
 
 	/// The peer reset the stream with this code.
+	///
+	/// A lease that wanted more than the bytes left before the reset fails with this too, and a smaller one still takes them.
 	#[error("stream reset: {0}")]
 	StreamReset(u64),
 

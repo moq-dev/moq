@@ -22,7 +22,7 @@ use std::fmt;
 use crate::Path;
 
 pub use node::Node;
-pub use prefix::{ancestors, heads, within, within_any, within_set};
+pub use prefix::{ancestors, below, below_except, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
 /// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
@@ -78,7 +78,7 @@ macro_rules! opaque {
 opaque!((), u8, u32, u64);
 
 /// A relay's routing identity.
-pub type Id = u64;
+pub type Id = crate::NodeId;
 
 /// A route metric: the sum of configured link costs.
 pub type Metric = u64;
@@ -151,7 +151,6 @@ pub struct Event<A, K = Id> {
 
 /// A refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
 	/// Link cost was zero.
 	#[error("zero-cost link")]

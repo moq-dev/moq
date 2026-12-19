@@ -1,9 +1,8 @@
 name: Release Go FFI
 
 # Publishes the raw moq.dev/moq-ffi bindings module (uniffi-bindgen-go output +
-# prebuilt native libs) to the go.moq.dev module proxy, or to the
-# moq-dev/moq-go-ffi mirror until moq.dev points there, lockstep with the
-# moq-ffi crate. The ergonomic moq-go wrapper is released separately
+# prebuilt native libs) to the go.moq.dev module proxy in lockstep with
+# the moq-ffi crate. The ergonomic moq-go wrapper is released separately
 # (release-go.yml), which also auto-bumps its require to each new ffi here.
 
 on:
@@ -19,12 +18,8 @@ on:
 permissions:
   contents: read
 
-# Only publishing runs share the serialized group. GitHub keeps a single pending
-# run per group and drops the older one, so a nightly dry-run sharing it would
-# silently cancel a queued release. Dry-runs get a per-ref group instead and
-# cancel their superseded builds.
 concurrency:
-  group: release-go-ffi-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
+  group: release-go-ffi-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
@@ -53,6 +48,12 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/just
+
+      # package-ffi.sh pins the lib modules with `go mod edit`.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sh/go/modzip/go.mod
+          cache: false
 
       - name: Select native artifacts
         id: native
@@ -117,15 +118,67 @@ jobs:
           name: go-package
           path: release-out/*
 
+  # A cgo library compiles without linking, so a missing system library in a
+  # lib module's LDFLAGS only shows when a consumer links a binary on that
+  # platform. Link one on each before publishing. A Windows failure is reported
+  # but doesn't block it: Go's default MinGW toolchain can't yet link the
+  # MSVC-built moq_ffi.lib (https://github.com/moq-dev/moq/issues/12345).
+  link:
+    name: Link (${{ matrix.platform }})
+    needs: [ffi, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - platform: darwin/arm64
+            runner: macos-latest
+          - platform: windows/amd64
+            runner: windows-latest
+            allow-failure: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.allow-failure || false }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sh/go/modzip/go.mod
+          cache: false
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: go-package
+          path: go-out
+
+      - name: Link a consumer
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: just go link-test "go-out/moq-ffi-${BUILD_VERSION}-go.tar.gz"
+
   publish:
     # sh/gh/ffi.py finds the Go publisher by this name.
     name: Publish to Go module mirror
-    needs: [ffi, package]
+    needs: [ffi, package, link]
     runs-on: ubuntu-latest
     if: github.ref_type == 'tag'
-    # The go.moq.dev R2 key, and the moq-bot key for the git mirror, live in the
-    # `publish` Environment, which only protected refs can deploy to,
-    # `moq-ffi-v*` tags among them.
+    # All versions update the same module index.
+    concurrency:
+      group: release-go-ffi-publish
+      queue: max
+    # Only protected refs such as moq-ffi-v* tags can access the R2 key.
     environment: publish
 
     steps:
@@ -135,46 +188,13 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      # Publish where moq.dev's vanity tag sends `go get`: the git mirror until
-      # the go.moq.dev cutover. Temporary; the `git` steps go with the mirror.
-      - name: Find the module's origin
-        id: origin
-        # A separate assignment, so a failed lookup fails the step rather than
-        # skipping both publishers.
-        run: |
-          vcs=$(just go ffi-origin)
-          echo "vcs=$vcs" >> "$GITHUB_OUTPUT"
-
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: go-package
           path: go-out
 
-      - name: Generate moq-bot token
-        if: steps.origin.outputs.vcs == 'git'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        id: token
-        with:
-          client-id: ${{ secrets.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: moq-dev
-          repositories: moq-go-ffi
-          # Narrow the minted token to only what publish-ffi-mirror.sh needs.
-          permission-contents: write
-
-      - name: Publish to moq-dev/moq-go-ffi mirror
-        if: steps.origin.outputs.vcs == 'git'
-        env:
-          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
-          # Token is minted fresh per run, expires in 1 hour, never at rest.
-          GO_FFI_MIRROR_TOKEN: ${{ steps.token.outputs.token }}
-          GIT_AUTHOR_NAME: moq-bot
-          GIT_AUTHOR_EMAIL: moq-bot[bot]@users.noreply.github.com
-        run: just go publish-ffi-mirror
-
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: steps.origin.outputs.vcs == 'mod'
         with:
           go-version-file: sh/go/modzip/go.mod
           # A release reads nothing from a cache another branch could have written.
@@ -182,11 +202,9 @@ jobs:
 
       # rclone, pinned by the flake.
       - name: Set up packaging tools
-        if: steps.origin.outputs.vcs == 'mod'
         uses: ./.github/actions/setup-packaging
 
       - name: Publish to go.moq.dev
-        if: steps.origin.outputs.vcs == 'mod'
         env:
           BUILD_VERSION: ${{ needs.ffi.outputs.version }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

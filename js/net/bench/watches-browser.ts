@@ -23,7 +23,8 @@ async function measure(config: Case) {
 
 // The benchmark launches Chromium with precise heap reporting and exposed GC.
 function heap() {
-	(globalThis as unknown as { gc(): void }).gc();
+	if (!globalThis.gc) throw new Error("launch Chromium with --js-flags=--expose-gc");
+	globalThis.gc();
 	return (performance as Performance & { memory: { usedJSHeapSize: number } }).memory.usedJSHeapSize;
 }
 
@@ -44,7 +45,7 @@ async function burst({ shape, prefixes, readers, sampleHeap, spacing }: Case) {
 	await yieldNow();
 	const baseline = sampleHeap ? heap() : 0;
 	const start = now();
-	const watches: ReturnType<typeof client.routes>[] = [];
+	const watches: ReturnType<typeof client.wireRoutes>[] = [];
 	const pending: Promise<unknown>[] = [];
 	const sync: number[] = [];
 	const misses: number[] = [];
@@ -55,7 +56,7 @@ async function burst({ shape, prefixes, readers, sampleHeap, spacing }: Case) {
 				if (spacing && index) await sleep(Duration.millis(index * spacing));
 				const opened = now();
 				const elapsed = () => now().since(opened).asMillis();
-				const group = Array.from({ length: readers }, () => client.routes(path));
+				const group = Array.from({ length: readers }, () => client.wireRoutes(path));
 				watches.push(...group);
 				const request = shape === "live" ? undefined : discovery.consume().request(path);
 				const miss = async () => {
@@ -105,5 +106,8 @@ async function burst({ shape, prefixes, readers, sampleHeap, spacing }: Case) {
 }
 
 console.debug = () => {};
-Object.assign(globalThis, { measure });
-export type Measure = typeof measure;
+declare global {
+	/** The entry watches.ts drives, set once this page loads. */
+	var measureWatches: typeof measure | undefined;
+}
+globalThis.measureWatches = measure;

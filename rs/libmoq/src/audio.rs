@@ -158,9 +158,9 @@ pub struct moq_audio_decoder_output {
 	/// join reaches back by the estimate's cold start plus the warmup, and skips
 	/// aggressively (the moq-mux default).
 	pub delay: crate::api::moq_delay,
-	/// `moq_decode_start` discriminant: where to start on a track that already
-	/// holds groups. 0 = the oldest, decoding everything cached; a live player
-	/// sets `MOQ_DECODE_START_LATEST`.
+	/// Zero selects `MOQ_DECODE_START_OLDEST`, reaching back by `delay.max_us` plus audio warmup.
+	/// To decode every cached group, set `delay.max_unlimited = true` and leave
+	/// `delay.min_stated` false. Live players use `MOQ_DECODE_START_LATEST`.
 	pub start: u32,
 	/// Hold exactly `delay.min_us` as the playout delay. False measures it from arrival
 	/// timing, never below `delay.min_us`, and reports it in each read's `delay_us`.
@@ -217,13 +217,28 @@ pub(crate) struct AudioEncoder {
 
 type AudioProducer = Shared<AudioEncoder>;
 
+/// Resolved PCM output for a delivered audio read.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct moq_audio_read_format {
+	/// Samples per second per channel, after resampling.
+	pub sample_rate: u32,
+	/// Channel count after remixing. Native layouts can share a count.
+	pub channels: u32,
+}
+
+struct AudioRead {
+	read: Read<moq_audio::Frame>,
+	delay: std::time::Duration,
+	format: moq_audio_read_format,
+}
+
 #[derive(Default)]
 /// The audio encoder, decoder, and decoded frame handle tables.
 pub struct Audio {
 	producers: NonZeroSlab<AudioProducer>,
 	consumer_tasks: NonZeroSlab<Task>,
-	/// Each read with the playout delay when it was delivered.
-	reads: NonZeroSlab<(Read<moq_audio::Frame>, std::time::Duration)>,
+	reads: NonZeroSlab<AudioRead>,
 }
 
 impl Audio {
@@ -332,7 +347,7 @@ impl Audio {
 			driver,
 		} = rendition;
 
-		// `decode::Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it
+		// Decoder setup subscribes (blocking on SUBSCRIBE_OK), so run it
 		// inside the task to keep this entrypoint non-blocking.
 		self.consumer_tasks.spawn(
 			on_frame,
@@ -343,8 +358,9 @@ impl Audio {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
+							let prepared = moq_audio::decode::Consumer::prepare(&catalog, config)?;
 							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
-							Ok(moq_audio::decode::Consumer::from_binding(&binding, &catalog, name, config).await?)
+							Ok(prepared.subscribe(&binding, name).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -361,6 +377,10 @@ impl Audio {
 		mut consumer: moq_audio::decode::Consumer,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		let format = moq_audio_read_format {
+			sample_rate: consumer.sample_rate(),
+			channels: consumer.layout().channels(),
+		};
 		loop {
 			// `biased` so a pending close always wins over a ready read.
 			let read = tokio::select! {
@@ -378,7 +398,11 @@ impl Audio {
 			};
 
 			// Hold the lock only to buffer the read; release it before the callback.
-			let read_id = State::lock().audio.reads.insert((read, consumer.delay()))?;
+			let read_id = State::lock().audio.reads.insert(AudioRead {
+				read,
+				delay: consumer.delay(),
+				format,
+			})?;
 			callback.call(Ok(read_id));
 		}
 	}
@@ -390,7 +414,7 @@ impl Audio {
 
 	/// Borrow a delivered read, and a frame's samples, until its handle is freed.
 	pub fn read_info(&self, id: Id, dst: &mut moq_audio_read) -> Result<(), Error> {
-		let (read, delay) = self.reads.get(id).ok_or(Error::FrameNotFound)?;
+		let AudioRead { read, delay, .. } = self.reads.get(id).ok_or(Error::FrameNotFound)?;
 		let (kind, gap, end) = read.info();
 		let frame = match read {
 			Read::Frame(frame) => moq_audio_frame {
@@ -816,6 +840,22 @@ pub unsafe extern "C" fn moq_decode_audio_read(id: u32, dst: *mut moq_audio_read
 		let id = ffi::parse_id(id)?;
 		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
 		State::lock().audio.read_info(id, dst)
+	})
+}
+
+/// Copy the resolved PCM rate and channel count into `dst`, even after the terminal
+/// callback. The read id stays valid until [`moq_decode_audio_read_free`].
+///
+/// # Safety
+/// - `dst` must point to a writable [`moq_audio_read_format`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_decode_audio_read_format(id: u32, dst: *mut moq_audio_read_format) -> i32 {
+	ffi::enter(move || {
+		let id = ffi::parse_id(id)?;
+		// SAFETY: The caller provides writable storage, and as_mut checks for null.
+		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		*dst = State::lock().audio.reads.get(id).ok_or(Error::FrameNotFound)?.format;
+		Ok(())
 	})
 }
 

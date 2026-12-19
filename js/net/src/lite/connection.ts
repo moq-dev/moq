@@ -9,7 +9,7 @@ import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
-import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
+import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
 import {
 	closeError,
@@ -20,7 +20,6 @@ import {
 	peerEnded,
 	SessionCode,
 	StreamCode,
-	StreamError,
 	sessionCause,
 } from "../error.ts";
 import { type Cost, type Hop, randomHop } from "../hop.ts";
@@ -31,12 +30,14 @@ import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
 import { Observed } from "../util/observed.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcastMaybe } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
-import { closeViolation } from "./error.ts";
+import { closeViolation, unsupported } from "./error.ts";
+import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { probeBitrate } from "./probe.ts";
@@ -52,6 +53,7 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
+	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -61,6 +63,9 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
+
+// A buffered initial listing can span thousands of messages without yielding to the browser.
+const announceBudget = new Budget();
 
 /**
  * Constructor options for {@link Connection}.
@@ -160,6 +165,9 @@ export class Connection implements Session {
 	 * what crossed us). Random per connection, except a lite-07 publisher's, which is its origin's. */
 	readonly hop: Hop;
 
+	// Serve exactly the capability we advertise, even when a PROBE beats SETUP.
+	readonly #ourProbe?: Promise<ProbeLevel>;
+
 	// The peer's SETUP, recorded once its Setup stream is read (lite-05+). Streams whose
 	// encoding depends on a negotiated capability (e.g. PROBE) wait on this. undefined
 	// until the peer's SETUP arrives; stays undefined forever on older drafts.
@@ -167,6 +175,10 @@ export class Connection implements Session {
 	#setupSeen = false;
 	// Lite-07: the peer opened its one Announce Stream.
 	#announceSeen = false;
+	// Lite-07: told once the peer leaves its Announce Stream, before its routes end, and whether
+	// it finished the stream cleanly.
+	#onPeerLeaving = new Set<(finished: boolean) => void>();
+	#peerLeft: { finished: boolean } | undefined;
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
 
@@ -231,6 +243,10 @@ export class Connection implements Session {
 		}
 		this.version = versionName(version);
 		this.#version = version;
+		if (hasSetupStream(version)) {
+			const sample = lines(quic).initial ?? inspect(quic);
+			this.#ourProbe = sample.then((stats) => probeLevel(stats, version));
+		}
 		this.transport = transportOf(quic);
 		detect(this, quic);
 
@@ -274,7 +290,7 @@ export class Connection implements Session {
 		if (hasRoutes(version)) {
 			void AnnounceStream.of(quic, version).broken.then((err) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
-				if (peerEnded(quic, err)) return this.#subscriber.announceFinished();
+				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
 				this.#fail(error(err));
@@ -308,6 +324,7 @@ export class Connection implements Session {
 			undefined,
 			this.#auth,
 			{ cost, priority },
+			liveness,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -319,6 +336,14 @@ export class Connection implements Session {
 			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
 			leave: () => this.#leave(),
+			onPeerLeaving: (fn) => {
+				if (this.#peerLeft) {
+					fn(this.#peerLeft.finished);
+					return () => {};
+				}
+				this.#onPeerLeaving.add(fn);
+				return () => this.#onPeerLeaving.delete(fn);
+			},
 			auth: this.#auth,
 		});
 
@@ -409,8 +434,8 @@ export class Connection implements Session {
 		const unis = this.#runUnis();
 		const tasks: Promise<void>[] = [this.#runSession(), this.#runBidis(), unis];
 
-		if (hasSetupStream(this.#version)) {
-			tasks.push(this.#sendSetup());
+		if (this.#ourProbe !== undefined) {
+			tasks.push(this.#sendSetup(this.#ourProbe));
 		}
 
 		const probes = new Effect((effect) => {
@@ -460,12 +485,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
+	wireRoutes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	async #runSession() {
@@ -492,12 +517,13 @@ export class Connection implements Session {
 	// declares our session identity so the peer can filter reflected announcements
 	// (lite-06 removed ANNOUNCE_REQUEST's exclude_hop for it). Lite-07 sends none: only a node
 	// that forwards declares a Node ID.
-	async #sendSetup(): Promise<void> {
+	async #sendSetup(ourProbe: Promise<ProbeLevel>): Promise<void> {
 		const writer = await Writer.open(this.#quic, { version: this.#version });
 		try {
 			await writer.u53(DataType.Setup);
-			const probe = await probeLevel(this.#quic, this.#version);
+			const probe = await ourProbe;
 			await new Setup({
+				trackResync: hasTracks(this.#version),
 				probe,
 				cost: this.#cost,
 				hop: this.hop,
@@ -532,11 +558,14 @@ export class Connection implements Session {
 	}
 
 	async #runBidi(stream: Stream) {
-		const typ = await stream.reader.u53();
+		// Even types outside JS's safe integer range are valid extensions. Rounding
+		// cannot turn one into any of the small assigned types.
+		const typ = Number(await stream.reader.u62());
 
 		// A type this version does not know, including one it predates, is an extension stream
 		// opened without negotiating it: NOT_SUPPORTED resets the stream and keeps the session.
-		if (typ === StreamId.Session) {
+		const sessionStream = this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02;
+		if (typ === StreamId.Session && sessionStream) {
 			throw new ProtocolViolation("duplicate session stream");
 		} else if (typ === StreamId.Announce && !hasRoutes(this.#version)) {
 			// Lite-07 asks on its Announce Stream instead, and knows no such stream type.
@@ -558,6 +587,14 @@ export class Connection implements Session {
 					await this.#publisher.runDatagrams(msg, stream);
 				})(),
 			);
+		} else if (typ === StreamId.Fetch) {
+			if (!hasFetch(this.#version)) throw unsupported("FETCH");
+			await this.#publisher.owe(
+				(async () => {
+					const msg = await Fetch.decode(stream.reader, this.#version);
+					await this.#publisher.runFetch(msg, stream);
+				})(),
+			);
 		} else if (typ === StreamId.Track) {
 			if (!hasTrackStream(this.#version)) throw unsupported("TRACK");
 			await this.#publisher.owe(
@@ -569,10 +606,12 @@ export class Connection implements Session {
 		} else if (typ === StreamId.Tracks) {
 			if (!hasTracks(this.#version)) throw unsupported("TRACKS");
 			const msg = await TracksMessage.decode(stream.reader, this.#version);
-			await this.#publisher.runTracks(msg, stream);
+			await this.#publisher.runTracks(msg, stream, this.#peerSetup);
 		} else if (typ === StreamId.Probe) {
-			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02) throw unsupported("PROBE");
-			await this.#publisher.runProbe(stream);
+			if (sessionStream) throw unsupported("PROBE");
+			// Before Setup Streams, wait for inspection to rule out a stub getStats.
+			if (!this.#ourProbe) await lines(this.#quic).initial;
+			await this.#publisher.runProbe(stream, this.#ourProbe);
 		} else if (typ === StreamId.Auth) {
 			if (!hasAuth(this.#version)) throw unsupported("AUTH");
 			await this.#auth.serve(stream);
@@ -583,6 +622,7 @@ export class Connection implements Session {
 			if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
 			if (!this.#client && msg.uri !== "") throw new ProtocolViolation("client GOAWAY URI must be empty");
 			this.#goaway.set({ uri: msg.uri });
+			if (!(await stream.reader.done())) throw new ProtocolViolation("trailing bytes after GOAWAY");
 		} else {
 			throw unsupported(`stream type ${typ.toString()}`);
 		}
@@ -612,7 +652,7 @@ export class Connection implements Session {
 	}
 
 	async #runUni(stream: Reader) {
-		const typ = await stream.u53();
+		const typ = Number(await stream.u62());
 		if (typ === DataType.Group) {
 			const msg = await Group.decode(stream, this.#version);
 			await this.#subscriber.runGroup(msg, stream);
@@ -621,7 +661,7 @@ export class Connection implements Session {
 			if (this.#announceSeen) throw new ProtocolViolation("duplicate Announce Stream");
 			this.#announceSeen = true;
 			await this.#runAnnounce(stream);
-		} else if (typ === DataType.Setup) {
+		} else if (typ === DataType.Setup && hasSetupStream(this.#version)) {
 			// Claim the stream before decoding, so two incomplete SETUPs are duplicates too.
 			if (this.#setupSeen) throw new ProtocolViolation("duplicate SETUP");
 			this.#setupSeen = true;
@@ -639,8 +679,9 @@ export class Connection implements Session {
 			this.#peerSetup.set(setup);
 			this.#auth.accept();
 			this.#peerImplementation.resolve(setup.implementation);
+			if (!(await stream.done())) throw new ProtocolViolation("trailing bytes after SETUP");
 		} else {
-			throw new Error(`unknown stream type: ${typ.toString()}`);
+			throw unsupported(`stream type ${typ.toString()}`);
 		}
 	}
 
@@ -648,7 +689,10 @@ export class Connection implements Session {
 	// The peer leaves by finishing the stream, or, on native WebTransport, resetting it with no
 	// code of its own.
 	async #runAnnounce(stream: Reader) {
+		let finished = true;
 		for (;;) {
+			const pause = announceBudget.poll();
+			if (pause !== undefined) await pause;
 			let msg: AnnounceBroadcast | undefined;
 			try {
 				msg = await decodeAnnounceBroadcastMaybe(stream, this.#version);
@@ -659,7 +703,10 @@ export class Connection implements Session {
 				// application's 0. Any other reset, a message cut short, or one that does not decode
 				// lost what the peer said.
 				if (this.#transportClosed || this.#phase.kind === "closed") throw err;
-				if (peerEnded(this.#quic, err)) break;
+				if (peerEnded(this.#quic, err)) {
+					finished = false;
+					break;
+				}
 				throw new ProtocolViolation("Announce Stream broke", { cause: err });
 			}
 			if (!msg) break;
@@ -670,6 +717,15 @@ export class Connection implements Session {
 			if (msg.status === "request") this.#publisher.request(msg.more, msg.remove, msg.add);
 		}
 		// The peer is leaving: its routes end, and what it asked for is still answered.
+		this.#announceFinished(finished);
+	}
+
+	#announceFinished(finished: boolean): void {
+		if (!this.#peerLeft) {
+			this.#peerLeft = { finished };
+			for (const fn of this.#onPeerLeaving) fn(finished);
+			this.#onPeerLeaving.clear();
+		}
 		this.#subscriber.announceFinished();
 	}
 
@@ -691,38 +747,21 @@ export class Connection implements Session {
 	}
 }
 
-// Refuses a bidirectional stream of a type this version does not serve.
-function unsupported(what: string): StreamError {
-	return new StreamError(StreamCode.NotSupported, { message: `${what} is not supported on this version` });
-}
-
 /**
  * The probe level to advertise in SETUP, from what the transport can measure.
  *
  * `Report` claims we can measure and periodically report, so it is only truthful
  * when a metric this version can carry actually exists. The qmux/WebSocket fallback
- * implements no `getStats()` at all, and even a transport that has one may report
- * neither figure. Advertising `Report` and then holding the subscriber's PROBE
- * stream open with nothing to send is the state this avoids; the subscriber's own
- * gate then skips a stream it could not use.
+ * reports only send-credit stalls, which PROBE cannot carry. Without a reportable
+ * metric the subscriber can skip opening a stream that would sit idle.
  *
  * Mirrors `ProbeLevel::detect` in `moq-net`, including its limitation: a metric
  * that only appears after SETUP reads as unsupported here.
  *
  * @internal
  */
-export async function probeLevel(quic: WebTransport, version: Version): Promise<ProbeLevel> {
-	const getStats = statsOf(quic);
-	if (!getStats) return ProbeLevel.None;
-
-	// A transport that can't answer tells us nothing, which is itself an answer.
-	let stats: TransportStats;
-	try {
-		stats = await getStats();
-	} catch {
-		return ProbeLevel.None;
-	}
-
+export function probeLevel(stats: TransportStats | undefined, version: Version): ProbeLevel {
+	if (!stats) return ProbeLevel.None;
 	const rtt = hasProbeRtt(version) ? stats.smoothedRtt : undefined;
 	return probeBitrate(stats.estimatedSendRate) !== undefined || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
 }

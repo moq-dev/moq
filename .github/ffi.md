@@ -1,7 +1,7 @@
 # Shared FFI releases
 
 `release-shared-ffi.yml` (Release FFI) owns the `moq-ffi-v*` tag trigger for
-Go, Kotlin, Swift and C++. Nightly calls the same coordinator without publisher
+Go, Kotlin, Swift, C and C++. Nightly calls the same coordinator without publisher
 secrets. It builds each default-feature target once and uploads
 `default-lib-<target>`; binding jobs read the built Linux library with
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
@@ -34,23 +34,24 @@ language packages. It also tracks every target's shared library deflated,
 from `default-lib-*`. `just gh test` covers
 these rules with local fixtures.
 
-## C++
+## C and C++
 
-C++ builds from source by default and keeps independent `cpp-v*` tags.
-`MOQ_FFI_DIR` (CMake) or `--ffi-dir DIR` (`just cpp package`) selects an
-extracted default-feature native input whose manifest names its version,
-commit, target, features and profile; CMake then generates bindings without
-Cargo. `cpp/moq/FFI_VERSION` pins a `moq-ffi-v*` release and `FFI_SHA256.json`
-pins each archive's hash. The pin stays unset until a release publishes all four
-validated assets, and is set only after those downloads pass the same four-host
-consumer check; publication checks same-run inputs, not the downloads. A malformed pin, missing asset, wrong hash, wrong
-feature/profile or incompatible target fails; a failed fetch never falls back to
-source.
+The C and C++ packages keep independent `c-v*` and `cpp-v*` tags. Both
+package scripts use `cpp/moq/FFI_VERSION` (currently `0.22.3`) and
+`cpp/moq/FFI_SHA256.json` to download and verify the target archive from
+the corresponding `moq-ffi-v*` release. A failed download or validation
+stops packaging. Direct CMake builds use source by default. An explicit
+`MOQ_FFI_DIR` (CMake) or `--ffi-dir DIR` (package scripts) selects an
+extracted native input and skips Cargo.
 
-The coordinator runs `just cpp check --ffi-dir DIR` on Linux x86, Linux ARM,
-macOS ARM and Windows MSVC. Only after all four installed consumers pass may a
-tag publish `moq-ffi-default-<version>-<target>.tar.gz` with a `.sha256` each;
-the publisher never clobbers or changes an existing asset. Nightly packages C++
-from these same-run `cpp-native-<target>` artifacts; tag releases refuse
-same-run inputs, using the pin when set and building from source otherwise. Archive comparisons and the four-host consumer
-proof are in [#5740](https://github.com/moq-dev/moq/pull/5740).
+The coordinator runs `just cpp check --ffi-dir DIR` and `just c check --ffi-dir DIR`
+on Linux x86, Linux ARM, macOS ARM and Windows MSVC. Once both suites pass on
+all four hosts, a tag can publish `moq-ffi-default-<version>-<target>.tar.gz`
+and its `.sha256` sidecar. The publisher never replaces an existing asset.
+Nightly packages use the same run's validated `cpp-native-<target>` artifacts.
+
+A shared minor cut clears the pin and hashes, restoring source builds for
+standalone packages. To activate a pin, commit the new minor's published
+version and all four hashes. Dispatch `release-c.yml` and `release-cpp.yml`
+on that branch with default inputs before landing. Both dry runs check
+installed consumers of packages built from the actual downloads.

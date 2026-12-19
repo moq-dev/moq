@@ -4,7 +4,8 @@ import { Camera, type End, Microphone, type State } from "../../source/index.ts"
 
 type Variant = "live" | "audio-only" | "video-only" | "warning" | "connecting" | "error";
 
-function deriveStatus(
+/** Status displayed by the badge. @internal */
+export function deriveStatus(
 	url: URL | undefined,
 	status: "connecting" | "connected" | "disconnected",
 	hasAudio: boolean,
@@ -43,8 +44,9 @@ export function statusBadge(parent: Effect, publish: MoqPublish): HTMLElement {
 	wrapper.append(dot, text);
 
 	parent.run((effect) => {
-		const url = effect.get(publish.connection.url);
-		const status = effect.get(publish.connection.status);
+		const connection = effect.get(publish.activeConnection);
+		const url = effect.get(connection.url);
+		const status = effect.get(connection.status);
 		const audioCapture = effect.get(publish.audio.in.capture);
 		const audioSource = audioCapture ? effect.get(audioCapture.in.source) : undefined;
 		const videoCapture = effect.get(publish.video.in.capture);

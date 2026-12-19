@@ -134,9 +134,19 @@ fn new_decoder() -> Result<Decoder, Error> {
 }
 
 impl Openh264 {
+	pub(super) fn configuration(stream: &Stream) -> Result<(), Error> {
+		if stream.interlaced {
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} cannot decode interlaced video"
+			)));
+		}
+		Ok(())
+	}
+
 	/// openh264 decodes H.264 only; `config` is accepted for signature parity
 	/// (no hardware scaler; callers scale the CPU frames themselves).
 	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		Self::configuration(stream)?;
 		let codec = stream.codec;
 		Ok(Box::new(Self::new(codec, config)?))
 	}
@@ -348,8 +358,8 @@ impl Backend for Openh264 {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	/// Queue the reordered pictures still buffered at the end of the stream.

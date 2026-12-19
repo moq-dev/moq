@@ -19,6 +19,7 @@
 	"scripts": {
 		"build": "bun build.ts",
 		"check": "bun check --no-script",
+		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},
 	"dependencies": {

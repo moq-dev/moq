@@ -9,12 +9,15 @@ import { nonzeroU53Schema } from "./integers.ts";
  * Omitted when it holds nothing. A malformed `clock` or `interval` fails the catalog.
  */
 export const TimelineSchema = z.object({
-	// The broadcast's one continuous clock, if the publisher exposes one.
+	/** The broadcast's one continuous clock, if the publisher exposes one. */
 	clock: z.optional(ClockSchema),
-	// The promise that every audio and video track starts a group at least this often outside a
-	// pause: the longest GOP of any track, in whole milliseconds, and never zero. Fixed for the
-	// broadcast identity, since an HLS or DASH export cuts its segment grid on it and numbers every
-	// rendition's segments from it. A broadcast without one is not HLS-renderable.
+	/**
+	 * The promise that every audio and video track starts a group at least this often outside a
+	 * pause: the longest GOP of any track, in whole milliseconds, and never zero. Fixed for the
+	 * broadcast identity, since an HLS or DASH export cuts its segment grid on it and numbers every
+	 * rendition's segments from it. A broadcast without one is not HLS-renderable, unless a
+	 * single-writer export supplies a fallback grid.
+	 */
 	interval: z.optional(nonzeroU53Schema),
 });
 

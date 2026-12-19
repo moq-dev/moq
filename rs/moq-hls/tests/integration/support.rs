@@ -86,7 +86,7 @@ fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {
 	origin
 }
 
-/// One publisher run of a broadcast: a catalog declaring its join interval and a single VP8
+/// One publisher run of a broadcast: a catalog declaring its join interval and a single video
 /// rendition.
 pub struct Publisher {
 	/// The route, which announces its path while it lives.
@@ -102,16 +102,47 @@ pub struct Publisher {
 impl Publisher {
 	/// Announce `path` on `origin` with `options` and publish its catalog.
 	pub fn new(origin: &moq_net::origin::Producer, path: &str, options: moq_net::origin::RouteOptions) -> Self {
+		Self::with_video(origin, path, options, video_config())
+	}
+
+	/// Publish with the given codec from the start of the track.
+	pub fn with_video(
+		origin: &moq_net::origin::Producer,
+		path: &str,
+		options: moq_net::origin::RouteOptions,
+		config: hang::catalog::VideoConfig,
+	) -> Self {
+		Self::build(origin, path, options, config, catalog_config())
+	}
+
+	/// Publish a catalog declaring no join interval until it measures one from the media, as a
+	/// publisher that knows no GOP does.
+	pub fn measured(origin: &moq_net::origin::Producer, path: &str) -> Self {
+		Self::build(
+			origin,
+			path,
+			Default::default(),
+			video_config(),
+			moq_mux::catalog::Config::default(),
+		)
+	}
+
+	fn build(
+		origin: &moq_net::origin::Producer,
+		path: &str,
+		options: moq_net::origin::RouteOptions,
+		config: hang::catalog::VideoConfig,
+		catalog: moq_mux::catalog::Config,
+	) -> Self {
 		let route = origin.route(path, options).expect("publish");
-		let catalog =
-			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), catalog_config()).expect("catalog");
+		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), catalog).expect("catalog");
 		let reserved = catalog.reserve();
 		let track = route.broadcast().create_track(TRACK, timed()).expect("track");
 		let media = reserved
 			.video(
 				track,
 				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-				video_config(),
+				config,
 			)
 			.expect("rendition");
 		drop(reserved);

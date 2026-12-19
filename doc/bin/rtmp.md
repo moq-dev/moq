@@ -46,14 +46,14 @@ the stalled-group budget. Frames go out in decode order; a late video frame
 is dropped and video resumes at the next keyframe. Zero releases available
 frames immediately without deadline drops.
 
-Disabled renditions (catalog `enabled: false`) are skipped. A player that
-advertises enhanced-RTMP multitrack receives every enabled rendition.
-Any other player receives one video rendition, the largest picture (then
-highest bitrate) in a codec it advertised, and one audio rendition, the highest
-bitrate (then sample rate, then channels) in a codec it advertised. A push
-carries the best of each.
+Egress skips disabled renditions. Enhanced RTMP multitrack players receive
+every enabled rendition. Other players and pushes get the best compatible
+video (preference, then size and bitrate) and audio (bitrate, then sample
+rate and channels). A push uses only the codecs the server lists, assuming
+H.264 for an omitted video list and AAC or MP3 for an omitted audio list.
+Push fails at startup if enabled video or audio has no compatible rendition.
 
-Implemented in pure Rust (no librtmp). `--connect` dials `rtmp://` or
+`--connect` dials `rtmp://` or
 `rtmps://` (port 443 by default, trusting the system's root certificates), and
 advertises a `tcUrl` of the URL's scheme, host, port, and app, never the stream
 key. `--listen` speaks plaintext `rtmp://` only; the library adds RTMPS on the

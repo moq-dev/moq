@@ -6,7 +6,7 @@ import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { hooks, NO_MAX_DELAY } from "./internal.ts";
+import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { budget, DEFAULT_BUDGET, live, Standby, type Verdict } from "./standby.ts";
@@ -32,11 +32,19 @@ function manual(): Manual {
 	return clock;
 }
 
-/** Run `standby` against `copy`, reading its verdict so far. */
-function judge(standby: Standby, copy: () => track.Producer | undefined): () => Verdict | undefined | "pending" {
+/** Run `standby` against `copy`, reporting quiet no sooner than `settle`, reading its verdict so far. */
+function judge(
+	standby: Standby,
+	copy: () => track.Producer | undefined,
+	settle?: Instant,
+): () => Verdict | undefined | "pending" {
 	let verdict: Verdict | undefined | "pending" = "pending";
 	void standby
-		.verdict(copy, () => BUDGET)
+		.verdict(
+			copy,
+			() => BUDGET,
+			() => settle,
+		)
 		.then((v) => {
 			verdict = v;
 		});
@@ -146,6 +154,20 @@ test("a standby without a feed reports quiet however the copy progresses", async
 	expect(verdict()).toBe("quiet");
 });
 
+test("a standby a sweep waits on reports quiet no sooner than its setup allows", async () => {
+	const clock = manual();
+	const copy = new Copy();
+	const verdict = judge(
+		new Standby(undefined, BUDGET, 0),
+		() => copy.track,
+		Instant.ZERO.saturatingAdd(Duration.secs(3)),
+	);
+	await clock.advance(Duration.millis(2_999));
+	expect(verdict()).toBe("pending");
+	await clock.advance(Duration.millis(1));
+	expect(verdict()).toBe("quiet");
+});
+
 test("before the track has a copy, every report is owed", async () => {
 	const clock = manual();
 	const alternate = new Copy();
@@ -187,7 +209,10 @@ function serve(origin: Producer, source: BroadcastProducer, cost: bigint): () =>
 }
 
 /** Two routes of one identity, the cheaper serving, each with its copy of the track. */
-async function routes(standby: boolean) {
+async function routes(
+	standby: boolean,
+	prefs: track.Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] },
+) {
 	const clock = manual();
 	const origin = new Producer({ standby });
 	cleanups.push(() => origin.close());
@@ -199,7 +224,7 @@ async function routes(standby: boolean) {
 	cleanups.push(() => request.close());
 	await clock.advance(Duration.ZERO);
 	const active = defined(request.active.peek());
-	const sub = active.track("video").subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] });
+	const sub = active.track("video").subscribe(prefs);
 	cleanups.push(() => sub.close());
 	await clock.advance(Duration.ZERO);
 	/** Every frame readable now, as `group.frame` payloads. */
@@ -235,6 +260,30 @@ test("a stalled route yields the track to its standby once a reported frame is o
 	expect(await read()).toEqual(["1:1"]);
 	pricey.write(2n);
 	expect(await read()).toEqual(["2:2"]);
+});
+
+test("a default reader moves after two seconds even as stalled groups go stale", async () => {
+	const { clock, cheap, pricey, read } = await routes(true, {});
+	cheap.write(0n);
+	pricey.write(0n);
+	cheap.finish(0n);
+	pricey.finish(0n);
+	expect(await read()).toEqual(["0:0"]);
+
+	pricey.write(1n);
+	await clock.advance(Duration.secs(1));
+	hooks.dropTrackGroups(cheap.track, 1n, 2n, staleHole(0));
+	// The last metadata report arrives after the faster route dropped the group.
+	pricey.write(1n);
+	await clock.advance(Duration.millis(40));
+	pricey.finish(1n);
+	pricey.write(2n);
+	await clock.advance(Duration.millis(959));
+	expect(await read()).toEqual([]);
+	await clock.advance(Duration.millis(1));
+	expect(await read()).toEqual(["2:2"]);
+	pricey.write(3n);
+	expect(await read()).toEqual(["3:3"]);
 });
 
 test("a route that keeps up keeps the track", async () => {

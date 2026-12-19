@@ -40,7 +40,8 @@ function group(track: Track.Producer, timestamps: number[], end?: number) {
 	}
 	if (end !== undefined) {
 		group.writeFrame({
-			timestamp: Time.Timestamp.fromMicros(end),
+			// Older containers can carry an estimated endpoint beyond the transport span.
+			timestamp: Time.Timestamp.fromMicros(timestamps[timestamps.length - 1]),
 			payload: encodeFrame(new Uint8Array(), Duration.micros(end)),
 		});
 	}

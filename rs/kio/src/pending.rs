@@ -53,8 +53,7 @@ impl<P: Task + Unpin> Future for Pending<P> {
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<P::Output> {
 		let this = &mut *self;
-		let waiter = this.park.hold(cx);
-		this.inner.poll(waiter)
+		this.park.poll(cx, |waiter| this.inner.poll(waiter))
 	}
 }
 

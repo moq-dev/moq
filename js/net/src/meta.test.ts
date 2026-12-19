@@ -28,3 +28,30 @@ test("an ordered metadata read returns gaps and header-only groups in key order"
 	track.finish();
 	broadcast.close();
 });
+
+test("metadata completion leaves headers readable and skips separate from groups", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const reader = broadcast
+		.consume()
+		.meta("video")
+		.subscribe({ ranges: [{ start: 0n, order: "ascending" }] })
+		.ordered();
+	const first = track.appendGroup({ payload: new Uint8Array(10), timestamp: Timestamp.fromMillis(0) });
+	const group = defined(await reader.nextGroup());
+	const finished = group.finished();
+	first.finishAt(3n);
+	expect(await finished).toBe(0);
+	expect(group.end).toBe(3n);
+	expect(group.index).toBe(0);
+	expect((await group.nextHeader())?.size).toBe(10);
+	group.close();
+	requests.skipGroups(3n, 7n);
+	expect(reader.isSkipped(3n, 7n)).toBeTrue();
+	expect(await reader.nextSkip()).toEqual({ start: 3n, end: 7n });
+	requests.close();
+	reader.close();
+	track.finish();
+	broadcast.close();
+});

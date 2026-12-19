@@ -25,8 +25,9 @@ pub struct MoqDimensions {
 /// Where an audio or video decoder starts on a track that already holds groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum MoqDecodeStart {
-	/// The oldest group the track still holds, decoding everything cached. What a recorder,
-	/// an export, or anything reading a finished track wants.
+	/// Reach back by the maximum delay (zero by default) plus any audio warmup.
+	/// Pass a delay with both `min` and `max` unset
+	/// to decode every cached group.
 	#[default]
 	Oldest,
 	/// The group covering the live edge less the playout delay (and an audio track's warmup),
@@ -608,7 +609,7 @@ impl MoqMediaTimebase {
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
 		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().as_mut()
+			&& let Some(state) = broadcast.state.lock().unwrap().open()
 		{
 			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
 		}
@@ -752,6 +753,67 @@ pub(crate) fn convert_catalog(
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// A catalog reader whose waker resumes inline and calls back into the broadcast.
+	struct Reentrant {
+		broadcast: Arc<MoqBroadcastProducer>,
+		woken: std::sync::Mutex<Vec<bool>>,
+	}
+
+	impl std::task::Wake for Reentrant {
+		fn wake(self: Arc<Self>) {
+			self.wake_by_ref();
+		}
+
+		fn wake_by_ref(self: &Arc<Self>) {
+			// `try_lock`, so a regression fails the test rather than deadlocking it.
+			let free = self.broadcast.state.try_lock().is_ok();
+			if free {
+				let _ = self.broadcast.with_state(|state| Ok(state.catalog.snapshot()));
+			}
+			self.woken.lock().unwrap_or_else(|p| p.into_inner()).push(free);
+		}
+	}
+
+	fn park_reentrant(broadcast: &Arc<MoqBroadcastProducer>) -> (Arc<Reentrant>, impl Sized) {
+		use moq_mux::catalog::Stream as _;
+		let wake = Arc::new(Reentrant {
+			broadcast: broadcast.clone(),
+			woken: Default::default(),
+		});
+		let waiter = kio::Waiter::new(std::task::Waker::from(wake.clone()));
+		let mut reader = broadcast.with_state(|state| Ok(state.catalog.consume()?)).unwrap();
+		// Read past anything already published, parking on the next change.
+		while reader.poll_next(&waiter).is_ready() {}
+		(wake, (reader, waiter))
+	}
+
+	fn assert_woken_unlocked(wake: &Reentrant) {
+		let woken = wake.woken.lock().unwrap();
+		assert!(!woken.is_empty(), "the reader was never woken");
+		assert!(woken.iter().all(|&free| free), "woken under the broadcast lock");
+	}
+
+	/// A catalog edit wakes its readers only after the broadcast unlocks.
+	#[test]
+	fn catalog_commit_wakes_readers_after_unlocking() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+		let (wake, _reader) = park_reentrant(&broadcast);
+		catalog.set_section("note".into(), "1".into()).unwrap();
+		assert_woken_unlocked(&wake);
+	}
+
+	/// Finishing the catalog wakes its readers only after the broadcast unlocks.
+	#[test]
+	fn catalog_finish_wakes_readers_after_unlocking() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+		catalog.set_section("note".into(), "1".into()).unwrap();
+		let (wake, _reader) = park_reentrant(&broadcast);
+		catalog.finish().unwrap();
+		assert_woken_unlocked(&wake);
+	}
 
 	/// Each format is equal and hashes equal only to itself, and its name parses back to it, so a
 	/// binding can log, compare, and key a map by format.
@@ -985,10 +1047,8 @@ impl MoqMediaCatalogProducer {
 	/// Set an application catalog section from JSON, refusing reserved section names.
 	///
 	/// `json` is any JSON document. Errors with [`MoqError::Json`] if it doesn't parse, or with
-	/// the reserved-section error if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`,
-	/// `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`,
-	/// and `timeline`) or an MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or
-	/// `initDataList`).
+	/// the reserved-section error if `name` is a reserved Hang or MSF root name,
+	/// including retired sections.
 	pub fn set_section(&self, name: String, json: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;
@@ -1578,7 +1638,8 @@ impl MoqRendition {
 pub struct MoqMediaTrackConfig {
 	/// The catalog rendition to subscribe to.
 	pub rendition: MoqRendition,
-	/// Live delivery options, or defaults when absent.
+	/// Live delivery options, or defaults when absent. Without explicit ranges, a buffered
+	/// media join asks for the oldest group first. Explicit ranges keep their own order.
 	#[uniffi(default = None)]
 	pub subscription: Option<MoqSubscription>,
 }
@@ -1749,7 +1810,8 @@ mod read_tests {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(DELAY + WARMUP),
 				max: Some(DELAY + WARMUP),
-			})]
+			})
+			.with_order(moq_net::track::Order::Ascending)]
 		);
 	}
 
@@ -2010,12 +2072,13 @@ impl MoqMediaTrackConsumer {
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
-		let (subscription, delay) = match subscription {
-			Some(subscription) => subscription.resolve()?,
-			None => (
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]),
-				Default::default(),
-			),
+		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
+		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
+		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
+			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
+			(range.into(), options.delay.into())
+		} else {
+			options.resolve()?
 		};
 		let playout = moq_mux::container::Playout::new(delay, warmup);
 		let subscription = playout.subscription(subscription);

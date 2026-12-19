@@ -314,11 +314,11 @@ struct Read {
 	decoded: Vec<u64>,
 }
 
-/// Subscribe to every group of `track`, decode it in software, and write the pictures to `path`.
+/// Decode every group in software and write the pictures to `path`.
 ///
 /// `progress` carries the newest decoded picture's index, which paces the source.
 async fn read_track(
-	track: moq_net::track::Consumer,
+	mut subscriber: moq_net::track::Subscriber,
 	rendition: hang::catalog::VideoConfig,
 	rate: FrameRate,
 	path: PathBuf,
@@ -331,11 +331,6 @@ async fn read_track(
 	let wire = moq_mux::catalog::hang::Wire::try_from(&rendition)?;
 	let mut decoder = decode::Sink::open(&rendition, &software()).await?;
 	let mut writer = y4m::Writer::create(&path, size, rate)?;
-	let subscription = moq_net::track::Subscription::default()
-		.with_ranges([
-			moq_net::track::Range::from(moq_net::track::Start::Oldest).with_order(moq_net::track::Order::Ascending)
-		]);
-	let mut subscriber = track.subscribe(subscription).await.context("subscribing")?;
 
 	let mut groups = 0;
 	let mut coded = Vec::new();
@@ -481,6 +476,12 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 			})
 			.collect::<anyhow::Result<Vec<_>>>()?,
 	) {
+		// Subscribe before feeding the source, which drops unwatched pictures.
+		let subscription = moq_net::track::Subscription::default()
+			.with_ranges([
+				moq_net::track::Range::from(moq_net::track::Start::Oldest).with_order(moq_net::track::Order::Ascending)
+			]);
+		let subscriber = track.subscribe(subscription).await.context("subscribing")?;
 		let (sender, receiver) = tokio::sync::watch::channel(None);
 		if label != "source" {
 			progress.push(receiver);
@@ -488,7 +489,7 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 		let path = args.output.join(format!("{label}.y4m"));
 		let task_label = label.clone();
 		readers.spawn(async move {
-			let read = read_track(track, rendition, rate, path, sender).await;
+			let read = read_track(subscriber, rendition, rate, path, sender).await;
 			(task_label, read)
 		});
 		labels.push(label);

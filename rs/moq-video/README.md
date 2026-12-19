@@ -127,8 +127,11 @@ holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
 carrying the timestamp of the picture it was encoded from and whether it is a
 keyframe, forced by `cut()` or on the join cadence. The timestamp matters for a
 backend that buffers, which hands back an earlier frame's access unit while a
-later one goes in, and for the tail `finish()` drains. Bring your own pixels with
-`Surface::rgba(...)`, or feed a frame straight from capture or `decode`.
+later one goes in, and for the tail `finish()` drains. Feed frames from capture or `decode`, or use
+`Surface::rgba` for tightly packed RGBA. For padded rows or explicit color,
+wrap the result of `I420::from_rgb`, `I420::from_rgba`, or `I420::from_bgra` in
+`Surface::I420`. Set `Config::color` to `Some(color)` before opening the encoder
+if the chosen color differs from `Color::infer` for the encoder size.
 
 Group boundaries are automatic: `Config::join` is the time between join points
 (a keyframe every two seconds by default, rounded to whole frames, and a join of
@@ -242,8 +245,10 @@ Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
 H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VAAPI decodes H.264 and H.265
-Main to DMA-BUF surfaces the renderer imports without a download. libvpx decodes VP8 and VP9
+for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
+Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
+libvpx decodes VP8 and VP9
 profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
 refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields
 `Error::UnsupportedCodec`.
@@ -260,9 +265,12 @@ backend, or Linux without DMA-BUF import). `capture::Config::output` makes the s
 for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
-which pairs that config with the subscription's `start` and `delay`: a
-`decode::Delay` whose `min` is your playout delay, where a cold join starts, and
-whose `max` is how far behind the live edge a stalled group may fall. Its
+which pairs that config with the subscription's `start` and `delay`: the
+`min` floors the playout target and `max` limits how far behind live a stalled
+group may fall. A `Start::Latest` join reaches back by the target, initially
+100 ms or the floor if higher. Read the target with `Consumer::delay()`, or
+set `estimate = false` to hold `min` exactly (zero if omitted). A minimum
+above the track's maximum age is refused. The subscription's
 `priority` (hang's video priority by default) orders the track against others on
 the session under congestion, and `decode::Consumer::set_priority` moves it in place.
 `decode::Consumer::arrival` reports when the access unit behind the latest picture

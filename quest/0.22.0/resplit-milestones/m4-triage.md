@@ -23,16 +23,13 @@ each quest's breaking status and prerequisites before placing):
 - Promote to `0.22.x` (patch-safe additive features/hardening needed by
   `moq.pro` `m2`-`m3` or `kixel.ai` `m2`): `relay-handoff-routes.md`,
   `archive-dvr.md` (if patch-safe), `gpu-health.md`, `capture-cursor.md`,
-  `capture-portal-session.md`, `quic-deadline.md`,
-  `quic-multipath-redundancy.md`, plus any `perf/` / `relay-fast-path/` /
+  `capture-portal-session.md`, `quic-deadline.md`, plus any `perf/` / `relay-fast-path/` /
   `qmux-consolidation/` items that belong in `0.22.x` hardening/perf rather
   than `0.24`.
+- Move `quic-multipath-redundancy.md` to `0.23` because it requires
+  [striping](/quest/0.23/quic-multipath/stripe.md).
 - Move remaining low-priority optimizations, benchmarks, and next-cycle features
   nobody waits on yet to `0.24` (or `parked` if speculative/outside-gated).
 - Skip any quest whose `Required` prerequisite is still in `m3` (because of an
   open claim PR) and list skipped paths in the PR body for the closing sweep.
 - Move with `quest mv` and verify with `quest check` and `just check`.
-
-## Required
-
-- [m3 epics](/quest/0.22.0/resplit-milestones/m3-epics.md) - moves `m3` epic prerequisites before `m4` dependents

@@ -48,6 +48,13 @@ struct Setup {
 }
 
 async fn setup(version: &str) -> Setup {
+	setup_with_server(version, |driver| {
+		drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+	})
+	.await
+}
+
+async fn setup_with_server(version: &str, spawn_server: impl FnOnce(crate::Driver)) -> Setup {
 	let version: Version = version.parse().unwrap();
 	let publisher = origin(1);
 	let broadcast = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
@@ -75,7 +82,7 @@ async fn setup(version: &str) -> Setup {
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			spawn_server(driver);
 			session
 		},
 	);
@@ -319,3 +326,25 @@ async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 		settles(&pair.server, &format!("{version}: the track never released its stream")).await;
 	}
 }
+
+#[kio::test]
+async fn clean_local_close_with_open_subscription_logs_no_warnings() {
+	// Both peers run on this thread. Capture only the driver initiating the close.
+	let setup = setup_with_server("moq-lite-07", |mut driver| {
+		drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
+			let mut result = Ok(None);
+			let warnings = crate::test_tracing::capture(tracing::Level::WARN, || {
+				result = driver.poll(now, waiter);
+			});
+			assert!(warnings.is_empty(), "{warnings:?}");
+			result
+		})));
+	})
+	.await;
+	let mut sub = setup.remote.track("video").unwrap().subscribe(None).await.unwrap();
+	assert!(!idle(&setup.pair.server));
+	drop(setup.pair.server);
+	assert!(sub.recv_group().await.is_err());
+}
+
+mod lifecycle_model;

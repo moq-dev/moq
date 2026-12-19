@@ -198,9 +198,9 @@ pub struct moq_video_decoder_output {
 	pub width: u32,
 	/// Target height in pixels. 0 with `width` 0 means the native size.
 	pub height: u32,
-	/// `moq_decode_start` discriminant: where to start on a track that already
-	/// holds groups. 0 = the oldest, decoding everything cached; a live player
-	/// sets `MOQ_DECODE_START_LATEST`.
+	/// Zero selects `MOQ_DECODE_START_OLDEST`, reaching back by `delay.max_us`.
+	/// To decode every cached group, set `delay.max_unlimited = true` and leave
+	/// `delay.min_stated` false. Live players use `MOQ_DECODE_START_LATEST`.
 	pub start: u32,
 	/// Decode to the platform's own surface and hand it out as each frame's `surface`,
 	/// skipping the CPU conversion: `format`, `width`, and `height` are then ignored and
@@ -517,7 +517,7 @@ impl Video {
 			driver,
 		} = rendition;
 
-		// `Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it inside
+		// Decoder setup subscribes (blocking on SUBSCRIBE_OK), so run it inside
 		// the task to keep this entrypoint non-blocking.
 		self.consumer_tasks.spawn(
 			on_frame,
@@ -528,8 +528,9 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
+							let prepared = moq_video::decode::Consumer::prepare(&catalog, options).await?;
 							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
-							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
+							Ok(prepared.subscribe(&binding, name).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -892,11 +893,10 @@ pub extern "C" fn moq_encode_video_reservation(producer: u32) -> i32 {
 	})
 }
 
-/// Watch whether the encoded video track has subscribers. The encoder publishes every
-/// frame written, subscribed or not; opting in to run the camera and encoder only
-/// while someone watches saves that work but leaves a late subscriber nothing to
-/// fetch from before it arrived. See [`crate::moq_publish_media_demand`] for the
-/// callback contract.
+/// Watch whether the encoded video track has subscribers. Without a lower rendition,
+/// unwatched writes close the encoder and discard the input. Wait for `MOQ_DEMAND_WANTED`
+/// before feeding a finite clip. See [`crate::moq_publish_media_demand`] for the callback
+/// contract.
 ///
 /// Returns a non-zero watcher handle on success, or a negative code on failure.
 ///
@@ -926,7 +926,8 @@ pub unsafe extern "C" fn moq_encode_video_demand(
 /// A backend that pipelines publishes an earlier frame's output here, so a call
 /// that emits nothing is normal rather than an error. While a rung published with a
 /// `lower` rendition is disabled for lack of bandwidth, the frame is dropped
-/// without encoding.
+/// without encoding. Without a lower rendition, unwatched writes drop the frame
+/// and close the encoder until the next viewer.
 ///
 /// Published against a bandwidth allocator, the encoder follows its grant here,
 /// before encoding, so it retunes between frames rather than mid-encode.
@@ -1104,6 +1105,8 @@ pub unsafe extern "C" fn moq_decode_video(
 		let catalog = ffi::parse_id(catalog)?;
 
 		let mut options = moq_video::decode::Options::new();
+		// This binding exposes only an explicit playout delay.
+		options.estimate = false;
 		options.start = start;
 		options.delay = raw.delay.into();
 		// A caller taking packed pixels lets a backend that can decode straight to the CPU do

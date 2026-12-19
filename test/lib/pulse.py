@@ -2,7 +2,8 @@
 
     python3 pulse.py --dir <run dir> -- <command> [args...]
 
-The server, its socket, and its configuration live under --dir, and only the
+The server's configuration and log live under --dir; its socket lives in a short
+temporary directory removed on exit, so --dir may be arbitrarily deep. Only the
 command's process tree sees them: the desktop sound server and its settings are
 untouched, and no physical device is opened. ALSA's default PCM routes to the
 server, so the production ALSA/cpal backend plays into the null sink, which
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,15 +34,30 @@ def run():
         parser.error("no command to run")
 
     root = args.dir
-    # One-letter names: a Unix socket path must fit sockaddr_un's 108 bytes, and run
-    # directories under a CI runner's temp root already spend most of them.
-    runtime = root / "p"
-    socket = runtime / "s"
-    if len(os.fsencode(socket.absolute())) >= 108:
-        parser.error(f"socket path {socket.absolute()} is too long for a Unix socket; use a shorter --dir")
-    runtime.mkdir(mode=0o700, parents=True)
     config_home = root / "config"
-    config_home.mkdir(mode=0o700)
+    config_home.mkdir(mode=0o700, parents=True)
+    # A Unix socket path must fit sockaddr_un's 108 bytes, which a run directory under a deep
+    # checkout already exceeds, so the runtime directory comes from the temp root instead.
+    runtime = Path(tempfile.mkdtemp(prefix="moq-pulse-"))
+    # Harnesses SIGKILL a failed row's process group, which skips any `finally`, so a helper in
+    # its own session removes the directory once our end of its pipe closes, however we exit.
+    reaper = subprocess.Popen(
+        [sys.executable, "-c", "import shutil, sys; sys.stdin.read(); shutil.rmtree(sys.argv[1])", str(runtime)],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        return serve(parser, root, config_home, runtime, command)
+    finally:
+        reaper.stdin.close()
+        if reaper.wait() != 0:
+            raise RuntimeError(f"could not remove {runtime}")
+
+
+def serve(parser, root, config_home, runtime, command):
+    socket = runtime / "s"
+    if len(os.fsencode(socket)) >= 108:
+        parser.error(f"socket path {socket} is too long for a Unix socket; use a shorter TMPDIR")
     config = root / "alsa.conf"
     config.write_text(f'pcm.!default {{ type pulse server "unix:{socket}" }}\n')
     env = os.environ | {

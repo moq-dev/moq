@@ -14,7 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `decode::Consumer::delay()` reports the target estimated from encoded arrivals. A latest join reaches back by this target, normally 100 ms at startup. Set `decode::Options::estimate` to false to use the requested minimum alone. A minimum beyond the track's maximum age is refused.
+
 - `encode::Config::frame_drops` decides whether rate control may drop a frame to hold the cap: `FrameDrops::Allowed` (the default) keeps each backend's behavior, and `FrameDrops::Never` codes every frame, letting the stream run over the cap while a scene needs more than the cap at the coarsest quantizer `Config::qp` allows. `Never` is a guarantee: openh264 turns its frame skipping off, VideoToolbox keeps its average bitrate and leaves off the data-rate limit it drops frames to hold (measured rather than documented, and it keeps any `Qp::max` ceiling, which an M5 Pro never dropped a frame under), V4L2 disables the driver's frame-skip mode, and VA-API and NVENC never drop. A backend that cannot confirm it refuses to open: Media Foundation and MediaCodec always, and V4L2 on a driver without a frame-skip control. `Backend::Auto` then falls past it (to openh264 on Android), `Backend::Hardware` fails when no hardware confirms, and a named backend fails with the reason. `encode::Applied::frame_drops` reports what the backend rules out, `Never` from VA-API and NVENC whatever was asked.
+
+### Changed
+
+- The Windows Media Foundation encoder names the hardware MFT it opened in its `opened encoder` log, in `encode::Applied::controls`, and in an activation failure, so a host with more than one GPU shows whose encoder ran.
 
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-video-v0.1.25...moq-video-v0.22.0) - 2026-12-06
 
@@ -33,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A PipeWire camera that another client already runs opens and captures, sharing that client's mode, where it used to time out waiting for a format or a frame.
 - The `pipewire` feature builds next to GUI toolkits that use ashpd's `async-io` backend, such as GPUI. moq-video now uses that backend too, since ashpd refuses to build with both. The portal calls still work under tokio, because zbus runs the D-Bus connection on its own thread.
 - On Windows, resizing a GPU frame along one axis only, such as 1920x1080 to 640x1080, scales on the CPU. The Direct3D 11 video processor corrupted those on an NVIDIA RTX 500: a doubled first row, or a wrong picture when only the height changed.
+- Windows Graphics Capture (WGC) no longer crashes on a later capture after a refused attempt. A hidden or minimized window returns `Error::SourceUnavailable` before the first frame and pauses an established capture. Closing the window ends capture with `Error::SourceUnavailable` ([#10168](https://github.com/moq-dev/moq/pull/10168)).
+- For static content, WGC repeats the last frame every 250 ms or at the configured frame interval, whichever is longer ([#8973](https://github.com/moq-dev/moq/pull/8973)).
+- The Media Foundation encoder rejects unsupported frame sizes when it opens, so `Backend::Auto` can try another encoder before the first frame ([#10565](https://github.com/moq-dev/moq/pull/10565)).
+- Windows capture devices are listed on a fresh thread so WASAPI audio enumeration can no longer leave the thread in a COM mode that prevents Media Foundation from listing cameras ([#10566](https://github.com/moq-dev/moq/pull/10566)).
 - Windows display and window capture (WGC) honors `capture::Config::width` and `height`, as ScreenCaptureKit does: it scales on the GPU while it converts to NV12, where it used to convert every frame at the full screen size and leave the scaling to the caller.
 - The Media Foundation encoder hands out each access unit as it is encoded: after a frame goes in, `encode` waits for that frame's output, unless the MFT already asks for more input. It used to collect only output already queued when the frame went in, so every frame came out a frame interval late (50 ms at 20 fps on an NVIDIA RTX 500). An MFT that asks for the next frame before handing this one out, because it holds a frame for the next one or takes several inputs ahead, hands it out with a later call, without the encode call waiting for it.
 

@@ -10,7 +10,7 @@ just rs fuzz sock_cmsg
 ```
 
 Extra arguments pass through to libFuzzer, so `just rs fuzz sock_cmsg -- -max_total_time=300`
-bounds a run. The Nightly workflow runs it for five minutes, resumes from the previous run's
+bounds a run. The Weekly workflow runs it for five minutes, resumes from the previous run's
 minimized corpus, and uploads failure inputs as workflow artifacts. It runs only on 64-bit
 Linux.
 

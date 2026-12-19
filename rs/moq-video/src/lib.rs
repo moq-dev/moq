@@ -2,8 +2,8 @@
 //!
 //! Counterpart to [`moq-audio`](https://crates.io/crates/moq-audio) for video
 //! tracks, and shaped the same way: both split into `capture` / `encode` /
-//! `decode` role modules over a shared root [`Error`], with `render` as video's
-//! fourth. Sits on top of [`moq_mux`] (and the `hang` catalog) and adds the
+//! `decode` role modules over a shared root [`Error`]. Sits on top of
+//! [`moq_mux`] (and the `hang` catalog) and adds the
 //! native pieces a desktop/CLI publisher needs.
 //!
 //! A raw picture is a [`Frame`] wherever it crosses the API: a timestamp and a
@@ -32,12 +32,13 @@
 //!     whether or not anyone is watching, unless `encode::Capture::on_demand`
 //!     limits it to while a subscriber is. Requires the `capture` feature.
 //!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
-//!     decoder, or your own pixels via [`Surface::rgba`]) and publishes them,
+//!     decoder, or your own pixels via [`Surface::rgba`] or [`I420::from_rgb`]
+//!     and its siblings) and publishes them,
 //!     following the connection's bandwidth grant between frames when
 //!     `encode::Options::bandwidth` carries the connection's allocator (the
 //!     default holds the configured bitrate). While nobody subscribes, a
-//!     rendition with no `encode::Options::lower` ignores the grant and encodes
-//!     at its ceiling, so a later viewer can start on a group cached at that rate.
+//!     rendition with no `encode::Options::lower` drops writes and closes its
+//!     encoder. The next viewer starts a fresh group on a keyframe.
 //!   - [`encode::Encoder`] encodes without publishing, and
 //!     [`encode::Publisher`] publishes frames you encoded yourself.
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to
@@ -50,6 +51,8 @@
 //!   zero-copy, a VAAPI frame is a DMA-BUF the renderer imports) or CPU I420;
 //!   [`decode::Config::scale_hint`] lets a decoder with a hardware scaler emit
 //!   the output size directly.
+//! - [`thumbnail::Producer`] publishes a PNG or JPEG of the latest raw frame
+//!   when a reader joins or requests a refresh.
 //! - [`convert`] downloads readback-capable [`Surface`]s to owned, tightly packed
 //!   RGBA pixels for CPU image and UI toolkits, honoring native color metadata.
 //!   Vulkan/CUDA surfaces deliberately expose no CPU pixel fallback.
@@ -87,7 +90,9 @@ pub mod encode;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod resize;
+pub mod thumbnail;
 
+mod deinterlace;
 mod device;
 mod error;
 pub mod frame;
@@ -106,6 +111,7 @@ mod vt;
 mod v4l2;
 
 pub use color::Color;
+pub use deinterlace::Deinterlace;
 pub use device::Device;
 pub use error::Error;
 #[cfg(target_os = "linux")]

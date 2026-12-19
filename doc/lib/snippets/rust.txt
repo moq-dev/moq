@@ -1,0 +1,52 @@
+@@ doc/bin/relay/index.md#1
+config: moq_relay::Config
+@@ doc/concept/identity.md#1
+origin: moq_net::origin::Producer, info: track::Info
+use anyhow::Context;
+use moq_net::{origin::RouteOptions, origin::Route, track};
+use tokio::spawn;
+async fn run_job(video: track::Producer, job: Route) {}
+@@ doc/lib/rs/index.md#2
+origin: moq_net::origin::Producer
+use moq_net::origin::RouteOptions;
+@@ doc/lib/rs/kio.md#1
+// items
+@@ doc/lib/rs/kio.md#2
+// items
+type Fault = u32;
+async fn run_case(_: Vec<Fault>) {}
+fn faults_for(_: u64) -> Vec<Fault> { todo!() }
+@@ doc/lib/rs/kio.md#3
+replay: kio::clock::sim::Replay<Vec<u32>, ()>
+fn faults_for(_: u64) -> Vec<u32> { todo!() }
+@@ rs/moq-archive/README.md#1
+broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
+@@ rs/moq-e2ee/README.md#1
+origin: moq_net::origin::Producer, kid: u64, secret: [u8; 32], context: Vec<u8>
+use anyhow::Context;
+use moq_net::origin::RouteOptions;
+use moq_e2ee::{credential, Credential, Profile, broadcast};
+@@ rs/moq-rtmp/README.md#1
+origin: moq_net::origin::Producer
+async fn authorize(_: &str, _: &str) -> anyhow::Result<moq_net::Path> { todo!() }
+@@ rs/moq-rtmp/README.md#3
+acceptor: tokio_rustls::TlsAcceptor, tcp: tokio::net::TcpStream, peer: std::net::SocketAddr
+@@ rs/moq-rtmp/README.md#4
+origin: moq_net::origin::Producer, publish: moq_rtmp::Publish, path: moq_net::Path, url: url::Url, tls: std::sync::Arc<tokio_rustls::rustls::ClientConfig>, remote_stream_key: &str
+use std::time::Duration;
+@@ rs/moq-rtsp/README.md#1
+origin: moq_net::origin::Producer
+@@ rs/moq-srt/README.md#1
+origin: moq_net::origin::Producer, consumer: moq_net::origin::Consumer
+@@ rs/moq-srt/README.md#2
+relay: moq_relay::Relay
+@@ rs/moq-srt/README.md#3
+publish: moq_srt::Publish, passphrase: Option<moq_srt::Passphrase>, origin: moq_net::origin::Producer, path: moq_net::Path
+use moq_srt::Result;
+@@ rs/moq-transcode/README.md#1
+origin: moq_net::origin::Producer, path: moq_net::Path, source: moq_net::broadcast::Consumer
+use moq_net::origin::RouteOptions;
+@@ rs/moq-transcode/README.md#2
+mut config: moq_transcode::Config
+@@ rs/moq-transcode/README.md#3
+mut config: moq_transcode::Config

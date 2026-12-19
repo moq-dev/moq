@@ -10,7 +10,7 @@ secrets (repository and `cache-write` Environment) are deleted.
 
 Non-goals: moq's other R2 buckets (nix.moq.dev moved separately in
 [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625)) and longer-term measurement, which
-[the B2 verification](/quest/0.22.0/ci/mbx-b2-verify.md) owns.
+[the shared R2 cache verification](/quest/0.22.0/ci/mbx-b2-verify.md) owns.
 
 ## Plan
 
@@ -24,8 +24,16 @@ the teardown it was to include is this quest.
 
 Decided 2026-11-25 (maintainer, /quest-run): ✅ the R2 teardown stays this
 separate [XS] quest (rejected: folding it into
-[the B2 verification](/quest/0.22.0/ci/mbx-b2-verify.md)), and ✅ the B2 bucket
+[the shared R2 cache verification](/quest/0.22.0/ci/mbx-b2-verify.md)), and ✅ the B2 bucket
 keeps the name `mbx-moq-dev` (rejected: renaming it).
+
+Changed 2026-12-10 and 2026-12-15: hosted jobs now use Kixel Quest's shared
+`mbx-public` bucket ([moq-dev/moq#11281](https://github.com/moq-dev/moq/pull/11281)),
+which is moving from Backblaze B2 onto Cloudflare R2 in
+[kixel-ai/quest#2144](https://github.com/kixel-ai/quest/issues/2144). That does
+not change this teardown: the retired per-repo `mbx-moq-dev` R2 bucket, its
+`mbx-read`/`mbx-write` tokens, and the `MBX_R2_*` secrets are still deleted
+here.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ keep R2 until an agent
 confirms or rules out manifest overwrites on B2 (rejected: tear R2 down now;

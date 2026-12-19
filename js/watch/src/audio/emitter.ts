@@ -4,16 +4,20 @@ import type { Decoder } from "./decoder.ts";
 
 // How long a volume change ramps for.
 const FADE = Duration.millis(200);
+const MUTE = Duration.millis(5);
 
 /** Signals the emitter reads. */
 export type EmitterInput = {
+	/** The playback volume, from 0 to 1. */
 	volume: Getter<number>;
 
-	// Silences the audio and stops the download. Muted samples aren't worth the bandwidth,
-	// and the decoder keeps the AudioContext warm so unmuting is still instant.
+	/**
+	 * Silences the audio and stops the download. Muted samples aren't worth the bandwidth,
+	 * and the decoder keeps the AudioContext warm so unmuting is still instant.
+	 */
 	muted: Getter<boolean>;
 
-	// Pauses playback, which also stops the download.
+	/** Pauses playback, which also stops the download. */
 	paused: Getter<boolean>;
 };
 
@@ -25,7 +29,7 @@ export type EmitterProps = Inputs<EmitterInput> & {
 
 /** Signals the emitter derives. */
 export type EmitterOutput = {
-	// Whether audio should be downloaded. Wired into the decoder's `enabled` input by the owner.
+	/** Whether audio should be downloaded. Wired into the decoder's `enabled` input by the owner. */
 	enabled: Getter<boolean>;
 };
 
@@ -68,19 +72,21 @@ export class Emitter {
 
 			// Seed the level without subscribing: rebuilding the node on a volume change would jump
 			// straight to the new level and skip the fade below.
-			const gain = new GainNode(root.context, { gain: this.in.muted.peek() ? 0 : this.in.volume.peek() });
+			const gain = new GainNode(root.context, { gain: this.#out.enabled.peek() ? this.in.volume.peek() : 0 });
 			root.connect(gain);
 
 			effect.set(this.#gain, gain);
 
+			effect.cleanup(() => gain.disconnect());
 			effect.run((inner) => {
-				// We only connect/disconnect when enabled to save power.
-				// Otherwise the worklet keeps running in the background returning 0s.
-				const enabled = inner.get(this.#out.enabled);
-				if (!enabled) return;
-
-				gain.connect(root.context.destination); // speakers
-				inner.cleanup(() => gain.disconnect());
+				if (inner.get(this.#out.enabled)) gain.connect(root.context.destination);
+				else {
+					// Leave the node connected through the ramp and a device callback.
+					// Re-enabling cancels the disconnect, even during the ramp.
+					const latency = "baseLatency" in root.context ? root.context.baseLatency : 0;
+					const seconds = typeof latency === "number" && Number.isFinite(latency) ? Math.max(0, latency) : 0;
+					inner.timer(() => gain.disconnect(), MUTE.add(Duration.secs(seconds)));
+				}
 			});
 		});
 
@@ -98,8 +104,9 @@ export class Emitter {
 			});
 
 			// Linear, like the publisher's gain: an exponential ramp can't start from or reach silence.
-			const volume = effect.get(this.in.muted) ? 0 : effect.get(this.in.volume);
-			gain.gain.linearRampToValueAtTime(volume, gain.context.currentTime + FADE.asSecs());
+			const enabled = effect.get(this.#out.enabled);
+			const volume = enabled ? effect.get(this.in.volume) : 0;
+			gain.gain.linearRampToValueAtTime(volume, gain.context.currentTime + (enabled ? FADE : MUTE).asSecs());
 		});
 	}
 

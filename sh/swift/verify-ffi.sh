@@ -3,9 +3,8 @@ set -euo pipefail
 
 # Smoke-test a staged MoqFFI Swift package by building a throwaway SPM consumer
 # that depends on it via `.package(path:)`. Runs `swift package resolve`
-# (downloads MoqFFI.xcframework.zip and verifies its SHA-256 against the
-# manifest's checksum) and `swift build` (compiles + links against the host
-# slice of the xcframework).
+# and `swift build` to link against the host slice of the XCFramework.
+# Outside dry-runs, SwiftPM downloads the zip and checks its SHA-256.
 #
 # This catches a class of release regression where the staged Package.swift
 # looks textually fine but SPM cannot actually resolve it. Used by
@@ -14,18 +13,24 @@ set -euo pipefail
 #
 # Usage:
 #   sh/swift/verify-ffi.sh --staged-dir <path>
-#   sh/swift/verify-ffi.sh --tarball <path/to/moq-ffi-X.Y.Z-swift-ffi.tar.gz>
+#   sh/swift/verify-ffi.sh [--dry-run] --tarball <path/to/moq-ffi-X.Y.Z-swift-ffi.tar.gz>
 #
+#   --dry-run uses MoqFFI.xcframework.zip beside the tarball instead of a release.
 #   Exactly one of --staged-dir / --tarball must be passed.
 
 STAGED_DIR=""
 TARBALL=""
+DRY_RUN=false
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --staged-dir)
             STAGED_DIR="$2"
             shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
             ;;
         --tarball)
             TARBALL="$2"
@@ -51,6 +56,11 @@ if [[ -z "$STAGED_DIR" && -z "$TARBALL" ]]; then
     exit 1
 fi
 
+if [[ "$DRY_RUN" == true && -z "$TARBALL" ]]; then
+    echo "Error: --dry-run requires --tarball" >&2
+    exit 1
+fi
+
 command -v swift >/dev/null || {
     echo "Error: swift not found on PATH" >&2
     exit 1
@@ -72,6 +82,19 @@ if [[ -n "$TARBALL" ]]; then
         exit 1
     }
     STAGED_DIR="${extracted[0]}"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        # Only rewrite the disposable copy. Refuse template drift before SwiftPM
+        # can try to download an unpublished release.
+        cp "$(dirname "$TARBALL")/MoqFFI.xcframework.zip" "$STAGED_DIR/"
+        sed -e 's/^[[:space:]]*url: ".*",$/            path: "MoqFFI.xcframework.zip"/' \
+            -e '/^[[:space:]]*checksum: /d' "$STAGED_DIR/Package.swift" >"$WORK/local.swift"
+        grep -q 'path: "MoqFFI.xcframework.zip"' "$WORK/local.swift" || {
+            echo "Error: failed to localize the XCFramework URL" >&2
+            exit 1
+        }
+        mv "$WORK/local.swift" "$STAGED_DIR/Package.swift"
+    fi
 fi
 
 # Resolve to absolute path; SPM resolves relative .package(path:) against

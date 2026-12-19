@@ -10,6 +10,8 @@ pub mod whep;
 pub mod whip;
 
 mod mux;
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) use mux::fuzz::{seeds as stun_seeds, stun};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -65,7 +67,7 @@ struct AcceptedSession {
 	session: Option<crate::session::Session>,
 	registration: Option<mux::Registration>,
 	cancel: Option<oneshot::Receiver<()>>,
-	/// How long an ingest the peer ended with a `DELETE` stays up.
+	/// How long a cleanly ended ingest stays up.
 	linger: Duration,
 	role: &'static str,
 }
@@ -79,30 +81,20 @@ impl AcceptedSession {
 			.expect("accepted session missing mux registration");
 		let cancel = self.cancel.take().expect("accepted session missing cancel receiver");
 
-		let ended = {
-			// Hold the mux registration while media flows; it unregisters on exit.
+		{
+			// Release the mux registration before lingering. A DELETE can race ICE loss.
 			let _registration = registration;
 			tokio::select! {
-				// A client may close its peer connection right after its DELETE; the DELETE
-				// still names the end as clean.
 				biased;
-				_ = cancel => None,
-				res = session.run() => Some(res),
+				_ = cancel => tracing::debug!(role = self.role, "webrtc session terminated by DELETE"),
+				res = session.run() => crate::session::end(self.role, res)?,
 			}
-		};
-		if let Some(res) = ended {
-			return crate::session::end(self.role, res);
 		}
 
-		// A DELETE is the peer's clean end after its final media. An ingest serves the
-		// finished broadcast for the linger, so a subscriber that arrives after the end still
-		// gets the tail; dropping this future ends that early. A peer that vanishes instead
-		// closes the broadcast at once.
-		tracing::debug!(role = self.role, "webrtc session terminated by DELETE");
-		let linger = self.linger;
-		if let Some(finished) = session.finish(linger)? {
+		if let Some((broadcast, sink)) = session.finish()? {
+			let linger = self.linger;
 			tracing::info!(role = self.role, ?linger, "serving the finished broadcast");
-			finished.wait().await;
+			moq_mux::Linger::new([broadcast], sink, linger).wait().await;
 		}
 		Ok(())
 	}

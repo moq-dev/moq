@@ -317,7 +317,7 @@ export type InteropControl = {
 	disableVideo(): void;
 	/** Re-enable the fixture's video rendition. */
 	enableVideo(): void;
-	/** Switch the fixture from AVC to VP8 without replacing its broadcast. */
+	/** Switch the fixture to VP8, or to VP9 when it already runs VP8, without replacing its broadcast. */
 	changeVideoCodec(): void;
 	/** Double the fixture's coded dimensions while keeping its VP8 identity. */
 	resizeVideo(): void;

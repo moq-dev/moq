@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import fc from "fast-check";
 import { Producer } from "./broadcast.ts";
 import { BroadcastCache } from "./consume.ts";
 import { defined } from "./defined.test-util.ts";
@@ -6,6 +7,8 @@ import { StreamCode, StreamError } from "./error.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
+import { fresh as mint } from "./mint.ts";
+import { SessionBroadcast } from "./mock.ts";
 import * as Path from "./path.ts";
 
 test("cache identity follows the serving announcement, preserving held tracks", async () => {
@@ -61,6 +64,21 @@ test("withdrawing one interest keeps another interest's explicit identity", () =
 	held.close();
 	same?.close();
 	source.close();
+});
+
+test("a blind consume reopened before close cleanup keeps its own validity and cache entry", async () => {
+	const cache = new BroadcastCache();
+	const path = Path.from("room");
+	const old = cache.insert(path, cache.identity(path), new SessionBroadcast());
+	old.close();
+	const selection = cache.identity(path);
+	const next = cache.insert(path, selection, new SessionBroadcast());
+	await old.closed;
+	const shared = cache.get(path, cache.identity(path));
+	expect(shared?.closed).toBe(next.closed);
+	expect(selection.validity?.signal.aborted).toBe(false);
+	shared?.close();
+	next.close();
 });
 
 test("an announcement lifecycle retires a blind cache without disturbing unrelated paths", () => {
@@ -242,4 +260,94 @@ test("a cached broadcast is reused only within the epoch it was consumed through
 	for (const consumer of [held, fresh, shared]) consumer?.close();
 	source.close();
 	replacement.close();
+});
+
+test("a held minted epoch still loses validity after its replacement closes", async () => {
+	const cache = new BroadcastCache();
+	const path = Path.from("room/job");
+	const prefix = Path.from("room");
+	const owner = {};
+	const identity = mint();
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 1n });
+	const first = new Producer();
+	const selection = cache.identity(path);
+	const validity = defined(selection.validity);
+	const held = cache.insert(path, selection, first.consume());
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 2n });
+	const second = new Producer();
+	const newer = cache.insert(path, cache.identity(path), second.consume());
+	second.close();
+	await newer.closed;
+	expect(validity.signal.aborted).toBe(false);
+	cache.announce(prefix, owner, { ...WireRoute.default, identity: mint() });
+	expect(validity.signal.aborted).toBe(true);
+	expect(validity.answering.aborted).toBe(true);
+	first.close();
+	await held.closed;
+	// A closed entry no longer follows the path when its identity comes back.
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 1n });
+	expect(validity.signal.aborted).toBe(true);
+	newer.close();
+	held.close();
+});
+
+test("a cached path's pick, kept up to date by each announce and withdraw, matches one ranked afresh", () => {
+	const path = Path.from("a/b/c");
+	const prefixes = ["a/b/c", "a/b", "a", "", "a/x"].map((prefix) => Path.from(prefix));
+	const identities = [undefined, Identity.parse("x"), Identity.parse("y")];
+	const route = fc.record({
+		identity: fc.constantFrom(...identities),
+		epoch: fc.constantFrom(0n, 0n, 1n),
+		cost: fc.constantFrom(0n, 0n, 1n),
+		claimed: fc.boolean(),
+		above: fc.constantFrom(0n, 0n, 1n),
+		draining: fc.constantFrom(false, false, true),
+	});
+	const op = fc.record({
+		prefix: fc.nat(prefixes.length - 1),
+		owner: fc.nat(2),
+		withdraw: fc.boolean(),
+		restart: fc.boolean(),
+		// Whether a third cache, not yet holding the path, picks it before this change and caches
+		// it after, as a consume racing an announcement does.
+		late: fc.boolean(),
+		route,
+	});
+	fc.assert(
+		fc.property(fc.array(op, { minLength: 10, maxLength: 60 }), (ops) => {
+			const owners = [{}, {}, {}];
+			// One cache holds a consume of the path, so each change updates its ranking in place;
+			// the other holds none, so each pick ranks every announcement afresh.
+			const cached = new BroadcastCache();
+			const fresh = new BroadcastCache();
+			const late = new BroadcastCache();
+			let caught = false;
+			const source = new Producer();
+			// Pinned rather than blind, so no announcement lets it go.
+			cached.insert(path, cached.pinned(path, Identity.parse("held")), source.consume());
+			// A blind pick is a fresh object each time: no announcement won.
+			const pick = (cache: BroadcastCache) => {
+				const { route } = cache.identity(path);
+				return "hops" in route ? route : undefined;
+			};
+			for (const { prefix, owner, withdraw, restart, late: catching, route } of ops) {
+				// One object for all, so a pick names which announcement won.
+				const announced = { ...WireRoute.default, ...route };
+				const catches = catching && !caught;
+				if (catches) late.identity(path);
+				for (const cache of [cached, fresh, late]) {
+					if (withdraw) cache.withdraw(prefixes[prefix], owners[owner]);
+					else cache.announce(prefixes[prefix], owners[owner], announced, restart);
+				}
+				if (catches) {
+					late.insert(path, late.pinned(path, Identity.parse("held")), source.consume());
+					caught = true;
+				}
+				expect(pick(cached)).toBe(pick(fresh));
+				if (caught) expect(pick(late)).toBe(pick(fresh));
+			}
+			source.close();
+		}),
+		{ numRuns: 300 },
+	);
 });

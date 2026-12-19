@@ -71,7 +71,25 @@ pub use device::request_device;
 pub use renderer::{Config, Renderer};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	/// The instance tests open devices on: Direct3D12 alone on Windows, which is
+	/// what [`export`](super::export) shares textures through there.
+	///
+	/// Vulkan and OpenGL on Windows load NVIDIA's ICD, whose thread-detach
+	/// handler and instance creation take the loader lock and the driver's own
+	/// lock in opposite orders. Creating an instance while another test's thread
+	/// exits then deadlocks the whole test process.
+	pub(crate) fn instance() -> wgpu::Instance {
+		#[cfg(target_os = "windows")]
+		let backends = wgpu::Backends::DX12;
+		#[cfg(not(target_os = "windows"))]
+		let backends = wgpu::Backends::all();
+		wgpu::Instance::new(wgpu::InstanceDescriptor {
+			backends,
+			..wgpu::InstanceDescriptor::new_without_display_handle()
+		})
+	}
+
 	/// An application typically decodes on one task and draws on another, so
 	/// the renderer has to cross threads like the rest of the crate's handles.
 	/// Compile-time check; fails per-platform if an imported GPU handle

@@ -89,8 +89,22 @@ read or accept (an unknown field, a `revalidate` without `expires`, an invalid
 good, as `Unauthorized`, since asking again gets the same answer. WebSocket admission
 happens after SETUP, just like QUIC, so auth never fails the upgrade: rejected
 credentials (401 or 403) close the session as `Unauthorized`, or as `Expired`
-or `MalformedAuthToken` for those reasons, which stops the client's reconnect
-loop, and an unreachable auth server closes it with application code 502.
+or `MalformedAuthToken` for those reasons, and an unreachable auth server closes
+it with application code 502. A close before the client's first session on a URL
+was admitted stops its reconnect loop, whatever the code: new `tokens` alone do
+not restart it, a new URL or a disable and re-enable does.
+
+**Refusal detail.** A `forbidden` refusal may add a `detail`, 1 to 32 of `a-z`,
+`0-9`, `_`, and `-`, such as `{"reason":"forbidden","detail":"plan-limit"}`, naming
+why in the application's own terms. An application that [embeds](/bin/relay/#embed)
+the relay sets `auth.codes` (`moq_relay::auth::Codes`, or `Auth::with_codes` on an `Auth` it
+builds, whose own accept loop rejects with `Auth::session_error`) to map a detail it recognizes to
+an application session code, which a forbidden session then closes with, at admission,
+on a revalidation, and for an in-band token, instead of `Unauthorized`. Map outside
+400 to 599, which the relay already uses for HTTP statuses such as 502. A detail it does not
+recognize, or any detail without that mapping, still closes the session as `Unauthorized`.
+An invalid detail reads as absent and keeps the reason. HTTP refusals and the
+`sessions_refused` counters never depend on the detail.
 
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
 same `root`, `mounts`, and publish `exclude_hidden` resizes the live session in place, narrower or wider,
@@ -105,11 +119,15 @@ credential's grant, which closes the session unless an
 `label` keeps the session and moves its later stats. Any other failure retries with backoff and the session lives
 until `expires`, so an outage always has the bound the server chose. A grant
 with `revalidate` must set `expires` for that reason. A session that
-reaches `expires` closes as `Expired` rather than `Unauthorized`, which also
-stops the reconnect loop: refresh the token, then reconnect with the new URL.
+reaches `expires` closes as `Expired` rather than `Unauthorized`. Once a URL has
+admitted a session, the client keeps redialing it with backoff after any close,
+`Expired` included, presenting whatever credentials it holds then: a
+`Moq.Connection` given renewing `tokens` recovers on the next dial, while one
+whose only credential is an expired `?jwt=` in its URL keeps being refused with
+`Expired` until it is given a new URL.
 
 **End.** Every close reports `end` with the reason, the duration, and the
-bytes sent and received. An event with `auth` names one attached credential;
+bytes sent and received, plus the refusal's `detail` when a revalidation ended it as `forbidden`. An event with `auth` names one attached credential;
 its `end` releases only that credential. Without `auth`, `end` closes the
 connection, after every attachment has reported its own end. A shutdown waits
 for these reports before exiting. Auth servers must accept `attach` and handle `auth` before enabling
@@ -304,14 +322,20 @@ form any more, so a verifier that reads only `put` and `get`, such as moq-relay
 A role may cap its bitrate, in bits per second, by naming its prefixes as
 `{"path":["alice"],"rate":8000000}` in a token or an auth-server grant. A
 `publish` cap bounds what the session sends the relay, and a `subscribe` cap
-what the relay sends it, QUIC overhead and retransmissions included. Each
-averages over a second, with one second of the rate as a burst. Older relays
-refuse a capped role rather than drop the cap.
+what the relay sends it. Each direction can burst by one second of its rate.
+Older relays refuse a capped role.
 
-Only QUIC and WebTransport on the tokio or io\_uring listener enforce caps.
-Every other transport refuses a capped grant (WebSocket, `tls://` and
-plaintext qmux over TCP, Unix sockets, and HTTP `/fetch` and `/announced`),
-whether it arrives at connect, in band, or at revalidation. When in-band tokens
+QUIC and WebTransport count QUIC overhead and retransmissions. WebSocket counts bytes on
+the upgraded stream, including framing but excluding TLS and TCP overhead.
+Pacing starts at admission. Bytes already buffered during SETUP do not
+count toward the burst. TCP can queue more bytes before the publisher
+feels backpressure. On Linux, setting the send buffer disables autotuning.
+Lifting the cap requests the system maximum, so the kernel buffer limit
+can still constrain throughput on long paths.
+`tls://`, plaintext qmux over TCP, Unix sockets and HTTP `/fetch` and
+`/announced` refuse capped grants.
+
+When in-band tokens
 add grants to one session, each direction takes the highest cap among them, and
 a grant giving that direction paths without a cap lifts it. A cap changed at
 revalidation applies to the live session.

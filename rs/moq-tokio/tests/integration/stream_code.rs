@@ -78,7 +78,9 @@ async fn refused_code(server: &Server, alpn: &str) -> Option<driver::VarInt> {
 
 	let mut roots = rustls::RootCertStore::empty();
 	roots.add(server.cert.clone()).expect("root");
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_root_certificates(roots)
 		.with_no_client_auth();
 	tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];

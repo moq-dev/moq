@@ -3,7 +3,7 @@
 The IETF Internet-Draft specifications for Media over QUIC (MoQ), in
 [kramdown-rfc](https://github.com/cabo/kramdown-rfc) markdown. Each
 `draft-lcurley-*.md` is a standalone draft; the protocols and formats they
-specify are implemented by the Rust and JS code elsewhere in this repo.
+specify include third-party proposals. See each draft's implementation status for coverage.
 
 ## Building
 
@@ -46,7 +46,7 @@ All provisional MOQT code points stay outside the Mandatory Track Property range
 
 | Registry | Value | Name | Draft |
 |:---------|:------|:-----|:------|
-| MOQT Setup Options | `0x40B54` | `HOP_ID` | `draft-lcurley-moq-cluster` |
+| MOQT Setup Options | `0x40B54` | `HOP_ID` (legacy) | `draft-lcurley-moq-cluster` |
 | MOQT Setup Options | `0x40B56` | `RELAY_COST` | `draft-lcurley-moq-cluster` |
 | MOQT Message Parameters | `0x40B57` | `HOP_PATH` | `draft-lcurley-moq-cluster` |
 | MOQT Message Parameters | `0x40B58` | `ROUTE_COST` | `draft-lcurley-moq-cluster` |
@@ -60,6 +60,8 @@ All provisional MOQT code points stay outside the Mandatory Track Property range
 | MOQ Properties (Object) | `0x40B6E` | `INFLATED_SIZE` | `draft-lcurley-moq-flate` |
 | MOQ Properties (Track) | `0x40B70` | `ID_TIMESCALE` | `draft-lcurley-moq-timestamp` |
 | MOQ Properties (Object) | `0x40B72` | `TIMESTAMP_TIE` | `draft-lcurley-moq-timestamp` |
+| MOQ Properties (Object) | `0x40B74` | `GROUP_FIN` | `draft-lcurley-moq-timestamp` |
+| MOQT Setup Options | `0x40B76` | `HOP_ID` (cluster-03) | `draft-lcurley-moq-cluster` |
 | moq-lite Setup Parameters | `0x49455446` | `IETF` | internal relay bridge (reserved, do not reuse) |
 
 ## Contributing

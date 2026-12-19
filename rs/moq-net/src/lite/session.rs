@@ -3,7 +3,7 @@ use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
 	Error, Hop, SessionError, bandwidth,
-	coding::{Reader, Stream, Writer},
+	coding::{Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
 };
 
@@ -127,21 +127,22 @@ impl SetupAccept {
 			.as_mut()
 			.map(|reader| reader.poll_decode_sized::<Setup>(waiter))
 			.unwrap_or(Poll::Pending);
-		let (setup, size) = match result {
+		let (message, size) = match result {
 			Poll::Ready(result) => result?,
 			Poll::Pending => match accept_error {
 				Some(err) => return Poll::Ready(Err(err)),
 				None => return Poll::Pending,
 			},
 		};
-		if session.address() == crate::transport::Address::Uri && setup.path.is_some() {
+		if session.address() == crate::transport::Address::Uri && message.path.is_some() {
 			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		// A stream need not have delivered even its type yet. Keep it intact for the
 		// session instead of letting it block SETUP or dropping it at the handoff.
 		early.append(pending);
 		Poll::Ready(Ok(AcceptedSetup {
-			setup,
+			setup: message,
+			stream: setup.take().expect("decoded SETUP"),
 			size,
 			early: std::mem::take(early),
 		}))
@@ -157,12 +158,25 @@ pub(crate) async fn accept_setup(session: &Transport, version: Version) -> Resul
 
 /// The peer's pre-read SETUP and the streams held until it arrived.
 pub struct AcceptedSetup {
+	/// Keep watching after admission, including any bytes buffered with SETUP.
+	pub stream: Reader<crate::transport::boxed::RecvStream, Version>,
 	/// The SETUP decoded before origin binding.
 	pub setup: Setup,
 	/// The SETUP's encoded size, counted once the session's stats are known.
 	pub size: usize,
 	/// Streams with their type still buffered for the session classifier.
 	pub early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+}
+
+/// Only another byte proves a violation. The session can tear down before FIN arrives.
+pub(super) fn poll_trailing(
+	reader: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+	waiter: &kio::Waiter,
+) -> Poll<Result<(), Error>> {
+	match ready!(reader.poll_has_more(waiter)) {
+		Ok(true) => Poll::Ready(Err(Error::ProtocolViolation)),
+		Ok(false) | Err(_) => Poll::Ready(Ok(())),
+	}
 }
 
 /// Everything one moq-lite session needs to start.
@@ -279,16 +293,12 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	};
 	let routing = our_setup.node.is_some();
 
-	// What the peer's connection credential earns by default: publishing what our
-	// subscribe half accepts (or anything in single-session mode with neither origin
-	// attached, so direct `Session::consume_broadcast` requests are authorized), and
-	// subscribing to what our publish half serves. A missing half otherwise grants nothing.
+	// Without a subscribe origin, only direct requests read from the peer, on any path.
 	let mut peer_grant = crate::auth::Grant::default();
-	peer_grant.publish = match (&publish, &subscribe) {
-		(_, Some(origin)) => origin.allowed(),
-		(None, None) => crate::Prefixes::all(),
-		(Some(_), None) => Default::default(),
-	};
+	peer_grant.publish = subscribe
+		.as_ref()
+		.map(|origin| origin.allowed())
+		.unwrap_or_else(crate::Prefixes::all);
 	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
@@ -306,6 +316,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
+	let tracks = crate::session::Slots::new(limits.tracks);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets
@@ -319,6 +330,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let peer_implementation = crate::setup::PeerImplementation::default();
 	let mut peer_setup_slot = PeerSetup::new(client, session.address())
 		.offer_ietf(our_setup.ietf)
+		.offer_track_resync(our_setup.track_resync)
 		.with_implementation(peer_implementation.clone());
 	// Without AUTH, the server checks a client's credential before its SETUP, which the
 	// client reads only after going live. With AUTH, the AUTH_OK to the connection's own
@@ -335,11 +347,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	if !version.has_setup_stream() {
 		peer_implementation.set(None);
 	}
-	let early = if let Some(accepted) = peer_setup {
+	let (early, trailing) = if let Some(accepted) = peer_setup {
 		peer_setup_slot.set(accepted.setup)?;
-		accepted.early
+		(accepted.early, Some(accepted.stream))
 	} else {
-		Vec::new()
+		(Vec::new(), None)
 	};
 	let peer_setup = peer_setup_slot;
 
@@ -360,6 +372,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
+		probe: our_setup.probe,
 		estimate: estimate.passive(),
 		runtime: runtime.clone(),
 		session: session.clone(),
@@ -390,6 +403,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		auth: auth.clone(),
 		announces,
 		announce_bytes,
+		tracks,
 		viewers,
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
@@ -412,7 +426,14 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		)?;
 	}
 
-	let route_publish = publisher.route_publish(routing);
+	let route_publish = publisher.route_publish({
+		use super::subscriber::route_stream::Start;
+		match (routing, &our_setup.token) {
+			(true, _) => Start::Routing,
+			(false, Some(_)) => Start::Granted,
+			(false, None) => Start::Now,
+		}
+	});
 	let driver = Driver {
 		auth: Present {
 			stats: stats.clone(),
@@ -427,12 +448,12 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		},
 		setup: version
 			.has_setup_stream()
-			.then(|| SendSetup::new(session.clone(), our_setup, version, stats.clone())),
+			.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
 		goaway: Some(SendGoaway::new(session.clone(), goaway, version, stats.clone())),
-		session_stream: setup_stream.map(|stream| stream.with_stats(&stats)),
+		session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
 		ended: None,
 		publisher,
-		subscriber: SubscriberDriver::new(subscriber, early, client, route_publish),
+		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
 		session,
 	};
 
@@ -456,13 +477,14 @@ pub(crate) struct Driver {
 	/// Presenting our tokens, one AUTH stream each.
 	auth: Present,
 	/// Advertising our capabilities, or `None` once sent (or on a version with no
-	/// Setup Stream).
-	setup: Option<SendSetup>,
+	/// Setup Stream). Boxed, so the session keeps no room for it once sent.
+	setup: Option<Box<SendSetup>>,
 	/// Sending our single GOAWAY if the drain trigger fires, or `None` once done.
 	goaway: Option<SendGoaway>,
 	/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
-	/// the publisher and subscriber keep running while it sits idle.
-	session_stream: Option<Stream<Transport, Version>>,
+	/// the publisher and subscriber keep running while it sits idle. Boxed, so a
+	/// current version keeps no room for it.
+	session_stream: Option<Box<Stream<Transport, Version>>>,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
@@ -508,7 +530,11 @@ impl Driver {
 				self.session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
-				tracing::warn!(%err, "session error");
+				if self.session.closing().is_local() {
+					tracing::info!("session closed");
+				} else {
+					tracing::warn!(%err, "session error");
+				}
 				self.session.abort(
 					err,
 					crate::lite::error::to_session_code(&SessionError::from(err)),
@@ -640,6 +666,13 @@ struct PresentToken {
 	state: PresentState,
 }
 
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(
+		clippy::large_enum_variant,
+		reason = "each active token holds its AUTH stream for the grant's lifetime, so boxing would add an allocation per presentation"
+	)
+)]
 enum PresentState {
 	Open {
 		token: bytes::Bytes,
@@ -672,8 +705,6 @@ impl kio::Task for PresentToken {
 					| PresentState::Run { answered: true, .. }
 					| PresentState::Retry { answered: true, .. }
 			);
-			// The transport evicting the stream here under receive pressure is no reply at all.
-			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
@@ -684,15 +715,6 @@ impl kio::Task for PresentToken {
 			if self.session.poll_ending(&kio::Waiter::noop()).is_ready() {
 				return Poll::Ready(());
 			}
-			let err = match err {
-				// A peer that predates AUTH resets a stream type it does not know, and one
-				// that takes no tokens in band refuses the same way: either way, before any
-				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered && !evicted => Error::Stream(crate::StreamError::NotSupported),
-				// A malformed reply, truncated ones included, is the peer breaking the session
-				// protocol, not refusing a token.
-				err => crate::auth::protocol_error(err),
-			};
 			if let Some(delay) = self.handle.retry(self.id, &err) {
 				tracing::debug!(%err, ?delay, "auth token presenting again");
 				self.state = PresentState::Retry {
@@ -701,19 +723,7 @@ impl kio::Task for PresentToken {
 				};
 				continue;
 			}
-			match &err {
-				Error::Stream(crate::StreamError::Cancel)
-				| Error::Stream(crate::StreamError::NotSupported)
-				| Error::Transport(_)
-				| Error::IdleTimeout
-				| Error::Session(_) => {
-					tracing::debug!(%err, "auth token ended")
-				}
-				err => tracing::warn!(%err, "auth token ended"),
-			}
-			if let Error::ProtocolViolation = err {
-				self.violation.lock().get_or_insert(err.clone());
-			}
+			tracing::debug!(%err,"auth token ended");
 			self.handle.ended(self.id, err);
 			return Poll::Ready(());
 		}
@@ -721,10 +731,20 @@ impl kio::Task for PresentToken {
 }
 
 impl PresentToken {
+	fn violation(&self) -> Poll<Error> {
+		self.violation.lock().get_or_insert(Error::ProtocolViolation);
+		Poll::Ready(Error::ProtocolViolation)
+	}
+
 	/// Run the stream, resolving with why the token ended.
 	fn poll_present(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Withdrawal must wake a presentation even while opening the stream
+			// or flushing AUTH. Neither wait has to make progress on its own.
+			if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
+				return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
+			}
 			match &mut self.state {
 				PresentState::Open { token, answered } => {
 					// After a GOAWAY, sent or received, the peer must not see new streams.
@@ -752,27 +772,28 @@ impl PresentToken {
 					if let Err(err) = ready!(stream.writer.poll_flush(waiter)) {
 						return Poll::Ready(err);
 					}
-					// Withdrawn: closing the stream is what tells the peer.
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
-					}
-					let reply = match ready!(stream.reader.poll_decode_maybe::<super::AuthReply>(waiter)) {
-						Ok(Some(reply)) => reply,
+					let reply = match ready!(stream.reader.poll_recv::<super::AuthReply>(waiter)) {
+						Recv::Message(reply) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => {
+						Recv::Ended if *answered => {
 							self.handle.finished(self.id);
 							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 						}
-						Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
-						Err(err) => return Poll::Ready(err),
+						Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
+						// Older peers refuse an unknown AUTH stream before any reply. Local eviction is retryable.
+						Recv::Reset(_, ResetKind::Stream(_)) if !*answered && !stream.reader.evicted() => {
+							return Poll::Ready(Error::Stream(crate::StreamError::NotSupported));
+						}
+						Recv::Reset(err, _) => return Poll::Ready(err),
+						Recv::Malformed(_) | Recv::Truncated(_) => return self.violation(),
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
 							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
-								Some(None) => return Poll::Ready(Error::ProtocolViolation),
+								Some(None) => return self.violation(),
 								expires => expires.flatten(),
 							};
 							*answered = true;
@@ -788,25 +809,22 @@ impl PresentToken {
 						super::AuthReply::Error(refused) => {
 							// Session codes are u32 everywhere else, so a wider one is malformed.
 							let Ok(code) = u32::try_from(refused.code) else {
-								return Poll::Ready(Error::ProtocolViolation);
+								return self.violation();
 							};
 							let err = match crate::SessionError::from_code(code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
-								code => Error::Session(code),
+								code => {
+									self.handle.refused(self.id, refused.undecided());
+									Error::Session(code)
+								}
 							};
 							tracing::warn!(%err, reason = %refused.reason, "auth token refused");
-							if !matches!(err, Error::Stream(crate::StreamError::NotSupported)) {
-								self.handle.refused(self.id, refused.undecided());
-							}
 							*answered = true;
 							return Poll::Ready(err);
 						}
 					}
 				}
 				PresentState::Retry { deadline, answered } => {
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
-					}
 					ready!(deadline.poll(waiter));
 					let answered = *answered;
 					let token = match self.handle.reopen(self.id) {
@@ -829,10 +847,11 @@ fn poll_session_stream(stream: &mut Stream<Transport, Version>, waiter: &kio::Wa
 	let mut budget = kio::coop::Budget::new(32);
 	loop {
 		ready!(budget.poll_yield(waiter));
-		match ready!(stream.reader.poll_decode_maybe::<SessionInfo>(waiter)) {
-			Ok(Some(_info)) => {}
-			Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
-			Err(err) => return Poll::Ready(err),
+		match ready!(stream.reader.poll_recv::<SessionInfo>(waiter)) {
+			Recv::Message(_) => {}
+			Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+			Recv::Reset(err, _) => return Poll::Ready(err),
+			Recv::Malformed(_) | Recv::Truncated(_) => return Poll::Ready(Error::ProtocolViolation),
 		}
 	}
 }
@@ -844,7 +863,7 @@ struct SendSetup {
 	stats: crate::stats::Session,
 	version: Version,
 	session: Transport,
-	setup: Box<Setup>,
+	setup: Setup,
 	open: crate::transport::open::Open,
 	state: SendSetupState,
 }
@@ -856,7 +875,7 @@ impl SendSetup {
 			stats,
 			version,
 			session,
-			setup: Box::new(setup),
+			setup,
 			open: Default::default(),
 			state: SendSetupState::Start,
 		}
@@ -877,7 +896,7 @@ impl SendSetup {
 		let mut writer: Writer<crate::transport::boxed::SendStream, Version> =
 			Writer::new(stream, self.version).with_stats(&self.stats);
 		writer.buffer(&super::DataType::Setup)?;
-		writer.buffer(&*self.setup)?;
+		writer.buffer(&self.setup)?;
 		// Flushing the buffered SETUP, then FIN and wait for the acknowledgement (a
 		// reset racing the FIN would discard the unacked message).
 		wait!(Flush => writer.poll_flush(waiter))?;

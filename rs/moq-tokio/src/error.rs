@@ -108,6 +108,11 @@ pub enum Error {
 	#[error("{0} must be non-zero, or \"none\" for no limit")]
 	ZeroBound(&'static str),
 
+	/// A client dialing from a server's socket was also given a setting that picks its own.
+	/// The payload names the setting.
+	#[error("{0} does not apply to a client dialing from a server's listening socket; leave it unset")]
+	DialerConflict(&'static str),
+
 	/// A QUIC flow-control window is zero or too large to express. The payload names
 	/// which one.
 	#[error("quic {0} must be non-zero and fit a QUIC varint")]
@@ -136,6 +141,15 @@ pub enum Error {
 	#[error("connect timed out after {0:?}")]
 	ConnectTimeout(std::time::Duration),
 
+	/// The client can never dial this URL's scheme; see [`Client::dialable`](crate::Client::dialable).
+	#[error("can't dial {scheme}://: {missing}")]
+	Undialable {
+		/// The URL's scheme.
+		scheme: String,
+		/// What the client lacks to dial it.
+		missing: crate::client::Missing,
+	},
+
 	/// A client certificate is configured, but the URL's scheme can't present it to a
 	/// server authenticated by a trusted root. The payload is the scheme.
 	#[error("{0}:// can't present the client certificate; dial https://, wss://, moqt://, moql://, or tls:// instead")]
@@ -160,9 +174,9 @@ pub enum Error {
 		websocket: Arc<Error>,
 	},
 
-	/// A client CA was configured on a server with no QUIC or `tls://` listener to verify it.
+	/// Client authentication was configured without a QUIC or `tls://` listener.
 	#[error(
-		"mTLS (--listen-tls-root) needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
+		"mTLS needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
 	)]
 	MtlsUnsupported,
 
@@ -459,6 +473,13 @@ mod tests {
 			(Error::RefusedRedirect("bad url".into()), Retry::Never),
 			(Error::NoBackend("none"), Retry::Never),
 			(Error::ClientCertScheme("ws".into()), Retry::Never),
+			(
+				Error::Undialable {
+					scheme: "ftp".into(),
+					missing: crate::client::Missing::Transport,
+				},
+				Retry::Never,
+			),
 			(Error::Panic, Retry::Never),
 			(Error::MoqNet(moq_net::Error::Closed), Retry::Same),
 			(Error::MoqNet(moq_net::SessionError::Unauthorized.into()), Retry::Same),

@@ -3,6 +3,7 @@
 ```ts
 import { $strict } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
+import { Prefixes } from "@moq/net/prefix";
 import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCatch } from "zod/mini";
@@ -721,6 +722,7 @@ export const PeerSchema: ZodMiniObject<{
 	fingerprint: ZodMiniString<string>;
 	issuer: ZodMiniString<string>;
 	name: ZodMiniString<string>;
+	serial: ZodMiniOptional<ZodMiniString<string>>;
 }, $strip>;
 
 export interface Permissions {
@@ -758,7 +760,10 @@ export const PublishSchema: ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodM
 
 export type Refusal = infer<typeof RefusalSchema>;
 
+export const RefusalDetailSchema: ZodMiniString<string>;
+
 export const RefusalSchema: ZodMiniObject<{
+	detail: ZodMiniOptional<ZodMiniCatch<ZodMiniOptional<ZodMiniString<string>>>>;
 	reason: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
 		expired: "expired";
 		forbidden: "forbidden";
@@ -795,6 +800,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -838,6 +844,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -881,6 +888,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -906,6 +914,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		received: ZodMiniInt;
 		sent: ZodMiniInt;
 	}, $strip>;
+	detail: ZodMiniOptional<ZodMiniString<string>>;
 	duration: ZodMiniNumber<number>;
 	event: ZodMiniLiteral<"end">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
@@ -930,6 +939,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -1025,4 +1035,8 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
+
+export namespace path {
+	export function normalize(path: string): string;
+}
 ```

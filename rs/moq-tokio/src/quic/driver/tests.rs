@@ -11,7 +11,7 @@ use std::{
 		Arc, Condvar, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
-	task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+	task::{Context, Poll, Waker},
 };
 
 use crate::quic::driver::Duration;
@@ -581,25 +581,22 @@ async fn wait_idle(endpoint: &Endpoint) {
 	handshake_watchdog(endpoint.wait_idle()).await;
 }
 
-/// A parked `wait_idle` must not hang when the endpoint driver is dropped.
-///
-/// `EndpointDriver::drop` clears the connection senders, which is what makes
-/// the endpoint idle, but it wakes only `incoming`. A caller already parked on
-/// `idle` is therefore never woken, and with the driver gone nothing else can
-/// wake it. `EndpointInner::accept` already guards this same hazard for accepts
-/// that complete after driver loss.
+/// A parked `wait_idle` must wake when dropping the driver clears the connection senders.
 #[test]
 fn wait_idle_returns_when_the_driver_is_dropped() {
 	let _guard = subscribe();
 	let factory = EndpointFactory::new();
 
-	// The endpoint under test owns its runtime, so shutting that runtime down
-	// drops its driver.
+	// A custom socket keeps the endpoint driver on the runtime we shut down.
 	let endpoint_runtime = rt_threaded();
 	let endpoint_handle = endpoint_runtime.handle().clone();
 	let endpoint = {
 		let _guard = endpoint_runtime.enter();
-		factory.endpoint()
+		Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport::Config::default())),
+			localhost_socket(),
+		)
+		.unwrap()
 	};
 	let endpoint_addr = endpoint.local_addr();
 
@@ -648,7 +645,8 @@ fn wait_idle_returns_when_the_driver_is_dropped() {
 	);
 
 	// Dropping the runtime drops the endpoint driver.
-	endpoint_runtime.shutdown_background();
+	drop(endpoint_runtime);
+	assert!(endpoint.inner.slot.is_released());
 
 	let woke = woken.recv_timeout(Duration::from_secs(10)).is_ok();
 	drop(connection);
@@ -956,6 +954,11 @@ fn rt_threaded() -> Runtime {
 	Builder::new_multi_thread().enable_all().build().unwrap()
 }
 
+/// A Retry answers the first datagram of a dial, and the redial validates on the rebound socket.
+///
+/// The client's first flight spans two datagrams, and the second can reach the server after the
+/// Retry consumed the attempt's state, as a tokenless Initial of its own. [`HoldUntilRetry`] makes
+/// that the case every run, so the test checks the outcome a network may produce at any time.
 #[tokio::test]
 async fn retry_after_rebind() {
 	let _guard = subscribe();
@@ -965,16 +968,37 @@ async fn retry_after_rebind() {
 	server
 		.rebind(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
 		.unwrap();
+	let held = Arc::new(Mutex::new(HoldState::default()));
+	let socket = wrap_udp_socket(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap();
+	let socket: Box<dyn AsyncUdpSocket> = Box::new(HoldUntilRetry {
+		inner: socket,
+		state: held.clone(),
+	});
+	client.rebind(socket).unwrap();
 
 	timeout(Duration::from_secs(5), async {
 		let connecting = client.dial(server.local_addr(), "localhost").unwrap();
 		let incoming = server.accept().await.unwrap();
+		let client_addr = incoming.remote_address();
 		assert!(incoming.validate_address().is_none(), "a first dial is unvalidated");
 
-		let incoming = server.accept().await.unwrap();
-		let incoming = incoming
-			.validate_address()
-			.expect("the Retry token validates the redial");
+		// Each late datagram of the first flight starts a tokenless attempt, which gets a Retry
+		// the client ignores (RFC 9000 section 17.2.5.2), until the redial carries the token.
+		let mut late = 0;
+		let incoming = loop {
+			let incoming = server.accept().await.unwrap();
+			assert_eq!(incoming.remote_address(), client_addr);
+			match incoming.validate_address() {
+				Some(incoming) => break incoming,
+				None => late += 1,
+			}
+		};
+		let held = held.lock().unwrap().held;
+		assert!(held > 0, "the first flight spans more than one datagram");
+		assert!(
+			(1..=held).contains(&late),
+			"{late} unvalidated attempts from {held} late datagrams"
+		);
 		let (accepted, connected) = join!(incoming.accept().unwrap(), connecting);
 		let _server_connection = accepted.unwrap();
 		let _client_connection = connected.unwrap();
@@ -983,6 +1007,76 @@ async fn retry_after_rebind() {
 	})
 	.await
 	.expect("retried handshake must complete using the rebound socket");
+}
+
+/// A socket that sends its first datagram and holds the rest until it receives one
+#[derive(Debug)]
+struct HoldUntilRetry {
+	inner: Box<dyn AsyncUdpSocket>,
+	state: Arc<Mutex<HoldState>>,
+}
+
+#[derive(Debug, Default)]
+struct HoldState {
+	sent: bool,
+	received: bool,
+	/// How many datagrams were held
+	held: usize,
+	queue: Vec<(SocketAddr, Vec<u8>, Option<usize>)>,
+}
+
+impl AsyncUdpSocket for HoldUntilRetry {
+	fn poll_recv(
+		&self,
+		cx: &mut Context<'_>,
+		bufs: &mut [IoSliceMut<'_>],
+		meta: &mut [RecvMeta],
+	) -> Poll<io::Result<usize>> {
+		let received = self.inner.poll_recv(cx, bufs, meta);
+		if let Poll::Ready(Ok(_)) = received {
+			let mut state = self.state.lock().unwrap();
+			state.received = true;
+			for (destination, contents, segment_size) in state.queue.drain(..) {
+				self.inner
+					.try_send(&kuic_sock::udp::Transmit {
+						destination,
+						ecn: None,
+						contents: &contents,
+						segment_size,
+						src_ip: None,
+					})
+					.unwrap();
+			}
+		}
+		received
+	}
+
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
+		{
+			let mut state = self.state.lock().unwrap();
+			if state.sent && !state.received {
+				let segments = transmit
+					.segment_size
+					.map_or(1, |size| transmit.contents.len().div_ceil(size));
+				state.held += segments;
+				state
+					.queue
+					.push((transmit.destination, transmit.contents.to_vec(), transmit.segment_size));
+				return Ok(());
+			}
+		}
+		self.inner.try_send(transmit)?;
+		self.state.lock().unwrap().sent = true;
+		Ok(())
+	}
+
+	fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_writable(cx)
+	}
+
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.inner.local_addr()
+	}
 }
 
 #[tokio::test]
@@ -1434,10 +1528,11 @@ async fn forwarded_packets_reach_their_owner() {
 				config.max_udp_payload_size,
 			)
 			.unwrap();
-			Endpoint::forwarding(
+			Endpoint::start(
 				config.with_server(factory.server_config(transport::Config::default())),
-				UdpSocket::bind(localhost).unwrap(),
-				forward,
+				UdpSocket::bind(localhost).unwrap().into(),
+				Some(forward),
+				std::convert::identity,
 			)
 			.unwrap()
 		})
@@ -1526,10 +1621,11 @@ async fn close_releases_the_forward_socket() {
 		config.max_udp_payload_size,
 	)
 	.unwrap();
-	let endpoint = Endpoint::forwarding(
+	let endpoint = Endpoint::start(
 		config.with_server(factory.server_config(transport::Config::default())),
-		UdpSocket::bind(localhost).unwrap(),
-		forward,
+		UdpSocket::bind(localhost).unwrap().into(),
+		Some(forward),
+		std::convert::identity,
 	)
 	.unwrap();
 
@@ -1809,6 +1905,39 @@ async fn connect_self(endpoint: &Endpoint) -> (Connection, Connection) {
 		endpoint.accept().await.unwrap().accept().unwrap().await
 	})
 	.unwrap()
+}
+
+/// Whether a connection offers moq-net its probe target follows the controller `set_congestion`
+/// swaps in, and every offer is the one target, so a session holding it keeps steering the
+/// connection across swaps
+#[tokio::test]
+async fn probe_follows_set_congestion() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let (conn, server) = connect_self(&endpoint).await;
+	// The default, KBR, probes for bandwidth.
+	let probe = conn.probe().expect("KBR probes");
+	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
+	probe.set_target(target);
+
+	conn.set_congestion(Arc::new(kongest::cubic::Config::default()));
+	assert!(conn.probe().is_none(), "CUBIC never probes");
+	assert!(conn.stats().path.cwnd < u64::MAX);
+
+	conn.set_congestion(Arc::new(kongest::bbr3::Config::default()));
+	let probe = conn.probe().expect("BBR3 probes again");
+	assert_eq!(probe.target(), target, "one target across swaps");
+
+	// The swapped-in controller carries the connection.
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&[0xab_u8; 64 * 1024][..]).await.unwrap();
+	drop(send.finish());
+	let mut recv = server.accept_uni().await.unwrap();
+	let data = timeout(Duration::from_secs(10), recv.read_to_end(usize::MAX))
+		.await
+		.expect("timed out")
+		.unwrap();
+	assert_eq!(data.len(), 64 * 1024);
 }
 
 /// Wait until the peer's STOP_SENDING has been processed
@@ -2134,7 +2263,10 @@ fn close_after_its_runtime_stopped_returns() {
 		(server, conns)
 	});
 	drop(runtime);
+	// Dropping the worker pool must also join its reactor, even with live handles.
+	assert!(server.inner.slot.is_released());
 	futures::executor::block_on(server.close(0u32.into(), "done"));
+	assert!(server.inner.slot.is_released());
 }
 
 /// A client that gives up a dial before its first flight leaves the server an Initial that
@@ -2515,48 +2647,19 @@ impl WakeCounter {
 	}
 }
 
+impl std::task::Wake for WakeCounter {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		self.wakes.fetch_add(1, Ordering::SeqCst);
+	}
+}
+
 fn new_count_waker() -> (Waker, Arc<WakeCounter>) {
-	// instance of WakeCounter
 	let counter = Arc::new(WakeCounter::default());
-
-	// convert
-	let waker = unsafe { Waker::from_raw(raw_waker(counter.clone())) };
-	(waker, counter)
-}
-
-fn raw_waker(counter: Arc<WakeCounter>) -> RawWaker {
-	// Store an Arc<WakeCounter> behind the raw pointer.
-	let ptr = Arc::into_raw(counter) as *const ();
-	RawWaker::new(ptr, &VTABLE)
-}
-
-static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref_waker, drop_waker);
-
-unsafe fn clone_waker(data: *const ()) -> RawWaker {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	let cloned = arc.clone();
-	std::mem::forget(arc);
-	raw_waker(cloned)
-}
-
-unsafe fn wake_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	arc.wakes.fetch_add(1, Ordering::SeqCst);
-	// arc drops here
-}
-
-unsafe fn wake_by_ref_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	arc.wakes.fetch_add(1, Ordering::SeqCst);
-	std::mem::forget(arc);
-}
-
-unsafe fn drop_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	drop(unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) });
+	(Waker::from(counter.clone()), counter)
 }
 
 /// A dial to an address the host cannot route fails at once with `NO_VIABLE_PATH`, rather than at
@@ -3285,4 +3388,140 @@ fn fin_lease_survives_a_later_reset() {
 		assert_eq!(recv.read_to_end(3).await.unwrap(), b"bc");
 		assert_eq!(recv.received_reset().await.unwrap(), None);
 	});
+}
+
+#[test]
+fn connection_wakes_wait_until_unlock() {
+	let mutex = super::mutex::Mutex::new(());
+	let (waker, counter) = new_count_waker();
+	let waiter = kio::Waiter::new(waker);
+	let mut list = kio::WaiterList::new();
+	list.register(&waiter);
+	let guard = mutex.lock();
+	list.wake();
+	assert_eq!(counter.wakes(), 0);
+	drop(guard);
+	assert_eq!(counter.wakes(), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn dropping_after_the_final_write_delivers_data_and_fin_together() {
+	use moq_net::transport::poll::SendStream as _;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		let client = crate::quic::web::Session::raw(link.conn.clone());
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		let before = link.conn.stats().frame_tx.stream;
+		let mut data = &b"last"[..];
+		assert!(matches!(
+			send.poll_write_buf_fin(&kio::Waiter::noop(), &mut data),
+			Poll::Ready(Ok(4))
+		));
+		// No yield to the driver or the peer before drop.
+		drop(send);
+		let mut recv = link.peer.accept_uni().await.unwrap();
+		let mut lease = recv.lease(4).await.unwrap();
+		assert!(lease.is_fin());
+		assert_eq!(lease.copy_to_bytes(4), &b"last"[..]);
+		lease.release();
+		assert_eq!(link.conn.stats().frame_tx.stream - before, 1);
+	});
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn close_capsule_and_fin_share_a_stream_frame() {
+	use crate::quic::web;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		// Drain the fixture's warmup stream before HTTP/3 accepts its control stream.
+		let mut warmup = link.conn.accept_uni().await.unwrap();
+		assert!(warmup.read_chunk(1).await.unwrap().is_none());
+		let (client, server) = tokio::try_join!(
+			web::Session::connect(link.conn.clone(), url::Url::parse("https://localhost/").unwrap()),
+			async { web::Request::accept(link.peer.clone()).await?.ok().await },
+		)
+		.unwrap();
+		let before = link.peer.stats().frame_tx.stream;
+		server.close(2, "unauthorized");
+		assert!(matches!(client.closed().await, web::Error::Closed(2, reason) if reason == "unauthorized"));
+		assert_eq!(link.peer.stats().frame_tx.stream - before, 1);
+	});
+}
+
+// Zero-length IDs route short headers by address, giving us opaque kuic events without
+// running a handshake or relying on a randomly chosen connection ID.
+fn packets() -> impl FnMut() -> kuic::ConnectionEvent {
+	use kuic::endpoint::{Config, DatagramEvent, Dial, Endpoint, Received};
+	let mut config = Config::default();
+	config.cid_generator = Some(Arc::new(|| Box::new(kuic::RandomConnectionIdGenerator::new(0))));
+	let mut endpoint = Endpoint::new(config, true).unwrap();
+	let remote = "127.0.0.1:443".parse().unwrap();
+	let client = kuic::client::Config::with_root_certificates(EndpointFactory::new().roots()).unwrap();
+	let now = kio::clock::Instant::now();
+	endpoint
+		.connect(
+			now,
+			Dial {
+				config: &client,
+				remote,
+				server_name: "localhost",
+			},
+		)
+		.unwrap();
+	move || {
+		let packet = Received {
+			remote,
+			local_ip: None,
+			ecn: None,
+			data: bytes::BytesMut::from(&[0x40; 32][..]),
+			arrival: None,
+		};
+		let Some(DatagramEvent::ConnectionEvent(_, event)) = endpoint.handle(now, packet, &mut Vec::new()) else {
+			panic!("expected a routed packet")
+		};
+		event
+	}
+}
+
+#[test]
+fn a_full_connection_drops_only_new_datagrams() {
+	use super::{ConnectionEvent, IO_LOOP_BOUND, events::channel};
+	let mut packet = packets();
+	let (tx, mut rx) = channel(64);
+	let mut cx = Context::from_waker(Waker::noop());
+	// A last GRO batch can arrive one packet before the endpoint would yield.
+	let capacity = IO_LOOP_BOUND - 1 + kuic_sock::udp::BATCH_SIZE * 64;
+	for _ in 0..=capacity {
+		tx.send(ConnectionEvent::Datagram(packet())).unwrap();
+	}
+	tx.send(ConnectionEvent::Rebind).unwrap();
+	tx.send(ConnectionEvent::NewIdentifiers(packet())).unwrap();
+	tx.send(ConnectionEvent::Close {
+		error_code: VarInt::from_u32(0),
+		reason: String::new(),
+	})
+	.unwrap();
+	assert_eq!(rx.close(), Some((VarInt::from_u32(0), String::new())));
+	drop(tx);
+	for _ in 0..capacity {
+		assert!(matches!(
+			rx.poll_recv(&mut cx),
+			Poll::Ready(Some(ConnectionEvent::Datagram(_)))
+		));
+	}
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::Rebind))
+	));
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::NewIdentifiers(_)))
+	));
+	assert!(matches!(
+		rx.poll_recv(&mut cx),
+		Poll::Ready(Some(ConnectionEvent::Close { .. }))
+	));
+	assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(None)));
 }

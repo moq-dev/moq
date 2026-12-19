@@ -4,7 +4,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-args=("$@")
+bench=("$root/bench/lock.sh" nix run "$root#swole" -- bench "$@")
 
 cargo=false
 for arg in "$@"; do
@@ -12,7 +12,7 @@ for arg in "$@"; do
         cargo=true
     elif [[ $cargo == true ]]; then
         # A Cargo argument after `--` selects for itself.
-        exec "$root/bench/lock.sh" nix run --inputs-from "$root" swole -- bench "${args[@]}"
+        exec "${bench[@]}"
     fi
 done
 
@@ -24,5 +24,5 @@ fi
 # Captured first, so a failure stops the run instead of leaving the selection empty.
 selected=$(python3 "$root/bench/targets.py" ${base[@]+"${base[@]}"})
 mapfile -t selection <<<"$selected"
-[[ $cargo == true ]] || args+=(--)
-exec "$root/bench/lock.sh" nix run --inputs-from "$root" swole -- bench "${args[@]}" "${selection[@]}"
+[[ $cargo == true ]] || bench+=(--)
+exec "${bench[@]}" "${selection[@]}"

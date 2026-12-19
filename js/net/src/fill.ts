@@ -33,8 +33,11 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/** Record `[start, end)` as never to be delivered: the source does not have them. */
-	drop(start: bigint, end: bigint): void;
+	/**
+	 * Record `[start, end)` as never to be delivered: the source does not have them. `answer` is the
+	 * whole fill it answers, whose other verdicts trimming spares until its readers take them.
+	 */
+	drop(start: bigint, end: bigint, answer: Run): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -47,9 +50,9 @@ export interface FillTrack {
 	 * in place of its cached copy. `info` commits the track's {@link Info} first if it has none.
 	 */
 	flight(key: bigint, frame: number, info: Info | undefined): GroupProducer;
-	/** Whether the track closed, so nothing more can be served. */
+	/** Whether the track closed with no history left to serve, so nothing more can be served. */
 	closed(): boolean;
-	/** Settles once the track closes. */
+	/** Settles once {@link closed} holds. */
 	readonly released: GetPromise<unknown>;
 	/** Create a group at any key, as {@link Requests.createGroup} does. */
 	createGroup(frame: Frame): GroupProducer;
@@ -64,6 +67,8 @@ export interface FillTrack {
 	 * publisher never produced, except `taken`, which a fill already handed out still answers.
 	 */
 	skipUnclaimed(taken: readonly Run[]): void;
+	/** The last handler closed: a released track's history, if it served any, ends. */
+	idle(): void;
 }
 
 /**
@@ -120,13 +125,7 @@ export interface Flying {
 
 // The fill operations a handle runs against the state it came from; assigned in its static block.
 let fillOps: {
-	accept(
-		state: FillState,
-		pending: Pending,
-		key: bigint,
-		info: Info | undefined,
-		frame?: number,
-	): GroupProducer | undefined;
+	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
 	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
@@ -151,6 +150,8 @@ class Pending {
 	// A flight's: the frame its copy starts at. See {@link FillState.fly}.
 	readonly flight?: number;
 	readonly askers = new Set<Asker>();
+	// Single-group asks that joined a wider fill. A publisher may serve only these.
+	readonly alone = new Map<Asker, Run[]>();
 	// The groups answered: accepted, delivered live, dropped, or refused.
 	readonly resolved: Run[] = [];
 	// The groups no reader read any more at some point: withdrawn for good, so a handler that
@@ -231,6 +232,11 @@ export class FillState {
 		return this.#handlers > 0 && !this.#track.closed();
 	}
 
+	/** Whether a handler is open, whether or not the track still takes fills. */
+	get handled(): boolean {
+		return this.#handlers > 0;
+	}
+
 	/** Whether a fill is out that a reader could join, handler or not. */
 	get active(): boolean {
 		return this.#pending.size > 0;
@@ -245,6 +251,11 @@ export class FillState {
 		if (start >= end || this.#track.closed()) return [];
 		const asked: Run[] = [];
 		for (const live of this.#overlapping(start, end)) {
+			if (end === start + 1n && live.pending.end > live.pending.start + 1n) {
+				const keys = live.pending.alone.get(asker) ?? [];
+				insertRun(keys, start, end);
+				live.pending.alone.set(asker, keys);
+			}
 			if (!live.pending.askers.has(asker)) {
 				live.pending.askers.add(asker);
 				live.pending.bump();
@@ -357,6 +368,7 @@ export class FillState {
 	leave(asker: Asker, only?: Pending): void {
 		for (const pending of only ? [only] : this.#pending) {
 			if (!pending.askers.delete(asker)) continue;
+			pending.alone.delete(asker);
 			this.#judge(pending);
 		}
 	}
@@ -372,7 +384,24 @@ export class FillState {
 			: this.#overlapping(start, end)) {
 			if (live.pending.askers.has(asker)) judged.add(live.pending);
 		}
-		for (const pending of judged) this.#judge(pending);
+		for (const pending of judged) {
+			const keys = pending.alone.get(asker);
+			if (keys) {
+				const kept = keys.flatMap((run) => asker.wants(run.start, run.end));
+				if (kept.length) pending.alone.set(asker, kept);
+				else pending.alone.delete(asker);
+			}
+			this.#judge(pending);
+		}
+	}
+
+	// Keep the earlier answers to the same fill when its remaining keys are skipped.
+	answerSpan(start: bigint, end: bigint): Run {
+		for (const { pending } of this.#overlapping(start, end)) {
+			start = min(start, pending.start);
+			end = max(end, pending.end);
+		}
+		return { start, end };
 	}
 
 	/** Group `key` landed in the cache, through a fill or live: it is answered. */
@@ -399,6 +428,18 @@ export class FillState {
 			owing.add(live.pending);
 		}
 		for (const pending of owing) this.#resolve(pending, start, end);
+	}
+
+	/**
+	 * A release cut the track at `edge`, so no group at or past it can ever be created: no fill
+	 * owes one, and its handler no longer wants one, as the Rust `fill::Inner::wanted` stops at the
+	 * track's limit. What lies below stays owed.
+	 */
+	cut(edge: bigint): void {
+		for (const pending of [...this.#pending]) {
+			if (pending.floor >= edge) this.#finish(pending);
+			else if (!pending.exclusive) this.#resolve(pending, edge, pending.end);
+		}
 	}
 
 	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
@@ -456,6 +497,7 @@ export class FillState {
 			if (pending.exclusive) this.#finish(pending);
 			else this.#settle(pending);
 		}
+		this.#track.idle();
 	}
 
 	/**
@@ -512,7 +554,7 @@ export class FillState {
 			if (owed.length > 0) pending.flown ??= { kind: "dropped" };
 		} else {
 			if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-			for (const run of owed) this.#track.drop(run.start, run.end);
+			for (const run of owed) this.#track.drop(run.start, run.end, pending);
 		}
 		this.#finish(pending);
 	}
@@ -538,12 +580,12 @@ export class FillState {
 
 	static {
 		fillOps = {
-			accept: (state, pending, key, info, frame = 0) => {
+			accept: (state, pending, key, info) => {
 				if (pending.flight !== undefined) {
 					if (key !== pending.start)
 						throw new RangeError(`group ${key} is outside the flight of ${pending.start}`);
 					if (pending.unresolved().length === 0) return undefined;
-					const group = state.#track.flight(key, frame, info);
+					const group = state.#track.flight(key, pending.flight, info);
 					pending.flown = { kind: "flight", group };
 					// Boarded before the handler writes a frame, so the copy is wanted from the start.
 					for (const rider of pending.askers) (rider as Rider).board(group);
@@ -591,7 +633,7 @@ export class FillState {
 				}
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end);
+					state.#track.drop(run.start, run.end, pending);
 				}
 				state.#resolve(pending, start, end);
 			},
@@ -628,18 +670,13 @@ export class FillState {
 	}
 }
 
+/** Groups within a wider run that a reader asked for individually. @internal */
+export let askedAlone: (fill: FillGroups, start: bigint, end: bigint) => Run[];
+
 /** The still-wanted runs of a fill, in ascending order. @internal */
 export let wantedRuns: (fill: FillGroups) => Run[];
-/**
- * The frame a flight fill's copy starts at, or undefined for any other fill: its handler serves
- * its one group from there with {@link acceptFlight}. @internal
- */
-export let flightFrame: (fill: FillGroups) => number | undefined;
-/**
- * Accept a flight fill's group from its {@link flightFrame}, rather than from frame 0 as
- * {@link FillGroups.accept} does, for a handler that serves part of a group. @internal
- */
-export let acceptFlight: (fill: FillGroups, info?: Info) => GroupProducer | undefined;
+/** Whether the fill serves a private copy, even when it starts at frame zero. @internal */
+export let isFlight: (fill: FillGroups) => boolean;
 /**
  * Wait for a change to the groups or readers of a fill, which a lost {@link race} releases.
  * @internal
@@ -733,7 +770,9 @@ export class Requests {
 	 * Wait until readers miss a run of groups, returning the {@link FillGroups} to serve, including
 	 * the group containing a reader's time start that no cached group places (see
 	 * {@link FillGroups.floor}). Resolves `undefined` once the track closes with nothing queued, or
-	 * this handle closes, even while it waits.
+	 * this handle closes, even while it waits. A track its broadcast keeps for its history once
+	 * released counts as closed only once the last handle or the broadcast closes, so a handler
+	 * keeps serving the groups below where it was cut until then.
 	 */
 	async requestedFill(): Promise<FillGroups | undefined> {
 		const pending = await this.#state.next(this.#closed);
@@ -750,8 +789,10 @@ export class Requests {
 	 * produced stays owed while a handle lives, since that handle may still create it: an ordered
 	 * reader waits on it, locally or through a relay. Once the last handle closes, every such key is
 	 * skipped, except those a fill already handed out still answers. A key already skipped throws
-	 * {@link Skipped}, a timestamp that doesn't match the track {@link TimestampMismatch}, and the
-	 * reserved key 2^64-1 a `RangeError`.
+	 * {@link Skipped}, and the reserved key 2^64-1 a `RangeError`. Spans never overlap, so a
+	 * timestamp that doesn't match the track, at or below a lower group's latest frame or inside its
+	 * finished span, or at or past a higher group's start throws {@link TimestampMismatch}, before
+	 * any group exists.
 	 *
 	 * A key another group holds is replaced: the new group takes the slot, and readers already
 	 * draining the old one keep it. The same broadcast, track, and group key always name the same
@@ -813,7 +854,8 @@ export class Requests {
 	 * Stop serving. The last handle closing skips every key below the newest group the track's own
 	 * publisher never produced, since no handle is left to create it, except those a fill already
 	 * handed out still answers; then it names every miss still queued dropped, so its readers stop
-	 * waiting. A fill already handed out keeps its own handle. Idempotent.
+	 * waiting. A fill already handed out keeps its own handle, except on a released track, whose
+	 * history ends with the last handle, every fill handed out with it. Idempotent.
 	 */
 	close(): void {
 		if (this.#closed.peek()) return;
@@ -821,6 +863,7 @@ export class Requests {
 		this.#state.removeHandler();
 	}
 
+	/** Close the handler, as {@link close} does, at the end of a `using` block. */
 	[Symbol.dispose](): void {
 		this.close();
 	}
@@ -880,14 +923,16 @@ export class FillGroups {
 	static {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
-		flightFrame = (fill) => fill.#pending.flight;
-		acceptFlight = (fill, info) => {
-			const pending = fill.#pending;
-			if (pending.flight === undefined) throw new Error("not a flight");
-			const group = fillOps.accept(fill.#state, pending, pending.start, info, pending.flight);
-			if (group) hooks.keyGroup(group);
-			return group;
+		askedAlone = (fill, start, end) => {
+			const alone: Run[] = [];
+			if (end > start + 1n) {
+				for (const keys of fill.#pending.alone.values()) {
+					for (const run of keys) insertRun(alone, max(start, run.start), min(end, run.end));
+				}
+			}
+			return alone;
 		};
+		isFlight = (fill) => fill.#pending.flight !== undefined;
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
 	}
 
@@ -947,15 +992,22 @@ export class FillGroups {
 		while (this.isWanted(key)) await this.#pending.revision.changed();
 	}
 
+	/** The first frame to write for `key`, zero unless a reader resumes within the start group. */
+	frameStart(key: bigint): number {
+		return key === this.start ? (this.#pending.flight ?? 0) : 0;
+	}
+
 	/**
-	 * Insert group `key` into the track's cache, handing it to the readers waiting on it,
-	 * and return the producer to write its frames into. A live subscription covering it receives
-	 * it too. `info` commits the track's {@link Info} if it has none yet. A key from the
-	 * {@link floor} up to the start answers the start with that group. A cached copy missing its
-	 * first frames, which a reader asked whole, is replaced. A reader that fell behind what the
-	 * cached copy still holds asks a fill of its one group too: that group goes to the readers
-	 * waiting on it alone, never into the cache, so write it whole from frame 0 as any other. It
-	 * ends once its last reader leaves, which a write then reports by throwing.
+	 * Return a producer for `key`. Write from {@link frameStart} for `key`, skipping earlier frames.
+	 * `info` commits the track's {@link Info} if it has none yet.
+	 *
+	 * Normally the group enters the cache and reaches live subscriptions covering it. A key from
+	 * {@link floor} through the start answers the start. A request for a whole group replaces a
+	 * cached copy missing its first frames.
+	 *
+	 * A reader that fell behind the cached copy gets a private copy instead. It ends once its last
+	 * reader leaves, which a write then reports by throwing.
+	 *
 	 * Returns `undefined` if the group was already answered or cached whole. Throws a `RangeError`
 	 * outside the fill, and an error if the track is closed.
 	 *

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Nightly explores fresh sequences; printed settings replay either implementation.
+# MOQ_RESUME_SEED replays each runner's independent random search.
+# Both replay identical histories from vectors/resume-model/regressions.json.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

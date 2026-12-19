@@ -266,11 +266,11 @@ pub fn streams(data: &[u8]) -> bool {
 		};
 		match op {
 			StreamOp::Open => {
-				Streams::new(&mut state, false).open(dir, Default::default());
+				Streams::new(&mut state, &mut pending, false).open(dir, Default::default());
 			}
 			StreamOp::Accept { uni } => {
 				let dir = if uni { Dir::Uni } else { Dir::Bi };
-				Streams::new(&mut state, false).accept(dir);
+				Streams::new(&mut state, &mut pending, false).accept(dir);
 			}
 			StreamOp::Finish { id } => {
 				let _ = crate::send::Stream::new(StreamId(id), &mut state, &mut pending, false).finish();
@@ -524,6 +524,7 @@ fn transport_parameters(side: Side) -> TransportParameters {
 		receive_timestamps_exponent: 3u32.into(),
 		reset_stream_at: true,
 		initial_max_path_id: Some(crate::path::Id(4)),
+		address_discovery: Some(crate::transport_parameters::AddressDiscovery::Both),
 		..TransportParameters::default()
 	};
 	if side.is_client() {
@@ -541,11 +542,12 @@ fn transport_parameters(side: Side) -> TransportParameters {
 }
 
 /// Every frame type the decoder dispatches: RFC 9000's, RESET_STREAM_AT, IMMEDIATE_ACK,
-/// DATAGRAM, ACK_FREQUENCY, ACK_RECEIVE_TIMESTAMPS, and RFC 10069's.
+/// DATAGRAM, ACK_FREQUENCY, ACK_RECEIVE_TIMESTAMPS, OBSERVED_ADDRESS, and RFC 10069's.
 fn frame_types() -> impl Iterator<Item = u64> {
 	(0x00..=0x1f)
 		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
 		.chain(0x3e75..=0x3e7c)
+		.chain([0x9f81a6, 0x9f81a7])
 		.chain([0x03178307, 0x03178308, 0x03178309, 0x0317830a])
 }
 

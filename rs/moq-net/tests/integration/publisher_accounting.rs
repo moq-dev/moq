@@ -65,6 +65,9 @@ enum Step {
 	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
+	/// Have the publisher's pool pay what pressure owes now, as a resize to its own capacity
+	/// does, rather than when a reader's first access settles a debt too small for writes to.
+	Reclaim,
 }
 
 struct Case<'a> {
@@ -185,6 +188,10 @@ impl Publisher {
 						}
 					}
 				}));
+			}
+			Step::Reclaim => {
+				let pool = &self.producer.as_ref().ok_or(moq_net::Error::Closed)?.broadcast().pool;
+				pool.resize(pool.capacity());
 			}
 			Step::Expire => {}
 		}
@@ -350,15 +357,16 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let finished = kio::clock::timeout(TIMEOUT, async {
-		ordered_task.await.unwrap();
-		arrival_task.await.unwrap();
-	})
-	.await;
+	let (ordered_done, arrival_done) = futures::join!(
+		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
+		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
+	);
 	let mut ordered = items.lock().unwrap().clone();
 	let mut arrived = arrivals.lock().unwrap().clone();
-	if finished.is_err() {
+	if ordered_done.is_err() {
 		ordered.push("hang".to_string());
+	}
+	if arrival_done.is_err() {
 		arrived.push("hang".to_string());
 	}
 	arrived.sort();
@@ -373,7 +381,7 @@ async fn check(case: Case<'_>) {
 		let read = case.join.as_ref().map_or(case.ordered, |join| join.arrived);
 		let mut groups: Vec<String> = read
 			.iter()
-			.filter(|item| item.starts_with("group") || **item == "end")
+			.filter(|item| item.starts_with("group") || **item == "end" || **item == "hang")
 			.map(|item| item.to_string())
 			.collect();
 		groups.sort();
@@ -626,6 +634,41 @@ async fn a_dropping_handler_reports_not_found() {
 	.await;
 }
 
+/// A fill handler drops the history below an open track's first drop: the reader learns the gap
+/// below it before any group or end.
+#[kio::test]
+async fn a_dropping_handler_fills_below_an_open_drop() {
+	check(Case {
+		name: "drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::DropGroups(1, 2), Step::Drop],
+		after: &[Step::Finish],
+		early: &["gap 0..2 not found"],
+		ordered: &["gap 0..2 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// The same drop made once the reader already waits, with no finish: the gap still reaches it.
+#[kio::test]
+async fn a_later_open_drop_fills_below_it() {
+	check(Case {
+		name: "later drop above dropped history",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Drop],
+		after: &[Step::DropGroups(1, 2)],
+		early: &[],
+		ordered: &["gap 0..2 not found", "hang"],
+		join: None,
+	})
+	.await;
+}
+
 /// A fill handler refusing every key for now is a gap for the reader that asked, and never
 /// holds its read.
 #[kio::test]
@@ -694,8 +737,8 @@ async fn expired_groups_read_as_the_source() {
 		until: None,
 		before: &[Step::Append(1), Step::Append(3), Step::Expire],
 		after: &[Step::Finish],
-		early: &["gap 0..3 not found", "group 3"],
-		ordered: &["gap 0..3 not found", "group 3", "end"],
+		early: &["gap 1..2 not found", "group 3"],
+		ordered: &["gap 1..2 not found", "group 3", "end"],
 		join: None,
 	})
 	.await;
@@ -716,6 +759,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 			Step::Append(2),
 			Step::Append(3),
 			Step::Append(4),
+			Step::Reclaim,
 		],
 		after: &[Step::Finish],
 		early: &["gap 0..4 not found", "group 4"],
@@ -800,9 +844,9 @@ fn two() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(5000))
 }
 
-/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-/// back: every path names the keys from the time to the next group held not found, and a relay
-/// starts the range there rather than at that group, which would pass over them.
+/// A time start past a group the publisher's cache evicted, with no fill handler to bring
+/// anything back: the skips its appends declared outlast the evicted groups, so every path
+/// places the time across the skip and delivers both groups still in the cache.
 #[kio::test]
 async fn a_time_start_in_an_evicted_group() {
 	check(Case {
@@ -818,8 +862,107 @@ async fn a_time_start_in_an_evicted_group() {
 			Step::Append(4000),
 		],
 		after: &[Step::Finish],
-		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
-		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		early: &["group 3000", "group 4000"],
+		ordered: &["group 3000", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// [`a_time_start_in_an_evicted_group`] once the pool's expiry let go of every group but the
+/// live edge: the time falls in a skip the expiry keeps, so only the expired group at 3000 is
+/// missing.
+#[kio::test]
+async fn a_time_start_in_expired_groups() {
+	check(Case {
+		name: "time in expired",
+		pool: expiring,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+			Step::Expire,
+		],
+		after: &[Step::Finish],
+		early: &["gap 3000..3001 not found", "group 4000"],
+		ordered: &["gap 3000..3001 not found", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// Groups created through a released `Requests` handle that the pool expired are gaps too: the
+/// publisher produced them, so no reader waits on them.
+#[kio::test]
+async fn created_groups_the_pool_expired_are_not_found() {
+	check(Case {
+		name: "created then expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Create(0), Step::Create(1), Step::Release, Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..1 not found", "group 1"],
+		ordered: &["gap 0..1 not found", "group 1", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A track that finished after the pool expired its older groups, before any reader looked: the
+/// finish settles the history, which the readers still learn is gone, past the skip the expiry
+/// keeps.
+#[kio::test]
+async fn a_track_finished_after_expiry() {
+	check(Case {
+		name: "finished after expiry",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(0), Step::Append(1000), Step::Expire, Step::Finish],
+		after: &[],
+		early: &["gap 0..1 not found", "group 1000", "end"],
+		ordered: &["gap 0..1 not found", "group 1000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A bounded read of a track that finished after the pool expired the group it names: the
+/// readers still learn it is gone before the end.
+#[kio::test]
+async fn a_bounded_read_finished_after_expiry() {
+	check(Case {
+		name: "bounded read finished after expiry",
+		pool: expiring,
+		time: None,
+		until: Some(0),
+		before: &[Step::Append(0), Step::Append(1), Step::Expire, Step::Finish],
+		after: &[],
+		early: &["gap 0..1 not found", "end"],
+		ordered: &["gap 0..1 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// Groups created apart through a released `Requests` handle, the lower one expired: the skip
+/// the release declared between them outlives it, so only the expired group is gone.
+#[kio::test]
+async fn sparse_created_groups_the_pool_expired_are_not_found() {
+	check(Case {
+		name: "sparse created then expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Create(0), Step::Create(2), Step::Release, Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..1 not found", "group 2"],
+		ordered: &["gap 0..1 not found", "group 2", "end"],
 		join: None,
 	})
 	.await;
@@ -929,7 +1072,8 @@ async fn a_time_start_in_a_group_below_a_recorded_drop() {
 /// A bounded range can be answered wholly by drops, with no group reaching the copy.
 #[kio::test]
 async fn a_bounded_time_range_in_evicted_groups() {
-	// A warmed copy of a finished track still has to ask upstream to place the time.
+	// The range lies inside a skip the publisher's appends declared, which outlasts the evicted
+	// groups, so every path finds nothing to deliver, a warmed copy of the finished track too.
 	check(Case {
 		name: "bounded time in evicted groups",
 		pool: two,
@@ -944,8 +1088,8 @@ async fn a_bounded_time_range_in_evicted_groups() {
 			Step::Finish,
 		],
 		after: &[],
-		early: &["gap 2500..2901 not found", "end"],
-		ordered: &["gap 2500..2901 not found", "end"],
+		early: &["end"],
+		ordered: &["end"],
 		join: None,
 	})
 	.await;
@@ -988,6 +1132,27 @@ async fn a_live_join_reports_the_groups_its_max_expired() {
 			max: Duration::from_millis(1500),
 			widened: Duration::from_millis(3500),
 			arrived: &["group 0", "group 1000", "group 2000", "group 3000", "group 4000", "end"],
+		}),
+	})
+	.await;
+}
+
+/// A group evicted before a live join is older than its max and must not become an old gap.
+#[kio::test]
+async fn a_live_join_ignores_stale_expired_groups() {
+	check(Case {
+		name: "stale expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(0), Step::Append(1000), Step::Expire],
+		after: &[Step::Finish],
+		early: &["group 1000"],
+		ordered: &["group 1000", "end"],
+		join: Some(Join {
+			max: Duration::from_millis(500),
+			widened: Duration::from_millis(500),
+			arrived: &["group 1000", "end"],
 		}),
 	})
 	.await;
@@ -1111,7 +1276,83 @@ mod parity {
 			})
 		}
 
-		/// Every read that differs from the publisher's own.
+		/// Obligations independent of what any reader observed. Appends and the last writer's
+		/// release skip unproduced keys below the head. A dropping handler answers them as gaps.
+		fn progress(&self, ordered: &[String], arrived: &[String]) -> Result<(), String> {
+			use std::collections::BTreeSet;
+
+			let mut groups = BTreeSet::new();
+			let mut gaps = BTreeSet::new();
+			let mut skipped_to = 0;
+			let mut dropping = false;
+			let mut reading = false;
+			for event in &self.events {
+				match *event {
+					Event::Read => reading = true,
+					Event::Step(Step::Append(key)) => {
+						skipped_to = key;
+						groups.insert(key);
+					}
+					Event::Step(Step::Create(key)) => {
+						groups.insert(key);
+					}
+					Event::Step(Step::DropGroups(start, end)) => {
+						gaps.extend(start.max(skipped_to)..end);
+					}
+					Event::Step(Step::Release) if !dropping => skipped_to = groups.last().copied().unwrap_or(0),
+					Event::Step(Step::Drop) => dropping = true,
+					// Readers already subscribed can take a group before the expiry wait.
+					Event::Step(Step::Expire) if !reading && self.source == Source::Expiring => {
+						while groups.len() > 1 {
+							gaps.insert(groups.pop_first().unwrap());
+						}
+					}
+					_ => {}
+				}
+			}
+
+			// Finish skips the tail between the newest group and any higher drop.
+			let finished = self.events.contains(&Event::Step(Step::Finish));
+			let end = if finished {
+				groups.last().copied().unwrap_or(0)
+			} else {
+				groups.last().max(gaps.last()).map_or(0, |key| key + 1)
+			};
+			let owed = (skipped_to..end).find(|k| !dropping && !groups.contains(k) && !gaps.contains(k));
+			if finished {
+				let blocked = self
+					.events
+					.iter()
+					.any(|e| matches!(e, Event::Step(Step::Refuse | Step::Ignore)));
+				if !blocked && owed.is_none() && ordered.iter().chain(arrived).any(|item| item == "hang") {
+					return Err("finished track hung".into());
+				}
+				return Ok(());
+			}
+
+			for key in &groups {
+				if !arrived.contains(&format!("group {key}")) {
+					return Err(format!("arrival missed group {key}"));
+				}
+			}
+			for key in 0..owed.unwrap_or(end) {
+				if groups.contains(&key) {
+					if !ordered.contains(&format!("group {key}")) {
+						return Err(format!("ordered missed group {key}"));
+					}
+				} else if (gaps.contains(&key) || (dropping && key >= skipped_to))
+					&& !ordered
+						.iter()
+						.filter_map(|item| parse_gap(item))
+						.any(|(start, end, kind)| (start..end).contains(&key) && kind == "not found")
+				{
+					return Err(format!("ordered missed gap at {key}"));
+				}
+			}
+			Ok(())
+		}
+
+		/// Every stalled read or divergence from the publisher's own read.
 		fn differing(&self) -> Vec<String> {
 			let Some((before, after)) = self.split() else {
 				return Vec::new();
@@ -1128,17 +1369,6 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
-			// Known divergence: an open track whose only progress is its own drop, with a fill
-			// handler. Its own readers ask the history below the drop, but a cold copy's start
-			// stays pending, since the publisher resolves no `SUBSCRIBE_START` from a drop
-			// (moq-dev/moq#10214, quest/0.22.0/own-drop-subscribe-start.md).
-			let steps = || before.iter().chain(&after);
-			if !steps().any(|step| matches!(step, Step::Append(_) | Step::Create(_) | Step::Finish))
-				&& steps().any(|step| matches!(step, Step::DropGroups(..)))
-				&& steps().any(|step| matches!(step, Step::Drop | Step::Refuse | Step::Ignore))
-			{
-				return Vec::new();
-			}
 			let warm = self.warm;
 			// The warm reader reads the newest group, so it needs one.
 			if warm && !grouped {
@@ -1148,14 +1378,21 @@ mod parity {
 				let mut wrong = Vec::new();
 				// Warming the publisher's own track is a read there too, which its pool
 				// charges, so a warmed copy reads as a warmed publisher does.
-				let direct = read(&case, 0, warm, unbounded).await;
-				for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
-					let relayed = read(&case, links, warm, relay).await;
-					if relayed != direct {
-						wrong.push(format!(
-							"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
-							relay().capacity()
-						));
+				let mut direct = None;
+				for (links, relay) in [(0, unbounded as fn() -> cache::Pool), (1, unbounded), (2, two)] {
+					let observed = read(&case, links, warm, relay).await;
+					if let Err(reason) = self.progress(&observed.1, &observed.2) {
+						wrong.push(format!("{links} links, warm {warm}: {reason}: {observed:?}"));
+					}
+					if let Some(source) = &direct {
+						if &observed != source {
+							wrong.push(format!(
+								"{links} links, warm {warm}, relay pool {:?}: {observed:?}, direct {source:?}",
+								relay().capacity()
+							));
+						}
+					} else {
+						direct = Some(observed);
 					}
 				}
 				wrong

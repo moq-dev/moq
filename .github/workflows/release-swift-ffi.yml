@@ -81,6 +81,13 @@ jobs:
             --bindings-dir bindings \
             --output release-out
 
+      - name: Resolve and build smoke consumer locally
+        if: github.ref_type != 'tag'
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: |
+          just swift verify-ffi --dry-run --tarball "release-out/moq-ffi-${BUILD_VERSION}-swift-ffi.tar.gz"
+
       - name: Upload Swift package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

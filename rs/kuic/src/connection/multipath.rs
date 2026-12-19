@@ -95,7 +95,7 @@ impl Default for ManyState {
 ///
 /// Kept by the many-path route alone, so a connection on one path holds none of them; the public
 /// path API adds them to [`FrameStats`](super::FrameStats)
-/// (`quest/m3/quic-multipath/path-api.md`).
+/// (`quest/0.23/quic-multipath/path-api.md`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
 	not(any(test, feature = "_fuzz")),
@@ -190,6 +190,37 @@ pub(super) enum Closing {
 	Stopped,
 }
 
+/// Whether a path still answers, since the peer last acknowledged anything new on it
+///
+/// An answering path keeps when the first ack-eliciting 1-RTT packet since then left, which a
+/// probe timeout deciding whether it went silent counts from while another path could take over:
+/// each packet sent after would otherwise push that timeout back, so a path that keeps sending, if
+/// only keep-alive PINGs, would never fail over. A path that answers resets it often, so its
+/// timeout counts from nearer its latest packet, as RFC 9002's does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answering {
+	/// No 1-RTT probe timeout of its fired since
+	Live(Option<Instant>),
+	/// Its first probe timeout since was not silence: the peer was heard on it once an ACK of the
+	/// packet that timeout counts from was due, or an MTU probe was all it had in flight that
+	/// elicits an ACK. The second, counted from the probes the first sent, decides.
+	Probing(Option<Instant>),
+	/// A probe timeout found it silent, until the peer acknowledges something new on it; later
+	/// ones count from its latest packet, as RFC 9002's do
+	Silent,
+}
+
+impl Answering {
+	/// When the oldest packet the peer has not answered left, while it answers
+	#[inline]
+	fn since_mut(&mut self) -> Option<&mut Option<Instant>> {
+		match self {
+			Self::Live(since) | Self::Probing(since) => Some(since),
+			Self::Silent => None,
+		}
+	}
+}
+
 /// What a path of a many-path connection keeps beyond what every path does
 #[derive(Debug)]
 pub(crate) struct ManyPath {
@@ -215,20 +246,29 @@ pub(crate) struct ManyPath {
 	/// How this end wants it used, with the sequence number of the PATH_STATUS that last said so,
 	/// 0 before any did: each change takes the next (RFC 10069 section 3.3)
 	pub(super) status: (Status, u64),
-	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on it
-	/// left, which a probe timeout deciding whether it went silent counts from while another path
-	/// could take over (an excused first one clears it, so its probes time the second): each
-	/// packet sent after would otherwise push that timeout back, so a path that keeps sending, if
-	/// only keep-alive PINGs, would never fail over. A path that answers clears it often, so its
-	/// timeout counts from nearer its latest packet, as RFC 9002's does.
-	pub(super) unacked_since: Option<Instant>,
+	/// Whether it still answers; see [`Answering`]
+	pub(super) answering: Answering,
 	/// The packet number below which what it held in flight already went again elsewhere, so
 	/// data leaving it again, as a peer flipping its status can make it, resends only what is new
 	pub(super) resent_below: u64,
-	/// Its first probe timeout since the peer last acknowledged a packet on it was not silence:
-	/// the peer was heard on it since its oldest unacknowledged packet left, or an MTU probe was
-	/// all it had in flight that elicits an ACK. Read only while that is its one probe timeout.
-	pub(super) excused: bool,
+	/// Whether the peer is known to have validated it too; see [`PeerValidation`]
+	pub(super) peer: PeerValidation,
+}
+
+/// Whether the peer is known to have validated a path, so it may take over from one this end
+/// abandons
+///
+/// A later packet's acknowledgement is no such proof, as the peer still validates a path whose
+/// PATH_RESPONSE was lost; were the path it leaves abandoned meanwhile, a lost challenge would
+/// leave the peer no path and close the connection with `NO_VIABLE_PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PeerValidation {
+	/// Not yet: the 1-RTT packets that carried a PATH_RESPONSE on it, in order, any of which the
+	/// peer acknowledging shows it heard this end answer its challenge. Each is kept while its
+	/// path's sent or loss history still holds it, so they number no more than those do.
+	Pending(Vec<u64>),
+	/// By the handshake, for path 0, or once the peer acknowledged a PATH_RESPONSE sent on it
+	Validated,
 }
 
 impl PathState for ManyPath {
@@ -244,9 +284,9 @@ impl PathState for ManyPath {
 			sent: BTreeMap::new(),
 			pacing: None,
 			status: (Status::Available, 0),
-			unacked_since: None,
+			answering: Answering::Live(None),
 			resent_below: 0,
-			excused: false,
+			peer: PeerValidation::Pending(Default::default()),
 		}
 	}
 
@@ -275,22 +315,39 @@ impl PathState for ManyPath {
 
 	#[inline]
 	fn on_sent(&mut self, now: Instant) {
-		self.unacked_since.get_or_insert(now);
+		if let Some(since) = self.answering.since_mut() {
+			since.get_or_insert(now);
+		}
 	}
 
 	#[inline]
-	fn on_acked(&mut self) {
-		self.unacked_since = None;
+	fn on_acked(&mut self) -> bool {
+		mem::replace(&mut self.answering, Answering::Live(None)) == Answering::Silent
+	}
+
+	#[inline]
+	fn on_moved(&mut self) {
+		if let Some(since) = self.answering.since_mut() {
+			*since = None;
+		}
+	}
+
+	#[inline]
+	fn on_response_sent(&mut self, pn: u64) {
+		// A packet may carry several
+		if let PeerValidation::Pending(sent) = &mut self.peer
+			&& sent.last() != Some(&pn)
+		{
+			sent.push(pn);
+		}
 	}
 
 	#[inline]
 	fn unacked_since(&self) -> Option<Instant> {
-		self.unacked_since
-	}
-
-	#[inline]
-	fn excused(&self) -> bool {
-		self.excused
+		match self.answering {
+			Answering::Live(since) | Answering::Probing(since) => since,
+			Answering::Silent => None,
+		}
 	}
 
 	#[inline]
@@ -324,6 +381,15 @@ impl PathState for ManyPath {
 }
 
 impl Path<Many> {
+	/// Whether it answers: no probe timeout of its was silence since the peer last acknowledged a
+	/// packet on it, which a path with nothing in flight never has. A first one the peer was heard
+	/// through, or that only an MTU probe was out for, is excused, so data it carries fails over one
+	/// probe timeout after it goes silent both ways, and two after only the way out does.
+	#[inline]
+	pub(super) fn is_answering(&self) -> bool {
+		self.route.answering != Answering::Silent
+	}
+
 	/// Where it stands, as [`Conn::path_state`] reports it
 	pub(super) fn state(&self) -> State {
 		match self.route.lifecycle {
@@ -336,7 +402,7 @@ impl Path<Many> {
 	/// Queue again what it holds in flight that no earlier call queued, to go on whichever path
 	/// carries data next
 	fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
-		let numbers = &mut self.spaces[SpaceId::Data];
+		let numbers = &mut self.spaces.data;
 		let from = mem::replace(&mut self.route.resent_below, numbers.next_packet_number);
 		numbers.resend_in_flight(from, pending, streams);
 	}
@@ -428,7 +494,7 @@ impl Multipath {
 }
 
 /// What only a test, the simulator, or the fuzz target asks a connection until the public path
-/// API lands (`quest/m3/quic-multipath/path-api.md`)
+/// API lands (`quest/0.23/quic-multipath/path-api.md`)
 #[cfg_attr(
 	not(any(test, feature = "_fuzz")),
 	allow(dead_code, reason = "crate-private until the public path API lands")
@@ -496,8 +562,9 @@ impl Conn<Many> {
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
 	///
-	/// Errors on a path already abandoned or freed, when no other path is live to carry the
-	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
+	/// Errors on a path already abandoned or freed, when no other path can take over as
+	/// [`Self::can_leave`] has it, or once the connection is closed; [`Self::close`] ends the
+	/// last path instead.
 	pub(crate) fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), path::Error> {
 		if self.state.is_closed() {
 			return Err(path::Error::ConnectionLost);
@@ -505,7 +572,7 @@ impl Conn<Many> {
 		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
 			return Err(path::Error::Unknown);
 		}
-		if self.last_live(id) {
+		if !self.can_leave(id) {
 			return Err(path::Error::Last);
 		}
 		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
@@ -646,45 +713,52 @@ impl Conn<Many> {
 		chosen
 	}
 
-	/// `path` missed its `count`th probe timeout since the peer last acknowledged a packet on it,
-	/// the first or the second. The first is silence unless the peer was heard on it since its
-	/// oldest unacknowledged packet left, as when ACKs queue behind the peer's data on a
-	/// bufferbloated link, or an MTU probe, which a link below the probed size drops, was all it
-	/// had in flight that elicits an ACK. The second is silence if the first was not, so a path
-	/// that fails only the way out goes a timeout later. Silence ranks the paths without it in
-	/// front and, once it carries no data, sends what it has in flight again on the path that does.
+	/// `path` missed a 1-RTT probe timeout, which was due at `due`: the first since the peer last
+	/// acknowledged a packet on it is silence unless the peer was heard on it after the packet that
+	/// timeout counts from should have been acknowledged, a smoothed RTT after it left, as when ACKs
+	/// queue behind the peer's data on a bufferbloated link, or an MTU probe, which a link below the
+	/// probed size drops, was all it had in flight that elicits an ACK. The second is silence if the
+	/// first was not, so a path that fails only the way out goes a timeout later. Silence ranks the
+	/// paths without it in front and, once it carries no data, sends what it has in flight again on
+	/// the path that does.
 	///
 	/// Ranking resends what a path that carried the data holds as the data leaves it; this resends
 	/// what one that did not carry it holds.
 	#[cold]
 	#[inline(never)]
-	pub(super) fn on_pto(&mut self, path: PathId, count: u32) {
-		let p = &mut self.paths[path];
-		match count {
-			1 => {
-				// The oldest ack-eliciting packet not yet acknowledged nor declared lost: what clears
-				// `unacked_since`, an ACK of anything new, may have left it in flight
-				let heard = p.spaces[SpaceId::Data]
-					.sent_packets
-					.range(..)
-					.find(|(_, info)| info.ack_eliciting)
-					.is_some_and(|(_, oldest)| p.route.heard > oldest.time_sent);
+	pub(super) fn on_pto(&mut self, path: PathId, due: Instant) {
+		let excused = match self.paths[path].route.answering {
+			Answering::Live(_) => {
+				// The first runs one probe timeout from the packet it counts from. A busy path hears
+				// the peer's ACKs of the packets before that one until the moment it is cut, so only
+				// what arrives once that packet's own ACK was due shows the peer's packets still get
+				// through.
+				let acked_by = due
+					.saturating_sub(self.pto(path, SpaceId::Data))
+					.saturating_add(self.paths[path].data.rtt.get());
+				let p = &self.paths[path];
+				let heard = p.route.heard >= acked_by;
 				let probe = u64::from(p.data.mtud.in_flight_mtu_probe(SpaceId::Data).is_some());
-				p.route.excused = heard || p.data.in_flight.ack_eliciting <= probe;
-				if p.route.excused {
+				let excused = heard || p.data.in_flight.ack_eliciting <= probe;
+				if excused {
 					trace!(%path, heard, "a first probe timeout that is not silence");
-					// Nor was the path down, so hearing the peer, as the probes' answers or its
-					// data, brings no second timeout forward to find it silent. The second counts
-					// from the probes this one sends, which later packets do not push back.
-					p.probe_when_heard = false;
-					p.route.unacked_since = None;
-					return;
 				}
+				excused
 			}
-			// The first was silence, which ranked already
-			_ if !p.route.excused => return,
-			_ => {}
+			Answering::Probing(_) => false,
+			// Silence ranked already
+			Answering::Silent => return,
+		};
+		let p = &mut self.paths[path];
+		if excused {
+			// Nor was the path down, so hearing the peer, as the probes' answers or its data,
+			// brings no second timeout forward to find it silent. The second counts from the
+			// probes this one sends, which later packets do not push back.
+			p.probe_when_heard = false;
+			p.route.answering = Answering::Probing(None);
+			return;
 		}
+		p.route.answering = Answering::Silent;
 		let carried = self.route.data_path == path;
 		if self.rank_paths() != path && !carried {
 			self.resend_silent(path);
@@ -704,7 +778,7 @@ impl Conn<Many> {
 			return;
 		};
 		debug!(%path, "resending what a silent path holds in flight");
-		p.resend_in_flight(&mut self.spaces[SpaceId::Data].pending, &mut self.streams);
+		p.resend_in_flight(&mut self.spaces.data.pending, &mut self.streams);
 		self.resend_path_frames(path);
 		self.streams.waits.wake_transmit();
 	}
@@ -716,9 +790,13 @@ impl Conn<Many> {
 	#[inline(never)]
 	pub(super) fn recount_unacked(&mut self, path: PathId) {
 		let p = &mut self.paths[path];
+		// A silent path counts its probe timeouts from its latest packet
+		let Some(since) = p.route.answering.since_mut() else {
+			return;
+		};
 		let space = &p.spaces[SpaceId::Data];
 		let largest = space.largest_acked_packet;
-		p.route.unacked_since = space
+		*since = space
 			.sent_packets
 			.range(largest.map_or(0, |largest| largest + 1)..)
 			.find(|(_, info)| info.ack_eliciting)
@@ -732,14 +810,51 @@ impl Conn<Many> {
 	pub(super) fn on_forgotten_acked(&mut self, now: Instant, path: PathId) {
 		let validated = self.peer_completed_address_validation();
 		let p = &mut self.paths[path];
-		p.route.unacked_since = None;
-		if validated && mem::take(&mut p.pto_count) > 0 {
+		let up = p.route.on_acked();
+		if validated {
+			p.pto_count = 0;
+		}
+		if up {
 			self.on_path_up(now, path);
 		}
 	}
 
-	/// `path` went live, or answers again after a probe timeout: rank the paths with it, and
-	/// abandon those that idled out while none could take over, which it may now
+	/// Whether `ack`, of 1-RTT packets on `path`, first shows the peer validated it, acknowledging
+	/// a PATH_RESPONSE sent on it; it forgets those no history holds any more
+	pub(super) fn responses_acked(&mut self, path: PathId, ack: &frame::Ack) -> bool {
+		let p = &mut self.paths[path];
+		let PeerValidation::Pending(sent) = &mut p.route.peer else {
+			return false;
+		};
+		if sent.is_empty() {
+			return false;
+		}
+		if ack.iter().any(|range| sent.iter().any(|pn| range.contains(pn))) {
+			p.route.peer = PeerValidation::Validated;
+			return true;
+		}
+		let space = &p.spaces[SpaceId::Data];
+		let oldest = [
+			space.sent_packets.range(..).next().map(|(pn, _)| pn),
+			space.lost_packets.first().map(|(pn, _)| pn),
+		];
+		let oldest = oldest.into_iter().flatten().min().unwrap_or(space.next_packet_number);
+		sent.retain(|&pn| pn >= oldest);
+		false
+	}
+
+	/// The peer acknowledged a PATH_RESPONSE this end sent on `path`, so it validated the path too,
+	/// which may take over from those that idled out now
+	#[cold]
+	#[inline(never)]
+	pub(super) fn on_response_heard(&mut self, now: Instant, path: PathId) {
+		trace!(%path, "peer validated path");
+		self.abandon_expired(now);
+	}
+
+	/// `path` went live, got the peer's connection ID, or answers again after it went silent: rank
+	/// the paths with it, and abandon those that idled out while none could take over, which it
+	/// may now
 	#[cold]
 	#[inline(never)]
 	pub(super) fn on_path_up(&mut self, now: Instant, path: PathId) {
@@ -753,11 +868,7 @@ impl Conn<Many> {
 	#[cold]
 	#[inline(never)]
 	pub(super) fn close_on(&mut self, path: PathId) {
-		if path != self.route.data_path
-			&& self.paths.get(path).is_some_and(Path::is_open)
-			&& self.sends_on(path)
-			&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())
-		{
+		if path != self.route.data_path && self.sends_on(path) {
 			self.switch_data_path(path);
 		}
 	}
@@ -862,7 +973,7 @@ impl Conn<Many> {
 		};
 		let number = number.expand(1);
 		let opened = match packet.header.key_phase() == self.key_phase {
-			true => self.spaces[SpaceId::Data].crypto.as_ref().is_some_and(|crypto| {
+			true => self.spaces.data.crypto.as_ref().is_some_and(|crypto| {
 				crypto
 					.packet
 					.remote
@@ -934,7 +1045,7 @@ impl Conn<Many> {
 		Path::new(data, Spaces::new(now), packet_number_filter, ManyPath::new(now))
 	}
 
-	/// Add path `id`, still validating, which gives up after three probe timeouts
+	/// Add path `id`, whose three probe timeouts start only once it can send
 	///
 	/// Its ID had one connection ID of this end's while unopened, which [`Self::issue_path_cids`]
 	/// asked for, or two while a rotation replaces it; it gets the rest the peer allows now (RFC
@@ -944,11 +1055,8 @@ impl Conn<Many> {
 		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
 		path.spaces[SpaceId::Data].pending_acks.follow(acks);
 		self.ack_frequency.sync_controller(&mut path.data);
-		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
-		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
-		// It owes its challenge, or the response to the peer's
-		self.route.others_owe = true;
+		self.start_path(now, id);
 		let limit = self.peer_params.issue_cids_limit();
 		if let Some(cids) = self.cids.get_mut(id)
 			&& let more = cids.local.room(limit)
@@ -967,12 +1075,26 @@ impl Conn<Many> {
 		while let Some(path) = next {
 			next = self.paths.after(path);
 			let p = &self.paths[path];
-			if p.route.lifecycle == (Lifecycle::Open { idle: Idle::Off }) {
+			if p.route.lifecycle == (Lifecycle::Open { idle: Idle::Off }) && self.sends_on(path) {
 				self.restart_path_idle(p.route.heard, path);
 			}
 		}
-		self.arm_keep_alive(Some(id));
 		self.report(id);
+	}
+
+	/// Called once at each prerequisite: insertion, handshake confirmation and first peer CID.
+	/// Only the last starts the clocks, so waiting consumes none of the validation window.
+	pub(super) fn start_path(&mut self, now: Instant, id: PathId) {
+		if !self.sends_on(id) {
+			return;
+		}
+		let timeout = self.validation_window(id);
+		let path = &mut self.paths[id];
+		path.timers.set(PathTimer::PathValidation, now.saturating_add(timeout));
+		path.route.heard = now;
+		self.route.others_owe = true;
+		self.reset_path_idle(now, id);
+		self.arm_keep_alive(Some(id));
 	}
 
 	/// Abandon `path` for `reason`, sending PATH_ABANDON with `code` on the data path
@@ -1016,7 +1138,7 @@ impl Conn<Many> {
 				_ => Closing::Waiting,
 			},
 		};
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		p.resend_in_flight(pending, &mut self.streams);
 		pending.forget_path(path);
 		self.resend_path_frames(path);
@@ -1049,32 +1171,29 @@ impl Conn<Many> {
 		!self.paths.ids().any(|id| id != path && self.paths[id].is_open())
 	}
 
-	/// Whether no path but `path` is live to carry the connection
-	fn last_live(&self, path: PathId) -> bool {
-		!self
-			.paths
-			.ids()
-			.any(|id| id != path && self.paths[id].state() == State::Live)
+	/// Whether another path can take over from `path` once it is abandoned: one live at both ends,
+	/// answering, and holding a connection ID of the peer's
+	fn can_leave(&self, path: PathId) -> bool {
+		self.paths.ids().any(|id| {
+			let p = &self.paths[id];
+			id != path
+				&& p.state() == State::Live
+				&& p.route.peer == PeerValidation::Validated
+				&& p.is_answering()
+				&& self.cids.get(id).is_some_and(|cids| cids.remote.is_some())
+		})
 	}
 
 	/// Abandon `path`, which heard nothing for its idle timeout, unless no other path can take
 	/// over: then it waits for one to, while the connection's own idle timer decides
 	///
-	/// Another takes over once it is live, answers, and holds a connection ID of the peer's. In a
-	/// total outage none answers, so each end keeps every path rather than the one it heard last,
-	/// which may not be the peer's, and abandons the rest only once one answers again. Two ends
-	/// that each hear a different path answer first may still abandon each other's: the race RFC
-	/// 10069 leaves to each end, which closes the connection with `NO_VIABLE_PATH`.
+	/// Another takes over as [`Self::can_leave`] has it. In a total outage none answers, so each
+	/// end keeps every path rather than the one it heard last, which may not be the peer's, and
+	/// abandons the rest only once one answers again. Two ends that each hear a different path
+	/// answer first may still abandon each other's: the race RFC 10069 leaves to each end, which
+	/// closes the connection with `NO_VIABLE_PATH`.
 	fn on_path_idle(&mut self, now: Instant, path: PathId) {
-		let (paths, cids) = (&self.paths, &self.cids);
-		let takes_over = paths.ids().any(|id| {
-			let p = &paths[id];
-			id != path
-				&& p.state() == State::Live
-				&& p.is_answering()
-				&& cids.get(id).is_some_and(|cids| cids.remote.is_some())
-		});
-		if takes_over {
+		if self.can_leave(path) {
 			self.abandon(now, path, Reason::TimedOut, TransportErrorCode::PATH_UNSTABLE_OR_POOR);
 		}
 	}
@@ -1147,7 +1266,7 @@ impl Conn<Many> {
 	fn retire_path_id(&mut self, path: PathId) {
 		self.cids.remove(path);
 		self.route.remote_status.retain(|&(id, ..)| id != path);
-		self.spaces[SpaceId::Data].pending.forget_path(path);
+		self.spaces.data.pending.forget_path(path);
 		self.route.pending.update(|pending| pending.forget_path(path));
 		self.endpoint_events.push_back(EndpointEventInner::RetirePath(path));
 		if let Some(mp) = &mut self.route.multipath {
@@ -1276,11 +1395,13 @@ impl Conn<Many> {
 		}
 		cids.remote = Some(crate::cid_queue::CidQueue::new_path(frame));
 		// A path that waited for it may send now, and need not ask for one any more, and the data
-		// may move to it from a path that cannot send
+		// may move to it from a path that cannot send, as may the paths that idled out while none
+		// could take over
 		self.route.pending.update(|pending| pending.cids_unblocked(id));
 		self.set_reset_token(id, frame.reset_token);
 		if self.paths.get(id).is_some_and(|p| p.is_open()) {
-			self.rank_paths();
+			self.start_path(now, id);
+			self.on_path_up(now, id);
 		}
 		self.streams.waits.wake_transmit();
 		Ok(false)
@@ -1293,7 +1414,7 @@ impl Conn<Many> {
 	/// opens.
 	#[inline]
 	pub(super) fn reset_path_idle(&mut self, now: Instant, path: PathId) {
-		if self.paths.len() > 1 {
+		if self.paths.len() > 1 && (path == PathId::ZERO || self.sends_on(path)) {
 			self.restart_path_idle(now, path);
 		}
 	}
@@ -1323,6 +1444,11 @@ impl Conn<Many> {
 		}
 		match &mut p.route.lifecycle {
 			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
+				// An unsampled path can have a longer validation window than its idle timeout.
+				if let Some(deadline) = p.timers.get(PathTimer::PathValidation).filter(|&at| at > now) {
+					*idle = Idle::At(deadline);
+					return;
+				}
 				*idle = Idle::Expired;
 				trace!(%path, "path idle");
 				self.on_path_idle(now, path);
@@ -1479,7 +1605,7 @@ impl Conn<Many> {
 	/// queue again: building a packet for them alone would leave it nothing to carry
 	#[inline]
 	pub(super) fn drop_stale_frames(&mut self) {
-		let pending = &self.spaces[SpaceId::Data].pending;
+		let pending = &self.spaces.data.pending;
 		if !(pending.new_cids.is_empty() && pending.new_tokens.is_empty() && pending.retire_cids.is_empty()) {
 			self.drop_stale_frames_now();
 		}
@@ -1489,7 +1615,7 @@ impl Conn<Many> {
 	#[inline(never)]
 	fn drop_stale_frames_now(&mut self) {
 		let (paths, cids) = (&self.paths, &self.cids);
-		let pending = &mut self.spaces[SpaceId::Data].pending;
+		let pending = &mut self.spaces.data.pending;
 		pending
 			.new_cids
 			.retain(|cid| cids.get(cid.path).is_some() && paths.get(cid.path).is_none_or(Path::is_open));
@@ -1512,8 +1638,8 @@ impl Conn<Many> {
 		let numbers = &self.paths[path].spaces[SpaceId::Data];
 		if numbers.ping_pending
 			|| numbers.immediate_ack_pending
-			|| !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
-			|| self.can_send_1rtt::<true>(path, room)
+			|| !self.spaces.data.pending.is_empty(&self.streams)
+			|| self.can_send_1rtt::<true>(&self.paths[path], room)
 			|| self.route_frames_due().other
 		{
 			return;
@@ -1829,8 +1955,8 @@ impl Conn<One> {
 	/// This connection on the many-path route, which it takes as the handshake completes having
 	/// negotiated multipath
 	///
-	/// Path 0 keeps everything it had, its handshake spaces boxed apart as the many-path route
-	/// keeps them while their keys are, and the extension starts at once
+	/// Path 0 keeps everything it had, its handshake spaces still boxed until both are discarded,
+	/// and the extension starts at once
 	/// ([`Conn::start_multipath`]).
 	pub(super) fn into_many(self, now: Instant) -> Conn<Many> {
 		let Conn {
@@ -1871,6 +1997,8 @@ impl Conn<One> {
 			authentication_failures,
 			early_1rtt,
 			ack_frequency,
+			next_report,
+			observed,
 			early_crypto_sent,
 			acked,
 			receive_timestamps,
@@ -1890,6 +2018,7 @@ impl Conn<One> {
 			timers: path_timers,
 			responses,
 			pto_count,
+			pto_fired,
 			heard_since_sent,
 			probe_when_heard,
 			receiving_ecn,
@@ -1905,12 +2034,12 @@ impl Conn<One> {
 		let path = Path {
 			data,
 			prev,
-			// A server discarded its handshake keys before it got here
-			spaces: Spaces::from_one(numbers, spaces[SpaceId::Handshake].crypto.is_some()),
+			spaces: numbers,
 			packet_number_filter,
 			timers: path_timers,
 			responses,
 			pto_count,
+			pto_fired,
 			heard_since_sent,
 			probe_when_heard,
 			receiving_ecn,
@@ -1925,6 +2054,7 @@ impl Conn<One> {
 			route: ManyPath {
 				local_ip,
 				pacing: timers.get(Timer::Pacing),
+				peer: PeerValidation::Validated,
 				..ManyPath::new(heard)
 			},
 		};
@@ -1976,6 +2106,8 @@ impl Conn<One> {
 			authentication_failures,
 			early_1rtt,
 			ack_frequency,
+			next_report,
+			observed,
 			early_crypto_sent,
 			acked,
 			receive_timestamps,
@@ -1994,8 +2126,6 @@ impl Conn<One> {
 
 #[cfg(any(test, feature = "_fuzz"))]
 use super::route::Paths;
-#[cfg(test)]
-use super::spaces::NumberSpaces;
 
 /// What the multipath tests and the fuzz target read and forge
 #[cfg(any(test, feature = "_fuzz"))]
@@ -2105,7 +2235,12 @@ impl<R: Route> Conn<R> {
 
 	/// How many retirements of the peer's connection IDs are queued
 	pub(crate) fn queued_retirements(&self) -> usize {
-		self.spaces[SpaceId::Data].pending.retire_cids.len()
+		self.spaces.data.pending.retire_cids.len()
+	}
+
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		self.spaces.data.pending.new_cids.len()
 	}
 
 	/// Path `id`'s packet threshold
@@ -2113,9 +2248,9 @@ impl<R: Route> Conn<R> {
 		Some(self.paths.get(R::path(id)?)?.data.reordering)
 	}
 
-	/// Whether path 0 still holds the handshake's packet number spaces
+	/// Whether the connection or its path 0 still holds a handshake space
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {
-		self.paths.get(R::ZERO).is_some_and(|p| p.spaces.has(SpaceId::Initial))
+		self.spaces.holds_handshake() || self.paths.get(R::ZERO).is_some_and(|p| p.spaces.has(SpaceId::Initial))
 	}
 
 	/// The current key phase
@@ -2133,20 +2268,36 @@ impl<R: Route> Conn<R> {
 		R::id(R::data_path(self))
 	}
 
-	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
-	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId) {
+	/// Take back a PATH_NEW_CONNECTION_ID for `id` with `sequence` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId, sequence: u64) {
 		let issued = crate::shared::IssuedCid {
 			path: id,
-			sequence: 1,
+			sequence,
 			id: crate::ConnectionId::new(&[0xab; 8]),
 			reset_token: crate::ResetToken::from([0; crate::RESET_TOKEN_SIZE]),
 		};
-		self.spaces[SpaceId::Data].pending.new_cids.push(issued);
+		self.spaces.data.pending.new_cids.push(issued);
+	}
+
+	/// The newest sequence this end issued for path `id`, 0 before it issued any
+	pub(crate) fn newest_local_cid(&self, id: PathId) -> u64 {
+		R::path(id)
+			.and_then(|path| self.cids.get(path))
+			.map_or(0, |cids| cids.local.issued().saturating_sub(1))
+	}
+
+	/// The oldest of this end's connection IDs for path `id` that expired, its Retire Prior To
+	/// having moved past it, and that the peer has yet to retire
+	#[cfg(test)]
+	pub(crate) fn expired_unretired_cid(&self, id: PathId) -> Option<u64> {
+		let local = &self.cids.get(R::path(id)?)?.local;
+		let (oldest, _) = local.active_seq();
+		(oldest < local.retire_prior_to()).then_some(oldest)
 	}
 
 	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
 	pub(crate) fn requeue_lost_new_token(&mut self, remote: SocketAddr) {
-		self.spaces[SpaceId::Data].pending.new_tokens.push(remote);
+		self.spaces.data.pending.new_tokens.push(remote);
 	}
 
 	/// Start a key update without waiting out the previous one's old keys, as a peer may

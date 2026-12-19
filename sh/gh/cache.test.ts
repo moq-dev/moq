@@ -32,3 +32,48 @@ test("the dev shells warm only for their inputs, one pending run per runner", ()
 	expect(warm.on.push.paths).toContain("flake.lock");
 	expect(warm.on.push.paths).toContain(".github/workflows/cache-warm.yml");
 });
+
+test("the Linux benchmark runner is published and kept live with the dev shells", () => {
+	// Give each requested package a separate output link as nix build does.
+	const script = `
+		nix() {
+			case "$1 $2" in
+				"eval --impure") echo "$SYSTEM" ;;
+				"eval --raw") echo default ;;
+				"develop "*) ;;
+				"build "*)
+					[[ \${@: -2:1} == --out-link ]] || return 1
+					local prefix=\${!#} pkg index=
+					for pkg in "$@"; do
+						[[ $pkg == .#* ]] || continue
+						ln -s "$pkg" "$prefix\${index:+-$index}"
+						index=$((index + 1))
+					done ;;
+			esac
+		}
+		just() {
+			for path in "$@"; do
+				if [[ -L $path ]]; then echo "$3 $(readlink "$path")"; fi
+			done
+		}
+		source sh/gh/cache.sh
+	`;
+	for (const system of ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]) {
+		const result = Bun.spawnSync(["bash", "-c", script], {
+			env: {
+				PATH: process.env.PATH,
+				SYSTEM: system,
+				GITHUB_SHA: "test",
+				NIX_SIGNING_KEY: "test",
+				AWS_ACCESS_KEY_ID: "test",
+				AWS_SECRET_ACCESS_KEY: "test",
+			},
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		const lines = result.stdout.toString().trim().split("\n");
+		for (const action of ["push", "roots"]) {
+			expect(lines).toContain(`${action} .#moq-libav`);
+			expect(lines.includes(`${action} .#swole`), system).toBe(system.endsWith("-linux"));
+		}
+	}
+});

@@ -23,7 +23,6 @@ type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf
  * SETUP. @internal
  */
 export const VERSIONS: Record<string, Version> = {
-	"moq-lite-08-wip": { alpn: Lite.ALPN_08_WIP, lite: Lite.Version.DRAFT_08 },
 	"moq-lite-07": { alpn: Lite.ALPN_07, lite: Lite.Version.DRAFT_07 },
 	"moq-lite-06": { alpn: Lite.ALPN_06, lite: Lite.Version.DRAFT_06 },
 	"moq-lite-05": { alpn: Lite.ALPN_05, lite: Lite.Version.DRAFT_05 },
@@ -101,7 +100,7 @@ export async function pinned(
 }
 
 // Default bound on a connection attempt, including its SETUP exchange.
-const DEFAULT_TIMEOUT = Duration.millis(30_000);
+export const DEFAULT_TIMEOUT = Duration.millis(30_000);
 
 /**
  * A connect or accept `timeout` option: the default when omitted, `null` to wait forever. A

@@ -1,4 +1,4 @@
-# drill: bursts_cross_a_flapping_peer::loopback
+# drill: bursts_cross_a_flapping_peer::simulated
 # expect: stalled with the route withdrawn
 #
 # Removes redialing a cluster peer whose link was lost. The edge stops driving
@@ -11,7 +11,7 @@ index 24082409c0..4371686fd6 100644
 +++ b/rs/moq-relay/src/cluster.rs
 @@ -2539,6 +2539,11 @@ impl Cluster {
  		loop {
- 			dial.observe(live.id, &live.observation);
+ 			dial.serving(live.id, &live.observation);
  			*connected |= live.observation.connects > 0;
 +			// MUTATION: a lost peer link is never redialed.
 +			if matches!(live.observation.phase, moq_tokio::connection::Phase::Disconnected { .. }) {

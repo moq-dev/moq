@@ -1,5 +1,6 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { StreamCode, StreamError } from "../error.ts";
+import { checkFlight } from "../flight.test-util.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
@@ -9,6 +10,7 @@ import { Timescale } from "../time.ts";
 import { type Subscription, Producer as TrackProducer } from "../track.ts";
 import { Fetch, FetchOk } from "./fetch.ts";
 import { EndOfRange, FetchEndOfRange, FetchFrame } from "./object.ts";
+import { RangeFetch } from "./range.ts";
 import { RequestError } from "./request.ts";
 import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk } from "./subscribe.ts";
@@ -599,7 +601,7 @@ test("draft-23: a stream failing after an End of Group keeps the finished group"
 });
 
 test.each(VERSIONS)(
-	"%p: standalone FETCH decodes sparse moq-timestamp Object IDs and TIMESTAMP_TIE",
+	"%p: standalone FETCH decodes sparse moq-timestamp Object IDs with TIMESTAMP_TIE and GROUP_FIN",
 	async (version) => {
 		const fx = fixture(version);
 		const pending = fx.broadcast.track("video").fetchGroup(1000n);
@@ -609,7 +611,7 @@ test.each(VERSIONS)(
 		await TrackStatusRequest.decode(statusStream.reader, version);
 		await statusStream.writer.u53(TrackStatusOk.id);
 		await new TrackStatusOk({
-			largest: { groupId: 1000n, objectId: 34n },
+			largest: { groupId: 1000n, objectId: 35n },
 			properties: { timescale: Timescale.MILLI },
 		}).encode(statusStream.writer, version);
 		statusStream.writer.close();
@@ -619,8 +621,8 @@ test.each(VERSIONS)(
 		await new FetchOk({
 			endOfTrack: false,
 			// Draft-18's End Location is exclusive, later drafts' inclusive.
-			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 35n : 34n },
-			largest: { group: 1000n, object: 34n },
+			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 36n : 35n },
+			largest: { group: 1000n, object: 35n },
 			properties: { timescale: Timescale.MILLI },
 		}).encode(stream.writer, version);
 
@@ -642,6 +644,11 @@ test.each(VERSIONS)(
 				{ group: 1000n, object: 34, first: false, previousObject: 33 },
 				version,
 			);
+			await new FetchFrame({ priority: 0, groupFin: true, tie: 1n }).encode(
+				writer,
+				{ group: 1000n, object: 35, first: false, previousObject: 34 },
+				version,
+			);
 			if (version === Version.DRAFT_23) await writer.write(Uint8Array.of(0x80, 0x80));
 		});
 		await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
@@ -653,6 +660,7 @@ test.each(VERSIONS)(
 			if (!frame) break;
 			got.push({ text: new TextDecoder().decode(frame.payload), ms: frame.timestamp.as(Timescale.MILLI) });
 		}
+		expect(group.end).toBe(1034n);
 		expect(got).toEqual([
 			{ text: "f0", ms: 1000 },
 			{ text: "f1", ms: 1033 },
@@ -660,3 +668,63 @@ test.each(VERSIONS)(
 		]);
 	},
 );
+
+test("a refused range leaves adjacent single-group requests to go out separately", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = fx.broadcast.track("video");
+	const wide = track.subscribe(ranges(1n, 5n));
+	fx.readers.push(wide);
+	const first = wide.ordered().nextGroup();
+	await fx.status();
+	const range = await fx.fetch();
+	expect(range.request.type).toMatchObject({ filter: { startGroup: 1n, endGroup: 4n } });
+
+	const fetched = track.fetchGroup(1n);
+	const second = track.fetchGroup(2n);
+	await range.stream.writer.u53(RequestError.id);
+	await new RequestError({ errorCode: 0x03, reasonPhrase: "single groups only" }).encode(
+		range.stream.writer,
+		version,
+	);
+	for (const key of [1n, 2n]) {
+		const { stream, request } = await fx.fetch();
+		expect(request.type).toMatchObject({ filter: { startGroup: key, endGroup: key } });
+		await fx.answer(stream, key);
+		await fx.data(request.requestId, [key]);
+		stream.writer.close();
+	}
+	const groups = await Promise.all([fetched, second]);
+	fx.readers.push(...groups);
+	expect(await payloads(groups[0])).toEqual(["1a", "", "1c"]);
+	expect(await payloads(groups[1])).toEqual(["2a", "", "2c"]);
+	const shared = await first;
+	expect(shared?.start).toBe(1n);
+	shared?.close();
+});
+
+test("FETCH resumes at the rider's frame even when Object IDs skip ticks", async () => {
+	const version = Version.DRAFT_23;
+	await checkFlight(async (fill, track) => {
+		const fetch = new RangeFetch({
+			fill,
+			track,
+			first: 2n,
+			last: 2n,
+			version,
+			timescale: Timescale.MILLI,
+			requireGroupEnd: false,
+		});
+		const bytes = await Writer.collect(version, async (writer) => {
+			for (let i = 0; i < 5; i++) {
+				const payload = new TextEncoder().encode(`c${i}`);
+				await new FetchFrame({ payload, priority: 0, tie: BigInt(i * 3) }).encode(
+					writer,
+					{ group: 2n, first: i === 0, object: i * 3, previousObject: (i - 1) * 3 },
+					version,
+				);
+			}
+		});
+		await fetch.receive(new Reader(undefined, bytes, version));
+	}, Timescale.MILLI);
+});

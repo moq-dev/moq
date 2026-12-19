@@ -144,6 +144,10 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 			.await
 			.expect("no subscriber appeared");
 	}
+	// A lite-03/04 SUBSCRIBE names no start, so the publisher joins at the newest group once
+	// its origin resolves the track, which can follow the subscription reaching it. Simulated
+	// time advances only once every task is idle: each join is placed before any group exists.
+	kio::clock::sleep(Duration::from_millis(1)).await;
 
 	upstream.server_transport.ack_fins();
 	// The subscriber now reads nothing until the upstream session is gone.

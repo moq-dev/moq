@@ -15,7 +15,7 @@
 
 use std::{
 	ffi::c_int,
-	mem::{self, MaybeUninit},
+	mem,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
 	ptr,
 	time::Duration,
@@ -354,10 +354,11 @@ impl Expected {
 		hdr.msg_control = buffer.as_mut_ptr().cast();
 		hdr.msg_controllen = control.len() as _;
 
-		let mut name = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+		// SAFETY: an all-zero `sockaddr_storage` is a valid value.
+		let mut name: libc::sockaddr_storage = unsafe { mem::zeroed() };
 		// SAFETY: `sockaddr_in` fits in `sockaddr_storage`.
 		unsafe {
-			name.as_mut_ptr().cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+			(&raw mut name).cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
 				sin_family: libc::AF_INET as libc::sa_family_t,
 				sin_port: 4443u16.to_be(),
 				sin_addr: libc::in_addr { s_addr: 0 },

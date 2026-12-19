@@ -508,6 +508,8 @@ pub(super) struct Raw {
 
 /// One audio or video track a `moov` declares, with the samples its tables and fragments list.
 pub(super) struct Declared {
+	/// Position in the original moov, including skipped tracks.
+	pub index: usize,
 	pub id: u32,
 	pub config: Config,
 	pub timescale: moq_net::Timescale,
@@ -573,7 +575,7 @@ fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Resu
 	}
 	Ok(match video {
 		true => Config::Video(config::video(entry, Container::Legacy)?),
-		false => Config::Audio(config::audio(entry, Container::Legacy)?),
+		false => Config::Audio(config::audio(trak, Container::Legacy)?),
 	})
 }
 
@@ -629,6 +631,7 @@ pub(super) fn declare(
 		let defaults = sample::Defaults::from_moov(moov, id);
 		let table = Table::new(&mut moov.trak[index].mdia.minf.stbl, allowance, layout.is_none(), audio)?;
 		tracks.push(Declared {
+			index,
 			id,
 			config,
 			timescale,
@@ -1097,6 +1100,22 @@ impl Presenter {
 		Self {
 			edit,
 			state: State::Waiting { preroll: None },
+		}
+	}
+
+	/// A nonempty keyframe supersedes all pictures waiting for the edit to start.
+	pub(super) fn replaces_preroll(&self, raw: Raw) -> bool {
+		raw.keyframe && raw.size != 0 && matches!(self.state, State::Waiting { .. })
+	}
+
+	/// Pictures a later fragment may still bring into the presentation.
+	pub(super) fn undecided(&self) -> &[Sample] {
+		match &self.state {
+			State::Waiting {
+				preroll: Some((_, samples)),
+			} => samples,
+			State::Presenting { held, .. } => held,
+			_ => &[],
 		}
 	}
 

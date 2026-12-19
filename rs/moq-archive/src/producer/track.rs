@@ -119,6 +119,10 @@ struct SupersededMedia {
 	path: Path,
 }
 
+pub(super) fn superseded(seq: u64, next_skip: u64) -> bool {
+	seq + 1 < next_skip
+}
+
 struct RetainedSkip {
 	seq: u64,
 	/// Highest skipped key in this record (`run.end - 1` of its last run).
@@ -852,22 +856,13 @@ impl<S: ObjectStore> Track<S> {
 			if let Some(properties) = &mut self.info {
 				properties.owed = true;
 			}
-			let store = self.shared.store.inner();
-			let payload = PutPayload::from(bytes.clone());
-			match store
-				.put_opts(&path, payload, self.shared.config.put_mode().into())
-				.await
+			if let Some(existing) = self
+				.shared
+				.store
+				.write(&path, &bytes, self.shared.config.put_mode())
+				.await? && existing != bytes
 			{
-				Ok(_) => {}
-				// Written already, by an earlier attempt that failed to report success. Only a
-				// create collides, so an exclusive producer never reads here.
-				Err(object_store::Error::AlreadyExists { .. }) => {
-					let existing = store.get(&path).await?.bytes().await?;
-					if existing != bytes {
-						return Err(Error::Conflict(path.to_string()));
-					}
-				}
-				Err(err) => return Err(err.into()),
+				return Err(Error::Conflict(path.to_string()));
 			}
 		}
 		Ok(())
@@ -884,7 +879,7 @@ impl<S: ObjectStore> Track<S> {
 		let skip = self
 			.retained_skips
 			.iter()
-			.filter(|skip| skip.seq + 1 < self.next_skip)
+			.filter(|skip| superseded(skip.seq, self.next_skip))
 			.filter_map(|skip| skip.superseded_at)
 			.map(|at| at.saturating_add(dvr.window).saturating_add(dvr.grace))
 			.min();
@@ -916,7 +911,7 @@ impl<S: ObjectStore> Track<S> {
 		let next_skip = self.next_skip;
 		let mut i = 0;
 		while i < self.retained_skips.len() {
-			let due = self.retained_skips[i].seq + 1 < next_skip
+			let due = superseded(self.retained_skips[i].seq, next_skip)
 				&& self.retained_skips[i]
 					.superseded_at
 					.is_some_and(|at| at.saturating_add(retention) <= now);

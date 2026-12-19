@@ -5,6 +5,7 @@ import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
 import { Order } from "../order.ts";
+import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.
@@ -97,7 +98,7 @@ function fakeSource(sampleRate: number | undefined = 48_000) {
 		kind: "audio",
 		getSettings: () => ({ deviceId: "", groupId: "", sampleRate }),
 		getConstraints: () => ({}),
-	} as unknown as MediaStreamTrack;
+	};
 }
 
 // Regression: when the current run of Capture's track path is torn down while `audioWorklet.addModule` is still
@@ -220,13 +221,16 @@ test("feeds every rendition off one decoded source", async () => {
 	const samples = new ReadableStream<AudioData>({
 		start(controller) {
 			push = (value) =>
-				controller.enqueue({
-					timestamp: value * 1000,
-					numberOfFrames: 4,
-					numberOfChannels: 1,
-					copyTo: (dest: Float32Array) => dest.fill(value),
-					close: () => {},
-				} as unknown as AudioData);
+				controller.enqueue(
+					new FakeAudioData({
+						format: "f32-planar",
+						sampleRate: 48_000,
+						numberOfChannels: 1,
+						numberOfFrames: 4,
+						timestamp: value * 1000,
+						data: new Float32Array(4).fill(value),
+					}),
+				);
 		},
 	});
 
@@ -301,8 +305,8 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 		connect(): void {}
 		disconnect(): void {}
 		// What the processor posts once the graph renders a quantum, by default now.
-		render(rendered = wall().asUnixMillis(), samples = 128): void {
-			const data = { channels: [new Float32Array(samples)], rendered };
+		render(rendered = wall().asUnixMillis(), samples = 128, value = 0): void {
+			const data = { channels: [new Float32Array(samples).fill(value)], rendered };
 			this.port.dispatchEvent(new MessageEvent("message", { data }));
 		}
 	}
@@ -434,6 +438,45 @@ test("tears a running capture down without errors", async () => {
 	}
 });
 
+test("a rate swap keeps delivering until the first replacement quantum, and a layout change reuses the graph", async () => {
+	using webaudio = installGatedWebAudio();
+	webaudio.gesture();
+	const capture = new Capture({ source: fakeSource() as never });
+	const scope = new Effect();
+	try {
+		await settle();
+		const frames = capture.out.frames.peek();
+		const reader = frames?.subscribe(scope).getReader();
+		webaudio.worklets[0].render(undefined, 128, 1);
+		await reader?.read();
+		capture.sampleRate.set(24_000);
+		await settle();
+		expect(capture.out.format.peek()?.sampleRate).toBe(48_000);
+		expect(capture.out.frames.peek()).toBe(frames);
+		webaudio.worklets[0].render(undefined, 128, 1);
+		const last = (await reader?.read())?.value;
+		if (!last) throw new Error("lost outgoing quantum");
+		// A fresh MediaStreamAudioSource can render zero-filled quanta before it receives input.
+		webaudio.worklets[1].render();
+		expect(capture.out.format.peek()?.sampleRate).toBe(48_000);
+		webaudio.worklets[1].render(undefined, 128, 1);
+		const first = (await reader?.read())?.value;
+		expect(first?.timestamp.asMicros()).toBeCloseTo(
+			last.timestamp.asMicros() + (last.channels[0].length * 1e6) / 48_000,
+			3,
+		);
+		expect(capture.out.format.peek()?.sampleRate).toBe(24_000);
+		expect(webaudio.roots[0].outputs.size).toBe(0);
+		capture.channelCount.set(2);
+		await settle();
+		expect(webaudio.contexts).toHaveLength(2);
+		expect(webaudio.worklets).toHaveLength(2);
+	} finally {
+		scope.close();
+		capture.close();
+	}
+});
+
 // A suspended graph carries nothing, so an interrupted context (Safari, on a phone call) must not
 // leave the format behind for the encoder to keep advertising.
 test("drops the format while the context is interrupted", async () => {
@@ -503,7 +546,7 @@ test("blocks when the worklet node can't be built, until its inputs change", asy
 
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, channelCount: 64 });
-	await settle();
+	while (!capture.blocked.peek()) await capture.blocked.changed();
 	expect(webaudio.contexts[0].state).toBe("running");
 	expect(capture.blocked.peek()).toBe(true);
 
@@ -536,8 +579,8 @@ function installFailableAudioEncoder() {
 			this.state = "configured";
 		}
 		// The input passes through unencoded with no priming, so the priming probe measures none.
-		encode(data: FakeAudioData): void {
-			this.#output({ timestamp: data.timestamp, samples: data.samples } as unknown as EncodedAudioChunk);
+		encode(data: AudioData): void {
+			this.#output(new FakeEncodedAudioChunk({ timestamp: data.timestamp, samples: samplesOf(data) }));
 		}
 		async flush(): Promise<void> {
 			// The throwaway priming probe is not a live capture encoder.
@@ -552,24 +595,6 @@ function installFailableAudioEncoder() {
 		}
 	}
 
-	class FakeAudioData {
-		readonly timestamp: number;
-		readonly sampleRate: number;
-		readonly numberOfFrames: number;
-		// The first channel.
-		readonly samples: Float32Array;
-		constructor(init: AudioDataInit) {
-			this.timestamp = init.timestamp;
-			this.sampleRate = init.sampleRate;
-			this.numberOfFrames = init.numberOfFrames;
-			this.samples = (init.data as Float32Array).slice(0, init.numberOfFrames);
-		}
-		copyTo(dest: Float32Array): void {
-			dest.set(this.samples);
-		}
-		close(): void {}
-	}
-
 	class FakeAudioDecoder {
 		state: CodecState = "unconfigured";
 		#output: AudioDecoderInit["output"];
@@ -581,16 +606,17 @@ function installFailableAudioEncoder() {
 			this.state = "configured";
 			this.#rate = config.sampleRate;
 		}
-		decode(chunk: { timestamp: number; samples: Float32Array }): void {
+		decode(chunk: EncodedAudioChunk): void {
+			const samples = samplesOf(chunk);
 			const data = new FakeAudioData({
 				format: "f32-planar",
 				sampleRate: this.#rate,
 				numberOfChannels: 1,
-				numberOfFrames: chunk.samples.length,
+				numberOfFrames: samples.length,
 				timestamp: chunk.timestamp,
-				data: Float32Array.from(chunk.samples),
+				data: Float32Array.from(samples),
 			});
-			this.#output(data as unknown as AudioData);
+			this.#output(data);
 		}
 		async flush(): Promise<void> {}
 		close(): void {

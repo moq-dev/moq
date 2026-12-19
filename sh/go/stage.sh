@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Stage the Go modules from THIS checkout: build moq-ffi for the host, run
 # uniffi-bindgen-go, and assemble the ffi + wrapper modules with the wrapper
-# wired to the local ffi by a `replace`.
+# wired to the local ffi and its lib modules by `replace`s.
 #
 # Progress goes to stderr. stdout is exactly two lines, the staged ffi module
 # directory then the staged wrapper module directory, so a caller can `replace`
-# its own module against them and build Go code against these bindings.
+# its own module against them (and the ffi's lib/<goos>_<goarch> modules) and
+# build Go code against these bindings.
 #
 # Usage:
 #   sh/go/stage.sh [--output DIR]
@@ -138,19 +139,13 @@ if [[ -d "$STAGE_BINDINGS/uniffi/moq" && ! -d "$STAGE_BINDINGS/moq" ]]; then
 fi
 
 echo "go stage: assembling ffi module..." >&2
-# --skip-size-check because the lib above is a plain host build, unrelated to
-# what the mirror publishes. It is a debug build by default now, so it carries
-# full line-table debug info and measured 619 MiB against a 100 MiB limit; even
-# at MOQ_FFI_PROFILE=release this staging path is for local checks, not
-# publication. The release packager enforces the limit on shipped artifacts.
 bash "$SCRIPT_DIR/package-ffi.sh" \
     --version "0.0.0-dev" \
     --source-dir "$GO_DIR/ffi" \
     --lib-dir "$STAGE_PARENT/go-libs" \
     --bindings-dir "$STAGE_BINDINGS" \
     --output "$STAGE_FFI" \
-    --no-archive \
-    --skip-size-check >&2
+    --no-archive >&2
 FFI_PKG="$STAGE_FFI/moq-ffi-0.0.0-dev-go"
 
 echo "go stage: staging wrapper module..." >&2
@@ -167,9 +162,14 @@ bash "$SCRIPT_DIR/package-wrapper.sh" \
     --skip-tidy \
     --no-archive >&2
 WRAPPER_PKG="$STAGE_WRAPPER/moq-go-${WRAPPER_LINE}-wrapper"
-(
-    cd "$WRAPPER_PKG"
-    go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG"
-)
+# The ffi requires every platform's lib module, so each gets a replace in both
+# staged modules (sh/go/audit.sh loads the ffi module on its own). Only the
+# host's holds an archive, and build tags keep the others out of the build.
+LIB_REPLACES=()
+for lib in "$FFI_PKG"/lib/*/; do
+    LIB_REPLACES+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+done
+(cd "$FFI_PKG" && go mod edit "${LIB_REPLACES[@]}")
+(cd "$WRAPPER_PKG" && go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG" "${LIB_REPLACES[@]}")
 
 printf '%s\n%s\n' "$FFI_PKG" "$WRAPPER_PKG"

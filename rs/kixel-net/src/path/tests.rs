@@ -501,3 +501,28 @@ fn test_skip() {
 	let long_tail = Path::new(&format!("head/{}", "b".repeat(64))).unwrap();
 	assert_eq!(long_tail.skip(1).unwrap().as_str(), "b".repeat(64));
 }
+
+#[derive(serde::Deserialize)]
+struct RelativeCase {
+	name: String,
+	raw: String,
+	normalized: Option<String>,
+}
+
+#[test]
+fn test_relative_new_parity_fixtures() {
+	let cases: Vec<RelativeCase> =
+		serde_json::from_str(include_str!("../../fixtures/relative-path.json")).expect("valid relative-path fixture");
+	for case in cases {
+		match case.normalized {
+			Some(expected) => {
+				let actual =
+					Relative::new(&case.raw).unwrap_or_else(|err| panic!("{}: unexpected error {err}", case.name));
+				assert_eq!(actual.as_str(), expected, "{}", case.name);
+			}
+			None => {
+				assert!(Relative::new(&case.raw).is_err(), "{}: expected rejection", case.name);
+			}
+		}
+	}
+}
