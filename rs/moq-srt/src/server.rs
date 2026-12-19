@@ -723,7 +723,6 @@ pub struct Export<'a> {
 	pub encryption: Option<Encryption>,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Export<'a> {
 	/// Send `broadcast` from `subscriber`, ending the stream when its publisher does.
 	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {
