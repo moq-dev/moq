@@ -242,7 +242,7 @@ async function accounts(stream: Writer, held: boolean): Promise<boolean> {
 
 // The TRACK_INFO a TRACK stream, or a listing's TRACKS_ADD, answers for a track.
 /** A listing event as TRACKS carries it: an added track's info as its kind's request would answer. */
-function tracksEvent(event: broadcast.TracksUpdate, version: Version): TracksMessageEvent {
+function tracksEvent(event: import("../listing.ts").TracksUpdate, version: Version): TracksMessageEvent {
 	if (event.kind !== "added") return event;
 	if (event.type === "datagrams")
 		return { kind: "added", name: event.name, type: "datagrams", info: new DatagramsInfo(event.info) };
@@ -3144,7 +3144,7 @@ export class Publisher {
 			for (;;) {
 				// Pull an event only once the last is written, so a stalled requester's changes
 				// collapse in the listing's queue rather than pile up here.
-				const event = await untilAborted(resync ? tracks.nextUpdate() : tracks.next(), cancel.signal);
+				const event = await untilAborted(resync ? hooks.nextTracksUpdate(tracks) : tracks.next(), cancel.signal);
 				if (!event) break;
 				await untilAborted(
 					encodeTracksEvent(stream.writer, tracksEvent(event, this.version), this.version),

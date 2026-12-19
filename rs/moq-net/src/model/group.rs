@@ -1881,7 +1881,6 @@ impl GroupState {
 			// The warm head's frames, then the tail run past the gap a shed left after them.
 			frames: (self.warm().len() + self.next_index.saturating_sub(self.held())) as u64,
 			groups: 1,
-			datagrams: 0,
 		}
 	}
 
@@ -1911,7 +1910,6 @@ impl GroupState {
 			bytes,
 			frames: (warm.len() + tail.len()) as u64,
 			groups: 0,
-			datagrams: 0,
 		}
 	}
 

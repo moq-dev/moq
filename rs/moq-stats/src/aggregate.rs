@@ -332,7 +332,6 @@ impl Mergeable for Traffic {
 			|| self.dropped.bytes < prev.dropped.bytes
 			|| self.dropped.frames < prev.dropped.frames
 			|| self.dropped.groups < prev.dropped.groups
-			|| self.dropped.datagrams < prev.dropped.datagrams
 			|| self
 				.lag
 				.buckets()

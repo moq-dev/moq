@@ -56,7 +56,7 @@ export type Listed =
  * `added`: a track the broadcast lists, with its kind and fixed properties. `synced`: every
  * track listed once the listing was complete (at once for a local broadcast, on its moq-lite
  * upstream's SYNCED for a session's copy), and still listed, was reported. {@link Tracks.next}
- * sends it once. {@link Tracks.nextUpdate} sends it again after each `incomplete`.
+ * sends it once. Internal consumers can request updates after each `incomplete`.
  * A session over moq-transport fails the listing instead, since that upstream
  * never signals a complete list. `removed`: a track an earlier `added` reported is no longer listed,
  * unfinished: its producer aborted, or the answer that listed it withdrew it; a handler may still
@@ -478,6 +478,7 @@ export class Listing {
  * @internal
  */
 export let listTracks: (listing: Listing, owner?: object) => Tracks;
+export let nextTracksUpdate: (tracks: Tracks) => Promise<TracksUpdate | undefined>;
 
 /**
  * The tracks a broadcast lists, from its consumer's `tracks()`.
@@ -503,6 +504,8 @@ export class Tracks {
 
 	static {
 		listTracks = (listing, owner) => new Tracks(listing, owner);
+		nextTracksUpdate = (tracks) => tracks.#nextUpdate();
+		hooks.nextTracksUpdate = nextTracksUpdate;
 	}
 
 	/**
@@ -524,7 +527,7 @@ export class Tracks {
 	 * when relying on a complete inventory. Keep the listed names on `incomplete` and apply
 	 * changes until the next `synced`. Only hops negotiating track resync can report upstream loss.
 	 */
-	async nextUpdate(): Promise<TracksUpdate | undefined> {
+	async #nextUpdate(): Promise<TracksUpdate | undefined> {
 		while (!this.#queue.ready()) await Signal.race(this.#queue.changed);
 		const event = this.#queue.next();
 		if (event?.kind === "synced") this.#syncedOnce = true;

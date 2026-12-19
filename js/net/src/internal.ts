@@ -1075,6 +1075,8 @@ export function finalKey(end: Position): bigint {
 
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
+	/** Read a track listing including internal inventory recovery events. */
+	nextTracksUpdate: (tracks: import("./listing.ts").Tracks) => Promise<import("./listing.ts").TracksUpdate | undefined>;
 	/** Make a request for an unanswered datagram track. */
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
