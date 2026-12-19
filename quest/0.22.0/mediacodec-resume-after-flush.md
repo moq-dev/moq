@@ -38,3 +38,7 @@ keyframe carrying its parameter sets. It fails on the emulator today.
 The first frame on a codec that just started or flushed no longer drops ([moq-dev/moq#9814](https://github.com/moq-dev/moq/pull/9814) waits for an
 input buffer when nothing is in flight), so a fresh instance needs nothing more for its first
 frame.
+
+## Waiting
+
+- Maintainer (action): Run the Android instrumentation encoder and decoder flush-resume tests on a KVM/Android host, then delete this quest when they pass.
