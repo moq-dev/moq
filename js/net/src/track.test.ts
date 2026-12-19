@@ -7390,7 +7390,6 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 			const holdings = hooks.subscriberHoldings(reader);
 			const unplaced = holdings.unplaced?.();
 			expect(unplaced).toBeDefined();
-			const first = holdings.nextStart(0n);
 			for (let at = 0n; at < 64n; at++) {
 				const open = unplaced?.runs.some((run) => run.start <= at && at < run.end) ?? false;
 				const unknown = holdings.containing(at, NO_MAX_DELAY) === "unknown";
