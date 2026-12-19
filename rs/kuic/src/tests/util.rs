@@ -4,7 +4,7 @@ use std::{
 	env,
 	io::{self, Write},
 	mem,
-	net::{Ipv6Addr, SocketAddr, UdpSocket},
+	net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
 	rc::Rc,
 	str,
 	sync::{Arc, LazyLock, Mutex},
@@ -446,10 +446,14 @@ impl Default for Pair {
 pub(super) struct TestEndpoint {
 	pub(super) endpoint: Endpoint,
 	pub(super) addr: SocketAddr,
+	/// Destination IP reported by the simulated socket for received datagrams
+	pub(super) local_ip: Option<IpAddr>,
 	socket: Option<UdpSocket>,
 	/// Each connection's next timer, as of its last poll
 	pub(super) timeouts: BTreeMap<ConnectionHandle, Instant>,
 	pub(super) outbound: VecDeque<(Transmit, Bytes)>,
+	/// Every transmission emitted by this endpoint, retained for source-address assertions
+	pub(super) transmissions: Vec<Transmit>,
 	/// What leaves from a local end a multipath client named, on that end's network path
 	pub(super) outbound_on: Vec<(crate::path::Local, Transmit, Bytes)>,
 	delayed: VecDeque<(Transmit, Bytes)>,
@@ -500,9 +504,11 @@ impl TestEndpoint {
 		Self {
 			endpoint,
 			addr,
+			local_ip: None,
 			socket: None,
 			timeouts: BTreeMap::new(),
 			outbound: VecDeque::new(),
+			transmissions: Vec::new(),
 			outbound_on: Vec::new(),
 			delayed: VecDeque::new(),
 			inbound: VecDeque::new(),
@@ -581,7 +587,7 @@ impl TestEndpoint {
 				recv_time,
 				Received {
 					remote,
-					local_ip: None,
+					local_ip: self.local_ip,
 					ecn,
 					data: packet,
 					arrival: Some(recv_time),
@@ -681,6 +687,13 @@ impl TestEndpoint {
 						break;
 					};
 					check_congestion_window(before, conn.window_state());
+					self.transmissions.push(Transmit {
+						remote: transmit.remote,
+						ecn: transmit.ecn,
+						size: transmit.size,
+						segment_size: transmit.segment_size,
+						local_ip: transmit.local_ip,
+					});
 					let size = transmit.size;
 					let datagrams = split_transmit(transmit, &buf[..size]);
 					match local {

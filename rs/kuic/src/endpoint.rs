@@ -238,6 +238,7 @@ impl Endpoint {
 			now,
 			arrival,
 			remote,
+			local_ip,
 			ecn,
 			first_decode,
 			remaining,
@@ -364,11 +365,7 @@ impl Endpoint {
 				Found::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
 					ch,
 					ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::PathDatagram(
-						PathDatagram {
-							path,
-							local_ip: addresses.local_ip,
-							datagram: event,
-						},
+						PathDatagram { path, datagram: event },
 					)))),
 				)),
 			}

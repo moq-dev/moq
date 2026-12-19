@@ -7100,6 +7100,78 @@ fn preferred_address() {
 	pair.connect();
 }
 
+/// A server keeps the receiving local IP with path 0 while validating a preferred-address move.
+#[test]
+fn preferred_address_reply_source_and_fallback() {
+	let _guard = subscribe();
+	let mut config = server_config();
+	config.preferred_address_v4 = Some("127.0.0.2:4434".parse().unwrap());
+	let mut pair = Pair::new(Default::default(), config);
+	pair.server.local_ip = Some(Ipv4Addr::LOCALHOST.into());
+	let (client_ch, _server_ch) = pair.connect();
+	pair.server.transmissions.clear();
+
+	// A non-probing packet received at the preferred local IP migrates path 0, even with the same
+	// peer address. The response and all later packets use that source IP.
+	pair.server.local_ip = Some("127.0.0.2".parse().unwrap());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+	assert!(
+		pair.server
+			.transmissions
+			.iter()
+			.any(|tx| tx.local_ip == Some("127.0.0.2".parse().unwrap()))
+	);
+}
+
+/// A failed validation of a new remote restores both the handshake remote and local IP.
+#[test]
+fn preferred_address_failed_validation_falls_back() {
+	let _guard = subscribe();
+	let mut config = server_config();
+	config.preferred_address_v4 = Some("127.0.0.2:4434".parse().unwrap());
+	let mut pair = Pair::new(Default::default(), config);
+	pair.server.local_ip = Some(Ipv4Addr::LOCALHOST.into());
+	let (client_ch, server_ch) = pair.connect();
+	let old = pair.client.addr;
+	pair.client.addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.server.local_ip = Some("127.0.0.2".parse().unwrap());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	pair.server.drive(pair.time, pair.client.addr);
+	assert!(
+		pair.server
+			.transmissions
+			.iter()
+			.any(|tx| tx.local_ip == Some("127.0.0.2".parse().unwrap()))
+	);
+	pair.server.outbound.clear();
+
+	let mut migrated = false;
+	for _ in 0..8 {
+		if pair.server_conn_mut(server_ch).remote_address() == pair.client.addr {
+			migrated = true;
+		}
+		if migrated && pair.server_conn_mut(server_ch).remote_address() == old {
+			break;
+		}
+		let next = pair
+			.server_conn_mut(server_ch)
+			.poll_timeout()
+			.expect("validation timer");
+		pair.time = pair.time.max(next);
+		pair.server.drive(pair.time, pair.client.addr);
+		pair.server.outbound.clear();
+	}
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old);
+	assert!(
+		pair.server
+			.transmissions
+			.iter()
+			.any(|tx| tx.local_ip == Some(Ipv4Addr::LOCALHOST.into()))
+	);
+}
+
 #[test]
 fn handshake_sequence() {
 	let _guard = subscribe();
