@@ -912,6 +912,18 @@ impl TrackState {
 			return false;
 		}
 		let taken = fills.taken(ending);
+		let boundary = state.data.max_key.and_then(|max| {
+			state
+				.data
+				.production
+				.appended
+				.or_else(|| (!state.data.upstream.anchors.received()).then_some(0))
+				.filter(|from| *from < max)
+				.map(|from| from..max)
+		});
+		let no_taken = boundary
+			.as_ref()
+			.is_none_or(|run| taken.overlapping(run.clone()).next().is_none());
 		// No handler is left to answer what the read window retired, so the skips it still
 		// retains go back to readers, keeping their original deadlines.
 		let mut retired = state.data.production.retired_skips.clone();
@@ -924,6 +936,11 @@ impl TrackState {
 		let skips = state.unproduced(taken);
 		for run in skips.iter() {
 			state.settle_run(run.clone());
+		}
+		// With no fill still able to create a key, the newest created group settles the
+		// boundary as well. This keeps forgotten gaps below it as NotFound after a later append.
+		if no_taken && let Some(run) = boundary {
+			state.skip_to(run.end);
 		}
 		!skips.is_empty() || !retired.is_empty()
 	}

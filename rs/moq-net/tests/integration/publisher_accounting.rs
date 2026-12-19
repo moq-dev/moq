@@ -487,6 +487,23 @@ async fn a_handle_dropped_after_the_finish_skips_its_keys() {
 	.await;
 }
 
+/// A gap forgotten when the last `Requests` handle closes stays not found after a later append.
+#[kio::test]
+async fn forgotten_gap_stays_not_found_after_append() {
+	check(Case {
+		name: "forgotten gap after append",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Create(0), Step::Create(2), Step::Release, Step::Expire],
+		after: &[Step::Append(3), Step::Finish],
+		early: &["gap 0..1 not found", "group 2"],
+		ordered: &["gap 0..1 not found", "group 2", "group 3", "end"],
+		join: None,
+	})
+	.await;
+}
+
 /// A publisher dropping what it no longer has below its first append, as a stats track re-held
 /// under a name an earlier hold used does: the drop is a not-found gap on every path, and the
 /// append skips only from its end.
