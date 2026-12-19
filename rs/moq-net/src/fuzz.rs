@@ -311,6 +311,11 @@ impl<const N: usize> ObjectBatch<N> {
 pub struct CanonicalStorage(crate::model::group::StorageBench);
 
 impl CanonicalStorage {
+	/// Heap and bill for an attached, indexed group, excluding sibling vector capacity.
+	pub fn group_heap(live: fn() -> usize) -> (usize, u64) {
+		crate::model::group::StorageBench::group_heap(live)
+	}
+
 	/// A group of `frames` 64-byte frames, each held by `views` extra owners.
 	pub fn new(frames: usize, views: usize) -> Self {
 		Self(crate::model::group::StorageBench::new(frames, views))

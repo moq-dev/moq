@@ -2613,7 +2613,7 @@ impl Footprint {
 /// whole. While a fill holds one, a consumer pins one, or a floor keeps one, they all are, for
 /// the same reason.
 #[derive(Default)]
-pub(super) struct Siblings(Mutex<Vec<Sibling>>);
+pub(super) struct Siblings(kio::Mutex<Vec<Sibling>>);
 
 struct Sibling {
 	track: Arc<Track>,
@@ -2627,13 +2627,18 @@ struct Sibling {
 }
 
 impl Siblings {
+	#[cfg(feature = "_fuzz")]
+	pub(super) fn heap(&self) -> usize {
+		self.0.lock().capacity() * size_of::<Sibling>()
+	}
+
 	/// Record whether `charge`'s copy is itself the live edge, adding it if new, and bill
 	/// every copy to match: after a copy joins, is promoted, leaves the cache, or is cleared.
 	pub(super) fn update(&self, charge: &Charge) {
 		let Some(track) = &charge.track else {
 			return;
 		};
-		let mut siblings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut siblings = self.0.lock();
 		match siblings
 			.iter_mut()
 			.find(|sibling| Arc::ptr_eq(&sibling.footprint, &charge.footprint))
@@ -2657,7 +2662,7 @@ impl Siblings {
 	/// Stop billing every copy to the session: one leaving the live edge, as its slot does,
 	/// takes them all.
 	pub(super) fn demote(&self) {
-		let mut siblings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut siblings = self.0.lock();
 		for sibling in siblings.iter_mut() {
 			sibling.edge = false;
 		}

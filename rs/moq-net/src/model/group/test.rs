@@ -1172,7 +1172,7 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 		entries: vec![
 			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
 			Entry {
-				owner: Mutex::new(None),
+				owner: kio::Mutex::new(None),
 				frame: Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(),
 				fields: fields(1),
 				inflated: 0,
@@ -1420,7 +1420,14 @@ fn empty_frames_shed_by_their_slots() {
 	}
 	let state = producer.handle.state.read();
 	assert!(state.held() > 0, "the front was shed");
-	assert!(state.slots() <= MAX_CACHE_BYTES, "{} bytes of slots", state.slots());
+	// The log retires slots a segment at a time, so the oldest live segment may
+	// leave one segment of capacity after the front is shed.
+	let segment = 64 * size_of::<Entry>() as u64;
+	assert!(
+		state.slots() <= MAX_CACHE_BYTES + segment,
+		"{} bytes of slots",
+		state.slots()
+	);
 	assert!(state.outcome.error().is_none());
 }
 

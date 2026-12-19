@@ -14,9 +14,10 @@ disallowed-methods = [
     { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99, use try_update instead" },
 ]
 
-# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s, `Mutex`'s, and a channel's.
 await-holding-invalid-types = [
     { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::MutexGuard", reason = "release kio's mutex before awaiting" },
     { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
     { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
 ]

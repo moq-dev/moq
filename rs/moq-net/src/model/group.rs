@@ -199,7 +199,7 @@ enum Stored {
 
 /// A completed frame as a group stores it, with what egress needs beside it.
 pub(super) struct Entry {
-	owner: Mutex<Option<frame::Shared>>,
+	owner: kio::Mutex<Option<frame::Shared>>,
 	frame: Cached,
 	// The IETF object fields it arrived with, for a relay to forward.
 	fields: Option<Arc<super::object::Fields>>,
@@ -213,7 +213,7 @@ pub(super) struct Entry {
 impl Clone for Entry {
 	fn clone(&self) -> Self {
 		Self {
-			owner: Mutex::new(self.owner.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+			owner: kio::Mutex::new(self.owner.lock().clone()),
 			frame: self.frame.clone(),
 			fields: self.fields.clone(),
 			inflated: self.inflated,
@@ -224,7 +224,7 @@ impl Clone for Entry {
 
 impl Entry {
 	fn release(&self) -> u64 {
-		let owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner).take();
+		let owner = self.owner.lock().take();
 		owner.map_or(0, frame::Shared::release)
 	}
 
@@ -242,7 +242,7 @@ impl Entry {
 	/// A frame without object fields.
 	fn plain(frame: Cached, inflated: u64) -> Self {
 		Self {
-			owner: Mutex::new(None),
+			owner: kio::Mutex::new(None),
 			frame,
 			fields: None,
 			inflated,
@@ -664,7 +664,7 @@ struct Flate {
 }
 
 struct Release {
-	error: Mutex<Option<Error>>,
+	error: kio::Mutex<Option<Error>>,
 	bill: cache::Extra,
 }
 
@@ -672,7 +672,7 @@ impl Release {
 	fn new(bill: cache::Extra) -> Arc<Self> {
 		bill.add(Flate::RELEASE_HEAP);
 		Arc::new(Self {
-			error: Mutex::default(),
+			error: kio::Mutex::default(),
 			bill,
 		})
 	}
@@ -716,7 +716,7 @@ impl Flate {
 	fn release(&mut self, err: Error, shared: bool) {
 		// Wait for at most the frame currently inflating, just as Plain::release did.
 		if let Some(release) = self.release.take() {
-			*release.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(err.clone());
+			*release.error.lock() = Some(err.clone());
 		}
 		if !shared {
 			self.encoder = None;
@@ -980,7 +980,7 @@ impl Inflate {
 	fn inflate(&self, meter: &stats::Meter) -> bool {
 		let mut advanced = false;
 		for (index, slice) in (self.from..).zip(&self.slices) {
-			let released = self.release.error.lock().unwrap_or_else(PoisonError::into_inner);
+			let released = self.release.error.lock();
 			if released.is_some() {
 				break;
 			}
@@ -1005,7 +1005,7 @@ impl Inflate {
 				Ok(frame) => {
 					meter.inflated(frame.len() as u64);
 					let entry = Entry {
-						owner: Mutex::new(None),
+						owner: kio::Mutex::new(None),
 						frame: Cached {
 							payload: frame,
 							..slice.frame.clone()
@@ -1045,7 +1045,7 @@ impl Inflate {
 
 	/// Inflated local frame `local`, or why it is not.
 	fn get(&self, local: usize) -> Result<Payload> {
-		let released = self.release.error.lock().unwrap_or_else(PoisonError::into_inner);
+		let released = self.release.error.lock();
 		if let Some(err) = released.as_ref() {
 			return Err(err.clone());
 		}
@@ -2228,7 +2228,7 @@ impl GroupState {
 			return Ok(());
 		};
 		let key = Content::key(index, entry.fields.as_deref(), self.wire().is_some());
-		let input = match entry.owner.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+		let input = match entry.owner.lock().clone() {
 			Some(row) => Input::Adopt(row),
 			None => Input::Whole(entry.frame.payload.clone()),
 		};
@@ -2243,7 +2243,7 @@ impl GroupState {
 			None,
 		)?;
 		entry.frame.payload = row.freeze();
-		*entry.owner.lock().unwrap_or_else(PoisonError::into_inner) = Some(row);
+		*entry.owner.lock() = Some(row);
 		Ok(())
 	}
 
@@ -3314,7 +3314,7 @@ impl Producer {
 		let owned = owner.is_some();
 		let fields = partial.and_then(|partial| partial.fields);
 		let mut entry = Entry {
-			owner: Mutex::new(owner),
+			owner: kio::Mutex::new(owner),
 			frame,
 			fields,
 			inflated,
@@ -3915,8 +3915,7 @@ impl Handle {
 					.entry(index)
 					.expect("entry remains under the group guard")
 					.owner
-					.lock()
-					.unwrap_or_else(PoisonError::into_inner) = Some(shared);
+					.lock() = Some(shared);
 			}
 			if state.partial.as_ref().is_some_and(|partial| !partial.scratch) {
 				let partial = state.partial.as_ref().expect("checked above");

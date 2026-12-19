@@ -878,6 +878,7 @@ dependencies = [
  "kio-macros",
  "libc",
  "nix",
+ "parking_lot",
  "rand",
  "smallvec",
  "tokio",

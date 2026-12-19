@@ -21,6 +21,7 @@ unsafe = ["dep:crossbeam-epoch", "dep:libc"]
 [dependencies]
 crossbeam-epoch = { version = "0.9.21", optional = true }
 rand = "0.10.1"
+parking_lot = "0.13"
 smallvec = { version = "1.15", features = ["const_new", "union"] }
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"

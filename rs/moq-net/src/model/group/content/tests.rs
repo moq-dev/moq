@@ -38,7 +38,7 @@ fn weak_indexes_remove_final_owners_without_losing_replacements() {
 	assert_eq!(current.cost().0, 512);
 	drop(frames);
 	assert_eq!(current.cost().0, 0);
-	assert_eq!(current.state.lock().unwrap().allocation_size(), 0);
+	assert_eq!(current.state.lock().allocation_size(), 0);
 	drop(current);
 	assert!(contents.get(7).is_none());
 	assert_eq!(

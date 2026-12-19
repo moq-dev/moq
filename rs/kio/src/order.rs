@@ -1,8 +1,8 @@
 //! A debug-build lock-order checker, switched on with `KIO_LOCK_ORDER=1`.
 //!
-//! Every [`Lock`](crate::Lock) and every channel behind a [`Producer`](crate::Producer),
+//! Every [`Lock`](crate::Lock), [`Mutex`](crate::Mutex), and every channel behind a [`Producer`](crate::Producer),
 //! [`Consumer`](crate::Consumer), or [`Shared`](crate::Shared) belongs to a class: the type
-//! it guards and where it was made (the call to `Lock::new`, `Producer::new`, or
+//! it guards and where it was made (the call to `Lock::new`, `Mutex::new`, `Producer::new`, or
 //! `Shared::new`). Taking a lock
 //! of class `B` while holding one of class `A` records the edge `A -> B` in a process-wide
 //! graph, and an edge that closes a cycle (`A -> B` once `B -> ... -> A` is known) exits

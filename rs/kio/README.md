@@ -34,6 +34,10 @@ With `default-features = false`, the log uses a mutex and reference-counted
 entries. The default `unsafe` feature also enables the Linux exact-replay hook. Without it,
 `sim` still supports seeded runs, but excludes `Replay` and `replayable!`.
 
+`Lock` is a cloneable, non-poisoning mutex. `Mutex` is its inline counterpart for
+state that does not need a shared handle. Both participate in the debug lock-order
+checker when `KIO_LOCK_ORDER=1`.
+
 The [API documentation](https://docs.rs/kio/) tours each type and cargo feature, and
 [MIGRATE.md](MIGRATE.md) says how to update your code across breaking changes.
 

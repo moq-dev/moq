@@ -1,4 +1,4 @@
-use crate::{Lock, Producer};
+use crate::{Lock, Mutex, Producer};
 
 /// Set in the child process [`checked`] starts, which runs the case itself.
 const CHILD: &str = "KIO_LOCK_ORDER_TEST_CHILD";
@@ -124,6 +124,42 @@ fn one_type_made_at_two_sites_is_two_classes() {
 	checked(0, || {
 		let parent = Lock::new(First);
 		let child = Lock::new(First);
+		let _parent = parent.lock();
+		let _child = child.lock();
+	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+fn mutex_inversion_on_one_thread_exits() {
+	checked(2, || {
+		let a = Mutex::new(First);
+		let b = Mutex::new(Second);
+		{
+			let _a = a.lock();
+			let _b = b.lock();
+		}
+		let _b = b.lock();
+		let _a = a.lock();
+	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+fn mutex_nesting_one_class_exits() {
+	checked(1, || {
+		let [one, two] = [(); 2].map(|()| Mutex::new(First));
+		let _one = one.lock();
+		let _two = two.lock();
+	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+fn mutex_one_type_made_at_two_sites_is_two_classes() {
+	checked(0, || {
+		let parent = Mutex::new(First);
+		let child = Mutex::new(First);
 		let _parent = parent.lock();
 		let _child = child.lock();
 	});

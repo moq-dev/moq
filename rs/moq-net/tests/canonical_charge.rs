@@ -54,8 +54,9 @@ fn measure(build: impl FnOnce() -> CanonicalStorage) -> (usize, u64) {
 /// whole, in every storage backend.
 #[test]
 fn chunked_canonical_charge_tracks_real_memory() {
-	// One-time setup, such as lazy statics, stays out of the measurement.
-	drop(CanonicalStorage::chunked(1));
+	// One-time setup, including lock-order classes for both storage paths, stays out of the measurement.
+	drop(CanonicalStorage::new(FRAMES, 1));
+	drop(CanonicalStorage::chunked(FRAMES));
 	let (whole_heap, whole_charged) = measure(|| CanonicalStorage::new(FRAMES, 1));
 	let (heap, charged) = measure(|| CanonicalStorage::chunked(FRAMES));
 	eprintln!(
@@ -68,4 +69,15 @@ fn chunked_canonical_charge_tracks_real_memory() {
 			"charged {charged} B/frame against {heap} B of real heap"
 		);
 	}
+}
+
+/// Per-group allocations must not disappear into the per-frame average.
+#[test]
+fn attached_group_charge_tracks_real_memory() {
+	let live = || LIVE.with(Cell::get);
+	CanonicalStorage::group_heap(live);
+	let before = live();
+	let (heap, billed) = CanonicalStorage::group_heap(live);
+	assert_eq!(live(), before, "dropping the group releases all of it");
+	assert_eq!(heap as u64, billed);
 }

@@ -192,6 +192,7 @@ objc2-screen-capture-kit = "0.3.2"
 # Default features off so a consumer that only needs InMemory does not pull the
 # local-filesystem stack; `fs` (and cloud backends) are opted in by the caller.
 object_store = { version = "0.14", default-features = false }
+parking_lot = "0.13"
 pem = "4.0.0"
 percent-encoding = "2"
 pkcs1 = { version = "0.8.0", features = ["alloc"] }

@@ -44,7 +44,7 @@
 //! # Lock order
 //!
 //! Debug builds check lock order when `KIO_LOCK_ORDER=1` is in the environment. Each
-//! [`Lock`] and each channel behind a [`Producer`], [`Consumer`], or [`Shared`] has a class,
+//! [`Lock`], [`Mutex`], and each channel behind a [`Producer`], [`Consumer`], or [`Shared`] has a class,
 //! the type it guards and where it was made (the call to `new` or `default`), and taking a lock while
 //! holding another records that order between their classes. Once one thread takes classes
 //! in an order another took them the other way, the process exits with the acquisition sites,
@@ -99,7 +99,7 @@ pub use kio_macros::{machine, wrapper};
 pub use bridge::Bridge;
 pub use channel::{Mut, Ref};
 pub use consumer::Consumer;
-pub use lock::{Lock, LockGuard};
+pub use lock::{Lock, LockGuard, Mutex, MutexGuard};
 pub use pending::Pending;
 pub use producer::{Producer, Unwanted};
 pub use queue::{PushError, Queue};

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Mutex` is an inline, non-poisoning mutex, and `Lock` now uses `parking_lot` for its
+  cloneable shared storage. Both preserve unwind safety and participate in lock-order checks.
 - `clock::LiveDeadlines` lets an event loop enter the live host clock, park a waiter for earlier deadlines, and fire due sleeps without enabling Tokio.
 
 - `KIO_DENY_HOST_WALL=1` exits a test process that reads `clock::wall()` (or a host `Clock` capture's `wall()`) or `clock::origin()` from the running host clock, as `KIO_DENY_HOST_TIMERS=1` does for timers; `clock::host_time()` opts out of both, with or without the `runtime` feature.

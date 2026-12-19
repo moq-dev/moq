@@ -57,6 +57,8 @@ crossbeam-epoch = { version = "0.9.21", optional = true }
 # Only `std`: the simulator needs no executor or `select!` macros, so it builds no futures-macro.
 futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
 kio-macros = { workspace = true, optional = true }
+# Inline mutexes and cloneable locks without platform allocations or poisoning.
+parking_lot = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
