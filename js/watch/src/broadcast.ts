@@ -243,7 +243,7 @@ export type BroadcastInput = {
 	 * (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
 	 */
 	follow: Getter<boolean>;
-	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
+	/** @internal Read a known path on this connection without discovery. */
 	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 
 	/**

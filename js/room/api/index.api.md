@@ -215,6 +215,8 @@ export namespace Metadata {
 	export function userFields(props?: Metadata.UserProps): Metadata.UserFields;
 }
 
+export type Participant = Readonlys<Pick<RemoteInput, Paths.Kind>>;
+
 export namespace Paths {
 	export const KIND: {
 		readonly camera: "camera";
@@ -277,13 +279,19 @@ export type RoomOutput = {
 export type RoomProps = Inputs<RoomInput>;
 
 export class Roster {
-	constructor(props?: Omit<RoomProps, "viewers">);
+	constructor(props?: RosterProps);
 	close(): void;
-	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
+	readonly in: Readonlys<RosterInput>;
 	readonly out: {
-		readonly participants: Getter<ReadonlyMap<Path.Valid, Readonlys<Pick<RemoteInput, Paths.Kind>>>>;
+		readonly participants: Getter<RosterOutput>;
 	};
 }
+
+export type RosterInput = Omit<RoomInput, "viewers">;
+
+export type RosterOutput = ReadonlyMap<Path.Valid, Readonlys<Pick<RemoteInput, Paths.Kind>>>;
+
+export type RosterProps = Inputs<RosterInput>;
 
 export function claims(room: string, identity: string): Claims;
 ```

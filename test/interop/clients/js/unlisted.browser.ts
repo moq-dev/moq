@@ -43,7 +43,6 @@ test("watch reads a known alias after discovery synced empty", async () => {
 				}
 				if (listing.closed.peek() !== undefined) throw new Error("listing closed before sync");
 				if (watch.broadcast.out.active.peek()) throw new Error("unexpected announced broadcast");
-				watch.direct = true;
 				const state = watch.broadcast.out.status;
 				while (state.peek() !== "live") {
 					if (state.peek() === "error") throw watch.broadcast.out.error.peek();

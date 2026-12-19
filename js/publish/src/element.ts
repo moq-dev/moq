@@ -182,7 +182,7 @@ export default class MoqPublish extends HTMLElement {
 	readonly #internal: Moq.Connection;
 	// A page-owned connection lent via `connection`, which suspends the internal one.
 	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
-	/** @internal The connection in use, for the UI to follow a swap. */
+	/** The reactive connection in use, for the UI to follow a borrowed connection swap. */
 	readonly activeConnection: Getter<Moq.Connection>;
 	#capture: Video.Capture;
 	/** The broadcast being published. */

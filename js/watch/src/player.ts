@@ -23,7 +23,7 @@ export type PlayerInput = {
 	enabled: Getter<boolean>;
 	/** Follow the broadcast's announcements, waiting for one before subscribing. */
 	follow: Getter<boolean>;
-	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
+	/** @internal Read a known path on this connection without discovery. */
 	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 	/** Catalog format override, or automatic detection when absent. */
 	catalogFormat: Getter<CatalogFormat | undefined>;
