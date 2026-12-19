@@ -51,6 +51,10 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
+[positional-arguments]
+kuic-landing *args:
+    python3 bench/kuic_landing.py "$@"
+
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
 bench-local *args:

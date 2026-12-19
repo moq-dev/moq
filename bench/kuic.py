@@ -909,6 +909,7 @@ def main(argv=None):
     parser.add_argument("--repetitions", type=int, default=10, help="perf stat runs of each copy and row (default 10)")
     parser.add_argument("--cpu", type=int, help="the CPU every hardware run pins to (default: the last of the fastest)")
     parser.add_argument("--out", type=Path, help="also write the Markdown here")
+    parser.add_argument("--landing-report", type=Path, help="write count results for the landing workflow")
     args = parser.parse_args(argv)
     if args.copies < 2 or args.repetitions < 3:
         parser.error("an A/A needs at least 2 copies a side and 3 repetitions")
@@ -969,6 +970,22 @@ def main(argv=None):
         if args.out:
             args.out.write_text(text)
         misses = len(missed) + hardware_misses + sum(c[5] for c in relays)
+        if args.landing_report:
+            # A missing report distinguishes a refused count from a measured control miss.
+            args.landing_report.write_text(
+                json.dumps(
+                    {
+                        "head": sides.head,
+                        "base": sides.base,
+                        "rows": [
+                            {"name": local(r.name), "base": r.base, "head": r.head, "miss": r.miss}
+                            for r in counted
+                            if r.rose or r.miss
+                        ],
+                        "functions": [(title, changes) for title, changes in attribution if "Callgrind" in title],
+                    }
+                )
+            )
         if misses:
             log(f"{misses} figure(s) outside their bound")
             return 1
