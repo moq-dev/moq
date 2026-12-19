@@ -1,26 +1,67 @@
-# [M] Serve SRT on the shared QUIC demux and abort silent SRT peers
+# [M] SRT on the shared socket
 
 ## Goal
 
-`moq-srt` can serve SRT connections fed from `kuic_sock::demux` / `moq_tokio::quic::demux` / `moq_relay::Relay::srt` (with `moq-tokio` gated behind an opt-in `demux` Cargo feature so standalone SRT callers do not pull QUIC/TLS/HTTP), AND an SRT ingest whose peer goes silent aborts its broadcast instead of finishing it cleanly in both the server and `Client` pull (`serve_publish`).
+`moq-srt` serves from the demuxed UDP socket beside QUIC, so an SRT encoder
+dials the relay's one port and the flow table pins its 4-tuple after the
+induction handshake. An SRT ingest whose peer goes silent aborts its
+broadcast instead of finishing it as if the peer had shut down.
 
 ## Plan
 
-Updated 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ revert [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269) from `0.22.0` and re-land it here once upstream `kodecs-srt` fixes silent-peer aborts (rejected: keeping `#12269` on `main` with silent-peer aborts broken and an unconditional `moq-tokio` dep while `one-port/rtc-feed.md` is still open).
+The fork is kodecs's `kodecs-srt` (decided 2026-11-30): its sans-io state
+machines live there, while the driver that feeds them stays in `moq-srt` and
+moves onto the demuxed socket here. A close cause recorded in the state
+machine lands in `kodecs-srt` first.
 
-- **Re-land shared-socket SRT demux from `#12269`**: restore `kuic_sock::demux::{SrtOwner, Flows::srt_owner, Route::Srt}`, `moq_tokio::quic::demux::{Srt, Demux::srt}`, `moq_relay::Relay::srt`, and `moq_srt::Server::feed`, **gating `Server::feed` and `dep:moq-tokio` in `rs/moq-srt/Cargo.toml` behind an opt-in `demux` feature** (avoiding an unconditional `moq-tokio` dependency for standalone SRT callers).
-- **Abort silent SRT ingests**: decided 2026-11-28 (maintainer) to record the close cause in `kodecs-srt`'s state machine ([moq-dev/kodecs#354](https://github.com/moq-dev/kodecs/issues/354)). Once released, `moq-srt`'s `Connection` task (`rs/moq-srt/src/srt.rs`) reports the cause with the end of its stream, and `serve_publish` finishes the broadcast only on a valid peer Shutdown control packet (aborts on silence past the peer idle timeout).
-- Test both with a mocked clock (`now` input on the sans-io driver): peer Shutdown finishes the broadcast, and silence past the idle timeout aborts it.
+Decided 2026-11-28 (maintainer, `/quest-import` of
+[moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
+runs `kodecs-srt`, kodecs's [fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs, not upstream
+`srt-protocol` (rejected: depending on an unmaintained library). The fork
+already drops `srt-tokio`, so this quest moves its driver onto the demuxed
+socket. Record the close cause in the fork's state machine where it's known,
+rather than inferring it from packets in the driver. The history below is
+from before the fork.
 
-Public API: additive (`kuic_sock::demux::SrtOwner`, `moq_tokio::quic::demux::Srt`, `moq_relay::Relay::srt`, feature-gated `moq_srt::Server::feed`). Wire: none.
+`srt-tokio` 0.4 takes a `tokio::net::UdpSocket` in `bind_with_socket` and
+nothing more abstract. Decided 2026-09-30: `srt-protocol` is sans-io, so
+`moq-srt` drives its `Listen` and `Connection` state machines directly on the
+demuxed packets. That is more code, but it removes the dependency on
+`srt-tokio`'s socket handling. An upstream socket trait was rejected:
+upstream (now rosalyntg/srt-rs) has not been pushed since 2024-05, and its
+maintainer said they do not actively support it.
 
-## Waiting
+The demux side extends `kuic_sock::demux`, whose `Flows` table today pins a
+remote to WebRTC only, and the tokio listener's `quic::demux::Demux`, which
+diverts inline in the QUIC socket's receive: add an SRT class with its own
+feed and bounded `Queue`, and an owner per pin. A 4-tuple already pinned to
+WebRTC (ICE succeeded) is never tested for SRT.
+An unknown 4-tuple whose full SRT handshake header matches (control bit,
+type 0, and the SRT magic, not merely `80 00`) pins to SRT provisionally:
+the provisional table is small and bounded, per-source rate limited, and an
+entry lives only a few seconds unless the SRT stack reports the conclusion
+handshake complete, at which point it is promoted and routes there until
+the SRT peer idle timeout. A spoofed flood therefore fills a fixed table
+for seconds, not the idle timeout. Add the induction-packet check with a
+test vector from a real encoder, a vector that an RTP PT0 packet is not
+induction, and a test that floods provisional entries without evicting an
+established one.
 
-- moq-dev/kodecs: `kodecs-srt` reports why a connection closed
-  ([moq-dev/kodecs#354](https://github.com/moq-dev/kodecs/issues/354)), in a
-  published release. Check: crates.io lists a `kodecs-srt` whose `Connection`
-  exposes the close cause.
+The driver also tells a clean end from a failure, in both the server and
+the `Client` pull (`serve_publish`): a close without a valid peer Shutdown
+control packet aborts the broadcast, and a clean shutdown finishes it.
+Decided 2026-10-24 to land it here rather than in m1: srt-tokio 0.4.4 ends
+its stream with `None` for a peer Shutdown, the peer idle timeout, and a
+socket error alike, and srt-protocol keeps no close cause, so only a driver
+that sees every inbound packet can tell. Test both with a mocked clock,
+which the driver allows by taking `now` as input; srt-tokio reads std's
+clock, so `tokio::time::pause` cannot drive its idle timeout.
 
-## Required
+Noted 2026-10-31 from [moq-dev/moq#7095](https://github.com/moq-dev/moq/pull/7095):
+a pinned lookup in the demux's flow table hashes with SipHash, about 20 ns.
+Once SRT pins send every SRT datagram through that path, measure a faster
+keyed hasher with the `demux_route` bench and switch if it pays.
 
-- [Revert one-port SRT demux until kodecs#354 and rtc-feed land](/quest/0.22.0/revert-one-port-srt-demux.md) - reverts `#12269` ahead of the next patch cut
+Tests: `moq-srt`'s existing integration test runs against the shared socket
+with a QUIC client active on the same port; a QUIC short header from a new
+4-tuple during an SRT session still reaches QUIC.

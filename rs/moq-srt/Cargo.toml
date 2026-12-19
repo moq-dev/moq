@@ -12,13 +12,11 @@ rust-version.workspace = true
 keywords = ["srt", "moq", "media", "live", "mpeg-ts"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[features]
-# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
-_fuzz = ["moq-mux/_fuzz"]
-
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
+kongest = { workspace = true }
+rand = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 # The media max age an ingest declares by default.
@@ -28,14 +26,8 @@ kio = { workspace = true, features = ["runtime"] }
 # Pure-Rust sans-io SRT (no libsrt / ffmpeg), driven on tokio here. SRT carries MPEG-TS,
 # demuxed by moq-mux.
 kodecs-srt = { workspace = true }
-# The token bucket each capped connection draws its media from.
-kongest = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
-moq-net = { workspace = true, features = ["async"] }
-# The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
-moq-tokio = { workspace = true }
-# The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
-rand = { workspace = true }
+moq-net = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -43,18 +35,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
-# The fuzz tests replay each target under its heap bound.
-moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
-# A QUIC client beside an SRT caller on a demuxed port.
-url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
-
-[[example]]
-name = "fuzz-seeds"
-path = "examples/fuzz-seeds.rs"
-required-features = ["_fuzz"]
 
 [lints]
 workspace = true

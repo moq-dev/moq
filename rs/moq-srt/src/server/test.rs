@@ -202,21 +202,6 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
 }
 
-/// A serve that ends before its connection's last report still returns only once that report
-/// is on the wire counters, so an embedder dropping its stats guard right after counts it.
-#[tokio::test]
-async fn settled_waits_for_the_last_report() {
-	let (reporter, statistics) = watch::channel(SocketStatistics::default());
-	let wire = Wire::new();
-	// The connection reports after the serve has already ended, then closes.
-	tokio::spawn(async move {
-		tokio::task::yield_now().await;
-		reporter.send_replace(report(3, 1316));
-	});
-	assert_eq!(settled(statistics, wire.clone(), async { 7 }).await, 7);
-	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
-}
-
 /// A play's connection counts at least the SRT packets of the payload it sent.
 /// kodecs-srt's own data-only counters give the ground truth: payload plus a 16 byte SRT
 /// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
@@ -242,10 +227,7 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	let mut receiver = caller.await.unwrap();
 
 	let (sent, received) = (Wire::new(), Wire::new());
-	let tracking = [
-		tokio::spawn(record(reports(sender.statistics()), sent.clone())),
-		tokio::spawn(record(reports(receiver.statistics()), received.clone())),
-	];
+	let tracking = [track(&sender, sent.clone()), track(&receiver, received.clone())];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
 	for _ in 0..MESSAGES {
@@ -1261,6 +1243,7 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 
 	let mut server = loopback().await;
 	let addr = server.local_addr();
+	let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let now = kodecs_srt::Instant::ZERO;
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
@@ -1270,17 +1253,9 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 		(8, &[0; 4], CoreRejectReason::Group),
 	];
 	for (extension, body, expected) in cases {
-		// Each caller from its own port: the listener remembers only two callers per address.
-		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
 		let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-		let connect = Connect::new(
-			addr,
-			socket.local_addr().unwrap().ip(),
-			settings,
-			Some(stream_id),
-			&mut rand::rng(),
-		);
+		let connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
 		let (connect, (induction, _)) = connect.start();
 		let mut datagram = Vec::new();
 		induction.serialize(&mut datagram);
@@ -1587,18 +1562,8 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 
 #[tokio::test]
 async fn accept_libsrt() {
-	accept_libsrt_on(loopback().await).await;
-}
-
-/// FFmpeg's libsrt caller connects, or is refused, through a QUIC listener's demuxed port as
-/// through a bound one.
-#[tokio::test]
-async fn accept_libsrt_on_the_quic_port() {
-	accept_libsrt_on(shared_port().await.0).await;
-}
-
-async fn accept_libsrt_on(mut server: Server) {
 	use crate::libsrt::{cases, receive, sender};
+	let mut server = loopback().await;
 	for (options, local, rejection) in cases("passphrase=shared-secret&pbkeylen=32") {
 		let mut peer = sender(server.local_addr(), "caller", options).await;
 		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
@@ -1616,264 +1581,4 @@ async fn accept_libsrt_on(mut server: Server) {
 			peer.kill().await.unwrap();
 		}
 	}
-}
-
-/// A publish accepted with `configure` applied to its import, ingesting on its own task; the
-/// caller sending it, through a relay that hides the server's shutdown from it when `deaf`; and
-/// the session's wire counters.
-async fn publishing(
-	configure: impl FnOnce(&mut Import<'_>) + Send + 'static,
-	deaf: bool,
-) -> (tokio::task::JoinHandle<Result<()>>, Connection, Wire) {
-	let mut server = loopback().await;
-	let mut addr = server.local_addr();
-	if deaf {
-		addr = deaf_relay(addr).await;
-	}
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
-	let wire = Wire::new();
-	let counted = wire.clone();
-	let ingest = tokio::spawn(async move {
-		let Some(Request::Publish(publish)) = server.accept().await else {
-			panic!("m=publish must create a publish request");
-		};
-		let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-		import.ingest.linger = Duration::ZERO;
-		import.wire = counted;
-		configure(&mut import);
-		// Admitted first, so an import that fails fails after the handshake.
-		publish.handshake(None).await?.serve(import).await
-	});
-	(ingest, call(addr, "#!::r=live,m=publish", LATENCY).await, wire)
-}
-
-/// A publish accepted under `cap`, ingesting on its own task, and the caller sending it.
-async fn capped_publish(cap: moq_net::bandwidth::Cap) -> (tokio::task::JoinHandle<Result<()>>, Connection) {
-	let (ingest, caller, _) = publishing(
-		move |import| import.rate = Some(moq_net::bandwidth::Limit::new(cap)),
-		false,
-	)
-	.await;
-	(ingest, caller)
-}
-
-/// A UDP relay to `server` that passes everything but the server's SRT shutdown, so the caller
-/// behind it keeps sending as a peer that ignores the shutdown does. Returns its address.
-async fn deaf_relay(server: SocketAddr) -> SocketAddr {
-	let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	inside.connect(server).await.unwrap();
-	let addr = outside.local_addr().unwrap();
-	tokio::spawn(async move {
-		let mut caller = None;
-		let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
-		loop {
-			tokio::select! {
-				Ok((len, from)) = outside.recv_from(&mut up) => {
-					caller = Some(from);
-					let _ = inside.send(&up[..len]).await;
-				}
-				Ok(len) = inside.recv(&mut down) => {
-					// A control packet sets the top bit; its type 5 is a shutdown.
-					let shutdown = len >= 2 && u16::from_be_bytes([down[0], down[1]]) == 0x8005;
-					if let (Some(caller), false) = (caller, shutdown) {
-						let _ = outside.send_to(&down[..len], caller).await;
-					}
-				}
-			}
-		}
-	});
-	addr
-}
-
-/// Seven TS null packets, one SRT payload.
-fn padding() -> Bytes {
-	let mut padding = Vec::new();
-	for _ in 0..7 {
-		padding.extend_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
-		padding.extend_from_slice(&[0xff; 184]);
-	}
-	Bytes::from(padding)
-}
-
-/// Send null padding at about 4 Mbps for as long as the connection takes it, then wait forever.
-async fn flood(caller: &mut Connection) {
-	let padding = padding();
-	while caller.send(Instant::now(), padding.clone()).await.is_ok() {
-		kio::clock::sleep(Duration::from_micros(2_600)).await;
-	}
-	std::future::pending::<()>().await
-}
-
-/// The ingest's verdict, waiting no longer than `wait` while the caller floods.
-async fn verdict(ingest: tokio::task::JoinHandle<Result<()>>, caller: &mut Connection, wait: Duration) -> Result<()> {
-	kio::clock::timeout(wait, async {
-		tokio::select! {
-			result = ingest => result.unwrap(),
-			() = flood(caller) => unreachable!(),
-		}
-	})
-	.await
-	.expect("the flood held the verdict back")
-}
-
-/// A failed ingest ends its session at once with its own error, its bytes counted, even for a
-/// publisher that never hears the shutdown and keeps sending: past its cap, or refused by its
-/// import after the handshake admitted it.
-#[tokio::test]
-async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
-	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
-		.with_burst(Duration::from_millis(100));
-	let (ingest, mut caller, wire) = publishing(
-		move |import| import.rate = Some(moq_net::bandwidth::Limit::new(cap)),
-		true,
-	)
-	.await;
-	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
-		Err(Error::RateLimited { cap: rate }) => assert_eq!(rate, cap.rate),
-		other => panic!("not rate limited: {other:?}"),
-	}
-	assert!(wire.received_bytes() > 0, "the session's bytes went uncounted");
-
-	let (ingest, mut caller, _) = publishing(
-		|import| {
-			import.passthrough = true;
-			import.program = Some(Program::All);
-		},
-		true,
-	)
-	.await;
-	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
-		Err(Error::ProgramWithPassthrough) => {}
-		other => panic!("not refused: {other:?}"),
-	}
-}
-
-/// A publisher past the cap plus its burst is closed mid-session with a reason for the
-/// embedder, after a handshake that admitted it, even while it keeps sending; null padding
-/// counts toward the cap.
-#[tokio::test]
-async fn a_publisher_past_its_cap_is_closed() {
-	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
-		.with_burst(Duration::from_millis(100));
-	let (ingest, mut caller) = capped_publish(cap).await;
-	// Ten times the cap.
-	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
-		Err(Error::RateLimited { cap: rate }) => assert_eq!(rate, cap.rate),
-		other => panic!("not rate limited: {other:?}"),
-	}
-	kio::clock::timeout(Duration::from_secs(3), async { while caller.recv().await.is_some() {} })
-		.await
-		.expect("the caller never heard the shutdown");
-}
-
-/// A publisher whose multiplex, padding included, runs just under the cap for longer than its
-/// burst is untouched.
-#[tokio::test]
-async fn a_publisher_under_its_cap_is_untouched() {
-	// The clip is five seconds of a constant rate multiplex; send two seconds of it at that rate.
-	let rate = CLIP.len() as u64 * 8 / 5;
-	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(rate * 11 / 10))
-		.with_burst(Duration::from_millis(200));
-	let (ingest, mut caller) = capped_publish(cap).await;
-	let start = Instant::now();
-	let mut sent = 0;
-	for chunk in CLIP[..CLIP.len() * 2 / 5].chunks(SRT_PAYLOAD) {
-		let due = start.saturating_add(Duration::from_nanos(sent * 8 * 1_000_000_000 / rate));
-		kio::clock::sleep_until(due).await;
-		caller
-			.send(Instant::now(), Bytes::copy_from_slice(chunk))
-			.await
-			.unwrap();
-		sent += chunk.len() as u64;
-	}
-	drop(caller);
-	kio::clock::timeout(Duration::from_secs(5), ingest)
-		.await
-		.expect("the ingest outlived its caller")
-		.unwrap()
-		.expect("an ingest under its cap ends cleanly");
-}
-
-/// A QUIC listener whose port also serves SRT through its demux, accepting every MoQ session.
-async fn shared_port() -> (Server, SocketAddr) {
-	kio::clock::host_time(); // real sockets
-	let demux = moq_tokio::quic::demux::Demux::default();
-	let mut config = moq_tokio::server::Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.demux = demux.clone();
-	let mut listener = config.init().unwrap().listen().await.unwrap();
-	let quic = listener.local_addr().unwrap();
-	tokio::spawn(async move {
-		while let Ok(request) = listener.accept().await {
-			tokio::spawn(async move {
-				if let Ok(session) = request.ok().await {
-					let _ = session.closed().await;
-				}
-			});
-		}
-	});
-	let server = Server::feed(demux.srt().unwrap(), Config { latency: LATENCY }).unwrap();
-	assert_eq!(server.local_addr(), quic);
-	(server, quic)
-}
-
-/// An SRT caller publishes to the QUIC port, and a QUIC client connecting from a new address
-/// mid-session still reaches QUIC, while the SRT session keeps flowing.
-#[tokio::test]
-async fn srt_shares_the_quic_port() {
-	let (mut server, quic) = shared_port().await;
-	let handshakes = async {
-		tokio::join!(
-			async {
-				let Some(Request::Publish(publish)) = server.accept().await else {
-					panic!("m=publish must create a publish request");
-				};
-				publish.handshake(None).await.unwrap()
-			},
-			call(quic, "#!::r=shared,m=publish", LATENCY),
-		)
-	};
-	let (mut published, mut caller) = kio::clock::timeout(Duration::from_secs(10), handshakes)
-		.await
-		.expect("the SRT handshake hung");
-
-	let mut deliver = async |payload: &'static [u8]| {
-		caller
-			.send(kio::clock::now(), Bytes::from_static(payload))
-			.await
-			.unwrap();
-		let (_, received) = kio::clock::timeout(Duration::from_secs(3), published.socket.recv())
-			.await
-			.expect("the SRT payload never arrived")
-			.expect("the SRT connection closed");
-		assert_eq!(received.as_ref(), payload);
-	};
-	deliver(b"before").await;
-
-	let mut client = moq_tokio::connect::Config::default();
-	client.tls.insecure = Some(true);
-	client.websocket.enabled = Some(false);
-	let client = client.init(Default::default()).unwrap();
-	let url: url::Url = format!("https://localhost:{}", quic.port()).parse().unwrap();
-	let session = kio::clock::timeout(Duration::from_secs(10), client.with_reconnect(false).connect(url))
-		.await
-		.expect("the QUIC handshake hung")
-		.expect("the QUIC session failed");
-
-	deliver(b"after").await;
-	drop(session);
-}
-
-/// A caller's encryption is refused through a demuxed port as through a bound one, and the
-/// refusal reaches the caller.
-#[tokio::test]
-async fn a_shared_port_refuses_a_wrong_passphrase() {
-	let (mut server, _) = shared_port().await;
-	let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
-	let (accepted, caller) = handshake(&mut server, "publish", Some(PASSPHRASE), caller).await;
-	assert_eq!(refused(accepted), Refused::Passphrase);
-	assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
 }
