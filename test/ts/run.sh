@@ -91,34 +91,34 @@ BITRATE="${TSC_BITRATE:-10000000}"
 PORT="${TSC_PORT:-}"
 PROFILE="${TSC_PROFILE:-debug}"
 STRICT=""
-WITH_EIT=""      # add a synthetic EPG to the source and report which SI survived
-LIVE=""          # grade the exporter's stdout as it arrives, rather than a capture
-PAIR=""          # subscribe twice and grade the two captures against each other
-OPEN_GOP=""      # publish open GOP with leading pictures, and grade them through the round-trip
-HRD=""           # publish video that fills a broadcast-sized CPB, as a contribution encoder does
-HEADROOM=""      # the same plus four audio PIDs, in a multiplex faster than the video's Rx
-LEAK=""          # publish video with no HRD at its level's leak, as a full-rate feed does
-FULL=""          # the same with audio, in a multiplex the source fills with no nulls
-FRAGMENT_PES=""  # use following null slots for fragmented PES headers
-CLOCKLESS=""     # generated programs clocked by audio or a dedicated PCR-only PID
-KLV=""           # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
-MPEG2=""         # publish MPEG-2 video, which the importer carries whole, and decode the capture
-REVISION=""      # revise the PMT twice mid-stream, and grade the export's revisions
-VIDEO_CODEC=h264 # the generated clip's video: h264 or hevc
-AUDIO_CODEC=aac  # the generated clip's audio: aac, opus, or eac3
-WRAP=""          # move the clip's clock so it wraps halfway through
-SRT=""           # publish and capture over libsrt (FFmpeg's srt://) through moq-cli's SRT listeners
-SQUEEZE=""       # with --srt: narrow the ingest until SRT gives up on media, then grade the recovery
-RATE=""          # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
-QUEUE=""         # how long a datagram may wait for RATE before the path tail-drops it
-RTT="${TSC_RTT:-50ms}" # total userspace shaper RTT
+WITH_EIT=""              # add a synthetic EPG to the source and report which SI survived
+LIVE=""                  # grade the exporter's stdout as it arrives, rather than a capture
+PAIR=""                  # subscribe twice and grade the two captures against each other
+OPEN_GOP=""              # publish open GOP with leading pictures, and grade them through the round-trip
+HRD=""                   # publish video that fills a broadcast-sized CPB, as a contribution encoder does
+HEADROOM=""              # the same plus four audio PIDs, in a multiplex faster than the video's Rx
+LEAK=""                  # publish video with no HRD at its level's leak, as a full-rate feed does
+FULL=""                  # the same with audio, in a multiplex the source fills with no nulls
+FRAGMENT_PES=""          # use following null slots for fragmented PES headers
+CLOCKLESS=""             # generated programs clocked by audio or a dedicated PCR-only PID
+KLV=""                   # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
+MPEG2=""                 # publish MPEG-2 video, which the importer carries whole, and decode the capture
+REVISION=""              # revise the PMT twice mid-stream, and grade the export's revisions
+VIDEO_CODEC=h264         # the generated clip's video: h264 or hevc
+AUDIO_CODEC=aac          # the generated clip's audio: aac, opus, or eac3
+WRAP=""                  # move the clip's clock so it wraps halfway through
+SRT=""                   # publish and capture over libsrt (FFmpeg's srt://) through moq-cli's SRT listeners
+SQUEEZE=""               # with --srt: narrow the ingest until SRT gives up on media, then grade the recovery
+RATE=""                  # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
+QUEUE=""                 # how long a datagram may wait for RATE before the path tail-drops it
+RTT="${TSC_RTT:-50ms}"   # total userspace shaper RTT
 OUTAGE="${TSC_OUTAGE:-}" # shaped-path outage duration, starting at the run midpoint
-PASSTHROUGH=""   # carry the multiplex whole and grade the capture packet by packet against the source
-MPTS=""          # publish two programs, which only --passthrough carries whole
-PROGRAM=""       # with --mpts: import each program as its own broadcast, and export this one late
-SPLICE=""        # back or forward: splice two encodes on unrelated clocks, as an encoder switch does
-RESTART=""       # seconds into the source to SIGKILL the import, restarted 0.5 s after it exits
-EXPORT=()        # extra `export ts` flags (--delay)
+PASSTHROUGH=""           # carry the multiplex whole and grade the capture packet by packet against the source
+MPTS=""                  # publish two programs, which only --passthrough carries whole
+PROGRAM=""               # with --mpts: import each program as its own broadcast, and export this one late
+SPLICE=""                # back or forward: splice two encodes on unrelated clocks, as an encoder switch does
+RESTART=""               # seconds into the source to SIGKILL the import, restarted 0.5 s after it exits
+EXPORT=()                # extra `export ts` flags (--delay)
 # How far into the run that export starts (5 s under --program): it joins mid-broadcast, on its
 # program's own groups.
 PROGRAM_JOIN=""
@@ -308,7 +308,10 @@ if ! [[ "$RTT" =~ ^[1-9][0-9]*ms$ ]]; then
     exit 1
 fi
 RTT_MS=${RTT%ms}
-((RTT_MS >= 2)) || { echo "error: --rtt must be at least 2ms" >&2; exit 1; }
+((RTT_MS >= 2)) || {
+    echo "error: --rtt must be at least 2ms" >&2
+    exit 1
+}
 HALF_RTT=$((RTT_MS / 2))ms
 if [[ -n "$OUTAGE" && -z "$RATE" ]]; then
     RATE="$BITRATE"
