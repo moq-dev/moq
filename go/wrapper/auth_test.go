@@ -149,13 +149,10 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 		}
 		break
 	}
-	// Start the loop after the answer. Next must not repeat that refusal.
+	// Start the loop after the answer.
 	current := late.Status()
 	if _, ok := current.Verdict.(moq.TokenVerdictRefused); !ok {
 		t.Fatal("expected the current refusal")
-	}
-	if _, err := late.Changed(ctx); err != nil {
-		t.Fatalf("consume refusal: %v", err)
 	}
 	client.Session().Cancel(0)
 	if got, err := late.Changed(ctx); !errors.Is(err, moq.ErrClosed) {

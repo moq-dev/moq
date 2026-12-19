@@ -39,7 +39,7 @@ public final class GrantConsumer: AsyncSequence, Sendable {
     public func makeAsyncIterator() -> AsyncThrowingStream<Grant?, Swift.Error>.Iterator {
         let first = First()
         return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> Grant?? in
-            if first.take() { return .some(ffi.grant()) }
+            if first.take() { return .some(ffi.read()) }
             do {
                 return .some(try await ffi.changed())
             } catch let error as MoqError where error.isShutdown {
@@ -133,7 +133,7 @@ public final class TokenWatch: AsyncSequence, Sendable {
         let first = First()
         return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> TokenStatus? in
             do {
-                if first.take() { return ffi.status() }
+                if first.take() { return ffi.read() }
                 return try await ffi.changed()
             } catch let error as MoqError where error.isShutdown {
                 return nil

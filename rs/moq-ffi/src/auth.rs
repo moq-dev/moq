@@ -61,6 +61,12 @@ impl MoqGrantConsumer {
 		self.peek.peek().map(Into::into)
 	}
 
+	/// Read the current grant and use it as the baseline for the next change.
+	pub fn read(&self) -> Option<MoqGrant> {
+		let _guard = crate::ffi::enter();
+		self.changed.peek_mut(|watch| watch.read()).flatten().map(Into::into)
+	}
+
 	/// Wait for the grant to differ from the one this last returned, or held when it was
 	/// made, returning it.
 	///
@@ -146,10 +152,16 @@ impl MoqTokenWatch {
 	/// Read the current status without consuming a change, even after cancellation.
 	pub fn status(&self) -> MoqTokenStatus {
 		let _guard = crate::ffi::enter();
-		self.changed.peek_mut(|watch| {
-			watch.read();
-		});
 		self.peek.peek().into()
+	}
+
+	/// Read the current status and use it as the baseline for the next change.
+	pub fn read(&self) -> MoqTokenStatus {
+		let _guard = crate::ffi::enter();
+		self.changed
+			.peek_mut(|watch| watch.read())
+			.unwrap_or_else(|| self.peek.peek())
+			.into()
 	}
 
 	/// Wait for the status to differ from the one this last returned, or held when it was made.

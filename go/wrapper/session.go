@@ -171,11 +171,11 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 // the loop breaks.
 func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
 	return func(yield func(*Grant, error) bool) {
-		defer g.inner.Cancel()
-		if !yield(g.Grant(), nil) { return }
+		if !yield(grantFromFFI(g.inner.Read()), nil) { return }
 		for {
 			grant, err := g.Changed(ctx)
 			if err != nil {
+				if ctx.Err() != nil { g.inner.Cancel() }
 				yield(nil, err)
 				return
 			}
@@ -348,7 +348,7 @@ func (w *TokenWatch) All(ctx context.Context) iter.Seq2[TokenStatus, error] {
 	return bridge.Seq(ctx, w.inner.Cancel, func(ctx context.Context) (TokenStatus, error) {
 		if first {
 			first = false
-			return w.Status(), nil
+			return tokenStatusFromFFI(w.inner.Read()), nil
 		}
 		return w.Changed(ctx)
 	})

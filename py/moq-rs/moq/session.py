@@ -270,7 +270,7 @@ class TokenWatch(_Stream[TokenStatus]):
         """Return the current status on the first call, then wait for changes. Refusals arrive as values."""
         if not self._started:
             self._started = True
-            return self.status()
+            return TokenStatus._from_ffi(self._inner.read())
         return TokenStatus._from_ffi(await self._inner.changed())
 
     async def changed(self) -> TokenStatus:
