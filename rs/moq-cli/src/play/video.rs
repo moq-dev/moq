@@ -214,7 +214,14 @@ impl<O: Output> Video<O> {
 				if auto { budget.max(DECODE_AHEAD) } else { budget }
 			};
 			let target = |delay| {
-				if auto && role.set_target(estimate.lock().playout(delay)) {
+				let estimate = estimate.lock();
+				let network = estimate.delay();
+				let total = estimate.playout(delay);
+				let delay = moq_mux::sync::Delay {
+					network,
+					extra: total.saturating_sub(network),
+				};
+				if auto && role.set_delay(delay) {
 					self.changed.notify_one();
 					self.output.send(Event::Wake);
 				}
@@ -750,7 +757,10 @@ pub(super) mod tests {
 		let start = Instant::now();
 		let audio = media.presentation.track(moq_mux::container::Kind::Audio);
 		audio.received(moq_net::Timestamp::ZERO, start);
-		audio.set_target(jitter);
+		audio.set_delay(moq_mux::sync::Delay {
+			network: jitter,
+			extra: Duration::ZERO,
+		});
 		assert_eq!(
 			media.presentation.due(moq_net::Timestamp::ZERO),
 			start.checked_add(jitter)
@@ -825,7 +835,10 @@ pub(super) mod tests {
 		let shared = Duration::from_secs(5);
 		let media = media(min);
 		let audio = media.presentation.track(moq_mux::container::Kind::Audio);
-		audio.set_target(shared);
+		audio.set_delay(moq_mux::sync::Delay {
+			network: shared,
+			extra: Duration::ZERO,
+		});
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let source = broadcast

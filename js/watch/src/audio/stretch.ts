@@ -319,6 +319,9 @@ export class Stretch {
 		const natural = head - from;
 		const power = energy[natural + hop] - energy[natural];
 		const similarity = (shift: number) => {
+			// Repeating silence reaches into the previous hop and can echo speech that is no longer
+			// part of this timeline. There is no useful correlation to preserve when slowing silence.
+			if (power === 0 && shift < 0) return Number.NEGATIVE_INFINITY;
 			const at = natural + shift;
 			let dot = 0;
 			for (let k = 0; k < hop; k++) {

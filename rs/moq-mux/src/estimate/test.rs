@@ -4,6 +4,56 @@ fn at(ms: u64) -> Instant {
 	Instant::ZERO.saturating_add(Duration::from_millis(ms))
 }
 
+#[derive(serde::Deserialize)]
+struct SwitchCase {
+	warm: Trace,
+	join: u64,
+	replacement: ReplacementTrace,
+	expected: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct Trace {
+	start: u64,
+	every: u64,
+	frames: u64,
+	offset: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ReplacementTrace {
+	start: u64,
+	every: u64,
+	frames: u64,
+	media_start: u64,
+}
+
+#[test]
+fn switch_during_join_conforms_to_shared_corpus() {
+	let case: SwitchCase = serde_json::from_str(include_str!(
+		"../../../../doc/concept/audio-jitter/estimator/switch-during-join.json"
+	))
+	.unwrap();
+	let mut warm = Target::new(Mode::Auto(Duration::ZERO), None);
+	for i in 0..case.warm.frames {
+		warm.observe(
+			at(case.warm.start + i * case.warm.every + case.warm.offset),
+			Duration::from_millis(i * case.warm.every),
+		);
+	}
+	warm.backlog(at(case.join));
+	let mut replacement = Target::new(Mode::Auto(Duration::ZERO), None);
+	replacement.continue_from(&warm);
+	for i in 0..case.replacement.frames {
+		replacement.observe(
+			at(case.replacement.start + i * case.replacement.every),
+			Duration::from_millis(case.replacement.media_start + i * case.replacement.every),
+		);
+	}
+	assert_eq!(replacement.delay(), Duration::from_millis(case.expected));
+	assert_eq!(warm.delay(), Duration::from_millis(case.expected));
+}
+
 /// A newest-first replay lands the newer group first, so a backlog given up before
 /// anything was observed can land after the first observed frame. The join lasts until
 /// it did either way, so the frames held behind it fold nothing.

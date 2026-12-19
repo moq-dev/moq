@@ -1,0 +1,18 @@
+{
+	"name": "switch-during-join",
+	"about": "A replacement that joins while its backlog is arriving keeps the learned path estimate and does not measure the join as network jitter",
+	"warm": {
+		"start": 0,
+		"every": 20,
+		"frames": 20,
+		"offset": 0
+	},
+	"join": 1000,
+	"replacement": {
+		"start": 1000,
+		"every": 20,
+		"frames": 20,
+		"media_start": 0
+	},
+	"expected": 100
+}

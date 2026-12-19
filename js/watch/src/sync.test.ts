@@ -10,7 +10,7 @@ const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 
 import { Signal } from "@moq/signals";
 import { target } from "./audio/latency.ts";
-import { type Delay, type Span, Sync } from "./sync.ts";
+import { type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 describe("delay and lookahead", () => {
@@ -268,6 +268,27 @@ describe("wait", () => {
 			await clock.advance(Duration.ZERO);
 			expect(depth()).toBe(33);
 		} finally {
+			sync.close();
+		}
+	});
+
+	it("does not ease an active audio network rise past its stretch bound", async () => {
+		const sync = new Sync({ delay: "auto", stretch: Duration.ZERO });
+		const target = new Signal<TrackDelay>({ network: Duration.millis(33), extra: Duration.ZERO });
+		const audio = sync.track({ target, audio: true, active: () => ({}) as never });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			audio.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			target.set({ network: Duration.millis(260), extra: Duration.ZERO });
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(260);
+			// Refining the same transition remains an active-audio rise.
+			target.set({ network: Duration.millis(300), extra: Duration.ZERO });
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(300);
+		} finally {
+			audio.close();
 			sync.close();
 		}
 	});
@@ -841,7 +862,7 @@ describe("clock corpus", () => {
 		offsets: number[];
 		reference: number;
 	};
-	type Case = { name: string; delay: number; runs: Run[] };
+	type Case = { name: string; delay: number; network?: number; extra?: number; runs: Run[] };
 
 	// Shared with moq-mux, so neither implementation is graded against the other.
 	const corpus = join(dirname(fileURLToPath(import.meta.url)), "../../../doc/concept/audio-jitter/clock/corpus.json");
@@ -851,10 +872,12 @@ describe("clock corpus", () => {
 	const ARRIVAL = 5000;
 	const MEDIA = 100_000;
 
-	for (const { name, delay, runs } of cases) {
+	for (const { name, delay, network, extra, runs } of cases) {
 		it(`follows the corpus reference: ${name}`, async () => {
 			const sync = new Sync({ delay: Duration.millis(delay) });
-			const held = () => ({ target: new Signal<Duration | undefined>(undefined) });
+			const held = () => ({
+				target: new Signal({ network: Duration.millis(network ?? delay), extra: Duration.millis(extra ?? 0) }),
+			});
 			const tracks = { audio: sync.track(held()), video: sync.track(held()) };
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(delay)));
 			for (const [index, run] of runs.entries()) {

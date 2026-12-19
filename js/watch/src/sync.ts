@@ -18,6 +18,15 @@ import { CAP } from "./audio/stretch.ts";
  */
 export type Delay = "instant" | "auto" | Duration;
 
+/** A track's automatic target split into network and presentation latency. */
+export type TrackDelay = { network: Duration; extra: Duration };
+
+type TrackTarget = Duration | TrackDelay;
+
+function targetParts(target: TrackTarget): TrackDelay {
+	return Duration.is(target) ? { network: target, extra: Duration.ZERO } : target;
+}
+
 /** The default {@link SyncInput.stretch}: how far live audio may trail the clock before it skips onto it. @internal */
 export const STRETCH = Duration.millis(200);
 
@@ -142,7 +151,9 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 /** What a track holds in the shared clock. @internal */
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
-	target: Getter<Duration | undefined>;
+	target: Getter<TrackTarget | undefined>;
+	/** Whether this track is audio and currently has an established output. @internal */
+	audio?: boolean;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
 	startup?: Getter<Span | null | undefined>;
 	/** Read on demand so pending renditions never replace the active path's estimate. */
@@ -247,7 +258,12 @@ export class Clock {
 
 		// The arrival that closes a window counts in it and opens the next.
 		part.window = { start: at, least: ref };
-		if (part.anchor === undefined || window.least - part.anchor <= this.out.delay.peek().asMillis() / 2) {
+		let network = Duration.ZERO;
+		for (const other of this.parts.peek()) {
+			const target = other.props.target.peek();
+			if (target) network = network.max(targetParts(target).network);
+		}
+		if (part.anchor === undefined || window.least - part.anchor <= network.asMillis() / 2) {
 			return false;
 		}
 		part.anchor = window.least;
@@ -388,15 +404,31 @@ export class Clock {
 	// Only presentation eases into a higher target. Audio needs the full output lead from
 	// its first read, and subscriptions and buffer sizes must follow the target immediately.
 	#pacing: "manual" | "steady" | { at: number; from: number } = "manual";
+	// Keep the audio-established classification across target refinements in one rise.
+	#riseAudio?: boolean;
+	#network = Duration.ZERO;
 
-	setDelay(delay: Duration, auto: boolean): void {
+	setDelay(delay: Duration, network: Duration, auto: boolean): void {
 		const previous = this.out.delay.peek();
 		if (auto && this.#pacing !== "manual" && previous.eq(delay)) return;
 		const at = wall();
 		const from = this.#presentation(at);
+		if (typeof this.#pacing !== "string" && from >= previous.asMillis()) this.#riseAudio = undefined;
 		// A smaller target can still be a rise from where video is now, e.g. when an
 		// opening packet refines the codec duration. Bound the whole outstanding rise.
 		const gap = delay.asMillis() - from;
+		const activeAudio = this.parts.peek().some((part) => part.props.audio && part.props.active?.() !== undefined);
+		const rise = network.gt(this.#network);
+		if (
+			rise &&
+			gap > 0 &&
+			this.#riseAudio === undefined &&
+			this.#pacing !== "manual" &&
+			this.phase.peek() === "playing" &&
+			this.out.reference.peek() !== undefined
+		)
+			this.#riseAudio = activeAudio;
+		const cap = this.#riseAudio && rise ? this.in.stretch.peek().asMillis() : MAX_RISE.asMillis();
 		this.#pacing =
 			auto &&
 			this.#pacing !== "manual" &&
@@ -404,12 +436,14 @@ export class Clock {
 			this.out.reference.peek() !== undefined &&
 			from > 0 &&
 			gap > 0 &&
-			gap <= MAX_RISE.asMillis()
+			gap <= cap
 				? { at, from }
 				: auto
 					? "steady"
 					: "manual";
+		if (gap <= 0 || !rise) this.#riseAudio = undefined;
 		this.out.delay.set(delay);
+		this.#network = network;
 	}
 
 	#presentation(at: number): number {
@@ -710,18 +744,24 @@ export class Sync {
 		if (dvr && effect.get(this.#clock.phase) === "playing") return;
 
 		let delay = Duration.ZERO;
+		let network = Duration.ZERO;
 		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			for (const { props } of effect.get(this.#clock.parts)) {
-				delay = delay.max(effect.get(props.target) ?? Duration.ZERO);
+				const target = effect.get(props.target);
+				if (!target) continue;
+				const parts = targetParts(target);
+				delay = delay.max(parts.network.add(parts.extra));
+				network = network.max(parts.network);
 			}
 			// Capped once, on the resolved delay, so audio and video stay on one clock. The
 			// subscription's live join max follows it.
 			delay = delay.min(DELAY_MAX);
 		}
 
-		this.#clock.setDelay(delay, !dvr && mode === "auto");
+		if (mode !== "auto") network = delay;
+		this.#clock.setDelay(delay, network, !dvr && mode === "auto");
 	}
 
 	/** Wait for the playhead to need more history, even before startup. @internal */

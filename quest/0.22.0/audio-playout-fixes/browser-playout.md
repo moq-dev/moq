@@ -43,5 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - shared `Sync` clock rules
 - [Verify Safari/iOS resampling, Bluetooth transitions, and native A/V lip sync](/quest/0.22.x/audio-playout-quality/safari-bt-native-av.md) - verifies PR #11914 resampling and these fixes on Safari/iOS

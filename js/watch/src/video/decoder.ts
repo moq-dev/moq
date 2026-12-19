@@ -17,9 +17,9 @@ import {
 	subscribeDvr,
 	subscribeMedia,
 } from "../media.ts";
-import type { Sync, Track } from "../sync.ts";
+import type { Sync, Track, TrackDelay } from "../sync.ts";
 import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { caughtUp, renditionDelay, switchDelay } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
 
@@ -185,6 +185,7 @@ export class Decoder {
 		jitter: new Signal<Duration | undefined>(undefined),
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
+	readonly #delay = new Signal<TrackDelay | undefined>(undefined);
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<DecoderOutput> = this.#out;
 
@@ -243,12 +244,10 @@ export class Decoder {
 		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
 		// frame interval.
 		const target = this.#signals.computed((effect) => {
-			const jitter = effect.get(this.out.jitter);
+			const jitter = effect.get(this.#delay);
 			const spread = effect.get(this.#spread);
 			if (spread === undefined) return jitter;
-			const active = effect.get(this.#active);
-			const delay = active && effect.get(active.catalog)?.video?.renditions?.[active.track]?.delay;
-			return spread.add(Duration.millis(delay ?? 0)).max(jitter ?? Duration.ZERO);
+			return { network: spread.max(jitter?.network ?? Duration.ZERO), extra: jitter?.extra ?? Duration.ZERO };
 		});
 		const startup = this.#signals.computed((effect) => {
 			if (!effect.get(this.in.enabled)) return undefined;
@@ -320,13 +319,15 @@ export class Decoder {
 		const floor = (track: string | undefined, catalog: Getter<Catalog.Root | undefined> | undefined) => {
 			if (track === undefined || catalog === undefined) return undefined;
 			const config = effect.get(catalog)?.video?.renditions?.[track];
-			return config && renditionJitter(config);
+			return config && renditionDelay(config);
 		};
 		const activeTrack = effect.get(this.#active);
 		const active = floor(activeTrack?.track, activeTrack?.catalog);
 		const pendingTrack = this.#pending(effect.get(this.#selection), activeTrack);
 		const pending = floor(pendingTrack?.track, pendingTrack?.catalog);
-		effect.set(this.#out.jitter, switchJitter({ active, pending }));
+		const delay = switchDelay({ active, pending });
+		effect.set(this.#delay, delay);
+		effect.set(this.#out.jitter, delay?.network.add(delay.extra));
 	}
 
 	// The selected rendition still preparing to replace `active`.
