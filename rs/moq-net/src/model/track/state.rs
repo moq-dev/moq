@@ -2241,13 +2241,10 @@ impl TrackState {
 		from
 	}
 
-	/// Where a join placed at time `target` starts for a reader within `budget`: past the
-	/// groups the cache let go of, from the one containing `target` up, that the budget already
-	/// expired. They left before the join, so a publisher answering it never holds them (see
-	/// [`Self::join_start`]) and a direct reader reports none of them either, as `@moq/net`'s
-	/// reports no stale miss below the first group it passes. A fresh one, or a held group
-	/// containing `target`, keeps `target`.
-	pub(super) fn past_stale_departures(&self, target: u64, budget: Duration) -> u64 {
+	/// Where a bounded live join placed at `target` starts after groups evicted before it.
+	/// A publisher answering the join never holds those groups (see [`Self::join_start`]), so a
+	/// direct reader starts at the first group this copy holds after them, regardless of freshness.
+	pub(super) fn past_departures(&self, target: u64) -> u64 {
 		// The cache let go of the last group starting by `target`, which then contains it.
 		let Some((&gone, _)) = self.data.eviction.departed.range(..=target).next_back() else {
 			return target;
@@ -2258,17 +2255,7 @@ impl TrackState {
 		let Some((&first, _)) = self.walked(target..).next() else {
 			return target;
 		};
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL);
-		let mut start = target;
-		// Each piece shares one successor, so its newest key judges it, as a miss is judged.
-		for piece in self.split_at_departed(gone..first, &Servable::ALL) {
-			if !self.drifted(piece.end - 1, &edge, budget) {
-				break;
-			}
-			start = piece.end;
-		}
-		start
+		first
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading

@@ -5745,6 +5745,8 @@ test("an evicted group still bounds, and a late group below it is unverified", a
 		stampGroup(producer, key, ms);
 	}
 
+	// Join before the later eviction, so the post-join watermark still bounds the late group.
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 	// Idle past the cache window, so the next write evicts every group but the new edge.
 	clock.set(10_000 + CACHE_WINDOW_MS + 200);
 	const edge = hooks.appendNext(producer);
@@ -5756,7 +5758,6 @@ test("an evicted group still bounds, and a late group below it is unverified", a
 
 	// At or below the watermark the lower neighbor may be gone, so the watermark only caps
 	// the group and it is accepted without being trusted to time anything.
-	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 	expect(() => stampGroup(producer, 1n, 4000)).toThrow(TimestampMismatch);
 	stampGroup(producer, 1n, 500).finish();
 	edge.finish();

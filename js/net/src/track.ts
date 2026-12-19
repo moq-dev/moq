@@ -6325,7 +6325,8 @@ export class Subscriber {
 			}
 			if (top === undefined) return undefined;
 			const target = back !== undefined && top > back ? top - back : 0n;
-			if (target === 0n || !wire || containing(target) !== "unknown") return { time: target };
+			if (target === 0n || !wire || containing(target) !== "unknown")
+				return { time: this.#pastDepartures(target) };
 			// Groups never overlap in time, so one held starting by the target with a frame at or past
 			// it contains it: every later group starts after that frame.
 			const holder = newest((group) => group.start <= target);
@@ -6349,6 +6350,25 @@ export class Subscriber {
 				return start !== undefined && BigInt(floorAt(start, scale)) <= target;
 			}) ?? oldest();
 		return group && { group: group.start };
+	}
+
+	// Place a bounded live join after evicted groups, when held state proves that placement.
+	// Mirrors the Rust `TrackState::past_departures`.
+	#pastDepartures(target: bigint): bigint {
+		const producer = this.#state.producer;
+		const departed = producer && departedOf(producer);
+		const gone = departed?.[lowerBound(departed, target + 1n) - 1];
+		if (!gone) return target;
+		const timeline = this.#state.timeline;
+		for (let i = lowerBound(timeline, gone.start); i < timeline.length; i++) {
+			const group = timeline[i];
+			if (group.start > target) break;
+			if (!hooks.groupFailed(group)) return target;
+		}
+		const prejoin = timeline.find(
+			(group, index) => index >= lowerBound(timeline, target) && !hooks.groupFailed(group),
+		);
+		return prejoin?.start ?? target;
 	}
 
 	// Resolve what the groups now held settle: a live join waiting on a first group once one

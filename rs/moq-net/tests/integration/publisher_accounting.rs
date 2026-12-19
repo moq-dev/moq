@@ -1175,6 +1175,27 @@ async fn a_live_join_ignores_stale_expired_groups() {
 	.await;
 }
 
+/// A group evicted before a live join is still fresh under its max and must not become a gap.
+#[kio::test]
+async fn a_live_join_ignores_fresh_expired_groups() {
+	check(Case {
+		name: "fresh expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(0), Step::Append(1000), Step::Expire],
+		after: &[Step::Finish],
+		early: &["group 1000"],
+		ordered: &["group 1000", "end"],
+		join: Some(Join {
+			max: Duration::from_secs(3600),
+			widened: Duration::from_secs(3600),
+			arrived: &["group 1000", "end"],
+		}),
+	})
+	.await;
+}
+
 /// A pool whose groups expire once nobody touched them for [`EXPIRY`].
 fn expiring() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_expiry(EXPIRY))

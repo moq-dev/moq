@@ -576,6 +576,19 @@ const cases: Case[] = [
 			arrived: ["group 1000", "end"],
 		},
 	},
+	{
+		name: "fresh expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1000 }, "expire"],
+		after: ["finish"],
+		early: ["group 1000"],
+		ordered: ["group 1000", "end"],
+		join: {
+			max: HOUR,
+			widened: HOUR,
+			arrived: ["group 1000", "end"],
+		},
+	},
 	// A time start before every group starts at the first group.
 	{
 		name: "time before every group",
