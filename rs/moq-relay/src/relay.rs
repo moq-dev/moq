@@ -168,10 +168,6 @@ impl Relay {
 		let (auth, admissions) = match config.auth.is_empty() {
 			true => {
 				let (auth, admissions) = auth::Auth::embedded(node);
-				let auth = match config.auth.codes.clone() {
-					Some(codes) => auth.with_codes(codes),
-					None => auth,
-				};
 				(auth, Some(admissions))
 			}
 			false => {

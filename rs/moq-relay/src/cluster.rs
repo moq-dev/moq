@@ -1827,31 +1827,7 @@ pub struct Cluster {
 	pub(crate) shared: Arc<Shared>,
 }
 
-/// The serving session's view of one configured outbound cluster peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct OutboundLink {
-	/// Canonical peer identity without credentials, as listed on `/nodes`.
-	pub node: String,
-	/// Our handshake-path address as reported by this peer, if known. The peer may lie.
-	pub observed_address: Option<std::net::SocketAddr>,
-}
-
 impl Cluster {
-	/// Every peer we dial, regardless of its upstream routing policy, including offline peers.
-	///
-	/// During credential renewal only the serving leg reports an address. A replacement
-	/// takes over once it serves. Offline and non-QUIC links report no address.
-	pub fn outbound_links(&self) -> Vec<OutboundLink> {
-		self.shared.nodes.outbound_links()
-	}
-
-	/// Wait until the outbound peers or their observed addresses differ from a previous
-	/// [snapshot](Self::outbound_links). Intermediate changes may coalesce.
-	pub async fn outbound_links_changed(&self, previous: &[OutboundLink]) -> Vec<OutboundLink> {
-		self.shared.nodes.outbound_links_changed(previous).await
-	}
-
 	/// The shared state to configure, copied first so no clone changes.
 	pub(crate) fn shared_mut(&mut self) -> &mut Shared {
 		Arc::make_mut(&mut self.shared)
@@ -2054,13 +2030,13 @@ impl std::fmt::Debug for Admitted {
 #[non_exhaustive]
 pub struct PeerLink {
 	/// Every route this relay offers the peer, hidden ones included.
-	pub publisher: origin::Consumer,
+	publisher: origin::Consumer,
 	/// Where the peer's routes enter the cluster, marked as learned on a peer link.
-	pub subscriber: origin::Producer,
+	subscriber: origin::Producer,
 	/// The [`Options::peer`] session limits.
-	pub limits: moq_net::session::Limits,
+	limits: moq_net::session::Limits,
 	/// The link's presence in the cluster's stats tier.
-	pub stats: moq_net::stats::Session,
+	stats: moq_net::stats::Session,
 	/// The link's count in the relay's drain.
 	serving: crate::shutdown::Serving,
 }
@@ -2102,6 +2078,22 @@ impl Default for PeerLinkConfig {
 }
 
 impl PeerLink {
+	/// Borrow the routes this relay offers the peer.
+	pub fn publisher(&self) -> &origin::Consumer {
+		&self.publisher
+	}
+	/// Borrow the routes imported from the peer.
+	pub fn subscriber(&self) -> &origin::Producer {
+		&self.subscriber
+	}
+	/// Return the session limits for this link.
+	pub fn limits(&self) -> moq_net::session::Limits {
+		self.limits
+	}
+	/// Borrow the stats session for this link.
+	pub fn stats(&self) -> &moq_net::stats::Session {
+		&self.stats
+	}
 	/// Run this link until the [cluster drain](crate::Config::cluster_shutdown) or a terminal reconnect result.
 	///
 	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
@@ -6615,7 +6607,7 @@ mod tests {
 		assert_eq!(other.limits.announces, 7, "the peer limits");
 
 		let prefixes = |link: PeerLink| {
-			let mut routes = link.publisher.routes();
+			let mut routes = link.publisher().routes();
 			let mut prefixes = std::iter::from_fn(|| try_next_announced(&mut routes))
 				.map(|announce| announce.prefix.to_string())
 				.collect::<Vec<_>>();

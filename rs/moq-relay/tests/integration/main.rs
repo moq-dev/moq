@@ -7,6 +7,15 @@
 //! Relay fixtures opt out of process signals with `with_signals(false)`: only
 //! `shutdown_signal` owns those signals, which reach every listener in this process.
 
+#![expect(
+	deprecated,
+	reason = "integration tests cover the deprecated stats.enabled compatibility field"
+)]
+#![expect(
+	dead_code,
+	reason = "some scripted auth answers are only used by feature-gated scenarios"
+)]
+
 mod activity;
 mod auth_lifetime;
 // Its listeners are the simulator (`test-support`) and the io_uring workers.

@@ -416,7 +416,6 @@ impl Config {
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	cluster_shutdown: Option<crate::shutdown::Observer>,
-	auth_codes: Option<crate::auth::Codes>,
 	stats_registry: moq_net::stats::Config,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
 	connect_provider: Option<moq_tokio::crypto::Provider>,
@@ -444,7 +443,6 @@ impl Programmatic {
 		let tls = &config.listen.tls;
 		Self {
 			cluster_shutdown: config.cluster_shutdown.clone(),
-			auth_codes: config.auth.codes.clone(),
 			stats_registry: config.stats.registry.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
 			connect_provider: config.connect.tls.provider.clone(),
@@ -472,7 +470,6 @@ impl Programmatic {
 
 	fn restore(self, config: &mut Config) {
 		config.cluster_shutdown = self.cluster_shutdown;
-		config.auth.codes = self.auth_codes;
 		config.stats.registry = self.stats_registry;
 		config.listen.tls.provider = self.listen_provider;
 		config.connect.tls.provider = self.connect_provider;
@@ -1750,7 +1747,6 @@ max_streams = 64
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
 		config.web.https.acme_tls_alpn01 = true;
-		config.auth.codes = Some(crate::auth::Codes::new(|_| Some(4031)));
 
 		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
 		let source = moq_tokio::cli::FileSource {
@@ -1761,14 +1757,7 @@ max_streams = 64
 			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
-		let mut forbidden = moq_auth::Refusal::default();
-		forbidden.reason = moq_auth::refusal::Reason::Forbidden;
-		forbidden.detail = Some("plan-limit".parse().unwrap());
-		let auth = crate::auth::Auth::refuse("test").with_codes(config.auth.codes.clone().expect("codes kept"));
-		assert_eq!(
-			auth.session_error(&crate::auth::Error::Refused(forbidden)),
-			moq_net::SessionError::App(4031)
-		);
+
 		let kept = [
 			config.listen.tls.provider.as_ref(),
 			config.connect.tls.provider.as_ref(),

@@ -1,7 +1,9 @@
 //! W3C Trace Context is untrusted transport metadata. Keep it outside the
 //! authorization request, including for revalidation and end reports.
 
-use reqwest::header::{HeaderMap, HeaderValue};
+#[cfg(test)]
+use reqwest::header::HeaderMap;
+use reqwest::header::HeaderValue;
 
 #[cfg(test)]
 mod test;
@@ -12,7 +14,32 @@ pub(super) struct Trace {
 	pub state: Option<HeaderValue>,
 }
 
+/// W3C trace context propagated to authorization requests.
+#[derive(Clone, Debug)]
+pub struct TraceContext {
+	parent: String,
+	state: Option<String>,
+}
+
+impl TraceContext {
+	/// Validate and retain a trace context. Invalid or oversized values are rejected.
+	pub fn new(parent: &str, state: Option<&str>) -> Option<Self> {
+		(parent.len() <= 512 && valid_parent(parent)).then(|| Self {
+			parent: parent.to_owned(),
+			state: state.and_then(valid_state),
+		})
+	}
+}
+
 impl Trace {
+	pub(super) fn from_context(context: TraceContext) -> Self {
+		Self {
+			parent: HeaderValue::from_str(&context.parent).expect("validated traceparent"),
+			state: context.state.and_then(|state| HeaderValue::from_str(&state).ok()),
+		}
+	}
+
+	#[cfg(test)]
 	pub fn extract(headers: &HeaderMap) -> Option<Self> {
 		let mut parents = headers.get_all("traceparent").iter();
 		let parent = parents.next()?;
@@ -51,6 +78,7 @@ fn valid_parent(parent: &str) -> bool {
 		})
 }
 
+#[cfg(test)]
 fn state(headers: &HeaderMap) -> Option<HeaderValue> {
 	// Combine field lines in order. Bound the bytes carried for the lifetime of
 	// the read to the W3C recommended propagation budget, including separators.
@@ -89,6 +117,33 @@ fn state(headers: &HeaderMap) -> Option<HeaderValue> {
 		return None;
 	}
 	combined.parse().ok()
+}
+
+fn valid_state(value: &str) -> Option<String> {
+	if value.len() > 512 {
+		return None;
+	}
+	let mut keys = Vec::new();
+	for (i, member) in value.split(',').enumerate() {
+		if i >= 32 {
+			return None;
+		}
+		let member = member.trim_matches([' ', '\t']);
+		if member.is_empty() {
+			continue;
+		}
+		let (key, item) = member.split_once('=')?;
+		if !valid_key(key)
+			|| keys.contains(&key)
+			|| item.is_empty()
+			|| item.len() > 256
+			|| !item.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'=')
+		{
+			return None;
+		}
+		keys.push(key);
+	}
+	(!keys.is_empty()).then(|| value.to_owned())
 }
 
 fn valid_key(key: &str) -> bool {

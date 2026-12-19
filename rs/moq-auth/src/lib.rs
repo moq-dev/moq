@@ -65,7 +65,7 @@ pub use access::*;
 pub use algorithm::*;
 pub use claims::*;
 #[cfg(feature = "client")]
-pub use client::Client;
+pub use client::{Client, TraceContext};
 pub use error::*;
 pub use grant::*;
 pub use key::*;

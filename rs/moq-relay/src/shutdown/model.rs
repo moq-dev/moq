@@ -61,9 +61,12 @@ impl Drain {
 				&Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]),
 			);
 			let link = cluster.peer_link(moq_auth::Link::Peer);
-			let route = link.subscriber.route(format!("room/{id}"), Default::default()).unwrap();
+			let route = link
+				.subscriber()
+				.route(format!("room/{id}"), Default::default())
+				.unwrap();
 			let sibling = link
-				.subscriber
+				.subscriber()
 				.route(format!("room2/{id}"), Default::default())
 				.unwrap();
 			(dial, route, sibling, link)

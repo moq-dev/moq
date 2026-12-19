@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 ///
 /// Create an independent group with `ReloadTrigger::default()`. Clones trigger the same
 /// group. Register callbacks with [`Watcher::manual`] and TLS files with
-/// [`super::Listen::load_manual`] or [`super::Connect::build_manual`].
+/// [`super::Listen::with_reload`] or [`super::Connect::with_reload`].
 #[derive(Clone, Default, Debug)]
 pub struct ReloadTrigger {
 	callbacks: Arc<Mutex<Vec<Weak<Registration>>>>,

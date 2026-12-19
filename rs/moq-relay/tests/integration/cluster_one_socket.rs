@@ -172,12 +172,13 @@ async fn relays_dialing_each_other_hold_their_links_on_their_listeners() {
 		);
 	}
 	kio::clock::timeout(TIMEOUT, async {
-		let mut links = cluster.outbound_links();
-		while !links.iter().any(|link| link.observed_address.is_some()) {
-			links = cluster.outbound_links_changed(&links).await;
+		let mut peers = cluster.peers();
+		let mut snapshot = peers.changed().await.unwrap();
+		while !snapshot.peers.iter().any(|peer| peer.observed_address.is_some()) {
+			snapshot = peers.changed().await.unwrap();
 		}
-		assert_eq!(links.len(), 1);
-		assert_eq!(links[0].observed_address, Some(a_addr));
+		assert_eq!(snapshot.peers.len(), 1);
+		assert_eq!(snapshot.peers[0].observed_address, Some(a_addr));
 	})
 	.await
 	.expect("no peer observation for the outbound link");

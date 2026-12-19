@@ -96,15 +96,10 @@ not restart it, a new URL or a disable and re-enable does.
 
 **Refusal detail.** A `forbidden` refusal may add a `detail`, 1 to 32 of `a-z`,
 `0-9`, `_`, and `-`, such as `{"reason":"forbidden","detail":"plan-limit"}`, naming
-why in the application's own terms. An application that [embeds](/bin/relay/#embed)
-the relay sets `auth.codes` (`moq_relay::auth::Codes`, or `Auth::with_codes` on an `Auth` it
-builds, whose own accept loop rejects with `Auth::session_error`) to map a detail it recognizes to
-an application session code, which a forbidden session then closes with, at admission,
-on a revalidation, and for an in-band token, instead of `Unauthorized`. Map outside
-400 to 599, which the relay already uses for HTTP statuses such as 502. A detail it does not
-recognize, or any detail without that mapping, still closes the session as `Unauthorized`.
-An invalid detail reads as absent and keeps the reason. HTTP refusals and the
-`sessions_refused` counters never depend on the detail.
+why in the application's own terms. The detail is retained on the lease end for the
+embedding application. It does not change the session close code, which remains
+`Unauthorized`. An invalid detail reads as absent and keeps the reason. HTTP refusals
+and the `sessions_refused` counters never depend on the detail.
 
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
 same `root`, `mounts`, and publish `exclude_hidden` resizes the live session in place, narrower or wider,

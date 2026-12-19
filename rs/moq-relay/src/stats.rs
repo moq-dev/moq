@@ -61,6 +61,7 @@ pub struct Config {
 	pub mode: Option<Mode>,
 
 	/// Enable full publishing. Conflicts with explicit off or aggregate mode.
+	#[deprecated(note = "use stats.mode = Mode::Full instead")]
 	#[usage(
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",

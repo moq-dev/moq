@@ -116,7 +116,7 @@ impl Backend for Relay {
 		// The shared sweeps include more announcements than a default ordinary client.
 		options.client.announces = options.peer.announces;
 		let mut stats = stats::Config::default();
-		stats.enabled = true;
+		stats.mode = Some(stats::Mode::Full);
 		stats.node = Some(id.to_string());
 		let (cluster, driver) = cluster::Cluster::new(options.with_cache(cache).with_stats(stats)).unwrap();
 		let driver = tokio::spawn(driver.run());
