@@ -870,6 +870,7 @@ async fn export_uses_the_negotiated_send_latency() {
 
 /// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
 /// receiving socket and the egress task.
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn egress(
 	origin: &moq_net::origin::Producer,
 	follow: Duration,
