@@ -313,7 +313,6 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected unsupported")
         }
         XCTAssertNil(denied.grant)
-        var delayed = late.makeAsyncIterator()
         guard case .refused(.Unsupported) = late.status().verdict else {
             return XCTFail("expected the current refusal")
         }

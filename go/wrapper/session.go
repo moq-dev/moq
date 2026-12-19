@@ -170,14 +170,18 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 // All ranges over the current grant and each change until the session ends, a call errors, or
 // the loop breaks.
 func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
-	first := true
-	return bridge.Seq(ctx, g.inner.Cancel, func(ctx context.Context) (*Grant, error) {
-		if first {
-			first = false
-			return g.Grant(), nil
+	return func(yield func(*Grant, error) bool) {
+		defer g.inner.Cancel()
+		if !yield(g.Grant(), nil) { return }
+		for {
+			grant, err := g.Changed(ctx)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(grant, nil) { return }
 		}
-		return g.Changed(ctx)
-	})
+	}
 }
 
 // Cancel ends every current and future Changed call.

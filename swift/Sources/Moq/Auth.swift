@@ -122,7 +122,7 @@ public final class TokenWatch: AsyncSequence, Sendable {
     /// Read the current status without consuming a change, even after cancellation.
     public func status() -> TokenStatus { ffi.status() }
 
-    /// Return the current status on the first call, then wait for changes. Refusals arrive as values.
+    /// Wait for a status change. Refusals arrive as values.
     public func changed() async throws -> TokenStatus { try await ffi.changed() }
 
     /// End current and future waits without withdrawing the token.

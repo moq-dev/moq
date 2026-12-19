@@ -146,6 +146,9 @@ impl MoqTokenWatch {
 	/// Read the current status without consuming a change, even after cancellation.
 	pub fn status(&self) -> MoqTokenStatus {
 		let _guard = crate::ffi::enter();
+		self.changed.peek_mut(|watch| {
+			watch.read();
+		});
 		self.peek.peek().into()
 	}
 
