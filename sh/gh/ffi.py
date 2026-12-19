@@ -14,6 +14,7 @@ LANGUAGES = {
     "kotlin": ("Release Kotlin FFI", "Publish to maven.moq.dev"),
     "swift": ("Release Swift FFI", "Publish to Swift Package mirror"),
 }
+GH = "gh.cmd" if os.name == "nt" else "gh"
 
 
 def output(key, value):
@@ -102,7 +103,7 @@ def completed(language):
     repo = os.environ["GITHUB_REPOSITORY"]
     # A single query after workflow_run completion, never a publication poll.
     result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/actions/runs/{run}/jobs?filter=all", "--paginate", "--slurp"],
+        [GH, "api", f"repos/{repo}/actions/runs/{run}/jobs?filter=all", "--paginate", "--slurp"],
         check=True,
         stdout=subprocess.PIPE,
         text=True,

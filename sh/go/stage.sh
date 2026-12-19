@@ -75,20 +75,41 @@ PROFILE="${MOQ_FFI_PROFILE:-debug}"
 CARGO_PROFILE=()
 [[ "$PROFILE" == "release" ]] && CARGO_PROFILE=(--release)
 
-echo "go stage: building moq-ffi for $HOST_TARGET..." >&2
+BUILD_TARGET="$HOST_TARGET"
+[[ "$HOST_TARGET" == "x86_64-pc-windows-msvc" ]] && BUILD_TARGET=x86_64-pc-windows-gnu
+echo "go stage: building moq-ffi for $BUILD_TARGET..." >&2
 # The shared default build (.cargo/config.toml), whose `openh264` the tests rely on.
 # Cargo resolves the alias, and a relative CARGO_TARGET_DIR, from the working
 # directory, so the build and the metadata below both run in the workspace.
 cd "$WORKSPACE_DIR"
-cargo build-ffi ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} >&2
+BUILD_ARGS=()
+[[ "$BUILD_TARGET" != "$HOST_TARGET" ]] && BUILD_ARGS+=(--target "$BUILD_TARGET")
+if [[ "$BUILD_TARGET" == "x86_64-pc-windows-gnu" ]]; then
+    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        MINGW_CC=x86_64-w64-mingw32-gcc
+    elif command -v gcc >/dev/null 2>&1; then
+        MINGW_CC=gcc
+    else
+        echo "go stage: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
+        exit 1
+    fi
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$MINGW_CC"
+    export CC_x86_64_pc_windows_gnu="$MINGW_CC"
+    export CXX_x86_64_pc_windows_gnu="${MINGW_CC/gcc/g++}"
+fi
+cargo build-ffi ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >&2
 
 TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 
-case "$HOST_TARGET" in
+case "$BUILD_TARGET" in
     *-apple-*)
         CDYLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.dylib"
         STATICLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.a"
+        ;;
+    x86_64-pc-windows-gnu)
+        CDYLIB="$TARGET_BASE/$BUILD_TARGET/$PROFILE/moq_ffi.dll"
+        STATICLIB="$TARGET_BASE/$BUILD_TARGET/$PROFILE/libmoq_ffi.a"
         ;;
     *-windows-*)
         CDYLIB="$TARGET_BASE/$PROFILE/moq_ffi.dll"
@@ -119,7 +140,7 @@ case "$HOST_TARGET" in
         ;;
 esac
 
-STAGE_LIBS="$STAGE_PARENT/go-libs/$HOST_TARGET"
+STAGE_LIBS="$STAGE_PARENT/go-libs/$BUILD_TARGET"
 STAGE_BINDINGS="$STAGE_PARENT/go-bindings"
 STAGE_FFI="$STAGE_PARENT/go-ffi-pkg"
 STAGE_WRAPPER="$STAGE_PARENT/go-wrapper-pkg"
