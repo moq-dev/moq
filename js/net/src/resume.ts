@@ -3060,7 +3060,14 @@ class Reader implements ResumeSource {
 		for (const copy of this.#copies) {
 			if (copy === newest || !copy.replaced || copy.done !== undefined) continue;
 			const key = hooks.lowestBuffered(copy.sub, delivered, true);
-			if (key !== undefined) kept = min(kept ?? key, key);
+			// A lease may keep an open boundary group with no successor on the old copy. The
+			// serving publisher's max age still rules it out, so it must not pin the fold.
+			if (
+				key !== undefined &&
+				(hooks.hasSuccessor(copy.sub, key, copyEnd(copy) ?? UNBOUNDED) ||
+					!(hooks.staleAt(newest.sub, key).aged?.(NO_MAX_DELAY) ?? false))
+			)
+				kept = min(kept ?? key, key);
 		}
 		hooks.forgetPastBudget(newest.sub, delivered, terms, kept);
 	}

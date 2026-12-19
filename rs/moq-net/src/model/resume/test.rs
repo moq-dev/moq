@@ -8725,6 +8725,66 @@ async fn an_expired_copy_past_its_max_age_bound_holds_back_no_gap() {
 	}
 }
 
+/// A leased old copy can leave its unread boundary group open forever. The serving copy's
+/// publisher max age still expires that group, so sparse groups on the new route keep the record
+/// compact instead of retaining one run per group.
+#[kio::test]
+async fn an_open_leased_boundary_group_does_not_pin_sparse_folding() {
+	let ms = Duration::from_millis;
+	for nested in [false, true] {
+		for widen in [false, true] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"video",
+				crate::track::Info::timed().with_max_age(ms(2000)),
+			);
+			let b = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"video",
+				crate::track::Info::timed().with_max_age(ms(2000)),
+			);
+			let inner_routes = Producer::new();
+			let inner = self::logical(&inner_routes);
+			if nested {
+				inner_routes.serve(a.consume());
+				routes.serve(inner.consume());
+			} else {
+				routes.serve(a.consume());
+			}
+			write(&a, 0);
+			let mut sub = subscribe(&logical, ms(1000));
+			let _held = recv(&mut sub);
+			let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
+			open.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
+			routes.serve(b.consume());
+			write(&b, 2);
+			write(&b, 3);
+			assert_eq!(recv(&mut sub).start, 3, "nested {nested}");
+			assert_eq!(recv(&mut sub).start, 2, "nested {nested}");
+			// Group 1 is now idle on A and is skipped under the one-second reader budget.
+			kio::clock::sleep(ms(1100)).await;
+			assert!(drain(&mut sub, false).is_empty(), "nested {nested}");
+			if widen {
+				// Widen before B's two-second max age expires. The leased copy must still reoffer group 1.
+				sub.update(Subscription::default().with_max(ms(2000))).unwrap();
+				assert_eq!(drain(&mut sub, false), [1], "nested {nested}");
+			}
+			for key in (5..2000).step_by(17) {
+				kio::clock::sleep(ms(1100)).await;
+				write(&b, key);
+				assert_eq!(drain(&mut sub, false), [key], "nested {nested}");
+			}
+			assert!(
+				sub.delivered_runs() <= if widen { 4 } else { 3 },
+				"nested {nested}, widen {widen}: {} runs",
+				sub.delivered_runs()
+			);
+		}
+	}
+}
+
 /// An expired copy's unread group still fresh by its own successor at the track's max age
 /// stays owed, so a budget widened past that age reads it, while one stale even at that age
 /// is forgotten. So it does when the copy is an inner front serving that track.

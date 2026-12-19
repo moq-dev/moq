@@ -7376,6 +7376,55 @@ test("an expired copy past its max age bound holds back no gap", async () => {
 	held.close();
 });
 
+for (const nested of [false, true]) {
+	for (const widen of [false, true]) {
+		test(`an open leased boundary group does not pin sparse folding (nested=${nested}, widen=${widen})`, async () => {
+			const { clock } = manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const ta = copyOf(defined(a.createTrack("seq", { maxAge: Duration.millis(2_000) })));
+			const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
+			if (nested) {
+				inner.serve(a.consume());
+				front.serve(inner.consumer);
+			} else front.serve(a.consume());
+			const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+			defer(() => {
+				sub.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			ta.write(0n);
+			const held = defined(sub.tryRecvGroup());
+			const open = ta.write(1n, 1, false);
+			front.serve(b.consume());
+			await settle();
+			for (const key of [2n, 3n]) tb.write(key);
+			expect(defined(sub.tryRecvGroup()).start).toBe(3n);
+			expect(defined(sub.tryRecvGroup()).start).toBe(2n);
+			await clock.advance(Duration.millis(1_100));
+			expect(drain(sub), `nested ${nested}`).toEqual([]);
+			if (widen) {
+				// Widen before B's two-second max age expires. The leased copy must still reoffer group 1.
+				sub.update(withMax({ delay: { max: Duration.millis(2_000) } }));
+				expect(drain(sub), `nested ${nested}`).toEqual([1n]);
+			}
+			for (let key = 5n; key < 2_000n; key += 17n) {
+				await clock.advance(Duration.millis(1_100));
+				tb.write(key);
+				expect(drain(sub)).toEqual([key]);
+			}
+			expect(hooks.deliveredRuns(sub)).toBeLessThanOrEqual(widen ? 4 : 3);
+			open.finish();
+			held.close();
+		});
+	}
+}
+
 // An expired copy's unread group still fresh by its own successor at the track's max age stays
 // owed, so a budget widened past that age reads it, while one stale even at that age is forgotten.
 // Mirrors the Rust `a_widened_budget_reads_an_expired_copys_group_fresh_at_its_max_age`.
