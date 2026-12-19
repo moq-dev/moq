@@ -970,6 +970,28 @@ async fn export_bframe_video_authors_dts() {
 	}
 }
 
+/// A rendition whose catalog declares no reorder, presenting from PTS zero with an SPS declaring
+/// a reorder depth of one, decodes its leading frame a frame period before zero and every later
+/// one a frame period apart, each unit arriving before it decodes.
+#[tokio::test(start_paused = true)]
+async fn export_inferred_reorder_starts_before_zero() {
+	let (frames, _) = export_reordered_with_sdt(crate::codec::h264::fixtures::SPS_IPB).await;
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let timing = video_pes_timing(&bytes);
+	// The track never finishes, so the clock still holds the frames its last reorder span covers.
+	assert_eq!(timing.len(), 122);
+	// The first frame presents at the timeline's zero; read every DTS signed from it.
+	let zero = timing[0].0;
+	let decode: Vec<i64> = timing
+		.iter()
+		.map(|&(_, dts)| ((dts.wrapping_sub(zero) << 31) as i64) >> 31)
+		.collect();
+	let cadence: Vec<i64> = (-1..121).map(|frame| frame * 40 * 90).collect();
+	assert_eq!(decode, cadence);
+	// Every unit but the last, which no PCR follows.
+	assert_eq!(assert_on_time(&frames), timing.len() - 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn export_trims_leading_pictures_after_each_delivery_break() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -4656,7 +4678,7 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 /// intended PSI rate, and none of those steps is a rewind.
 #[tokio::test(start_paused = true)]
 async fn reordered_video_keeps_the_table_cadence() {
-	let (out, discontinuities) = export_reordered_with_sdt().await;
+	let (out, discontinuities) = export_reordered_with_sdt(SPS).await;
 	assert_eq!(discontinuities, 0, "a reorder is not a rewind");
 	assert_eq!(
 		count_pid(&out, 0x0000),
@@ -4675,7 +4697,7 @@ async fn reordered_video_keeps_the_table_cadence() {
 /// presentation time but goes out at the frame's place in decode order.
 #[tokio::test(start_paused = true)]
 async fn table_repeats_keep_inside_their_limits_on_the_wire() {
-	let (out, _) = export_reordered_with_sdt().await;
+	let (out, _) = export_reordered_with_sdt(SPS).await;
 	let spread = export_spread_with_sdt().await;
 	for (name, out, sdt) in [("reordered", &out, 2_000), ("spread", &spread, SPREAD_SDT_LIMIT)] {
 		for (pid, limit) in [(0x0000, 500), (0x1000, 500), (0x0011, sdt)] {
@@ -4800,8 +4822,8 @@ fn longest_wire_gap(frames: &[Frame], pid: u16) -> Duration {
 }
 
 /// One keyframe, then frames at 40ms displayed and emitted in decode order as IPBB quads, with
-/// an SDT beside them: the output and its discontinuity count.
-async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
+/// an SDT beside them and `sps` in the avcC: the output and its discontinuity count.
+async fn export_reordered_with_sdt(sps: &'static [u8]) -> (Vec<Frame>, u64) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -4810,7 +4832,7 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 	)
 	.unwrap();
 
-	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap();
+	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap();
 	let track = broadcast
 		.create_track(
 			broadcast.unique_name(".avc1"),

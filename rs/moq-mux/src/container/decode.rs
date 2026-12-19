@@ -74,7 +74,7 @@ pub(crate) struct DecodeClock<T> {
 	/// The reorder delay in effect. It never shrinks: that would step the clock back.
 	delay: u64,
 	/// The last DTS handed out.
-	last: Option<u64>,
+	last: Option<i128>,
 }
 
 impl<T> Default for DecodeClock<T> {
@@ -112,7 +112,7 @@ impl<T> DecodeClock<T> {
 
 	/// The next frame and its DTS, once its slot is settled `lookahead` past (the catalog
 	/// `jitter`), or at once as `settle` says. `floor` is the least reorder delay, in ticks.
-	pub(crate) fn pop(&mut self, lookahead: u64, floor: u64, settle: Settle) -> Option<(T, u64)> {
+	pub(crate) fn pop(&mut self, lookahead: u64, floor: u64, settle: Settle) -> Option<(T, i128)> {
 		let high = self.high?;
 		let lookahead = self.lookahead(lookahead);
 		let front = *self.slots.front()?;
@@ -140,9 +140,9 @@ impl<T> DecodeClock<T> {
 		let slot = self.slots.pop_front()?;
 		let (item, .., cost) = self.held.pop_front()?;
 		self.bytes -= cost;
-		let dts = slot.saturating_sub(self.delay);
+		let dts = i128::from(slot) - i128::from(self.delay);
 		let dts = match self.last {
-			Some(last) if dts <= last => last.saturating_add(1),
+			Some(last) if dts <= last => last.saturating_add(1).min(i128::from(u64::MAX)),
 			_ => dts,
 		};
 		self.last = Some(dts);

@@ -990,7 +990,7 @@ impl Track {
 			if self.read == Read::Live {
 				pending.arrived = pending.arrived.max(self.latest);
 			}
-			self.push(name, pending, Some(dts.into()), description, jitter)?;
+			self.push(name, pending, Some(dts), description, jitter)?;
 		}
 		Ok(())
 	}
@@ -1008,10 +1008,10 @@ impl Track {
 
 	/// Whether a frame the inferred clock gave `dts` goes out, as [`Returned`] decides after a
 	/// return mid-group.
-	fn returns(&mut self, pending: &Pending, dts: u64) -> bool {
+	fn returns(&mut self, pending: &Pending, dts: i128) -> bool {
 		match self.returned {
 			Returned::Settled => true,
-			Returned::Following if dts <= to_ticks(pending.frame.timestamp) => true,
+			Returned::Following if dts <= i128::from(to_ticks(pending.frame.timestamp)) => true,
 			Returned::Following => {
 				self.base.1 += 1;
 				self.base.2 += 1;
@@ -6685,8 +6685,14 @@ mod tests {
 	/// rather than overflowing.
 	#[test]
 	fn the_decode_clock_holds_at_the_end_of_the_tick_range() {
-		assert_eq!(run_clock(&[u64::MAX, u64::MAX], 0, 0), [u64::MAX, u64::MAX]);
-		assert_eq!(run_clock(&[u64::MAX, 0], 0, 0), [u64::MAX, u64::MAX]);
+		assert_eq!(
+			run_clock(&[u64::MAX, u64::MAX], 0, 0),
+			[i128::from(u64::MAX), i128::from(u64::MAX)]
+		);
+		assert_eq!(
+			run_clock(&[u64::MAX, 0], 0, 0),
+			[i128::from(u64::MAX), i128::from(u64::MAX)]
+		);
 	}
 
 	/// An untrusted catalog's AAC bitrate can be anything; the audio floor saturates at the
@@ -6706,7 +6712,7 @@ mod tests {
 	/// Push a decode-order PTS stream (90 kHz) through the decode clock under a catalog
 	/// `jitter` and a declared reorder `floor`, flushing at the end, and return the DTS per
 	/// frame.
-	fn run_clock(pts: &[u64], jitter: u64, floor: u64) -> Vec<u64> {
+	fn run_clock(pts: &[u64], jitter: u64, floor: u64) -> Vec<i128> {
 		let mut clock = DecodeClock::default();
 		let mut dts = vec![0; pts.len()];
 		for (i, &p) in pts.iter().enumerate() {
@@ -6719,6 +6725,11 @@ mod tests {
 			dts[i] = d;
 		}
 		dts
+	}
+
+	#[test]
+	fn an_inferred_clock_keeps_leading_dts_signed() {
+		assert_eq!(run_clock(&[0, 3_600, 1_800], 3_600, 3_600), [-3_600, -1_800, 0]);
 	}
 
 	/// A burst sharing one PTS, read at once, never settles by time or by a later PTS, so the
@@ -6846,7 +6857,7 @@ mod tests {
 			}
 			let settled = 2 * (b + 1);
 			for (i, (&d, &p)) in dts.iter().zip(pts.iter()).enumerate().skip(settled) {
-				assert!(d <= p, "b={b}: DTS {d} after PTS {p} at {i}");
+				assert!(d <= i128::from(p), "b={b}: DTS {d} after PTS {p} at {i}");
 			}
 		}
 	}
@@ -6854,7 +6865,10 @@ mod tests {
 	#[test]
 	fn dts_without_reorder_is_the_pts() {
 		let pts: Vec<u64> = (0..40).map(|i| 10_000_000 + i * 3_600).collect();
-		assert_eq!(run_clock(&pts, 0, 0), pts);
+		assert_eq!(
+			run_clock(&pts, 0, 0),
+			pts.into_iter().map(i128::from).collect::<Vec<_>>()
+		);
 	}
 
 	/// Given the catalog `jitter` and the SPS's reorder depth, a reordered stream decodes
@@ -6865,7 +6879,11 @@ mod tests {
 		for b in [1, 2, 3] {
 			let pts = decode_order(40, b, dur, 10_000_000);
 			let (source, jitter) = source_dts(&pts, dur);
-			assert_eq!(run_clock(&pts, jitter, dur), source, "b={b}");
+			assert_eq!(
+				run_clock(&pts, jitter, dur),
+				source.into_iter().map(i128::from).collect::<Vec<_>>(),
+				"b={b}"
+			);
 		}
 	}
 
@@ -6885,7 +6903,10 @@ mod tests {
 			pts.extend(pair(reference - frame));
 		}
 		let (source, jitter) = source_dts(&pts, frame);
-		assert_eq!(run_clock(&pts, jitter, frame), source);
+		assert_eq!(
+			run_clock(&pts, jitter, frame),
+			source.into_iter().map(i128::from).collect::<Vec<_>>()
+		);
 	}
 
 	/// An open GOP's leading pictures, read after the keyframe they precede in presentation,
@@ -6899,9 +6920,12 @@ mod tests {
 		pts.extend(decode_order(10, 2, frame, base + 3 * frame).into_iter().skip(1));
 		let (source, jitter) = source_dts(&pts, frame);
 		let dts = run_clock(&pts, jitter, frame);
-		assert_eq!(dts, source);
+		assert_eq!(dts, source.into_iter().map(i128::from).collect::<Vec<_>>());
 		for (i, win) in dts.windows(2).enumerate() {
-			assert!(win[1] - win[0] >= frame, "DTS less than a frame apart at {i}: {dts:?}");
+			assert!(
+				win[1] - win[0] >= i128::from(frame),
+				"DTS less than a frame apart at {i}: {dts:?}"
+			);
 		}
 	}
 
