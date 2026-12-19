@@ -501,7 +501,7 @@ impl Published {
 	/// Announce the [`Import`]'s broadcast in its publisher and pump the connection's MPEG-TS
 	/// into it, published as its ingest says, until the client disconnects.
 	///
-	/// The import's passphrase is unused: the handshake already keyed the connection.
+	/// The import's encryption is checked against the completed handshake.
 	///
 	/// The publisher is whatever the caller wants the media published into (e.g. a
 	/// relay's shared origin, optionally scoped per the authenticated token). This
@@ -616,7 +616,7 @@ impl Played {
 	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
 	/// down to the caller until either side ends.
 	///
-	/// The export's passphrase is unused: the handshake already keyed the connection.
+	/// The export's encryption is checked against the completed handshake.
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
@@ -663,7 +663,7 @@ pub struct Import<'a> {
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
+	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
 	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
 	/// The encryption used by the connection.
@@ -744,7 +744,7 @@ pub struct Export<'a> {
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
+	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
 	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
 	/// The encryption used by the connection.
