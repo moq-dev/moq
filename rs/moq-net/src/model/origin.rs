@@ -5431,8 +5431,9 @@ impl JudgeTask {
 		if let Some(rival) = &mut self.rival
 			&& let Some(still) = (table.routes).rival_at(&self.path, &self.horizons, &self.identity, rival.route)
 			&& still.identity == rival.identity
+			// A broader probe view can reveal a better route than the current rival.
+			&& still.horizons == rival.horizons
 		{
-			rival.horizons = still.horizons;
 			return;
 		}
 		let next = self.next_rival(&table.routes);
