@@ -106,6 +106,11 @@ pub(crate) struct MediaCodec {
 	/// Declared first so it is dropped first: the codec writes into the reader's
 	/// queue, so it has to stop before the reader can go.
 	codec: media_codec::MediaCodec,
+	/// The codec kind and initial dimensions needed to open its successor after
+	/// an end-of-stream flush.
+	mime: &'static str,
+	width: i32,
+	height: i32,
 	/// Shared with every frame handed out, since deleting the reader invalidates
 	/// images already acquired from it.
 	reader: Arc<Reader>,
@@ -229,17 +234,14 @@ impl MediaCodec {
 			.map_err(|e| reader_err("register the buffer removal listener", e))?;
 		let surface = reader.window().map_err(|e| reader_err("get the reader's window", e))?;
 
-		let decoder = media_codec::MediaCodec::from_decoder_type(mime)
-			.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec decoder for {mime}")))?;
-		let format = decoder_format(mime, width, height);
-		decoder
-			.configure(&format, Some(&surface), MediaCodecDirection::Decoder)
-			.map_err(|e| codec_err("configure", e))?;
-		decoder.start().map_err(|e| codec_err("start", e))?;
+		let decoder = start_decoder(mime, width, height, &surface)?;
 
 		tracing::info!(decoder = NAME, codec = codec.label(), "opened video decoder");
 		Ok(Box::new(Self {
 			codec: decoder,
+			mime,
+			width,
+			height,
 			reader: Arc::new(Reader::new(reader)),
 			images,
 			image_generation: 0,
@@ -500,29 +502,52 @@ impl Backend for MediaCodec {
 			return Ok(());
 		}
 
-		// Flushed whatever the drain did: one that never saw end of stream still
-		// left EOS signalled, or the codec somewhere short of it, and only a flush
-		// takes either back. Synchronous MediaCodec resumes after it without
-		// another start call, and the front end requires the next access unit to
-		// be a keyframe after this method returns.
+		// The decoder has seen end of stream. Codec2's software decoders retain
+		// that state across AMediaCodec_flush, so replace the instance just as the
+		// encoder does rather than feeding the next group into a dead stream.
 		let tail = self.drain_tail();
 		// Whatever the codec still held is dropped by the flush, so no image is
 		// owed any more.
 		self.pending_images = 0;
 		self.submitted.clear();
-		if let Err(err) = self.codec.flush() {
+		if let Err(err) = tail {
 			self.input = Input::Failed;
-			return Err(codec_err("flush", err));
+			return Err(err);
 		}
-		// A failed drain may leave a render queued on the reader, which the next
-		// stream would take for its own, so the decoder is not reused.
-		self.input = if tail.is_ok() { Input::Idle } else { Input::Failed };
-		tail
+		let surface = self
+			.reader
+			.window()
+			.map_err(|e| reader_err("get the reader's window", e))?;
+		self.codec = match start_decoder(self.mime, self.width, self.height, &surface) {
+			Ok(codec) => codec,
+			Err(err) => {
+				self.input = Input::Failed;
+				return Err(err);
+			}
+		};
+		self.input = Input::Idle;
+		Ok(())
 	}
 
 	fn name(&self) -> &str {
 		NAME
 	}
+}
+
+fn start_decoder(
+	mime: &str,
+	width: i32,
+	height: i32,
+	surface: &ndk::native_window::NativeWindow,
+) -> Result<media_codec::MediaCodec, Error> {
+	let decoder = media_codec::MediaCodec::from_decoder_type(mime)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec decoder for {mime}")))?;
+	let format = decoder_format(mime, width, height);
+	decoder
+		.configure(&format, Some(surface), MediaCodecDirection::Decoder)
+		.map_err(|e| codec_err("configure", e))?;
+	decoder.start().map_err(|e| codec_err("start", e))?;
+	Ok(decoder)
 }
 
 /// The `AMediaFormat` describing the stream to decode.
