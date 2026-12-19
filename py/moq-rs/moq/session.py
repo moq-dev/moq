@@ -214,7 +214,6 @@ class GrantConsumer:
 
         Raises once nothing will change it again: a client's connection or a server's
         session ended, or :meth:`cancel`. A reconnect is not an end."""
-        self._started = True
         return Grant._from_ffi(await self._inner.changed())
 
     def cancel(self) -> None:
@@ -269,7 +268,6 @@ class TokenWatch(_Stream[TokenStatus]):
 
     async def changed(self) -> TokenStatus:
         """Wait for the status to differ from the one this last returned, or held when it was made."""
-        self._started = True
         return TokenStatus._from_ffi(await self._inner.changed())
 
     async def _next(self) -> TokenStatus | None:
