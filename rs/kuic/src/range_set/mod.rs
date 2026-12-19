@@ -5,3 +5,6 @@ mod tests;
 
 pub(crate) use array_range_set::ArrayRangeSet;
 pub(crate) use btree_range_set::RangeSet;
+
+#[cfg(kani)]
+mod proofs;

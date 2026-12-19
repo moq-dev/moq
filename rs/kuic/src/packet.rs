@@ -928,3 +928,6 @@ impl SpaceId {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(kani)]
+mod proofs;
