@@ -151,13 +151,13 @@ impl TrackState {
 	/// a wider one may still get that group, as for an answer.
 	/// Anything else is unknown, and the reader's session asks its upstream for it (see
 	/// [`Subscriber::asks`]): a group held after the time says nothing of one between.
-	pub(super) fn containing_received(&self, time: u64, budget: Duration) -> Containing {
+	pub(super) fn containing_received(&self, time: u64, _budget: Duration) -> Containing {
 		let held = self.data.lookup.range(..=time).next_back();
 		// An open group's End may yet land at or before the time, so only a frame past it, or
 		// the group finishing, proves the group reaches it: an aborted copy may have lost its End.
 		if let Some((&key, slot)) = held
 			&& (key == time || slot.places(time))
-			&& self.given_up_for(Self::past_span(key, slot)..time.saturating_add(1), budget)
+			&& self.skipped_cover(Self::past_span(key, slot)..time.saturating_add(1))
 		{
 			return Containing::At(slot.reached(key, time));
 		}
@@ -166,7 +166,7 @@ impl TrackState {
 			return placed;
 		}
 		match held {
-			None if self.given_up_for(0..time.saturating_add(1), budget) => Containing::Before,
+			None if self.skipped_cover(0..time.saturating_add(1)) => Containing::Before,
 			_ => Containing::Unknown,
 		}
 	}
@@ -194,6 +194,17 @@ impl TrackState {
 				.keys
 				.get(&keys.start)
 				.is_some_and(|run| run.end >= keys.end)
+	}
+
+	/// Whether a publisher-declared skip covers every key in `keys`.
+	pub(super) fn skipped_cover(&self, keys: ops::Range<u64>) -> bool {
+		keys.is_empty()
+			|| self
+				.data
+				.drops
+				.map
+				.get_key_value(&keys.start)
+				.is_some_and(|(run, hole)| matches!(hole, Hole::Skip) && run.end >= keys.end)
 	}
 
 	/// Whether skips and final drops, never a stale one, cover every key in `keys`. An empty run

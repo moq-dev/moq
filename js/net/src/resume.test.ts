@@ -1048,42 +1048,54 @@ test("a front's ordered read reports a drop landing with the group above it", as
 		[0n, 1n],
 	] as const) {
 		for (const hole of holes) {
-			const name = `${JSON.stringify(hole)}, ${below} from ${from}`;
-			const { clock, installed } = manual();
-			const front = new Front();
-			const source = new BroadcastProducer();
-			const handle = source.consume();
-			const ta = copy(source);
-			hooks.receiveTrack(ta.producer);
-			if (below !== undefined) ta.write(below);
-			front.serve(handle);
-			const budget = withMax({ ranges: [{ start: from }], delay: { max: Duration.millis(HOUR) } });
-			const routed = front.consumer.track("seq").subscribe(budget).ordered();
-			const direct = ta.producer.subscribe(budget).ordered();
-			try {
-				await clock.advance(Duration.ZERO);
-				// The upstream places time `from` at the group below it, else at `from` itself.
-				hooks.timeStarts(ta.producer, [[from, below ?? from]]);
-				await clock.advance(Duration.ZERO);
-				const first = below === undefined ? [] : [`group ${below}`];
-				expect(items(routed), name).toEqual(first);
-				expect(items(direct), name).toEqual(first);
-				hooks.dropTrackGroups(ta.producer, from, 4n, hole);
-				ta.write(4n);
-				await clock.advance(Duration.ZERO);
-				// A superseded group is told as such; the rest, the stale run this reader gave up itself
-				// with no fill to ask included, are not found.
-				const code = hole.reason === "old" && hole.maxAge === undefined ? "Old" : "NotFound";
-				const expected = [`gap ${from}..4 ${code}`, "group 4"];
-				expect(items(routed), name).toEqual(expected);
-				expect(items(direct), name).toEqual(expected);
-			} finally {
-				routed.close();
-				direct.close();
-				front.consumer.close();
-				handle.close();
-				source.close();
-				installed.close();
+			for (const answered of below === undefined ? [true] : [false, true]) {
+				const name = `${JSON.stringify(hole)}, ${below} from ${from}, answered ${answered}`;
+				const { clock, installed } = manual();
+				const front = new Front();
+				const source = new BroadcastProducer();
+				const handle = source.consume();
+				const ta = copy(source);
+				hooks.receiveTrack(ta.producer);
+				if (below !== undefined) ta.write(below);
+				front.serve(handle);
+				const budget = withMax({ ranges: [{ start: from }], delay: { max: Duration.millis(HOUR) } });
+				const routed = front.consumer.track("seq").subscribe(budget).ordered();
+				const direct = ta.producer.subscribe(budget).ordered();
+				try {
+					await clock.advance(Duration.ZERO);
+					// The upstream places time `from` at the group below it, else at `from` itself.
+					if (answered) hooks.timeStarts(ta.producer, [[from, below ?? from]]);
+					await clock.advance(Duration.ZERO);
+					const first = answered && below !== undefined ? [`group ${below}`] : [];
+					expect(items(routed), name).toEqual(first);
+					expect(items(direct), name).toEqual(first);
+					hooks.dropTrackGroups(ta.producer, from, 4n, hole);
+					ta.write(4n);
+					await clock.advance(Duration.ZERO);
+					if (!answered && below !== undefined) {
+						expect(items(routed), name).toEqual([]);
+						expect(items(direct), name).toEqual([]);
+						hooks.timeStarts(ta.producer, [[from, below]]);
+						await clock.advance(Duration.ZERO);
+					}
+					// A superseded group is told as such; the rest, the stale run this reader gave up itself
+					// with no fill to ask included, are not found.
+					const code = hole.reason === "old" && hole.maxAge === undefined ? "Old" : "NotFound";
+					const expected = [
+						...(!answered && below !== undefined ? [`group ${below}`] : []),
+						`gap ${from}..4 ${code}`,
+						"group 4",
+					];
+					expect(items(routed), name).toEqual(expected);
+					expect(items(direct), name).toEqual(expected);
+				} finally {
+					routed.close();
+					direct.close();
+					front.consumer.close();
+					handle.close();
+					source.close();
+					installed.close();
+				}
 			}
 		}
 	}
