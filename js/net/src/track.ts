@@ -6139,7 +6139,7 @@ export class Subscriber {
 		};
 		const holdings: Holdings = {
 			resolves: () => true,
-			containing: (time, _budget) => {
+			containing: (time, budget) => {
 				// A fetch names its group by start: the one starting there, never an earlier one
 				// containing it, as a Rust fetch reads by key.
 				if (anchors.atKeys || state.fetch) return { at: time };
@@ -6162,12 +6162,13 @@ export class Subscriber {
 					if (
 						below !== undefined &&
 						(below === time || placesAt(producer, below, time)) &&
-						drops.skipsCover(pastSpan(producer, below), time + 1n)
+						((producer.timescale != null && drops.givenUp(pastSpan(producer, below), time + 1n, budget)) ||
+							drops.skipsCover(pastSpan(producer, below), time + 1n))
 					)
 						return at(below);
 					const reported = timeStartContaining(anchors.starts.get(time), time);
 					if (reported !== undefined) return reported;
-					if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
+					if (below === undefined && drops.givenUp(0n, time + 1n, budget)) return "before";
 					return "unknown";
 				}
 				// A live group the cache let go of between them starts after it, so this one does not
@@ -6426,13 +6427,6 @@ export class Subscriber {
 					leaveLook(stage);
 					continue;
 				}
-				if (
-					answer?.kind === "dropped" &&
-					producer &&
-					stage.below &&
-					!this.#state.drops.skipsCover(pastSpan(producer, stage.below.key), time + 1n)
-				)
-					continue;
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,
@@ -6441,11 +6435,7 @@ export class Subscriber {
 					answer?.kind === "group" && answer.group < time
 						? answer.answer && { key: answer.group, group: answer.answer }
 						: answer?.kind === "dropped"
-							? producer &&
-								stage.below &&
-								this.#state.drops.skipsCover(pastSpan(producer, stage.below.key), time + 1n)
-								? stage.below
-								: undefined
+							? stage.below
 							: undefined;
 				if (placing) {
 					const probe = { ...placing, reader: placing.group.consume() };
@@ -9499,11 +9489,13 @@ export class Subscriber {
 	// no group spans another's start, unless its own end rules it out; and a range still to be placed
 	// may come to hold it.
 	#heldMayContain(time: bigint): boolean {
+		const producer = this.#state.producer;
 		const held = this.#items?.held;
 		if (
+			producer &&
 			held &&
-			!this.#delivered.has(held.start) &&
 			(held.end === undefined || held.end > time) &&
+			!this.#state.drops.skipsCover(pastSpan(producer, held.start), time + 1n) &&
 			(this.#resume ? this.#resume.window() : this.#window).mayHold(held.start, held.end)
 		)
 			return true;
@@ -9514,8 +9506,9 @@ export class Subscriber {
 		for (let i = after - 1; i >= 0 && groups[i].start === groups[after - 1].start; i--) {
 			const end = groups[i].end ?? next;
 			if (
-				!this.#delivered.has(groups[i].start) &&
+				producer &&
 				(end === undefined || end > time) &&
+				!this.#state.drops.skipsCover(pastSpan(producer, groups[i].start), time + 1n) &&
 				window.mayHold(groups[i].start, end)
 			)
 				return true;

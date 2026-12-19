@@ -2713,37 +2713,29 @@ impl Cursor {
 						true => state.unaccounted(floor..time.saturating_add(1), drift, grace, self.misses.as_deref()),
 						false => Some(None),
 					};
-					if let Some(unaccounted) = unaccounted {
-						if let Some(folds) = unaccounted {
-							state.cache.watch_wall(folds, waiter);
-						}
-						// Its range had no group to deliver, so the feed lands none of it. Its
-						// successor is this group's or one below: the group containing the time is
-						// judged as an owed group at it would be.
-						if state.answered_empty(time)
-							|| state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter)
+					let Some(unaccounted) = unaccounted else {
+						if let Some((&key, slot)) = state.data.lookup.range(..=time).next_back()
+							&& key >= self.next_key
+							&& !state.skipped_cover(TrackState::past_span(key, slot)..time.saturating_add(1))
+							&& window.may_hold(key, slot.end().or_else(|| state.key_after(key)))
 						{
 							continue;
 						}
-						waited.borrow_mut().push(time);
 						continue;
+					};
+					if let Some(folds) = unaccounted {
+						state.cache.watch_wall(folds, waiter);
 					}
-					if let Some((&key, slot)) = state.data.lookup.range(..=time).next_back()
-						&& key >= self.next_key
-						&& window.may_hold(key, slot.end().or_else(|| state.key_after(key)))
-					{
-						continue;
-					}
-					// A reader's own verdicts and a track drop do not prove where an unresolved
-					// time starts when an unread held group below it may still contain it. A
-					// finished group's span, a skip, or the upstream's start answer is required.
-					// No held group can contain it, so the accounted keys prove the boundary.
+					// Its range had no group to deliver, so the feed lands none of it. Its
+					// successor is this group's or one below: the group containing the time is
+					// judged as an owed group at it would be.
 					if state.answered_empty(time)
 						|| state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter)
 					{
 						continue;
 					}
 					waited.borrow_mut().push(time);
+					continue;
 				}
 				Poll::<Result<()>>::Pending
 			})
@@ -3172,31 +3164,9 @@ impl Cursor {
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:
 					// its span places the time, read through a probe of the lookup's own.
-					if matches!(answer, fill::TimeStart::Dropped)
-						&& below.as_ref().is_some_and(|(key, _)| {
-							let state = self.state.read();
-							let end = state
-								.data
-								.lookup
-								.get(key)
-								.and_then(|slot| slot.end())
-								.or_else(|| state.key_after(*key));
-							!end.is_some_and(|end| state.skipped_cover(end..time.saturating_add(1)))
-						}) {
-						continue;
-					}
 					let placing = match answer {
 						fill::TimeStart::Group(group) if group < time => held.map(|held| (group, held)),
-						fill::TimeStart::Dropped => below.take_if(|(key, _)| {
-							let state = self.state.read();
-							let end = state
-								.data
-								.lookup
-								.get(key)
-								.and_then(|slot| slot.end())
-								.or_else(|| state.key_after(*key));
-							end.is_some_and(|end| state.skipped_cover(end..time.saturating_add(1)))
-						}),
+						fill::TimeStart::Dropped => below.take(),
 						_ => None,
 					};
 					match (placing, answer) {
