@@ -5242,8 +5242,19 @@ export class Subscriber {
 		return this.#fetch ? Budget.uniform(NO_MAX_DELAY) : this.#window.budget();
 	}
 
+	// A placed recovery with at least two newer groups beyond its cap measures staleness against
+	// the whole feed, so one-at-a-time recovery cannot hand out an expired prefix.
+	#placedRecoveryWhole(): boolean {
+		const end = this.#cursor.peek().end;
+		return (
+			this.#state.update.peek()?.placed?.size !== undefined &&
+			end !== undefined &&
+			this.#state.timeline.filter((group) => group.start >= end).length >= 2
+		);
+	}
+
 	#drift(
-		scope = this.#fetch ? WHOLE : undefined,
+		scope = this.#fetch || this.#placedRecoveryWhole() ? WHOLE : undefined,
 		end = scope ? undefined : this.#cursor.peek().end,
 		// Where the run reaching past every group starts: a scope's caller names its own, which may
 		// be none, so it is wrapped rather than defaulted when undefined.

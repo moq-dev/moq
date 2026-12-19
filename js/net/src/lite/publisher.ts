@@ -793,7 +793,7 @@ interface Asked {
 
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
-	const time = range.start?.time ?? range.start?.absolute;
+	const time = range.start?.time ?? (range.start?.joined === undefined ? range.start?.absolute : undefined);
 	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time };
 }
 

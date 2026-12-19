@@ -62,7 +62,7 @@ for (const alpn of [ALPN_06, ALPN_07] as const) {
 		// Lite-07's recovery lands its groups oldest first, and this reader hands out each as it lands,
 		// before the next one bounds its reach, where Rust's takes them together and finds 0 and 1 stale
 		// (https://github.com/moq-dev/moq/issues/10346): asserted, so a fix shows up here.
-		const widened = alpn === ALPN_07 ? [0n, 1n, 2n, 3n, 4n, 5n] : [2n, 3n, 4n, 5n];
+		const widened = [2n, 3n, 4n, 5n];
 		expect(await received(reader, widened.length)).toEqual(widened);
 		// Ending the track flushes anything else the publisher would send: nothing, not even a repeat.
 		producer.finish();
