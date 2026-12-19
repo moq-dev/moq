@@ -24,7 +24,15 @@ const FALL = 100;
 
 // An offset that moves further than this moved for real, as a delay or a reference change moves it,
 // rather than by where a reading landed within a render callback.
-const JUMP = 10_000;
+// Hardware callbacks commonly span 10--23 ms. Treat their whole callback span as
+// observation noise so the offset filter does not re-anchor on every report.
+const JUMP = WINDOW;
+
+// Browser latency fields are optional in practice and some devices briefly report NaN or
+// a negative value during a route change. Treat those samples as unavailable.
+function latency(value: number | undefined): Duration {
+	return Number.isFinite(value) && (value ?? 0) > 0 ? Duration.secs(value as number) : Duration.ZERO;
+}
 
 /**
  * Decides when the decode loop may decode a frame, which is how the target delay is split between
@@ -457,8 +465,8 @@ export class AudioBuffer {
 	 * @internal
 	 */
 	held(delay: Duration): Duration {
-		const base = Duration.secs(this.#context.baseLatency || 0);
-		return delay.saturatingSub(this.#heard).max(base.min(delay));
+		const base = latency(this.#context.baseLatency);
+		return delay.saturatingSub(this.#output.peek()).max(base.min(delay));
 	}
 
 	// The floor and bound as the worklet takes them.
@@ -473,16 +481,23 @@ export class AudioBuffer {
 	// The browser reports its output position with the instant it was heard, on the page's clock.
 	#sounding(): number | undefined {
 		const position = this.#context.getOutputTimestamp();
-		if (!position.performanceTime || position.contextTime === undefined) return undefined;
-		return position.contextTime + (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+		if (position.performanceTime && position.contextTime !== undefined)
+			return position.contextTime + (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+		// Chromium reports zero until the first audible callback. currentTime still advances,
+		// so account for the complete device latency rather than dropping the clock update.
+		if (!Number.isFinite(this.#context.currentTime) || this.#context.currentTime <= 0) return undefined;
+		return (
+			this.#context.currentTime -
+			latency(this.#context.baseLatency).add(latency(this.#context.outputLatency)).asSecs()
+		);
 	}
 
 	// Fold in the output latency the context reports now. `baseLatency` is the callback the context
 	// renders at once; `outputLatency`, where reported, the rest of the way to the speaker.
 	#observeOutput(): void {
 		const context = this.#context;
-		this.#heard = this.#latency.observe(Duration.secs(context.outputLatency || 0), now());
-		this.#output.set(Duration.secs(context.baseLatency || 0).add(this.#heard));
+		this.#heard = this.#latency.observe(latency(context.outputLatency), now());
+		this.#output.set(latency(context.baseLatency).add(this.#heard));
 	}
 
 	// Fold in how far the context renders ahead of the output position sounding at `heard`. The
@@ -505,6 +520,9 @@ export class AudioBuffer {
 		const rendered = this.#rendered;
 		rendered.push({ time: state.time, timestamp: state.timestamp });
 		while (rendered.length > 1 && rendered[1].time <= heard) rendered.shift();
+		// A device can stop advancing its output timestamp while a page is hidden. Keep
+		// interpolation bounded even when state reports continue arriving.
+		while (rendered.length > 64) rendered.shift();
 		const [at, next] = rendered;
 		const projected = at.timestamp + (heard - at.time) * 1_000_000;
 		return Math.max(0, next ? Math.min(projected, next.timestamp) : Math.min(projected, at.timestamp));

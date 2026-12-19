@@ -52,5 +52,4 @@ Public API: additive (`moq_mux::sync::Delay { network, extra }` and `Track::set_
 
 ## Related
 
-- [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser consumer of `Sync`
 - [Complete native playout backlog, transitions, and click fixtures](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native consumer of `moq_mux::sync`

@@ -884,10 +884,10 @@ describe("Decoder across a delay change", () => {
 			playback.restore({ warmup: 3_600_000 });
 			await waitFor(
 				() => asked.at(-1),
-				(value) => value?.eq(base.add(DELAY_MAX)) === true,
+				(value) => value?.eq(base) === true,
 			);
 			await playback.play();
-			expect(asked.at(-1)).toEqual(base.add(DELAY_MAX));
+			expect(asked.at(-1)).toEqual(base);
 			expect(trims.mock.calls.at(-1)?.[1]).toBe(DELAY_MAX.asMicros());
 		} finally {
 			trims.mockRestore();

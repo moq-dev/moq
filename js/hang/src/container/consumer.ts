@@ -301,6 +301,9 @@ export class Consumer {
 	// The estimate learns from ordered delivery, an owned arrival subscription,
 	// or the caller's live observer, which may be disabled between updates.
 	#observation: "delivery" | "owned" | "external";
+	// Whether an arrival-order observer is currently feeding the estimate. When it is
+	// absent, ordered drops still need to report their backlog arrival time.
+	#observing = false;
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
@@ -419,6 +422,7 @@ export class Consumer {
 		});
 		this.#signals.spawn(this.#run.bind(this, ordered, props.refill));
 		if (this.#observation === "owned") {
+			this.#observing = true;
 			this.#signals.spawn(() => this.#observe(this.#track, this.#signals.abort));
 		} else if (props.observer) {
 			const observer = props.observer;
@@ -426,6 +430,10 @@ export class Consumer {
 			this.#signals.run((effect) => {
 				const sub = effect.get(observer);
 				if (!sub) return;
+				this.#observing = true;
+				effect.cleanup(() => {
+					this.#observing = false;
+				});
 				// A fixed-delay interval says nothing about the path. As on a same-path
 				// resume, carry the learned histogram into a fresh arrival window.
 				if (observed) {
@@ -458,6 +466,18 @@ export class Consumer {
 	async #run(ordered: Moq.Track.Ordered, refill: ConsumerProps["refill"]) {
 		let opening = true;
 		try {
+			// Validate the immutable publisher bound without holding delivery on TRACK_INFO. Some
+			// peers close a track before answering info, and that close still needs to reach reads.
+			this.#signals.spawn(async () => {
+				try {
+					const info = await this.#track.info();
+					const min = this.#delay.peek().min;
+					if (min && info.maxAge && min.gt(info.maxAge))
+						this.#finish(new RangeError(`playout delay ${min.asMillis()}ms exceeds the track's max age`));
+				} catch {
+					// Delivery remains authoritative when the optional info request cannot complete.
+				}
+			});
 			for (;;) {
 				// Past the max buffer, later groups wait in the transport's cache.
 				while (this.#full() && this.#groups.length >= 2 && !this.#signals.abort.aborted) await this.#park();
@@ -521,7 +541,7 @@ export class Consumer {
 	// One produced since, such as an outage's, is no backlog, and a gap reaching past the join may
 	// land as one, so it folds nothing. The estimate observes every arrival itself when `#track` feeds it.
 	#backlog(end: bigint, landed: Instant): void {
-		if (this.#observation !== "delivery") return;
+		if (this.#observing) return;
 		if (this.#joined === undefined) {
 			// Only gaps ahead of the first group wait for it, which bounds the list a peer can grow.
 			if (this.#active === undefined) this.#unjoined?.push({ end, landed });
@@ -643,6 +663,13 @@ export class Consumer {
 				await group.consumer.readable();
 				if (this.#stopped(group)) return;
 				this.#look();
+				// A successor may have supplied the boundary and then closed without another
+				// decoded frame. Recheck the queued span on completion so an open head cannot
+				// keep the reader parked indefinitely.
+				if (group.consumer.done) {
+					this.#checkMaxDelay();
+					this.#tryDurationSkip();
+				}
 				this.#notify?.();
 				this.#notify = undefined;
 				if (group.fault || group.consumer.done) return;
