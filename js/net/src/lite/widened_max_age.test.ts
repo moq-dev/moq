@@ -12,7 +12,7 @@ import { withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { ALPN_06, ALPN_07, Version } from "./version.ts";
+import { ALPN_06, ALPN_07 } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 
@@ -29,10 +29,7 @@ async function received(reader: TrackSubscriber, count: number): Promise<bigint[
 
 // What the subscriber reads after widening its own max age. Mirrors the Rust
 // `a_widened_reader_gets_what_was_skipped`.
-for (const [version, alpn] of [
-	[Version.DRAFT_06, ALPN_06],
-	[Version.DRAFT_07, ALPN_07],
-] as const) {
+for (const alpn of [ALPN_06, ALPN_07] as const) {
 	test(`a widened reader gets what was skipped on ${alpn}`, async () => {
 		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
 		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
@@ -65,7 +62,7 @@ for (const [version, alpn] of [
 		// Lite-07's recovery lands its groups oldest first, and this reader hands out each as it lands,
 		// before the next one bounds its reach, where Rust's takes them together and finds 0 and 1 stale
 		// (https://github.com/moq-dev/moq/issues/10346): asserted, so a fix shows up here.
-		const widened = version === Version.DRAFT_07 ? [0n, 1n, 2n, 3n, 4n, 5n] : [2n, 3n, 4n, 5n];
+		const widened = alpn === ALPN_07 ? [0n, 1n, 2n, 3n, 4n, 5n] : [2n, 3n, 4n, 5n];
 		expect(await received(reader, widened.length)).toEqual(widened);
 		// Ending the track flushes anything else the publisher would send: nothing, not even a repeat.
 		producer.finish();

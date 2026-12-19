@@ -83,6 +83,8 @@ export interface Asker {
 	priority(): number;
 	/** Which end it reads first. */
 	order(): Order;
+	/** The widest live max age covering this fill, or `undefined` for history. */
+	maxAge?(): number | undefined;
 	/** Stop waiting for `[start, end)`, which a fill refused with `error`, without asking again. */
 	refuse(start: bigint, end: bigint, error: Error): void;
 }
@@ -945,6 +947,17 @@ export class FillGroups {
 	get order(): Order {
 		for (const asker of this.#pending.askers) if (asker.order() === "descending") return "descending";
 		return this.#pending.askers.size > 0 ? "ascending" : "descending";
+	}
+
+	/** The widest live max age among readers waiting on this fill, or `undefined` for history. @internal */
+	get maxAge(): number | undefined {
+		let widest: number | undefined;
+		for (const asker of this.#pending.askers) {
+			const maxAge = asker.maxAge?.();
+			if (maxAge === undefined) return undefined;
+			widest = Math.max(widest ?? 0, maxAge);
+		}
+		return widest;
 	}
 
 	/** Whether a reader still waits for group `key` from this fill. Once false, it stays false. */

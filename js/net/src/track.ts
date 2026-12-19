@@ -6534,6 +6534,10 @@ export class Subscriber {
 			wants: (start, end) => this.#wants(start, end),
 			priority: () => this.#state.update.policy().priority,
 			order: () => this.#state.update.policy().order,
+			maxAge: () => {
+				const budget = this.#window.budget().widest();
+				return budget < NO_MAX_DELAY ? budget : undefined;
+			},
 			refuse: (start, end, error) => {
 				this.#state.refused.update((runs) =>
 					insertDrop(runs, start, end, {

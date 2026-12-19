@@ -4405,7 +4405,7 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 			"video",
 			track::Info::default(),
 		);
-		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, std::time::Duration::MAX);
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
 			panic!("the publisher finished the recovery");
@@ -4453,7 +4453,7 @@ async fn viewer_lag_excludes_recovery_and_fill_ranges_on_a_live_copy() {
 	write(&mut live, 1);
 	// A separate recovery can overlap demand and still supplies only history.
 	copy.set_fed(track::Fed::All);
-	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0);
+	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0, std::time::Duration::MAX);
 	write(serve.subscriber.subscribes.lock().values_mut().next().unwrap(), 2);
 	let mut report = crate::stats::Report::default();
 	registry.report(&mut report, kio::clock::now());
@@ -4480,7 +4480,7 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 		"video",
 		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
 	);
-	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, std::time::Duration::MAX);
 	let waiter = kio::Waiter::noop();
 	assert!(
 		recovery.poll(&waiter).is_pending(),

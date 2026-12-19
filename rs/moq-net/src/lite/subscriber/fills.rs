@@ -25,6 +25,8 @@ pub(super) struct FillAsk {
 	/// The most urgent priority a held fill asks with.
 	pub priority: i8,
 	pub order: Order,
+	/// The widest live max age covering the held fills, or unlimited for history.
+	pub max_age: std::time::Duration,
 }
 
 impl Default for FillAsk {
@@ -33,6 +35,7 @@ impl Default for FillAsk {
 			groups: Default::default(),
 			priority: i8::MIN,
 			order: Order::Ascending,
+			max_age: std::time::Duration::ZERO,
 		}
 	}
 }
@@ -48,6 +51,7 @@ impl FillAsk {
 		if fill.order() == Order::Descending {
 			self.order = Order::Descending;
 		}
+		self.max_age = self.max_age.max(fill.max_age().unwrap_or(std::time::Duration::MAX));
 	}
 
 	/// The bounded ranges `groups` take on the wire at the fills' priority and order, each
@@ -404,11 +408,17 @@ impl RangeFills {
 			.iter()
 			.map(|fill| fill.priority())
 			.fold(self.ask.priority, i8::max);
+		let max_age = self
+			.held
+			.iter()
+			.filter_map(track::FillGroups::max_age)
+			.max()
+			.unwrap_or(std::time::Duration::MAX);
 		for run in std::mem::take(&mut self.recover).iter() {
 			self.recovered.insert(run.clone());
 			self.recovering.insert(run.clone());
 			self.recoveries
-				.push(Recovery::new(serve, serving, run.clone(), priority));
+				.push(Recovery::new(serve, serving, run.clone(), priority, max_age));
 		}
 		// What a finished recovery did not deliver stands refused.
 		let mut done = Vec::new();
@@ -705,7 +715,13 @@ enum RecoveryState {
 }
 
 impl Recovery {
-	pub(super) fn new(serve: &TrackServe, serving: &track::Producer, groups: Range<u64>, priority: i8) -> Self {
+	pub(super) fn new(
+		serve: &TrackServe,
+		serving: &track::Producer,
+		groups: Range<u64>,
+		priority: i8,
+		max_age: std::time::Duration,
+	) -> Self {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
 		// knows which group it still holds past the run.
@@ -724,7 +740,13 @@ impl Recovery {
 			.ordered(Order::Ascending);
 		let ranges = vec![
 			lite::Range {
-				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				start: Some(match max_age == std::time::Duration::MAX {
+					true => lite::Anchor::Absolute(Position::group(groups.start)),
+					false => lite::Anchor::Joined {
+						at: Position::group(groups.start),
+						max: Some(max_age),
+					},
+				}),
 				end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
 				..lite::Range::OPEN
 			}

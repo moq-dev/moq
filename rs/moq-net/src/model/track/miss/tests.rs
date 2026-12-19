@@ -46,6 +46,7 @@ fn a_refused_fill_wakes_at_the_live_gaps_deadline() {
 			&Asking {
 				priority: 0,
 				order: Order::Ascending,
+				max_age: std::time::Duration::MAX,
 			},
 			&mut given_up,
 		);
@@ -304,6 +305,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&Asking {
 			priority: 0,
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		},
 		&mut given_up,
 	);
@@ -386,6 +388,7 @@ async fn releasing_both_pieces_of_a_split_join_drops_it_once() {
 		&Asking {
 			priority: 0,
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		},
 		&mut given_up,
 	);
@@ -449,6 +452,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		&Asking {
 			priority: 0,
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		},
 		&mut given_up,
 	);
@@ -529,6 +533,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 	let asking = Asking {
 		priority: 0,
 		order: Order::Ascending,
+		max_age: std::time::Duration::MAX,
 	};
 	misses.ask(&track.state.consume(), &fills, &asks, &asking, &mut given_up);
 	assert!(misses.refused.contains(&2));
@@ -1153,6 +1158,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 		let asking = Asking {
 			priority: 0,
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		};
 		let (mut moved, mut whole) = (Misses::default(), Misses::default());
 		let (mut given_moved, mut given_whole) = (Vec::new(), Vec::new());

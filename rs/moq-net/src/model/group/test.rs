@@ -3378,6 +3378,7 @@ impl Expiry for Switch {
 		crate::model::track::Asking {
 			priority: 0,
 			order: crate::model::subscription::Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		}
 	}
 }
