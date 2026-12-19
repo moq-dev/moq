@@ -154,6 +154,9 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	if _, ok := current.Verdict.(moq.TokenVerdictRefused); !ok {
 		t.Fatal("expected the current refusal")
 	}
+	if _, err := late.Changed(ctx); err != nil {
+		t.Fatalf("consume refusal: %v", err)
+	}
 	client.Session().Cancel(0)
 	if got, err := late.Changed(ctx); !errors.Is(err, moq.ErrClosed) {
 		t.Fatalf("closed watch: %+v, %v", got, err)
