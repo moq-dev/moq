@@ -64,7 +64,10 @@ impl MoqGrantConsumer {
 	/// Read the current grant and use it as the baseline for the next change.
 	pub fn read(&self) -> Option<MoqGrant> {
 		let _guard = crate::ffi::enter();
-		self.changed.peek_mut(|watch| watch.read()).flatten().map(Into::into)
+		self.changed
+			.peek_mut(|watch| watch.read())
+			.unwrap_or_else(|| self.peek.peek())
+			.map(Into::into)
 	}
 
 	/// Wait for the grant to differ from the one this last returned, or held when it was
@@ -139,7 +142,6 @@ pub struct MoqTokenWatch {
 impl MoqTokenWatch {
 	pub(crate) fn new(tokens: &moq_net::auth::Tokens, token: &moq_net::auth::Token) -> Self {
 		let mut changed = tokens.watch(token);
-		changed.read();
 		Self {
 			peek: tokens.watch(token),
 			changed: Polled::new(changed),
