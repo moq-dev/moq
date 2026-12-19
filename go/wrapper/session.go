@@ -171,15 +171,21 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 // the loop breaks.
 func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
 	return func(yield func(*Grant, error) bool) {
-		if !yield(grantFromFFI(g.inner.Read()), nil) { return }
+		if !yield(grantFromFFI(g.inner.Read()), nil) {
+			return
+		}
 		for {
 			grant, err := g.Changed(ctx)
 			if err != nil {
-				if ctx.Err() != nil { g.inner.Cancel() }
+				if ctx.Err() != nil {
+					g.inner.Cancel()
+				}
 				yield(nil, err)
 				return
 			}
-			if !yield(grant, nil) { return }
+			if !yield(grant, nil) {
+				return
+			}
 		}
 	}
 }
