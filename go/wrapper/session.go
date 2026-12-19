@@ -2,6 +2,7 @@ package moq
 
 import (
 	"context"
+	"iter"
 
 	ffi "moq.dev/moq-ffi/moq"
 	"moq.dev/moq/internal/bridge"
@@ -166,6 +167,19 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 	return grantFromFFI(grant), err
 }
 
+// All ranges over the current grant and each change until the session ends, a call errors, or
+// the loop breaks.
+func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
+	first := true
+	return bridge.Seq(ctx, g.inner.Cancel, func(ctx context.Context) (*Grant, error) {
+		if first {
+			first = false
+			return g.Grant(), nil
+		}
+		return g.Changed(ctx)
+	})
+}
+
 // Cancel ends every current and future Changed call.
 func (g *GrantConsumer) Cancel() { g.inner.Cancel() }
 
@@ -313,14 +327,27 @@ func (w *TokenWatch) Status() TokenStatus {
 	return tokenStatusFromFFI(w.inner.Status())
 }
 
-// Next returns the current status on the first call, then waits for changes.
+// Changed waits for the status to differ from the one this last returned, or held when it was made.
 // A refusal arrives in the status. Cancelling ctx ends only this call.
-func (w *TokenWatch) Next(ctx context.Context) (TokenStatus, error) {
-	status, err := bridge.Call(ctx, nil, w.inner.Next)
+func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
+	status, err := bridge.Call(ctx, nil, w.inner.Changed)
 	if err != nil {
 		return TokenStatus{}, err
 	}
 	return tokenStatusFromFFI(status), nil
+}
+
+// All ranges over the current status and each change until shutdown, a call errors, or the loop
+// breaks.
+func (w *TokenWatch) All(ctx context.Context) iter.Seq2[TokenStatus, error] {
+	first := true
+	return bridge.Seq(ctx, w.inner.Cancel, func(ctx context.Context) (TokenStatus, error) {
+		if first {
+			first = false
+			return w.Status(), nil
+		}
+		return w.Changed(ctx)
+	})
 }
 
 // Cancel ends current and future waits without withdrawing the token.

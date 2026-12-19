@@ -98,14 +98,7 @@ fun GrantConsumer.updates(): Flow<Grant?> = updates(::grant, ::changed, ::cancel
 /**
  * Emit the current token status and changes until shutdown. Ending collection cancels the watch.
  */
-fun TokenWatch.updates(): Flow<TokenStatus> =
-    pull({ cancel() }) {
-        try {
-            next()
-        } catch (e: MoqException) {
-            if (e.isShutdown) null else throw e
-        }
-    }
+fun TokenWatch.updates(): Flow<TokenStatus> = updates({ status() }, { changed() }, { cancel() })
 
 private fun <T> updates(current: () -> T, changed: suspend () -> T, cancel: () -> Unit): Flow<T> =
     flow {

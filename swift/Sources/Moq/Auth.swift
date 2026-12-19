@@ -123,16 +123,18 @@ public final class TokenWatch: AsyncSequence, Sendable {
     public func status() -> TokenStatus { ffi.status() }
 
     /// Return the current status on the first call, then wait for changes. Refusals arrive as values.
-    public func next() async throws -> TokenStatus { try await ffi.next() }
+    public func changed() async throws -> TokenStatus { try await ffi.changed() }
 
     /// End current and future waits without withdrawing the token.
     public func cancel() { ffi.cancel() }
 
     /// Cancelling the consuming task also cancels the native wait.
     public func makeAsyncIterator() -> AsyncThrowingStream<TokenStatus, Swift.Error>.Iterator {
-        moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> TokenStatus? in
+        let first = First()
+        return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> TokenStatus? in
             do {
-                return try await ffi.next()
+                if first.take() { return ffi.status() }
+                return try await ffi.changed()
             } catch let error as MoqError where error.isShutdown {
                 return nil
             }

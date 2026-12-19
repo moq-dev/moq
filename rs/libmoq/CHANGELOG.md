@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `moq_decode_audio_read_format` reports the decoded PCM rate and channel count for a read until you free it, even after the terminal callback.
 
 ### Changed
 

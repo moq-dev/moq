@@ -260,6 +260,7 @@ class TokenWatch(_Stream[TokenStatus]):
 
     def __init__(self, inner: MoqTokenWatch) -> None:
         self._inner = inner
+        self._started = False
 
     def status(self) -> TokenStatus:
         """Read the current status without consuming a change, even after cancellation."""
@@ -267,7 +268,15 @@ class TokenWatch(_Stream[TokenStatus]):
 
     async def next(self) -> TokenStatus:
         """Return the current status on the first call, then wait for changes. Refusals arrive as values."""
-        return TokenStatus._from_ffi(await self._inner.next())
+        if not self._started:
+            self._started = True
+            return self.status()
+        return TokenStatus._from_ffi(await self._inner.changed())
+
+    async def changed(self) -> TokenStatus:
+        """Wait for the status to differ from the one this last returned, or held when it was made."""
+        self._started = True
+        return TokenStatus._from_ffi(await self._inner.changed())
 
     async def _next(self) -> TokenStatus | None:
         try:

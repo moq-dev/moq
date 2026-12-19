@@ -126,25 +126,17 @@ impl From<moq_net::auth::TokenStatus> for MoqTokenStatus {
 pub struct MoqTokenWatch {
 	// A snapshot must neither consume a change nor depend on the cancellable wait.
 	peek: moq_net::auth::TokenWatch,
-	cursor: Polled<Cursor>,
-}
-
-enum Cursor {
-	Pending {
-		tokens: moq_net::auth::Tokens,
-		token: moq_net::auth::Token,
-	},
-	Active(moq_net::auth::TokenWatch),
+	/// The cursor behind [`changed`](Self::changed), which tracks what it last returned.
+	changed: Polled<moq_net::auth::TokenWatch>,
 }
 
 impl MoqTokenWatch {
 	pub(crate) fn new(tokens: &moq_net::auth::Tokens, token: &moq_net::auth::Token) -> Self {
+		let mut changed = tokens.watch(token);
+		changed.read();
 		Self {
 			peek: tokens.watch(token),
-			cursor: Polled::new(Cursor::Pending {
-				tokens: tokens.clone(),
-				token: token.clone(),
-			}),
+			changed: Polled::new(changed),
 		}
 	}
 }
@@ -157,25 +149,17 @@ impl MoqTokenWatch {
 		self.peek.peek().into()
 	}
 
-	/// Return the current status on the first call, then wait for each change.
+	/// Wait for the status to differ from the one this last returned, or held when it was made.
 	/// A refusal is a status. The wait errors when the connection ends or the watch is cancelled.
-	pub async fn next(&self) -> Result<MoqTokenStatus, MoqError> {
-		self.cursor
-			.wait(|cursor, waiter| match cursor {
-				Cursor::Pending { tokens, token } => {
-					let mut watch = tokens.watch(token);
-					let status = watch.read();
-					*cursor = Cursor::Active(watch);
-					std::task::Poll::Ready(Ok(status.into()))
-				}
-				Cursor::Active(watch) => watch.poll_changed(waiter).map_ok(Into::into).map_err(watch_error),
-			})
+	pub async fn changed(&self) -> Result<MoqTokenStatus, MoqError> {
+		self.changed
+			.wait(|watch, waiter| watch.poll_changed(waiter).map_ok(Into::into).map_err(watch_error))
 			.await
 	}
 
 	/// Cancel all current and future waits without withdrawing the token.
 	pub fn cancel(&self) {
-		self.cursor.cancel();
+		self.changed.cancel();
 	}
 }
 
