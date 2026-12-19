@@ -23,8 +23,6 @@ export type PlayerInput = {
 	enabled: Getter<boolean>;
 	/** Follow the broadcast's announcements, waiting for one before subscribing. */
 	follow: Getter<boolean>;
-	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
-	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 	/** Catalog format override, or automatic detection when absent. */
 	catalogFormat: Getter<CatalogFormat | undefined>;
 	/** Catalog supplied when the format is `manual`. */
@@ -151,7 +149,6 @@ export class Player {
 			name: getter(props.name ?? Path.empty()),
 			enabled: getter(props.enabled ?? true),
 			follow: getter(props.follow ?? true),
-			direct: getter(props.direct),
 			catalogFormat: getter<CatalogFormat | undefined>(props.catalogFormat),
 			catalog: getter(props.catalog),
 			paused: getter(props.paused ?? false),

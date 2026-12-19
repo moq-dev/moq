@@ -6,27 +6,6 @@ import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals"
 import type { Broadcast } from "./broadcast.ts";
 import type { Origin, Sync } from "./sync.ts";
 
-// A direct broadcast is lazy. Its first verdict may arrive on any media
-// subscription, even after the catalog finished or when it was supplied locally.
-// Key by the individual consumer handle, never by a shared path or session.
-type Refused = (track: string, error: Error) => void;
-const verdicts = new WeakMap<Moq.Broadcast.Consumer, Refused>();
-
-function reportRefusal(
-	signal: AbortSignal,
-	props: { broadcast: Moq.Broadcast.Consumer; track: string },
-	error: unknown,
-) {
-	if (signal.aborted || !(error instanceof Error) || NetError.retry(error) === NetError.Retry.Same) return;
-	verdicts.get(props.broadcast)?.(props.track, error);
-}
-
-/** @internal */
-export function watchDirect(effect: Effect, consumer: Moq.Broadcast.Consumer, refused: Refused) {
-	verdicts.set(consumer, refused);
-	effect.cleanup(() => verdicts.delete(consumer));
-}
-
 /**
  * Open a media subscription at a fixed time or join live at its min delay. Once a seek
  * delivers its first group, keep that placement and apply live expiry there.
@@ -56,11 +35,6 @@ export function subscribeMedia(
 		.track(props.track)
 		.subscribe(Container.subscription(props.delay.peek(), { ranges: [initial] }));
 	effect.cleanup(() => subscriber.close());
-	if (verdicts.has(props.broadcast)) {
-		const signal = effect.abort;
-		void subscriber.closed.then((error) => reportRefusal(signal, props, error));
-	}
-
 	effect.run((inner) => {
 		// A time start has no expiry. Once resolved, name its group as an already placed
 		// live join so even a zero max can shed stale groups without seeking again.
@@ -118,17 +92,11 @@ export async function subscribeDvr(
 	const playhead = sync.now() ?? sync.origin.peek().start;
 	const track = props.broadcast.track(props.track);
 	const signal = effect.abort;
-	const { timescale } = await track.info({ signal }).catch((error: unknown) => {
-		reportRefusal(signal, props, error);
-		throw error;
-	});
+	const { timescale } = await track.info({ signal });
 	if (!timescale) throw new Error("DVR playback requires timed tracks");
 	signal.throwIfAborted();
 	const start = playhead.saturatingSub(props.preroll ?? Duration.ZERO);
 	const { sub, open, next } = historyWindow(effect, sync, track, { timescale, start, priority: props.priority });
-	if (verdicts.has(props.broadcast)) {
-		void sub.closed.then((error) => reportRefusal(signal, props, error));
-	}
 	return { sub, refill: { open, next }, playhead };
 }
 

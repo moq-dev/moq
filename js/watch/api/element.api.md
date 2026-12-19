@@ -61,8 +61,6 @@ export default class extends HTMLElement {
 	};
 	get delay(): Delay;
 	set delay(value: Delay);
-	get direct(): boolean;
-	set direct(value: boolean);
 	disconnectedCallback(): void;
 	get echo(): string | undefined;
 	set echo(value: string | undefined);
