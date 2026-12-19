@@ -979,6 +979,8 @@ pub(in super::super) struct Peeked {
 	pub(super) arrival: Option<Taken>,
 	/// Where it ranks, for a [`Pick::Ranked`] read that found it by rank.
 	pub(super) rank: Option<Rank>,
+	/// Owed runs passed as stale before this group, committed only when this group is delivered.
+	pub(super) owed: Vec<(ops::Range<u64>, Duration)>,
 }
 
 /// Where a group ranks among its subscription's: the priority of the policy it goes out at,
@@ -1868,7 +1870,7 @@ impl Cursor {
 			{
 				left.remove(run.clone());
 			}
-			for key in self.seek_pending.range(gap).map(|(key, _)| *key) {
+			for key in self.seek_pending.range(gap.clone()).map(|(key, _)| *key) {
 				left.remove(key..key + 1);
 			}
 			for open in left.iter().flat_map(|open| state.outside_spans(open.clone())) {
@@ -2577,10 +2579,20 @@ impl Cursor {
 	/// is a gap for this reader alone, recorded nowhere on the track, and the publisher's debt
 	/// has no clock to give it up.
 	pub(super) fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
+		self.find_unanswered(state, groups, |run| Some(run.start))
+	}
+
+	/// The first `Some` of `f` over the runs of `groups` [`Self::unanswered`] would find, lowest first.
+	fn find_unanswered<R>(
+		&self,
+		state: &TrackState,
+		groups: ops::Range<u64>,
+		mut f: impl FnMut(ops::Range<u64>) -> Option<R>,
+	) -> Option<R> {
 		let window = &self.filter.window;
 		match state.data.upstream.anchors.received() {
-			true => state.owed(groups, window),
-			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
+			true => state.owed(groups, window, f),
+			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window, &mut f)),
 		}
 	}
 
@@ -2599,12 +2611,16 @@ impl Cursor {
 		seen: u64,
 		drift: &Drift,
 		waiter: &kio::Waiter,
+		stale: &mut Vec<(ops::Range<u64>, Duration)>,
 	) -> Poll<Result<bool>> {
 		if groups.is_empty() {
 			return Poll::Ready(Ok(false));
 		}
 		let window = &self.filter.window;
-		self.poll(waiter, |state| {
+		// The runs passed as stale this pass, with the budget each is named for.
+		stale.clear();
+		let staged = std::cell::RefCell::new(Vec::new());
+		let result = self.poll(waiter, |state| {
 			// Nothing cached since the walk began leaves nothing to find: no rescan per candidate.
 			if state.data.cached > seen
 				&& state
@@ -2619,29 +2635,51 @@ impl Cursor {
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
-			// The gap's first owed group stands for the rest only under its own budget, so each
-			// stretch under another is judged by its own first.
+			// Each owed run is judged by its first group under its own budget: its groups share
+			// the arrival above them that their drift is measured from. One pass over the runs,
+			// never their keys, which a peer can make arbitrarily many.
 			for (run, budget) in drift.budget.runs(floor..groups.end) {
-				let Some(owed) = self.unanswered(state, run) else {
-					continue;
-				};
-				// Parked first, so a successor's first frame, which wakes only landing waiters,
-				// judges it again. As a held group: never cached, it may lie below the oldest
-				// group cached, where landing waiters are forgotten.
-				state.cache.wakes().watch_held(owed, waiter);
-				if state.poll_drifted(owed, &drift.edge.servable, budget, None, waiter) {
-					continue;
-				}
-				// The ledger may stop owing it before the budget gives up on it.
-				if let Some(folds) = state.data.production.arrivals.folds_at(owed, state.arrival_grace()) {
-					state.cache.watch_wall(folds, waiter);
-				}
+				let parked = self.find_unanswered(state, run, |owed| {
+					// Parked first, so a successor's first frame, which wakes only landing waiters,
+					// judges it again. As a held group: never cached, it may lie below the oldest
+					// group cached, where landing waiters are forgotten.
+					state.cache.wakes().watch_held(owed.start, waiter);
+					if let Some(kind) = state.poll_stale(owed.start, &drift.edge.servable, budget, None, waiter) {
+						let named = drift.named_for(owed.start, kind);
+						if let Some(naming) = &drift.naming {
+							for (run, _) in naming.runs(owed.clone()) {
+								staged
+									.borrow_mut()
+									.push((run.clone(), drift.named_for(run.start, kind)));
+							}
+						} else {
+							staged.borrow_mut().push((owed, named));
+						}
+						return None;
+					}
+					// The ledger may stop owing it before the budget gives up on it.
+					if let Some(folds) = state
+						.data
+						.production
+						.arrivals
+						.folds_at(owed.start, state.arrival_grace())
+					{
+						state.cache.watch_wall(folds, waiter);
+					}
+					Some(())
+				});
 				// Parked on the track too: the group landing, its drop, or a group landing
 				// between it and the candidate, which can convict it sooner.
-				return Poll::Pending;
+				if parked.is_some() {
+					return Poll::Pending;
+				}
 			}
 			Poll::Ready(Ok(false))
-		})
+		});
+		if matches!(result, Poll::Ready(Ok(false))) {
+			stale.extend(staged.into_inner());
+		}
+		result
 	}
 
 	/// Pending while a time start in `times` waits to be placed, on the groups held or a lookup
@@ -3362,9 +3400,11 @@ impl Cursor {
 	/// Move past the group `peeked` found and hand it out: the exact group, even if its
 	/// producer evicted it since, so eviction cannot advance the reader past a gap.
 	pub(super) fn take(&mut self, peeked: Peeked) -> group::Consumer {
-		let Peeked { group, arrival, .. } = peeked;
+		let Peeked {
+			group, arrival, owed, ..
+		} = peeked;
 		let Some(taken) = arrival else {
-			return self.advance_key(group);
+			return self.advance_key(group, owed);
 		};
 		self.advance_arrival(&group, taken);
 		self.record.skipped.remove(group.start);
@@ -3454,6 +3494,7 @@ impl Cursor {
 					group: consumer,
 					arrival: Some(taken),
 					rank: Some(rank),
+					owed: Vec::new(),
 				})));
 			}
 			let (consumer, taken, stale) = match self.pick_arrival(order, &drift, false) {
@@ -3531,6 +3572,7 @@ impl Cursor {
 				group: consumer,
 				arrival: Some(taken),
 				rank: None,
+				owed: Vec::new(),
 			})));
 		}
 	}
@@ -3915,6 +3957,7 @@ impl Cursor {
 		self.poll_heads(waiter);
 		// Where the gap below the candidate starts: groups stepped over as stale are cached.
 		let mut from = floor;
+		let mut owed = Vec::new();
 		// Snapshot arrivals for poll_owed anew each batch. Appends between polls
 		// are still ahead of us, so counting them as late could restart forever.
 		let snapshot = |state: &TrackState| {
@@ -4078,7 +4121,7 @@ impl Cursor {
 			// until the budget gives up on it. Its landing, its drop, or that verdict wakes us.
 			// One that landed since the walk passed its key goes first: walk again from the
 			// gap's start, since it may sit below a group stepped over as stale.
-			if ready!(self.poll_owed(from..group.start, began, &drift, waiter))? {
+			if ready!(self.poll_owed(from..group.start, began, &drift, waiter, &mut owed))? {
 				floor = from;
 				self.filter.seek = None;
 				seen = None;
@@ -4130,10 +4173,15 @@ impl Cursor {
 			group,
 			arrival: None,
 			rank: None,
+			owed,
 		})))
 	}
 
-	pub(super) fn advance_key(&mut self, group: group::Consumer) -> group::Consumer {
+	pub(super) fn advance_key(
+		&mut self,
+		group: group::Consumer,
+		owed: Vec<(ops::Range<u64>, Duration)>,
+	) -> group::Consumer {
 		self.filter.seek = None;
 		self.next_key = group.start + 1;
 		self.count_admitted();
@@ -4144,6 +4192,11 @@ impl Cursor {
 		self.forget_heads_below(self.next_key);
 		// The delivery commits everything the seek stepped over to reach this group.
 		self.commit_seek_stale(self.next_key);
+		if self.drops.is_some() {
+			for (run, budget) in owed {
+				DropCursor::give_up(&mut self.record, run, Hole::stale(budget));
+			}
+		}
 		group.cache_refresh();
 		self.deliver(group)
 	}

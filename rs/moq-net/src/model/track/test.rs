@@ -5254,7 +5254,12 @@ fn a_successors_first_frame_wakes_an_ordered_read_owed_a_gap() {
 			"the first frame wakes the read (evicted: {evicted})"
 		);
 		// It should report group 1 as an old gap, as JS does: https://github.com/moq-dev/moq/issues/12280.
-		assert!(held_next(&mut ordered).is_some(), "the read moves past group 1");
+		assert_eq!(
+			held_next(&mut ordered),
+			Some(Err(1..2)),
+			"the read reports group 1 as old"
+		);
+		assert_eq!(held_next(&mut ordered), Some(Ok(2)), "the read moves past group 1");
 	}
 }
 
@@ -12636,6 +12641,128 @@ fn a_gap_is_returned_once() {
 	producer.drop_groups(1..2);
 	put(&producer, 3, None);
 	assert_eq!(items(&mut ordered), ["group 3", "pending"]);
+}
+
+/// Media-time expiry of an owed group is reported as an old gap before its successor.
+#[test]
+#[cfg(feature = "async")]
+fn a_media_time_gap_is_returned_before_its_successor() {
+	let producer = received_producer(Info::timed().with_max_age(Duration::from_millis(500)));
+	let mut ordered = producer
+		.subscribe(Subscription::default().with_max(Duration::from_millis(500)))
+		.ordered();
+	put(&producer, 0, Some(0));
+	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
+	put(&producer, 2, Some(100));
+	put(&producer, 3, Some(2_000));
+	assert_eq!(items(&mut ordered), ["gap 1..2 (old)", "group 2", "group 3", "pending"]);
+}
+
+/// Media-time expiry reports every owed run it passes, however many keys each spans: here a
+/// run of 2^40 keys, a group convicted above it, and a second run past that group.
+#[test]
+#[cfg(feature = "async")]
+fn every_owed_run_passed_on_media_time_is_one_gap() {
+	let producer = received_producer(Info::timed());
+	let mut ordered = producer
+		.subscribe(Subscription::default().with_max(Duration::from_millis(500)))
+		.ordered();
+	put(&producer, 0, Some(0));
+	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
+	let far = 1 << 40;
+	put(&producer, far, Some(100));
+	put(&producer, far + 2, Some(150));
+	put(&producer, far + 3, Some(2_000));
+	assert_eq!(
+		items(&mut ordered),
+		[
+			format!("gap 1..{} (old)", far + 2),
+			format!("group {}", far + 2),
+			format!("group {}", far + 3),
+			"pending".to_string(),
+		]
+	);
+	assert_eq!(
+		ordered.inner.take_stale().groups,
+		1,
+		"only cached groups count as stale"
+	);
+}
+
+/// A media-time conviction an ordered read has yet to commit past is judged again: once a
+/// widened budget owes the group again, the read waits for it rather than report it old.
+#[test]
+#[cfg(feature = "async")]
+fn a_widened_budget_takes_back_an_uncommitted_owed_conviction() {
+	let budget = Duration::from_millis(50);
+	let ranges = |max| {
+		let mut both = Subscription::default().with_ranges([
+			Range::from(Start::Live {
+				min: Some(Duration::ZERO),
+				max,
+			}),
+			Range::from(Start::Live {
+				min: Some(Duration::from_secs(1)),
+				max: None,
+			}),
+		]);
+		both.placed = [(0, 0), (1, 2)].into();
+		both
+	};
+	let producer = received_producer(None);
+	let mut ordered = producer.subscribe(ranges(Some(budget))).ordered();
+	put(&producer, 0, None);
+	put(&producer, 3, None);
+	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
+	// Group 1 goes stale under its budget, but the read still waits on group 2.
+	elapse(&producer, budget);
+	assert_eq!(items(&mut ordered), ["pending"], "group 2 is owed without a limit");
+	ordered.update(ranges(None)).unwrap();
+	put(&producer, 2, None);
+	assert_eq!(
+		items(&mut ordered),
+		["pending"],
+		"the widened budget owes group 1 again"
+	);
+	put(&producer, 1, None);
+	assert_eq!(items(&mut ordered), ["group 1", "group 2", "group 3", "pending"]);
+}
+
+/// A group landing in an owed run the read convicted but has yet to commit past, handed out
+/// once a widened budget owes it again, is no part of the gap the conviction would report.
+#[test]
+#[cfg(feature = "async")]
+fn a_group_landing_in_an_uncommitted_owed_conviction_is_no_gap() {
+	let budget = Duration::from_millis(50);
+	let ranges = |max| {
+		let mut both = Subscription::default().with_ranges([
+			Range::from(Start::Live {
+				min: Some(Duration::ZERO),
+				max,
+			}),
+			Range::from(Start::Live {
+				min: Some(Duration::from_secs(1)),
+				max: None,
+			}),
+		]);
+		both.placed = [(0, 0), (1, 3)].into();
+		both
+	};
+	let producer = received_producer(None);
+	let mut ordered = producer.subscribe(ranges(Some(budget))).ordered();
+	put(&producer, 0, None);
+	put(&producer, 4, None);
+	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
+	// Groups 1 and 2 go stale under their budget, but the read still waits on group 3.
+	elapse(&producer, budget);
+	assert_eq!(items(&mut ordered), ["pending"], "group 3 is owed without a limit");
+	ordered.update(ranges(None)).unwrap();
+	put(&producer, 1, None);
+	assert_eq!(items(&mut ordered), ["group 1", "pending"]);
+	assert_eq!(ordered.inner.take_stale().groups, 0, "group 1 is no stale skip");
+	put(&producer, 2, None);
+	put(&producer, 3, None);
+	assert_eq!(items(&mut ordered), ["group 2", "group 3", "group 4", "pending"]);
 }
 
 /// A skip leaves a drop still waiting for the groups below it: every drop is final, and the

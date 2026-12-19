@@ -4050,14 +4050,20 @@ impl TrackState {
 		self.data.production.arrivals.forgotten().unwrap_or(0)
 	}
 
-	/// The lowest group in `groups` and `window` a key-order reader still waits for:
-	/// one only a subscription owes, so a received copy's live feed may still land it. Not a
-	/// group accounted for by its arrivals (since evicted or aborted), dropped,
-	/// outside the feed, or in a gap its grace stopped waiting for. A track's own publisher owes
-	/// every key it has not produced, skipped, or dropped while a [`Requests`] handle may still
-	/// create it, until it finishes: a relayed reader waits on the same key, so a direct one
-	/// does too. Without a handle, only appends produce, and they skip what they pass.
-	pub(super) fn owed(&self, groups: ops::Range<u64>, window: &Window) -> Option<u64> {
+	/// The runs of `groups` and `window` a key-order reader still waits for, lowest first,
+	/// giving the first `Some` of `f` over them: groups only a subscription owes, so a received
+	/// copy's live feed may still land them. Not a group accounted for by its arrivals (since
+	/// evicted or aborted), dropped, outside the feed, or in a gap its grace stopped waiting
+	/// for. A track's own publisher owes every key it has not produced, skipped, or dropped
+	/// while a [`Requests`] handle may still create it, until it finishes: a relayed reader
+	/// waits on the same key, so a direct one does too. Without a handle, only appends
+	/// produce, and they skip what they pass.
+	pub(super) fn owed<R>(
+		&self,
+		groups: ops::Range<u64>,
+		window: &Window,
+		mut f: impl FnMut(ops::Range<u64>) -> Option<R>,
+	) -> Option<R> {
 		if self.outcome.is_released() || !self.readable() {
 			return None;
 		}
@@ -4069,7 +4075,14 @@ impl TrackState {
 			false => return None,
 		};
 		self.find_landable(groups, asked, self.arrival_grace(), |open, _| {
-			window.clip(open).map(|run| run.start)
+			let mut from = open.start;
+			while let Some(run) = window.clip(from..open.end) {
+				from = run.end;
+				if let Some(found) = f(run) {
+					return Some(found);
+				}
+			}
+			None
 		})
 	}
 

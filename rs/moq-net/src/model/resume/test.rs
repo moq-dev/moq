@@ -9835,8 +9835,9 @@ fn nested_fronts_coalesce_superseded_keys_between_groups() {
 			"{drop:?}"
 		);
 		// Each group a late drop has yet to settle keeps its told run and the gap below it.
+		// Ordered media-time expiry tells each group's stale gap as a run of its own too.
 		assert!(
-			most_outer <= 2 * LAG && most_inner <= 2 * LAG,
+			most_outer <= 4 * LAG && most_inner <= 4 * LAG,
 			"{drop:?}: nested front records grew to {most_outer} outer and {most_inner} inner runs"
 		);
 	}
